@@ -7,6 +7,7 @@ members = [
     "crates/editor",
     "crates/sidebar",
     "crates/export",
+    "crates/ai",
     "crates/app",
     "crates/bench",
 ]
@@ -24,6 +25,7 @@ typeditor-preview = { path = "crates/preview", default-features = false }
 typeditor-editor = { path = "crates/editor", default-features = false }
 typeditor-sidebar = { path = "crates/sidebar", default-features = false }
 typeditor-export = { path = "crates/export", default-features = false }
+typeditor-ai = { path = "crates/ai" }
 typeditor-app = { path = "crates/app", default-features = false }
 
 gpui = "=0.3.0"

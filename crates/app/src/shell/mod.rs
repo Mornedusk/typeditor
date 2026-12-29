@@ -1,9 +1,11 @@
 //! The native shell. A project owns a single VFS and compiler. Tabs retain
 //! their EditorView, while the canvas survives every layout change.
 mod assets;
+mod assistant;
 mod chrome;
 mod dialogs;
 mod drawer;
+mod explorer;
 mod export;
 mod headless;
 mod launch;
@@ -15,9 +17,11 @@ mod replay;
 mod resize;
 mod session;
 mod settings;
+mod tabs;
 #[cfg(test)]
 mod tests;
 mod title;
+mod welcome;
 
 use dialogs::{Modal, Palette};
 use drawer::Drawer;
@@ -166,12 +170,19 @@ pub struct Workbench {
     tr: I18nBundle,
     sidebar: Entity<Sidebar>,
     project: Option<Project>,
+    folder: Option<explorer::Explorer>,
     tabs: Vec<Tab>,
     media: Vec<media::MediaTab>,
     active: Option<TabId>,
+    close_queue: VecDeque<TabId>,
+    close_after_save: Option<FileId>,
     history: title::History,
     preview_visible: bool,
     assistant_open: bool,
+    references: Vec<assistant::Reference>,
+    welcome_tab: K,
+    welcome_search: Entity<InputState>,
+    window_active: bool,
     resize_origin: Option<(Point<Pixels>, f32)>,
     width_dirty: bool,
     draft: Entity<gpui_component::input::TextareaState>,
@@ -219,7 +230,10 @@ impl Workbench {
         let input = cx.new(|cx| InputState::new(w, cx));
         let export_input = cx.new(|cx| InputState::new(w, cx));
         let weak = cx.weak_entity();
+        let welcome_search =
+            cx.new(|cx| InputState::new(w, cx).placeholder(tr.text(K::SearchProjects).to_owned()));
         let subscriptions = vec![
+            cx.subscribe(&welcome_search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.intercept_keystrokes(move |event, w, cx| {
                 let _ = weak.update(cx, |s, cx| s.shortcut(event, w, cx));
             }),
@@ -230,6 +244,12 @@ impl Workbench {
                     SidebarEvent::Intent(intent) => s.intent(intent.clone(), w, cx),
                     SidebarEvent::FocusEditor => s.focus_editor(w, cx),
                     SidebarEvent::LayoutChanged => cx.notify(),
+                    SidebarEvent::Scope(scope) => s.change_scope(*scope, cx),
+                    SidebarEvent::Locate => s.locate_current(w, cx),
+                    SidebarEvent::Expand(path) => s.expand(path.clone(), None, w, cx),
+                    SidebarEvent::NewItem { directory, folder } => {
+                        s.new_item(directory.clone(), *folder, w, cx)
+                    }
                 },
             ),
             cx.subscribe(&export_input, |s, _, event: &InputEvent, cx| {
@@ -273,12 +293,19 @@ impl Workbench {
             tr,
             sidebar,
             project: None,
+            folder: None,
             tabs: vec![],
             media: vec![],
             active: None,
+            close_queue: VecDeque::new(),
+            close_after_save: None,
             history: title::History::default(),
             preview_visible: true,
             assistant_open: false,
+            references: vec![],
+            welcome_tab: K::WelcomeProjects,
+            welcome_search,
+            window_active: w.is_window_active(),
             resize_origin: None,
             width_dirty: false,
             draft: cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).rows(9)),

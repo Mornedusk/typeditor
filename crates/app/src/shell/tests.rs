@@ -89,6 +89,9 @@ fn project_window(
 
     let temp = Temp::new();
     fs::write(temp.0.join("main.typ"), source).unwrap();
+    fs::create_dir_all(temp.0.join("src/deeper")).unwrap();
+    fs::write(temp.0.join("src/chapter.typ"), "= Nested").unwrap();
+    fs::write(temp.0.join("src/deeper/part.typ"), "= Later").unwrap();
     let mut settings = Settings::default();
     settings.reduce = true;
     let (project, doc) = Project::open(
@@ -106,7 +109,7 @@ fn project_window(
         gpui_component::init(cx);
         typeditor_theme::sync_gpui_theme!(cx, &theme, &bundle);
     });
-    let viewport = size(px(1340.), px(856.));
+    let viewport = size(px(1440.), px(900.));
     let mut workbench = None;
     let window = app.open_window(viewport, |w, cx| {
         let shell = cx.new(|cx| super::Workbench::new(settings, bundle, w, cx));
@@ -117,6 +120,19 @@ fn project_window(
     let mut visual = VisualTestContext::from_window(*window, &app);
     visual.run_until_parked();
     assert!(visual.debug_bounds("welcome-body").unwrap().size.height > px(700.));
+    assert!(visual.debug_bounds("title-search").is_none());
+    visual.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.recent.push(temp.0.join("main.typ"));
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    let new = visual.debug_bounds("welcome-new").unwrap();
+    let open = visual.debug_bounds("welcome-open").unwrap();
+    assert_eq!(new.size.height, px(26.));
+    assert_eq!(new.top(), open.top());
+    assert!(new.right() < open.left());
     visual.update(|w, cx| {
         assert_eq!(w.viewport_size(), viewport);
         shell.update(cx, |s, cx| {
@@ -194,6 +210,26 @@ fn open_project_stretches_workspace_to_window_height() {
         b
     };
     let workspace = bounds(&mut visual, "workspace");
+    assert_eq!(
+        visual.debug_bounds("title-search").unwrap().size.width,
+        px(240.)
+    );
+    let tabs = visual.debug_bounds("file-tabs").unwrap();
+    let toolbar = visual.debug_bounds("preview-toolbar").unwrap();
+    assert_eq!(tabs.size.height, px(41.));
+    assert_eq!(tabs.bottom(), toolbar.bottom(), "misaligned pane dividers");
+    assert_eq!(
+        visual.debug_bounds("file-tab-0").unwrap().size.height,
+        px(28.)
+    );
+    assert_eq!(
+        visual.debug_bounds("right-rail").unwrap().size.width,
+        px(40.)
+    );
+    assert_eq!(
+        visual.debug_bounds("activity-rail").unwrap().size.width,
+        px(40.)
+    );
     let rail = bounds(&mut visual, "activity-rail");
     let sidebar = bounds(&mut visual, "sidebar-island");
     bounds(&mut visual, "workspace-body");
@@ -230,11 +266,22 @@ fn open_project_stretches_workspace_to_window_height() {
         shell.update(cx, |s, cx| {
             s.assistant_open = true;
             s.drawer.show(K::DrawerProblems);
+            assert!(s.settings.needs_harness_detection());
             s.show(super::Modal::Settings, w, cx);
+            assert!(!s.settings.needs_harness_detection());
         });
     });
     visual.run_until_parked();
     let assistant = bounds(&mut visual, "assistant-panel");
+    for (first, second) in [
+        ("assistant-profile", "assistant-model"),
+        ("assistant-effort", "assistant-fast"),
+    ] {
+        let left = visual.debug_bounds(first).unwrap();
+        let right = visual.debug_bounds(second).unwrap();
+        assert_eq!(left.top(), right.top());
+        assert!(left.right() < right.left() && right.right() <= assistant.right());
+    }
     let workspace = bounds(&mut visual, "workspace");
     assert!(workspace.right() <= assistant.left());
     let panes = visual.debug_bounds("workspace-panes").unwrap();
@@ -261,9 +308,9 @@ fn open_project_stretches_workspace_to_window_height() {
         visual.run_until_parked();
     };
     click(&mut visual, "settings-tab-4");
-    click(&mut visual, "agent-backend");
-    visual.simulate_keystrokes("escape");
-    visual.run_until_parked();
+    assert!(visual.debug_bounds("agent-backend").is_none());
+    assert!(visual.debug_bounds("harness-profile-0").is_some());
+    assert!(visual.debug_bounds("harness-profile-3").is_some());
     assert!(visual.debug_bounds("agent-settings").is_some());
     click(&mut visual, "agent-effort");
     visual.simulate_keystrokes("escape");
@@ -380,15 +427,15 @@ fn pdf_handler_receives_one_literal_absolute_argument() {
     let temp = Temp::new();
     let file = temp.0.join("论文 & 100% $(echo) #1.pdf");
     fs::write(&file, b"%PDF-1.7").unwrap();
-    let command = super::media::pdf_command(&file).unwrap();
+    let command = super::media::system_command(&file).unwrap();
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
         vec![file.as_os_str()]
     );
-    assert!(super::media::pdf_command(std::path::Path::new("local.pdf")).is_err());
+    assert!(super::media::system_command(std::path::Path::new("local.pdf")).is_err());
     let text = temp.0.join("a.pdf.txt");
     fs::write(&text, "").unwrap();
-    assert!(super::media::pdf_command(&text).is_err());
+    assert!(super::media::system_command(&text).is_ok());
 }
 
 #[test]
@@ -651,7 +698,8 @@ fn directory_entry_ranking_and_persisted_main_respect_workspace_boundaries() {
     let plan = choose(&settings);
     assert_eq!(plan.config.main, PathBuf::from("book.typ"));
     let (p, _) = Project::open(plan, vec![], settings.clone()).unwrap();
-    assert_eq!(p.files.len(), 5);
+    assert_eq!(p.tree.files().count(), 5);
+    assert_eq!(p.tree.scope, typeditor_sidebar::panels::FileScope::MainDag);
     settings.remember_main(p.root(), std::path::Path::new("chapter.typ"));
     settings.remember_main(&other.0, std::path::Path::new("other.typ"));
     let restored: Settings =
@@ -714,7 +762,10 @@ fn metadata_cards_precede_editor_and_vfs_admission() {
     fs::write(t.0.join("main.typ"), "= Main").unwrap();
     let p = t.open();
     let large = t.0.join("large.typ");
-    fs::File::create(&large)
+    fs::write(&large, [b'a'; 8192]).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
         .unwrap()
         .set_len(TEXT_LIMIT + 1)
         .unwrap();
@@ -763,6 +814,61 @@ fn metadata_cards_precede_editor_and_vfs_admission() {
     ));
 }
 
+#[test]
+fn headless_project_commands_share_one_session() -> gpui::Result<()> {
+    let _lane = WORKFLOW.lock();
+    let t = Temp::new();
+    fs::write(t.0.join("main.typ"), "#include \"part.typ\"")?;
+    fs::write(t.0.join("part.typ"), "Hello")?;
+    let cmd = concat!(
+        "\u{feff} \n\n\u{feff}",
+        r#"{"cmd":"status"}
+{"cmd":"dependencies"}
+{"cmd":"list_dir"}
+{"cmd":"harnesses"}
+{"cmd":"read_file","path":"part.typ"}
+{"cmd":"edit_file","path":"part.typ","start":0,"end":5,"text":"World"}
+{"cmd":"save_file","path":"part.typ"}
+{"cmd":"compile"}
+{"cmd":"export","format":"pdf","output":"result.pdf"}
+{"cmd":"export","format":"png","output":"result.png"}
+{"cmd":"export","format":"svg","output":"result.svg"}
+{"cmd":"jump_from_click","page":1,"x_pt":15,"y_pt":22}
+{"cmd":"quit"}
+"#
+    );
+    let mut output = vec![];
+    super::headless::serve(
+        ProjectConfig::new(&t.0, "main.typ"),
+        &Settings::default(),
+        cmd.as_bytes(),
+        &mut output,
+    )?;
+    let replies = String::from_utf8(output)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 13);
+    assert!(replies.iter().all(|v| v["ok"] == true), "{replies:?}");
+    assert_eq!(replies[1]["edges"][0]["kind"], "include");
+    assert_eq!(replies[2]["entries"].as_array().map(Vec::len), Some(2));
+    assert!(
+        replies[3]["harnesses"]
+            .as_array()
+            .is_some_and(|v| v.len() >= 4)
+    );
+    assert_eq!(replies[4]["text"], "Hello");
+    assert_eq!(fs::read_to_string(t.0.join("part.typ"))?, "World");
+    assert!(t.0.join("result.pdf").is_file());
+    for i in [8, 9, 10] {
+        assert!(
+            replies[i]["files"][0]
+                .as_str()
+                .is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.len() > 20))
+        );
+    }
+    Ok(())
+}
 #[test]
 fn headless_protocol_compiles_and_queries_a_real_document() -> gpui::Result<()> {
     let _lane = WORKFLOW.lock();
@@ -870,4 +976,122 @@ fn compile_pause_and_deferred_preview_offer_a_real_retry() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("preview-retry").is_none());
     app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn disclosure_loads_one_directory_without_switching_the_main() {
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window("#include \"src/chapter.typ\"");
+    visual.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let m = s.sidebar.read(cx).model();
+            assert_eq!(m.len(), 2);
+            assert_eq!(m.row(0).unwrap().title, "main.typ");
+            assert_eq!(m.row(1).unwrap().title, "chapter.typ");
+            s.change_scope(typeditor_sidebar::panels::FileScope::ProjectFiles, cx);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let s = shell.read(cx);
+        let m = s.sidebar.read(cx).model();
+        assert_eq!(m.len(), 2);
+        let row = m.row(0).unwrap();
+        assert_eq!(row.title, "src");
+    });
+    let b = visual
+        .debug_bounds("disclose-src")
+        .expect("folder disclosure");
+    visual.simulate_click(b.center(), Default::default());
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let s = shell.read(cx);
+        let m = s.sidebar.read(cx).model();
+        let labels = m
+            .rows(0..m.len())
+            .map(|r| r.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["src", "deeper", "chapter.typ", "main.typ"]);
+        assert_eq!(
+            s.project.as_ref().unwrap().main(),
+            std::path::Path::new("main.typ")
+        );
+    });
+    visual.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.change_scope(typeditor_sidebar::panels::FileScope::MainDag, cx)
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let s = shell.read(cx);
+        let m = s.sidebar.read(cx).model();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.row(0).unwrap().title, "main.typ");
+        assert_eq!(m.row(1).unwrap().title, "chapter.typ");
+    });
+    drop(visual);
+    drop(app);
+}
+#[test]
+fn breadcrumb_uses_components_for_mixed_windows_and_unix_paths() {
+    let segments = super::chrome::breadcrumb_segments(r"papers\energy_deposition//中文.typ");
+    assert!(segments.eq(["papers", "energy_deposition", "中文.typ"]));
+}
+
+#[test]
+fn nested_project_browses_without_recursive_entry_search() -> gpui::Result<()> {
+    let t = Temp::new();
+    fs::create_dir_all(t.0.join("nested/src"))?;
+    fs::write(t.0.join("nested/src/main.typ"), "hello")?;
+    let Start::Empty(folder) = project::resolve(t.0.clone(), &Default::default())? else {
+        panic!("no immediate documents")
+    };
+    assert_eq!(folder.files().count(), 0);
+    assert_eq!(
+        folder.scope,
+        typeditor_sidebar::panels::FileScope::ProjectFiles
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn assistant_stages_and_reviews_the_real_editor_buffer() {
+    let _lane = WORKFLOW.lock();
+    let (_tmp, app, mut visual, shell) = project_window("Original");
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.attach_reference(cx);
+            s.draft
+                .update(cx, |draft, cx| draft.set_value("Proposed", w, cx));
+            cx.notify()
+        })
+    });
+    visual.run_until_parked();
+    let click = |v: &mut gpui::VisualTestContext, id: &'static str| {
+        let target = v.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+        v.simulate_click(target.center(), Default::default());
+        v.run_until_parked()
+    };
+    let content = |v: &mut gpui::VisualTestContext| {
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let e = s.editor().unwrap();
+            let view = e.read(cx);
+            (view.inline_diff_count(), view.snapshot().to_string())
+        })
+    };
+    click(&mut visual, "preview-edit");
+    assert_eq!(content(&mut visual), (1, "Original".into()));
+    click(&mut visual, "reject-all");
+    assert_eq!(content(&mut visual), (0, "Original".into()));
+    click(&mut visual, "preview-edit");
+    click(&mut visual, "accept-all");
+    let (count, text) = content(&mut visual);
+    assert_eq!(count, 0);
+    assert!(text.contains("Proposed"));
+    drop(visual);
+    drop(app);
 }

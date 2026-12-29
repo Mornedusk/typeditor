@@ -46,8 +46,26 @@ pub(super) fn split_width(available: f32, fraction: f32) -> f32 {
     )
 }
 
+pub(super) fn breadcrumb_segments(path: &str) -> impl Iterator<Item = &str> {
+    path.split(['/', '\\']).filter(|s| !s.is_empty())
+}
+
+fn icon_caption(
+    button: Stateful<Div>,
+    glyph: &'static str,
+    label: SharedString,
+    color: u32,
+) -> Stateful<Div> {
+    button
+        .gap(px(6.))
+        .child(icon(glyph, 16., color).flex_shrink_0())
+        .when(!label.is_empty(), |d| {
+            d.child(div().min_w_0().truncate().child(label))
+        })
+}
+
 impl Workbench {
-    pub(super) fn action(
+    fn action_frame(
         &self,
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -56,11 +74,11 @@ impl Workbench {
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
         let ui = self.ui();
-        let label = label.into();
+        let hover = self.theme.toolbar_hover_bg();
         row()
             .id(id)
             .role(Role::Button)
-            .aria_label(label.clone())
+            .aria_label(label.into())
             .flex_shrink_0()
             .justify_center()
             .cursor_pointer()
@@ -75,7 +93,7 @@ impl Workbench {
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!active, |button| {
-                button.hover(move |d| d.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
+                button.hover(move |d| d.bg(rgb(hover)).text_color(rgb(ui.text_primary)))
             })
             .on_mouse_down(MouseButton::Left, |_, w, cx| {
                 w.prevent_default();
@@ -85,8 +103,35 @@ impl Workbench {
                 cx.stop_propagation();
                 callback(s, w, cx)
             }))
-            .child(label)
     }
+
+    pub(super) fn action(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        cx: &mut Cx,
+        callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        let label = label.into();
+        self.action_frame(id, label.clone(), active, cx, callback)
+            .when(!label.is_empty(), |d| d.child(label))
+    }
+
+    pub(super) fn icon_action(
+        &self,
+        id: impl Into<ElementId>,
+        glyph: &'static str,
+        label: impl Into<SharedString>,
+        active: bool,
+        cx: &mut Cx,
+        callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        let label = label.into();
+        let button = self.action_frame(id, label.clone(), active, cx, callback);
+        icon_caption(button, glyph, label, self.ui().text_primary)
+    }
+
     pub(super) fn primary_action(
         &self,
         id: impl Into<ElementId>,
@@ -95,12 +140,13 @@ impl Workbench {
         cx: &mut Cx,
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        let ui = self.ui();
-        self.action(id, label, true, cx, callback)
-            .gap_1()
-            .bg(rgb(ui.primary_surface(false)))
-            .hover(move |d| d.bg(rgb(ui.primary_surface(true))))
-            .child(icon(glyph, 16., ui.accent_fg))
+        let theme = self.theme;
+        let label = label.into();
+        let button = self.action_frame(id, label.clone(), true, cx, callback);
+        icon_caption(button, glyph, label, 0xffffff)
+            .text_color(rgb(0xffffff))
+            .bg(rgb(theme.primary_button_bg(false)))
+            .hover(move |d| d.bg(rgb(theme.primary_button_bg(true))))
     }
     pub(super) fn button(
         &self,
@@ -129,9 +175,7 @@ impl Workbench {
         if active {
             return self.primary_action(id, label, glyph, cx, command);
         }
-        self.action(id, label, false, cx, command)
-            .gap_1()
-            .child(icon(glyph, 16., self.ui().text_secondary))
+        self.icon_action(id, glyph, label, false, cx, command)
     }
     pub(super) fn section(&self, key: K) -> Div {
         div()
@@ -152,8 +196,8 @@ impl Workbench {
     }
     pub(super) fn pill(&self, id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
         let ui = self.ui();
-        let style = ui.pill(active, false);
-        let hover = ui.pill(active, true);
+        let style = self.theme.pill(active, false);
+        let hover = self.theme.pill(active, true);
         row()
             .id(id)
             .role(Role::Tab)
@@ -170,15 +214,6 @@ impl Workbench {
             .font_weight(FontWeight(style.weight as f32))
             .when_some(style.background, |d, c| d.bg(rgb(c)))
             .when_some(style.border, |d, c| d.border_1().border_color(rgb(c)))
-            .when_some(style.shadow, |d, shadow| {
-                d.shadow(vec![BoxShadow {
-                    offset: point(px(0.), px(shadow.offset_y)),
-                    blur_radius: px(shadow.blur),
-                    spread_radius: px(0.),
-                    color: hsla(0., 0., 0., shadow.opacity),
-                    inset: false,
-                }])
-            })
             .when(!active, |tab| {
                 tab.hover(move |d| {
                     d.text_color(rgb(hover.foreground))
@@ -199,9 +234,9 @@ impl Workbench {
             .w(px(METRICS.activity_rail_width))
             .h_full()
             .flex_shrink_0()
-            .p(px(4.))
-            .gap(px(4.))
-            .rounded(px(POPOVER_RADIUS));
+            .px(px(5.))
+            .py(px(6.))
+            .gap(px(10.));
         for (tab, key, glyph) in [
             (Some(SidebarTab::Files), K::SidebarFiles, "files"),
             (Some(SidebarTab::Outline), K::SidebarOutline, "outline"),
@@ -239,219 +274,106 @@ impl Workbench {
                     }
                 })
                 .aria_label(self.t(key))
-                .size(px(36.))
+                .size(px(30.))
+                .rounded(px(6.))
                 .px_0()
                 .relative()
                 .child(icon(
                     glyph,
                     20.,
                     if selected {
-                        ui.accent_fg
+                        ui.text_primary
                     } else {
                         ui.text_secondary
                     },
                 ))
-                .when(selected, |d| {
-                    d.child(div().absolute().bottom(px(2.)).right(px(2.)).child(icon(
-                        "check",
-                        10.,
-                        ui.accent_fg,
-                    )))
-                })
                 .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
             )
         }
         rail
     }
-    fn welcome(&self, cx: &mut Cx) -> Div {
+    fn right_rail(&self, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let content = col()
-            .gap_3()
-            .w(px(530.))
-            .max_w_full()
-            .px_4()
-            .child(icon("mark", 54., ui.accent_brand))
-            .child(
-                div()
-                    .text_size(px(27.))
-                    .line_height(px(38.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.t(K::Welcome)),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        self.button(K::OpenFolder, self.t(K::OpenFolder), true, cx)
-                            .h(px(36.))
-                            .gap_2(),
-                    )
-                    .child(self.button(K::OpenFile, self.t(K::OpenFile), false, cx)),
-            )
-            .child(self.section(K::NewFromTemplate))
-            .child(
-                hbox().flex_wrap().gap_2().children(
-                    [K::AcademicPaper, K::Book3000, K::Resume, K::Slides]
-                        .into_iter()
-                        .map(|k| {
-                            self.button(k, self.t(k), false, cx)
-                                .h(px(44.))
-                                .bg(rgb(ui.bg_sidebar))
-                                .border_1()
-                                .border_color(rgb(ui.border_subtle))
-                        }),
-                ),
-            )
-            .when(!self.settings.recent.is_empty(), |d| {
-                d.child(self.section(K::RecentProjects))
-            })
-            .children(self.settings.recent.iter().enumerate().map(|(i, path)| {
-                let path = path.clone();
-                let label = path.display().to_string();
-                row()
-                    .gap_1()
-                    .child(
-                        self.action(("recent", i), label, false, cx, move |s, w, cx| {
-                            s.open(path.clone(), w, cx)
-                        })
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .justify_start(),
-                    )
-                    .child(
-                        self.action(("remove", i), "×", false, cx, move |s, _, cx| {
-                            if i < s.settings.recent.len() {
-                                s.settings.recent.remove(i);
-                                s.settings.persist(cx);
-                                cx.notify()
-                            }
-                        })
-                        .rounded(px(ROW_RADIUS))
-                        .aria_label(self.t(K::RemoveRecent)),
-                    )
-            }));
-        hbox()
-            .relative()
-            .flex_1()
-            .w_full()
-            .debug_selector(|| "welcome-body".into())
-            .bg(rgb(ui.bg_editor))
-            .child(
-                div().id("welcome").size_full().overflow_y_scroll().child(
-                    col()
-                        .w_full()
-                        .min_h_full()
-                        .items_center()
-                        .justify_center()
-                        .py_6()
-                        .child(content),
-                ),
-            )
-            .child(
-                self.button(K::Settings, self.t(K::Settings), false, cx)
-                    .absolute()
-                    .bottom(px(8.))
-                    .left(px(8.))
-                    .gap_1()
-                    .child(icon("settings", 18., ui.text_secondary)),
-            )
-    }
-    fn tabs(&self, cx: &mut Cx) -> Stateful<Div> {
-        let ui = self.ui();
-        let tabs = self
-            .tabs
-            .iter()
-            .map(|t| (TabId::Text(t.id), &t.path))
-            .chain(
-                self.media
-                    .iter()
-                    .map(|t| (TabId::Media(t.id), &t.file.path)),
-            );
-        row()
-            .id("tabs")
-            .w_full()
-            .h(px(PILL.slot_height))
+        #[cfg(feature = "desktop")]
+        let thumbs = self
+            .canvas
+            .as_ref()
+            .is_some_and(|v| v.read(cx).thumbnails());
+        #[cfg(not(feature = "desktop"))]
+        let thumbs = false;
+        let mut rail = col()
+            .debug_selector(|| "right-rail".into())
+            .w(px(40.))
             .flex_shrink_0()
-            .gap(px(PILL.gap))
-            .px(px(PILL.padding_x))
-            .bg(rgb(ui.bg_sidebar))
-            .overflow_x_scroll()
-            .children(tabs.enumerate().map(|(i, (id, path))| {
-                let active = self.active == Some(id);
-                let dirty = self.tabs.get(i).is_some_and(|t| t.dirty(cx));
-                let hint = path.display().to_string();
-                let label = if dirty {
-                    format!("{} · {}", name(path), self.t(K::Unsaved))
-                } else {
-                    name(path)
-                };
-                let glyph = if media::Kind::of(path) == Some(media::Kind::Image) {
-                    "image"
-                } else if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
-                {
-                    "file-typst"
-                } else {
-                    "document"
-                };
-                self.pill(("file", i), active)
-                    .relative()
-                    .aria_label(label)
-                    .py_0()
-                    .pr(px(if active { 1. } else { 2. }))
-                    .when(active, |tab| {
-                        tab.bg(rgb(ui.active_file_surface()))
-                            .border_color(rgb(ui.control_border()))
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| s.select_tab(id, w, cx)))
-                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                    .when(active, |tab| {
-                        tab.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(6.))
-                                .right(px(6.))
-                                .h(px(2.))
-                                .rounded(px(1.))
-                                .bg(rgb(ui.accent_fg)),
-                        )
-                    })
-                    .child(icon(
-                        glyph,
-                        16.,
-                        if active { ui.accent_fg } else { ui.text_muted },
-                    ))
-                    .child(div().truncate().max_w(px(160.)).child(name(path)))
-                    .child(
-                        self.action(
-                            ("close-tab", i),
-                            if dirty { "●" } else { "×" },
-                            false,
-                            cx,
-                            move |s, w, cx| s.close_selected(id, w, cx),
-                        )
-                        .size(px(24.))
-                        .rounded(px(ROW_RADIUS))
-                        .px_0()
-                        .aria_label(self.t(K::CloseTab))
-                        .text_color(rgb(if dirty {
-                            ui.accent_fg
-                        } else {
-                            ui.text_muted
-                        })),
-                    )
-            }))
+            .h_full()
+            .px(px(5.))
+            .py(px(6.))
+            .gap(px(10.));
+        for (i, (key, glyph, on)) in [
+            (K::TogglePreview, "preview", self.preview_shown()),
+            (K::Thumbnails, "thumbnails", thumbs),
+            (K::HarnessAdd, "assistant", self.assistant_open),
+            (
+                K::DrawerProblems,
+                "problems",
+                self.drawer.open && self.drawer.tab == K::DrawerProblems,
+            ),
+            (
+                K::DrawerBuildLog,
+                "build-log",
+                self.drawer.open && self.drawer.tab == K::DrawerBuildLog,
+            ),
+            (
+                K::DrawerTiming,
+                "timing",
+                self.drawer.open && self.drawer.tab == K::DrawerTiming,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 3 {
+                rail = rail.child(spacer())
+            }
+            let hint = if i == 2 {
+                self.settings.label(settings::Label::Assistant)
+            } else {
+                self.t(key)
+            };
+            rail = rail.child(
+                self.action(("right-tool", i), "", on, cx, move |s, w, cx| match i {
+                    1 => {
+                        s.show_preview(w, cx);
+                        #[cfg(feature = "desktop")]
+                        if let Some(view) = &s.canvas {
+                            view.update(cx, |v, cx| {
+                                v.set_thumbnails(!thumbs);
+                                cx.notify()
+                            })
+                        }
+                    }
+                    2 => s.menu_command(&title::MenuCommand::Assistant, w, cx),
+                    _ => s.command(if i >= 3 && on { K::CloseDrawer } else { key }, w, cx),
+                })
+                .size(px(30.))
+                .rounded(px(6.))
+                .px_0()
+                .aria_label(hint.clone())
+                .child(icon(
+                    glyph,
+                    20.,
+                    if on { ui.text_primary } else { ui.text_muted },
+                ))
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+            );
+        }
+        rail
     }
     fn source(&self, cx: &mut Cx) -> Div {
         let mut panel = col()
             .size_full()
             .overflow_hidden()
             .rounded(px(POPOVER_RADIUS))
-            .border_1()
-            .border_color(rgb(self.ui().border_subtle))
             .bg(rgb(self.ui().bg_editor));
         if self.layout != LayoutPreset::Write || self.active_media().is_some() {
             panel = panel.child(self.tabs(cx));
@@ -460,12 +382,26 @@ impl Workbench {
             }
             if let (Some(p), Some(tab)) = (&self.project, self.active()) {
                 let path = tab.path.strip_prefix(p.root()).unwrap_or(&tab.path);
-                let mut text = format!("{}  ›  {}", name(p.root()), path.display());
+                let separator = || icon("chevron-right", 12., self.ui().text_muted).flex_shrink_0();
+                let mut trail = row()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(icon("folder", 12., self.theme.icon_fg()).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(name(p.root())));
+                for part in breadcrumb_segments(&path.to_string_lossy()) {
+                    trail = trail
+                        .child(separator())
+                        .child(div().min_w_0().truncate().child(part.to_owned()));
+                }
                 if let Ok(index) = p.compiler.search_index(p.wanted)
                     && let Some(h) =
                         index.heading_at_source(tab.id, tab.view.read(cx).selection().head_utf8)
                 {
-                    text.push_str(&format!("  ›  {}", h.title))
+                    trail = trail
+                        .child(separator())
+                        .child(div().truncate().child(h.title.clone()));
                 }
                 panel = panel.child(
                     row()
@@ -474,7 +410,7 @@ impl Workbench {
                         .flex_shrink_0()
                         .text_size(px(12.))
                         .text_color(rgb(self.ui().text_muted))
-                        .child(div().flex_1().min_w_0().truncate().child(text))
+                        .child(trail)
                         .when(project::is_typ(path) && path != p.main(), |row| {
                             let entry = tab.path.clone();
                             row.child(
@@ -545,8 +481,6 @@ impl Workbench {
             .size_full()
             .overflow_hidden()
             .rounded(px(POPOVER_RADIUS))
-            .border_1()
-            .border_color(rgb(self.ui().border_subtle))
             .bg(rgb(self.ui().bg_canvas));
         #[cfg(feature = "desktop")]
         if let Some(view) = &self.canvas {
@@ -564,7 +498,7 @@ impl Workbench {
             .relative()
             .flex_1()
             .size_full()
-            .py(px(gap))
+            .py(px(typeditor_theme::tokens::FRAME_INSET_Y))
             .overflow_hidden();
         if self.layout == LayoutPreset::Review {
             return panes.px(px(gap)).child(self.preview_pane());
@@ -676,10 +610,10 @@ impl Workbench {
         let split = self.layout == LayoutPreset::Split;
         let layout = WorkspaceLayout::new(self.layout, placement);
         let drawer = self.drawer.open && self.layout != LayoutPreset::Write;
-        let h = self
-            .drawer
-            .height
-            .min((height - 60.) * METRICS.drawer_max_fraction);
+        let h = self.drawer.height.min(
+            (height - METRICS.title_bar_height - METRICS.status_bar_height)
+                * METRICS.drawer_max_fraction,
+        );
         let center = col()
             .flex_1()
             .min_w_0()
@@ -700,7 +634,8 @@ impl Workbench {
                         "drawer-resize",
                         Axis::Y,
                         120.,
-                        (height - 60.) * METRICS.drawer_max_fraction,
+                        (height - METRICS.title_bar_height - METRICS.status_bar_height)
+                            * METRICS.drawer_max_fraction,
                     )
                     .reversed()
                     .handle(h, cx, |s, value| s.drawer.height = value)
@@ -734,6 +669,7 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        self.window_active = w.is_window_active();
         self.schedule_activity(w, cx);
         let size = w.viewport_size();
         self.scale_factor = w.scale_factor();
@@ -743,7 +679,13 @@ impl Render for Workbench {
             .settings
             .assistant_width
             .min(width - METRICS.activity_rail_width);
-        let workspace_width = width - if dock_assistant { assistant_width } else { 0. };
+        let workspace_width = width
+            - if self.layout == LayoutPreset::Split {
+                METRICS.activity_rail_width
+            } else {
+                0.
+            }
+            - if dock_assistant { assistant_width } else { 0. };
         let ui = self.ui();
         if self.fit != workspace_width {
             self.fit = workspace_width;
@@ -795,6 +737,9 @@ impl Render for Workbench {
                     .child(self.workspace(workspace_width, height, cx))
                     .when(dock_assistant, |d| {
                         d.child(self.assistant(assistant_width, cx))
+                    })
+                    .when(self.layout == LayoutPreset::Split, |d| {
+                        d.child(self.right_rail(cx))
                     }),
             );
             if self.layout != LayoutPreset::Write {
@@ -804,10 +749,38 @@ impl Render for Workbench {
                 root = root.child(self.performance(cx))
             }
         } else {
-            root = if self.active_media().is_some() {
+            root = if let Some(folder) = &self.folder {
+                let pinned = self.sidebar.read(cx).model().placement().pinned;
+                let visible = self.sidebar.read(cx).model().placement().visible;
+                let dir = folder.root.clone();
+                root.child(
+                    hbox().flex_1().child(self.rail(cx)).child(
+                        hbox()
+                            .relative()
+                            .flex_1()
+                            .when(visible && pinned, |d| d.child(self.sidebar.clone()))
+                            .child(if self.active_media().is_some() {
+                                self.source(cx)
+                            } else {
+                                col()
+                                    .flex_1()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(self.action(
+                                        "create-in-folder",
+                                        self.t(K::NewTypstProject),
+                                        false,
+                                        cx,
+                                        move |s, w, cx| s.show(Modal::Create(dir.clone()), w, cx),
+                                    ))
+                            })
+                            .when(visible && !pinned, |d| d.child(self.sidebar.clone())),
+                    ),
+                )
+            } else if self.active_media().is_some() {
                 root.child(col().flex_1().p(px(WORKSPACE_GAP)).child(self.source(cx)))
             } else {
-                root.child(self.welcome(cx))
+                root.child(self.welcome(width, cx))
             }
         }
         if self.assistant_open && (!dock_assistant || self.project.is_none()) {
@@ -815,8 +788,8 @@ impl Render for Workbench {
                 div()
                     .absolute()
                     .right_0()
-                    .top(px(36.))
-                    .bottom(px(24.))
+                    .top(px(METRICS.title_bar_height))
+                    .bottom(px(METRICS.status_bar_height))
                     .child(self.assistant(assistant_width, cx)),
             );
         }
@@ -848,11 +821,12 @@ impl Render for Workbench {
                     .bg(rgb(ui.bg_elevated))
                     .child(self.t(*key))
                     .child(
-                        self.action("dismiss-notice", "×", false, cx, |s, _, cx| {
+                        self.action("dismiss-notice", "", false, cx, |s, _, cx| {
                             s.notice = None;
                             cx.notify()
                         })
-                        .rounded(px(ROW_RADIUS)),
+                        .rounded(px(ROW_RADIUS))
+                        .child(icon("x", 14., ui.text_secondary)),
                     ),
             )
         }
@@ -872,19 +846,19 @@ mod tests {
         let docked = layout(&sidebar);
         assert_eq!(
             (docked.dock, docked.offset, docked.overlay),
-            (240., 284., false)
+            (240., 280., false)
         );
         sidebar.resize(336.);
-        assert_eq!(layout(&sidebar).offset, 380.);
+        assert_eq!(layout(&sidebar).offset, 376.);
         sidebar.toggle();
-        assert_eq!(layout(&sidebar).offset, 44.);
+        assert_eq!(layout(&sidebar).offset, 40.);
         assert!(!layout(&sidebar).overlay);
         sidebar.toggle();
         sidebar.set_pinned(false);
         let overlay = layout(&sidebar);
         assert_eq!(
             (overlay.dock, overlay.offset, overlay.overlay),
-            (0., 44., true)
+            (0., 40., true)
         );
         for mode in [LayoutPreset::Review, LayoutPreset::Write] {
             let layout = WorkspaceLayout::new(mode, sidebar.placement());
@@ -895,11 +869,11 @@ mod tests {
         }
         sidebar.set_pinned(true);
         sidebar.fit(160.);
-        assert_eq!(layout(&sidebar).offset, 44.);
+        assert_eq!(layout(&sidebar).offset, 40.);
         sidebar.toggle();
         assert!(layout(&sidebar).overlay);
         sidebar.fit(400.);
-        assert_eq!(layout(&sidebar).offset, 380.);
+        assert_eq!(layout(&sidebar).offset, 376.);
         assert!(!layout(&sidebar).overlay);
     }
 }

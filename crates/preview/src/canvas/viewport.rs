@@ -312,12 +312,11 @@ impl PreviewCanvas {
         previous: Option<Drawn>,
     ) {
         let shadow = BoxShadow::new(px(0.), px(2.), rgba(0x00000024).into()).blur_radius(px(8.));
-        window.paint_drop_shadows(bounds, Default::default(), &[shadow]);
+        window.paint_drop_shadows(bounds, px(2.).into(), &[shadow]);
         let dark = self.paper == PaperColorMode::DarkPaper;
-        window.paint_quad(fill(
-            bounds,
-            rgb(if dark { 0x1f1f1f } else { self.ui.bg_paper }),
-        ));
+        window.paint_quad(
+            fill(bounds, rgb(if dark { 0x1f1f1f } else { self.ui.bg_paper })).corner_radii(px(2.)),
+        );
         let current = self.engine.lookup(page, bucket, false).map(|hit| Drawn {
             key: hit.key,
             id,
@@ -366,7 +365,8 @@ impl PreviewCanvas {
             self.images.stale = true;
             window.paint_quad(fill(bounds, rgba(0x0000000f)));
         }
-        window.paint_quad(outline(bounds, rgba(0x00000017), Default::default()));
+        window
+            .paint_quad(outline(bounds, rgba(0x00000017), Default::default()).corner_radii(px(2.)));
     }
 
     fn schedule_overlays(&mut self, now: u64, cx: &mut Context<Self>) {

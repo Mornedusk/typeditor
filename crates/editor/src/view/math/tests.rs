@@ -48,6 +48,18 @@ fn only_fresh_typst_invocations_advance_maintenance() {
 }
 
 #[test]
+fn equations_inside_template_arguments_and_collections_keep_real_outlines() {
+    let mut compiler = Compiler::default();
+    for text in [
+        "#show: tpl.with(abstract: [Results: $E -> H -> W_1$])",
+        "#let data = ((\"abstract\": [Results: $E -> H -> W_1$]),)",
+        "#set page(header: [Results: $E -> H -> W_1$])",
+    ] {
+        let list = standalone(&mut compiler, text, "$E -> H -> W_1$").expect(text);
+        assert!(list.advance > 0. && list.ascent > 0. && list.images().next().is_none());
+    }
+}
+#[test]
 fn inline_probes_display_and_real_outlines() {
     let mut compiler = Compiler::default();
     for eq in [

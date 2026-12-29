@@ -205,6 +205,11 @@ impl EditorView {
         };
         self.dirty
             .merge(range.start, self.committed.len() - range.end);
+        if !self.review.0.is_empty() {
+            self.chrome.action_hover = None;
+            self.review.edit(range.clone(), inserted.len());
+            self.projection.invalidate();
+        }
         self.projection.edit(&self.committed, range.clone(), &next);
         self.folded.retain_mut(|r| {
             if r.end < range.start {

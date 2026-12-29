@@ -2,6 +2,33 @@ use super::*;
 use typeditor_sidebar::panels::PackagePaths;
 
 impl AppSettings {
+    fn editor_features(
+        &self,
+        bytes: usize,
+    ) -> (
+        bool,
+        typeditor_editor::view::InlayHintsConfig,
+        typeditor_editor::view::ConcealmentConfig,
+    ) {
+        use typeditor_editor::view::{ConcealmentConfig, InlayHintsConfig, MathConcealMode};
+        let rich = bytes <= media::LARGE_TEXT_OPTIMIZE_BYTES;
+        let hints = InlayHintsConfig {
+            enabled: rich && self.inlay,
+            parameter_names: rich && self.parameters,
+            inferred_types: rich && self.inferred,
+        };
+        let conceal = if rich {
+            self.concealment()
+        } else {
+            ConcealmentConfig {
+                math_mode: MathConcealMode::Off,
+                refs_and_citations: false,
+                footnotes: false,
+                image_hover: false,
+            }
+        };
+        (rich && self.minimap_enabled, hints, conceal)
+    }
     pub(super) fn concealment(&self) -> typeditor_editor::view::ConcealmentConfig {
         use typeditor_editor::view::{ConcealmentConfig, MathConcealMode};
         ConcealmentConfig {
@@ -78,8 +105,10 @@ impl Workbench {
             cx,
         );
         v.set_soft_wrap(self.settings.soft_wrap, w, cx);
-        v.set_minimap_enabled(self.settings.minimap_enabled, cx);
-        v.set_concealment_config(self.settings.concealment(), cx);
+        let (mini, hints, conceal) = self.settings.editor_features(v.snapshot().len());
+        v.set_minimap_enabled(mini, cx);
+        v.set_inlay_hints(hints, cx);
+        v.set_concealment_config(conceal, cx);
         v.set_translator(Arc::new(self.tr.clone()), cx);
         v.set_format_on_save(self.settings.format, cx);
         v.set_reduce_motion(self.settings.reduce)
@@ -88,6 +117,9 @@ impl Workbench {
         cx.set_reduce_motion(self.settings.reduce);
         self.theme = self.settings.theme();
         self.tr = self.settings.bundle();
+        let hint = self.t(K::SearchProjects);
+        self.welcome_search
+            .update(cx, |i, cx| i.set_placeholder(hint, w, cx));
         self.install_menus(cx);
         typeditor_theme::sync_gpui_theme!(cx, &self.theme, &self.tr);
         self.sidebar
@@ -119,7 +151,7 @@ impl Workbench {
 
     /// Compare the affected preferences to avoid restyling every open editor
     /// on unrelated changes, or resetting manual zoom and scroll positions.
-    pub(super) fn change_settings(
+    pub(in crate::shell) fn change_settings(
         &mut self,
         w: &mut Window,
         cx: &mut Cx,
@@ -153,7 +185,8 @@ impl Workbench {
             || old.ligatures != cfg.ligatures
             || old.soft_wrap != cfg.soft_wrap
             || old.minimap_enabled != cfg.minimap_enabled
-            || old.tab_width != cfg.tab_width;
+            || old.tab_width != cfg.tab_width
+            || old.editor_features(0) != cfg.editor_features(0);
         let zoom_changed = old.default_zoom != cfg.default_zoom;
         let reschedule =
             old.compile_mode != cfg.compile_mode && cfg.compile_mode == CompileMode::Live;
@@ -190,12 +223,18 @@ impl Workbench {
             for tab in &self.tabs {
                 tab.view.update(cx, |v, cx| self.style_editor(v, w, cx))
             }
-        } else if old.concealment() != cfg.concealment() {
-            let config = cfg.concealment();
-            for tab in &self.tabs {
-                tab.view
-                    .update(cx, |v, cx| v.set_concealment_config(config, cx));
-            }
+        }
+        if old.spread != self.settings.spread {
+            self.preview(
+                PreviewCommand::SetMode(
+                    if self.settings.spread || self.layout == LayoutPreset::Review {
+                        PreviewViewMode::TwoPageSpread
+                    } else {
+                        PreviewViewMode::SingleContinuous
+                    },
+                ),
+                cx,
+            )
         }
         if zoom_changed {
             self.preview(self.settings.zoom(), cx)
@@ -244,4 +283,16 @@ impl Workbench {
             },
         )
     }
+}
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn large_text_disables_expensive_features_per_document() {
+    let c = AppSettings::default();
+    let (m, h, v) = c.editor_features(media::LARGE_TEXT_OPTIMIZE_BYTES + 1);
+    assert!(!m && !h.enabled && !v.refs_and_citations && !v.image_hover && !v.footnotes);
+    assert!(
+        c.editor_features(media::LARGE_TEXT_OPTIMIZE_BYTES)
+            .1
+            .enabled
+    );
 }

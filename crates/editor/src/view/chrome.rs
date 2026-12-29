@@ -6,7 +6,7 @@ use gpui::{
     size,
 };
 
-const TRACK: f32 = 12.;
+const TRACK: f32 = 10.;
 const MAP: f32 = 64.;
 const MAX_LINES: usize = 512;
 
@@ -57,6 +57,7 @@ impl Miniature {
 #[derive(Default)]
 pub(super) struct Chrome {
     pub menu: Option<Point<Pixels>>,
+    pub action_hover: Option<(u64, bool)>,
     disabled: bool,
     hover: bool,
     drag: Option<(bool, f32)>,
@@ -69,6 +70,7 @@ pub(super) struct Chrome {
 impl Chrome {
     pub fn dismiss(&mut self) {
         self.menu = None;
+        self.action_hover = None;
         self.drag = None;
         self.hover = false;
     }
@@ -130,7 +132,7 @@ impl Slider {
         let track = height.max(0.);
         let viewport = f64::from(track);
         let total = total.max(viewport).max(1.);
-        let height = ((viewport * viewport / total) as f32).max(28.).min(track);
+        let height = ((viewport * viewport / total) as f32).max(32.).min(track);
         let travel = track - height;
         let progress = (scroll / (total - viewport).max(f64::EPSILON)).clamp(0., 1.);
         Self {
@@ -147,15 +149,16 @@ impl Slider {
     }
 }
 
-const MENU: [TextKey; 8] = [
-    TextKey::JumpToPreview,
-    TextKey::Cut,
-    TextKey::Copy,
-    TextKey::Paste,
-    TextKey::SelectAll,
-    TextKey::FormatDocument,
-    TextKey::ToggleInlineMath,
-    TextKey::ToggleMinimap,
+const MENU: [(TextKey, &str); 9] = [
+    (TextKey::JumpToPreview, "icons/jump-preview.svg"),
+    (TextKey::Cut, "icons/cut.svg"),
+    (TextKey::Copy, "icons/copy.svg"),
+    (TextKey::Paste, "icons/paste.svg"),
+    (TextKey::SelectAll, "icons/select-all.svg"),
+    (TextKey::FormatDocument, "icons/format.svg"),
+    (TextKey::ToggleInlineMath, "icons/inline-math.svg"),
+    (TextKey::ToggleInlayHints, "icons/inlay-hints.svg"),
+    (TextKey::ToggleMinimap, "icons/minimap.svg"),
 ];
 
 impl EditorView {
@@ -191,7 +194,7 @@ impl EditorView {
             let left = x - px(MAP);
             window.paint_quad(fill(
                 rect(left, 0., MAP, f32::from(b.size.height)),
-                rgb(ui.bg_sidebar),
+                rgb(ui.bg_editor),
             ));
             if let Some((_, map)) = &self.chrome.cached {
                 let step = f32::from(b.size.height) / self.chrome.lines.len().max(1) as f32;
@@ -233,9 +236,9 @@ impl EditorView {
             window.paint_quad(
                 fill(
                     rect(x + px(2.), slider.top, TRACK - 4., slider.height),
-                    color.opacity(if strong { 0.9 } else { 0.5 }),
+                    color.opacity(if strong { 1. } else { 0.85 }),
                 )
-                .corner_radii(px(4.)),
+                .corner_radii(px(6.)),
             );
         }
         for &(fraction, severity) in &self.diagnostics.ticks {
@@ -283,7 +286,8 @@ impl EditorView {
         }
     }
     pub(super) fn leave_rail(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.chrome.hover) {
+        let action = self.chrome.action_hover.take();
+        if std::mem::take(&mut self.chrome.hover) || action.is_some() {
             cx.notify();
         }
     }
@@ -360,6 +364,11 @@ impl EditorView {
                 };
                 self.set_concealment_config(config, cx);
             }
+            TextKey::ToggleInlayHints => {
+                let mut config = self.inlay_hints_config();
+                config.enabled = !config.enabled;
+                self.set_inlay_hints(config, cx);
+            }
             TextKey::ToggleMinimap => self.set_minimap_enabled(self.chrome.disabled, cx),
             _ => return,
         }
@@ -370,8 +379,8 @@ impl EditorView {
         let bounds = self.ide.bounds?;
         let ui = self.palette.ui;
         let width = px(212.).min(bounds.size.width);
-        let row = px(28.).min(((bounds.size.height - px(10.)) / MENU.len() as f32).max(px(1.)));
-        let height = row * MENU.len() as f32 + px(10.);
+        let row = px(24.).min(((bounds.size.height - px(35.)) / MENU.len() as f32).max(px(1.)));
+        let height = row * MENU.len() as f32 + px(35.);
         let mut menu = div()
             .absolute()
             .w(width)
@@ -379,8 +388,8 @@ impl EditorView {
             .top(pos.y.min(bounds.size.height - height).max(px(0.)))
             .flex()
             .flex_col()
-            .p(px(4.))
-            .rounded(px(8.))
+            .p(px(6.))
+            .rounded(px(10.))
             .shadow_md()
             .border_1()
             .border_color(rgb(ui.border_strong))
@@ -393,7 +402,10 @@ impl EditorView {
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(|_, _, cx| cx.stop_propagation());
-        for (index, key) in MENU.into_iter().enumerate() {
+        for (index, (key, path)) in MENU.into_iter().enumerate() {
+            if matches!(index, 1 | 5 | 6) {
+                menu = menu.child(div().h(px(1.)).my(px(3.)).bg(rgb(ui.border_subtle)));
+            }
             menu = menu.child(
                 div()
                     .id(("editor-action", index))
@@ -412,6 +424,13 @@ impl EditorView {
                             this.menu_action(key, w, cx);
                         }),
                     )
+                    .gap(px(8.))
+                    .child(
+                        gpui::svg()
+                            .path(path)
+                            .size(px(16.))
+                            .text_color(rgb(ui.text_secondary)),
+                    )
                     .child(self.strings.text(key).to_owned()),
             );
         }
@@ -425,7 +444,7 @@ mod tests {
     #[test]
     fn proportional_track_and_deep_scrub_round_trip() {
         let slider = Slider::new(800., 1_000_000., 2_000_800.);
-        assert_eq!(slider.height, 28.);
+        assert_eq!(slider.height, 32.);
         assert_eq!(slider.position(slider.top + 8., 8.), 0.5);
         assert_eq!(slider.position(-5., 1.), 0.);
         assert_eq!(slider.position(814., 1.), 1.);

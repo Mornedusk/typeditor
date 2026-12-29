@@ -1,6 +1,6 @@
 mod resolve;
 use super::*;
-pub(super) use resolve::{Plan, Start, explicit, is_typ, resolve, scan};
+pub(super) use resolve::{Plan, Start, explicit, is_typ, resolve};
 use std::{
     fs,
     io::{self, Write},
@@ -91,11 +91,11 @@ pub(super) struct Project {
     pub rescan: bool,
     pub vfs: Vfs,
     pub compiler: Arc<Compiler>,
-    pub files: Arc<[PathBuf]>,
+    pub tree: explorer::Explorer,
     pub wanted: BuildId,
     pub latest: Option<Arc<BuildPublication>>,
     pub success_time: Option<(BuildId, u64)>,
-    pub dependencies: Vec<PathBuf>,
+    pub dependencies: explorer::Dependencies,
     pub missing: bool,
     pub deferred: bool,
     _watch: WatchGuard,
@@ -146,10 +146,12 @@ impl Project {
         }
         let doc = Opened::read(&vfs, &vfs.config().main)?;
         let signals = Signals::new(&compiler, &vfs)?;
-        let files = match inventory {
-            Some(snapshot) if snapshot.is_current(&vfs.config().root) => snapshot.files,
-            _ => scan(&vfs.config().root)?,
-        };
+        let tree = match inventory {
+            Some(snapshot) if snapshot.is_current(&vfs.config().root) => snapshot,
+            _ => explorer::Explorer::open(&vfs.config().root, Some(&vfs))?,
+        }
+        .for_project(&vfs.config().main);
+        let dependencies = vec![(vfs.config().root.join(&vfs.config().main), "")].into();
         let wanted = vfs.build_id();
         let deferred = !settings.should_compile(BuildTrigger::Initial);
         if !deferred {
@@ -162,11 +164,11 @@ impl Project {
                 signals,
                 scanning: false,
                 rescan: false,
-                files,
+                tree,
                 wanted,
                 latest: None,
                 success_time: None,
-                dependencies: vec![],
+                dependencies,
                 missing: false,
                 deferred,
                 _watch: watch,

@@ -1,5 +1,7 @@
 mod catalog;
+mod harnesses;
 mod runtime;
+use harnesses::AgentSettings;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -50,6 +52,10 @@ enum EditField {
     Primary,
     Fallback,
     AgentCommand,
+    AgentName,
+    AgentWorkDir,
+    AgentModel,
+    AgentArgs,
     Delay,
 }
 
@@ -91,50 +97,6 @@ enum Standard {
     A3b,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Backend {
-    #[default]
-    Codex,
-    Agy,
-    Dsh,
-    OpenCode,
-    ClaudeCode,
-    CustomAcp,
-}
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Effort {
-    Low,
-    #[default]
-    Medium,
-    High,
-    XHigh,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct AgentSettings {
-    backend: Backend,
-    reasoning_effort: Effort,
-    fast: bool,
-    implicit_selection: bool,
-    command: String,
-    context_kib: usize,
-}
-impl Default for AgentSettings {
-    fn default() -> Self {
-        Self {
-            backend: Backend::default(),
-            reasoning_effort: Effort::default(),
-            fast: false,
-            implicit_selection: true,
-            command: String::new(),
-            context_kib: 32,
-        }
-    }
-}
-
 /// User preferences only. Runtime state (including the open category and the
 /// parsed translation tables) is never part of the persisted settings file.
 #[derive(Clone, Serialize, Deserialize)]
@@ -156,7 +118,11 @@ pub(super) struct AppSettings {
     line_height: f32,
     ligatures: bool,
     soft_wrap: bool,
+    pub spread: bool,
     minimap_enabled: bool,
+    inlay: bool,
+    parameters: bool,
+    inferred: bool,
     inline_math_mode: InlineMathMode,
     inline_refs_citations: bool,
     inline_footnotes: bool,
@@ -218,7 +184,11 @@ impl Default for AppSettings {
             line_height: 1.57,
             ligatures: false,
             soft_wrap: true,
+            spread: false,
             minimap_enabled: true,
+            inlay: true,
+            parameters: true,
+            inferred: true,
             inline_math_mode: InlineMathMode::All,
             inline_refs_citations: true,
             inline_footnotes: true,
@@ -286,9 +256,7 @@ impl AppSettings {
         if ![16, 32, 64, 128].contains(&self.agent.context_kib) {
             self.agent.context_kib = 32
         }
-        if self.agent.command.len() > 4096 || self.agent.command.chars().any(char::is_control) {
-            self.agent.command.clear();
-        }
+        self.agent.normalize();
         if ![192, 256, 384].contains(&self.budget) {
             self.budget = 256
         }

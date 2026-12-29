@@ -8,6 +8,8 @@ mod index;
 mod outline;
 mod packages;
 mod queue;
+mod tree;
+pub use tree::{FileScope, TreeData};
 mod view;
 
 use crate::contracts::{AppIntent, PanelState, RowId, SidebarTab};
@@ -187,7 +189,7 @@ impl SidebarModel {
     pub fn set_target(&mut self, mode: Option<InsertionMode>) {
         self.mode = mode;
     }
-    fn file_project(&mut self, root: &Path, main: &Path) {
+    fn file_root(&mut self, root: &Path) {
         if self.root.as_deref() != Some(root) {
             let list = self.list_mut(SidebarTab::Files);
             let old = std::mem::take(list);
@@ -196,6 +198,9 @@ impl SidebarModel {
             self.root = Some(root.to_owned());
             self.main = None;
         }
+    }
+    fn file_project(&mut self, root: &Path, main: &Path) {
+        self.file_root(root);
         self.set_main(Some(root.join(main)));
     }
     pub fn collapse_files(&mut self) {

@@ -209,6 +209,8 @@ pub(super) struct Shaper<'a> {
     pub text: &'a Rope,
     pub viewport: Bounds<Pixels>,
     pub step: f32,
+    review: Option<&'a super::super::diff::Review>,
+    dark: bool,
     window: &'a Window,
     font: Font,
     size: f32,
@@ -236,7 +238,10 @@ impl<'a> Shaper<'a> {
         let advance = |ch| f32::from(system.layout_width(id, px(size_px), ch));
         let digit = ('0'..='9').map(advance).fold(1., f32::max);
         let digits = (text.lines_len().max(1).ilog10() + 1).max(3);
-        let gutter = px(30. + digit * digits as f32);
+        let review = (!view.composing && !view.review.0.is_empty()).then_some(&view.review);
+        let gutter = px(
+            (41. + (digit * digits as f32).max(16.)).max(if review.is_some() { 80. } else { 52. }),
+        );
         let width = (bounds.size.width - gutter).max(px(1.));
         let viewport = Bounds::new(
             point(bounds.left() + gutter, bounds.top()),
@@ -245,6 +250,8 @@ impl<'a> Shaper<'a> {
         Self {
             text,
             viewport,
+            review,
+            dark: view.palette.dark,
             step: view.palette.metrics.editor_line_height.max(1.),
             window,
             font,
@@ -268,7 +275,9 @@ impl<'a> Shaper<'a> {
         let end = self.text.line_start_offset(lines.end);
         let a = self.spans.partition_point(|s| s.range_utf8.end <= start);
         let b = self.spans.partition_point(|s| s.range_utf8.start < end);
-        let i = self.items.partition_point(|s| s.source.end <= start);
+        let i = self.items.partition_point(|s| {
+            s.source.end < start || s.source.end == start && !s.source.is_empty()
+        });
         let j = self.items.partition_point(|s| s.source.start < end);
         (&self.spans[a..b.max(a)], &self.items[i..j.max(i)])
     }
@@ -351,6 +360,16 @@ impl<'a> Shaper<'a> {
         if let Some(row) = layout.rows.last_mut() {
             row.end_of_line = true;
         }
+        if let Some(review) = self.review {
+            let next = self.text.line_start_offset(lines.end);
+            for h in review.touching(start..next) {
+                let range = &h.replace_utf8;
+                let last = range.end.saturating_sub(usize::from(!range.is_empty()));
+                if last >= start && (last < next || lines.end == self.text.lines_len()) {
+                    layout.proposal(h, end);
+                }
+            }
+        }
         let metrics = Metrics {
             bytes: self.text.line_start_offset(lines.end) - start,
             lines: lines.len(),
@@ -396,6 +415,7 @@ impl Builder<'_> {
         }
         let (height, baseline) = geometry(self.ascent, self.descent, self.shape.step);
         self.rows.push(Row {
+            kind: super::RowKind::Source,
             source: self.start..end,
             pieces: std::mem::take(&mut self.pieces),
             lines: self.first_line..self.line + 1,
@@ -405,6 +425,7 @@ impl Builder<'_> {
             width: self.pen,
             end_of_line: false,
             labels: Default::default(),
+            sign: Default::default(),
             diagnostic: Default::default(),
         });
         self.start = end;
@@ -434,10 +455,56 @@ impl Builder<'_> {
         }
     }
 
+    fn proposal(&mut self, h: &super::super::InlineDiffHunk, anchor: usize) {
+        // Reuse grapheme wrapping but keep virtual lines outside the caret index.
+        let first = self.rows.len();
+        for line in h.inserted.lines() {
+            self.fragment(line, self.shape.text.len());
+            self.finish();
+        }
+        for row in &mut self.rows[first..] {
+            row.kind = super::RowKind::Inserted;
+            row.source = anchor..anchor;
+            for piece in &mut row.pieces {
+                piece.source = anchor..anchor;
+            }
+        }
+        self.start = anchor;
+        self.rows.push(Row {
+            kind: super::RowKind::Actions(h.id),
+            source: anchor..anchor,
+            lines: self.line..self.line + 1,
+            pieces: vec![],
+            top: self.height,
+            height: 28.,
+            baseline: 18.,
+            width: 0.,
+            end_of_line: false,
+            labels: Default::default(),
+            sign: Default::default(),
+            diagnostic: Default::default(),
+        });
+        self.height += 28.;
+    }
+
     fn atom(&mut self, item: &Replacement) {
         let range = item.source.clone();
         let mut display = false;
-        if let Some(AtomVisual::Math(list)) = &item.visual {
+        if let Some(AtomVisual::Hint(label)) = &item.visual {
+            let mut run = self.shape.window.text_style().to_run(label.len());
+            run.color = rgb(if self.shape.dark { 0xa2a5aa } else { 0x696b71 }).into();
+            let line = self.shape.window.text_system().shape_line(
+                label.clone(),
+                px((self.shape.size - 1.).max(10.)),
+                &[run],
+                None,
+            );
+            let width = f32::from(line.width) + 12.;
+            self.fit(width);
+            let a = f32::from(line.ascent) + 1.;
+            let d = f32::from(line.descent) + 1.;
+            self.push(range, Ink::Hint(Box::new(line)), width, a, d);
+        } else if let Some(AtomVisual::Math(list)) = &item.visual {
             display = list.display;
             if display {
                 if !self.pieces.is_empty() {
@@ -474,7 +541,7 @@ impl Builder<'_> {
                 .window
                 .text_system()
                 .shape_line(label, px(size), &[run], None);
-            let width = f32::from(line.width) + 8.;
+            let width = f32::from(line.width) + 12.;
             self.fit(width);
             let (a, d) = (
                 f32::from(line.ascent) + lift + 1.,

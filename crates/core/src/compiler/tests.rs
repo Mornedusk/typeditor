@@ -820,6 +820,9 @@ fn independent_ui_leases_retire_on_maintenance_after_switch_and_shutdown() {
     let diagnostics = first.diagnostics.clone();
     let tree = c.diagnostics(build(1)).unwrap();
     let search = c.search_index(build(1)).unwrap();
+    let graph = c.dependency_graph(build(1)).unwrap();
+    let nodes = graph.nodes.clone();
+    let edges = graph.edges.clone();
     let world = c.ide_lease(build(1)).unwrap().world;
     let publication = Arc::downgrade(&first);
     let preview = Arc::downgrade(&snapshot);
@@ -853,6 +856,9 @@ fn independent_ui_leases_retire_on_maintenance_after_switch_and_shutdown() {
     release!(
         tree,
         search,
+        graph,
+        nodes,
+        edges,
         doc,
         pages,
         sources,
@@ -865,6 +871,9 @@ fn independent_ui_leases_retire_on_maintenance_after_switch_and_shutdown() {
     for n in [
         tree.strong_count(),
         search.strong_count(),
+        graph.strong_count(),
+        nodes.strong_count(),
+        edges.strong_count(),
         doc.strong_count(),
         pages.strong_count(),
         sources.strong_count(),
@@ -891,12 +900,19 @@ fn repeated_failures_share_one_success_without_pinning_failed_publications() {
     let first = publish(&c, &rx, build(1));
     let old = Arc::downgrade(first.last_success.as_ref().unwrap());
     let world = Arc::downgrade(&c.ide_lease(build(1)).unwrap().world);
+    let graph = c.latest_dependency_graph().unwrap();
     drop(first);
     provider.text.lock().0 = "#unknown_variable".into();
     let mut failures = Vec::new();
     for n in 2..=21 {
         let failure = publish(&c, &rx, build(n));
         assert_eq!(failure.outcome, CompileOutcome::Failure);
+        assert!(Arc::ptr_eq(&graph, &c.latest_dependency_graph().unwrap()));
+        assert_eq!(c.dependency_graph(build(n)).unwrap().build_id, build(n));
+        assert!(matches!(
+            c.dependency_graph(build(1)),
+            Err(ServiceError::Stale)
+        ));
         assert!(Arc::ptr_eq(
             failure.last_success.as_ref().unwrap(),
             &old.upgrade().unwrap()

@@ -222,6 +222,15 @@ impl EditorView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                let action = this.review_action(e.position);
+                if this.chrome.action_hover != action {
+                    this.chrome.action_hover = action;
+                    cx.notify();
+                }
+                if action.is_some() && !this.dragging {
+                    this.leave_hover(cx);
+                    return;
+                }
                 if !this.dragging && this.rail_move(e.position, cx) {
                     return;
                 }
@@ -236,6 +245,7 @@ impl EditorView {
             }))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
                 this.chrome.menu = None;
+                this.chrome.action_hover = None;
                 let d = e
                     .delta
                     .pixel_delta(px(this.palette.metrics.editor_line_height));
@@ -246,6 +256,15 @@ impl EditorView {
             }))
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, accept)) = self.review_action(e.position) {
+            if accept {
+                self.accept_diff_hunk(id, w, cx);
+            } else {
+                self.reject_diff_hunk(id, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.rail_down(e.position, cx) {
             cx.stop_propagation();
             return;
@@ -260,7 +279,8 @@ impl EditorView {
         let row = self.committed.offset_to_point(h).row;
         let gutter = self.projection.viewport.left() - e.position.x;
         if gutter > px(0.)
-            && gutter <= px(12.)
+            && gutter <= px(16.)
+            && self.review.0.is_empty()
             && let Some(folded) = self.fold_state(row)
         {
             if !folded {

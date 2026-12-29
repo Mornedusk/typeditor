@@ -132,10 +132,10 @@ fn assistant_preferences_round_trip_without_transient_ui() {
     let mut cfg = AppSettings::default();
     assert_eq!(cfg.assistant_width, 340.);
     cfg.assistant_width = 730.;
-    cfg.agent.backend = super::Backend::CustomAcp;
-    cfg.agent.reasoning_effort = super::Effort::XHigh;
+    cfg.agent.active = "custom".into();
+    cfg.agent.current_mut().effort = typeditor_ai::ThinkingEffort::XHigh;
     cfg.agent.context_kib = 128;
-    cfg.agent.fast = true;
+    cfg.agent.current_mut().fast_mode = true;
     cfg.agent.implicit_selection = false;
     cfg.editing = EditField::AgentCommand;
     assert!(cfg.accept("C:/Program Files/tools/agent.exe"));
@@ -144,11 +144,14 @@ fn assistant_preferences_round_trip_without_transient_ui() {
     assert_eq!(json["assistant_width"], 620.);
     assert!(json.get("system_fonts").is_none());
     let mut restored: AppSettings = serde_json::from_value(json).unwrap();
-    assert!(restored.agent.backend == super::Backend::CustomAcp);
-    assert!(restored.agent.reasoning_effort == super::Effort::XHigh);
-    assert!(restored.agent.fast && !restored.agent.implicit_selection);
+    assert!(restored.agent.active == "custom");
+    assert!(restored.agent.current().effort == typeditor_ai::ThinkingEffort::XHigh);
+    assert!(restored.agent.current().fast_mode && !restored.agent.implicit_selection);
     assert_eq!(restored.agent.context_kib, 128);
-    assert_eq!(restored.agent.command, "C:/Program Files/tools/agent.exe");
+    assert_eq!(
+        restored.agent.field_value(EditField::AgentCommand),
+        "C:/Program Files/tools/agent.exe"
+    );
     restored.agent.context_kib = 1024;
     restored.assistant_width = 42.;
     restored.normalize();

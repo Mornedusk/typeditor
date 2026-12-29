@@ -79,7 +79,7 @@ struct Sample {
 pub(super) struct Drawer {
     pub open: bool,
     pub height: f32,
-    tab: K,
+    pub(super) tab: K,
     filter: Option<Severity>,
     build: Option<BuildId>,
     problems: Problems,
@@ -409,9 +409,9 @@ impl Workbench {
                 if matches!(visible, ProblemRow::Group(_)) {
                     let (errors, warnings) = problems.counts.get(&path)?;
                     let state = if problems.collapsed.contains(&path) {
-                        "›"
+                        "chevron-right"
                     } else {
-                        "⌄"
+                        "chevron-down"
                     };
                     let label = path.as_ref().map_or_else(
                         || self.t(K::Project),
@@ -426,7 +426,13 @@ impl Workbench {
                     );
                     return Some(
                         base.font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{state}  {label}   × {errors}   △ {warnings}"))
+                            .gap_1()
+                            .child(chrome::icon(state, 16., ui.text_secondary))
+                            .child(div().truncate().child(label))
+                            .child(chrome::icon("error", 16., ui.diagnostic_error))
+                            .child(errors.to_string())
+                            .child(chrome::icon("warning", 16., ui.diagnostic_warning))
+                            .child(warnings.to_string())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 let p = &mut s.drawer.problems;
                                 if !p.collapsed.remove(&path) {
@@ -450,17 +456,17 @@ impl Workbench {
                         )
                     }
                     _ => {
-                        let (sym, color) = match item.severity {
-                            Severity::Error => ("×", ui.diagnostic_error),
-                            Severity::Warning => ("△", ui.diagnostic_warning),
-                            Severity::Info => ("·", ui.diagnostic_info),
+                        let color = match item.severity {
+                            Severity::Error => ui.diagnostic_error,
+                            Severity::Warning => ui.diagnostic_warning,
+                            Severity::Info => ui.diagnostic_info,
                         };
                         let pos = item
                             .line
                             .zip(item.col)
                             .map_or(String::new(), |(l, c)| format!("{}:{}", l + 1, c + 1));
                         (
-                            format!("{sym}   {pos}   {}", item.message),
+                            format!("{pos}   {}", item.message),
                             color,
                             path.zip(item.byte_range.as_ref().map(|r| r.start)),
                         )
@@ -469,14 +475,25 @@ impl Workbench {
                 let build = d.build;
                 Some(
                     base.text_color(rgb(color))
+                        .gap_1()
+                        .child(chrome::icon(
+                            match item.severity {
+                                Severity::Error => "error",
+                                Severity::Warning => "warning",
+                                Severity::Info => "info",
+                            },
+                            16.,
+                            color,
+                        ))
                         .child(div().flex_1().truncate().child(message.clone()))
                         .when(
                             matches!(visible, ProblemRow::Item(_))
                                 && item.severity == Severity::Error,
                             |row| {
                                 row.child(
-                                    self.action(
+                                    self.icon_action(
                                         ("fix-diagnostic", idx),
+                                        "assistant",
                                         self.settings.label(L::AskFix),
                                         false,
                                         cx,
@@ -486,13 +503,7 @@ impl Workbench {
                                             }
                                         },
                                     )
-                                    .h(px(22.))
-                                    .gap_1()
-                                    .child(chrome::icon(
-                                        "assistant",
-                                        14.,
-                                        ui.accent_fg,
-                                    )),
+                                    .h(px(22.)),
                                 )
                             },
                         )
@@ -518,7 +529,7 @@ impl Workbench {
         let d = &self.drawer;
         let n = d.count();
         let mut head = row()
-            .h(px(36.))
+            .h(px(40.))
             .flex_shrink_0()
             .px(px(2.))
             .gap_1()
@@ -536,22 +547,25 @@ impl Workbench {
             )
             .child(spacer());
         if d.tab == K::DrawerProblems {
-            for (i, (label, filter)) in [("×", Severity::Error), ("△", Severity::Warning)]
+            for (i, (label, filter)) in [("error", Severity::Error), ("warning", Severity::Warning)]
                 .into_iter()
                 .enumerate()
             {
-                head = head.child(self.action(
-                    ("filter", i),
-                    label,
-                    d.filter == Some(filter),
-                    cx,
-                    move |s, _, cx| {
-                        let d = &mut s.drawer;
-                        d.filter = (d.filter != Some(filter)).then_some(filter);
-                        d.problems.rebuild(d.filter);
-                        cx.notify()
-                    },
-                ))
+                head = head.child(
+                    self.action(
+                        ("filter", i),
+                        "",
+                        d.filter == Some(filter),
+                        cx,
+                        move |s, _, cx| {
+                            let d = &mut s.drawer;
+                            d.filter = (d.filter != Some(filter)).then_some(filter);
+                            d.problems.rebuild(d.filter);
+                            cx.notify()
+                        },
+                    )
+                    .child(chrome::icon(label, 16., self.ui().text_secondary)),
+                )
             }
         }
         if d.tab == K::DrawerBuildLog {
@@ -565,23 +579,20 @@ impl Workbench {
                 (L::CopyLog, "copy"),
                 (L::AskFix, "assistant"),
             ] {
-                actions = actions.child(
-                    self.action(
-                        ("log", key as usize),
-                        self.settings.label(key),
-                        false,
-                        cx,
-                        move |s, w, cx| {
-                            if key == L::AskFix {
-                                s.prepare_fix(None, w, cx)
-                            } else {
-                                s.share_log(key == L::ExportLog, w, cx)
-                            }
-                        },
-                    )
-                    .gap_1()
-                    .child(chrome::icon(glyph, 15., self.ui().text_secondary)),
-                );
+                actions = actions.child(self.icon_action(
+                    ("log", key as usize),
+                    glyph,
+                    self.settings.label(key),
+                    false,
+                    cx,
+                    move |s, w, cx| {
+                        if key == L::AskFix {
+                            s.prepare_fix(None, w, cx)
+                        } else {
+                            s.share_log(key == L::ExportLog, w, cx)
+                        }
+                    },
+                ));
             }
             head = head.child(actions);
             head =
@@ -605,7 +616,13 @@ impl Workbench {
             .rounded(px(POPOVER_RADIUS))
             .bg(rgb(self.ui().bg_sidebar))
             .pb(px(6.))
-            .child(head.child(self.button(K::CloseDrawer, "×", false, cx)))
+            .child(
+                head.child(
+                    self.button(K::CloseDrawer, "", false, cx)
+                        .aria_label(self.t(K::CloseDrawer))
+                        .child(chrome::icon("x", 14., self.ui().text_secondary)),
+                ),
+            )
             .when(n == 0 || stale, |v| {
                 v.child(div().p_3().child(self.t(if stale {
                     K::WaitingForBuild
@@ -651,18 +668,20 @@ impl Workbench {
                 },
                 ui.diagnostic_error,
             ),
-            Some(b) => (format!("✓ {:.0} ms", b.compile_ms), ui.diagnostic_success),
+            Some(b) => (format!("{:.0} ms", b.compile_ms), ui.diagnostic_success),
         }
     }
     pub(super) fn status(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let mut bar = row()
             .h(px(METRICS.status_bar_height))
+            .pb(px(3.))
+            .overflow_hidden()
             .flex_shrink_0()
-            .px_2()
+            .px(px(10.))
             .gap_1()
-            .text_size(px(12.))
-            .line_height(px(16.))
+            .text_size(px(13.))
+            .line_height(px(18.2))
             .text_color(rgb(ui.text_secondary));
         let Some(p) = &self.project else { return bar };
         let (caption, color) = self.compile_badge(p);
@@ -674,26 +693,47 @@ impl Workbench {
                 .rounded(px(ROW_RADIUS))
         };
         if width > 700. && self.drawer.build == Some(p.wanted) {
-            bar = bar.child(badge(
-                cx,
-                K::DrawerProblems,
-                format!(
-                    "× {}   △ {}",
-                    self.drawer.problems.errors, self.drawer.problems.warnings
-                ),
-            ))
+            bar = bar.child(
+                badge(cx, K::DrawerProblems, String::new())
+                    .gap_1()
+                    .child(chrome::icon("error", 16., ui.diagnostic_error))
+                    .child(self.drawer.problems.errors.to_string())
+                    .child(chrome::icon("warning", 16., ui.diagnostic_warning))
+                    .child(self.drawer.problems.warnings.to_string()),
+            )
         }
         bar = bar.child(
-            badge(cx, K::Performance, caption)
+            badge(cx, K::Performance, String::new())
+                .gap_1()
+                .min_w_0()
+                .flex_shrink(1.)
+                .max_w(px((width * 0.25).max(120.)))
+                .child(chrome::icon(
+                    if self.memory.compile_paused {
+                        "memory"
+                    } else if color == ui.diagnostic_success {
+                        "success"
+                    } else {
+                        "compiler"
+                    },
+                    16.,
+                    color,
+                ))
+                .child(div().truncate().child(caption))
                 .bg(rgb(ui.bg_elevated))
                 .text_color(rgb(color))
                 .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
         );
-        if width > 1010. {
+        if width > 1050. {
             bar = bar.child(
-                badge(cx, K::SwitchMainEntry, name(p.main()))
-                    .max_w(px(140.))
-                    .truncate(),
+                badge(cx, K::SwitchMainEntry, String::new())
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .max_w(px(180.))
+                    .overflow_hidden()
+                    .gap(px(4.))
+                    .child(chrome::icon("file-typst-main", 14., ui.accent_fg).flex_shrink_0())
+                    .child(div().flex_1().min_w_0().truncate().child(name(p.main()))),
             )
         }
         if let Some(progress) = self.export_caption() {
@@ -716,7 +756,7 @@ impl Workbench {
                     .replace("{col}", &(c + 1).to_string()),
             ))
         }
-        if width > 940.
+        if width > 1180.
             && let Some(tab) = self.active()
         {
             let mode = match tab.view.read(cx).selection().mode {
@@ -748,7 +788,14 @@ impl Workbench {
             bar = bar.child(badge(cx, K::JumpToPage, pages))
         }
         if width > 820. {
-            if let Some(n) = self.perf.cache_used_bytes {
+            #[cfg(feature = "desktop")]
+            let cache = self
+                .canvas
+                .as_ref()
+                .map(|v| v.read(cx).stats().used() as u64);
+            #[cfg(not(feature = "desktop"))]
+            let cache = self.perf.cache_used_bytes;
+            if let Some(n) = cache {
                 bar = bar.child(
                     self.action("cache", mib(n), false, cx, |s, w, cx| {
                         s.command(K::Performance, w, cx)
@@ -795,7 +842,11 @@ impl Workbench {
                     .px_2()
                     .child(self.t(K::Performance))
                     .child(spacer())
-                    .child(self.button(K::Close, "×", false, cx)),
+                    .child(
+                        self.button(K::Close, "", false, cx)
+                            .aria_label(self.t(K::Close))
+                            .child(chrome::icon("x", 14., self.ui().text_secondary)),
+                    ),
             );
         if let Some(project) = &self.project {
             let id = project.wanted;

@@ -13,6 +13,8 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use smallvec::SmallVec;
+const HEIGHT: f32 = 41.;
+const ZOOM_WIDTH: f32 = 52.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -104,16 +106,57 @@ pub(super) struct Captions {
     total: u32,
     percent: u32,
     pages: SharedString,
+    page: SharedString,
+    total_label: SharedString,
     pill: SharedString,
     zoom: SharedString,
 }
 
+// Reserve measured controls first. The same plan routes everything that
+// does not fit to the overflow menu, including on six-digit documents.
+struct ToolbarPlan {
+    navigation: bool,
+    actions: bool,
+    thumbnails: bool,
+    fits: bool,
+    inset: f32,
+    divider: bool,
+}
 impl Captions {
+    fn page_width(&self) -> f32 {
+        16. + (self.total.max(1).ilog10() + 1) as f32 * 8.
+    }
+    fn plan(&self, width: f64) -> ToolbarPlan {
+        // Zoom, presets, More, four 2px gaps and two 2px minimum insets.
+        let base = f64::from(ZOOM_WIDTH) + 2. * 24. + 12. + 2. * f64::from(self.page_width());
+        let spare = width - base;
+        let nav = 4. * 26.;
+        let actions = nav + 3. * 26. + 8.;
+        let thumbs = actions + 26.;
+        let fits = thumbs + 3. * 26.;
+        // Only spend leftover pixels on the wider desktop insets and divider.
+        let used = [fits, thumbs, actions, nav]
+            .into_iter()
+            .find(|&budget| spare >= budget)
+            .unwrap_or(0.);
+        let extra = (spare - used).max(0.);
+        ToolbarPlan {
+            navigation: spare >= nav,
+            actions: spare >= actions,
+            thumbnails: spare >= thumbs,
+            fits: spare >= fits,
+            inset: 2. + (extra as f32 / 2.).min(6.),
+            divider: extra >= 12. + 15.,
+        }
+    }
+
     pub fn update(&mut self, current: u32, total: u32, zoom: f64, tr: &dyn Translator) {
         if self.pages.is_empty() || self.current != current || self.total != total {
             self.current = current;
             self.total = total;
             self.pages = tr.fmt_pages(current, total).into();
+            self.page = current.to_string().into();
+            self.total_label = format!("/ {total}").into();
             self.pill = format!("p. {}", self.pages).into();
         }
         let percent = (zoom * 100.).round() as u32;
@@ -261,10 +304,29 @@ impl PreviewCanvas {
     }
 
     fn button(&self, key: K, caption: Option<SharedString>, cx: &Context<Self>) -> AnyElement {
+        self.control(key, caption, None, false, cx)
+    }
+    fn control(
+        &self,
+        key: K,
+        caption: Option<SharedString>,
+        icon: Option<&'static str>,
+        field: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let ui = self.ui;
-        let active = key == K::FollowCursor
+        let active = key == K::FitWidth && self.nav.zoom_mode == navigation::ZoomMode::FitWidth
+            || key == K::FitPage && self.nav.zoom_mode == navigation::ZoomMode::FitPage
+            || key == K::FollowCursor
             || key == K::Thumbnails && self.strip.open
             || key == K::DarkPaper && self.paper == PaperColorMode::DarkPaper;
+        let selected = rgb(if self.dark { 0x2e4d89 } else { 0xd0dffe });
+        let hover = match (active, self.dark) {
+            (true, true) => rgb(0x2f5eb9),
+            (true, false) => rgb(0xbdd3ff),
+            (false, true) => gpui::rgba(0xffffff17),
+            (false, false) => gpui::rgba(0x00000012),
+        };
         let page = self.captions.current;
         let disabled =
             key == K::PreviousPage && page <= 1 || key == K::NextPage && page >= self.total_pages();
@@ -285,7 +347,14 @@ impl PreviewCanvas {
             _ => None,
         };
         div()
-            .id(("preview-control", key as usize))
+            .id((
+                if field {
+                    "preview-field"
+                } else {
+                    "preview-control"
+                },
+                key as usize,
+            ))
             .when(key == K::RetryCompile, |d| {
                 d.debug_selector(|| "preview-retry".into())
                     .flex_none()
@@ -294,22 +363,32 @@ impl PreviewCanvas {
             })
             .role(Role::Button)
             .aria_label(label.clone())
-            .h(px(25.))
-            .min_w(px(22.))
-            .px(px(5.))
+            .h(px(24.))
             .rounded(px(6.))
+            .when(icon.is_some(), |d| d.w(px(24.)).flex_none())
+            .when(icon.is_some(), |d| match key {
+                K::NextPage => d.debug_selector(|| "preview-next".into()),
+                K::Export => d.debug_selector(|| "preview-export".into()),
+                K::ExportFormat => d.debug_selector(|| "preview-export-format".into()),
+                K::More => d.debug_selector(|| "preview-more".into()),
+                _ => d,
+            })
+            .when(icon.is_none(), |d| d.px(px(5.)))
+            .when(matches!(key, K::Zoom | K::JumpToPage), |d| {
+                d.h(px(28.)).rounded(px(4.))
+            })
+            .when(key == K::Zoom, |d| d.w_full().justify_end())
             .when(key == K::JumpToPage, |d| d.flex_none())
+            .when(key == K::JumpToPage && field, |d| d.w_full())
             .flex()
             .items_center()
-            .justify_center()
+            .when(key != K::Zoom, |d| d.justify_center())
             .whitespace_nowrap()
-            .when(active, |d| {
-                d.bg(rgb(ui.accent_selected)).text_color(rgb(ui.accent_fg))
-            })
+            .when(active, |d| d.bg(selected).text_color(rgb(ui.text_primary)))
             .when(disabled, |d| d.opacity(0.45))
             .when(!disabled, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| s.bg(rgb(ui.border_subtle)))
+                    .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
             })
             .tooltip(move |window, cx| {
@@ -321,28 +400,58 @@ impl PreviewCanvas {
                     )
                     .build(window, cx)
             })
-            .child(caption.unwrap_or(label))
+            .child(match icon {
+                Some(path) => gpui::svg()
+                    .path(path)
+                    .size(px(16.))
+                    .text_color(rgb(ui.text_primary))
+                    .into_any_element(),
+                None => caption.unwrap_or(label).into_any_element(),
+            })
             .into_any_element()
     }
 
     fn field(&self, field: Field, cx: &Context<Self>) -> AnyElement {
-        if let Some(edit) = &self.bar.editing
+        let width = match field {
+            Field::Page => self.captions.page_width(),
+            Field::Zoom => ZOOM_WIDTH,
+        };
+        let control = if let Some(edit) = &self.bar.editing
             && edit.field == field
         {
-            return div()
-                .w(px(75.))
-                .child(
-                    Input::new(&edit.input)
-                        .small()
-                        .aria_label(SharedString::new(self.tr.text(field.key()))),
-                )
-                .into_any_element();
-        }
-        let caption = match field {
-            Field::Page => self.captions.pages.clone(),
-            Field::Zoom => self.captions.zoom.clone(),
+            Input::new(&edit.input)
+                .small()
+                .h(px(28.))
+                .bordered(false)
+                .focus_bordered(false)
+                .aria_label(SharedString::new(self.tr.text(field.key())))
+                .into_any_element()
+        } else {
+            let caption = match field {
+                Field::Page => self.captions.page.clone(),
+                Field::Zoom => self.captions.zoom.clone(),
+            };
+            self.control(field.key(), Some(caption), None, true, cx)
         };
-        self.button(field.key(), Some(caption), cx)
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .w(px(width))
+                    .h(px(28.))
+                    .rounded(px(4.))
+                    .bg(rgb(self.ui.bg_editor))
+                    .child(control),
+            )
+            .when(field == Field::Page, |d| {
+                d.w(px(2. * width)).child(self.captions.total_label.clone())
+            })
+            .into_any_element()
     }
 
     fn zoom_menu(&self, cx: &Context<Self>) -> Popover {
@@ -355,11 +464,15 @@ impl PreviewCanvas {
                     .ghost()
                     .small()
                     .compact()
-                    .w(px(22.))
-                    .h(px(25.))
-                    .rounded(px(6.))
+                    .w(px(24.))
+                    .h(px(28.))
+                    .rounded(px(4.))
                     .text_color(rgb(ui.text_primary))
-                    .label("▾")
+                    .icon(
+                        gpui_component::Icon::default()
+                            .path("icons/chevron-down.svg")
+                            .size(px(16.)),
+                    )
                     .aria_expanded(open)
                     .accessibility_label(label.clone())
                     .tooltip(label),
@@ -385,7 +498,13 @@ impl PreviewCanvas {
                 let rows = zoom_presets(self.tr.as_ref())
                     .enumerate()
                     .map(|(i, (label, cmd))| {
-                        let selected = i >= 3 && cmd == PreviewCommand::Zoom(self.nav.view.zoom);
+                        let selected = match self.nav.zoom_mode {
+                            navigation::ZoomMode::FitWidth => cmd == PreviewCommand::FitWidth,
+                            navigation::ZoomMode::FitPage => cmd == PreviewCommand::FitPage,
+                            navigation::ZoomMode::Fixed => {
+                                i >= 3 && cmd == PreviewCommand::Zoom(self.nav.view.zoom)
+                            }
+                        };
                         div()
                             .id(("preview-zoom-option", i))
                             .role(Role::Button)
@@ -400,7 +519,8 @@ impl PreviewCanvas {
                             .cursor_pointer()
                             .when(i == 3, |d| d.mt(px(4.)))
                             .when(selected, |d| {
-                                d.bg(rgb(ui.accent_selected)).text_color(rgb(ui.accent_fg))
+                                d.bg(rgb(ui.accent_selected))
+                                    .text_color(rgb(ui.text_primary))
                             })
                             .hover(move |s| s.bg(rgb(ui.border_subtle)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -422,53 +542,69 @@ impl PreviewCanvas {
     }
 
     pub(super) fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let glyph = |key, caption: &'static str| {
-            self.button(key, Some(SharedString::new_static(caption)), cx)
-        };
         let width = f64::from(self.bounds.size.width)
             + if self.strip.open {
                 thumbnails::WIDTH
             } else {
                 0.
             };
+        let plan = self.captions.plan(width);
+        let icon = |key, path| self.control(key, None, Some(path), false, cx);
+        let separator = |margin| {
+            div()
+                .w(px(1.))
+                .h(px(16.))
+                .mx(px(margin))
+                .bg(rgb(self.ui.border_subtle))
+        };
         let mut bar = div()
             .flex()
             .items_center()
             .w_full()
             .flex_none()
-            .h(px(32.))
-            .px(px(4.))
+            .h(px(HEIGHT))
+            .debug_selector(|| "preview-toolbar".into())
+            .px(px(plan.inset))
+            .gap(px(2.))
             .text_size(px(12.))
             .border_b_1()
             .border_color(rgb(self.ui.border_subtle))
-            .when(width >= 280., |d| d.child(glyph(K::PreviousPage, "‹")))
+            .when(plan.thumbnails, |d| {
+                d.child(icon(K::Thumbnails, "icons/thumbnails.svg"))
+            })
+            .when(plan.navigation, |d| {
+                d.child(icon(K::PreviousPage, "icons/page-prev.svg"))
+            })
             .child(self.field(Field::Page, cx))
-            .when(width >= 280., |d| d.child(glyph(K::NextPage, "›")))
-            .child(
-                div()
-                    .w(px(1.))
-                    .mx(px(4.))
-                    .h(px(14.))
-                    .bg(rgb(self.ui.border_strong)),
-            )
-            .when(width >= 280., |d| d.child(glyph(K::ZoomOut, "−")))
+            .when(plan.navigation, |d| {
+                d.child(icon(K::NextPage, "icons/page-next.svg"))
+            })
+            .when(plan.divider, |d| d.child(separator(6.)))
+            .when(plan.navigation, |d| {
+                d.child(icon(K::ZoomOut, "icons/zoom-out.svg"))
+            })
             .child(self.field(Field::Zoom, cx))
             .child(self.zoom_menu(cx))
-            .when(width >= 280., |d| d.child(glyph(K::ZoomIn, "+")));
-        if width >= 640. {
+            .when(plan.navigation, |d| {
+                d.child(icon(K::ZoomIn, "icons/zoom-in.svg"))
+            });
+        if plan.fits {
             bar = bar
-                .child(self.button(K::FitWidth, None, cx))
-                .child(self.button(K::FitPage, None, cx));
+                .child(icon(K::FitWidth, "icons/fit-width.svg"))
+                .child(icon(K::FitPage, "icons/fit-page.svg"));
         }
         bar = bar.child(div().flex_1());
-        if width >= 510. {
+        if plan.actions {
             bar = bar
-                .child(self.button(self.sync_key(), None, cx))
-                .child(self.button(K::DarkPaper, None, cx))
-                .child(self.button(K::Export, None, cx))
-                .child(glyph(K::ExportFormat, "▾"));
+                .child(icon(self.sync_key(), "icons/sync-lock.svg"))
+                .child(icon(K::DarkPaper, "icons/dark-paper.svg"))
+                .child(separator(2.5))
+                .child(icon(K::Export, "icons/export.svg"));
         }
-        bar.child(glyph(K::More, "…"))
+        if plan.fits {
+            bar = bar.child(icon(K::ExportFormat, "icons/chevron-down.svg"));
+        }
+        bar.child(icon(K::More, "icons/more-horizontal.svg"))
     }
 
     pub(super) fn overlays(&self, now: u64, cx: &Context<Self>) -> SmallVec<[AnyElement; 6]> {
@@ -515,7 +651,9 @@ impl PreviewCanvas {
                     .right(px(18.))
                     .max_w(px((width - 30.).max(0.) as f32))
                     .truncate()
-                    .top(px((32. + thumb.top + thumb.height / 2. - 14.) as f32))
+                    .top(px(
+                        (f64::from(HEIGHT) + thumb.top + thumb.height / 2. - 14.) as f32,
+                    ))
                     .child(hint(current))
                     .into_any_element(),
             );
@@ -556,9 +694,9 @@ impl PreviewCanvas {
             };
             let stacked = total == 0 || width < 490.;
             let top = if total == 0 {
-                (32. + self.nav.view.height * 0.45 - 30.).max(38.)
+                (f64::from(HEIGHT) + self.nav.view.height * 0.45 - 30.).max(47.)
             } else {
-                38.
+                47.
             };
             let retry = format!("{} (Ctrl+Enter)", text(K::RetryCompile));
             items.push(
@@ -597,7 +735,7 @@ impl PreviewCanvas {
                 K::LastSuccess
             };
             let mut banner = panel()
-                .top(px(38.))
+                .top(px(HEIGHT + 6.))
                 .left(px(10.))
                 .right(px(15.))
                 .flex()
@@ -625,7 +763,7 @@ impl PreviewCanvas {
             items.push(
                 div()
                     .absolute()
-                    .top(px((32. + self.nav.view.height * 0.48) as f32))
+                    .top(px((f64::from(HEIGHT) + self.nav.view.height * 0.48) as f32))
                     .w_full()
                     .flex()
                     .justify_center()
@@ -636,7 +774,7 @@ impl PreviewCanvas {
         } else if self.images.stale || self.builds.wanted != self.displayed_build() {
             items.push(
                 panel()
-                    .top(px(40.))
+                    .top(px(HEIGHT + 8.))
                     .left(px(12.))
                     .child(text(K::LastSuccess))
                     .into_any_element(),
@@ -653,7 +791,7 @@ impl PreviewCanvas {
             items.push(
                 div()
                     .absolute()
-                    .top(px(32.))
+                    .top(px(HEIGHT))
                     .left(px(x as f32))
                     .w(px((width / 4.) as f32))
                     .h(px(2.))
@@ -689,7 +827,7 @@ impl PreviewCanvas {
             if let Some(message) = message {
                 items.push(
                     panel()
-                        .top(px(36.))
+                        .top(px(HEIGHT + 4.))
                         .left(px(16.))
                         .max_w(px((width - 32.).max(0.) as f32))
                         .truncate()
@@ -699,23 +837,28 @@ impl PreviewCanvas {
             }
         }
         if let Some(menu @ (Menu::More | Menu::Export)) = self.bar.menu {
-            let mut keys = SmallVec::<[K; 8]>::new();
+            let plan = self.captions.plan(width);
+            let mut keys = SmallVec::<[K; 12]>::new();
             if menu == Menu::More {
-                if width < 640. {
+                if !plan.fits {
                     keys.extend([K::FitWidth, K::FitPage]);
                 }
-                keys.push(K::Thumbnails);
-                if width < 510. {
+                if !plan.navigation {
+                    keys.extend([K::PreviousPage, K::NextPage, K::ZoomOut, K::ZoomIn]);
+                }
+                if !plan.thumbnails {
+                    keys.push(K::Thumbnails);
+                }
+                if !plan.actions {
                     keys.extend([self.sync_key(), K::DarkPaper]);
                 }
             }
-            if menu == Menu::Export || width < 510. {
-                keys.extend([K::ExportPdf, K::ExportPng, K::ExportSvg]);
-            }
+            // Formats stay accessible in More when the export arrow is hidden.
+            keys.extend([K::ExportPdf, K::ExportPng, K::ExportSvg]);
             items.push(
                 panel()
                     .id("preview-menu")
-                    .top(px(34.))
+                    .top(px(HEIGHT + 2.))
                     .right(px(6.))
                     .occlude()
                     .flex()
@@ -762,6 +905,27 @@ mod tests {
         assert_eq!(labels.next().unwrap().as_ref(), "Fit Page");
     }
 
+    #[test]
+    fn toolbar_reserves_digit_width_before_admitting_buttons() {
+        let mut captions = Captions::default();
+        let tr = I18nBundle::default();
+        for (total, nav, actions, thumbs, fits) in [
+            (9, 264., 350., 376., 454.),
+            (22, 280., 366., 392., 470.),
+            (3000, 312., 398., 424., 502.),
+        ] {
+            captions.update(1, total, 1., &tr);
+            assert!(!captions.plan(nav - 0.5).navigation);
+            assert!(captions.plan(nav).navigation);
+            assert!(!captions.plan(actions - 0.5).actions);
+            let compact = captions.plan(actions);
+            assert!(compact.navigation && compact.actions && !compact.thumbnails);
+            assert!(!captions.plan(thumbs - 0.5).thumbnails);
+            assert!(captions.plan(thumbs).thumbnails);
+            assert!(!captions.plan(fits - 0.5).fits);
+            assert!(captions.plan(fits).fits);
+        }
+    }
     #[test]
     fn both_page_captions_follow_the_physical_page_even_at_fixed_zoom() {
         let mut captions = Captions::default();

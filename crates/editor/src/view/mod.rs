@@ -18,8 +18,10 @@ mod analysis;
 mod buffer;
 mod chrome;
 mod diagnostics;
+mod diff;
 mod format;
 mod ide;
+mod inlay;
 mod input;
 mod math;
 mod paint;
@@ -53,7 +55,9 @@ use typeditor_theme::contracts::{
 };
 use typst_syntax::Source;
 
+pub use diff::InlineDiffHunk;
 pub use format::{FormatStatus, SaveReady};
+pub use inlay::InlayHintsConfig;
 pub use text::{byte_to_utf16, utf16_to_byte};
 
 /// Initial file identity and content. The file path should use the same
@@ -110,6 +114,7 @@ pub struct JumpToPreview(pub CursorQuery);
 
 #[derive(Clone, Copy)]
 struct Palette {
+    dark: bool,
     ui: UiColorTokens,
     syntax: SyntaxColorTokens,
     metrics: LayoutMetrics,
@@ -117,6 +122,7 @@ struct Palette {
 impl Palette {
     fn new(theme: &dyn ThemeProvider) -> Self {
         Self {
+            dark: theme.mode() == typeditor_theme::contracts::ThemeMode::Dark,
             ui: *theme.ui(),
             syntax: *theme.syntax(),
             metrics: *theme.metrics(),
@@ -200,6 +206,7 @@ struct ConcealmentAtom {
 #[derive(Clone)]
 enum AtomVisual {
     Math(Arc<vector::VectorMathDisplayList>),
+    Hint(SharedString),
     RefOrCitation {
         label: SharedString,
         hover: SharedString,
@@ -240,6 +247,8 @@ pub struct EditorView {
     parser: Option<syntax::Parser>,
     dirty: text::Unchanged,
     analysis: analysis::State,
+    review: diff::Review,
+    hint_config: InlayHintsConfig,
     ide: ide::Queries,
     follow: Option<Task<()>>,
     cursor_serial: u64,
@@ -317,6 +326,8 @@ impl EditorView {
             parser: Some(syntax::Parser::seeded(doc.source)),
             dirty: Default::default(),
             analysis: Default::default(),
+            review: Default::default(),
+            hint_config: Default::default(),
             history: Default::default(),
             preedit: None,
             marked: None,
@@ -350,6 +361,7 @@ impl EditorView {
     }
     pub fn set_translator(&mut self, strings: Arc<dyn Translator>, cx: &mut Context<Self>) {
         self.strings = strings;
+        self.projection.invalidate();
         self.analysis.reset(cx);
         cx.notify();
     }

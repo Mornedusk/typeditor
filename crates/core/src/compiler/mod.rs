@@ -48,6 +48,7 @@
 //! independently owned heavy values on a worker. A lease retained indefinitely
 //! also delays reclamation indefinitely. These guarantees concern ownership,
 //! not a measured foreground frame time.
+mod dag;
 mod ide;
 mod index;
 mod memory;
@@ -56,6 +57,7 @@ mod retire;
 #[cfg(test)]
 mod tests;
 
+pub use dag::{DependencyEdge, DependencyGraph, DependencyKind, DependencyNode};
 pub use ide::nearest_visible;
 pub use index::{DiagnosticIndex, SearchHit, SearchIndex, syntax_outline};
 pub use memory::{MemoryStatus, Pressure};
@@ -99,6 +101,14 @@ struct Published {
     world: Option<Arc<dyn FrozenWorld>>,
     diagnostics: Arc<DiagnosticIndex>,
     search: Arc<SearchIndex>,
+    graph: Arc<DependencyGraph>,
+    previous_graph: Option<Arc<DependencyGraph>>,
+}
+
+impl Published {
+    fn display_graph(&self) -> &Arc<DependencyGraph> {
+        self.previous_graph.as_ref().unwrap_or(&self.graph)
+    }
 }
 
 #[derive(Default)]
@@ -268,6 +278,23 @@ impl Compiler {
     pub fn search_index(&self, id: BuildId) -> Result<Arc<SearchIndex>, ServiceError> {
         Ok(self.published(id)?.search.clone())
     }
+    /// Read the exact publication, including a validated partial read set on
+    /// a Typst error. A service failure before compilation has no graph.
+    pub fn dependency_graph(&self, id: BuildId) -> Result<Arc<DependencyGraph>, ServiceError> {
+        let published = self.published(id)?;
+        if published.graph.main.is_none() {
+            return Err(ServiceError::NotReady);
+        }
+        Ok(published.graph.clone())
+    }
+
+    /// Prefer the last successful graph for this epoch while edits are broken.
+    /// Before the first success the latest validated partial graph is available.
+    pub fn latest_dependency_graph(&self) -> Option<Arc<DependencyGraph>> {
+        let published = self.entry.latest.load();
+        let graph = published.as_ref()?.display_graph();
+        graph.main.map(|_| graph.clone())
+    }
     fn published(&self, id: BuildId) -> Result<Arc<Published>, ServiceError> {
         let p = self
             .entry
@@ -432,11 +459,12 @@ impl Entry {
             return Err(ServiceError::Stale);
         }
         let sources = world.source_map();
-        let search = Arc::new(project.syntax.lock().build(
-            &*world,
-            &sources,
-            document.as_ref().map(|(d, _)| d),
-        ));
+        let (search, graph) = {
+            let mut syntax = project.syntax.lock();
+            let search = syntax.build(&*world, &sources, document.as_ref().map(|(d, _)| d));
+            let graph = dag::build(&*world, &sources, |id| syntax.dependencies(id));
+            (Arc::new(search), Arc::new(graph))
+        };
         let intervals = Arc::new(DiagnosticIndex::new(id, &sources, diagnostics.clone()));
         if !self.state.lock().current(id) {
             return Err(ServiceError::Stale);
@@ -503,6 +531,8 @@ impl Entry {
                 world: Some(world),
                 diagnostics: intervals,
                 search,
+                graph,
+                previous_graph: None,
             },
         );
         Ok(())
@@ -534,11 +564,23 @@ impl Entry {
                 world: None,
                 diagnostics: intervals,
                 search: Arc::default(),
+                graph: Arc::new(DependencyGraph {
+                    build_id: id,
+                    ..Default::default()
+                }),
+                previous_graph: None,
             },
         );
     }
 
-    fn publish(&self, s: &mut State, p: Published) {
+    fn publish(&self, s: &mut State, mut p: Published) {
+        if p.publication.outcome == CompileOutcome::Failure && p.lease.is_some() {
+            p.previous_graph = self
+                .latest
+                .load()
+                .as_ref()
+                .map(|last| last.display_graph().clone());
+        }
         s.sequence = p.publication.sequence;
         if let Some(old) = self.latest.swap(Some(Arc::new(p))) {
             self.runtime.send(Event::Retire(old))

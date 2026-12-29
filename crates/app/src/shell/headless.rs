@@ -1,6 +1,7 @@
 //! One local, sequential request/response stream. Compilation is a barrier:
 //! later queries see the publication requested by the previous command.
 use super::*;
+mod commands;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -14,8 +15,52 @@ enum Request {
     Outline,
     Diagnostics,
     Memory,
-    InspectFile { path: PathBuf },
-    JumpFromCursor { file: PathBuf, offset: usize },
+    InspectFile {
+        path: PathBuf,
+    },
+    JumpFromCursor {
+        file: PathBuf,
+        offset: usize,
+    },
+    Dependencies,
+    ListDir {
+        #[serde(default)]
+        rel_dir: PathBuf,
+        #[serde(default)]
+        include_ignored: bool,
+    },
+    ReadFile {
+        #[serde(alias = "file")]
+        path: PathBuf,
+    },
+    EditFile {
+        #[serde(alias = "file")]
+        path: PathBuf,
+        start: usize,
+        end: usize,
+        #[serde(alias = "inserted")]
+        text: String,
+        #[serde(default)]
+        base_rev: Option<u64>,
+    },
+    SaveFile {
+        #[serde(alias = "file")]
+        path: PathBuf,
+    },
+    JumpFromClick {
+        #[serde(alias = "page_1based")]
+        page: u32,
+        x_pt: f64,
+        y_pt: f64,
+    },
+    Export {
+        format: String,
+        output: PathBuf,
+    },
+    Harnesses {
+        #[serde(default)]
+        detect: bool,
+    },
     Quit,
 }
 
@@ -42,6 +87,7 @@ fn describe(check: FileKindCheck) -> Value {
 struct Session {
     engine: project::Engine,
     query_id: u64,
+    profiles: Vec<typeditor_ai::HarnessProfile>,
 }
 
 impl Session {
@@ -213,6 +259,26 @@ impl Session {
                     .collect::<Vec<_>>();
                 json!({"build_id":p.id,"positions":positions})
             }
+            Request::Dependencies => self.dependencies()?,
+            Request::ListDir {
+                rel_dir,
+                include_ignored,
+            } => {
+                let entries=vfs.list_dir(rel_dir,include_ignored)?.into_iter().map(|e|json!({"path":e.relative,"name":e.name,"is_dir":e.is_dir,"bytes":e.bytes,"ignored":e.ignored})).collect::<Vec<_>>();
+                json!({"entries":entries})
+            }
+            Request::ReadFile { path } => self.document(path, None, false)?,
+            Request::EditFile {
+                path,
+                start,
+                end,
+                text,
+                base_rev,
+            } => self.document(path, Some((start..end, text, base_rev)), false)?,
+            Request::SaveFile { path } => self.document(path, None, true)?,
+            Request::JumpFromClick { page, x_pt, y_pt } => self.click(page, x_pt, y_pt)?,
+            Request::Export { format, output } => self.export(&format, output)?,
+            Request::Harnesses { detect } => self.harnesses(detect),
             Request::Quit => json!({}),
         })
     }
@@ -228,11 +294,16 @@ pub(super) fn serve(
     let mut session = Session {
         engine: session,
         query_id: 0,
+        profiles: settings.profiles().to_vec(),
     };
     session.compile(BuildTrigger::Initial)?;
     for line in input.lines() {
         let line = line?;
-        let parsed = serde_json::from_str::<Value>(&line);
+        let line = line.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parsed = serde_json::from_str::<Value>(line);
         let cmd = parsed
             .as_ref()
             .ok()

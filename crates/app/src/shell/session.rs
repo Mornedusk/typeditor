@@ -108,7 +108,7 @@ impl Workbench {
                             cx,
                         );
                     }
-                    Ok(Start::Empty(dir)) => s.show(Modal::Create(dir), w, cx),
+                    Ok(Start::Empty(tree)) => s.browse(tree, w, cx),
                     Ok(Start::Project(config)) => s.load(config, false, w, cx),
                 }
             },
@@ -199,6 +199,8 @@ impl Workbench {
         cx: &mut Cx,
     ) {
         self.notice = None;
+        self.close_queue.clear();
+        self.close_after_save = None;
         self.nav_serial += 1;
         self.follow_serial += 1;
         self.settled = None;
@@ -207,6 +209,7 @@ impl Workbench {
         self.drawer = Drawer::default();
         self.export = Export::default();
         if !retain {
+            self.references.clear();
             self.history = title::History::default();
             self.tabs.clear();
             self.clear_media(w, cx);
@@ -220,6 +223,7 @@ impl Workbench {
                 v.set_build(p.wanted, cx);
             })
         }
+        self.folder = None;
         self.settings.remember_main(p.root(), p.main());
         self.settings.recent.retain(|path| path != &doc.path);
         self.settings.recent.insert(0, doc.path.clone());
@@ -243,19 +247,6 @@ impl Workbench {
         }
         self.listen_project(w, cx);
         cx.notify()
-    }
-    pub(super) fn sync_files(&self, cx: &mut Cx) {
-        if let Some(p) = &self.project {
-            self.sidebar.update(cx, |s, cx| {
-                s.queue_files(
-                    p.root().to_owned(),
-                    p.files.clone(),
-                    p.main().to_owned(),
-                    p.dependencies.clone(),
-                    cx,
-                )
-            });
-        }
     }
     pub(super) fn add_tab(&mut self, doc: Opened, w: &mut Window, cx: &mut Cx) {
         let Some(p) = self.project.as_ref() else {
@@ -473,12 +464,13 @@ impl Workbench {
             let build = p.wanted;
             let root = p.root().to_owned();
             let entry = root.join(p.main());
-            let prev = p.files.clone();
+            let prev = p.tree.clone();
+            let vfs = p.vfs.clone();
             work(
                 w,
                 cx,
                 move || {
-                    let files = project::scan(&root).ok().filter(|v| v != &prev);
+                    let files = prev.refresh(&vfs);
                     (files, !entry.is_file())
                 },
                 move |s, (files, missing), w, cx| {
@@ -497,7 +489,7 @@ impl Workbench {
                     let current = p.vfs.build_id();
                     p.missing = missing;
                     if let Some(files) = files {
-                        p.files = files;
+                        p.tree.merge(files);
                         s.sync_files(cx)
                     }
                     if restored {
@@ -560,18 +552,14 @@ impl Workbench {
         self.drawer.record(&next);
         let old = p.latest.replace(next.clone());
         retire(old, cx);
-        let files = p.files.clone();
-        let vfs = p.vfs.clone();
+        let compiler = p.compiler.clone();
+        let main = p.root().join(p.main());
         work(
             w,
             cx,
             move || {
-                let deps = next
-                    .source_map
-                    .iter()
-                    .filter(|(id, _)| vfs.is_dependency(**id))
-                    .map(|(_, v)| v.path.clone())
-                    .collect::<Vec<_>>();
+                let deps =
+                    explorer::reachable(compiler.dependency_graph(next.id).ok().as_deref(), main);
                 let mut seen = HashSet::new();
                 let mut items = next
                     .diagnostics
@@ -588,9 +576,9 @@ impl Workbench {
                     .collect::<Vec<_>>();
                 items.sort_by_key(|d| (d.file_path.clone(), d.line, d.col));
                 let problems = drawer::Problems::new(items);
-                (deps, problems, files)
+                (deps, problems)
             },
-            move |s, (deps, problems, _), w, cx| {
+            move |s, (deps, problems), w, cx| {
                 if let Some(p) = s.project.as_mut().filter(|p| p.wanted == build) {
                     let changed = p.dependencies != deps;
                     p.dependencies = deps;
@@ -644,12 +632,22 @@ impl Workbench {
                 let Some(t) = s.tabs.iter_mut().find(|t| t.view == editor) else {
                     return;
                 };
+                let close = s.close_after_save == Some(id);
+                if close {
+                    s.close_after_save = None
+                }
                 match result {
                     Ok(saved) if saved == rev && saved >= t.saved => {
                         t.saved = saved;
                         t.disk = disk;
                         s.notice = None;
                         s.compile_after_save(w, cx);
+                        if close && editor.read(cx).revision() == rev {
+                            s.remove_tab(id, w, cx);
+                            s.close_next(w, cx)
+                        } else if close {
+                            s.close_queue.clear()
+                        }
                         cx.notify()
                     }
                     Ok(_) => s.notify_error(K::FileChanged, "", cx),
@@ -690,12 +688,14 @@ impl Workbench {
                 move || vfs.discard(id, rev),
                 move |s, result, w, cx| {
                     if let Err(e) = result {
+                        s.close_queue.clear();
                         s.notify_error(K::FileChanged, e, cx);
                         return;
                     }
                     if view.read(cx).revision() == edit_rev && s.tabs.iter().any(|t| t.view == view)
                     {
                         s.remove_tab(id, w, cx);
+                        s.close_next(w, cx);
                     }
                 },
             );

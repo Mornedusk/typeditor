@@ -217,6 +217,12 @@ impl Index {
                         | K::EnumItem
                         | K::TermItem
                         | K::LetBinding
+                        | K::ShowRule
+                        | K::SetRule
+                        | K::Array
+                        | K::Dict
+                        | K::Keyed
+                        | K::Destructuring
                         | K::Parenthesized
                         | K::Args
                         | K::FuncCall

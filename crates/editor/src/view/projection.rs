@@ -27,6 +27,7 @@ impl PartialEq for Replacement {
         self.source == other.source
             && match (&self.visual, &other.visual) {
                 (None, None) => true,
+                (Some(Hint(a)), Some(Hint(b))) => a == b,
                 (Some(Math(a)), Some(Math(b))) => Arc::ptr_eq(a, b),
                 (Some(RefOrCitation { label: a, .. }), Some(RefOrCitation { label: b, .. }))
                 | (Some(Footnote { label: a, .. }), Some(Footnote { label: b, .. })) => a == b,
@@ -73,12 +74,35 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
             && text.is_char_boundary(r.source.end)
     });
     outermost(result);
+    if !view.composing {
+        result.retain(|r| view.review.touching(r.source.clone()).is_empty());
+        let count = result.len();
+        for hint in &view.analysis.hints {
+            let at = hint.at;
+            let i = result[..count].partition_point(|r| r.source.end <= at);
+            if (i < count && result[i].source.start <= at)
+                || !view.review.touching(at..at).is_empty()
+            {
+                continue;
+            }
+            result.push(Replacement {
+                source: at..at,
+                visual: Some(AtomVisual::Hint(hint.label.clone())),
+            });
+        }
+        if result.len() > count {
+            result.sort_unstable_by_key(|r| r.source.start);
+        }
+    }
 }
 
 /// Connected components of source lines joined by multiline replacements.
 fn joined_lines(text: &Rope, items: &[Replacement], groups: &mut Vec<Range<usize>>) {
     groups.clear();
     for r in items {
+        if r.source.is_empty() {
+            continue;
+        }
         let first = text.offset_to_point(r.source.start).row;
         let last = text.offset_to_point(r.source.end).row;
         if first == last {
@@ -98,6 +122,7 @@ pub(super) enum Ink {
     Text(Box<ShapedLine>, shape::Carets),
     Math(Arc<VectorMathDisplayList>),
     Badge { line: Box<ShapedLine>, lift: f32 },
+    Hint(Box<ShapedLine>),
     Tab,
 }
 
@@ -116,7 +141,7 @@ impl Piece {
             Ink::Math(list) => list.hit(dx, y),
             // Both halves belong to the same hover target. Returning its
             // exclusive end would open the adjoining atom instead.
-            Ink::Badge { .. } => 0,
+            Ink::Badge { .. } | Ink::Hint(_) => 0,
             Ink::Tab => {
                 if dx < self.width * 0.5 {
                     0
@@ -159,7 +184,15 @@ impl Piece {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum RowKind {
+    #[default]
+    Source,
+    Inserted,
+    Actions(u64),
+}
 pub(super) struct Row {
+    pub kind: RowKind,
     pub source: Range<usize>,
     pub lines: Range<usize>,
     pub pieces: Vec<Piece>,
@@ -168,12 +201,16 @@ pub(super) struct Row {
     pub width: f32,
     pub end_of_line: bool,
     pub labels: [OnceCell<Box<ShapedLine>>; 2],
+    pub sign: OnceCell<Box<ShapedLine>>,
     pub diagnostic: std::cell::RefCell<Option<(u64, Box<ShapedLine>)>>,
     top: f64,
 }
 
 impl Row {
     fn hit(&self, x: f32, y: f32) -> usize {
+        if self.kind != RowKind::Source {
+            return self.source.start;
+        }
         let i = self.pieces.partition_point(|p| p.x + p.width <= x);
         let Some(piece) = self.pieces.get(i).or_else(|| self.pieces.last()) else {
             return self.source.start;
@@ -207,7 +244,8 @@ struct Group {
 impl Group {
     fn row(&self, offset: usize, upstream: bool) -> &Row {
         let i = self.rows.partition_point(|r| {
-            r.source.start < offset || (!upstream && r.source.start == offset)
+            r.kind == RowKind::Source
+                && (r.source.start < offset || (!upstream && r.source.start == offset))
         });
         &self.rows[i.saturating_sub(1)]
     }
@@ -363,8 +401,10 @@ impl SourceProjection {
         let index = g.rows.partition_point(|r| r.top <= y).saturating_sub(1);
         let row = &g.rows[index];
         let byte = row.hit(f32::from(p.x - self.origin_x()), (y - row.top) as f32);
-        self.last_hit
-            .set((byte == row.source.end && !row.end_of_line).then_some(byte));
+        self.last_hit.set(
+            (row.kind == RowKind::Source && byte == row.source.end && !row.end_of_line)
+                .then_some(byte),
+        );
         byte
     }
 
@@ -694,6 +734,7 @@ mod tests {
         let baseline = list.ascent + 2.;
         let height = baseline + list.descent + 2.;
         let row = Row {
+            kind: RowKind::Source,
             source: range.clone(),
             lines: 0..1,
             top: 0.,
@@ -702,6 +743,7 @@ mod tests {
             width: width + 45.,
             end_of_line: true,
             labels: Default::default(),
+            sign: Default::default(),
             diagnostic: Default::default(),
             pieces: vec![Piece {
                 source: range.clone(),

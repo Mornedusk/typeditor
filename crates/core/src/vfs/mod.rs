@@ -15,6 +15,7 @@
 //!   directly. Freeze on the compile worker and validate each attempt,
 //!   including errors, before publishing. Retry a conflict at the returned ID.
 
+mod dir;
 mod disk;
 mod resources;
 #[cfg(test)]
@@ -27,6 +28,7 @@ use crate::contracts::{
     BuildId, EditError, EditTxn, FileId, FileRev, ProjectConfig, Rope, WorldProvider,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
+pub use dir::{DirEntryInfo, list_project_dir};
 pub use disk::inspect_path_for_editor;
 use disk::{DiskRead, Probe, Record};
 use parking_lot::Mutex;
@@ -312,7 +314,8 @@ impl Vfs {
     }
 
     /// Worker-only preflight before opening a disk file with [Self::file_id].
-    /// Checks at most 8192 bytes without caching a file or changing the read set.
+    /// Classify at most 8192 bytes before applying the text size limit.
+    /// The check neither caches the file nor changes the compiler read set.
     /// Later reads can still encounter changed data or invalid UTF-8.
     pub fn inspect_for_editor(
         &self,

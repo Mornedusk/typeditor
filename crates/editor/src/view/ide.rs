@@ -12,6 +12,8 @@ pub(super) struct Queries {
     menu: Option<Menu>,
     thumb: Option<(usize, Arc<gpui::RenderImage>)>,
     docs: Option<(usize, SharedString)>,
+    // The application asset bundle is immutable. Probe each icon once.
+    icons: std::cell::RefCell<rustc_hash::FxHashMap<&'static str, bool>>,
     pub lease: CompletionLease,
     pub bounds: Option<Bounds<Pixels>>,
 }
@@ -167,18 +169,35 @@ fn snippet(value: &str) -> (String, Range<usize>) {
     (out, focus)
 }
 
-fn icon(kind: &CompletionKind) -> &'static str {
-    match kind {
-        CompletionKind::Func => "ƒ",
-        CompletionKind::Param => "x:",
-        CompletionKind::Symbol(_) => "∑",
-        CompletionKind::Label => "🏷",
-        CompletionKind::Package => "📦",
-        CompletionKind::Path => "📄",
-        CompletionKind::Font => "Aa",
-        CompletionKind::Type => "𝑇",
-        CompletionKind::Constant => "π",
-        CompletionKind::Syntax => "#",
+fn icon(queries: &Queries, kind: &CompletionKind, cx: &App, color: u32) -> gpui::AnyElement {
+    let (path, fallback) = match kind {
+        CompletionKind::Func => ("icons/completion-function.svg", "ƒ"),
+        CompletionKind::Param => ("icons/completion-parameter.svg", "x:"),
+        CompletionKind::Symbol(_) => ("icons/completion-symbol.svg", "∑"),
+        CompletionKind::Label => ("icons/completion-label.svg", "@"),
+        CompletionKind::Package => ("icons/completion-package.svg", "pkg"),
+        CompletionKind::Path => ("icons/completion-path.svg", "/"),
+        CompletionKind::Font => ("icons/completion-font.svg", "Aa"),
+        CompletionKind::Type => ("icons/completion-type.svg", "T"),
+        CompletionKind::Constant => ("icons/completion-constant.svg", "π"),
+        CompletionKind::Syntax => ("icons/completion-syntax.svg", "#"),
+    };
+    if *queries
+        .icons
+        .borrow_mut()
+        .entry(path)
+        .or_insert_with(|| matches!(cx.asset_source().load(path), Ok(Some(_))))
+    {
+        gpui::svg()
+            .path(path)
+            .size(px(16.))
+            .text_color(rgb(color))
+            .into_any_element()
+    } else {
+        div()
+            .text_color(rgb(color))
+            .child(fallback)
+            .into_any_element()
     }
 }
 
@@ -498,7 +517,7 @@ impl EditorView {
                         div()
                             .w(px(28.))
                             .text_color(rgb(ui.accent_brand))
-                            .child(icon(&menu.items[i].kind)),
+                            .child(icon(&self.ide, &menu.items[i].kind, cx, ui.text_secondary)),
                     )
                     .child(div().truncate().child(label.clone()))
             });

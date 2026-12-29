@@ -28,6 +28,7 @@ macro_rules! sync_gpui_theme {
         }
         ::gpui_component::Theme::update(cx, |theme| {
             let ui = provider.ui();
+            let palette = $crate::tokens::Theme::new(provider.mode());
             let color = |rgb| ::gpui::Hsla::from(::gpui::rgb(rgb));
             let c = &mut theme.colors;
             c.background = color(ui.bg_window);
@@ -38,20 +39,20 @@ macro_rules! sync_gpui_theme {
             c.title_bar_border = c.border;
             c.status_bar_border = c.border;
             c.window_border = c.border;
-            c.input = color(ui.control_border());
+            c.input = color(palette.control_border());
             c.scrollbar_thumb = c.input;
             c.scrollbar_thumb_hover = color(ui.text_muted);
             c.switch = c.input;
             c.switch_thumb = color(ui.bg_editor);
-            c.ring = color(ui.accent_fg);
+            c.ring = color(ui.accent_brand);
             c.drag_border = c.ring;
             c.caret = c.ring;
-            c.link = c.ring;
+            c.link = color(palette.link());
             c.link_hover = c.link;
             c.link_active = c.link;
-            c.primary = color(ui.primary_surface(false));
-            c.primary_foreground = c.foreground;
-            c.primary_hover = color(ui.primary_surface(true));
+            c.primary = color(palette.primary_button_bg(false));
+            c.primary_foreground = color(0xFFFFFF);
+            c.primary_hover = color(palette.primary_button_bg(true));
             c.primary_active = color(ui.accent_selected);
             c.button_primary = c.primary;
             c.button_primary_foreground = c.primary_foreground;
@@ -64,7 +65,7 @@ macro_rules! sync_gpui_theme {
             c.accent = color(ui.accent_selected);
             c.accent_foreground = c.foreground;
             c.selection = c.accent;
-            c.popover = color(ui.bg_elevated);
+            c.popover = color(palette.popup_bg());
             c.popover_foreground = c.foreground;
             c.secondary_hover = c.popover;
             c.secondary_active = c.accent;
@@ -82,7 +83,7 @@ macro_rules! sync_gpui_theme {
             c.list = c.sidebar;
             c.list_head = c.sidebar;
             c.list_even = c.sidebar;
-            c.list_hover = c.popover;
+            c.list_hover = color(palette.toolbar_hover_bg());
             c.list_active = c.accent;
             c.list_active_border = c.ring;
             c.list_highlight_foreground = c.ring;
@@ -90,7 +91,7 @@ macro_rules! sync_gpui_theme {
             c.tab_bar = c.sidebar;
             c.tab_bar_segmented = theme.transparent;
             c.tab_foreground = c.secondary_foreground;
-            c.tab_active = c.popover;
+            c.tab_active = color(palette.tab_selected_bg());
             c.tab_active_foreground = c.foreground;
             c.danger = color(ui.diagnostic_error);
             // The component editor resolves its default error text through red.
@@ -106,7 +107,7 @@ macro_rules! sync_gpui_theme {
             let editor = &mut ::std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
             editor.editor_background = Some(color(ui.bg_editor));
             editor.editor_gutter_background = editor.editor_background;
-            editor.editor_foreground = Some(c.foreground);
+            editor.editor_foreground = Some(color(provider.syntax().text));
             editor.editor_active_line = Some(color(provider.syntax().current_line));
             editor.editor_line_number = Some(c.muted_foreground);
             editor.editor_active_line_number = Some(c.foreground);

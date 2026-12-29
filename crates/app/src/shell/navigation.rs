@@ -34,7 +34,7 @@ impl Workbench {
         self.temporary = false;
         self.hud = false;
         self.preview(
-            PreviewCommand::SetMode(if preset == LayoutPreset::Review {
+            PreviewCommand::SetMode(if self.settings.spread || preset == LayoutPreset::Review {
                 PreviewViewMode::TwoPageSpread
             } else {
                 PreviewViewMode::SingleContinuous
@@ -64,6 +64,18 @@ impl Workbench {
         cx.notify()
     }
     pub(super) fn intent(&mut self, intent: AppIntent, w: &mut Window, cx: &mut Cx) {
+        if let Some(folder) = &self.folder
+            && let AppIntent::OpenFile(path) | AppIntent::SetMainEntry(path) = &intent
+            && project::is_typ(path)
+            && let Ok(rel) = path.strip_prefix(&folder.root)
+        {
+            self.open_request(
+                launch::Open::Exact(ProjectConfig::new(&folder.root, rel)),
+                w,
+                cx,
+            );
+            return;
+        }
         match intent {
             AppIntent::OpenFile(path) => self.navigate(path, None, w, cx),
             AppIntent::SetMainEntry(path) => {
@@ -404,7 +416,7 @@ impl Workbench {
                 v.command(PreviewCommand::SetPaper(self.settings.paper()));
                 v.command(PreviewCommand::SetSync(self.settings.sync()));
                 self.settings.configure_canvas(v);
-                if self.layout == LayoutPreset::Review {
+                if self.settings.spread || self.layout == LayoutPreset::Review {
                     v.command(PreviewCommand::SetMode(PreviewViewMode::TwoPageSpread))
                 }
                 v.set_compile_deferred(p.deferred, cx);
@@ -462,7 +474,10 @@ impl Workbench {
             })
             .detach();
             cx.observe(&canvas, |s, v, cx| {
-                if s.canvas.as_ref() == Some(&v) && s.page(cx) != s.perf.current_page {
+                if s.canvas.as_ref() == Some(&v)
+                    && (s.page(cx) != s.perf.current_page
+                        || s.perf.cache_used_bytes != Some(v.read(cx).stats().used() as u64))
+                {
                     s.sample(cx);
                 }
             })

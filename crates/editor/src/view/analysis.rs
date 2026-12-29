@@ -17,9 +17,14 @@ pub(super) struct State {
     compiler: Option<math::Compiler>,
     pub uploads: vector::Uploads,
     pub atoms: Vec<ConcealmentAtom>,
+    pub hints: Vec<inlay::Hint>,
     pub images: Vec<(Range<usize>, String)>,
 }
 impl State {
+    pub fn invalidate_hints(&mut self) {
+        self.parsed = None;
+        self.hints.clear();
+    }
     pub fn cancel(&self) {
         if let Some(active) = &self.active {
             active.store(true, Ordering::Release);
@@ -31,7 +36,7 @@ impl State {
     pub fn reset(&mut self, cx: &mut Context<EditorView>) {
         self.cancel();
         self.ready = None;
-        self.parsed = None;
+        self.invalidate_hints();
         self.images.clear();
         drop_images(&self.atoms, None, cx);
         self.uploads.clear();
@@ -244,9 +249,20 @@ impl EditorView {
         let id = self.id;
         let text = self.snapshot();
         let dirty = std::mem::take(&mut self.dirty);
+        let hint_config = self.hint_config;
         let config = self.analysis.config;
         let work = cx.background_spawn(async move {
             let (a, f) = parser.analyze(id, text.clone(), q, dirty);
+            let mut hints = vec![];
+            if hint_config.enabled {
+                for r in &a.request.visible {
+                    let (root, base) = parser.window(r.clone());
+                    parser
+                        .signatures
+                        .extract(&root, base, r, hint_config, &mut hints);
+                }
+                hints.sort_by_key(|h| h.at);
+            }
             let mini = mini.map(|lines| parser.miniature(&text, lines));
             let visual = need_visual.then(|| {
                 let mut jobs = Candidates::default();
@@ -258,10 +274,10 @@ impl EditorView {
                 }
                 jobs
             });
-            (parser, a, f, visual, mini)
+            (parser, a, f, visual, mini, hints)
         });
         cx.spawn(async move |view, cx| {
-            let (parser, result, folds, visual, mini) = work.await;
+            let (parser, result, folds, visual, mini, hints) = work.await;
             let _ = view.update(cx, move |this, cx| {
                 this.parser = Some(parser);
                 if this.rev == result.request.rev {
@@ -272,6 +288,9 @@ impl EditorView {
                         this.folds = folds
                     }
                     if !this.composing && this.analysis.desired.as_ref() == Some(&range) {
+                        if this.hint_config == hint_config {
+                            this.analysis.hints = hints;
+                        }
                         this.spans = result.spans;
                         if this.selection.head_utf8 == result.request.cursor {
                             this.pair = result.pair;

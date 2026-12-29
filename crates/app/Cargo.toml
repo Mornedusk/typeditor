@@ -32,6 +32,7 @@ typeditor-preview.workspace = true
 typeditor-editor.workspace = true
 typeditor-sidebar.workspace = true
 typeditor-export.workspace = true
+typeditor-ai.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true

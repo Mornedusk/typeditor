@@ -8,8 +8,6 @@ use gpui_component::{
 };
 use settings::Label as L;
 
-use resize::{Axis, ResizableEdge};
-
 #[derive(Default)]
 pub(super) struct History {
     entries: Vec<TabId>,
@@ -119,75 +117,6 @@ const GROUPS: &[(L, &[MenuCommand])] = &[
     (L::MenuHelp, &[Run(K::Shortcuts), Run(K::CommandPalette)]),
 ];
 impl Workbench {
-    pub(super) fn assistant(&self, width: f32, cx: &mut Cx) -> Div {
-        let ui = self.ui();
-        let panel = col()
-            .debug_selector(|| "assistant-panel".into())
-            .size_full()
-            .occlude()
-            .rounded(px(POPOVER_RADIUS))
-            .border_1()
-            .border_color(rgb(ui.border_subtle))
-            .bg(rgb(ui.bg_sidebar))
-            .gap_3()
-            .p_3()
-            .child(
-                row()
-                    .gap_2()
-                    .child(icon("assistant", 16., ui.accent_fg))
-                    .child(self.settings.label(L::Assistant))
-                    .child(spacer())
-                    .child(
-                        self.action("close-assistant", "×", false, cx, |s, w, cx| {
-                            s.menu_command(&Assistant, w, cx)
-                        })
-                        .rounded(px(ROW_RADIUS))
-                        .aria_label(self.t(K::Close)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(ui.text_secondary))
-                    .child(self.settings.label(L::AssistantHint)),
-            )
-            .child(
-                col()
-                    .flex_1()
-                    .child(gpui_component::input::Textarea::new(&self.draft).h_full()),
-            )
-            .child(row().justify_end().child(self.primary_action(
-                "copy-draft",
-                self.settings.label(L::CopyDraft),
-                "copy",
-                cx,
-                |s, _, cx| {
-                    let text = s.draft.read(cx).value().to_string();
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text))
-                    }
-                },
-            )));
-        col()
-            .relative()
-            .w(px(width))
-            .h_full()
-            .flex_shrink_0()
-            .py(px(6.))
-            .pr(px(6.))
-            .child(panel)
-            .child(
-                ResizableEdge::new("assistant-resize", Axis::X, 260., 620.)
-                    .reversed()
-                    .reset(340.)
-                    .handle(width, cx, |s, value| {
-                        s.settings.assistant_width = value;
-                        s.width_dirty = true;
-                    })
-                    .top_0()
-                    .left(px(-4.)),
-            )
-    }
     fn menu_label(&self, command: MenuCommand) -> String {
         let label = match command {
             Assistant => L::ToggleAssistant,
@@ -317,7 +246,7 @@ impl Workbench {
                         .ghost()
                         .small()
                         .compact()
-                        .label("⋯")
+                        .child(icon("more-horizontal", 16., ui.text_secondary))
                         .dropdown_menu(move |mut menu, _, cx| {
                             let Some(entity) = weak.upgrade() else {
                                 return menu;
@@ -347,6 +276,21 @@ impl Workbench {
                 );
             }
         }
+        if let Some(project) = &self.project {
+            bar = self.workspace_title(bar, name(project.root()), width, cx);
+        }
+        TitleBar::new()
+            .h(px(METRICS.title_bar_height))
+            .on_close_window(cx.listener(|s, _, w, cx| {
+                if s.can_close(w, cx) {
+                    w.remove_window()
+                }
+            }))
+            .child(bar)
+    }
+
+    fn workspace_title(&self, mut bar: Div, project: String, width: f32, cx: &mut Cx) -> Div {
+        let ui = self.ui();
         let mut center = row().flex_1().min_w_0().justify_center().gap(px(2.));
         if width > 660. {
             for (delta, glyph, key) in [
@@ -371,26 +315,19 @@ impl Workbench {
                 );
             }
         }
-        let project = self
-            .project
-            .as_ref()
-            .map(|p| name(p.root()))
-            .or_else(|| self.active_media().map(|m| name(&m.file.path)))
-            .unwrap_or_else(|| self.t(K::CommandPalette));
         let tip = format!("{}  {}", self.t(K::CommandPalette), dialogs::keys("Ctrl+K"));
         center = center.child(
             self.action("title-search", "", false, cx, |s, w, cx| {
                 s.command(K::CommandPalette, w, cx)
             })
             .aria_label(tip.clone())
-            .flex_1()
+            .debug_selector(|| "title-search".into())
+            .w(px(240.))
+            .max_w(px(280.))
+            .flex_shrink(1.)
             .min_w_0()
-            .max_w(px(400.))
             .h(px(26.))
             .gap_2()
-            .border_1()
-            .border_color(rgb(ui.control_border()))
-            .bg(rgb(ui.bg_sidebar))
             .child(icon("search", 14., ui.text_muted))
             .child(div().truncate().child(project))
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
@@ -427,7 +364,7 @@ impl Workbench {
                     glyph,
                     17.,
                     if active {
-                        ui.accent_fg
+                        ui.text_primary
                     } else {
                         ui.text_secondary
                     },
@@ -435,14 +372,7 @@ impl Workbench {
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
             );
         }
-        TitleBar::new()
-            .h(px(METRICS.title_bar_height))
-            .on_close_window(cx.listener(|s, _, w, cx| {
-                if s.can_close(w, cx) {
-                    w.remove_window()
-                }
-            }))
-            .child(bar)
+        bar
     }
 }
 

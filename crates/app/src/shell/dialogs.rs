@@ -116,6 +116,12 @@ impl Workbench {
             let m = k.modifiers;
             let cmd = if m.secondary(cx) && !m.alt {
                 match (m.shift, key) {
+                    (false, "l") if self.editor().is_some() => {
+                        self.attach_reference(cx);
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     (false, "k") => K::CommandPalette,
                     (false, "p") => K::QuickOpen,
                     (false, "b") => K::ToggleSidebar,
@@ -363,6 +369,9 @@ impl Workbench {
             self.restore = w.focused(cx)
         }
         if matches!(modal, Modal::Settings) {
+            if self.settings.needs_harness_detection() {
+                self.detect_harnesses(false, w, cx);
+            }
             self.settings.reset_input();
             let fonts: Arc<gpui::TextSystem> = Arc::clone(w.text_system());
             work(
@@ -382,6 +391,8 @@ impl Workbench {
         cx.notify()
     }
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.close_queue.clear();
+        self.close_after_save = None;
         self.modal = None;
         self.notice = None;
         self.palette.serial += 1;
@@ -402,12 +413,12 @@ impl Workbench {
         let (root, files, index, pubn) = if let Some(p) = &self.project {
             (
                 p.root().to_owned(),
-                p.files.clone(),
+                Some(p.tree.clone()),
                 p.compiler.search_index(p.wanted).ok(),
                 p.latest.clone(),
             )
         } else {
-            (PathBuf::new(), Arc::from([]), None, None)
+            (PathBuf::new(), None, None, None)
         };
         self.palette.serial += 1;
         let serial = self.palette.serial;
@@ -466,7 +477,7 @@ impl Workbench {
                     }
                 }
                 if main || matches!(prefix, ' ' | '/') {
-                    for path in files.iter() {
+                    for path in files.iter().flat_map(explorer::Explorer::files) {
                         if main && !path.extension().is_some_and(|e| e == "typ") {
                             continue;
                         }
@@ -744,7 +755,9 @@ impl Workbench {
                                 false,
                                 cx,
                                 move |s, w, cx| {
+                                    let remaining = std::mem::take(&mut s.close_queue);
                                     s.dismiss(w, cx);
+                                    s.close_queue = remaining;
                                     if let Some(id) = target {
                                         s.close_tab(id, true, w, cx)
                                     } else {
@@ -761,7 +774,10 @@ impl Workbench {
                                 "save",
                                 cx,
                                 move |s, w, cx| {
+                                    let remaining = std::mem::take(&mut s.close_queue);
                                     s.dismiss(w, cx);
+                                    s.close_queue = remaining;
+                                    s.close_after_save = target;
                                     for t in &s.tabs {
                                         if target.map_or_else(|| t.dirty(cx), |id| id == t.id) {
                                             t.view.update(cx, |v, cx| v.request_save(w, cx));
@@ -806,17 +822,17 @@ impl Workbench {
             .child(
                 col()
                     .w(px(if matches!(modal, Modal::Settings) {
-                        900.
+                        980.
                     } else {
                         620.
                     }))
-                    .when(matches!(modal, Modal::Settings), |d| d.h(px(640.)))
+                    .when(matches!(modal, Modal::Settings), |d| d.h(px(720.)))
                     .max_w(px(f32::from(w.viewport_size().width) - 28.))
-                    .max_h(px(f32::from(w.viewport_size().height) - 44.))
+                    .max_h(px(f32::from(w.viewport_size().height) - 48.))
                     .rounded(px(DIALOG_RADIUS))
                     .border_1()
                     .border_color(rgb(ui.border_strong))
-                    .bg(rgb(ui.bg_elevated))
+                    .bg(rgb(self.theme.dialog_bg()))
                     .shadow_md()
                     .p(px(18.))
                     .gap_3()
@@ -829,7 +845,11 @@ impl Workbench {
                                     .child(self.t(title)),
                             )
                             .child(spacer())
-                            .child(self.button(K::Close, "×", false, cx)),
+                            .child(self.button(K::Close, "", false, cx).child(chrome::icon(
+                                "x",
+                                14.,
+                                ui.text_primary,
+                            ))),
                     )
                     .child(if matches!(modal, Modal::Settings) {
                         col()

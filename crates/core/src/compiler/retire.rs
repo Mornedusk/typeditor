@@ -1,5 +1,8 @@
 //! Maintenance-thread ownership of retired compiler allocations.
-use super::{DiagnosticIndex, Project, Published, SearchIndex};
+use super::{
+    DependencyEdge, DependencyGraph, DependencyNode, DiagnosticIndex, Project, Published,
+    SearchIndex,
+};
 use crate::contracts::{
     BuildPublication, DiagnosticItem, FrozenWorld, OutlineEntry, PageIndex, PagedDocument,
     PreviewSnapshot, SourceMap,
@@ -40,6 +43,9 @@ pub(super) struct Retired {
     publications: Pins<BuildPublication>,
     intervals: Pins<DiagnosticIndex>,
     search: Pins<SearchIndex>,
+    graphs: Pins<DependencyGraph>,
+    nodes: Pins<[DependencyNode]>,
+    edges: Pins<[DependencyEdge]>,
     worlds: Pins<dyn FrozenWorld>,
     snapshots: Pins<PreviewSnapshot>,
     documents: Pins<PagedDocument>,
@@ -66,6 +72,11 @@ impl Retired {
         pin(&mut self.publications, &p.publication);
         pin(&mut self.intervals, &p.diagnostics);
         pin(&mut self.search, &p.search);
+        for graph in std::iter::once(&p.graph).chain(&p.previous_graph) {
+            pin(&mut self.graphs, graph);
+            pin(&mut self.nodes, &graph.nodes);
+            pin(&mut self.edges, &graph.edges);
+        }
         pin(&mut self.outlines, &p.search.outline);
         pin(&mut self.sources, &p.publication.source_map);
         pin(&mut self.diagnostics, &p.publication.diagnostics);
@@ -91,6 +102,9 @@ impl Retired {
         sweep(&mut self.publications);
         sweep(&mut self.intervals);
         sweep(&mut self.search);
+        sweep(&mut self.graphs);
+        sweep_unsized(&mut self.nodes);
+        sweep_unsized(&mut self.edges);
         sweep_unsized(&mut self.worlds);
         sweep(&mut self.snapshots);
         sweep(&mut self.documents);
@@ -109,6 +123,9 @@ impl Retired {
             && self.publications.is_empty()
             && self.intervals.is_empty()
             && self.search.is_empty()
+            && self.graphs.is_empty()
+            && self.nodes.is_empty()
+            && self.edges.is_empty()
             && self.snapshots.is_empty()
             && self.pages.is_empty()
             && self.sources.is_empty()

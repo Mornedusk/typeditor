@@ -26,7 +26,7 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    fn of(path: &Path) -> Self {
+    pub(super) fn of(path: &Path) -> Self {
         match path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -77,6 +77,7 @@ pub(super) struct Node {
     search: String,
     end: usize,
     pub child_count: usize,
+    pub role: Option<&'static str>,
 }
 
 impl Node {
@@ -100,6 +101,7 @@ impl Node {
             search,
             end: 0,
             child_count: 0,
+            role: None,
         }
     }
 }
@@ -108,6 +110,14 @@ pub(super) fn files(
     root: &Path,
     files: impl IntoIterator<Item = PathBuf>,
     dependencies: &[PathBuf],
+) -> Vec<Node> {
+    project_nodes(root, files, dependencies, &HashSet::new())
+}
+pub(super) fn project_nodes(
+    root: &Path,
+    files: impl IntoIterator<Item = PathBuf>,
+    dependencies: &[PathBuf],
+    dirs: &HashSet<PathBuf>,
 ) -> Vec<Node> {
     let mut paths = BTreeMap::new();
     let deps: HashSet<_> = dependencies.iter().map(|p| root.join(p)).collect();
@@ -128,9 +138,13 @@ pub(super) fn files(
             }
             paths.insert(ancestor.to_owned(), FileKind::Folder);
         }
-        paths
-            .entry(relative.to_owned())
-            .or_insert_with(|| FileKind::of(&full));
+        paths.entry(relative.to_owned()).or_insert_with(|| {
+            if dirs.contains(&full) {
+                FileKind::Folder
+            } else {
+                FileKind::of(&full)
+            }
+        });
     }
     // Order folders before files within each directory, preserving preorder
     // so a collapsed subtree is contiguous in the flat index.
@@ -164,6 +178,7 @@ pub(super) fn files(
         );
         node.search = relative.to_string_lossy().replace('\\', "/").to_lowercase();
         if kind == FileKind::Folder {
+            node.row.has_children = true;
             parents.insert(relative, nodes.len());
         }
         nodes.push(node);
@@ -221,8 +236,13 @@ struct Folds {
 
 impl Folds {
     fn default_open(&self, row: &Row) -> bool {
-        !matches!(row.kind, RowKind::File { .. })
-            && !matches!((&row.kind, self.depth), (RowKind::Outline { level, .. }, Some(limit)) if *level >= limit)
+        !matches!(
+            row.kind,
+            RowKind::File {
+                kind: FileKind::Folder,
+                ..
+            }
+        ) && !matches!((&row.kind, self.depth), (RowKind::Outline { level, .. }, Some(limit)) if *level >= limit)
     }
     fn open(&self, row: &Row) -> bool {
         self.overrides

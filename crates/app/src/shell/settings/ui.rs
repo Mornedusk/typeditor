@@ -141,7 +141,20 @@ impl AppSettings {
             EditField::AgentCommand
                 if value.len() <= 4096 && !value.chars().any(char::is_control) =>
             {
-                self.agent.command = value.into()
+                self.agent.current_mut().executable_path = (!value.is_empty()).then(|| value.into())
+            }
+            EditField::AgentName if !value.is_empty() => {
+                self.agent.current_mut().display_name = value.into()
+            }
+            EditField::AgentWorkDir => {
+                self.agent.current_mut().working_dir = (!value.is_empty()).then(|| value.into())
+            }
+            EditField::AgentModel => self.agent.current_mut().default_model = value.into(),
+            EditField::AgentArgs => {
+                let Ok(args) = serde_json::from_str::<Vec<String>>(value) else {
+                    return false;
+                };
+                self.agent.current_mut().extra_args = args;
             }
             EditField::Delay => {
                 let Ok(ms @ 0..=400) = value.parse::<u64>() else {
@@ -150,6 +163,12 @@ impl AppSettings {
                 self.debounce_ms = Some(ms)
             }
             _ => return false,
+        }
+        if matches!(
+            self.editing,
+            EditField::AgentCommand | EditField::AgentArgs | EditField::AgentWorkDir
+        ) {
+            self.agent.detection.remove(&self.agent.active);
         }
         self.normalize();
         self.reset_input();
@@ -162,7 +181,13 @@ fn choices() -> Div {
 }
 
 impl Workbench {
-    fn field(&self, title: String, hint: L, controls: impl IntoElement, narrow: bool) -> Div {
+    pub(in crate::shell::settings) fn field(
+        &self,
+        title: String,
+        hint: L,
+        controls: impl IntoElement,
+        narrow: bool,
+    ) -> Div {
         let ui = self.ui();
         let info = col()
             .gap(px(3.))
@@ -182,13 +207,15 @@ impl Workbench {
         };
         group
             .flex_shrink_0()
-            .py(px(12.))
+            .min_h(px(28.))
+            .pl(px(22.))
+            .py(px(2.))
             .border_b_1()
             .border_color(rgb(ui.border_subtle))
             .child(controls)
     }
 
-    fn dropdown<T: Clone + Eq + 'static>(
+    pub(in crate::shell::settings) fn dropdown<T: Clone + Eq + 'static>(
         &self,
         id: &'static str,
         selected: T,
@@ -223,7 +250,7 @@ impl Workbench {
             })
     }
 
-    fn select<T: Clone + Eq + 'static>(
+    pub(in crate::shell::settings) fn select<T: Clone + Eq + 'static>(
         &self,
         id: &'static str,
         value: T,
@@ -236,7 +263,7 @@ impl Workbench {
         })
     }
 
-    fn toggle(
+    pub(in crate::shell::settings) fn toggle(
         &self,
         title: String,
         hint: L,
@@ -261,12 +288,11 @@ impl Workbench {
         let nav = col()
             .debug_selector(|| "settings-nav".into())
             .flex_shrink_0()
-            .w(px(if width < 650. { 136. } else { 180. }))
+            .w(relative(0.225))
             .h_full()
-            .bg(rgb(ui.bg_sidebar))
-            .rounded(px(POPOVER_RADIUS))
-            .p(px(ROW_INSET))
-            .gap_1()
+            .bg(rgb(ui.bg_elevated))
+            .border_r_1()
+            .border_color(rgb(ui.border_strong))
             .children(TABS.into_iter().enumerate().map(|(i, cat)| {
                 let active = cfg.category == cat;
                 row()
@@ -276,7 +302,6 @@ impl Workbench {
                     .role(Role::Tab)
                     .aria_selected(active)
                     .aria_label(cfg.category_name(cat, &self.tr))
-                    .rounded(px(ROW_RADIUS))
                     .min_h(px(34.))
                     .px_2()
                     .py_1()
@@ -301,7 +326,7 @@ impl Workbench {
                         ][i],
                         16.,
                         if active {
-                            ui.accent_fg
+                            ui.text_primary
                         } else {
                             ui.text_secondary
                         },
@@ -325,21 +350,23 @@ impl Workbench {
         hbox()
             .debug_selector(|| "settings-columns".into())
             .size_full()
-            .gap(px(16.))
             .child(nav)
             .child(
                 col()
                     .debug_selector(|| "settings-content".into())
                     .flex_1()
                     .h_full()
-                    .px(px(if narrow { 6. } else { 24. }))
-                    .py(px(20.))
-                    .gap_3()
+                    .px(px(if narrow { 6. } else { 16. }))
+                    .pt(px(11.))
+                    .pb(px(16.))
+                    .gap(px(6.))
                     .child(
-                        div()
+                        row()
+                            .h(px(22.))
+                            .gap(px(8.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(15.))
-                            .child(cfg.category_name(cfg.category, &self.tr)),
+                            .child(cfg.category_name(cfg.category, &self.tr))
+                            .child(div().h(px(1.)).flex_1().bg(rgb(ui.border_strong))),
                     )
                     .child(
                         div()
@@ -416,101 +443,7 @@ impl Workbench {
             ))
     }
 
-    fn agent_panel(&self, narrow: bool, cx: &mut Cx) -> Div {
-        let c = &self.settings;
-        let a = &c.agent;
-        let tools = [
-            (Backend::Codex, "Codex".into()),
-            (Backend::Agy, "AGY (Antigravity)".into()),
-            (Backend::Dsh, "DSH (DeepSeek Harness)".into()),
-            (Backend::OpenCode, "OpenCode".into()),
-            (Backend::ClaudeCode, "Claude Code".into()),
-            (Backend::CustomAcp, c.label(L::CustomAcp)),
-        ];
-        let levels = [
-            (Effort::Low, L::EffortLow),
-            (Effort::Medium, L::EffortMedium),
-            (Effort::High, L::EffortHigh),
-            (Effort::XHigh, L::EffortXHigh),
-        ];
-        let path = if a.command.is_empty() {
-            c.label(L::SystemDefault)
-        } else {
-            a.command.clone()
-        };
-        col()
-            .debug_selector(|| "agent-settings".into())
-            .child(self.field(
-                c.label(L::AgentBackend),
-                L::BackendHint,
-                self.select("agent-backend", a.backend, tools, cx, |c, v| {
-                    c.agent.backend = v
-                }),
-                narrow,
-            ))
-            .child(self.field(
-                c.label(L::Reasoning),
-                L::EffortHint,
-                self.select(
-                    "agent-effort",
-                    a.reasoning_effort,
-                    levels.map(|(v, k)| (v, c.label(k))),
-                    cx,
-                    |c, v| c.agent.reasoning_effort = v,
-                ),
-                narrow,
-            ))
-            .child(self.toggle(
-                c.label(L::Fast),
-                L::FastHint,
-                a.fast,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.agent.fast = !c.agent.fast),
-            ))
-            .child(self.toggle(
-                c.label(L::AutoSelection),
-                L::AutoHint,
-                a.implicit_selection,
-                narrow,
-                cx,
-                |s, w, cx| {
-                    s.change_settings(w, cx, |c| {
-                        c.agent.implicit_selection = !c.agent.implicit_selection
-                    })
-                },
-            ))
-            .child(
-                self.field(
-                    c.label(L::AgentCommand),
-                    L::PathHint,
-                    self.edit_field(EditField::AgentCommand, path, cx)
-                        .w(px(220.))
-                        .truncate()
-                        .border_1()
-                        .border_color(rgb(self.ui().control_border()))
-                        .child(chrome::icon("write", 14., self.ui().text_secondary)),
-                    narrow,
-                ),
-            )
-            .when(c.editing == EditField::AgentCommand, |d| {
-                d.child(self.edit_control(cx))
-            })
-            .child(self.field(
-                c.label(L::ContextLimit),
-                L::BudgetHint,
-                self.select(
-                    "agent-budget",
-                    a.context_kib,
-                    [16, 32, 64, 128].map(|v| (v, format!("{v} KiB"))),
-                    cx,
-                    |c, v| c.agent.context_kib = v,
-                ),
-                narrow,
-            ))
-    }
-
-    fn setting(
+    pub(in crate::shell::settings) fn setting(
         &self,
         id: impl Into<ElementId>,
         name: impl Into<SharedString>,
@@ -523,9 +456,15 @@ impl Workbench {
         })
     }
 
-    fn edit_field(&self, which: EditField, label: String, cx: &mut Cx) -> Stateful<Div> {
-        self.action(
+    pub(in crate::shell::settings) fn edit_field(
+        &self,
+        which: EditField,
+        label: String,
+        cx: &mut Cx,
+    ) -> Stateful<Div> {
+        self.icon_action(
             ("edit-setting", which as usize),
+            "write",
             label,
             self.settings.editing == which,
             cx,
@@ -537,7 +476,11 @@ impl Workbench {
         self.settings.invalid = false;
         let value = match which {
             EditField::Primary => self.settings.primary_font.clone(),
-            EditField::AgentCommand => self.settings.agent.command.clone(),
+            EditField::AgentCommand
+            | EditField::AgentModel
+            | EditField::AgentArgs
+            | EditField::AgentWorkDir
+            | EditField::AgentName => self.settings.agent.field_value(which),
             EditField::Delay => self.settings.debounce_ms.unwrap_or(100).to_string(),
             _ => String::new(),
         };
@@ -549,7 +492,7 @@ impl Workbench {
         cx.notify()
     }
 
-    fn edit_control(&self, cx: &mut Cx) -> Div {
+    pub(in crate::shell::settings) fn edit_control(&self, cx: &mut Cx) -> Div {
         col()
             .gap_1()
             .child(
@@ -694,16 +637,6 @@ impl Workbench {
             col().gap_1().w(px(220.)).child(select).child(
                 row()
                     .justify_end()
-                    .when(!primary && !cfg.fallback_fonts.is_empty(), |d| {
-                        d.child(
-                            self.setting("remove-font", "×", false, cx, |c| {
-                                if !c.fallback_fonts.is_empty() {
-                                    c.fallback_fonts.remove(0);
-                                }
-                            })
-                            .aria_label(cfg.label(L::RemoveFont)),
-                        )
-                    })
                     .child(self.edit_field(which, cfg.label(L::OtherFont), cx)),
             )
         };
@@ -715,13 +648,19 @@ impl Workbench {
             |c, v| c.font_size_px = v,
         );
         let leading = choices()
-            .child(self.setting("height-down", "−", false, cx, |c| {
-                c.line_height = ((c.line_height * 100.).round() - 1.) / 100.
-            }))
+            .child(
+                self.setting("height-down", "", false, cx, |c| {
+                    c.line_height = ((c.line_height * 100.).round() - 1.) / 100.
+                })
+                .child(chrome::icon("zoom-out", 16., self.ui().text_secondary)),
+            )
             .child(format!("{:.2} ×", cfg.line_height))
-            .child(self.setting("height-up", "＋", false, cx, |c| {
-                c.line_height = ((c.line_height * 100.).round() + 1.) / 100.
-            }))
+            .child(
+                self.setting("height-up", "", false, cx, |c| {
+                    c.line_height = ((c.line_height * 100.).round() + 1.) / 100.
+                })
+                .child(chrome::icon("zoom-in", 16., self.ui().text_secondary)),
+            )
             .child(self.setting("height-default", "1.57", false, cx, |c| {
                 c.line_height = 1.57
             }));
@@ -747,6 +686,49 @@ impl Workbench {
                 font_select(EditField::Fallback, cx),
                 narrow,
             ))
+            .children(cfg.fallback_fonts.iter().enumerate().map(|(i, font)| {
+                let mut line = row()
+                    .h(px(28.))
+                    .pl(px(22.))
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_color(rgb(self.ui().text_muted))
+                            .child((i + 1).to_string()),
+                    )
+                    .child(div().flex_1().truncate().child(font.clone()));
+                for (op, glyph) in ["chevron-up", "chevron-down", "x"].into_iter().enumerate() {
+                    if (op == 0 && i == 0) || (op == 1 && i + 1 == cfg.fallback_fonts.len()) {
+                        continue;
+                    }
+                    line = line.child(
+                        self.setting(("chain", i * 3 + op), "", false, cx, move |c| {
+                            if i >= c.fallback_fonts.len() {
+                                return;
+                            }
+                            match op {
+                                0 if i > 0 => c.fallback_fonts.swap(i, i - 1),
+                                1 if i + 1 < c.fallback_fonts.len() => {
+                                    c.fallback_fonts.swap(i, i + 1)
+                                }
+                                2 => {
+                                    c.fallback_fonts.remove(i);
+                                }
+                                _ => {}
+                            }
+                        })
+                        .size(px(24.))
+                        .px_0()
+                        .aria_label(cfg.label([L::MoveEarlier, L::MoveLater, L::RemoveFont][op]))
+                        .child(chrome::icon(
+                            glyph,
+                            14.,
+                            self.ui().text_secondary,
+                        )),
+                    );
+                }
+                line
+            }))
             .when(cfg.editing == EditField::Fallback, |d| {
                 d.child(self.edit_control(cx))
             })
@@ -775,6 +757,30 @@ impl Workbench {
                 narrow,
                 cx,
                 |s, w, cx| s.change_settings(w, cx, |c| c.minimap_enabled = !c.minimap_enabled),
+            ))
+            .child(self.toggle(
+                self.t(K::InlayHints),
+                L::InlayHint,
+                cfg.inlay,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.inlay = !c.inlay),
+            ))
+            .child(self.toggle(
+                self.t(K::InlayParameterHints),
+                L::ParamHint,
+                cfg.parameters,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.parameters = !c.parameters),
+            ))
+            .child(self.toggle(
+                self.t(K::InlayTypeHints),
+                L::TypeHint,
+                cfg.inferred,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.inferred = !c.inferred),
             ))
             .child(self.field(
                 cfg.label(L::TabWidth),
@@ -1040,6 +1046,14 @@ impl Workbench {
             |c, v| c.render_workers = v,
         );
         col()
+            .child(self.toggle(
+                self.t(K::TwoPageSpread),
+                L::SpreadHint,
+                cfg.spread,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.spread = !c.spread),
+            ))
             .child(self.field(self.t(K::SyncLockDefault), L::SyncHint, sync, narrow))
             .child(self.toggle(
                 self.t(K::ToggleDarkPaper),

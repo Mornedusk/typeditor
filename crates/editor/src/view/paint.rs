@@ -2,7 +2,7 @@
 //! mouse hits, platform input bounds and painting all see this generation.
 use super::{
     EditorView, FormatStatus, TextKey, diagnostics,
-    projection::{Ink, Row},
+    projection::{Ink, Row, RowKind},
 };
 use gpui::{
     App, Bounds, ContentMask, Context, Element, ElementId, ElementInputHandler, Entity, Font,
@@ -145,7 +145,31 @@ fn fragments(row: &Row, range: &Range<usize>, mut emit: impl FnMut(f32, f32)) {
     }
 }
 
+fn action_box(viewport: Bounds<Pixels>, top: Pixels, index: usize) -> Bounds<Pixels> {
+    let width = px(82.).min(viewport.size.width * 0.5);
+    Bounds::new(
+        point(viewport.right() - width * (2 - index) as f32, top + px(2.)),
+        size(width, px(24.)),
+    )
+}
+
 impl EditorView {
+    pub(super) fn review_action(&self, p: gpui::Point<Pixels>) -> Option<(u64, bool)> {
+        if self.composing || self.review.0.is_empty() || !self.projection.viewport.contains(&p) {
+            return None;
+        }
+        for (row, top) in self.projection.rows() {
+            if let RowKind::Actions(id) = row.kind {
+                for i in 0..2 {
+                    if action_box(self.projection.viewport, top, i).contains(&p) {
+                        return Some((id, i == 0));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn paint_viewport(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -173,7 +197,54 @@ impl EditorView {
             pulse.and_then(|(byte, alpha)| projection.bounds(byte).map(|b| (b.top(), alpha)));
         let mut last = None;
         let font_size = px(self.palette.metrics.editor_font_size);
+        let dark = self.palette.dark;
+        let number_size = (font_size - px(1.)).max(px(1.));
+        let reviewing = !self.review.0.is_empty() && !self.composing;
+        let deletion = |row: &Row| {
+            reviewing
+                && row.kind == RowKind::Source
+                && self.review.touching(row.source.clone()).iter().any(|h| {
+                    let r = &h.replace_utf8;
+                    !r.is_empty()
+                        && r.end > row.source.start
+                        && (r.start < row.source.end
+                            || row.end_of_line && r.start == row.source.end)
+                })
+        };
         for (row, top) in projection.rows() {
+            if let RowKind::Actions(id) = row.kind {
+                for (i, (key, glyph, color)) in [
+                    (TextKey::AcceptHunk, "✓", ui.diagnostic_success),
+                    (TextKey::RejectHunk, "×", ui.diagnostic_error),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let area = action_box(viewport, top, i);
+                    if self.chrome.action_hover == Some((id, i == 0)) {
+                        window.paint_quad(fill(area, Hsla::from(rgb(color)).opacity(0.13)));
+                    }
+                    let label = row.labels[i].get_or_init(|| {
+                        let text = format!("{glyph} {}", self.strings.text(key));
+                        let mut run = window.text_style().to_run(text.len());
+                        run.color = rgb(color).into();
+                        Box::new(window.text_system().shape_line(
+                            text.into(),
+                            px(13.),
+                            &[run],
+                            None,
+                        ))
+                    });
+                    paint_text(
+                        label,
+                        area.center().x - label.width * 0.5,
+                        area.center().y + (label.ascent - label.descent) * 0.5,
+                        window,
+                        cx,
+                    );
+                }
+                continue;
+            }
             let active = caret.is_some_and(|c| c.top() == top);
             if active && selected.is_empty() {
                 window.paint_quad(fill(
@@ -199,11 +270,58 @@ impl EditorView {
                 );
                 window.paint_quad(fill(bar, glow.opacity(alpha)).corner_radii(px(1.5)));
             }
+            let inserted = row.kind == RowKind::Inserted;
+            if inserted || deletion(row) {
+                let (bg, tint, sign) = if inserted {
+                    (
+                        if dark { 0x294436 } else { 0xbee6be },
+                        ui.diagnostic_success,
+                        "+",
+                    )
+                } else {
+                    (
+                        if dark { 0x45302b } else { 0xffd5cc },
+                        ui.diagnostic_error,
+                        "−",
+                    )
+                };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.left(), top),
+                        size(bounds.size.width, px(row.height)),
+                    ),
+                    rgb(bg),
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(bounds.left(), top), size(px(2.), px(row.height))),
+                    rgb(tint),
+                ));
+                let sign = row.sign.get_or_init(|| {
+                    let mut run = window.text_style().to_run(sign.len());
+                    run.color = rgb(tint).into();
+                    Box::new(
+                        window
+                            .text_system()
+                            .shape_line(sign.into(), px(13.), &[run], None),
+                    )
+                });
+                paint_text(
+                    sign,
+                    viewport.left() - px(10.) - sign.width * 0.5,
+                    top + px(row.baseline),
+                    window,
+                    cx,
+                );
+                if inserted {
+                    continue;
+                }
+            }
             if last == Some(row.lines.start) && row.lines.len() == 1 {
                 continue;
             }
             last = Some(row.lines.start);
             if !self.composing
+                && !reviewing
                 && let Some(closed) = self.fold_state(row.lines.start)
             {
                 let center = point(viewport.left() - px(6.), top + px(row.height * 0.5));
@@ -232,25 +350,25 @@ impl EditorView {
                 run.color = rgb(if active {
                     ui.text_primary
                 } else {
-                    ui.text_muted
+                    if dark { 0x7f8389 } else { 0x737680 }
                 })
                 .into();
                 let mut line = window.text_system().shape_line(
                     label.clone().into(),
-                    font_size,
+                    number_size,
                     std::slice::from_ref(&run),
                     None,
                 );
-                let max = px((projection.gutter - 26.).max(1.));
+                let max = px((projection.gutter - 37.).max(1.));
                 if line.width > max {
-                    let small = font_size * (max / line.width);
+                    let small = number_size * (max / line.width);
                     line = window
                         .text_system()
                         .shape_line(label.into(), small, &[run], None);
                 }
                 Box::new(line)
             });
-            let x = viewport.left() - px(12.) - line.width;
+            let x = viewport.left() - px(if reviewing { 24. } else { 20. }) - line.width;
             paint_text(
                 line,
                 x,
@@ -274,6 +392,13 @@ impl EditorView {
                 window.paint_quad(quad.corner_radii(px(3.5)));
             }
         }
+        window.paint_quad(fill(
+            Bounds::new(
+                point(viewport.left() - px(1.), viewport.top()),
+                size(px(1.), viewport.size.height),
+            ),
+            rgb(if dark { 0x26282c } else { 0xebecf0 }),
+        ));
         window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
             let x = projection.origin_x();
             for (row, top) in projection.rows() {
@@ -309,16 +434,35 @@ impl EditorView {
                         Ink::Math(list) => {
                             list.paint(point(left, baseline), window, &mut self.analysis.uploads)
                         }
-                        Ink::Badge { line, lift } => {
-                            let y = baseline - px(*lift);
+                        Ink::Badge { line, .. } | Ink::Hint(line) => {
+                            let y = match &piece.ink {
+                                Ink::Badge { lift, .. } => baseline - px(*lift),
+                                _ => baseline,
+                            };
                             let area = Bounds::new(
                                 point(left, y - line.ascent - px(1.)),
                                 size(px(piece.width), line.ascent + line.descent + px(2.)),
                             );
-                            window
-                                .paint_quad(fill(area, accent.opacity(0.12)).corner_radii(px(4.)));
-                            paint_text(line, left + px(4.), y, window, cx);
+                            window.paint_quad(
+                                fill(area, rgb(if dark { 0x393b40 } else { 0xededed }))
+                                    .corner_radii(px(4.)),
+                            );
+                            paint_text(line, left + px(6.), y, window, cx);
                         }
+                    }
+                }
+                if row.kind != RowKind::Source {
+                    continue;
+                }
+                if deletion(row) {
+                    for h in self.review.touching(row.source.clone()) {
+                        fragments(row, &h.replace_utf8, |l, w| {
+                            let y = baseline - font_size * 0.33;
+                            window.paint_quad(fill(
+                                Bounds::new(point(x + px(l), y), size(px(w), px(1.))),
+                                rgb(ui.text_primary),
+                            ));
+                        });
                     }
                 }
                 if let Some(marked) = &self.marked {
@@ -454,7 +598,9 @@ impl Render for EditorView {
             .size_full()
             .overflow_hidden()
             .bg(rgb(ui.bg_editor))
-            .cursor(if self.chrome.over_rail() {
+            .cursor(if self.chrome.action_hover.is_some() {
+                gpui::CursorStyle::PointingHand
+            } else if self.chrome.over_rail() {
                 gpui::CursorStyle::Arrow
             } else {
                 gpui::CursorStyle::IBeam

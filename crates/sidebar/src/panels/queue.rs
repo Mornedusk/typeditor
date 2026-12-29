@@ -5,7 +5,7 @@
 mod tests;
 
 use super::{
-    Chapters, List, Row, Sidebar, SidebarModel,
+    Chapters, List, Row, Sidebar, SidebarModel, TreeData,
     index::{self, Projection},
     outline::Categories,
 };
@@ -34,6 +34,10 @@ impl Target {
 }
 
 enum Input {
+    Tree {
+        root: PathBuf,
+        data: TreeData,
+    },
     Files {
         root: PathBuf,
         files: Arc<[PathBuf]>,
@@ -91,6 +95,7 @@ impl Job {
                 }
                 return result;
             }
+            (Target::Files(_), Input::Tree { root, data }) => (None, data.nodes(&root)),
             (Target::Filter(_), Input::Filter(rows)) => (None, categories.nodes(&rows)),
             (
                 Target::Files(_),
@@ -312,6 +317,23 @@ impl SidebarModel {
 impl Sidebar {
     /// Queue the project's latest file set. The main pin immediately follows
     /// the host, and index delivery never overwrites a more recent user pin.
+    pub fn queue_tree(
+        &mut self,
+        root: PathBuf,
+        main: Option<PathBuf>,
+        data: TreeData,
+        cx: &mut Context<Self>,
+    ) {
+        self.scope = data.scope;
+        self.model.file_root(&root);
+        // A lazy page is not proof that an unloaded main is missing. Only
+        // explicit locate actions expand its parents.
+        self.model.main = main.map(|p| root.join(p));
+        self.lazy = true;
+        let epoch = self.model.chapters.build.map(|id| id.project_epoch);
+        self.enqueue(Target::Files(epoch), Input::Tree { root, data }, cx);
+        cx.notify()
+    }
     pub fn queue_files(
         &mut self,
         root: PathBuf,
@@ -320,6 +342,7 @@ impl Sidebar {
         dependencies: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.lazy = false;
         let model = &mut self.model;
         model.file_project(&root, &main);
         let epoch = model.chapters.build.map(|id| id.project_epoch);
@@ -398,7 +421,9 @@ impl Sidebar {
                     break;
                 };
                 let next = this.update(cx, |side, cx| {
-                    side.update_model(cx, |model| model.finish(result))
+                    let next = side.update_model(cx, |model| model.finish(result));
+                    side.finish_locate(cx);
+                    next
                 });
                 let Some(next) = next else { break };
                 job = next;

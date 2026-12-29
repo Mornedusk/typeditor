@@ -27,7 +27,8 @@ pub(super) struct Attachment {
     pub bytes: u64,
 }
 
-pub(super) const TEXT_LIMIT: u64 = 32 << 20;
+pub(super) const TEXT_LIMIT: u64 = 256 << 20;
+pub(super) const LARGE_TEXT_OPTIMIZE_BYTES: usize = 20 << 20;
 
 impl Attachment {
     pub fn from_check(path: &Path, check: typeditor_core::vfs::FileKindCheck) -> Option<Self> {
@@ -90,8 +91,8 @@ impl Attachment {
 }
 
 // One literal absolute argument. Never evaluate a filename through a shell.
-pub(super) fn pdf_command(path: &Path) -> io::Result<Command> {
-    if !path.is_absolute() || Kind::of(path) != Some(Kind::Pdf) || !path.is_file() {
+pub(super) fn system_command(path: &Path) -> io::Result<Command> {
+    if !path.is_absolute() || !path.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     #[cfg(windows)]
@@ -107,8 +108,8 @@ pub(super) fn pdf_command(path: &Path) -> io::Result<Command> {
     Ok(command)
 }
 
-fn open_pdf(path: &Path) -> io::Result<()> {
-    let status = pdf_command(path)?.status()?;
+pub(super) fn open_with_system(path: &Path) -> io::Result<()> {
+    let status = system_command(path)?.status()?;
     // Explorer can return 1 when handing the request to an existing process.
     if status.success() || cfg!(windows) && status.code() == Some(1) {
         Ok(())
@@ -265,8 +266,9 @@ impl Workbench {
         let action = if pdf {
             self.settings.label(L::OpenPdfViewer)
         } else {
-            self.t(K::RevealInFileManager)
+            self.settings.label(L::SystemOpen)
         };
+        let reveal = path.clone();
         let card = col()
             .p_4()
             .gap_3()
@@ -279,7 +281,7 @@ impl Workbench {
             .child(
                 row()
                     .gap_2()
-                    .child(chrome::icon("document", 20., ui.accent_fg))
+                    .child(chrome::icon("document", 20., ui.text_primary))
                     .child(self.settings.label(kind))
                     .child(spacer())
                     .child(file.metadata()),
@@ -301,31 +303,47 @@ impl Workbench {
                     .text_color(rgb(ui.text_secondary))
                     .child(self.settings.label(explanation)),
             )
-            .child(row().child(self.primary_action(
-                "attachment-action",
-                action,
-                "external",
-                cx,
-                move |_, w, cx| {
-                    let path = path.clone();
-                    work(
-                        w,
+            .child(
+                row()
+                    .child(self.primary_action(
+                        "attachment-action",
+                        action,
+                        "external",
                         cx,
-                        move || {
-                            if pdf {
-                                open_pdf(&path)
-                            } else {
-                                typeditor_sidebar::panels::reveal(&path)
-                            }
+                        move |_, w, cx| {
+                            let path = path.clone();
+                            work(
+                                w,
+                                cx,
+                                move || open_with_system(&path),
+                                |s, result, _, cx| {
+                                    if let Err(e) = result {
+                                        s.notify_error(K::OpenFailed, e, cx)
+                                    }
+                                },
+                            );
                         },
-                        |s, result, _, cx| {
-                            if let Err(e) = result {
-                                s.notify_error(K::OpenFailed, e, cx)
-                            }
+                    ))
+                    .child(self.action(
+                        "attachment-reveal",
+                        self.t(K::RevealInFileManager),
+                        false,
+                        cx,
+                        move |_, w, cx| {
+                            let path = reveal.clone();
+                            work(
+                                w,
+                                cx,
+                                move || typeditor_sidebar::panels::reveal(&path),
+                                |s, result, _, cx| {
+                                    if let Err(e) = result {
+                                        s.notify_error(K::OpenFailed, e, cx)
+                                    }
+                                },
+                            );
                         },
-                    );
-                },
-            )));
+                    )),
+            );
         col()
             .id("attachment-view")
             .flex_1()
@@ -373,7 +391,7 @@ impl Workbench {
             .bg(rgb(ui.bg_editor))
             .children(
                 [
-                    ("−".to_owned(), self.t(K::ZoomOut)),
+                    (String::new(), self.t(K::ZoomOut)),
                     (
                         if let Zoom::Logical(n) = zoom {
                             format!("{:.0}%", 100. * n)
@@ -382,7 +400,7 @@ impl Workbench {
                         },
                         self.t(K::ResetZoom),
                     ),
-                    ("+".to_owned(), self.t(K::ZoomIn)),
+                    (String::new(), self.t(K::ZoomIn)),
                     (
                         self.settings.label(L::MediaFit),
                         self.settings.label(L::MediaFit),
@@ -428,6 +446,13 @@ impl Workbench {
                         cx.notify();
                     })
                     .aria_label(hint.clone())
+                    .when(i == 0 || i == 2, |a| {
+                        a.child(chrome::icon(
+                            if i == 0 { "zoom-out" } else { "zoom-in" },
+                            16.,
+                            ui.text_primary,
+                        ))
+                    })
                     .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                 }),
             );

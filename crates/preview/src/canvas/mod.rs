@@ -186,6 +186,7 @@ pub struct PreviewCanvas {
     ide: Arc<dyn IdeService>,
     start: Instant,
     ui: UiColorTokens,
+    dark: bool,
     tr: Arc<dyn Translator>,
     nav: Navigation,
     images: Images,
@@ -236,6 +237,7 @@ impl PreviewCanvas {
             ide,
             start: session_start,
             ui: *Theme::default().ui(),
+            dark: true,
             tr: Arc::new(I18nBundle::default()),
             nav: Navigation::default(),
             images: Images::default(),
@@ -267,6 +269,7 @@ impl PreviewCanvas {
         reduce_motion: bool,
     ) {
         self.ui = *theme.ui();
+        self.dark = theme.mode() == typeditor_theme::contracts::ThemeMode::Dark;
         self.captions = toolbar::Captions::default();
         self.tr = tr;
         self.nav.reduced = reduce_motion;

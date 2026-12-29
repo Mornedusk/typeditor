@@ -78,21 +78,35 @@ fn editor_inspection_bounds_utf8_sampling_and_rejects_binary()
 }
 
 #[test]
-fn editor_oversize_check_precedes_open_and_does_not_cache() -> Result<(), Box<dyn std::error::Error>>
-{
+fn editor_classifies_binary_before_text_limit_and_does_not_cache()
+-> Result<(), Box<dyn std::error::Error>> {
     let (dir, vfs) = project("main");
     let path = dir.path().join("asset.bin");
-    fs::write(&path, [0; 8193])?;
-    #[cfg(windows)]
-    let _exclusive = {
-        use std::os::windows::fs::OpenOptionsExt;
-        let guard = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&path)?;
-        assert!(fs::File::open(&path).is_err());
-        guard
-    };
+    for header in [
+        b"PK\x03\x04".as_slice(),
+        b"\x7fELF",
+        b"%PDF-",
+        b"\x89PNG",
+        b"\xff\xd8\xff",
+        b"\x1f\x8b",
+        b"\x28\xb5\x2f\xfd",
+        b"\x89HDF\r\n\x1a\n",
+        b"SQLite format 3\0",
+        b"MATLAB ",
+        b"MZ\x01",
+        b"RIFF",
+        b"\0\0",
+        b"\xff",
+    ] {
+        let mut data = [b'a'; 8193];
+        data[..header.len()].copy_from_slice(header);
+        fs::write(&path, data)?;
+        assert_eq!(
+            vfs.inspect_for_editor("asset.bin", 8192)?,
+            FileKindCheck::Binary { bytes: 8193 }
+        );
+    }
+    fs::write(&path, [b'a'; 8193])?;
     let id = virtual_id(VirtualRoot::Project, "asset.bin");
     assert_eq!(
         vfs.inspect_for_editor("asset.bin", 8192)?,
@@ -103,6 +117,18 @@ fn editor_oversize_check_precedes_open_and_does_not_cache() -> Result<(), Box<dy
     );
     assert_eq!(vfs.revision(id), None);
     assert!(!vfs.is_dependency(id));
+    for (input, expected) in [
+        (
+            b"MZ ordinary text".as_slice(),
+            FileKindCheck::Text { bytes: 16 },
+        ),
+        (b"\x01abcdefghi", FileKindCheck::Text { bytes: 10 }),
+        (b"\x01\x02abcdefgh", FileKindCheck::Binary { bytes: 10 }),
+        (b"\n\t\r\x0c", FileKindCheck::Text { bytes: 4 }),
+    ] {
+        fs::write(&path, input)?;
+        assert_eq!(inspect_path_for_editor(&path, 100)?, expected);
+    }
     Ok(())
 }
 
@@ -119,7 +145,7 @@ fn editor_limits_and_ignored_tree_dirs_do_not_restrict_world_reads()
     );
     assert_eq!(
         vfs.inspect_for_editor(asset, 2)?,
-        FileKindCheck::TooLarge { bytes: 3, limit: 2 }
+        FileKindCheck::Binary { bytes: 3 }
     );
     let id = virtual_id(VirtualRoot::Project, asset);
     let world = freeze(&vfs);

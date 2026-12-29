@@ -31,10 +31,14 @@ mod compile_status {
     }
 
     fn pending() -> (TestAppContext, VisualTestContext, Entity<PreviewCanvas>) {
+        pending_at(600.)
+    }
+
+    fn pending_at(width: f32) -> (TestAppContext, VisualTestContext, Entity<PreviewCanvas>) {
         let mut app = TestAppContext::single();
         app.update(gpui_component::init);
         let mut canvas = None;
-        let window = app.open_window(size(px(600.), px(480.)), |window, cx| {
+        let window = app.open_window(size(px(width), px(480.)), |window, cx| {
             let view = cx.new(|cx| {
                 let mut view = PreviewCanvas::new(
                     RenderEngine::try_default().unwrap(),
@@ -52,7 +56,32 @@ mod compile_status {
         let mut visual = VisualTestContext::from_window(*window, &app);
         visual.run_until_parked();
         assert!(frame(&mut visual) > 0);
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                visual.debug_bounds("preview-toolbar").unwrap().size.height,
+                px(41.)
+            );
+            assert_eq!(
+                visual.debug_bounds("preview-next").unwrap().size,
+                size(px(24.), px(24.))
+            );
+        }
         (app, visual, canvas.unwrap())
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn compact_toolbar_keeps_export_and_overflow_inside_the_pane() {
+        for width in [350., 352., 376., 450., 454.] {
+            let (_app, mut visual, _canvas) = pending_at(width);
+            let export = visual.debug_bounds("preview-export").unwrap();
+            let more = visual.debug_bounds("preview-more").unwrap();
+            let arrow = visual.debug_bounds("preview-export-format");
+            assert_eq!(arrow.is_some(), width >= 454.);
+            assert!(export.right() <= more.left());
+            assert!(more.right() <= px(width), "{width}: {more:?}");
+        }
     }
 
     fn frame(visual: &mut VisualTestContext) -> usize {
@@ -223,6 +252,23 @@ fn position(page_1based: u32) -> PagePosition {
     }
 }
 
+#[test]
+fn new_canvas_fits_width_before_or_after_measurement_until_explicit_zoom() {
+    let mut a = nav(2);
+    let mut b = Navigation::default();
+    b.replace(a.layout.clone(), None, None);
+    for width in [485., 710.] {
+        for n in [&mut a, &mut b] {
+            n.resize(width, 700., 1.);
+            assert_eq!(n.view.zoom, n.layout.fit_zoom(n.view, 1, false));
+            let paper = n.layout.rect(0, n.view).unwrap();
+            assert!((paper.x - 24.).abs() < 0.01 && (paper.width - width + 48.).abs() < 0.01);
+        }
+    }
+    a.zoom(1., 150., 200., 0);
+    a.resize(440., 600., 1.);
+    assert_eq!(a.view.zoom, 1.);
+}
 #[test]
 fn spread_breakpoint_uses_canvas_and_preserves_right_page_focus() {
     let mut nav = nav(3000);
@@ -434,6 +480,8 @@ fn click_only_keeps_explicit_beacon_and_fade_waits_for_visible_raster() {
 fn focused_right_page_preserves_vertical_offset_from_gutter_across_modes() {
     for right_height in [842., 280.] {
         let mut nav = nav(10);
+        // Absolute offsets are invariant at a fixed scale. Adaptive fit changes scale.
+        nav.zoom(1., 460., 350., 0);
         let mut pages = vec![
             PageMeta {
                 width_pt: 595.,

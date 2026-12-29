@@ -283,3 +283,198 @@ fn seeded_source_tracks_edits_before_first_paint_and_at_document_edges() {
         assert_eq!(folds, expected, "edit {i} {value:?}");
     }
 }
+
+fn mounted(
+    text: &str,
+) -> (
+    gpui::TestAppContext,
+    gpui::VisualTestContext,
+    gpui::Entity<EditorView>,
+) {
+    use gpui::{TestAppContext, VisualTestContext, px, size};
+    let mut app = TestAppContext::single();
+    app.update(gpui_component::init);
+    let mut view = None;
+    let doc = EditorDocument::from_source(
+        "test.typ",
+        FileRev(1),
+        BuildId::default(),
+        Source::detached(text),
+    );
+    let window = app.open_window(size(px(840.), px(540.)), |window, cx| {
+        let editor = cx
+            .new(|cx| EditorView::new(doc, &typeditor_theme::tokens::Theme::default(), window, cx));
+        view = Some(editor.clone());
+        gpui_component::Root::new(editor, window, cx)
+    });
+    let visual = VisualTestContext::from_window(*window, &app);
+    visual.run_until_parked();
+    (app, visual, view.unwrap())
+}
+#[test]
+fn inlays_occupy_pixels_only_and_toggle_without_editing() {
+    let text = "#let n = 42\n#rgb(1,2,3)";
+    let (app, mut visual, editor) = mounted(text);
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            let projection = &view.projection;
+            let positions: Vec<_> = projection
+                .rows()
+                .flat_map(|(row, y)| row.pieces.iter().map(move |piece| (piece, y)))
+                .filter(|(p, _)| matches!(p.ink, projection::Ink::Hint(_)))
+                .collect();
+            assert_eq!(positions.len(), 4);
+            for (p, y) in positions {
+                assert!(p.source.is_empty() && p.width > 12.);
+                let pt = gpui::point(
+                    projection.origin_x() + gpui::px(p.x + p.width / 2.),
+                    y + gpui::px(2.),
+                );
+                assert_eq!(projection.hit(pt), p.source.start);
+            }
+            view.select(0, text.len(), false, w, cx);
+            view.copy_selection(false, w, cx);
+            view.set_inlay_hints(
+                InlayHintsConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert!(!view.inlay_hints_config().enabled);
+            assert_eq!(view.revision(), FileRev(1));
+            assert!(view.replace(0..0, "中", None, w, cx));
+            view.history_step(true, w, cx);
+            assert_eq!(view.snapshot(), text);
+        })
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        app.read_from_clipboard().unwrap().text().as_deref(),
+        Some(text)
+    );
+    app.read(|cx| assert!(editor.read(cx).analysis.hints.is_empty()));
+}
+#[test]
+fn ime_hides_projected_hints_and_diffs_until_unmarked() {
+    let text = "#rgb(1,2,3)\nbody";
+    let (mut app, mut visual, editor) = mounted(text);
+    editor.update(&mut app, |v, cx| {
+        v.set_inline_diff(vec![proposal(1, 12..16, "proposal")], cx)
+    });
+    visual.run_until_parked();
+    let check = |expected| {
+        app.read(|cx| {
+            let v = editor.read(cx);
+            assert_eq!(
+                v.projection
+                    .rows()
+                    .any(|(r, _)| r.kind == projection::RowKind::Inserted),
+                expected
+            );
+            assert_eq!(
+                v.projection.rows().any(|(r, _)| r
+                    .pieces
+                    .iter()
+                    .any(|p| matches!(p.ink, projection::Ink::Hint(_)))),
+                expected
+            );
+            assert_eq!(v.snapshot(), text);
+        })
+    };
+    check(true);
+    visual.update(|w, cx| editor.update(cx, |v, cx| v.ime_update(5..5, "文", None, w, cx)));
+    visual.run_until_parked();
+    check(false);
+    visual.update(|w, cx| editor.update(cx, |v, cx| v.cancel_preedit(w, cx)));
+    visual.run_until_parked();
+    check(true);
+}
+fn proposal(id: u64, replace_utf8: Range<usize>, inserted: &str) -> InlineDiffHunk {
+    InlineDiffHunk {
+        id,
+        replace_utf8,
+        inserted: inserted.to_owned(),
+    }
+}
+#[test]
+fn inline_diff_projection_click_rebase_and_undo() {
+    let text = "甲ab\ncd\n";
+    let (mut app, mut visual, editor) = mounted(text);
+    editor.update(&mut app, |v, cx| {
+        v.set_inline_diff(
+            vec![proposal(2, 6..8, "B"), proposal(1, 0..3, "新的\n建议")],
+            cx,
+        )
+    });
+    visual.run_until_parked();
+    let target = app.read(|cx| {
+        let view = editor.read(cx);
+        assert_eq!(view.snapshot(), text);
+        let rows = view.projection.rows().collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter()
+                .filter(|(r, _)| r.kind == projection::RowKind::Inserted)
+                .count(),
+            3
+        );
+        let (_, top) = rows
+            .iter()
+            .find(|(r, _)| r.kind == projection::RowKind::Actions(1))
+            .unwrap();
+        let pt = gpui::point(
+            view.projection.viewport.right() - gpui::px(120.),
+            *top + gpui::px(14.),
+        );
+        assert_eq!(view.review_action(pt), Some((1, true)));
+        pt
+    });
+    visual.simulate_click(target, Default::default());
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            assert_eq!(v.snapshot(), "新的\n建议ab\ncd\n");
+            assert_eq!(v.inline_diff_count(), 1);
+            assert_eq!(v.review.0[0].replace_utf8, 16..18);
+            v.history_step(true, window, cx);
+            assert_eq!(v.snapshot(), text);
+            assert_eq!(v.review.0[0].replace_utf8, 6..8);
+            assert!(v.reject_diff_hunk(2, cx));
+            assert!(!v.reject_diff_hunk(2, cx));
+            assert_eq!(v.snapshot(), text);
+        })
+    });
+}
+#[test]
+fn inline_diff_batch_one_transaction_and_conflict_invalidation() {
+    let text = "甲abcXYZ";
+    let (_, mut visual, editor) = mounted(text);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            let suggestions = || {
+                vec![
+                    proposal(1, 1..2, "invalid"),
+                    proposal(2, 3..4, "δ"),
+                    proposal(3, 6..9, ""),
+                    proposal(4, 9..9, "!"),
+                ]
+            };
+            v.set_inline_diff(suggestions(), cx);
+            assert_eq!(v.inline_diff_count(), 3);
+            v.reject_all_diff_hunks(cx);
+            assert_eq!(v.inline_diff_count(), 0);
+            assert_eq!(v.revision(), FileRev(1));
+            v.set_inline_diff(suggestions(), cx);
+            assert_eq!(v.accept_all_diff_hunks(w, cx), 3);
+            assert_eq!(v.snapshot(), "甲δbc!");
+            assert_eq!(v.inline_diff_count(), 0);
+            v.history_step(true, w, cx);
+            assert_eq!(v.snapshot(), text);
+            v.set_inline_diff(suggestions(), cx);
+            assert!(v.replace(7..8, "user", None, w, cx));
+            assert!(!v.accept_diff_hunk(3, w, cx));
+            assert_eq!(v.accept_all_diff_hunks(w, cx), 2);
+            assert_eq!(v.snapshot(), "甲δbcXuserZ!");
+        })
+    });
+}

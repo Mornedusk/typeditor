@@ -92,6 +92,18 @@ pub(super) enum Destination {
     Fit { whole_page: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ZoomMode {
+    FitWidth,
+    FitPage,
+    Fixed,
+}
+impl ZoomMode {
+    fn fit(whole: bool) -> Self {
+        if whole { Self::FitPage } else { Self::FitWidth }
+    }
+}
+
 pub(super) struct Navigation {
     pub layout: LayoutIndex,
     pub view: Viewport,
@@ -107,6 +119,7 @@ pub(super) struct Navigation {
     pub scale: f64,
     pub velocity: f64,
     pub zoom_until: u64,
+    pub zoom_mode: ZoomMode,
     pub focus: Option<u32>,
     scrolled: Option<u64>,
     motion: Option<Motion>,
@@ -133,6 +146,7 @@ impl Default for Navigation {
             scale: 1.,
             velocity: 0.,
             zoom_until: 0,
+            zoom_mode: ZoomMode::FitWidth,
             focus: None,
             scrolled: None,
             motion: None,
@@ -193,6 +207,9 @@ impl Navigation {
         displayed: Option<BuildId>,
         now: u64,
     ) {
+        if let Destination::Fit { whole_page } = destination {
+            self.zoom_mode = ZoomMode::fit(whole_page);
+        }
         let Some(id) = builds.success else {
             return;
         };
@@ -233,6 +250,7 @@ impl Navigation {
                 let v = self.view;
                 let zoom = self.layout.fit_zoom(v, page, whole_page);
                 self.zoom(zoom, v.width / 2., v.height / 2., now);
+                self.zoom_mode = ZoomMode::fit(whole_page);
                 self.view.scroll_x = (self.layout.extent(self.view).0 - v.width).max(0.) / 2.;
                 if whole_page {
                     self.jump(
@@ -298,14 +316,27 @@ impl Navigation {
         }
         self.motion = None;
         self.scale = scale;
+        if self.zoom_mode != ZoomMode::Fixed {
+            let whole = self.zoom_mode == ZoomMode::FitPage;
+            view.zoom = self
+                .layout
+                .fit_zoom(view, self.current().unwrap_or(1), whole);
+        }
         self.view = if let Some(anchor) = self.center_anchor() {
             self.layout.restore(view, anchor, None, None)
         } else {
             view.scroll_x = (self.layout.extent(view).0 - width).max(0.) / 2.;
             self.layout.clamp(view)
         };
+        self.center_fit();
         self.invalidate();
         true
+    }
+
+    fn center_fit(&mut self) {
+        if self.zoom_mode != ZoomMode::Fixed {
+            self.view.scroll_x = (self.layout.extent(self.view).0 - self.view.width).max(0.) / 2.;
+        }
     }
 
     pub fn thumb(&self) -> Option<Thumb> {
@@ -367,6 +398,7 @@ impl Navigation {
             return;
         }
         self.motion = None;
+        self.zoom_mode = ZoomMode::Fixed;
         self.view = self
             .layout
             .clamp(self.layout.zoom_at(self.view, value.clamp(0.01, 64.), x, y));
@@ -529,6 +561,12 @@ impl Navigation {
     ) {
         let anchor = self.center_anchor();
         self.layout = layout;
+        if self.zoom_mode != ZoomMode::Fixed {
+            let whole = self.zoom_mode == ZoomMode::FitPage;
+            self.view.zoom =
+                self.layout
+                    .fit_zoom(self.view, anchor.map_or(1, |a| a.page_1based), whole);
+        }
         self.view = if let Some(anchor) = anchor {
             self.layout.restore(self.view, anchor, source, nearest)
         } else {
@@ -536,6 +574,7 @@ impl Navigation {
             self.view.scroll_x = (self.layout.extent(self.view).0 - self.view.width).max(0.) / 2.;
             self.layout.clamp(self.view)
         };
+        self.center_fit();
         self.motion = None;
         self.beacon = None;
         self.automatic = false;

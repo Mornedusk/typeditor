@@ -1,3 +1,4 @@
+use super::dag;
 use crate::contracts::*;
 use std::{
     cell::LazyCell,
@@ -364,9 +365,20 @@ impl SearchIndex {
 #[derive(Default)]
 pub(super) struct SyntaxCache {
     epoch: Option<u64>,
-    entries: HashMap<FileId, (FileRev, Vec<OutlineEntry>)>,
+    entries: HashMap<FileId, CachedSource>,
+}
+struct CachedSource {
+    rev: FileRev,
+    outline: Vec<OutlineEntry>,
+    dependencies: Vec<dag::Literal>,
 }
 impl SyntaxCache {
+    pub(super) fn dependencies(&self, id: FileId) -> &[dag::Literal] {
+        self.entries
+            .get(&id)
+            .map_or(&[], |entry| &entry.dependencies)
+    }
+
     pub(super) fn build(
         &mut self,
         world: &dyn FrozenWorld,
@@ -393,17 +405,28 @@ impl SyntaxCache {
             if id != world.main() && id.vpath().extension() != Some("typ") {
                 continue;
             }
-            if !self.entries.get(&id).is_some_and(|(rev, _)| *rev == v.rev) {
+            if !self
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.rev == v.rev)
+            {
                 self.entries.remove(&id);
                 let Ok(source) = world.source(id) else {
                     continue;
                 };
-                self.entries.insert(id, (v.rev, syntax_outline(&source)));
+                self.entries.insert(
+                    id,
+                    CachedSource {
+                        rev: v.rev,
+                        outline: syntax_outline(&source),
+                        dependencies: dag::literals(&source),
+                    },
+                );
             }
         }
         for (&id, _) in files {
-            if let Some((_, items)) = self.entries.get(&id) {
-                for e in items {
+            if let Some(entry) = self.entries.get(&id) {
+                for e in &entry.outline {
                     if e.kind == OutlineKind::Label {
                         labels.insert((id, e.title.as_str()), e.byte_offset);
                     }

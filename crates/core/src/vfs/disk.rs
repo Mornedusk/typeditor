@@ -155,23 +155,65 @@ pub fn inspect_path_for_editor(path: &Path, limit: u64) -> Result<FileKindCheck,
     if !meta.is_file() {
         return Err(FileError::AccessDenied.into());
     }
-    // Reject oversized files before opening a handle for content access.
-    let bytes = meta.len();
-    if bytes > limit {
-        return Ok(FileKindCheck::TooLarge { bytes, limit });
-    }
+    let mut file = fs::File::open(path)?;
+    let bytes = file.metadata()?.len();
+    inspect_prefix(&mut file, bytes, limit)
+}
+
+fn inspect_prefix(
+    reader: &mut impl Read,
+    bytes: u64,
+    limit: u64,
+) -> Result<FileKindCheck, VfsError> {
+    const MAGIC: &[&[u8]] = &[
+        b"PK\x03\x04",
+        b"\x7fELF",
+        b"%PDF-",
+        b"\x89PNG",
+        b"\xff\xd8\xff",
+        b"\x1f\x8b",
+        b"\x28\xb5\x2f\xfd",
+        b"\x89HDF\r\n\x1a\n",
+        b"SQLite format 3\0",
+        b"MATLAB ",
+        b"RIFF",
+    ];
     let mut buffer = [0; 8192];
     let len = bytes.min(buffer.len() as u64) as usize;
     let prefix = &mut buffer[..len];
-    fs::File::open(path)?.read_exact(prefix)?;
+    reader.read_exact(prefix)?;
+    if prefix.contains(&0) || MAGIC.iter().any(|magic| prefix.starts_with(magic)) {
+        return Ok(FileKindCheck::Binary { bytes });
+    }
     // A partial final scalar is inconclusive only at the sampling boundary.
     let invalid = std::str::from_utf8(prefix)
         .is_err_and(|error| error.error_len().is_some() || bytes == len as u64);
-    if prefix.contains(&0) || invalid {
+    let controls = prefix
+        .iter()
+        .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c))
+        .count();
+    if invalid || controls * 10 > len || (prefix.starts_with(b"MZ") && controls != 0) {
         Ok(FileKindCheck::Binary { bytes })
+    } else if bytes > limit {
+        Ok(FileKindCheck::TooLarge { bytes, limit })
     } else {
         Ok(FileKindCheck::Text { bytes })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn binary_detection_reads_one_bounded_prefix_even_for_large_assets() -> Result<(), VfsError> {
+    let bytes = 88_u64 << 30;
+    let mut data = [b'a'; 9000];
+    data[..4].copy_from_slice(b"PK\x03\x04");
+    let mut reader = io::Cursor::new(data);
+    assert_eq!(
+        inspect_prefix(&mut reader, bytes, 1024)?,
+        FileKindCheck::Binary { bytes }
+    );
+    assert_eq!(reader.position(), 8192);
+    Ok(())
 }
 
 pub(super) struct DiskRead {

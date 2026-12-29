@@ -4,7 +4,7 @@ use typst_syntax::{ast, parse};
 
 pub(crate) struct Plan {
     pub config: ProjectConfig,
-    pub(super) inventory: Option<Inventory>,
+    pub(super) inventory: Option<explorer::Explorer>,
 }
 
 impl From<ProjectConfig> for Plan {
@@ -18,60 +18,8 @@ impl From<ProjectConfig> for Plan {
 
 pub(crate) enum Start {
     Project(Plan),
-    Empty(PathBuf),
+    Empty(explorer::Explorer),
     Media(media::Attachment),
-}
-
-// Keep the selection scan. Directory timestamps close the race between
-// selecting a candidate and subscribing the new project to tree events.
-pub(super) struct Inventory {
-    pub files: Arc<[PathBuf]>,
-    dirs: Vec<(PathBuf, Option<SystemTime>)>,
-}
-
-impl Inventory {
-    pub fn is_current(&self, root: &Path) -> bool {
-        self.dirs.first().is_some_and(|(p, _)| p == root)
-            && self.dirs.iter().all(|(dir, stamp)| {
-                stamp.is_some() && dir.metadata().and_then(|m| m.modified()).ok() == *stamp
-            })
-    }
-}
-pub(crate) fn scan(root: &Path) -> io::Result<Arc<[PathBuf]>> {
-    Ok(inventory(root, false)?.files)
-}
-fn inventory(root: &Path, record: bool) -> io::Result<Inventory> {
-    let mut stack = vec![root.to_owned()];
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    while let Some(dir) = stack.pop() {
-        if record {
-            dirs.push((dir.clone(), dir.metadata().and_then(|m| m.modified()).ok()));
-        }
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) if dir != root => continue,
-            Err(err) => return Err(err),
-        };
-        for e in entries.flatten() {
-            let Ok(kind) = e.file_type() else { continue };
-            if kind.is_dir()
-                && !e
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| typeditor_core::vfs::IGNORED_TREE_DIRS.contains(&name))
-            {
-                stack.push(e.path());
-            } else if kind.is_file() {
-                files.push(e.path())
-            }
-        }
-    }
-    files.sort();
-    Ok(Inventory {
-        files: files.into(),
-        dirs,
-    })
 }
 
 pub(crate) fn is_typ(path: &Path) -> bool {
@@ -151,9 +99,10 @@ fn score(file: &Path) -> io::Result<u8> {
     Ok(rank)
 }
 
-fn choose(files: &[PathBuf]) -> Option<&Path> {
+fn choose<'a>(files: impl Iterator<Item = &'a PathBuf>) -> Option<&'a Path> {
+    let files = files.filter(|p| is_typ(p)).take(32).collect::<Vec<_>>();
     let mut best = None;
-    for file in files.iter().filter(|p| is_typ(p)).take(32) {
+    for &file in &files {
         if let Ok(rank) = score(file)
             && best.is_none_or(|(old, _)| rank > old)
         {
@@ -164,7 +113,7 @@ fn choose(files: &[PathBuf]) -> Option<&Path> {
         }
     }
     best.map(|(_, file)| file)
-        .or_else(|| files.iter().find(|p| is_typ(p)).map(PathBuf::as_path))
+        .or_else(|| files.first().map(|p| p.as_path()))
 }
 
 #[derive(Default)]
@@ -263,9 +212,9 @@ pub(crate) fn resolve(path: PathBuf, mains: &BTreeMap<String, String>) -> io::Re
         {
             PathBuf::from(saved)
         } else {
-            let listing = inventory(&root, true)?;
-            let Some(file) = choose(&listing.files) else {
-                return Ok(Start::Empty(root));
+            let listing = explorer::Explorer::open(&root, None)?;
+            let Some(file) = choose(listing.files()) else {
+                return Ok(Start::Empty(listing));
             };
             let entry = file
                 .strip_prefix(&root)

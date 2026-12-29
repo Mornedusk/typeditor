@@ -1,0 +1,17 @@
+//! Cross-thread contracts. Text offsets are UTF-8 bytes, lines and scalar
+//! columns are zero-based, and physical page numbers are one-based.
+mod document;
+mod navigation;
+mod pages;
+mod services;
+
+pub use document::*;
+pub use navigation::*;
+pub use pages::*;
+pub use ropey::Rope;
+pub use services::*;
+pub use typst_layout::PagedDocument;
+pub use typst_syntax::FileId;
+
+#[cfg(test)]
+mod tests;

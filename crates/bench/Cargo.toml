@@ -1,0 +1,42 @@
+[package]
+name = "bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+autobins = false
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"
+required-features = ["headless"]
+
+[features]
+default = []
+headless = [
+    "typeditor-core/vfs",
+    "typeditor-core/compiler",
+    "typeditor-preview/layout",
+    "typeditor-export/engine",
+]
+window = ["headless", "dep:typeditor-app", "typeditor-app/desktop"]
+
+[dependencies]
+typeditor-core.workspace = true
+typeditor-preview.workspace = true
+typeditor-export.workspace = true
+typeditor-app = { workspace = true, optional = true }
+typst.workspace = true
+typst-layout.workspace = true
+typst-syntax.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sysinfo.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true

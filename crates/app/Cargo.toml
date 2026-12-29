@@ -1,0 +1,49 @@
+[package]
+name = "typeditor-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+autobins = false
+
+[[bin]]
+name = "typeditor"
+path = "src/main.rs"
+required-features = ["shell"]
+
+[features]
+default = []
+shell = [
+    "typeditor-theme/tokens",
+    "typeditor-core/vfs",
+    "typeditor-core/compiler",
+    "typeditor-preview/layout",
+    "typeditor-editor/view",
+    "typeditor-sidebar/panels",
+    "typeditor-export/engine",
+    "dep:rfd",
+]
+desktop = ["shell", "typeditor-preview/canvas"]
+
+[dependencies]
+typeditor-theme.workspace = true
+typeditor-core.workspace = true
+typeditor-preview.workspace = true
+typeditor-editor.workspace = true
+typeditor-sidebar.workspace = true
+typeditor-export.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+typst.workspace = true
+typst-syntax.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+arc-swap.workspace = true
+sysinfo.workspace = true
+rfd = { workspace = true, optional = true }

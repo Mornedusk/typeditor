@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/theme",
+    "crates/core",
+    "crates/preview",
+    "crates/editor",
+    "crates/sidebar",
+    "crates/export",
+    "crates/app",
+    "crates/bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+typeditor-theme = { path = "crates/theme", default-features = false }
+typeditor-core = { path = "crates/core", default-features = false }
+typeditor-preview = { path = "crates/preview", default-features = false }
+typeditor-editor = { path = "crates/editor", default-features = false }
+typeditor-sidebar = { path = "crates/sidebar", default-features = false }
+typeditor-export = { path = "crates/export", default-features = false }
+typeditor-app = { path = "crates/app", default-features = false }
+
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+gpui-component = "1.2.0"
+ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
+
+typst = "=0.15.1"
+typst-syntax = "=0.15.1"
+typst-layout = "=0.15.1"
+typst-library = "=0.15.1"
+typst-render = "=0.15.1"
+typst-ide = "=0.15.1"
+typst-kit = { version = "=0.15.1", default-features = false, features = [
+    "scan-fonts", "embedded-fonts", "system-packages", "system-downloader",
+] }
+typst-pdf = "=0.15.1"
+typst-svg = "=0.15.1"
+typstyle-core = "0.15.4"
+
+arc-swap = "=1.9.5"
+blake3 = "=1.8.9"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+image = { version = "0.25", default-features = false }
+lru = "0.19"
+lsp-types = "0.97"
+notify = "=8.2.2"
+parking_lot = "0.12"
+png = "0.18"
+rayon = "=1.12.0"
+rfd = "0.18"
+rpds = "1.2"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+smallvec = "1"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["local-offset"] }
+tracing = "=0.1.45"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1"
+
+# Full dependency PDBs dominate Windows link time and disk use for GPUI + Typst.
+[profile.dev]
+debug = "line-tables-only"

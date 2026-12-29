@@ -9,6 +9,7 @@ mod media;
 mod navigation;
 mod project;
 mod replay;
+mod resize;
 mod session;
 mod settings;
 #[cfg(test)]
@@ -164,6 +165,8 @@ pub struct Workbench {
     history: title::History,
     preview_visible: bool,
     assistant_open: bool,
+    resize_origin: Option<(Point<Pixels>, f32)>,
+    width_dirty: bool,
     draft: Entity<gpui_component::input::TextareaState>,
     layout: LayoutPreset,
     fraction: f32,
@@ -174,7 +177,7 @@ pub struct Workbench {
     generation: u64,
     nav_serial: u64,
     follow_serial: u64,
-    settled: Option<CursorQuery>,
+    settled: Option<navigation::ForwardJump>,
     #[cfg(feature = "desktop")]
     canvas: Option<Entity<PreviewCanvas>>,
     drawer: Drawer,
@@ -186,8 +189,8 @@ pub struct Workbench {
     export: Export,
     notice: Option<(K, String)>,
     started: Instant,
-    sampled: Instant,
-    scan_at: Instant,
+    activity_pending: bool,
+    updates: Option<Task<()>>,
     perf: PerfSnapshot,
     pressure: Pressure,
     replay: replay::Port,
@@ -242,12 +245,14 @@ impl Workbench {
             }),
         ];
         let started = Instant::now();
-        cx.spawn_in(w, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(12))
-                    .await;
-                if this.update_in(cx, |s, w, cx| s.tick(w, cx)).is_err() {
+        let replay = replay::Port::new(started);
+        let actions = replay.wakeups();
+        cx.spawn_in(w, async move |view, cx| {
+            while actions.recv().await.is_ok() {
+                if view
+                    .update_in(cx, |s, w, cx| s.schedule_activity(w, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -267,6 +272,8 @@ impl Workbench {
             history: title::History::default(),
             preview_visible: true,
             assistant_open: false,
+            resize_origin: None,
+            width_dirty: false,
             draft: cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).rows(9)),
             layout: LayoutPreset::Split,
             fraction: METRICS.editor_fraction,
@@ -289,11 +296,11 @@ impl Workbench {
             export: Export::default(),
             notice: None,
             started,
-            sampled: started,
-            scan_at: started,
+            activity_pending: false,
+            updates: None,
             perf: PerfSnapshot::default(),
             pressure: Pressure::Normal,
-            replay: replay::Port::new(started),
+            replay,
             _subscriptions: subscriptions,
         };
         shell.install_menus(cx);
@@ -331,14 +338,40 @@ impl Workbench {
     fn now(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
-    fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.replay_step(w, cx);
-        self.poll_project(w, cx);
-        self.poll_export(w, cx);
-        if self.sampled.elapsed() >= Duration::from_millis(250) {
-            self.sampled = Instant::now();
-            self.sample(cx);
+    // Compiler, VFS and replay inputs wake the window themselves. A timer
+    // exists only for visible metrics, export progress or a replay in flight.
+    fn schedule_activity(&mut self, w: &Window, cx: &mut Cx) {
+        if self.activity_pending {
+            return;
         }
+        let ms = if self.replay.active() && !self.loading {
+            12
+        } else if self.export.busy() {
+            60
+        } else if self.hud {
+            250
+        } else {
+            return;
+        };
+        self.activity_pending = true;
+        cx.spawn_in(w, async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ms))
+                .await;
+            let _ = view.update_in(cx, |s, w, cx| {
+                s.activity_pending = false;
+                if s.replay.active() {
+                    s.replay_step(w, cx);
+                    s.refresh_project(w, cx);
+                }
+                if s.export.busy() {
+                    s.poll_export(w, cx);
+                }
+                s.sample(cx);
+                s.schedule_activity(w, cx);
+            });
+        })
+        .detach();
     }
 }
 

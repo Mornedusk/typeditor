@@ -6,6 +6,7 @@ use typeditor_core::contracts::{CompileOutcome, DiagnosticItem, Severity};
 
 #[derive(Default)]
 pub(super) struct Index {
+    pub ticks: Vec<(f32, Severity)>,
     pub runs: Vec<(Range<usize>, Severity)>,
     // One set of disjoint intervals per priority. The earliest input wins ties.
     rows: [Vec<(Range<usize>, Arc<DiagnosticItem>)>; 3],
@@ -14,6 +15,8 @@ pub(super) struct Index {
 impl Index {
     pub fn build(path: &Path, text: &Rope, items: &[DiagnosticItem]) -> Self {
         let mut index = Self::default();
+        // Bound paint work even for cascading diagnostics in large files.
+        let mut bins = [2usize; 1024];
         let mut changes = Vec::new();
         let mut rows: [Vec<_>; 3] = Default::default();
         for (i, item) in items.iter().enumerate() {
@@ -42,6 +45,8 @@ impl Index {
                 Severity::Info => 2,
             };
             let start_row = text.offset_to_point(range.start).row;
+            let bin = start_row * 1024 / text.lines_len().max(1);
+            bins[bin] = bins[bin].min(priority);
             let end_row = text
                 .offset_to_point(range.end.saturating_sub(1).max(range.start))
                 .row;
@@ -59,6 +64,18 @@ impl Index {
             }
             changes.push((bytes.start, true, (priority, i)));
             changes.push((bytes.end, false, (priority, i)));
+        }
+        for (i, p) in bins.into_iter().enumerate() {
+            if p < 2 {
+                index.ticks.push((
+                    i as f32 / 1024.,
+                    if p == 0 {
+                        Severity::Error
+                    } else {
+                        Severity::Warning
+                    },
+                ));
+            }
         }
         sweep(changes, |range, (_, i)| {
             index.runs.push((range, items[i].severity))

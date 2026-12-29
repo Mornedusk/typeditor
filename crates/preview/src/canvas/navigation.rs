@@ -226,8 +226,7 @@ impl Navigation {
         match destination {
             Destination::Jump(pos) => self.jump(pos, None, now),
             Destination::Beacon(mark) | Destination::Follow(mark) => {
-                self.show_beacon(mark, now);
-                self.automatic = matches!(destination, Destination::Follow(_));
+                self.beacon_to(mark, now, matches!(destination, Destination::Follow(_)));
             }
             Destination::Fit { whole_page } => {
                 let page = self.current().unwrap_or(1);
@@ -376,6 +375,16 @@ impl Navigation {
     }
 
     pub fn jump(&mut self, pos: PagePosition, mark: Option<BeaconTarget>, now: u64) {
+        self.navigate(pos, mark, now, false);
+    }
+
+    fn navigate(
+        &mut self,
+        pos: PagePosition,
+        mark: Option<BeaconTarget>,
+        now: u64,
+        automatic: bool,
+    ) {
         if self.scrubbing() || !pos.x_pt.is_finite() || !pos.y_pt.is_finite() {
             return;
         }
@@ -387,12 +396,12 @@ impl Navigation {
         self.target = self.focus;
         self.beacon = mark;
         self.beacon_started = false;
-        self.automatic = false;
+        self.automatic = automatic;
         self.motion = None;
         self.velocity = 0.;
         self.zoom_until = 0;
         self.invalidate();
-        if mark.is_some()
+        if automatic
             && (0.25 * v.height..=0.75 * v.height).contains(&y)
             && (0.0..v.width).contains(&x)
         {
@@ -408,23 +417,34 @@ impl Navigation {
         let top = if mark.is_some() { v.height / 2. } else { 24. };
         let to = self.layout.clamp(self.layout.place(v, pos, left, top));
         let distance = (v.scroll_y - to.scroll_y).hypot(v.scroll_x - to.scroll_x);
-        if self.reduced || distance > v.height || distance < 1. {
+        if self.reduced || distance < 1. || (distance > v.height && mark.is_none()) {
             self.view = to;
         } else {
+            // Skip distant intermediate pages. Animate the landing in a
+            // bounded area so only target-page rasters need prioritization.
+            if distance > v.height {
+                let fraction = v.height * 0.22 / distance;
+                self.view.scroll_y = to.scroll_y + (v.scroll_y - to.scroll_y) * fraction;
+                self.view.scroll_x = to.scroll_x + (v.scroll_x - to.scroll_x) * fraction;
+            }
             self.motion = Some(Motion {
-                from: v,
+                from: self.view,
                 to,
                 start: now,
             });
         }
     }
 
-    pub fn show_beacon(&mut self, mut mark: BeaconTarget, now: u64) {
+    pub fn show_beacon(&mut self, mark: BeaconTarget, now: u64) {
+        self.beacon_to(mark, now, false);
+    }
+
+    fn beacon_to(&mut self, mut mark: BeaconTarget, now: u64, automatic: bool) {
         if !mark.width_pt.is_finite() || !mark.height_pt.is_finite() {
             return;
         }
         mark.started_at_ms = now;
-        self.jump(
+        self.navigate(
             PagePosition {
                 page_1based: mark.page_1based,
                 x_pt: mark.x_pt,
@@ -432,6 +452,7 @@ impl Navigation {
             },
             Some(mark),
             now,
+            automatic,
         );
     }
 
@@ -454,9 +475,9 @@ impl Navigation {
         };
         let age = now.saturating_sub(b.started_at_ms);
         if self.reduced {
-            return if age < 250 { 1. } else { 0. };
+            return if age < 900 { 1. } else { 0. };
         }
-        1. - (age as f32 / 700.).min(1.)
+        1. - (age as f32 / 900.).min(1.)
     }
 
     pub fn tick(&mut self, now: u64) -> bool {
@@ -492,7 +513,7 @@ impl Navigation {
         let pulse = self
             .beacon
             .filter(|_| self.beacon_started && self.reduced)
-            .map(|mark| mark.started_at_ms + 250);
+            .map(|mark| mark.started_at_ms + 900);
         [Some(self.zoom_until), velocity, pulse]
             .into_iter()
             .flatten()

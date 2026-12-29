@@ -5,7 +5,53 @@ use std::{
 };
 use typeditor_core::vfs::WatchGuard;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Signal {
+    Build,
+    Tree,
+}
+
+/// Crossbeam receivers are blocking. A single sleeping bridge owns no VFS,
+/// compiler or window leases. Both upstream mailboxes and the async handoff
+/// are bounded, and dropping the project disconnects the shutdown channel.
+pub(super) struct Signals {
+    pub receiver: async_channel::Receiver<Signal>,
+    _stop: crossbeam_channel::Sender<()>,
+}
+impl Signals {
+    fn new(compiler: &Compiler, vfs: &Vfs) -> io::Result<Self> {
+        let builds = compiler.subscribe();
+        let files = vfs.subscribe();
+        let tree = vfs.subscribe_tree();
+        let (stop, shutdown) = crossbeam_channel::bounded::<()>(0);
+        let (tx, receiver) = async_channel::bounded(2);
+        std::thread::Builder::new()
+            .name("project-events".into())
+            .spawn(move || {
+                loop {
+                    let signal = crossbeam_channel::select! {
+                        recv(shutdown)->_=>break,
+                        recv(builds)->r=>r.map(|()|Signal::Build),
+                        recv(files)->r=>r.map(|()|Signal::Build),
+                        recv(tree)->r=>r.map(|()|Signal::Tree),
+                    };
+                    let Ok(signal) = signal else { break };
+                    if tx.send_blocking(signal).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            receiver,
+            _stop: stop,
+        })
+    }
+}
+
 pub(super) struct Project {
+    pub signals: Signals,
+    pub scanning: bool,
+    pub rescan: bool,
     pub vfs: Vfs,
     pub compiler: Arc<Compiler>,
     pub files: Arc<[PathBuf]>,
@@ -57,6 +103,7 @@ impl Project {
         }
         let doc = Opened::read(&vfs, &vfs.config().main)?;
         let compiler = Arc::new(Compiler::new(Arc::new(vfs.clone()))?);
+        let signals = Signals::new(&compiler, &vfs)?;
         let files = scan(&vfs.config().root)?;
         settings.configure_compiler(&compiler);
         let wanted = vfs.build_id();
@@ -67,6 +114,9 @@ impl Project {
             Self {
                 vfs,
                 compiler,
+                signals,
+                scanning: false,
+                rescan: false,
                 files,
                 wanted,
                 latest: None,
@@ -150,6 +200,43 @@ pub(super) enum Start {
     Media(media::Attachment),
 }
 
+// Only static strings in real Typst module expressions may enlarge the
+// project. Comments, quoted examples, package specs and dynamic paths cannot.
+fn import_depth(source: &str) -> usize {
+    use typst_syntax::{ast, parse};
+    let syntax = parse(source);
+    let mut nodes = vec![&syntax];
+    let mut depth = 0;
+    while let Some(node) = nodes.pop() {
+        nodes.extend(node.children());
+        let expr = if let Some(import) = node.cast::<ast::ModuleImport>() {
+            import.source()
+        } else if let Some(include) = node.cast::<ast::ModuleInclude>() {
+            include.source()
+        } else {
+            continue;
+        };
+        if let ast::Expr::Str(string) = expr {
+            let path = string.get();
+            let mut inside = 0usize;
+            let mut up = 0;
+            if path.starts_with(['@', '/']) {
+                continue;
+            }
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." if inside > 0 => inside -= 1,
+                    ".." => up += 1,
+                    _ => inside += 1,
+                }
+            }
+            depth = depth.max(up);
+        }
+    }
+    depth
+}
+
 pub(super) fn resolve(path: PathBuf) -> io::Result<Start> {
     let path = std::path::absolute(path)?;
     if path.is_dir() {
@@ -180,11 +267,26 @@ pub(super) fn resolve(path: PathBuf) -> io::Result<Start> {
             bytes: metadata.len(),
         }));
     }
-    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    Ok(Start::Project(ProjectConfig::new(
-        dir,
-        path.file_name().ok_or(io::ErrorKind::InvalidInput)?,
-    )))
+    let mut root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
+    {
+        let depth = import_depth(&fs::read_to_string(&path)?);
+        if depth > 0 {
+            // Never promote a malformed import to a recursive drive-root watch.
+            if let Some(candidate) = root.ancestors().nth(depth)
+                && candidate.parent().is_some()
+                && candidate.is_dir()
+            {
+                root = candidate;
+            }
+        }
+    }
+    let main = path
+        .strip_prefix(root)
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    Ok(Start::Project(ProjectConfig::new(root, main)))
 }
 
 /// Explicit creation only. A second launch or a concurrent project creator

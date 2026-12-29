@@ -148,6 +148,7 @@ fn swap_reprojects_only_visibility_and_uses_latest_anchor_and_selection() {
     let first = model.submit(target, files(&paths)).unwrap();
     model.finish(first.run());
     let folder = model.row(0).unwrap().id;
+    model.toggle_row(folder);
     let job = model
         .submit(
             target,
@@ -201,7 +202,7 @@ fn ui_search_chunks_a_sparse_scan_and_restores_cached_tree() {
         .unwrap();
     model.finish(job.run());
     let folder = model.row(0).unwrap().id;
-    model.toggle_row(folder);
+    assert_eq!(model.len(), 1);
     model.active_mut().search_ui("2049.typ".into());
     assert!(model.is_empty() && model.has_more());
     while model.has_more() {

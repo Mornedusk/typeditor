@@ -10,6 +10,24 @@ pub(super) fn coordinates(rope: &Rope, byte: usize) -> Option<(usize, usize)> {
     Some((point.row, col))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ForwardJump {
+    pub query: CursorQuery,
+    pub explicit: bool,
+}
+
+#[cfg(feature = "desktop")]
+fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
+    BeaconTarget {
+        page_1based: pos.page_1based,
+        x_pt: pos.x_pt,
+        y_pt: pos.y_pt,
+        width_pt: 140.,
+        height_pt: 18.,
+        started_at_ms,
+    }
+}
+
 impl Workbench {
     pub(super) fn layout(&mut self, preset: LayoutPreset, w: &mut Window, cx: &mut Cx) {
         self.layout = preset;
@@ -253,22 +271,74 @@ impl Workbench {
         #[cfg(not(feature = "desktop"))]
         let _ = cx;
     }
-    pub(super) fn follow(&mut self, q: CursorQuery, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn jump_to_preview(&mut self, w: &mut Window, cx: &mut Cx) {
+        let (Some(editor), Some(project)) = (self.editor(), &self.project) else {
+            return;
+        };
+        let sel = editor.read(cx).selection();
+        self.follow(
+            CursorQuery {
+                file_id: sel.file_id,
+                byte_offset: sel.head_utf8,
+                rev: sel.rev,
+                query_id: self.follow_serial.wrapping_add(1),
+                build_id: project.wanted,
+            },
+            true,
+            w,
+            cx,
+        );
+    }
+
+    pub(super) fn follow(&mut self, q: CursorQuery, explicit: bool, w: &mut Window, cx: &mut Cx) {
+        if self.project.as_ref().is_none_or(|p| p.wanted != q.build_id)
+            || self.editor().is_none_or(|editor| {
+                let v = editor.read(cx);
+                let sel = v.selection();
+                sel.file_id != q.file_id
+                    || sel.rev != q.rev
+                    || sel.head_utf8 != q.byte_offset
+                    || v.is_composing(cx)
+            })
+        {
+            return;
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(canvas) = &self.canvas {
+            match canvas.read(cx).sync() {
+                SyncLockState::ClickOnly if !explicit => return,
+                SyncLockState::PausedByScroll => {
+                    self.preview(PreviewCommand::SetSync(SyncLockState::Following), cx)
+                }
+                _ => {}
+            }
+        }
+        if explicit {
+            self.show_preview(w, cx);
+            if self.project.as_ref().is_some_and(|p| p.current().is_none()) {
+                self.compile_now(w, cx);
+            }
+        }
+        self.resolve_jump(ForwardJump { query: q, explicit }, w, cx);
+    }
+
+    pub(super) fn resolve_jump(&mut self, jump: ForwardJump, w: &mut Window, cx: &mut Cx) {
+        let ForwardJump { query: q, explicit } = jump;
         #[cfg(not(feature = "desktop"))]
-        let _ = (q, w, cx);
+        let _ = (q, explicit, w, cx);
         #[cfg(feature = "desktop")]
         {
             let (Some(canvas), Some(p)) = (&self.canvas, &self.project) else {
                 return;
             };
-            if canvas.read(cx).sync() != SyncLockState::Following
+            if (!explicit && canvas.read(cx).sync() != SyncLockState::Following)
                 || q.build_id != p.wanted
                 || self.active != Some(TabId::Text(q.file_id))
             {
                 return;
             }
             if p.current().is_none() {
-                self.settled = Some(q);
+                self.settled = Some(jump);
                 return;
             }
             self.follow_serial += 1;
@@ -298,20 +368,13 @@ impl Workbench {
                         || sel.rev != q.rev
                         || sel.head_utf8 != q.byte_offset
                         || v.is_composing(cx)
-                        || canvas.read(cx).sync() != SyncLockState::Following
+                        || (!explicit && canvas.read(cx).sync() != SyncLockState::Following)
                     {
                         return;
                     }
-                    let target = BeaconTarget {
-                        page_1based: pos.page_1based,
-                        x_pt: pos.x_pt,
-                        y_pt: pos.y_pt,
-                        width_pt: 8.,
-                        height_pt: 12.,
-                        started_at_ms: s.now(),
-                    };
+                    let target = beacon(pos, s.now());
                     canvas.update(cx, |v, cx| {
-                        v.follow(q.build_id, Some(target));
+                        v.command(PreviewCommand::Beacon(target));
                         cx.notify()
                     });
                 },
@@ -388,6 +451,12 @@ impl Workbench {
                         s.settings.dark_paper = *mode == PaperColorMode::DarkPaper;
                         s.settings.persist(cx)
                     }
+                }
+            })
+            .detach();
+            cx.observe(&canvas, |s, v, cx| {
+                if s.canvas.as_ref() == Some(&v) && s.page(cx) != s.perf.current_page {
+                    s.sample(cx);
                 }
             })
             .detach();

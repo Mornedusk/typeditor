@@ -401,7 +401,7 @@ impl RenderEngine {
         self.pool.spawn(move || {
             let start = Instant::now();
             let raster = panic::catch_unwind(AssertUnwindSafe(|| {
-                let page = &doc.doc.pages()[(job.page - 1) as usize];
+                let page = doc.doc.pages().get(job.page.checked_sub(1)? as usize)?;
                 raster::render(page, job.key(), job.paper, &cancel)
             }))
             .unwrap_or_else(|_| {
@@ -427,7 +427,11 @@ impl RenderEngine {
         }
         while let Ok(output) = self.receiver.try_recv() {
             let job = output.job;
-            let task = self.running.remove(&job.key()).unwrap();
+            let Some(task) = self.running.remove(&job.key()) else {
+                // Only the owner in running may settle a reservation once.
+                self.cache.stats.stale_drops += 1;
+                continue;
+            };
             let current = !task.cancel.load(Relaxed) && self.valid(job);
             if !current {
                 self.cache.finish(job.charge, None);
@@ -444,8 +448,12 @@ impl RenderEngine {
                 if duplicate {
                     self.cache.finish(job.charge, None);
                 } else {
-                    let charge = Charge::new(actual, job.charge.thumbnail)
-                        .expect("a smaller raster fits the original reservation");
+                    let Some(charge) = Charge::new(actual, job.charge.thumbnail) else {
+                        self.cache.finish(job.charge, None);
+                        self.failed.insert(job.key());
+                        self.dirty = true;
+                        continue;
+                    };
                     self.cache.finish(job.charge, Some(charge));
                     self.cache.stats.raster_ms = Some(output.elapsed.as_secs_f64() * 1000.);
                     self.ready.push(Ready {

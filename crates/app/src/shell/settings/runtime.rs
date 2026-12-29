@@ -78,6 +78,7 @@ impl Workbench {
             cx,
         );
         v.set_soft_wrap(self.settings.soft_wrap, w, cx);
+        v.set_minimap_enabled(self.settings.minimap_enabled, cx);
         v.set_concealment_config(self.settings.concealment(), cx);
         v.set_translator(Arc::new(self.tr.clone()), cx);
         v.set_format_on_save(self.settings.format, cx);
@@ -151,6 +152,7 @@ impl Workbench {
             || old.line_height != cfg.line_height
             || old.ligatures != cfg.ligatures
             || old.soft_wrap != cfg.soft_wrap
+            || old.minimap_enabled != cfg.minimap_enabled
             || old.tab_width != cfg.tab_width;
         let zoom_changed = old.default_zoom != cfg.default_zoom;
         let reschedule =

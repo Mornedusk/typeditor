@@ -24,7 +24,6 @@ pub(super) struct Index {
 struct Scope {
     ends: Vec<usize>,
     declarations: Vec<usize>,
-    barrier: Option<usize>,
 }
 
 impl Scope {
@@ -38,83 +37,12 @@ impl Scope {
             if matches!(child.kind(), K::LetBinding | K::ModuleImport) {
                 self.declarations.push(i);
             }
-            // Only look for effects once this sibling enters the prefix.
-            // The child containing the requested formula may itself be a
-            // very large content block with most of its body off-screen.
-            if self.barrier.is_none() && i > 0 && changes_environment(&children[i - 1], 0) {
-                self.barrier = Some(i - 1);
-            }
         }
-        let i = self.ends.partition_point(|end| *end <= byte);
-        if self.barrier.is_some_and(|b| b < i) {
-            return None;
-        }
-        Some(i)
+        Some(self.ends.partition_point(|end| *end <= byte))
     }
 
     fn start(&self, base: usize, i: usize) -> usize {
         if i == 0 { base } else { self.ends[i - 1] }
-    }
-}
-
-// A nested assignment can change an outer binding, even from an earlier
-// code block. A show rule, on the other hand, is local to its lexical scope.
-fn changes_environment(node: &SyntaxNode, depth: usize) -> bool {
-    if depth >= MAX_DEPTH {
-        return true;
-    }
-    match node.kind() {
-        K::ShowRule => depth == 0,
-        K::Closure | K::Raw => false,
-        K::SetRule if depth == 0 => {
-            let Some(rule) = node.cast::<ast::SetRule>() else {
-                return true;
-            };
-            if node.diagnosis().errors || rule.condition().is_some() {
-                return true;
-            }
-            let ast::Expr::Ident(target) = rule.target() else {
-                return true;
-            };
-            match target.as_str() {
-                // The editor supplies its own text style. A document's
-                // literal font list, size or fill need not enter the sample.
-                "text" => !rule.args().items().all(|arg| match arg {
-                    ast::Arg::Named(pair) => literal_style(pair.expr(), 0),
-                    ast::Arg::Pos(expr) => literal_style(expr, 0),
-                    ast::Arg::Spread(_) => false,
-                }),
-                "page" | "document" | "par" | "heading" | "list" | "enum" | "figure" => {
-                    node.children().any(|n| changes_environment(n, depth + 1))
-                }
-                _ => true,
-            }
-        }
-        K::DestructAssignment => true,
-        K::Binary if assignment(node) => true,
-        K::FuncCall if mutating_call(node) => true,
-        _ => node.children().any(|n| changes_environment(n, depth + 1)),
-    }
-}
-
-fn literal_style(expr: ast::Expr<'_>, depth: usize) -> bool {
-    if depth >= MAX_DEPTH {
-        return false;
-    }
-    match expr {
-        ast::Expr::Array(array) => array.items().all(
-            |item| matches!(item, ast::ArrayItem::Pos(value) if literal_style(value, depth + 1)),
-        ),
-        ast::Expr::FuncCall(call) => {
-            matches!(call.callee(), ast::Expr::Ident(id) if matches!(id.as_str(), "rgb" | "luma" | "cmyk" | "oklab" | "oklch"))
-                && call.args().items().all(
-                    |arg| matches!(arg, ast::Arg::Pos(value) if literal_style(value, depth + 1)),
-                )
-        }
-        _ => matches!(
-            expr.to_untyped().kind(),
-            K::Str | K::Numeric | K::Float | K::Int | K::Bool | K::None | K::Auto | K::Ident
-        ),
     }
 }
 
@@ -205,9 +133,6 @@ fn references(node: &SyntaxNode, names: &mut Names, depth: usize) -> Option<()> 
 // Returns the initializer/source whose free names must be resolved before
 // this statement. Remove every binding, including destructured names.
 fn select<'a>(node: &'a SyntaxNode, names: &mut Names) -> Option<Option<&'a SyntaxNode>> {
-    if node.diagnosis().errors || node.len() > MAX_BYTES {
-        return None;
-    }
     if let Some(binding) = node.cast::<ast::LetBinding>() {
         let mut used = false;
         for id in binding.kind().bindings() {
@@ -227,7 +152,7 @@ fn select<'a>(node: &'a SyntaxNode, names: &mut Names) -> Option<Option<&'a Synt
                 used |= names.remove(item.bound_name().get());
             }
         }
-        Some(ast::Imports::Wildcard) => used = true,
+        Some(ast::Imports::Wildcard) => used |= !names.is_empty(),
         None if import.new_name().is_none() => used = names.remove(&import.bare_name().ok()?),
         None => (),
     }
@@ -235,6 +160,7 @@ fn select<'a>(node: &'a SyntaxNode, names: &mut Names) -> Option<Option<&'a Synt
 }
 
 pub(super) struct Prelude {
+    pub(super) wildcard: bool,
     // Each copied segment retains its original byte range. Nested content
     // blocks preserve shadowing without emitting any surrounding prose.
     scopes: Vec<Vec<Range<usize>>>,
@@ -318,6 +244,7 @@ impl Index {
         }
         let mut needed = Names::default();
         references(node, &mut needed, 0)?;
+        let mut wildcard = false;
         let mut scopes = Vec::new();
         let mut budget = MAX_BYTES;
         let mut remaining = MAX_DECLARATIONS;
@@ -327,12 +254,18 @@ impl Index {
             }
             let scope = self.scopes.get(&key)?;
             let count = scope.declarations.partition_point(|j| *j < i);
-            remaining = remaining.checked_sub(count)?;
             let mut selected = Vec::new();
             for &j in scope.declarations[..count].iter().rev() {
+                if needed.is_empty() {
+                    break;
+                }
                 let Some(init) = select(&children[j], &mut needed)? else {
                     continue;
                 };
+                remaining = remaining.checked_sub(1)?;
+                wildcard |= children[j]
+                    .cast::<ast::ModuleImport>()
+                    .is_some_and(|m| matches!(m.imports(), Some(ast::Imports::Wildcard)));
                 let mut start = scope.start(key.0, j);
                 if j > 0 && children[j - 1].kind() == K::Hash {
                     start -= 1;
@@ -344,7 +277,7 @@ impl Index {
             }
             scopes.push(selected);
         }
-        Some(Prelude { scopes })
+        Some(Prelude { scopes, wildcard })
     }
 }
 
@@ -373,7 +306,7 @@ mod tests {
         assert!(
             index
                 .resolve(&source, &(offset..offset + 3), false)
-                .is_none()
+                .is_some()
         );
         assert!(prefix_len(&index) < 10);
     }

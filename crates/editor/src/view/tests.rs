@@ -208,6 +208,9 @@ fn diagnostics_clip_invalid_utf8_and_prioritize_folded_errors() {
             item(5..14, Severity::Error),
         ],
     );
+    assert_eq!(index.ticks.len(), 2);
+    assert_eq!(index.ticks[0], (0., Severity::Warning));
+    assert_eq!(index.ticks[1].1, Severity::Error);
     assert_eq!(index.first(0..1).unwrap().severity, Severity::Warning);
     assert_eq!(index.first(0..3).unwrap().severity, Severity::Error);
     assert_eq!(

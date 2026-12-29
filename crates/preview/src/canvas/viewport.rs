@@ -435,8 +435,8 @@ impl PreviewCanvas {
         let r = PaperRect {
             x: x - 3.,
             y: y - 3.,
-            width: b.width_pt.max(0.) * v.scale() + 6.,
-            height: b.height_pt.max(0.) * v.scale() + 6.,
+            width: (b.width_pt.max(0.) * v.scale() + 6.).max(24.),
+            height: (b.height_pt.max(0.) * v.scale() + 6.).max(16.),
         };
         if r.x >= v.width || r.y >= v.height || r.x + r.width <= 0. || r.y + r.height <= 0. {
             return;
@@ -444,11 +444,21 @@ impl PreviewCanvas {
         self.redraw |= self.nav.begin_beacon(now);
         let color: Hsla = rgb(self.ui.accent_fg).into();
         let alpha = self.nav.beacon_alpha(now);
+        let band = bounds_at(self.bounds.origin, r);
+        let radius = px(3. + 13. * (1. - alpha));
         window.paint_quad(quad(
-            bounds_at(self.bounds.origin, r),
-            px(3.),
-            color.opacity(alpha * 0.12),
+            band.dilate(radius),
+            px(4.) + radius,
+            color.opacity(alpha * 0.06),
             px(1.5),
+            color.opacity(alpha * 0.65),
+            Default::default(),
+        ));
+        window.paint_quad(quad(
+            band,
+            px(4.),
+            color.opacity(alpha * 0.30),
+            px(2.),
             color.opacity(alpha),
             Default::default(),
         ));

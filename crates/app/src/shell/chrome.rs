@@ -2,8 +2,7 @@ use super::*;
 use typeditor_sidebar::panels::Placement;
 use typeditor_theme::tokens::WORKSPACE_GAP;
 
-struct SplitDrag;
-struct DrawerDrag;
+use resize::{Axis, ResizableEdge};
 
 /// Only the dock participates in the flex row. Its outside margin is already
 /// included in its width, so adjacent panes need no second leading gutter.
@@ -541,7 +540,6 @@ impl Workbench {
             .child(self.t(K::PreviewUnavailable))
     }
     fn panes(&self, width: f32, layout: &WorkspaceLayout, cx: &mut Cx) -> Div {
-        let offset = layout.offset;
         let gap = WORKSPACE_GAP;
         let inset = if layout.dock > 0. { 0. } else { gap };
         let mut panes = hbox()
@@ -644,30 +642,16 @@ impl Workbench {
                     .child(self.preview_pane()),
             )
             .child(
-                div()
-                    .id("split-resize")
-                    .absolute()
-                    .left(px(x - 4.))
-                    .top_0()
-                    .h_full()
-                    .w(px(8.))
-                    .cursor_col_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                            if e.click_count == 2 {
-                                s.fraction = METRICS.editor_fraction;
-                                cx.notify()
-                            }
-                        }),
-                    )
-                    .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| Empty))
-                    .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<SplitDrag>, _, cx| {
-                        s.fraction =
-                            split_width(width, (f32::from(e.event.position.x) - offset) / width)
-                                / width;
-                        cx.notify()
-                    })),
+                ResizableEdge::new(
+                    "split-resize",
+                    Axis::X,
+                    METRICS.editor_min_width,
+                    width - METRICS.preview_min_width,
+                )
+                .reset(width * METRICS.editor_fraction)
+                .handle(x, cx, move |s, x| s.fraction = x / width)
+                .left(px(x - 4.))
+                .top_0(),
             )
     }
     fn workspace(&self, width: f32, height: f32, cx: &mut Cx) -> Div {
@@ -695,22 +679,15 @@ impl Workbench {
                         .child(self.drawer_body(h, cx)),
                 )
                 .child(
-                    div()
-                        .id("drawer-resize")
-                        .absolute()
-                        .bottom(px(h + WORKSPACE_GAP - 4.))
-                        .w_full()
-                        .h(px(8.))
-                        .cursor_row_resize()
-                        .on_drag(DrawerDrag, |_, _, _, cx| cx.new(|_| Empty))
-                        .on_drag_move(cx.listener(
-                            move |s, e: &DragMoveEvent<DrawerDrag>, _, cx| {
-                                s.drawer.height =
-                                    (height - 24. - WORKSPACE_GAP - f32::from(e.event.position.y))
-                                        .clamp(120., ((height - 60.) * 0.45).max(120.));
-                                cx.notify()
-                            },
-                        )),
+                    ResizableEdge::new(
+                        "drawer-resize",
+                        Axis::Y,
+                        120.,
+                        (height - 60.) * METRICS.drawer_max_fraction,
+                    )
+                    .reversed()
+                    .handle(h, cx, |s, value| s.drawer.height = value)
+                    .bottom(px(h + WORKSPACE_GAP - 4.)),
                 )
             });
         let body = hbox()
@@ -740,16 +717,16 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        self.schedule_activity(w, cx);
         let size = w.viewport_size();
         self.scale_factor = w.scale_factor();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
         let dock_assistant = self.assistant_open && width >= 1090.;
-        let workspace_width = width
-            - if dock_assistant {
-                title::ASSISTANT_WIDTH
-            } else {
-                0.
-            };
+        let assistant_width = self
+            .settings
+            .assistant_width
+            .min(width - METRICS.activity_rail_width);
+        let workspace_width = width - if dock_assistant { assistant_width } else { 0. };
         let ui = self.ui();
         if self.fit != workspace_width {
             self.fit = workspace_width;
@@ -759,7 +736,22 @@ impl Render for Workbench {
         }
         let mut root = col()
             .id("workbench")
+            .capture_any_mouse_up(cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                if e.button == MouseButton::Left {
+                    s.resize_origin = None;
+                    if std::mem::take(&mut s.width_dirty) {
+                        s.settings.persist(cx)
+                    }
+                }
+            }))
             .on_action(cx.listener(Self::menu_command))
+            .on_action(cx.listener(|s, _: &gpui_component::dialog::Cancel, w, cx| {
+                if matches!(s.modal, Some(Modal::Settings)) {
+                    s.dismiss(w, cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
             .track_focus(&self.focus)
             .size_full()
             .relative()
@@ -784,7 +776,9 @@ impl Render for Workbench {
                     .w_full()
                     .flex_1()
                     .child(self.workspace(workspace_width, height, cx))
-                    .when(dock_assistant, |d| d.child(self.assistant(cx))),
+                    .when(dock_assistant, |d| {
+                        d.child(self.assistant(assistant_width, cx))
+                    }),
             );
             if self.layout != LayoutPreset::Write {
                 root = root.child(self.status(width, cx))
@@ -806,7 +800,7 @@ impl Render for Workbench {
                     .right_0()
                     .top(px(36.))
                     .bottom(px(24.))
-                    .child(self.assistant(cx)),
+                    .child(self.assistant(assistant_width, cx)),
             );
         }
         if self.loading {

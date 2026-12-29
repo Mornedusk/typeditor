@@ -8,7 +8,7 @@ use gpui_component::{
 };
 use settings::Label as L;
 
-pub(super) const ASSISTANT_WIDTH: f32 = 312.;
+use resize::{Axis, ResizableEdge};
 
 #[derive(Default)]
 pub(super) struct History {
@@ -101,6 +101,7 @@ const GROUPS: &[(L, &[MenuCommand])] = &[
             Run(K::QuickOpen),
             Run(K::GoToLine),
             Run(K::JumpToPage),
+            Run(K::JumpToPreview),
             Run(K::SidebarOutline),
         ],
     ),
@@ -118,7 +119,7 @@ const GROUPS: &[(L, &[MenuCommand])] = &[
     (L::MenuHelp, &[Run(K::Shortcuts), Run(K::CommandPalette)]),
 ];
 impl Workbench {
-    pub(super) fn assistant(&self, cx: &mut Cx) -> Div {
+    pub(super) fn assistant(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let panel = col()
             .debug_selector(|| "assistant-panel".into())
@@ -168,17 +169,32 @@ impl Workbench {
                 },
             )));
         col()
-            .w(px(ASSISTANT_WIDTH))
+            .relative()
+            .w(px(width))
             .h_full()
             .flex_shrink_0()
             .py(px(6.))
             .pr(px(6.))
             .child(panel)
+            .child(
+                ResizableEdge::new("assistant-resize", Axis::X, 260., 620.)
+                    .reversed()
+                    .reset(340.)
+                    .handle(width, cx, |s, value| {
+                        s.settings.assistant_width = value;
+                        s.width_dirty = true;
+                    })
+                    .top_0()
+                    .left(px(-4.)),
+            )
     }
     fn menu_label(&self, command: MenuCommand) -> String {
         let label = match command {
             Assistant => L::ToggleAssistant,
             Run(K::NewFile) => L::NewDocument,
+            Run(K::JumpToPreview) if self.tr.text(K::JumpToPreview) == K::JumpToPreview.zh_cn() => {
+                L::RevealPreview
+            }
             Run(K::ToggleSidebar) => L::ToggleLeft,
             Run(K::ToggleDrawer) => L::ToggleBottom,
             Run(K::TogglePreview) => L::ToggleLive,
@@ -216,7 +232,9 @@ impl Workbench {
                 | K::Shortcuts
                 | K::CommandPalette,
             ) => true,
-            Run(K::Save | K::SaveAs | K::FormatDocument | K::GoToLine) => self.active().is_some(),
+            Run(K::Save | K::SaveAs | K::FormatDocument | K::GoToLine | K::JumpToPreview) => {
+                self.active().is_some()
+            }
             _ => self.project.is_some(),
         }
     }

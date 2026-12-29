@@ -112,7 +112,7 @@ fn footnote_uses_document_number_even_if_first_in_viewport_and_rejects_stale_bui
 }
 
 #[test]
-fn citation_uses_real_bibliography_and_style_and_rejects_merged_groups() {
+fn citation_uses_real_bibliography_and_style_and_resolves_merged_groups() {
     for (style, expected) in [("ieee", "[1]"), ("apa", "(Doe, 2021)")] {
         let project = Project::new(&format!(
             "See @cool. Also @one @two.\n\n#bibliography(\"works.bib\",style:\"{style}\")"
@@ -125,7 +125,18 @@ fn citation_uses_real_bibliography_and_style_and_rejects_merged_groups() {
         fs::write(project.root.join("works.bib"), works).expect("bibliography");
         let (source, snap) = snapshot(&project);
         let result = atoms(&project, &source, &snap, &["@cool", "@one", "@two"]);
-        assert_eq!(result.len(), 1, "{style}");
+        assert_eq!(result.len(), 2, "{style}");
+        let AtomVisual::RefOrCitation {
+            label: grouped,
+            hover: titles,
+        } = &result[1].visual
+        else {
+            panic!("merged")
+        };
+        assert_eq!(titles.as_ref(), "Another title\nOther title");
+        if style == "apa" {
+            assert!(grouped.contains("2022") && grouped.contains("2024"));
+        }
         let AtomVisual::RefOrCitation { label, hover } = &result[0].visual else {
             panic!("citation")
         };
@@ -180,4 +191,44 @@ fn vfs_thumbnail_preserves_proportions_and_rejects_invalid_inputs() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn numeric_cite_groups_preserve_rendered_text_and_expand_at_every_caret() {
+    for (seq, expected) in [("@a @b @c @d", "[1–4]"), ("@a @b", "[1,2]")] {
+        let project = Project::new(&format!(
+            "参见 {seq}。\n\n#bibliography(\"works.bib\",style:\"elsevier-vancouver\")"
+        ));
+        let bib = ["a", "b", "c", "d"]
+            .map(|key| {
+                format!(
+                    "@book{{{key}, title={{Title {key}}}, author={{Doe, Jane}}, year={{2021}}}}"
+                )
+            })
+            .join("\n");
+        fs::write(project.root.join("works.bib"), bib).expect("bibliography");
+        let (source, snap) = snapshot(&project);
+        let keys = seq.split_whitespace().collect::<Vec<_>>();
+        let result = atoms(&project, &source, &snap, &keys);
+        assert_eq!(result.len(), 1);
+        let atom = &result[0];
+        assert_eq!(&source.text()[atom.source.clone()], seq);
+        let AtomVisual::RefOrCitation { label, hover } = &atom.visual else {
+            panic!("group")
+        };
+        assert_eq!(label.as_ref(), expected);
+        assert_eq!(hover.lines().count(), keys.len());
+        for byte in atom.source.clone() {
+            assert!(crate::view::intersects(
+                &crate::contracts::EditorSelection {
+                    file_id: source.id(),
+                    rev: Default::default(),
+                    anchor_utf8: byte,
+                    head_utf8: byte,
+                    mode: crate::contracts::SyntaxMode::Markup
+                },
+                &atom.source
+            ));
+        }
+    }
 }

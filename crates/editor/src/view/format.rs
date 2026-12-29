@@ -60,8 +60,8 @@ impl Change {
         let mut anchors = vec![(0, 0)];
         let (mut a, mut b) = (start, start);
         while a < range.end && b < new.len() - suffix {
-            let x = old[a..].chars().next().unwrap();
-            let y = new[b..].chars().next().unwrap();
+            let x = old.get(a..)?.chars().next()?;
+            let y = new.get(b..)?.chars().next()?;
             if x == y {
                 a += x.len_utf8();
                 b += y.len_utf8();

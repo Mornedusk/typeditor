@@ -45,6 +45,7 @@ typst-svg = "=0.15.1"
 typstyle-core = "0.15.4"
 
 arc-swap = "=1.9.5"
+async-channel = "=2.5.0"
 blake3 = "=1.8.9"
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"

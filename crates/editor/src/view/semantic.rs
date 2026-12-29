@@ -62,8 +62,8 @@ pub(super) fn resolve(
     let mut pages = FxHashSet::default();
     let mut selected = FxHashMap::default();
     let mut order = Vec::new();
-    for range in ranges {
-        let Some(candidate) = index.candidate(doc, world.upcast(), &frozen, range.clone(), config)
+    for i in 0..ranges.len() {
+        let Some(candidate) = index.candidate(doc, world.upcast(), &frozen, &ranges[i..], config)
         else {
             continue;
         };
@@ -101,6 +101,7 @@ pub(super) fn resolve(
 struct Index {
     document: Weak<PagedDocument>,
     locations: FxHashMap<Span, Option<Location>>,
+    groups: FxHashMap<Span, Option<Location>>,
     titles: FxHashMap<Label, Option<SharedString>>,
 }
 
@@ -116,8 +117,18 @@ impl Index {
             return hit.clone();
         }
         let mut locations = FxHashMap::default();
+        let mut groups = FxHashMap::default();
         let mut refs = FxHashSet::default();
         for elem in doc.introspector().elements().all() {
+            if let Some(group) = elem.to_packed::<CiteGroup>() {
+                if let Some(first) = group.children.iter().find(|c| c.is::<CiteElem>()) {
+                    groups
+                        .entry(first.span())
+                        .and_modify(|l| *l = None)
+                        .or_insert(elem.location());
+                }
+                continue;
+            }
             if let Some(reference) = elem.to_packed::<RefElem>() {
                 refs.insert(reference.target);
             } else if !elem.is::<FootnoteElem>() {
@@ -146,6 +157,7 @@ impl Index {
         let index = Arc::new(Self {
             document,
             locations,
+            groups,
             titles,
         });
         *LAST.lock() = Some(index.clone());
@@ -157,9 +169,10 @@ impl Index {
         doc: &PagedDocument,
         world: &dyn World,
         source: &Source,
-        range: Range<usize>,
+        ranges: &[Range<usize>],
         config: ConcealmentConfig,
     ) -> Option<Candidate> {
+        let mut range = ranges.first()?.clone();
         let text = source.text().get(range.clone())?;
         let start = range.start + usize::from(text.starts_with('#'));
         let leaf = LinkedNode::new(source.root()).leaf_at(start, Side::After)?;
@@ -171,7 +184,7 @@ impl Index {
         if node.diagnosis().errors {
             return None;
         }
-        let location = (*self.locations.get(&node.span())?)?;
+        let mut location = (*self.locations.get(&node.span())?)?;
         let elements = doc.introspector().elements();
         let elem = elements.get_by_loc(&location)?;
         let (kind, hover) = if let Some(note) = elem.to_packed::<FootnoteElem>() {
@@ -214,7 +227,58 @@ impl Index {
                     })?;
                     (Kind::Reference(target.location()?), title)
                 }
-                Err(_) => (Kind::Citation(key), title?),
+                Err(_) => {
+                    // Typst leaves the original Ref tags in the frame, but
+                    // places the formatted string inside one CiteGroup tag.
+                    location = (*self.groups.get(&node.span())?)?;
+                    let group = elements.get_by_loc(&location)?.to_packed::<CiteGroup>()?;
+                    let mut titles = String::new();
+                    let mut count = 0;
+                    for child in group.children.iter().filter(|c| c.is::<CiteElem>()) {
+                        let cite = child.to_packed::<CiteElem>()?;
+                        let span = child.span();
+                        if span.id() != Some(source.id()) {
+                            return None;
+                        }
+                        let mut actual = world.range(span)?;
+                        let expected = ranges.get(count)?;
+                        if actual.start == expected.start + 1
+                            && source.text().get(expected.start..actual.start) == Some("#")
+                        {
+                            actual.start -= 1;
+                        }
+                        // Reject partial viewport groups, generated references,
+                        // repeated includes, or comments between citations.
+                        if actual != *expected
+                            || (count > 0
+                                && !source
+                                    .text()
+                                    .get(range.end..actual.start)?
+                                    .bytes()
+                                    .all(|b| b.is_ascii_whitespace()))
+                        {
+                            return None;
+                        }
+                        let loc = (*self.locations.get(&span)?)?;
+                        if elements.get_by_loc(&loc)?.to_packed::<RefElem>()?.target != cite.key {
+                            return None;
+                        }
+                        range.end = actual.end;
+                        if count > 0 {
+                            titles.push('\n');
+                        }
+                        if let Some(Some(title)) = self.titles.get(&cite.key) {
+                            titles.push_str(title);
+                        } else {
+                            titles.push_str(&cite.key.resolve());
+                        }
+                        count += 1;
+                    }
+                    if count == 0 {
+                        return None;
+                    }
+                    (Kind::Citation, titles.into())
+                }
             }
         };
         Some(Candidate {
@@ -227,7 +291,6 @@ impl Index {
             ended: false,
             invalid: false,
             link: None,
-            cite: None,
         })
     }
 }
@@ -250,7 +313,7 @@ fn hover(text: &str) -> Option<SharedString> {
 
 enum Kind {
     Reference(Location),
-    Citation(Label),
+    Citation,
     Footnote,
 }
 
@@ -264,7 +327,6 @@ struct Candidate {
     ended: bool,
     invalid: bool,
     link: Option<Location>,
-    cite: Option<Label>,
 }
 
 impl Candidate {
@@ -273,19 +335,19 @@ impl Candidate {
         if self.invalid || !self.ended || label.is_empty() || label.contains(['\n', '\r']) {
             return None;
         }
-        let link = self.link?;
+        let link = self.link;
         let hover = self.hover;
         let visual = match self.kind {
-            Kind::Reference(target) if link == target => AtomVisual::RefOrCitation {
+            Kind::Reference(target) if link == Some(target) => AtomVisual::RefOrCitation {
                 label: label.to_owned().into(),
                 hover,
             },
-            Kind::Citation(key) if self.cite == Some(key) => AtomVisual::RefOrCitation {
+            Kind::Citation => AtomVisual::RefOrCitation {
                 label: label.to_owned().into(),
                 hover,
             },
             Kind::Footnote
-                if link == self.location.variant(1)
+                if link == Some(self.location.variant(1))
                     && label.bytes().all(|b| b.is_ascii_digit()) =>
             {
                 AtomVisual::Footnote {
@@ -342,28 +404,24 @@ impl Scan<'_> {
                     self.active = None;
                 }
                 FrameItem::Tag(Tag::Start(elem, _)) => {
-                    if let Some(group) = elem.to_packed::<CiteGroup>() {
-                        let mut cites = group
-                            .children
-                            .iter()
-                            .filter_map(|c| c.to_packed::<CiteElem>());
-                        record.invalid |= record.cite.is_some();
-                        record.cite = cites.next().map(|c| c.key);
-                        record.invalid |= cites.next().is_some();
-                    }
-                    if elem.is::<RefElem>() || elem.is::<FootnoteElem>() {
+                    if elem.is::<CiteGroup>()
+                        || elem.is::<FootnoteElem>()
+                        || (elem.is::<RefElem>() && !matches!(record.kind, Kind::Citation))
+                    {
                         record.invalid = true
                     }
                 }
                 FrameItem::Text(text) => {
-                    if record.text.len() + text.text.len() > 256 {
+                    if record.text.len() + text.text.len() > 4096 {
                         record.invalid = true
                     } else {
                         record.text.push_str(&text.text)
                     }
                 }
                 FrameItem::Link(Destination::Location(dest), _) => {
-                    if record.link.replace(*dest).is_some_and(|old| old != *dest) {
+                    if !matches!(record.kind, Kind::Citation)
+                        && record.link.replace(*dest).is_some_and(|old| old != *dest)
+                    {
                         record.invalid = true
                     }
                 }

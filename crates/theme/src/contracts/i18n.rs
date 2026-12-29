@@ -54,6 +54,7 @@ catalog! {
     CloseProject => "关闭项目",
     NewFile => "新建文件",
     NewFolder => "新建文件夹",
+    Open => "打开",
     OpenFile => "打开文件",
     OpenFolder => "打开文件夹",
     Save => "保存",
@@ -109,8 +110,11 @@ catalog! {
     SwitchMainEntry => "切换主入口",
     MainEntry => "主入口",
     Dependency => "编译依赖",
+    ToggleFolder => "展开或折叠",
     CopyPath => "复制路径",
+    CopyRelativePath => "复制相对路径",
     RevealFile => "打开所在文件夹",
+    RevealInFileManager => "在文件管理器中显示",
     CollapseAll => "全部折叠",
     ExpandAll => "全部展开",
     CollapseToLevel => "折叠至第 {level} 级标题",
@@ -141,6 +145,8 @@ catalog! {
     Replace => "替换",
     ReplaceAll => "全部替换",
     WordWrap => "自动换行",
+    ToggleInlineMath => "切换行内矢量公式",
+    ToggleMinimap => "切换缩略图",
     Fold => "折叠",
     Unfold => "展开",
     GoToLine => "跳转到行",
@@ -423,6 +429,21 @@ mod tests {
             (TextKey::OutlineTables, "表"),
             (TextKey::OutlineEquations, "公式"),
             (TextKey::OutlineLabels, "标签"),
+        ] {
+            assert_eq!(bundle.text(key), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn editor_and_file_actions_match_zh_cn() {
+        let bundle = I18nBundle::default();
+        for (key, expected) in [
+            (TextKey::ToggleInlineMath, "切换行内矢量公式"),
+            (TextKey::ToggleMinimap, "切换缩略图"),
+            (TextKey::Open, "打开"),
+            (TextKey::ToggleFolder, "展开或折叠"),
+            (TextKey::CopyRelativePath, "复制相对路径"),
+            (TextKey::RevealInFileManager, "在文件管理器中显示"),
         ] {
             assert_eq!(bundle.text(key), expected, "{key:?}");
         }

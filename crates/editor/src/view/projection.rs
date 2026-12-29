@@ -1,6 +1,6 @@
 //! Reversible source projection. The row tree stores compact estimates and
 //! measurements. Only the viewport retains shaped text and vector resources.
-mod shape;
+pub(super) mod shape;
 mod tree;
 
 use super::{AtomVisual, EditorView, Rope, RopeExt, SyntaxSpan, vector::VectorMathDisplayList};
@@ -248,6 +248,15 @@ impl SourceProjection {
         self.manual = true;
         self.scroll_y = (self.scroll_y + f64::from(dy)).clamp(0., self.max_scroll());
         self.scroll_x = (self.scroll_x + dx).clamp(0., self.max_x());
+    }
+
+    pub(super) fn scroll_metrics(&self) -> (f64, f64) {
+        (self.scroll_y, self.tree.total().height)
+    }
+
+    pub(super) fn scrub(&mut self, progress: f64) {
+        self.scroll(0., 0.);
+        self.scroll_y = self.max_scroll() * progress.clamp(0., 1.);
     }
 
     fn max_scroll(&self) -> f64 {

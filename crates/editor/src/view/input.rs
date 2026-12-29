@@ -175,7 +175,7 @@ impl EditorView {
             None => Some(self.marked.clone().unwrap_or_else(|| self.selected_range())),
         }
     }
-    fn copy_selection(&mut self, cut: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn copy_selection(&mut self, cut: bool, w: &mut Window, cx: &mut Context<Self>) {
         let r = self.selected_range();
         if !r.is_empty() && !self.composing {
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -186,7 +186,7 @@ impl EditorView {
             }
         }
     }
-    fn paste_clipboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paste_clipboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
             self.replace(self.selected_range(), &s, None, w, cx);
         }
@@ -205,16 +205,26 @@ impl EditorView {
             )
             .on_action(cx.listener(|this, _: &actions::Paste, w, cx| this.paste_clipboard(w, cx)))
             .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, _, _, cx| {
+                    this.dragging = false;
+                    this.end_scrub(cx);
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, _, _, cx| {
+                    this.dragging = false;
+                    this.end_scrub(cx);
+                }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                if !this.dragging && this.rail_move(e.position, cx) {
+                    return;
+                }
                 if this.dragging && e.dragging() {
                     let h = this.projection.hit(e.position);
                     if h != this.selection.head_utf8 {
@@ -225,6 +235,7 @@ impl EditorView {
                 }
             }))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                this.chrome.menu = None;
                 let d = e
                     .delta
                     .pixel_delta(px(this.palette.metrics.editor_line_height));
@@ -235,6 +246,10 @@ impl EditorView {
             }))
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.rail_down(e.position, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let h = self.projection.hit(e.position);
         self.focus(w, cx);
         if self.composing {
@@ -280,6 +295,13 @@ impl EditorView {
     }
     fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
+        if self.chrome.menu.take().is_some() {
+            cx.notify();
+            if key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if self.composing {
             if key == "escape" {
                 self.cancel_preedit(w, cx);

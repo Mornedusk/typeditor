@@ -16,6 +16,7 @@
 
 mod analysis;
 mod buffer;
+mod chrome;
 mod diagnostics;
 mod format;
 mod ide;
@@ -102,6 +103,10 @@ impl EditorDocument {
 /// Delay querying the IDE until its lease matches this exact token.
 #[derive(Debug, Clone, Copy)]
 pub struct CursorSettled(pub CursorQuery);
+
+/// Explicit source-to-preview navigation, independent of follow mode.
+#[derive(Debug, Clone, Copy)]
+pub struct JumpToPreview(pub CursorQuery);
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -242,12 +247,14 @@ pub struct EditorView {
     pulse: Option<(usize, Instant)>,
     last_pulse: Option<u64>,
     reduced: bool,
+    chrome: chrome::Chrome,
     dragging: bool,
     goal_x: Option<gpui::Pixels>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<EditorEvent> for EditorView {}
+impl EventEmitter<JumpToPreview> for EditorView {}
 impl EventEmitter<CursorSettled> for EditorView {}
 impl EventEmitter<SaveReady> for EditorView {}
 
@@ -269,6 +276,7 @@ impl EditorView {
         let subscriptions = vec![
             cx.on_blur(&focus, window, |this, window, cx| {
                 this.dragging = false;
+                this.chrome.dismiss();
                 this.cancel_preedit(window, cx);
                 this.ide.dismiss();
                 this.follow = None;
@@ -328,6 +336,7 @@ impl EditorView {
             pulse: None,
             last_pulse: None,
             reduced: false,
+            chrome: chrome::Chrome::default(),
             dragging: false,
             goal_x: None,
             _subscriptions: subscriptions,

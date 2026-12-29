@@ -32,10 +32,67 @@ fn titles(m: &SidebarModel) -> Vec<&str> {
 }
 
 #[test]
+fn nested_entry_expands_only_ancestors_and_collapse_survives_refresh() {
+    let mut m = SidebarModel::default();
+    let refresh = |m: &mut SidebarModel| {
+        m.set_files(
+            Path::new("book"),
+            [
+                "src/sub/main.typ",
+                "src/sub/x.typ",
+                "src/other/y.typ",
+                "art/a.png",
+                "top.typ",
+            ]
+            .map(Into::into),
+            Path::new("src/sub/main.typ"),
+            &[],
+        )
+    };
+    refresh(&mut m);
+    assert_eq!(
+        titles(&m),
+        ["art", "src", "other", "sub", "main.typ", "x.typ", "top.typ"]
+    );
+    let main = m.row(4).unwrap().id;
+    let last = m.row(5).unwrap().id;
+    assert_eq!(
+        m.active_list().guides(main).collect::<Vec<_>>(),
+        [(1, true)]
+    );
+    assert_eq!(
+        m.active_list().guides(last).collect::<Vec<_>>(),
+        [(1, false)]
+    );
+    m.select(main);
+    assert_eq!(
+        m.execute(Command::Copy),
+        Some(Action::Copy("src/sub/main.typ".into()))
+    );
+    assert_eq!(
+        m.execute(Command::Reveal),
+        Some(Action::Reveal(PathBuf::from("book/src/sub/main.typ")))
+    );
+    m.search("main".into());
+    m.execute(Command::CollapseAll);
+    refresh(&mut m);
+    assert_eq!(titles(&m), ["art", "src", "top.typ"]);
+    assert!(m.state(Files).expanded.is_empty());
+    let src = m.row(1).unwrap().id;
+    assert_eq!(m.active_list().get(src).unwrap().child_count, 2);
+    m.toggle_row(src);
+    refresh(&mut m);
+    assert_eq!(titles(&m), ["art", "src", "other", "sub", "top.typ"]);
+}
+
+#[test]
 fn ancestors_filter_and_independent_state() {
     let mut m = files();
     let first = m.row(0).unwrap().id;
-    m.toggle_row(first);
+    assert_eq!(
+        titles(&m),
+        ["chapters", "a.png", "main.typ", "out.pdf", "ref.bib"]
+    );
     assert!(!titles(&m).contains(&"two.typ"));
     m.record_scroll(1, 3.5);
     let anchor = m.state(Files).first_visible;

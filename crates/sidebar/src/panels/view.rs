@@ -30,6 +30,32 @@ pub enum SidebarEvent {
     LayoutChanged,
 }
 
+// Pass each native path as a single argument. Never invoke a shell.
+fn reveal(path: &std::path::Path) -> std::io::Result<()> {
+    use std::process::Command;
+    let path = std::path::absolute(path)?;
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("explorer.exe");
+        cmd.creation_flags(0x08000000).arg("/select,").arg(path);
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = Command::new("open");
+        cmd.arg("-R").arg(path);
+        cmd
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut cmd = {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(path.parent().unwrap_or(&path));
+        cmd
+    };
+    cmd.status().map(|_| ())
+}
+
 fn labels(tab: SidebarTab) -> (Key, Key) {
     match tab {
         SidebarTab::Files => (Key::SidebarFiles, Key::FilterFiles),
@@ -110,6 +136,7 @@ pub struct Sidebar {
     slide: OverlaySlide,
     resize: Resize,
     ui: UiColorTokens,
+    violet: u32,
     i18n: I18nBundle,
     focus: FocusHandle,
     inputs: [Entity<InputState>; 4],
@@ -167,6 +194,7 @@ impl Sidebar {
             slide: OverlaySlide::default(),
             resize: Resize::default(),
             ui: *theme.ui(),
+            violet: theme.syntax().keyword,
             i18n,
             focus: cx.focus_handle(),
             inputs,
@@ -190,6 +218,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         self.ui = *theme.ui();
+        self.violet = theme.syntax().keyword;
         self.i18n = i18n;
         for (tab, input) in TABS.into_iter().zip(&self.inputs) {
             let placeholder = self.text(labels(tab).1);
@@ -340,6 +369,14 @@ impl Sidebar {
             Some(super::Action::Copy(value)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(value))
             }
+            Some(super::Action::Reveal(path)) => {
+                cx.background_spawn(async move {
+                    if let Err(err) = reveal(&path) {
+                        eprintln!("{err}");
+                    }
+                })
+                .detach();
+            }
             Some(super::Action::FocusEditor) => cx.emit(SidebarEvent::FocusEditor),
             None => {}
         }
@@ -426,8 +463,32 @@ impl Sidebar {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .truncate()
+                    .flex_1()
                     .child(self.text(labels(self.model.active).0)),
             )
+            .when(self.model.active == SidebarTab::Files, |d| {
+                let hint = self.text(Key::CollapseAll);
+                d.child(
+                    div()
+                        .id("collapse-files")
+                        .role(Role::Button)
+                        .aria_label(hint.clone())
+                        .size(px(24.))
+                        .mr(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(ROW_RADIUS))
+                        .text_color(rgb(self.ui.text_secondary))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(self.ui.bg_elevated)))
+                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                        .child(rows::collapse_icon())
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.update_model(cx, SidebarModel::collapse_files)
+                        })),
+                )
+            })
             .child(
                 self.pill("sidebar-pin", pin, true)
                     .aria_toggled(pinned.into())

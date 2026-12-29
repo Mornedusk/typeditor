@@ -47,6 +47,7 @@ impl InsertionMode {
 pub enum Action {
     Intent(AppIntent),
     Copy(String),
+    Reveal(PathBuf),
     FocusEditor,
 }
 
@@ -61,6 +62,8 @@ pub enum Command {
     Preview,
     SetMain,
     Copy,
+    Reveal,
+    CollapseAll,
     CycleVersion,
     InsertHeading,
 }
@@ -88,6 +91,7 @@ pub struct SidebarModel {
     wide_visibility: Option<bool>,
     available: f32,
     lists: [List; 4],
+    root: Option<PathBuf>,
     main: Option<PathBuf>,
     mode: Option<InsertionMode>,
     chapters: Chapters,
@@ -112,6 +116,7 @@ impl Default for SidebarModel {
             wide_visibility: None,
             available: 400.,
             lists,
+            root: None,
             main: None,
             mode: None,
             chapters: Chapters::default(),
@@ -182,7 +187,26 @@ impl SidebarModel {
     pub fn set_target(&mut self, mode: Option<InsertionMode>) {
         self.mode = mode;
     }
+    fn file_project(&mut self, root: &Path, main: &Path) {
+        if self.root.as_deref() != Some(root) {
+            let list = self.list_mut(SidebarTab::Files);
+            let old = std::mem::take(list);
+            list.search(old.state.query.clone());
+            self.retire(old);
+            self.root = Some(root.to_owned());
+            self.main = None;
+        }
+        self.set_main(Some(root.join(main)));
+    }
+    pub fn collapse_files(&mut self) {
+        self.list_mut(SidebarTab::Files).collapse_files();
+    }
     pub fn set_main(&mut self, main: Option<PathBuf>) {
+        if self.main != main
+            && let (Some(root), Some(path)) = (&self.root, &main)
+        {
+            self.lists[SidebarTab::Files as usize].reveal_main(root, path);
+        }
         self.main = main;
     }
     pub fn main(&self) -> Option<&Path> {
@@ -203,7 +227,7 @@ impl SidebarModel {
         main: &Path,
         dependencies: &[PathBuf],
     ) {
-        self.main = Some(root.join(main));
+        self.file_project(root, main);
         self.list_mut(SidebarTab::Files)
             .replace(index::files(root, files, dependencies));
     }
@@ -269,6 +293,35 @@ impl SidebarModel {
         self.active_mut().select(id);
     }
     pub fn toggle_row(&mut self, id: RowId) {
+        // Filtered rows are a projection, not the stored folder state. Leave
+        // search before toggling the actual folder the user clicked.
+        if self.active == SidebarTab::Files
+            && !self.active_list().state.query.is_empty()
+            && let Some(root) = &self.root
+            && let Some(index::Node {
+                row:
+                    Row {
+                        kind:
+                            RowKind::File {
+                                path,
+                                kind: FileKind::Folder,
+                                ..
+                            },
+                        ..
+                    },
+                ..
+            }) = self.active_list().get(id)
+        {
+            let path = path.clone();
+            let list = &mut self.lists[SidebarTab::Files as usize];
+            let was_open = list.open(id);
+            list.search(String::new());
+            list.reveal_main(root, &path);
+            list.select(id);
+            if was_open != list.open(id) {
+                return;
+            }
+        }
         self.active_mut().toggle(id);
     }
     pub fn record_scroll(&mut self, first: usize, offset_px: f32) {
@@ -277,6 +330,10 @@ impl SidebarModel {
 
     pub fn execute(&mut self, command: Command) -> Option<Action> {
         match command {
+            Command::CollapseAll if self.active == SidebarTab::Files => {
+                self.collapse_files();
+                return None;
+            }
             Command::Escape => {
                 if self.active_list().state.query.is_empty() {
                     self.dismiss_overlay();
@@ -296,6 +353,21 @@ impl SidebarModel {
         }
         let mode = self.mode;
         let id = self.active_list().state.selected?;
+        if self.active == SidebarTab::Files && matches!(command, Command::Copy | Command::Reveal) {
+            let RowKind::File { path, .. } = &self.active_list().get(id)?.row.kind else {
+                return None;
+            };
+            let relative = path.strip_prefix(self.root.as_ref()?).ok()?;
+            return Some(if command == Command::Copy {
+                Action::Copy(
+                    relative
+                        .to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/"),
+                )
+            } else {
+                Action::Reveal(path.clone())
+            });
+        }
         let node = self.active_mut().get_mut(id)?;
         let intent = match (&mut node.row.kind, command) {
             (
@@ -354,7 +426,7 @@ impl SidebarModel {
             return None;
         }
         match &intent {
-            AppIntent::SetMainEntry(path) => self.main = Some(path.clone()),
+            AppIntent::SetMainEntry(path) => self.set_main(Some(path.clone())),
             AppIntent::OpenFile(_) | AppIntent::JumpToPage(_) | AppIntent::JumpToSource(_) => {
                 self.dismiss_overlay()
             }

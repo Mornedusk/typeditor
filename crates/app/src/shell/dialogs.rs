@@ -14,6 +14,7 @@ pub(super) const SHORTCUTS: &[(K, &str)] = &[
     (K::DrawerProblems, "Ctrl+Shift+D"),
     (K::CurrentDiagnostic, "F8"),
     (K::GoToLine, "Ctrl+G"),
+    (K::JumpToPreview, "F4 / Ctrl+Alt+J"),
     (K::Save, "Ctrl+S"),
     (K::Compile, "Ctrl+Enter"),
     (K::FormatDocument, "Alt+Shift+F"),
@@ -90,6 +91,13 @@ impl Workbench {
         }
         if self.modal.is_some() {
             if key == "escape" {
+                if matches!(self.modal, Some(Modal::Settings))
+                    && !self.focus.is_focused(w)
+                    && !self.input.focus_handle(cx).is_focused(w)
+                {
+                    // Give the focused Select first refusal on Escape.
+                    return;
+                }
                 self.dismiss(w, cx)
             } else if matches!(self.modal, Some(Modal::Palette)) && matches!(key, "up" | "down") {
                 let p = &mut self.palette;
@@ -136,6 +144,10 @@ impl Workbench {
                     (true, "d") => K::DrawerProblems,
                     _ => return,
                 }
+            } else if (key == "f4" && m == Modifiers::default())
+                || (m.alt && m.secondary(cx) && !m.shift && key == "j")
+            {
+                K::JumpToPreview
             } else if m.alt && m.shift && key == "f" {
                 K::FormatDocument
             } else if key == "escape"
@@ -157,6 +169,7 @@ impl Workbench {
     pub(super) fn command(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         match key {
             K::NewFile => self.new_document(w, cx),
+            K::JumpToPreview => self.jump_to_preview(w, cx),
             K::SaveAs => self.save_copy(w, cx),
             K::Shortcuts => {
                 self.settings.show_shortcuts();
@@ -350,7 +363,17 @@ impl Workbench {
             self.restore = w.focused(cx)
         }
         if matches!(modal, Modal::Settings) {
-            self.settings.reset_input()
+            self.settings.reset_input();
+            let fonts: Arc<gpui::TextSystem> = Arc::clone(w.text_system());
+            work(
+                w,
+                cx,
+                move || fonts.all_font_names(),
+                |s, names, _, cx| {
+                    s.settings.system_fonts = names.into();
+                    cx.notify();
+                },
+            );
         }
         self.modal = Some(modal);
         self.hud = false;
@@ -425,6 +448,7 @@ impl Workbench {
                         K::ToggleDarkPaper,
                         K::SwitchMainEntry,
                         K::JumpToPage,
+                        K::JumpToPreview,
                         K::GoToLine,
                         K::InsertSymbol,
                         K::SwitchTheme,
@@ -687,7 +711,7 @@ impl Workbench {
             .child(results)
             .child(pagination)
     }
-    pub(super) fn dialog(&self, modal: &Modal, w: &Window, cx: &mut Cx) -> Div {
+    pub(super) fn dialog(&self, modal: &Modal, w: &mut Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let (title, body) = match modal {
             Modal::Palette => (

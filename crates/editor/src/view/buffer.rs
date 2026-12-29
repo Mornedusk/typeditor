@@ -264,7 +264,8 @@ impl EditorView {
             if changed {
                 cx.emit(EditorEvent::SelectionChanged(self.selection));
             }
-            if user && changed {
+            // A deliberate repeat click also resumes preview following.
+            if user {
                 self.pulse = None;
                 let serial = self.cursor_serial;
                 self.follow = Some(cx.spawn(async move |view, cx| {

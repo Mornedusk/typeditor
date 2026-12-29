@@ -76,6 +76,7 @@ pub(super) struct Node {
     parent: Option<usize>,
     search: String,
     end: usize,
+    pub child_count: usize,
 }
 
 impl Node {
@@ -98,6 +99,7 @@ impl Node {
             parent,
             search,
             end: 0,
+            child_count: 0,
         }
     }
 }
@@ -209,7 +211,7 @@ pub(super) fn symbols() -> Vec<Node> {
         .collect()
 }
 
-/// Most projects are expanded by default. A level and sparse exceptions let
+/// Files start closed, outlines start open. Sparse exceptions let
 /// workers snapshot fold state without cloning every open heading on the UI.
 #[derive(Clone, Default)]
 struct Folds {
@@ -219,7 +221,8 @@ struct Folds {
 
 impl Folds {
     fn default_open(&self, row: &Row) -> bool {
-        !matches!((&row.kind, self.depth), (RowKind::Outline { level, .. }, Some(limit)) if *level >= limit)
+        !matches!(row.kind, RowKind::File { .. })
+            && !matches!((&row.kind, self.depth), (RowKind::Outline { level, .. }, Some(limit)) if *level >= limit)
     }
     fn open(&self, row: &Row) -> bool {
         self.overrides
@@ -304,6 +307,7 @@ impl List {
             nodes[i].end = nodes[i].end.max(i + 1);
             if let Some(parent) = nodes[i].parent {
                 nodes[parent].row.has_children = true;
+                nodes[parent].child_count += 1;
                 nodes[parent].end = nodes[parent].end.max(nodes[i].end);
             }
         }
@@ -610,6 +614,73 @@ impl List {
         }
         self.len() - start
     }
+    // Seed the pending projection even before the background index exists.
+    // Repeated file refreshes must not re-open folders the user closed.
+    pub fn reveal_main(&mut self, root: &Path, main: &Path) {
+        let Ok(relative) = main.strip_prefix(root) else {
+            return;
+        };
+        let mut parent = root.to_owned();
+        let mut changed = false;
+        for part in relative.parent().into_iter().flat_map(Path::iter) {
+            parent.push(part);
+            let folder = id(&parent);
+            Arc::make_mut(&mut self.folds)
+                .overrides
+                .insert(folder, true);
+            changed |= self.contains(folder) && self.state.expanded.insert(folder);
+        }
+        if changed {
+            let rows = if self.query.is_empty() {
+                &mut self.visible
+            } else {
+                &mut self.unfiltered
+            };
+            rows.clear();
+            rows.extend(Self::subtree(
+                &self.nodes,
+                &self.state.expanded,
+                0,
+                self.nodes.len(),
+            ));
+        }
+    }
+
+    pub fn collapse_files(&mut self) {
+        self.search(String::new());
+        self.folds = Arc::default();
+        self.state.expanded.clear();
+        self.visible.clear();
+        self.visible.extend(Self::subtree(
+            &self.nodes,
+            &self.state.expanded,
+            0,
+            self.nodes.len(),
+        ));
+        self.reanchor();
+    }
+
+    // For each visible indent, continue only if that branch still has a
+    // following sibling. Shorten the connector at the last child's midpoint.
+    pub fn guides(&self, id: RowId) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let mut node = self.by_id.get(&id).copied();
+        let mut direct = true;
+        std::iter::from_fn(move || {
+            let child = &self.nodes[node?];
+            let parent = child.parent?;
+            node = Some(parent);
+            let next = self.visible.partition_point(|&i| i < child.end);
+            let continues = self
+                .visible
+                .get(next)
+                .is_some_and(|&i| i < self.nodes[parent].end);
+            let draw = direct || continues;
+            direct = false;
+            Some(draw.then_some((self.nodes[parent].row.depth, continues)))
+        })
+        .flatten()
+    }
+
     pub fn toggle(&mut self, id: RowId) {
         if !self.query.is_empty() || !self.get(id).is_some_and(|n| n.row.has_children) {
             return;

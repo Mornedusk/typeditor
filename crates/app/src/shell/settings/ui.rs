@@ -1,11 +1,116 @@
 use super::*;
 use Label as L;
+use std::hash::{Hash, Hasher};
 
-const TABS: [Category; 5] = [
+use gpui_component::{
+    IndexPath,
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
+};
+
+#[derive(Clone)]
+struct OptionRow(usize, SharedString);
+impl SelectItem for OptionRow {
+    type Value = usize;
+    fn title(&self) -> SharedString {
+        self.1.clone()
+    }
+    fn value(&self) -> &usize {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
+struct Options {
+    labels: Arc<[OptionRow]>,
+    key: u64,
+}
+impl Options {
+    fn new(labels: Vec<OptionRow>) -> Self {
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        for row in &labels {
+            row.1.hash(&mut key)
+        }
+        Self {
+            key: key.finish(),
+            labels: labels.into(),
+        }
+    }
+}
+
+type Choices = SearchableVec<OptionRow>;
+struct Binding {
+    state: Entity<SelectState<Choices>>,
+    _events: Subscription,
+}
+type ApplyChoice = Box<dyn Fn(usize, &mut Window, &mut App)>;
+#[derive(IntoElement)]
+struct Picker {
+    id: &'static str,
+    options: Options,
+    selected: Option<usize>,
+    placeholder: String,
+    search: String,
+    empty: String,
+    apply: ApplyChoice,
+}
+
+impl RenderOnce for Picker {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.id;
+        let searchable =
+            matches!(id, "primary-font" | "fallback-font") || self.options.labels.len() > 10;
+        // Entity lifetime follows its panel. Switching locale or installing
+        // new fonts rebuilds the delegate, ordinary frames preserve the query.
+        let binding = w.use_keyed_state(
+            (id, self.options.key),
+            cx,
+            |w, cx: &mut Context<Binding>| {
+                let state = cx.new(|cx| {
+                    SelectState::new(
+                        SearchableVec::new(self.options.labels.to_vec()),
+                        self.selected.map(IndexPath::new),
+                        w,
+                        cx,
+                    )
+                    .searchable(searchable)
+                });
+                let events = cx.subscribe_in(
+                    &state,
+                    w,
+                    move |_, _, event: &SelectEvent<Choices>, w, cx| {
+                        if let SelectEvent::Confirm(Some(i)) = event {
+                            (self.apply)(*i, w, cx)
+                        }
+                    },
+                );
+                Binding {
+                    state,
+                    _events: events,
+                }
+            },
+        );
+        let state = binding.read(cx).state.clone();
+        if state.read(cx).selected_value().copied() != self.selected {
+            state.update(cx, |s, cx| {
+                s.set_selected_index(self.selected.map(IndexPath::new), w, cx)
+            });
+        }
+        Select::new(&state)
+            .id(id)
+            .w_full()
+            .placeholder(self.placeholder)
+            .search_placeholder(self.search)
+            .menu_max_h(px(250.))
+            .empty(move |_, _| div().p_2().child(self.empty.clone()))
+    }
+}
+
+const TABS: [Category; 6] = [
     Category::General,
     Category::Editor,
     Category::Compiler,
     Category::Preview,
+    Category::Agent,
     Category::Shortcuts,
 ];
 
@@ -20,6 +125,7 @@ impl AppSettings {
             Category::Editor => self.label(L::EditorFonts),
             Category::Compiler => self.label(L::TypstEngine),
             Category::Preview => tr.text(K::PreviewPerformance).into(),
+            Category::Agent => self.label(L::Agent),
             Category::Shortcuts => tr.text(K::Shortcuts).into(),
         }
     }
@@ -31,6 +137,11 @@ impl AppSettings {
                 if valid_font(value) && !self.primary_font.eq_ignore_ascii_case(value) =>
             {
                 self.fallback_fonts.insert(0, value.into());
+            }
+            EditField::AgentCommand
+                if value.len() <= 4096 && !value.chars().any(char::is_control) =>
+            {
+                self.agent.command = value.into()
             }
             EditField::Delay => {
                 let Ok(ms @ 0..=400) = value.parse::<u64>() else {
@@ -47,35 +158,110 @@ impl AppSettings {
 }
 
 fn choices() -> Div {
-    hbox().flex_wrap().gap(px(4.))
-}
-fn field(title: String, controls: Div, narrow: bool) -> Div {
-    let label = div()
-        .flex_shrink_0()
-        .w(px(168.))
-        .font_weight(FontWeight::MEDIUM)
-        .child(title);
-    if narrow {
-        col().gap_1().child(label).child(controls)
-    } else {
-        row()
-            .min_h(px(34.))
-            .gap_2()
-            .child(label)
-            .child(controls.flex_1())
-    }
+    hbox().flex_wrap().items_center().gap(px(4.))
 }
 
 impl Workbench {
-    pub(in crate::shell) fn settings_body(&self, w: &Window, cx: &mut Cx) -> Div {
+    fn field(&self, title: String, hint: L, controls: impl IntoElement, narrow: bool) -> Div {
+        let ui = self.ui();
+        let info = col()
+            .gap(px(3.))
+            .flex_1()
+            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(rgb(ui.text_muted))
+                    .child(self.settings.label(hint)),
+            );
+        let group = if narrow {
+            col().gap_2().child(info.flex_none())
+        } else {
+            row().gap_3().child(info)
+        };
+        group
+            .flex_shrink_0()
+            .py(px(12.))
+            .border_b_1()
+            .border_color(rgb(ui.border_subtle))
+            .child(controls)
+    }
+
+    fn dropdown<T: Clone + Eq + 'static>(
+        &self,
+        id: &'static str,
+        selected: T,
+        options: impl IntoIterator<Item = (T, String)>,
+        cx: &mut Cx,
+        change: impl Fn(&mut Workbench, T, &mut Window, &mut Cx) + 'static,
+    ) -> Div {
+        let mut labels = vec![];
+        let mut values = vec![];
+        for (i, (value, label)) in options.into_iter().enumerate() {
+            labels.push(OptionRow(i, label.into()));
+            values.push(value);
+        }
+        let active = values.iter().position(|value| value == &selected);
+        let view = cx.weak_entity();
+        col()
+            .w(px(220.))
+            .flex_shrink_0()
+            .debug_selector(|| id.into())
+            .child(Picker {
+                id,
+                options: Options::new(labels),
+                selected: active,
+                placeholder: self.settings.label(L::SystemDefault),
+                search: self.t(K::Search),
+                empty: self.t(K::NoResults),
+                apply: Box::new(move |i, w, cx| {
+                    if let Some(value) = values.get(i) {
+                        let _ = view.update(cx, |s, cx| change(s, value.clone(), w, cx));
+                    }
+                }),
+            })
+    }
+
+    fn select<T: Clone + Eq + 'static>(
+        &self,
+        id: &'static str,
+        value: T,
+        options: impl IntoIterator<Item = (T, String)>,
+        cx: &mut Cx,
+        apply: impl Fn(&mut AppSettings, T) + 'static,
+    ) -> Div {
+        self.dropdown(id, value, options, cx, move |s, value, w, cx| {
+            s.change_settings(w, cx, |c| apply(c, value))
+        })
+    }
+
+    fn toggle(
+        &self,
+        title: String,
+        hint: L,
+        on: bool,
+        narrow: bool,
+        cx: &mut Cx,
+        apply: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Div {
+        use gpui_component::switch::Switch;
+        let control = Switch::new(("switch", hint as usize))
+            .accessibility_label(title.clone())
+            .checked(on)
+            .on_change(cx.listener(move |s, _, w, cx| apply(s, w, cx)));
+        self.field(title, hint, control, narrow)
+    }
+
+    pub(in crate::shell) fn settings_body(&self, w: &mut Window, cx: &mut Cx) -> Div {
         let cfg = &self.settings;
         let ui = self.ui();
         let width = f32::from(w.viewport_size().width);
-        let narrow = width < 818.;
+        let narrow = width < 810.;
         let nav = col()
             .debug_selector(|| "settings-nav".into())
             .flex_shrink_0()
-            .w(px(if width < 650. { 136. } else { 178. }))
+            .w(px(if width < 650. { 136. } else { 180. }))
             .h_full()
             .bg(rgb(ui.bg_sidebar))
             .rounded(px(POPOVER_RADIUS))
@@ -85,6 +271,8 @@ impl Workbench {
                 let active = cfg.category == cat;
                 row()
                     .id(("settings-category", i))
+                    .debug_selector(|| format!("settings-tab-{i}"))
+                    .gap_2()
                     .role(Role::Tab)
                     .aria_selected(active)
                     .aria_label(cfg.category_name(cat, &self.tr))
@@ -102,6 +290,22 @@ impl Workbench {
                     .when(!active, |d| {
                         d.hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
                     })
+                    .child(chrome::icon(
+                        [
+                            "settings",
+                            "write",
+                            "packages",
+                            "preview-panel",
+                            "assistant",
+                            "outline",
+                        ][i],
+                        16.,
+                        if active {
+                            ui.accent_fg
+                        } else {
+                            ui.text_secondary
+                        },
+                    ))
                     .child(cfg.category_name(cat, &self.tr))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.settings.category = cat;
@@ -112,9 +316,10 @@ impl Workbench {
             }));
         let panel = match cfg.category {
             Category::General => self.general(narrow, cx),
-            Category::Editor => self.fonts(narrow, cx),
+            Category::Editor => self.fonts(narrow, w, cx),
             Category::Compiler => self.compiler_panel(narrow, cx),
             Category::Preview => self.preview_panel(narrow, cx),
+            Category::Agent => self.agent_panel(narrow, cx),
             Category::Shortcuts => self.shortcuts_panel(),
         };
         hbox()
@@ -127,6 +332,8 @@ impl Workbench {
                     .debug_selector(|| "settings-content".into())
                     .flex_1()
                     .h_full()
+                    .px(px(if narrow { 6. } else { 24. }))
+                    .py(px(20.))
                     .gap_3()
                     .child(
                         div()
@@ -147,55 +354,160 @@ impl Workbench {
     }
 
     fn general(&self, narrow: bool, cx: &mut Cx) -> Div {
-        let cfg = &self.settings;
+        let c = &self.settings;
+        let lang = if c.json.is_some() {
+            K::Language
+        } else if c.english {
+            K::LanguageEnUs
+        } else {
+            K::LanguageZhCn
+        };
         col()
-            .gap_3()
-            .child(field(
+            .child(self.field(
                 self.t(K::Language),
-                choices()
-                    .child(self.button(
-                        K::LanguageZhCn,
-                        self.t(K::LanguageZhCn),
-                        !cfg.english && cfg.json.is_none(),
-                        cx,
-                    ))
-                    .child(self.button(
-                        K::LanguageEnUs,
-                        self.t(K::LanguageEnUs),
-                        cfg.english && cfg.json.is_none(),
-                        cx,
-                    ))
-                    .child(self.button(
-                        K::Language,
-                        cfg.label(L::CustomJson),
-                        cfg.json.is_some(),
-                        cx,
-                    )),
+                L::LanguageHint,
+                self.dropdown(
+                    "language-select",
+                    lang,
+                    [
+                        (K::LanguageZhCn, self.t(K::LanguageZhCn)),
+                        (K::LanguageEnUs, self.t(K::LanguageEnUs)),
+                        (K::Language, c.label(L::CustomJson)),
+                    ],
+                    cx,
+                    Self::command,
+                ),
                 narrow,
             ))
-            .child(field(
+            .child(self.field(
                 self.t(K::Appearance),
-                choices()
-                    .child(self.button(K::ThemeDark, self.t(K::ThemeDark), !cfg.light, cx))
-                    .child(self.button(K::ThemeLight, self.t(K::ThemeLight), cfg.light, cx)),
+                L::ThemeHint,
+                self.dropdown(
+                    "theme-select",
+                    if c.light { K::ThemeLight } else { K::ThemeDark },
+                    [
+                        (K::ThemeDark, c.label(L::Obsidian)),
+                        (K::ThemeLight, self.t(K::ThemeLight)),
+                    ],
+                    cx,
+                    Self::command,
+                ),
                 narrow,
             ))
-            .child(field(
-                cfg.label(L::SidebarDefault),
-                choices()
-                    .child(
-                        self.setting("dock", cfg.label(L::Docked), cfg.pinned, cx, |c| {
-                            c.pinned = true
-                        }),
-                    )
-                    .child(
-                        self.setting("float", cfg.label(L::Floating), !cfg.pinned, cx, |c| {
-                            c.pinned = false
-                        }),
-                    ),
+            .child(self.field(
+                c.label(L::SidebarDefault),
+                L::SidebarHint,
+                self.select(
+                    "sidebar-select",
+                    c.pinned,
+                    [(true, c.label(L::Docked)), (false, c.label(L::Floating))],
+                    cx,
+                    |c, v| c.pinned = v,
+                ),
                 narrow,
             ))
-            .child(self.bool_command(K::ReduceMotion, cfg.reduce, narrow, cx))
+            .child(self.toggle(
+                self.t(K::ReduceMotion),
+                L::MotionHint,
+                c.reduce,
+                narrow,
+                cx,
+                |s, w, cx| s.command(K::ReduceMotion, w, cx),
+            ))
+    }
+
+    fn agent_panel(&self, narrow: bool, cx: &mut Cx) -> Div {
+        let c = &self.settings;
+        let a = &c.agent;
+        let tools = [
+            (Backend::Codex, "Codex".into()),
+            (Backend::Agy, "AGY (Antigravity)".into()),
+            (Backend::Dsh, "DSH (DeepSeek Harness)".into()),
+            (Backend::OpenCode, "OpenCode".into()),
+            (Backend::ClaudeCode, "Claude Code".into()),
+            (Backend::CustomAcp, c.label(L::CustomAcp)),
+        ];
+        let levels = [
+            (Effort::Low, L::EffortLow),
+            (Effort::Medium, L::EffortMedium),
+            (Effort::High, L::EffortHigh),
+            (Effort::XHigh, L::EffortXHigh),
+        ];
+        let path = if a.command.is_empty() {
+            c.label(L::SystemDefault)
+        } else {
+            a.command.clone()
+        };
+        col()
+            .debug_selector(|| "agent-settings".into())
+            .child(self.field(
+                c.label(L::AgentBackend),
+                L::BackendHint,
+                self.select("agent-backend", a.backend, tools, cx, |c, v| {
+                    c.agent.backend = v
+                }),
+                narrow,
+            ))
+            .child(self.field(
+                c.label(L::Reasoning),
+                L::EffortHint,
+                self.select(
+                    "agent-effort",
+                    a.reasoning_effort,
+                    levels.map(|(v, k)| (v, c.label(k))),
+                    cx,
+                    |c, v| c.agent.reasoning_effort = v,
+                ),
+                narrow,
+            ))
+            .child(self.toggle(
+                c.label(L::Fast),
+                L::FastHint,
+                a.fast,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.agent.fast = !c.agent.fast),
+            ))
+            .child(self.toggle(
+                c.label(L::AutoSelection),
+                L::AutoHint,
+                a.implicit_selection,
+                narrow,
+                cx,
+                |s, w, cx| {
+                    s.change_settings(w, cx, |c| {
+                        c.agent.implicit_selection = !c.agent.implicit_selection
+                    })
+                },
+            ))
+            .child(
+                self.field(
+                    c.label(L::AgentCommand),
+                    L::PathHint,
+                    self.edit_field(EditField::AgentCommand, path, cx)
+                        .w(px(220.))
+                        .truncate()
+                        .border_1()
+                        .border_color(rgb(self.ui().control_border()))
+                        .child(chrome::icon("write", 14., self.ui().text_secondary)),
+                    narrow,
+                ),
+            )
+            .when(c.editing == EditField::AgentCommand, |d| {
+                d.child(self.edit_control(cx))
+            })
+            .child(self.field(
+                c.label(L::ContextLimit),
+                L::BudgetHint,
+                self.select(
+                    "agent-budget",
+                    a.context_kib,
+                    [16, 32, 64, 128].map(|v| (v, format!("{v} KiB"))),
+                    cx,
+                    |c, v| c.agent.context_kib = v,
+                ),
+                narrow,
+            ))
     }
 
     fn setting(
@@ -211,39 +523,30 @@ impl Workbench {
         })
     }
 
-    fn enabled(&self, on: bool) -> String {
-        self.t(if on { K::Enabled } else { K::Disabled })
-    }
-    fn bool_command(&self, key: K, on: bool, narrow: bool, cx: &mut Cx) -> Div {
-        field(
-            self.t(key),
-            choices().child(self.button(key, self.enabled(on), on, cx)),
-            narrow,
-        )
-    }
-
     fn edit_field(&self, which: EditField, label: String, cx: &mut Cx) -> Stateful<Div> {
         self.action(
             ("edit-setting", which as usize),
             label,
             self.settings.editing == which,
             cx,
-            move |s, w, cx| {
-                s.settings.editing = which;
-                s.settings.invalid = false;
-                let value = match which {
-                    EditField::Primary => s.settings.primary_font.clone(),
-                    EditField::Delay => s.settings.debounce_ms.unwrap_or(100).to_string(),
-                    _ => String::new(),
-                };
-                s.input.update(cx, |i, cx| {
-                    i.set_value(value, w, cx);
-                    i.focus(w, cx);
-                    i.select_all(w, cx)
-                });
-                cx.notify()
-            },
+            move |s, w, cx| s.start_edit(which, w, cx),
         )
+    }
+    fn start_edit(&mut self, which: EditField, w: &mut Window, cx: &mut Cx) {
+        self.settings.editing = which;
+        self.settings.invalid = false;
+        let value = match which {
+            EditField::Primary => self.settings.primary_font.clone(),
+            EditField::AgentCommand => self.settings.agent.command.clone(),
+            EditField::Delay => self.settings.debounce_ms.unwrap_or(100).to_string(),
+            _ => String::new(),
+        };
+        self.input.update(cx, |i, cx| {
+            i.set_value(value, w, cx);
+            i.focus(w, cx);
+            i.select_all(w, cx)
+        });
+        cx.notify()
     }
 
     fn edit_control(&self, cx: &mut Cx) -> Div {
@@ -291,7 +594,7 @@ impl Workbench {
         }
     }
 
-    fn fonts(&self, narrow: bool, cx: &mut Cx) -> Div {
+    fn fonts(&self, narrow: bool, w: &mut Window, cx: &mut Cx) -> Div {
         let cfg = &self.settings;
         let mut sample_font = font(cfg.primary_font.clone());
         sample_font.fallbacks = Some(FontFallbacks::from_fonts(cfg.fallback_fonts.clone()));
@@ -317,193 +620,230 @@ impl Workbench {
                     .child("#let f = x => x + 1"),
             )
             .child(cfg.label(L::FontSample));
-        let mut primary = vec![
-            MONO,
-            "JetBrains Mono",
-            "Cascadia Mono",
-            "SF Mono",
-            "Consolas",
-        ];
-        primary.sort_unstable();
-        primary.dedup();
-        if !primary.contains(&cfg.primary_font.as_str()) {
-            primary.insert(0, &cfg.primary_font)
-        }
-        let mono = choices()
-            .children(primary.into_iter().enumerate().map(|(i, font)| {
-                let family = font.to_owned();
-                self.setting(
-                    ("primary", i),
-                    font.to_owned(),
-                    cfg.primary_font == font,
-                    cx,
-                    move |c| c.primary_font.clone_from(&family),
+        let mut font_select = |which: EditField, cx: &mut Cx| {
+            let primary = which == EditField::Primary;
+            let current = if primary {
+                Some(cfg.primary_font.clone())
+            } else {
+                cfg.fallback_fonts.first().cloned()
+            };
+            // Reuse the sorted, shared labels while a user types in the search
+            // box. The immutable installed-font snapshot changes on modal open.
+            let id = if primary {
+                "primary-font"
+            } else {
+                "fallback-font"
+            };
+            let mut key = std::collections::hash_map::DefaultHasher::new();
+            cfg.system_fonts.as_ptr().hash(&mut key);
+            cfg.primary_font.hash(&mut key);
+            cfg.fallback_fonts.hash(&mut key);
+            primary.hash(&mut key);
+            let cache = w.use_keyed_state(("font-options", key.finish()), cx, |_, _| {
+                let mut names = cfg
+                    .system_fonts
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                names.extend(cfg.fallback_fonts.iter().map(String::as_str));
+                if primary {
+                    names.push(&cfg.primary_font)
+                } else {
+                    names.retain(|name| !name.eq_ignore_ascii_case(&cfg.primary_font));
+                }
+                names.sort_unstable();
+                names.dedup();
+                Options::new(
+                    names
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, name)| OptionRow(i, name.to_owned().into()))
+                        .collect(),
                 )
-            }))
-            .child(self.edit_field(EditField::Primary, cfg.label(L::OtherFont), cx));
-        let chain = col()
-            .gap_1()
-            .children(cfg.fallback_fonts.iter().enumerate().map(|(i, family)| {
-                let name = format!("{}   {}", i + 1, family);
+            });
+            let options = cache.read(cx).clone();
+            let labels = options.labels.clone();
+            let selected = current.and_then(|name| {
+                labels
+                    .binary_search_by(|row| row.1.as_ref().cmp(name.as_str()))
+                    .ok()
+            });
+            let owner = cx.weak_entity();
+            let select = col().w_full().debug_selector(|| id.into()).child(Picker {
+                id,
+                options,
+                selected,
+                placeholder: cfg.label(L::SystemDefault),
+                search: self.t(K::Search),
+                empty: self.t(K::NoResults),
+                apply: Box::new(move |i, w, cx| {
+                    if let Some(row) = labels.get(i) {
+                        let font = row.1.to_string();
+                        let _ = owner.update(cx, |s, cx| {
+                            s.change_settings(w, cx, |c| {
+                                if primary {
+                                    c.primary_font = font;
+                                } else {
+                                    c.fallback_fonts.insert(0, font);
+                                }
+                            })
+                        });
+                    }
+                }),
+            });
+            col().gap_1().w(px(220.)).child(select).child(
                 row()
-                    .gap_1()
-                    .child(self.setting(("fallback", i), name, i == 0, cx, move |c| {
-                        if i < c.fallback_fonts.len() {
-                            c.fallback_fonts[..=i].rotate_right(1)
-                        }
-                    }))
-                    .child(
-                        self.setting(("remove-font", i), "×", false, cx, move |c| {
-                            if i < c.fallback_fonts.len() {
-                                c.fallback_fonts.remove(i);
-                            }
-                        })
-                        .aria_label(cfg.label(L::RemoveFont))
-                        .rounded(px(ROW_RADIUS)),
-                    )
-            }))
-            .child(choices().child(self.edit_field(
-                EditField::Fallback,
-                cfg.label(L::OtherFont),
-                cx,
-            )))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(self.ui().text_secondary))
-                    .child(cfg.label(L::FontPriority)),
-            );
-        let size = choices()
-            .child(self.setting("size-down", "−", false, cx, |c| c.font_size_px -= 1))
-            .child(format!(" {} px ", cfg.font_size_px))
-            .child(self.setting("size-up", "＋", false, cx, |c| c.font_size_px += 1));
+                    .justify_end()
+                    .when(!primary && !cfg.fallback_fonts.is_empty(), |d| {
+                        d.child(
+                            self.setting("remove-font", "×", false, cx, |c| {
+                                if !c.fallback_fonts.is_empty() {
+                                    c.fallback_fonts.remove(0);
+                                }
+                            })
+                            .aria_label(cfg.label(L::RemoveFont)),
+                        )
+                    })
+                    .child(self.edit_field(which, cfg.label(L::OtherFont), cx)),
+            )
+        };
+        let size = self.select(
+            "font-size",
+            cfg.font_size_px,
+            (12..=24).map(|v| (v, format!("{v} px"))),
+            cx,
+            |c, v| c.font_size_px = v,
+        );
         let leading = choices()
             .child(self.setting("height-down", "−", false, cx, |c| {
                 c.line_height = ((c.line_height * 100.).round() - 1.) / 100.
             }))
-            .child(format!(" {:.2} × ", cfg.line_height))
+            .child(format!("{:.2} ×", cfg.line_height))
             .child(self.setting("height-up", "＋", false, cx, |c| {
                 c.line_height = ((c.line_height * 100.).round() + 1.) / 100.
             }))
             .child(self.setting("height-default", "1.57", false, cx, |c| {
                 c.line_height = 1.57
             }));
-        col()
-            .gap_2()
-            .child(sample)
-            .child(field(cfg.label(L::PrimaryFont), mono, narrow))
-            .when(cfg.editing == EditField::Primary, |d| {
-                d.child(self.edit_control(cx))
-            })
-            .child(field(cfg.label(L::FallbackFonts), chain, narrow))
-            .when(cfg.editing == EditField::Fallback, |d| {
-                d.child(self.edit_control(cx))
-            })
-            .child(field(self.t(K::FontSize), size, narrow))
-            .child(field(cfg.label(L::LineHeight), leading, narrow))
-            .child(field(
-                cfg.label(L::Ligatures),
-                choices().child(self.setting(
-                    "ligatures",
-                    self.enabled(cfg.ligatures),
-                    cfg.ligatures,
-                    cx,
-                    |c| c.ligatures = !c.ligatures,
-                )),
-                narrow,
-            ))
-            .child(field(
-                self.t(K::WordWrap),
-                choices().child(self.setting(
-                    "wrap",
-                    self.enabled(cfg.soft_wrap),
-                    cfg.soft_wrap,
-                    cx,
-                    |c| c.soft_wrap = !c.soft_wrap,
-                )),
-                narrow,
-            ))
-            .child(field(
-                cfg.label(L::TabWidth),
-                choices().children([2, 4].into_iter().map(|n| {
-                    self.setting(
-                        ("tab-width", n),
-                        n.to_string(),
-                        cfg.tab_width == n,
-                        cx,
-                        move |c| c.tab_width = n,
-                    )
-                })),
-                narrow,
-            ))
-            .child(field(
-                self.t(K::FormatOnSave),
-                choices().child(self.button(
-                    K::FormatOnSave,
-                    format!("typstyle · {}", self.enabled(cfg.format)),
-                    cfg.format,
-                    cx,
-                )),
-                narrow,
-            ))
-            .child(self.inline_settings(narrow, cx))
-    }
-
-    fn inline_settings(&self, narrow: bool, cx: &mut Cx) -> Div {
-        let cfg = &self.settings;
         let modes = [
             (InlineMathMode::All, L::AllMath),
             (InlineMathMode::DisplayOnly, L::DisplayMath),
             (InlineMathMode::Off, L::MathOff),
         ];
-        type Toggle = (L, bool, fn(&mut AppSettings));
-        let toggles: [Toggle; 3] = [
-            (L::InlineReferences, cfg.inline_refs_citations, |c| {
-                c.inline_refs_citations = !c.inline_refs_citations
-            }),
-            (L::InlineFootnotes, cfg.inline_footnotes, |c| {
-                c.inline_footnotes = !c.inline_footnotes
-            }),
-            (L::ImageHover, cfg.image_hover_preview, |c| {
-                c.image_hover_preview = !c.image_hover_preview
-            }),
-        ];
         col()
-            .gap_2()
+            .child(sample)
+            .child(self.field(
+                cfg.label(L::PrimaryFont),
+                L::FontHint,
+                font_select(EditField::Primary, cx),
+                narrow,
+            ))
+            .when(cfg.editing == EditField::Primary, |d| {
+                d.child(self.edit_control(cx))
+            })
+            .child(self.field(
+                cfg.label(L::FallbackFonts),
+                L::FontPriority,
+                font_select(EditField::Fallback, cx),
+                narrow,
+            ))
+            .when(cfg.editing == EditField::Fallback, |d| {
+                d.child(self.edit_control(cx))
+            })
+            .child(self.field(self.t(K::FontSize), L::SizeHint, size, narrow))
+            .child(self.field(cfg.label(L::LineHeight), L::LeadingHint, leading, narrow))
+            .child(self.toggle(
+                cfg.label(L::Ligatures),
+                L::LigatureHint,
+                cfg.ligatures,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.ligatures = !c.ligatures),
+            ))
+            .child(self.toggle(
+                self.t(K::WordWrap),
+                L::WrapHint,
+                cfg.soft_wrap,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.soft_wrap = !c.soft_wrap),
+            ))
+            .child(self.toggle(
+                cfg.label(L::Minimap),
+                L::MinimapHint,
+                cfg.minimap_enabled,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.minimap_enabled = !c.minimap_enabled),
+            ))
+            .child(self.field(
+                cfg.label(L::TabWidth),
+                L::TabHint,
+                self.select(
+                    "tab-width",
+                    cfg.tab_width,
+                    [2, 4].map(|v| (v, v.to_string())),
+                    cx,
+                    |c, v| c.tab_width = v,
+                ),
+                narrow,
+            ))
+            .child(self.toggle(
+                self.t(K::FormatOnSave),
+                L::FormatHint,
+                cfg.format,
+                narrow,
+                cx,
+                |s, w, cx| s.command(K::FormatOnSave, w, cx),
+            ))
             .child(
                 div()
-                    .mt_2()
+                    .mt_3()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(cfg.label(L::InlineRendering)),
             )
-            .child(field(
+            .child(self.field(
                 cfg.label(L::MathRendering),
-                choices().children(modes.into_iter().map(|(mode, key)| {
-                    self.setting(
-                        ("math-mode", mode as usize),
-                        cfg.label(key),
-                        mode == cfg.inline_math_mode,
-                        cx,
-                        move |c| c.inline_math_mode = mode,
-                    )
-                    .aria_toggled((mode == cfg.inline_math_mode).into())
-                })),
+                L::MathHint,
+                self.select(
+                    "math-mode",
+                    cfg.inline_math_mode,
+                    modes.map(|(v, k)| (v, cfg.label(k))),
+                    cx,
+                    |c, v| c.inline_math_mode = v,
+                ),
                 narrow,
             ))
-            .children(toggles.into_iter().map(|(key, on, toggle)| {
-                let label = cfg.label(key);
-                let button = self
-                    .setting(
-                        ("inline-setting", key as usize),
-                        self.enabled(on),
-                        on,
-                        cx,
-                        toggle,
-                    )
-                    .aria_label(label.clone())
-                    .aria_toggled(on.into());
-                field(label, choices().child(button), narrow)
-            }))
+            .child(self.toggle(
+                cfg.label(L::InlineReferences),
+                L::RefHint,
+                cfg.inline_refs_citations,
+                narrow,
+                cx,
+                |s, w, cx| {
+                    s.change_settings(w, cx, |c| {
+                        c.inline_refs_citations = !c.inline_refs_citations
+                    })
+                },
+            ))
+            .child(self.toggle(
+                cfg.label(L::InlineFootnotes),
+                L::FootnoteHint,
+                cfg.inline_footnotes,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.inline_footnotes = !c.inline_footnotes),
+            ))
+            .child(self.toggle(
+                cfg.label(L::ImageHover),
+                L::ImageHint,
+                cfg.image_hover_preview,
+                narrow,
+                cx,
+                |s, w, cx| {
+                    s.change_settings(w, cx, |c| c.image_hover_preview = !c.image_hover_preview)
+                },
+            ))
     }
 
     fn choose_folder(&mut self, cache: bool, w: &mut Window, cx: &mut Cx) {
@@ -530,42 +870,41 @@ impl Workbench {
 
     fn compiler_panel(&self, narrow: bool, cx: &mut Cx) -> Div {
         let cfg = &self.settings;
-        let modes = choices().children(
+        let modes = self.select(
+            "compile-mode",
+            cfg.compile_mode,
             [
                 (CompileMode::Live, L::LiveBuild),
                 (CompileMode::OnSave, L::SaveBuild),
                 (CompileMode::Manual, L::ManualBuild),
             ]
-            .into_iter()
-            .map(|(mode, label)| {
-                self.setting(
-                    ("build-mode", mode as usize),
-                    cfg.label(label),
-                    mode == cfg.compile_mode,
-                    cx,
-                    move |c| c.compile_mode = mode,
-                )
-            }),
+            .map(|(v, k)| (v, cfg.label(k))),
+            cx,
+            |c, v| c.compile_mode = v,
         );
-        let debounce = choices()
-            .child(self.setting(
-                "adaptive",
-                cfg.label(L::Adaptive),
-                cfg.debounce_ms.is_none(),
-                cx,
-                |c| {
-                    c.debounce_ms = None;
-                    c.reset_input()
-                },
-            ))
-            .child(
-                self.edit_field(
-                    EditField::Delay,
+        let debounce = self.dropdown(
+            "debounce-mode",
+            cfg.debounce_ms.is_some(),
+            [
+                (false, cfg.label(L::Adaptive)),
+                (
+                    true,
                     cfg.debounce_ms
                         .map_or_else(|| cfg.label(L::CustomDelay), |ms| format!("{ms} ms")),
-                    cx,
                 ),
-            );
+            ],
+            cx,
+            |s, custom, w, cx| {
+                if custom {
+                    s.start_edit(EditField::Delay, w, cx)
+                } else {
+                    s.change_settings(w, cx, |c| {
+                        c.debounce_ms = None;
+                        c.reset_input()
+                    })
+                }
+            },
+        );
         let paths = col()
             .gap_1()
             .children(cfg.font_paths.iter().enumerate().map(|(i, p)| {
@@ -613,123 +952,113 @@ impl Workbench {
                         |c| c.package_cache_path = None,
                     )),
             );
-        let pdf = choices().children(
+        let pdf = self.select(
+            "pdf-standard",
+            cfg.pdf_standard,
             [
-                (Standard::Pdf17, "PDF 1.7"),
-                (Standard::A2b, "PDF/A-2b"),
-                (Standard::A3b, "PDF/A-3b"),
-            ]
-            .into_iter()
-            .map(|(standard, name)| {
-                self.setting(
-                    ("pdf-type", standard as usize),
-                    name,
-                    cfg.pdf_standard == standard,
-                    cx,
-                    move |c| c.pdf_standard = standard,
-                )
-            }),
+                (Standard::Pdf17, "PDF 1.7".into()),
+                (Standard::A2b, "PDF/A-2b".into()),
+                (Standard::A3b, "PDF/A-3b".into()),
+            ],
+            cx,
+            |c, v| c.pdf_standard = v,
         );
-        let png = choices().children([144, 300, 600].into_iter().map(|dpi| {
-            self.setting(
-                ("png-dpi", dpi as usize),
-                format!("{dpi} DPI"),
-                cfg.png_dpi == dpi,
-                cx,
-                move |c| c.png_dpi = dpi,
-            )
-        }));
+        let png = self.select(
+            "png-dpi",
+            cfg.png_dpi,
+            [144, 300, 600].map(|v| (v, format!("{v} DPI"))),
+            cx,
+            |c, v| c.png_dpi = v,
+        );
         col()
-            .gap_3()
-            .child(field(cfg.label(L::CompileMode), modes, narrow))
-            .child(field(cfg.label(L::Debounce), debounce, narrow))
+            .child(self.field(cfg.label(L::CompileMode), L::CompileHint, modes, narrow))
+            .child(self.field(cfg.label(L::Debounce), L::DelayHint, debounce, narrow))
             .when(cfg.editing == EditField::Delay, |d| {
                 d.child(self.edit_control(cx).child("0–400 ms"))
             })
-            .child(field(cfg.label(L::FontPaths), paths, narrow))
-            .child(field(
-                cfg.label(L::SystemFonts),
-                choices().child(self.setting(
-                    "system-fonts",
-                    self.enabled(cfg.scan_system_fonts),
-                    cfg.scan_system_fonts,
-                    cx,
-                    |c| c.scan_system_fonts = !c.scan_system_fonts,
-                )),
+            .child(self.field(
+                cfg.label(L::FontPaths),
+                L::FontsHint,
+                paths.w(px(220.)),
                 narrow,
             ))
-            .child(field(cfg.label(L::PackageCache), cache, narrow))
-            .child(field(cfg.label(L::DefaultPdf), pdf, narrow))
-            .child(field(cfg.label(L::DefaultDpi), png, narrow))
+            .child(self.toggle(
+                cfg.label(L::SystemFonts),
+                L::ScanHint,
+                cfg.scan_system_fonts,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.scan_system_fonts = !c.scan_system_fonts),
+            ))
+            .child(self.field(
+                cfg.label(L::PackageCache),
+                L::CacheHint,
+                cache.w(px(220.)),
+                narrow,
+            ))
+            .child(self.field(cfg.label(L::DefaultPdf), L::PdfHint, pdf, narrow))
+            .child(self.field(cfg.label(L::DefaultDpi), L::PngHint, png, narrow))
     }
 
     fn preview_panel(&self, narrow: bool, cx: &mut Cx) -> Div {
         let cfg = &self.settings;
-        let zoom = choices().children(
+        let sync = self.dropdown(
+            "preview-sync",
+            if cfg.click_only {
+                K::ClickOnly
+            } else {
+                K::FollowCursor
+            },
+            [K::FollowCursor, K::ClickOnly].map(|k| (k, self.t(k))),
+            cx,
+            Self::command,
+        );
+        let zoom = self.select(
+            "default-zoom",
+            cfg.default_zoom,
             [
                 (Zoom::FitWidth, self.t(K::FitWidth)),
                 (Zoom::FitPage, self.t(K::FitPage)),
                 (Zoom::Actual, "100%".into()),
-            ]
-            .into_iter()
-            .map(|(z, label)| {
-                self.setting(
-                    ("default-zoom", z as usize),
-                    label,
-                    z == cfg.default_zoom,
-                    cx,
-                    move |c| c.default_zoom = z,
-                )
-            }),
+            ],
+            cx,
+            |c, v| c.default_zoom = v,
         );
-        let budgets = choices().children([192, 256, 384].into_iter().map(|n| {
-            self.setting(
-                ("budget", n),
-                format!("{n} MiB"),
-                cfg.budget == n,
-                cx,
-                move |c| c.budget = n,
-            )
-        }));
-        let workers = choices().children(
-            typeditor_preview::layout::RenderEngine::worker_count_range().map(|n| {
-                self.setting(
-                    ("workers", n),
-                    n.to_string(),
-                    cfg.render_workers == n,
-                    cx,
-                    move |c| c.render_workers = n,
-                )
-            }),
+        let budgets = self.select(
+            "preview-budget",
+            cfg.budget,
+            [192, 256, 384].map(|v| (v, format!("{v} MiB"))),
+            cx,
+            |c, v| c.budget = v,
+        );
+        let workers = self.select(
+            "raster-workers",
+            cfg.render_workers,
+            typeditor_preview::layout::RenderEngine::worker_count_range()
+                .map(|v| (v, v.to_string())),
+            cx,
+            |c, v| c.render_workers = v,
         );
         col()
-            .gap_3()
-            .child(field(
-                self.t(K::SyncLockDefault),
-                choices()
-                    .child(self.button(
-                        K::FollowCursor,
-                        self.t(K::FollowCursor),
-                        !cfg.click_only,
-                        cx,
-                    ))
-                    .child(self.button(K::ClickOnly, self.t(K::ClickOnly), cfg.click_only, cx)),
+            .child(self.field(self.t(K::SyncLockDefault), L::SyncHint, sync, narrow))
+            .child(self.toggle(
+                self.t(K::ToggleDarkPaper),
+                L::PaperHint,
+                cfg.dark_paper,
                 narrow,
+                cx,
+                |s, w, cx| s.command(K::ToggleDarkPaper, w, cx),
             ))
-            .child(self.bool_command(K::ToggleDarkPaper, cfg.dark_paper, narrow, cx))
-            .child(field(cfg.label(L::DefaultZoom), zoom, narrow))
-            .child(field(self.t(K::CacheBudget), budgets, narrow))
-            .child(field(cfg.label(L::RasterThreads), workers, narrow))
-            .child(field(
+            .child(self.field(cfg.label(L::DefaultZoom), L::ZoomHint, zoom, narrow))
+            .child(self.field(self.t(K::CacheBudget), L::MemoryHint, budgets, narrow))
+            .child(self.field(cfg.label(L::RasterThreads), L::WorkerHint, workers, narrow))
+            .child(self.toggle(
                 cfg.label(L::DetailedHud),
-                choices().child(self.setting(
-                    "hud-detail",
-                    self.enabled(cfg.hud_details),
-                    cfg.hud_details,
-                    cx,
-                    |c| c.hud_details = !c.hud_details,
-                )),
+                L::HudHint,
+                cfg.hud_details,
                 narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.hud_details = !c.hud_details),
             ))
     }
 

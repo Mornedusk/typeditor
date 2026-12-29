@@ -180,7 +180,7 @@ pub(super) fn exposed<'a>(
     })
 }
 
-fn color(colors: SyntaxColorTokens, role: SyntaxRole) -> u32 {
+pub(in crate::view) fn color(colors: SyntaxColorTokens, role: SyntaxRole) -> u32 {
     use SyntaxRole::*;
     match role {
         Text => colors.text,

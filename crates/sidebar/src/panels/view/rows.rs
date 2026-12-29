@@ -24,8 +24,13 @@ pub(super) fn pin_icon() -> Icon {
     icon(PIN)
 }
 
-fn file_icon(kind: FileKind) -> Icon {
+pub(super) fn collapse_icon() -> Icon {
+    icon("M8 3h13v13M3 8h13v13H3zM6 14.5h7")
+}
+
+fn file_icon(kind: FileKind, open: bool) -> Icon {
     icon(match kind {
+        FileKind::Folder if open => "M3 18V5h7l2 3h8v3M2 20l4-9h17l-4 9z",
         FileKind::Folder => "M2 6h8l2 2h10v12H2z",
         FileKind::Typst => "M4 4h16v4m-8-4v16m-4 0h8M4 4v4",
         FileKind::Bibliography => "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14",
@@ -115,6 +120,22 @@ impl Sidebar {
             .when(focused, |d| d.border_color(rgb(ui.accent_fg)))
             .when(!current, |d| d.hover(move |s| s.bg(rgb(ui.bg_elevated))))
             .on_click(cx.listener(move |s, _, w, cx| s.perform(Some(id), Command::Enter, w, cx)));
+        if tab == SidebarTab::Files {
+            line = line
+                .relative()
+                .children(list.guides(id).filter_map(|(depth, continues)| {
+                    let x = depth as f32 * 12.;
+                    (x < indent).then(|| {
+                        div()
+                            .absolute()
+                            .left(px(x + pad + 12.))
+                            .top(px(-1.))
+                            .w(px(1.))
+                            .h(px(if continues { 26. } else { 13. }))
+                            .bg(rgb(ui.border_strong))
+                    })
+                }));
+        }
         if row.has_children {
             let open = list.open(id);
             line = line.child(
@@ -150,9 +171,27 @@ impl Sidebar {
                 let main = self.model.main() == Some(path);
                 let path = path.to_string_lossy().into_owned();
                 line = line
-                    .child(file_icon(*kind).text_color(rgb(ui.text_muted)))
+                    .child(file_icon(*kind, list.open(id)).text_color(rgb(match kind {
+                        FileKind::Folder => ui.diagnostic_warning,
+                        FileKind::Typst => ui.accent_fg,
+                        FileKind::Bibliography => self.violet,
+                        FileKind::Image => ui.diagnostic_success,
+                        FileKind::Pdf => ui.diagnostic_error,
+                        FileKind::Attachment => ui.text_muted,
+                    })))
                     .child(title)
                     .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx));
+                if row.has_children
+                    && !list.open(id)
+                    && let Some(node) = list.get(id)
+                {
+                    line = line.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(ui.text_muted))
+                            .child(node.child_count.to_string()),
+                    );
+                }
                 if *dependency && !main {
                     let hint = self.text(Key::Dependency);
                     line = line.child(
@@ -170,30 +209,53 @@ impl Sidebar {
                     } else {
                         Key::SetMainEntry
                     };
-                    let label = self.text(Key::SetMainEntry);
-                    let weak = cx.weak_entity();
-                    return line
-                        .child(
-                            self.action_button(id, Command::SetMain, key, icon(PIN), cx)
-                                .when(main, |d| {
-                                    d.text_color(rgb(ui.accent_fg)).bg(rgb(ui.accent_selected))
-                                })
-                                .when(!selected && !main, |d| {
-                                    d.invisible().group_hover("sidebar-row", |s| s.visible())
-                                }),
-                        )
-                        .context_menu(move |menu, _, _| {
-                            let weak = weak.clone();
-                            menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                move |_, w, cx| {
-                                    let _ = weak.update(cx, |s, cx| {
-                                        s.perform(Some(id), Command::SetMain, w, cx)
-                                    });
-                                },
-                            ))
-                        })
-                        .into_any_element();
+                    line = line.child(
+                        self.action_button(id, Command::SetMain, key, icon(PIN), cx)
+                            .when(main, |d| {
+                                d.text_color(rgb(ui.accent_fg)).bg(rgb(ui.accent_selected))
+                            })
+                            .when(!selected && !main, |d| {
+                                d.invisible().group_hover("sidebar-row", |s| s.visible())
+                            }),
+                    );
                 }
+                let kind = *kind;
+                let weak = cx.weak_entity();
+                return line
+                    .context_menu(move |menu, _, cx| {
+                        let Some(view) = weak.upgrade() else {
+                            return menu;
+                        };
+                        let sidebar = view.read(cx);
+                        let item = |key, command| {
+                            let weak = weak.clone();
+                            PopupMenuItem::new(sidebar.text(key)).on_click(move |_, w, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    if s.model.active == SidebarTab::Files {
+                                        s.perform(Some(id), command, w, cx)
+                                    }
+                                });
+                            })
+                        };
+                        let menu = menu.item(item(
+                            if kind == FileKind::Folder {
+                                Key::ToggleFolder
+                            } else {
+                                Key::Open
+                            },
+                            Command::Enter,
+                        ));
+                        let menu = if kind == FileKind::Typst {
+                            menu.item(item(Key::SetMainEntry, Command::SetMain))
+                        } else {
+                            menu
+                        };
+                        menu.item(item(Key::CopyRelativePath, Command::Copy))
+                            .item(item(Key::RevealInFileManager, Command::Reveal))
+                            .separator()
+                            .item(item(Key::CollapseAll, Command::CollapseAll))
+                    })
+                    .into_any_element();
             }
             RowKind::Outline {
                 kind,

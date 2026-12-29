@@ -47,7 +47,9 @@ struct Commands(blake3::Hasher);
 
 impl Hasher for Commands {
     fn finish(&self) -> u64 {
-        u64::from_le_bytes(self.0.finalize().as_bytes()[..8].try_into().unwrap())
+        let mut bytes = [0; 8];
+        self.0.finalize_xof().fill(&mut bytes);
+        u64::from_le_bytes(bytes)
     }
     fn write(&mut self, bytes: &[u8]) {
         self.0.update(&(bytes.len() as u64).to_le_bytes());
@@ -334,8 +336,11 @@ impl Digests {
             if self.cancel.load(Ordering::Relaxed) {
                 return;
             }
+            let Some(identity) = digest.get() else {
+                return;
+            };
             reverse
-                .entry(digest.get().unwrap().base)
+                .entry(identity.base)
                 .or_default()
                 .push((i + 1) as u32);
         }

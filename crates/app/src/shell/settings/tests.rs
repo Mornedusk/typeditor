@@ -128,6 +128,35 @@ fn preference_file_is_replaced_without_leaving_temporary_files() {
 }
 
 #[test]
+fn assistant_preferences_round_trip_without_transient_ui() {
+    let mut cfg = AppSettings::default();
+    assert_eq!(cfg.assistant_width, 340.);
+    cfg.assistant_width = 730.;
+    cfg.agent.backend = super::Backend::CustomAcp;
+    cfg.agent.reasoning_effort = super::Effort::XHigh;
+    cfg.agent.context_kib = 128;
+    cfg.agent.fast = true;
+    cfg.agent.implicit_selection = false;
+    cfg.editing = EditField::AgentCommand;
+    assert!(cfg.accept("C:/Program Files/tools/agent.exe"));
+    cfg.system_fonts = vec!["test".into()].into();
+    let json = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(json["assistant_width"], 620.);
+    assert!(json.get("system_fonts").is_none());
+    let mut restored: AppSettings = serde_json::from_value(json).unwrap();
+    assert!(restored.agent.backend == super::Backend::CustomAcp);
+    assert!(restored.agent.reasoning_effort == super::Effort::XHigh);
+    assert!(restored.agent.fast && !restored.agent.implicit_selection);
+    assert_eq!(restored.agent.context_kib, 128);
+    assert_eq!(restored.agent.command, "C:/Program Files/tools/agent.exe");
+    restored.agent.context_kib = 1024;
+    restored.assistant_width = 42.;
+    restored.normalize();
+    assert_eq!(restored.agent.context_kib, 32);
+    assert_eq!(restored.assistant_width, 260.);
+}
+
+#[test]
 fn invalid_preferences_are_bounded_and_fallback_duplicates_are_removed() {
     let mut cfg: AppSettings = serde_json::from_str(
         r#"{

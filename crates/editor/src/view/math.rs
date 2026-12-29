@@ -55,37 +55,52 @@ impl Compiler {
         if display {
             text.push_str("#set math.equation(numbering: none)\n");
         }
-        let depth = prelude.write(source.text(), &mut text)?;
-        let env = self.verification.freeze(provider, build, source)?;
-        let identity = env.identity(source.id());
-        let key = cache::key(identity, &text, formula, size_q, fg, display);
-        if let Some(list) = self.cache.get(key, scale, &env) {
-            return Some(list);
-        }
+        let style = text;
+        // Wildcards are opaque until evaluation. Only retry a failed compile,
+        // never a failed read verification or vector conversion.
+        for bare in [false, true] {
+            let mut text = style.clone();
+            let depth = if bare {
+                0
+            } else {
+                prelude.write(source.text(), &mut text)?
+            };
+            let env = self.verification.freeze(provider, build, source)?;
+            let identity = env.identity(source.id());
+            let key = cache::key(identity, &text, formula, size_q, fg, display);
+            if let Some(list) = self.cache.get(key, scale, &env) {
+                return Some(list);
+            }
 
-        if !display {
-            text.push_str(LEFT);
-        }
-        // Only this segment can yield precise hits. A glyph from a copied
-        // declaration or imported file is resolved by the vector fallback.
-        let synthetic = text.len()..text.len() + formula.len();
-        text.push_str(formula);
-        if !display {
-            text.push_str(RIGHT);
-        }
-        text.extend(std::iter::repeat_n(']', depth));
+            if !display {
+                text.push_str(LEFT);
+            }
+            // Only this segment can yield precise hits. A glyph from a copied
+            // declaration or imported file is resolved by the vector fallback.
+            let synthetic = text.len()..text.len() + formula.len();
+            text.push_str(formula);
+            if !display {
+                text.push_str(RIGHT);
+            }
+            text.extend(std::iter::repeat_n(']', depth));
 
-        let world = MicroWorld::new(Source::new(source.id(), text), &env);
-        let doc = typst::compile::<PagedDocument>(&world).output.ok()?;
-        let [page] = doc.pages() else {
-            return None;
-        };
-        let list = vector::convert(&page.frame, &world, synthetic, display, scale)?;
-        let reads = world.dependencies()?;
-        let latest = self.verification.freeze(provider, build, source)?;
-        if identity != latest.identity(source.id()) || !reads.valid(&latest) {
-            return None;
+            let world = MicroWorld::new(Source::new(source.id(), text), &env);
+            let doc = match typst::compile::<PagedDocument>(&world).output {
+                Ok(doc) => doc,
+                Err(_) if !bare && prelude.wildcard => continue,
+                Err(_) => return None,
+            };
+            let [page] = doc.pages() else {
+                return None;
+            };
+            let list = vector::convert(&page.frame, &world, synthetic, display, scale)?;
+            let reads = world.dependencies()?;
+            let latest = self.verification.freeze(provider, build, source)?;
+            if identity != latest.identity(source.id()) || !reads.valid(&latest) {
+                return None;
+            }
+            return self.cache.insert(key, scale, reads, list);
         }
-        self.cache.insert(key, scale, reads, list)
+        None
     }
 }

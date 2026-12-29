@@ -39,6 +39,7 @@ enum Category {
     Editor,
     Compiler,
     Preview,
+    Agent,
     Shortcuts,
 }
 
@@ -48,6 +49,7 @@ enum EditField {
     None,
     Primary,
     Fallback,
+    AgentCommand,
     Delay,
 }
 
@@ -89,6 +91,50 @@ enum Standard {
     A3b,
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Backend {
+    #[default]
+    Codex,
+    Agy,
+    Dsh,
+    OpenCode,
+    ClaudeCode,
+    CustomAcp,
+}
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Effort {
+    Low,
+    #[default]
+    Medium,
+    High,
+    XHigh,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct AgentSettings {
+    backend: Backend,
+    reasoning_effort: Effort,
+    fast: bool,
+    implicit_selection: bool,
+    command: String,
+    context_kib: usize,
+}
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            backend: Backend::default(),
+            reasoning_effort: Effort::default(),
+            fast: false,
+            implicit_selection: true,
+            command: String::new(),
+            context_kib: 32,
+        }
+    }
+}
+
 /// User preferences only. Runtime state (including the open category and the
 /// parsed translation tables) is never part of the persisted settings file.
 #[derive(Clone, Serialize, Deserialize)]
@@ -100,12 +146,17 @@ pub(super) struct AppSettings {
     pub json: Option<String>,
     #[serde(rename = "sidebar_pinned")]
     pub pinned: bool,
+    pub assistant_width: f32,
+    agent: AgentSettings,
+    #[serde(skip)]
+    pub system_fonts: Arc<[String]>,
     primary_font: String,
     fallback_fonts: Vec<String>,
     font_size_px: u8,
     line_height: f32,
     ligatures: bool,
     soft_wrap: bool,
+    minimap_enabled: bool,
     inline_math_mode: InlineMathMode,
     inline_refs_citations: bool,
     inline_footnotes: bool,
@@ -157,12 +208,16 @@ impl Default for AppSettings {
             english: false,
             json: None,
             pinned: true,
+            assistant_width: 340.,
+            agent: AgentSettings::default(),
+            system_fonts: Arc::default(),
             primary_font: MONO.into(),
             fallback_fonts,
             font_size_px: 14,
             line_height: 1.57,
             ligatures: false,
             soft_wrap: true,
+            minimap_enabled: true,
             inline_math_mode: InlineMathMode::All,
             inline_refs_citations: true,
             inline_footnotes: true,
@@ -216,6 +271,13 @@ impl AppSettings {
         self.category = Category::Shortcuts;
     }
     fn normalize(&mut self) {
+        self.assistant_width = self.assistant_width.clamp(260., 620.);
+        if ![16, 32, 64, 128].contains(&self.agent.context_kib) {
+            self.agent.context_kib = 32
+        }
+        if self.agent.command.len() > 4096 || self.agent.command.chars().any(char::is_control) {
+            self.agent.command.clear();
+        }
         if ![192, 256, 384].contains(&self.budget) {
             self.budget = 256
         }

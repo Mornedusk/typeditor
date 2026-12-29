@@ -69,7 +69,7 @@ fn editor_style_overrides_literal_document_page_and_text_rules() {
         let styled = standalone(&mut compiler, &text, "$x$").expect("literal style");
         assert!(Arc::ptr_eq(&plain, &styled));
     }
-    assert!(standalone(&mut compiler, "#set text(size: compute())\n$x$", "$x$").is_none());
+    assert!(standalone(&mut compiler, "#set text(size: compute())\n$x$", "$x$").is_some());
 }
 
 #[test]
@@ -124,8 +124,6 @@ fn replay_resolves_dependencies_in_lexical_order_and_omits_siblings() {
 fn invalid_dynamic_or_over_budget_inputs_keep_source_then_recover() {
     let mut compiler = Compiler::default();
     for (text, eq) in [
-        ("#show math.equation: it => it\n$x$", "$x$"),
-        ("#let value = 1\n#{value += 2}\n$value$", "$value$"),
         ("#let f(arg) = [$arg$]", "$arg$"),
         (
             "$#context counter(page).get()$",
@@ -244,4 +242,71 @@ fn frozen_chapter_rechecks_transitive_imports_and_rejects_stale_builds() {
     assert!(render(&source, new_build).is_none());
     let (_, current) = vfs.source(chapter).expect("current");
     assert!(render(&current, new_build).is_some());
+}
+
+#[test]
+fn physics_paper_template_and_missing_wildcard_keep_real_math() {
+    let mut compiler = Compiler::default();
+    let equations = [
+        "$R_p$",
+        "$W_1$",
+        "$E$",
+        "$k_parallel sqrt(k_parallel^2 + k_perp^2) = omega mu_0 e n_e / B_0$",
+        "$ frac(x, y) $",
+    ];
+    let paper = format!(
+        "#import \"../ctexart.typ\": *\n#show: ctexart.with(title: [测试])\n#show heading: it => it\n#set math.equation(numbering: \"(1)\")\n#let unused = unknown\n中文论文 {}",
+        equations.join(", ")
+    );
+    for eq in equations {
+        let list = standalone(&mut compiler, &paper, eq).expect(eq);
+        assert!(list.advance > 0. && list.ascent > 0. && list.images().next().is_none());
+        assert_eq!(list.display, eq.starts_with("$ "));
+    }
+}
+
+#[test]
+fn wildcard_replay_revalidates_real_template_exports_and_falls_back_on_failure() {
+    let root = format!("typeditor-ctex-{}", std::process::id());
+    let vfs = Vfs::with_system_fonts(
+        ProjectConfig::new(std::env::temp_dir(), format!("{root}/chapters/main.typ")),
+        false,
+    )
+    .expect("VFS");
+    let template = vfs
+        .file_id(format!("{root}/ctexart.typ"))
+        .expect("template");
+    replace(
+        &vfs,
+        template,
+        "#let ctexart(title: [], body) = body\n#let plasma = 123",
+    );
+    let chapter = vfs.main();
+    replace(
+        &vfs,
+        chapter,
+        "#import \"../ctexart.typ\": *\n#show: ctexart.with(title: [测试])\n#let other = 23\n$plasma$ 和 $sqrt(k_parallel^2 + k_perp^2)$",
+    );
+    let (_, source) = vfs.source(chapter).expect("paper");
+    let mut compiler = Compiler::default();
+    let mut render = |eq: &str| {
+        compiler.compile(
+            &source,
+            range(&source, eq),
+            false,
+            Some(&vfs),
+            vfs.build_id(),
+            16.,
+            0xd8dee9,
+            1.,
+        )
+    };
+    assert!(render("$plasma$").is_some());
+    let standard = "$sqrt(k_parallel^2 + k_perp^2)$";
+    let advance = render(standard).expect("template").advance;
+    replace(&vfs, template, "#let plasma = undefined");
+    assert!(render("$plasma$").is_none());
+    let restored = render(standard).expect("standard math");
+    assert_eq!(restored.advance, advance);
+    assert!(restored.images().next().is_none());
 }

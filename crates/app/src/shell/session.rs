@@ -231,7 +231,7 @@ impl Workbench {
         {
             self.activate(p.vfs.main(), w, cx)
         }
-        self.scan_at = Instant::now();
+        self.listen_project(w, cx);
         cx.notify()
     }
     pub(super) fn sync_files(&self, cx: &mut Cx) {
@@ -282,9 +282,18 @@ impl Workbench {
             cx.subscribe_in(&view, w, |s, view, ready: &SaveReady, w, cx| {
                 s.save_ready(view, ready, w, cx)
             }),
+            cx.subscribe_in(
+                &view,
+                w,
+                |s, view, jump: &typeditor_editor::view::JumpToPreview, w, cx| {
+                    if s.editor().as_ref() == Some(view) {
+                        s.follow(jump.0, true, w, cx)
+                    }
+                },
+            ),
             cx.subscribe_in(&view, w, |s, view, settled: &CursorSettled, w, cx| {
                 if s.editor().as_ref() == Some(view) {
-                    s.follow(settled.0, w, cx)
+                    s.follow(settled.0, false, w, cx)
                 }
             }),
         ];
@@ -389,7 +398,38 @@ impl Workbench {
         cx.notify()
     }
 
-    pub(super) fn poll_project(&mut self, w: &mut Window, cx: &mut Cx) {
+    fn listen_project(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(p) = &self.project else { return };
+        let signals = p.signals.receiver.clone();
+        let epoch = p.wanted.project_epoch;
+        self.updates = Some(cx.spawn_in(w, async move |view, cx| {
+            while let Ok(event) = signals.recv().await {
+                let result = view.update_in(cx, |s, w, cx| {
+                    if s.project
+                        .as_ref()
+                        .is_none_or(|p| p.wanted.project_epoch != epoch)
+                    {
+                        return false;
+                    }
+                    match event {
+                        project::Signal::Build => {
+                            s.refresh_project(w, cx);
+                            s.sample(cx);
+                        }
+                        project::Signal::Tree => s.refresh_files(w, cx),
+                    }
+                    true
+                });
+                if !matches!(result, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+        // A fast initial publication can precede installation of the window.
+        self.refresh_project(w, cx);
+    }
+
+    pub(super) fn refresh_project(&mut self, w: &mut Window, cx: &mut Cx) {
         let Some(p) = self.project.as_ref() else {
             return;
         };
@@ -408,10 +448,16 @@ impl Workbench {
                     .is_none_or(|old| old.sequence < b.sequence)
         }) {
             self.publish(next, w, cx);
-            return;
         }
-        if self.scan_at.elapsed() >= Duration::from_secs(3) {
-            self.scan_at = Instant::now();
+    }
+    fn refresh_files(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(p) = self.project.as_mut() {
+            if p.scanning {
+                p.rescan = true;
+                return;
+            }
+            p.scanning = true;
+            let build = p.wanted;
             let root = p.root().to_owned();
             let entry = root.join(p.main());
             let prev = p.files.clone();
@@ -430,6 +476,8 @@ impl Workbench {
                     else {
                         return;
                     };
+                    p.scanning = false;
+                    let again = std::mem::take(&mut p.rescan);
                     let restored = p.missing && !missing;
                     let current = p.vfs.build_id();
                     p.missing = missing;
@@ -439,6 +487,9 @@ impl Workbench {
                     }
                     if restored {
                         s.expect(current, BuildTrigger::Refresh, w, cx)
+                    }
+                    if again {
+                        s.refresh_files(w, cx)
                     }
                     cx.notify()
                 },
@@ -536,7 +587,7 @@ impl Workbench {
             },
         );
         if let Some(query) = self.settled.take() {
-            self.follow(query, w, cx)
+            self.resolve_jump(query, w, cx)
         }
         self.selection(cx);
         cx.notify()

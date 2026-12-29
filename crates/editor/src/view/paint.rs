@@ -54,12 +54,14 @@ impl Element for EditorElement {
     ) {
         self.view.update(cx, |view, cx| {
             view.ide.bounds = Some(bounds);
+            view.update_rail(bounds);
             view.scale = window.scale_factor();
             if bounds.size.height <= px(0.) || bounds.size.width <= px(0.) {
                 return;
             }
             let mut projection = std::mem::take(&mut view.projection);
-            let visible = projection.layout(view, bounds, self.font.clone(), window);
+            let room = view.text_room(bounds);
+            let visible = projection.layout(view, room, self.font.clone(), window);
             view.projection = projection;
             view.analyze(visible, cx);
         });
@@ -80,24 +82,41 @@ impl Element for EditorElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
+        // Keep an active scrub captured across the pane boundary. Without
+        // capture GPUI delivers on_mouse_move only inside the div hitbox.
+        let owner = self.view.downgrade();
+        window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, _, cx| {
+            if phase.capture()
+                && let Some(view) = owner.upgrade()
+                && view.read(cx).chrome.scrubbing()
+            {
+                view.update(cx, |view, cx| {
+                    if e.pressed_button == Some(gpui::MouseButton::Left) {
+                        view.rail_move(e.position, cx);
+                        cx.stop_propagation();
+                    } else {
+                        view.end_scrub(cx);
+                    }
+                });
+            }
+        });
         self.view.update(cx, |view, cx| {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                view.paint_viewport(bounds, &self.font, window, cx)
+                view.paint_viewport(view.text_room(bounds), &self.font, window, cx);
+                view.paint_rail(bounds, window);
             });
         });
     }
 }
 
 fn pulse_alpha(elapsed: Duration, reduced: bool) -> Option<f32> {
-    let t = elapsed.as_secs_f32() / 0.6;
+    let t = elapsed.as_secs_f32() / 0.9;
     if t >= 1. {
         None
     } else if reduced {
         Some(1.)
-    } else if t < 0.2 {
-        Some(0.55 + 2.25 * t)
     } else {
-        Some((1. - t) / 0.8)
+        Some(1. - t)
     }
 }
 
@@ -168,10 +187,17 @@ impl EditorView {
             if let Some((y, alpha)) = pulse_row
                 && top == y
             {
-                window.paint_quad(fill(
-                    Bounds::new(point(bounds.left(), top), size(px(3.), px(row.height))),
-                    accent.opacity(alpha),
-                ));
+                let glow = Hsla::from(rgb(ui.accent_fg));
+                let band = Bounds::new(
+                    point(bounds.left(), top),
+                    size(bounds.size.width, px(row.height)),
+                );
+                window.paint_quad(fill(band, glow.opacity(0.32 * alpha)));
+                let bar = Bounds::new(band.origin, size(px(3.), band.size.height));
+                window.paint_quad(
+                    fill(bar.dilate(px(2.)), glow.opacity(0.25 * alpha)).corner_radii(px(3.)),
+                );
+                window.paint_quad(fill(bar, glow.opacity(alpha)).corner_radii(px(1.5)));
             }
             if last == Some(row.lines.start) && row.lines.len() == 1 {
                 continue;
@@ -392,6 +418,15 @@ impl EditorView {
             if self.focus.is_focused(window)
                 && let Some(caret) = caret
             {
+                if let Some((_, alpha)) = pulse {
+                    let color = Hsla::from(rgb(ui.accent_fg));
+                    let halo = caret.dilate(px(3. + 4. * (1. - alpha)));
+                    window.paint_quad(fill(halo, color.opacity(0.18 * alpha)).corner_radii(px(4.)));
+                    window.paint_quad(
+                        outline(halo, color.opacity(alpha), Default::default())
+                            .corner_radii(px(4.)),
+                    );
+                }
                 window.paint_quad(fill(caret, rgb(ui.text_primary)));
             }
         });
@@ -419,7 +454,11 @@ impl Render for EditorView {
             .size_full()
             .overflow_hidden()
             .bg(rgb(ui.bg_editor))
-            .cursor(gpui::CursorStyle::IBeam)
+            .cursor(if self.chrome.over_rail() {
+                gpui::CursorStyle::Arrow
+            } else {
+                gpui::CursorStyle::IBeam
+            })
             .child(EditorElement {
                 view: cx.entity(),
                 font,
@@ -429,10 +468,12 @@ impl Render for EditorView {
             .track_focus(&self.focus)
             .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                 if !*inside {
+                    this.leave_rail(cx);
                     this.leave_hover(cx)
                 }
             }))
             .children(self.popup(cx))
+            .children(self.context_menu(cx))
             .when_some(notice, |d, key| {
                 d.child(
                     div()
@@ -456,10 +497,10 @@ mod tests {
     #[test]
     fn pulse_fades_and_expires_even_without_motion() {
         let at = |ms| pulse_alpha(Duration::from_millis(ms), false);
-        assert!(at(0) < at(120));
-        assert!(at(120) > at(599));
-        assert_eq!(at(600), None);
+        assert_eq!(at(0), Some(1.));
+        assert!(at(120) > at(899));
+        assert_eq!(at(900), None);
         assert_eq!(pulse_alpha(Duration::from_millis(500), true), Some(1.));
-        assert_eq!(pulse_alpha(Duration::from_millis(600), true), None);
+        assert_eq!(pulse_alpha(Duration::from_millis(900), true), None);
     }
 }

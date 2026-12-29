@@ -7615,6 +7615,7 @@ name = "typeditor-app"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "async-channel",
  "crossbeam-channel",
  "gpui",
  "gpui-component",

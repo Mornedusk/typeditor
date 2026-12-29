@@ -218,6 +218,9 @@ impl EditorView {
         };
         let range = start..end;
         let request = (self.rev, range.clone(), self.selection.head_utf8);
+        let mini = self
+            .chrome
+            .request(first..last + 1, src.lines_len(), self.rev);
         let state = &mut self.analysis;
         state.viewport = visible;
         if state.desired.as_ref() != Some(&range) {
@@ -226,7 +229,7 @@ impl EditorView {
         }
         let need_visual = state.ready.as_ref() != Some(&(range.clone(), self.scale.to_bits()))
             && state.active.is_none();
-        if state.parsed.as_ref() == Some(&request) && !need_visual {
+        if state.parsed.as_ref() == Some(&request) && !need_visual && mini.is_none() {
             return;
         }
         let Some(mut parser) = self.parser.take() else {
@@ -243,7 +246,8 @@ impl EditorView {
         let dirty = std::mem::take(&mut self.dirty);
         let config = self.analysis.config;
         let work = cx.background_spawn(async move {
-            let (a, f) = parser.analyze(id, text, q, dirty);
+            let (a, f) = parser.analyze(id, text.clone(), q, dirty);
+            let mini = mini.map(|lines| parser.miniature(&text, lines));
             let visual = need_visual.then(|| {
                 let mut jobs = Candidates::default();
                 if let Some(source) = parser.source() {
@@ -254,13 +258,16 @@ impl EditorView {
                 }
                 jobs
             });
-            (parser, a, f, visual)
+            (parser, a, f, visual, mini)
         });
         cx.spawn(async move |view, cx| {
-            let (parser, result, folds, visual) = work.await;
+            let (parser, result, folds, visual, mini) = work.await;
             let _ = view.update(cx, move |this, cx| {
                 this.parser = Some(parser);
                 if this.rev == result.request.rev {
+                    if let Some(mini) = mini {
+                        this.chrome.install(this.rev, mini);
+                    }
                     if let Some(folds) = folds {
                         this.folds = folds
                     }

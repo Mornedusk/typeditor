@@ -142,7 +142,6 @@ struct Lane {
 pub(super) struct Queues {
     files: Lane,
     outline: Lane,
-    root: Option<PathBuf>,
 }
 
 impl Queues {
@@ -322,14 +321,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let model = &mut self.model;
-        if model.queue.root.as_ref().is_some_and(|old| *old != root) {
-            let list = model.list_mut(SidebarTab::Files);
-            let old = mem::take(list);
-            list.search(old.state.query.clone());
-            model.retire(old);
-        }
-        model.queue.root = Some(root.clone());
-        model.set_main(Some(root.join(main)));
+        model.file_project(&root, &main);
         let epoch = model.chapters.build.map(|id| id.project_epoch);
         self.enqueue(
             Target::Files(epoch),

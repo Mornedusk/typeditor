@@ -116,24 +116,35 @@ struct State {
     aliases: HashMap<PathBuf, HashSet<FileId>>,
     // Single pinned entry: membership is the reverse FileId -> entry index.
     dependencies: HashSet<FileId>,
-    signals: Vec<Sender<()>>,
+    signals: Subscribers,
 }
 
-impl State {
+#[derive(Default)]
+struct Subscribers(Vec<Sender<()>>);
+
+impl Subscribers {
+    fn subscribe(&mut self) -> Receiver<()> {
+        let (tx, rx) = bounded(1);
+        self.0.push(tx);
+        rx
+    }
+
     fn notify(&mut self) {
-        self.signals.retain(|tx| {
+        self.0.retain(|tx| {
             !matches!(
                 tx.try_send(()),
                 Err(crossbeam_channel::TrySendError::Disconnected(_))
             )
         });
     }
+}
 
+impl State {
     fn commit(&mut self, rebuild: bool) -> BuildId {
         self.snapshot.discoveries = Arc::default();
         if rebuild {
             self.build.r#gen += 1;
-            self.notify();
+            self.signals.notify();
         }
         self.build
     }
@@ -256,7 +267,7 @@ impl Vfs {
             records: HashMap::new(),
             aliases: HashMap::new(),
             dependencies: HashSet::from([main]),
-            signals: Vec::new(),
+            signals: Subscribers::default(),
         };
         let inner = Arc::new(Inner {
             config,
@@ -288,9 +299,7 @@ impl Vfs {
     }
 
     pub fn subscribe(&self) -> Receiver<()> {
-        let (tx, rx) = bounded(1);
-        self.0.state.lock().signals.push(tx);
-        rx
+        self.0.state.lock().signals.subscribe()
     }
 
     /// Worker-only. Accepts relative and absolute paths, including missing files.

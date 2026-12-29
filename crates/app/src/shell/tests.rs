@@ -77,20 +77,28 @@ fn wait(p: &Project, id: BuildId) -> Arc<BuildPublication> {
 }
 // GPUI records debug selectors only in debug builds with test-support.
 #[cfg(all(feature = "desktop", debug_assertions))]
-#[test]
-fn open_project_stretches_workspace_to_window_height() {
+fn project_window(
+    source: &str,
+) -> (
+    Temp,
+    gpui::TestAppContext,
+    gpui::VisualTestContext,
+    gpui::Entity<super::Workbench>,
+) {
     use gpui::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 
-    let _lane = WORKFLOW.lock();
     let temp = Temp::new();
-    fs::write(temp.0.join("main.typ"), "= 第一章\nHello").unwrap();
-    let settings = Settings::default();
+    fs::write(temp.0.join("main.typ"), source).unwrap();
+    let mut settings = Settings::default();
+    settings.reduce = true;
     let (project, doc) = Project::open(
         ProjectConfig::new(&temp.0, "main.typ"),
         vec![],
         settings.clone(),
     )
     .unwrap();
+    let publication = wait(&project, project.wanted);
+    assert!(publication.last_success.is_some());
     let bundle = settings.bundle();
     let theme = settings.theme();
     let mut app = TestAppContext::single();
@@ -118,6 +126,65 @@ fn open_project_stretches_workspace_to_window_height() {
         });
     });
     visual.run_until_parked();
+    (temp, app, visual, shell)
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn settled_cursor_resumes_scroll_pause_and_explicit_jump_overrides_click_only() {
+    use typeditor_core::contracts::{CursorQuery, SyncLockState};
+    use typeditor_preview::contracts::PreviewCommand;
+    let _lane = WORKFLOW.lock();
+    let source = "First page\n#pagebreak()\nSecond page\n#pagebreak()\nFinal paragraph";
+    let (_temp, app, mut visual, shell) = project_window(source);
+    let emit = |visual: &mut gpui::VisualTestContext, byte, mode| {
+        visual.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.jump(byte, s.now(), w, cx);
+                s.preview(PreviewCommand::SetSync(mode), cx);
+                let build_id = s.project.as_ref().unwrap().wanted;
+                s.editor().unwrap().update(cx, |editor, cx| {
+                    let sel = editor.selection();
+                    assert_eq!(sel.head_utf8, byte);
+                    cx.emit(super::CursorSettled(CursorQuery {
+                        query_id: 1,
+                        file_id: sel.file_id,
+                        rev: sel.rev,
+                        byte_offset: byte,
+                        build_id,
+                    }));
+                });
+            })
+        });
+        visual.run_until_parked();
+    };
+    let state = |visual: &mut gpui::VisualTestContext| {
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(!s.activity_pending);
+            (s.canvas.as_ref().unwrap().read(cx).sync(), s.page(cx))
+        })
+    };
+    emit(
+        &mut visual,
+        source.find("paragraph").unwrap() + 2,
+        SyncLockState::PausedByScroll,
+    );
+    assert_eq!(state(&mut visual), (SyncLockState::Following, Some(3)));
+    emit(&mut visual, 2, SyncLockState::ClickOnly);
+    assert_eq!(state(&mut visual), (SyncLockState::ClickOnly, Some(3)));
+    visual.simulate_keystrokes("f4");
+    visual.run_until_parked();
+    assert_eq!(state(&mut visual), (SyncLockState::ClickOnly, Some(1)));
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn open_project_stretches_workspace_to_window_height() {
+    use gpui::{VisualTestContext, px};
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window("= 第一章\nHello");
     let bounds = |visual: &mut VisualTestContext, name| {
         let b = visual
             .debug_bounds(name)
@@ -182,7 +249,95 @@ fn open_project_stretches_workspace_to_window_height() {
             columns.size.height
         );
     }
+    assert_eq!(
+        visual.debug_bounds("assistant-resize").unwrap().size.width,
+        px(8.)
+    );
+    let click = |visual: &mut VisualTestContext, selector| {
+        let b = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(b.center(), Default::default());
+        visual.run_until_parked();
+    };
+    click(&mut visual, "settings-tab-4");
+    click(&mut visual, "agent-backend");
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("agent-settings").is_some());
+    click(&mut visual, "agent-effort");
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    click(&mut visual, "settings-tab-1");
+    assert!(visual.debug_bounds("primary-font").is_some());
     app.quit();
+}
+
+#[test]
+fn project_signals_wake_on_publication_and_untracked_file_creation() {
+    let _lane = WORKFLOW.lock();
+    let t = Temp::new();
+    fs::write(t.0.join("main.typ"), "Hello").unwrap();
+    let project = t.open();
+    let events = project.signals.receiver.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let listener = std::thread::spawn(move || {
+        while let Ok(signal) = events.recv_blocking() {
+            if tx.send(signal).is_err() {
+                break;
+            }
+        }
+    });
+    let receive = |expected| {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let event = rx
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if event == expected {
+                break;
+            }
+        }
+    };
+    receive(project::Signal::Build);
+    assert!(project.compiler.latest().is_some());
+    fs::write(t.0.join("new-chapter.typ"), "Heading").unwrap();
+    receive(project::Signal::Tree);
+    drop(project);
+    listener.join().unwrap();
+}
+
+#[test]
+fn directly_opened_paper_includes_parent_template_in_root() {
+    let _lane = WORKFLOW.lock();
+    let t = Temp::new();
+    let folder = t.0.join("paper");
+    fs::create_dir(&folder).unwrap();
+    fs::write(t.0.join("ctexart.typ"), "#let title = [Chapter]").unwrap();
+    let entry = folder.join("paper.typ");
+    fs::write(
+        &entry,
+        r#"// #include "../../wrong.typ"
+#import "../ctexart.typ": *
+#title"#,
+    )
+    .unwrap();
+    let Start::Project(config) = project::resolve(entry.clone()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(config.root, t.0);
+    assert_eq!(config.main, PathBuf::from("paper/paper.typ"));
+    let (p, _) = Project::open(config, vec![], Settings::default()).unwrap();
+    assert!(wait(&p, p.wanted).last_success.is_some());
+    fs::write(
+        &entry,
+        r#"#include "../../../../../../../../../../escape.typ""#,
+    )
+    .unwrap();
+    let Start::Project(config) = project::resolve(entry).unwrap() else {
+        panic!()
+    };
+    assert_eq!(config.root, folder);
 }
 
 #[test]

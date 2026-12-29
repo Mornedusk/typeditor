@@ -7,6 +7,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 /// intentionally absent until GPUI can identify the frame they belong to.
 pub struct WindowReplay {
     actions: Sender<(u64, ReplayAction)>,
+    wake: async_channel::Sender<()>,
     events: Receiver<ReplayEvent>,
     perf: Arc<ArcSwap<PerfSnapshot>>,
 }
@@ -14,6 +15,8 @@ impl ReplayDriver for WindowReplay {
     fn dispatch(&mut self, id: u64, action: ReplayAction) {
         if let Err(e) = self.actions.try_send((id, action)) {
             tracing::warn!(id, "{e}")
+        } else {
+            let _ = self.wake.try_send(());
         }
     }
     fn drain_events(&mut self, sink: &mut dyn FnMut(ReplayEvent)) {
@@ -29,6 +32,7 @@ type Channel<T> = (Sender<T>, Receiver<T>);
 pub(super) struct Port {
     start: Instant,
     input: Channel<(u64, ReplayAction)>,
+    wake: (async_channel::Sender<()>, async_channel::Receiver<()>),
     events: Channel<ReplayEvent>,
     perf: Arc<ArcSwap<PerfSnapshot>>,
     pub running: Option<BuildId>,
@@ -43,6 +47,7 @@ impl Port {
         Self {
             start,
             input: bounded(1024),
+            wake: async_channel::bounded(1),
             events: bounded(8192),
             perf: Arc::new(ArcSwap::from_pointee(PerfSnapshot::default())),
             running: None,
@@ -53,9 +58,16 @@ impl Port {
             editing: false,
         }
     }
+    pub fn active(&self) -> bool {
+        self.running.is_some() || !self.input.1.is_empty()
+    }
+    pub fn wakeups(&self) -> async_channel::Receiver<()> {
+        self.wake.1.clone()
+    }
     pub fn driver(&self) -> WindowReplay {
         WindowReplay {
             actions: self.input.0.clone(),
+            wake: self.wake.0.clone(),
             events: self.events.1.clone(),
             perf: self.perf.clone(),
         }

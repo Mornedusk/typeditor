@@ -1,5 +1,5 @@
 use super::*;
-use notify::event::{AccessKind, AccessMode};
+use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{fs, io::Write, sync::Weak, time::Duration};
 
@@ -48,6 +48,20 @@ fn watch_packages(
 pub(super) struct Batch {
     paths: HashSet<PathBuf>,
     rescan: bool,
+    tree_changed: bool,
+}
+
+// Compare lexical keys because deleted paths and rename sources no longer
+// exist. Match the Workbench's directory exclusions relative to this root.
+fn visible_in_tree(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        relative.iter().all(|part| {
+            !matches!(
+                part.to_str(),
+                Some(".." | ".git" | ".hg" | ".svn" | "node_modules" | "target")
+            )
+        })
+    })
 }
 
 impl Batch {
@@ -65,6 +79,7 @@ impl Batch {
 pub(super) struct Events {
     sequence: AtomicU64,
     pub(super) pending: Mutex<Batch>,
+    tree: Mutex<Subscribers>,
 }
 
 impl Events {
@@ -76,22 +91,43 @@ impl Events {
         self.sequence() != seq && self.pending.lock().matches(probe)
     }
 
-    fn enqueue(&self, event: notify::Result<Event>) -> bool {
+    fn enqueue(&self, root: &Path, event: notify::Result<Event>) -> bool {
         let mut batch = self.pending.lock();
         match event {
-            Ok(event) if event.need_rescan() || event.paths.is_empty() => batch.rescan = true,
+            Ok(event) if event.need_rescan() || event.paths.is_empty() => {
+                batch.rescan = true;
+                batch.tree_changed = true;
+            }
             Ok(event) if matches!(event.kind, EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write)) =>
             {
                 return false;
             }
             Ok(event) => {
-                if batch.paths.len().saturating_add(event.paths.len()) > 4096 {
-                    batch.rescan = true;
-                } else {
-                    batch.paths.extend(event.paths.iter().map(|p| disk::key(p)));
+                let structural = matches!(
+                    event.kind,
+                    EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Name(_))
+                        | EventKind::Any
+                );
+                batch.rescan |= batch.paths.len().saturating_add(event.paths.len()) > 4096;
+                for path in &event.paths {
+                    if batch.rescan && (!structural || batch.tree_changed) {
+                        break;
+                    }
+                    let path = disk::key(path);
+                    if structural && !batch.tree_changed && visible_in_tree(root, &path) {
+                        batch.tree_changed = true;
+                    }
+                    if !batch.rescan {
+                        batch.paths.insert(path);
+                    }
                 }
             }
-            Err(_) => batch.rescan = true,
+            Err(_) => {
+                batch.rescan = true;
+                batch.tree_changed = true;
+            }
         }
         self.sequence.fetch_add(1, Ordering::Release);
         true
@@ -208,14 +244,23 @@ pub(super) fn start_saves(owner: Weak<Inner>, jobs: Receiver<Save>) -> io::Resul
 }
 
 impl Vfs {
+    /// Subscribe before the initial directory scan and retain a [WatchGuard].
+    /// Each receiver holds at most one wake for project creates, renames,
+    /// deletes or lost native events, independent of compiler dependencies.
+    /// Drain the wake before rescanning so changes during a scan queue another.
+    pub fn subscribe_tree(&self) -> Receiver<()> {
+        self.0.events.tree.lock().subscribe()
+    }
+
     /// Worker-only setup. Handles rename pairs, missing parents and overflow.
     pub fn watch(&self) -> Result<WatchGuard, VfsError> {
         let owner = Arc::downgrade(&self.0);
         let callback = owner.clone();
+        let root = disk::key(&self.0.config.root);
         let (tx, rx) = bounded(1);
         let mut watcher = notify::recommended_watcher(move |event| {
             if let Some(inner) = callback.upgrade()
-                && inner.events.enqueue(event)
+                && inner.events.enqueue(&root, event)
             {
                 let _ = tx.try_send(());
             }
@@ -233,6 +278,9 @@ impl Vfs {
                     let Some(inner) = owner.upgrade() else { break };
                     let _serial = inner.io.lock();
                     let batch = std::mem::take(&mut *inner.events.pending.lock());
+                    if batch.tree_changed {
+                        inner.events.tree.lock().notify();
+                    }
                     if (batch.rescan
                         || inner.packages.directories().any(|root| {
                             disk::key(root).ancestors().any(|p| batch.paths.contains(p))
@@ -259,7 +307,7 @@ impl Vfs {
                 .into_iter()
                 .map(|p| disk::key(&self.0.config.root.join(p)))
                 .collect(),
-            rescan: false,
+            ..Batch::default()
         };
         let _serial = self.0.io.lock();
         self.0.refresh_batch(&batch)
@@ -375,7 +423,7 @@ impl Inner {
             if record.dirty {
                 if record.conflict == same {
                     record.conflict = !same;
-                    state.notify();
+                    state.signals.notify();
                 }
                 continue;
             }
@@ -423,7 +471,7 @@ impl Inner {
         let record = state.records.get_mut(&id).ok_or(VfsError::NotOpen)?;
         if !before.stable || before.digest != record.digest || path != record.probe.real {
             record.conflict = true;
-            state.notify();
+            state.signals.notify();
             return Err(VfsError::Conflict);
         }
         if !record.dirty {
@@ -473,7 +521,7 @@ impl Inner {
             state.snapshot.overlays.remove_mut(&key);
             state.snapshot.discoveries = Arc::default();
         }
-        state.notify();
+        state.signals.notify();
         Ok(version.rev)
     }
 }
@@ -482,6 +530,75 @@ impl Inner {
 mod tests {
     use super::super::tests::{project, txn};
     use super::*;
+    use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+
+    #[test]
+    fn native_tree_wakes_for_untracked_changes_even_with_a_full_subscriber()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, vfs) = project("main");
+        let slow = vfs.subscribe_tree();
+        let tree = vfs.subscribe_tree();
+        let builds = vfs.subscribe();
+        let initial = vfs.build_id();
+        let _guard = vfs.watch()?;
+        let old = dir.path().join("untracked.txt");
+        let new = dir.path().join("renamed.txt");
+        let timeout = Duration::from_secs(5);
+        fs::write(&old, "new")?;
+        tree.recv_timeout(timeout)?;
+        fs::rename(&old, &new)?;
+        tree.recv_timeout(timeout)?;
+        fs::remove_file(&new)?;
+        tree.recv_timeout(timeout)?;
+        assert_eq!(slow.capacity(), Some(1));
+        assert_eq!(slow.len(), 1);
+        assert!(builds.is_empty());
+        assert_eq!(vfs.build_id(), initial);
+        Ok(())
+    }
+
+    #[test]
+    fn tree_filter_distinguishes_external_ignored_and_cross_boundary_events() {
+        let events = Events::default();
+        let root = Path::new("target/project");
+        let create = EventKind::Create(CreateKind::Any);
+        let remove = EventKind::Remove(RemoveKind::Any);
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let batch = |event| {
+            assert!(events.enqueue(root, Ok(event)));
+            std::mem::take(&mut *events.pending.lock())
+        };
+        for name in [".git", ".hg", ".svn", "node_modules", "target"] {
+            let path = root.join("nested").join(name).join("file.typ");
+            let ignored = batch(Event::new(create).add_path(path.clone()));
+            assert!(!ignored.tree_changed);
+            // Tree exclusions must never hide an explicit compiler input.
+            assert!(ignored.paths.contains(&disk::key(&path)));
+        }
+        let outside = PathBuf::from("target/project-other/file.typ");
+        let visible = root.join("targeted/file.typ");
+        let hidden = root.join(".git/file.typ");
+        assert!(!batch(Event::new(remove).add_path(outside.clone())).tree_changed);
+        assert!(!batch(Event::new(write).add_path(visible.clone())).tree_changed);
+        assert!(
+            !batch(
+                Event::new(rename)
+                    .add_path(hidden.clone())
+                    .add_path(outside)
+            )
+            .tree_changed
+        );
+        assert!(
+            batch(
+                Event::new(rename)
+                    .add_path(visible.clone())
+                    .add_path(hidden.clone())
+            )
+            .tree_changed
+        );
+        assert!(batch(Event::new(rename).add_path(hidden).add_path(visible)).tree_changed);
+    }
 
     fn capture(vfs: &Vfs) -> Save {
         Save::capture(&vfs.0.state.lock(), vfs.main(), bounded(1).0).unwrap()

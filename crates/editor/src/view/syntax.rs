@@ -48,8 +48,10 @@ impl Parser {
         request: Request,
         changes: text::Unchanged,
     ) -> (Analysis, Option<Vec<FoldRange>>) {
-        let changed = self.rev != Some(request.rev);
-        if self.rev.is_none() {
+        let changed = self.rev != Some(request.rev) || self.source.is_none();
+        if self.rev.is_none() || self.source.is_none() {
+            self.starts.clear();
+            self.regions.clear();
             // A tab can receive commands while hidden, before its first
             // request for visible styles arrives.
             if changes.is_dirty()
@@ -114,7 +116,9 @@ impl Parser {
         self.source.clone()
     }
     fn reparse(&mut self, text: &Rope, changes: text::Unchanged) {
-        let source = self.source.as_mut().unwrap();
+        let Some(source) = self.source.as_mut() else {
+            return;
+        };
         let old_len = source.text().len();
         let (old, new) = changes.ranges(old_len, text.len());
         let parsed = source.edit(old, &text.slice(new).to_string());
@@ -155,11 +159,36 @@ impl Parser {
         debug_assert_eq!(self.starts.last(), Some(&text.len()));
     }
 
+    pub(super) fn miniature(&self, text: &Rope, lines: Range<usize>) -> chrome::Miniature {
+        let start = text.line_start_offset(lines.start);
+        let end = if lines.end < text.lines_len() {
+            text.line_start_offset(lines.end)
+        } else {
+            text.len()
+        };
+        let bytes = start..text.floor_char_boundary(end.min(start + 65536));
+        let mut spans = Vec::new();
+        if !bytes.is_empty() {
+            let (root, base) = self.window(bytes.clone());
+            collect(
+                &LinkedNode::new(&root),
+                base,
+                &bytes,
+                SyntaxRole::Text,
+                &mut spans,
+            );
+        }
+        chrome::Miniature::new(text, lines, &spans)
+    }
+
     pub(super) fn window(&self, range: Range<usize>) -> (SyntaxNode, usize) {
         // LinkedChildren has linear seek. Project the real parsed subtrees
         // under their original Markup kind with neighbouring siblings for
         // hashes and calls. Never re-lex a cropped slice of source text.
-        let nodes = self.source.as_ref().unwrap().root().children().as_slice();
+        let Some(source) = self.source.as_ref().filter(|_| !self.starts.is_empty()) else {
+            return (SyntaxNode::inner(K::Markup, Vec::new()), 0);
+        };
+        let nodes = source.root().children().as_slice();
         let first = self
             .starts
             .partition_point(|&b| b < range.start)
@@ -186,8 +215,8 @@ impl Parser {
                 add(start, line(r.end));
                 continue;
             }
-            while stack.last().is_some_and(|&(_, level)| level >= r.level) {
-                add(stack.pop().unwrap().0, start);
+            while let Some((head, _)) = stack.pop_if(|(_, level)| *level >= r.level) {
+                add(head, start);
             }
             stack.push((start, r.level));
         }

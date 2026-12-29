@@ -1,0 +1,176 @@
+use super::*;
+use crate::contracts::{
+    CompileOutcome, FrozenWorld, ReadSetStatus, ServiceError, SourceMap, SourceVersion,
+};
+use time::{OffsetDateTime, UtcOffset};
+use typst::{
+    World,
+    foundations::{Datetime, Duration},
+    text::{Font, FontBook},
+};
+use typst_ide::IdeWorld;
+
+struct Frozen {
+    inner: Arc<Inner>,
+    id: BuildId,
+    snapshot: Snapshot,
+    fonts: Arc<FontStore>,
+    date: OffsetDateTime,
+    reads: Mutex<HashMap<FileId, Arc<FileVersion>>>,
+}
+
+impl Frozen {
+    fn access(&self, id: FileId) -> Arc<FileVersion> {
+        if let Some(version) = self.reads.lock().get(&id) {
+            return version.clone();
+        }
+        let version = self.inner.lookup(&self.snapshot, id);
+        self.reads.lock().entry(id).or_insert(version).clone()
+    }
+}
+
+impl World for Frozen {
+    fn library(&self) -> &LazyHash<Library> {
+        &self.inner.library
+    }
+    fn book(&self) -> &LazyHash<FontBook> {
+        self.fonts.book()
+    }
+    fn main(&self) -> FileId {
+        self.inner.main
+    }
+    fn source(&self, id: FileId) -> FileResult<Source> {
+        self.access(id).source()
+    }
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        self.access(id).bytes()
+    }
+    fn font(&self, index: usize) -> Option<Font> {
+        self.fonts.font(index)
+    }
+    fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
+        let date = if let Some(offset) = offset {
+            let seconds = offset.seconds().trunc();
+            if !(-86399.0..=86399.0).contains(&seconds) {
+                return None;
+            }
+            self.date
+                .to_offset(UtcOffset::from_whole_seconds(seconds as i32).ok()?)
+        } else {
+            self.date
+        };
+        Datetime::from_ymd(date.year(), date.month() as u8, date.day())
+    }
+}
+
+impl IdeWorld for Frozen {
+    fn upcast(&self) -> &dyn World {
+        self
+    }
+    fn files(&self) -> Vec<FileId> {
+        let mut files: HashSet<_> = self.snapshot.files.keys().copied().collect();
+        files.extend(self.reads.lock().keys().copied());
+        files
+            .into_iter()
+            .filter(|&id| package(id).is_none())
+            .collect()
+    }
+}
+
+impl FrozenWorld for Frozen {
+    fn build_id(&self) -> BuildId {
+        self.id
+    }
+    fn path_for(&self, id: FileId) -> Option<PathBuf> {
+        let version = self.access(id);
+        (!version.path.as_os_str().is_empty()).then(|| version.path.clone())
+    }
+    fn source_map(&self) -> Arc<SourceMap> {
+        Arc::new(
+            self.reads
+                .lock()
+                .iter()
+                .filter(|(_, v)| !v.path.as_os_str().is_empty())
+                .map(|(&id, v)| {
+                    (
+                        id,
+                        SourceVersion {
+                            path: v.path.clone(),
+                            rev: v.rev,
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+impl WorldProvider for Vfs {
+    fn freeze(&self, id: BuildId) -> Result<Arc<dyn FrozenWorld>, ServiceError> {
+        let date = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let state = self.0.state.lock();
+        if id != state.build {
+            return Err(ServiceError::Stale);
+        }
+        Ok(Arc::new(Frozen {
+            inner: self.0.clone(),
+            id,
+            snapshot: state.snapshot.clone(),
+            fonts: state.fonts.clone(),
+            date,
+            reads: Mutex::default(),
+        }))
+    }
+
+    fn validate_read_set(
+        &self,
+        world: &dyn FrozenWorld,
+        outcome: CompileOutcome,
+    ) -> Result<ReadSetStatus, ServiceError> {
+        let world = (world as &dyn std::any::Any)
+            .downcast_ref::<Frozen>()
+            .ok_or(ServiceError::Stale)?;
+        if !Arc::ptr_eq(&self.0, &world.inner) {
+            return Err(ServiceError::Stale);
+        }
+        let _serial = self.0.io.lock();
+        let reads = world.reads.lock();
+        let current = self.build_id();
+        if current != world.id {
+            return Ok(ReadSetStatus::Conflict(current));
+        }
+
+        // Check metadata and pending events outside the state lock. A new
+        // dependency may have changed before it entered the reverse index.
+        let seq = self.0.events.sequence();
+        self.0.refresh(reads.keys().copied(), Refresh::Validate);
+        let mut state = self.0.state.lock();
+        if state.build != world.id {
+            return Ok(ReadSetStatus::Conflict(state.build));
+        }
+        // Linearization point with notify. Hold the pending batch stable
+        // through the dependency swap, including the last sequence check.
+        let pending = self.0.events.pending.lock();
+        let events_arrived = self.0.events.sequence() != seq;
+        let conflict = reads.iter().any(|(id, observed)| {
+            let Some(latest) = state.snapshot.files.get(id) else {
+                return true;
+            };
+            let Some(record) = state.records.get(id) else {
+                return true;
+            };
+            !Arc::ptr_eq(latest, observed)
+                || !record.stable
+                || (events_arrived && pending.matches(&record.probe))
+        });
+        if conflict {
+            return Ok(ReadSetStatus::Conflict(state.commit(true)));
+        }
+        if outcome == CompileOutcome::Success {
+            state.dependencies.clear();
+            state.dependencies.insert(self.main());
+        }
+        state.dependencies.extend(reads.keys().copied());
+        Ok(ReadSetStatus::Valid)
+    }
+}

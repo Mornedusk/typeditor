@@ -1,0 +1,545 @@
+use super::*;
+use crate::layout::Anchor;
+use typeditor_core::contracts::{OutlineEntry, OutlineKind, PageIndex};
+
+/// Built once on the background executor. Keep only heading indices so a
+/// scrub does not allocate copies of the outline or scan labels and figures.
+pub(super) struct Book {
+    pub snapshot: Arc<PreviewSnapshot>,
+    pub layout: LayoutIndex,
+    chapters: Chapters,
+}
+
+impl Book {
+    pub fn new(snapshot: Arc<PreviewSnapshot>) -> Self {
+        Self {
+            layout: LayoutIndex::new(snapshot.pages.clone()),
+            chapters: Chapters::new(&snapshot.outline),
+            snapshot,
+        }
+    }
+
+    pub fn chapter(&self, page: u32) -> Option<&str> {
+        let i = self.chapters.lookup(page)?;
+        Some(&self.snapshot.outline[i].title)
+    }
+}
+
+pub(super) struct Chapters(Vec<(u32, usize)>);
+impl Chapters {
+    pub fn new(entries: &[OutlineEntry]) -> Self {
+        let mut headings: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                (entry.kind == OutlineKind::Heading && entry.page? > 0).then_some((entry.page?, i))
+            })
+            .collect();
+        headings.sort_unstable();
+        headings.dedup_by_key(|pair| pair.0);
+        Self(headings)
+    }
+
+    pub fn lookup(&self, page: u32) -> Option<usize> {
+        let end = self.0.partition_point(|&(p, _)| p <= page);
+        Some(self.0[end.checked_sub(1)?].1)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Thumb {
+    pub top: f64,
+    pub height: f64,
+    travel: f64,
+    range: f64,
+}
+
+impl Thumb {
+    fn new(view: Viewport, extent: f64) -> Option<Self> {
+        let range = extent - view.height;
+        if range <= 0. || view.height <= 28. {
+            return None;
+        }
+        let height = (view.height * view.height / extent).max(28.);
+        let travel = view.height - height;
+        Some(Self {
+            top: travel * view.scroll_y / range,
+            height,
+            range,
+            travel,
+        })
+    }
+}
+
+struct Scrub {
+    grab: f64,
+    thumb: Thumb,
+}
+
+struct Motion {
+    from: Viewport,
+    to: Viewport,
+    start: u64,
+}
+
+/// Only automatic targets are revoked by a selection or lock change. All
+/// destinations, including explicit toolbar jumps, are tied to one layout.
+#[derive(Clone, Copy)]
+pub(super) enum Destination {
+    Follow(BeaconTarget),
+    Beacon(BeaconTarget),
+    Jump(PagePosition),
+    Fit { whole_page: bool },
+}
+
+pub(super) struct Navigation {
+    pub layout: LayoutIndex,
+    pub view: Viewport,
+    pub mode: PreviewViewMode,
+    pub sync: SyncLockState,
+    pub epoch: ViewEpoch,
+    pub target: Option<u32>,
+    pub beacon: Option<BeaconTarget>,
+    beacon_started: bool,
+    automatic: bool,
+    pending: Option<(BuildId, Destination)>,
+    pub reduced: bool,
+    pub scale: f64,
+    pub velocity: f64,
+    pub zoom_until: u64,
+    pub focus: Option<u32>,
+    scrolled: Option<u64>,
+    motion: Option<Motion>,
+    scrub: Option<Scrub>,
+}
+
+impl Default for Navigation {
+    fn default() -> Self {
+        Self {
+            layout: LayoutIndex::new(Arc::new(PageIndex::default())),
+            view: Viewport {
+                zoom: 1.,
+                ..Default::default()
+            },
+            mode: PreviewViewMode::default(),
+            sync: SyncLockState::default(),
+            epoch: ViewEpoch::default(),
+            target: None,
+            beacon: None,
+            beacon_started: false,
+            automatic: false,
+            pending: None,
+            reduced: false,
+            scale: 1.,
+            velocity: 0.,
+            zoom_until: 0,
+            focus: None,
+            scrolled: None,
+            motion: None,
+            scrub: None,
+        }
+    }
+}
+
+impl Navigation {
+    pub fn cancel_navigation(&mut self) {
+        self.pending = None;
+        self.automatic = false;
+        self.motion = None;
+        self.beacon = None;
+        self.target = None;
+    }
+
+    pub fn cancel_follow(&mut self) {
+        if matches!(self.pending, Some((_, Destination::Follow(_)))) {
+            self.pending = None;
+        }
+        if self.automatic {
+            self.motion = None;
+            self.beacon = None;
+            self.target = None;
+            self.automatic = false;
+        }
+    }
+
+    pub fn set_sync(&mut self, sync: SyncLockState) {
+        if sync != SyncLockState::Following {
+            self.cancel_follow();
+        }
+        self.sync = sync;
+    }
+
+    pub fn follow(
+        &mut self,
+        id: BuildId,
+        target: Option<BeaconTarget>,
+        builds: &Publications,
+        displayed: Option<BuildId>,
+        now: u64,
+    ) {
+        let Some(mark) = target else {
+            self.cancel_follow();
+            return;
+        };
+        if self.sync == SyncLockState::Following && builds.current(id) {
+            self.request(Destination::Follow(mark), builds, displayed, now);
+        }
+    }
+
+    pub fn request(
+        &mut self,
+        destination: Destination,
+        builds: &Publications,
+        displayed: Option<BuildId>,
+        now: u64,
+    ) {
+        let Some(id) = builds.success else {
+            return;
+        };
+        if self.scrubbing() {
+            return;
+        }
+        self.pending = None;
+        if displayed == Some(id) && self.view.width > 0. && self.view.height > 0. {
+            // Manual page navigation remains available on the last successful
+            // layout during a build failure. Never queue against that layout.
+            self.apply(destination, now);
+        } else if builds.current(id) {
+            self.pending = Some((id, destination));
+        }
+    }
+
+    pub fn apply_pending(&mut self, builds: &Publications, displayed: Option<BuildId>, now: u64) {
+        let Some((id, destination)) = self.pending.take() else {
+            return;
+        };
+        if !builds.current(id)
+            || matches!(destination, Destination::Follow(_))
+                && self.sync != SyncLockState::Following
+        {
+            return;
+        }
+        self.request(destination, builds, displayed, now);
+    }
+
+    fn apply(&mut self, destination: Destination, now: u64) {
+        match destination {
+            Destination::Jump(pos) => self.jump(pos, None, now),
+            Destination::Beacon(mark) | Destination::Follow(mark) => {
+                self.show_beacon(mark, now);
+                self.automatic = matches!(destination, Destination::Follow(_));
+            }
+            Destination::Fit { whole_page } => {
+                let page = self.current().unwrap_or(1);
+                let v = self.view;
+                let zoom = self.layout.fit_zoom(v, page, whole_page);
+                self.zoom(zoom, v.width / 2., v.height / 2., now);
+                self.view.scroll_x = (self.layout.extent(self.view).0 - v.width).max(0.) / 2.;
+                if whole_page {
+                    self.jump(
+                        PagePosition {
+                            page_1based: page,
+                            x_pt: 0.,
+                            y_pt: 0.,
+                        },
+                        None,
+                        now,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.epoch.0 = self.epoch.0.wrapping_add(1);
+    }
+
+    pub fn current(&self) -> Option<u32> {
+        let page = self.layout.current_page(self.view)?;
+        if self.view.mode == PreviewViewMode::TwoPageSpread
+            && let Some(focused) = self.focus
+            && (focused - 1) / 2 == (page - 1) / 2
+        {
+            return Some(focused);
+        }
+        Some(page)
+    }
+
+    pub fn center_anchor(&self) -> Option<Anchor> {
+        let view = self.view;
+        let r = self.layout.rect(self.current()? as usize - 1, view)?;
+        // The spread's center is often in the gutter. Sample just inside the
+        // focused sheet on both axes, including short right-hand pages where
+        // the reading line can fall below the bottom edge. Rects are half open.
+        let inside = |center: f64, start: f64, len: f64| {
+            let inset = (len / 2.).min(0.5);
+            (center - start).clamp(inset, len - inset) + start
+        };
+        self.layout.anchor(
+            view,
+            inside(view.width / 2., r.x, r.width),
+            inside(view.height / 2., r.y, r.height),
+        )
+    }
+
+    pub fn resize(&mut self, width: f64, height: f64, scale: f64) -> bool {
+        if self.scrubbing() {
+            return false;
+        }
+        let mut view = self.view;
+        view.width = width;
+        view.height = height;
+        view.mode = if width >= 864. {
+            self.mode
+        } else {
+            PreviewViewMode::SingleContinuous
+        };
+        if view == self.view && scale == self.scale {
+            return false;
+        }
+        self.motion = None;
+        self.scale = scale;
+        self.view = if let Some(anchor) = self.center_anchor() {
+            self.layout.restore(view, anchor, None, None)
+        } else {
+            view.scroll_x = (self.layout.extent(view).0 - width).max(0.) / 2.;
+            self.layout.clamp(view)
+        };
+        self.invalidate();
+        true
+    }
+
+    pub fn thumb(&self) -> Option<Thumb> {
+        Thumb::new(self.view, self.layout.extent(self.view).1)
+    }
+    pub fn scrubbing(&self) -> bool {
+        self.scrub.is_some()
+    }
+
+    pub fn begin_scrub(&mut self, y: f64, now: u64) {
+        if let Some(thumb) = self.thumb() {
+            let grab = if (thumb.top..=thumb.top + thumb.height).contains(&y) {
+                y - thumb.top
+            } else {
+                thumb.height / 2.
+            };
+            self.scrub = Some(Scrub { grab, thumb });
+            self.drag(y, now);
+        }
+    }
+
+    pub fn drag(&mut self, y: f64, now: u64) {
+        if let Some(scrub) = &self.scrub {
+            let ratio = ((y - scrub.grab) / scrub.thumb.travel).clamp(0., 1.);
+            self.scroll(0., ratio * scrub.thumb.range - self.view.scroll_y, now);
+        }
+    }
+
+    pub fn release(&mut self) {
+        if self.scrub.take().is_some() {
+            self.target = self.current();
+            self.velocity = 0.;
+            self.zoom_until = 0;
+            self.invalidate();
+        }
+    }
+
+    pub fn scroll(&mut self, dx: f64, dy: f64, now: u64) {
+        if self.sync == SyncLockState::Following {
+            self.sync = SyncLockState::PausedByScroll;
+        }
+        self.cancel_navigation();
+        self.focus = None;
+        let elapsed = now
+            .saturating_sub(self.scrolled.unwrap_or(now))
+            .clamp(8, 100);
+        self.velocity = dy / self.view.height.max(1.) * 1000. / elapsed as f64;
+        self.scrolled = Some(now);
+        self.view = self.layout.clamp(Viewport {
+            scroll_x: self.view.scroll_x + dx,
+            scroll_y: self.view.scroll_y + dy,
+            ..self.view
+        });
+        self.invalidate();
+    }
+
+    pub fn zoom(&mut self, value: f64, x: f64, y: f64, now: u64) {
+        if self.scrubbing() || !value.is_finite() || value <= 0. {
+            return;
+        }
+        self.motion = None;
+        self.view = self
+            .layout
+            .clamp(self.layout.zoom_at(self.view, value.clamp(0.01, 64.), x, y));
+        self.zoom_until = now + 80;
+        self.invalidate();
+    }
+
+    pub fn jump(&mut self, pos: PagePosition, mark: Option<BeaconTarget>, now: u64) {
+        if self.scrubbing() || !pos.x_pt.is_finite() || !pos.y_pt.is_finite() {
+            return;
+        }
+        let v = self.view;
+        let Some((x, y)) = self.layout.point(v, pos) else {
+            return;
+        };
+        self.focus = Some(pos.page_1based);
+        self.target = self.focus;
+        self.beacon = mark;
+        self.beacon_started = false;
+        self.automatic = false;
+        self.motion = None;
+        self.velocity = 0.;
+        self.zoom_until = 0;
+        self.invalidate();
+        if mark.is_some()
+            && (0.25 * v.height..=0.75 * v.height).contains(&y)
+            && (0.0..v.width).contains(&x)
+        {
+            return;
+        }
+        self.scrolled = Some(now);
+        let left = if (0.0..v.width).contains(&x) {
+            x
+        } else if pos.x_pt == 0. && mark.is_none() {
+            24.
+        } else {
+            v.width / 2.
+        };
+        let top = if mark.is_some() { v.height / 2. } else { 24. };
+        let to = self.layout.clamp(self.layout.place(v, pos, left, top));
+        let distance = (v.scroll_y - to.scroll_y).hypot(v.scroll_x - to.scroll_x);
+        if self.reduced || distance > v.height || distance < 1. {
+            self.view = to;
+        } else {
+            self.motion = Some(Motion {
+                from: v,
+                to,
+                start: now,
+            });
+        }
+    }
+
+    pub fn show_beacon(&mut self, mut mark: BeaconTarget, now: u64) {
+        if !mark.width_pt.is_finite() || !mark.height_pt.is_finite() {
+            return;
+        }
+        mark.started_at_ms = now;
+        self.jump(
+            PagePosition {
+                page_1based: mark.page_1based,
+                x_pt: mark.x_pt,
+                y_pt: mark.y_pt,
+            },
+            Some(mark),
+            now,
+        );
+    }
+
+    /// A first raster can arrive substantially later than the hit or layout.
+    /// Start the fade once, on the first frame showing the matched page.
+    pub fn begin_beacon(&mut self, now: u64) -> bool {
+        if !self.beacon_started
+            && let Some(mark) = &mut self.beacon
+        {
+            self.beacon_started = true;
+            mark.started_at_ms = now;
+            return true;
+        }
+        false
+    }
+
+    pub fn beacon_alpha(&self, now: u64) -> f32 {
+        let Some(b) = self.beacon else {
+            return 0.;
+        };
+        let age = now.saturating_sub(b.started_at_ms);
+        if self.reduced {
+            return if age < 250 { 1. } else { 0. };
+        }
+        1. - (age as f32 / 700.).min(1.)
+    }
+
+    pub fn pill_alpha(&self, now: u64) -> f32 {
+        let Some(start) = self.scrolled else {
+            return 0.;
+        };
+        let age = now.saturating_sub(start);
+        if age <= 900 {
+            1.
+        } else if self.reduced {
+            0.
+        } else {
+            1. - ((age - 900) as f32 / 150.).min(1.)
+        }
+    }
+
+    pub fn tick(&mut self, now: u64) -> bool {
+        if let Some(m) = &self.motion {
+            let t = (now.saturating_sub(m.start) as f64 / 160.).min(1.);
+            let smooth = t * t * (3. - 2. * t);
+            self.view.scroll_y = m.from.scroll_y + (m.to.scroll_y - m.from.scroll_y) * smooth;
+            self.view.scroll_x = m.from.scroll_x + (m.to.scroll_x - m.from.scroll_x) * smooth;
+            if t == 1. {
+                self.motion = None;
+            }
+            self.invalidate();
+        }
+        if self.beacon_started && self.beacon_alpha(now) <= 0. {
+            self.beacon = None;
+            self.automatic = false;
+        }
+        if self.velocity != 0. && self.scrolled.is_some_and(|t| now.saturating_sub(t) >= 100) {
+            // The engine handles its own prefetch cooldown. Do not invalidate
+            // an in-flight source click when no geometry has changed.
+            self.velocity = 0.;
+        }
+        self.motion.is_some()
+            || !self.reduced
+                && (self.beacon.is_some() && self.beacon_started
+                    || !self.scrubbing()
+                        && self
+                            .scrolled
+                            .is_some_and(|start| (901..1050).contains(&now.saturating_sub(start))))
+    }
+
+    /// Fixed holds do not need a redraw every refresh. Use one wake for the
+    /// next transition. Active fades and motion use animation frames instead.
+    pub fn next_wake(&self, now: u64) -> Option<u64> {
+        let pill = self
+            .scrolled
+            .filter(|_| !self.scrubbing())
+            .map(|start| start + 901);
+        let pulse = self
+            .beacon
+            .filter(|_| self.beacon_started && self.reduced)
+            .map(|mark| mark.started_at_ms + 250);
+        [Some(self.zoom_until), pill, pulse]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now)
+            .min()
+    }
+
+    pub fn replace(
+        &mut self,
+        layout: LayoutIndex,
+        source: Option<PagePosition>,
+        nearest: Option<u32>,
+    ) {
+        let anchor = self.center_anchor();
+        self.layout = layout;
+        self.view = if let Some(anchor) = anchor {
+            self.layout.restore(self.view, anchor, source, nearest)
+        } else {
+            self.view.scroll_y = 0.;
+            self.view.scroll_x = (self.layout.extent(self.view).0 - self.view.width).max(0.) / 2.;
+            self.layout.clamp(self.view)
+        };
+        self.motion = None;
+        self.beacon = None;
+        self.automatic = false;
+        self.focus = None;
+        self.invalidate();
+    }
+}

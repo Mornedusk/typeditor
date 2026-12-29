@@ -1,0 +1,600 @@
+use super::*;
+use crate::contracts::{BgraBuffer, RasterKey, RenderDemand, TileRect};
+use std::time::Duration;
+use typeditor_core::contracts::{OutlineEntry, OutlineKind, PageIndex, PageMeta, PagedDocument};
+use typst_layout::Page;
+use typst_library::{
+    foundations::{Content, Smart},
+    layout::{Abs, Frame, Size},
+    visualize::Color,
+};
+
+fn nav(count: usize) -> Navigation {
+    let pages = PageIndex::new(vec![
+        PageMeta {
+            width_pt: 595.,
+            height_pt: 842.,
+            structural_hash: 0
+        };
+        count
+    ])
+    .unwrap();
+    let mut nav = Navigation::default();
+    nav.resize(920., 700., 1.);
+    nav.replace(LayoutIndex::new(Arc::new(pages)), None, None);
+    nav
+}
+
+fn position(page_1based: u32) -> PagePosition {
+    PagePosition {
+        page_1based,
+        x_pt: 150.,
+        y_pt: 210.,
+    }
+}
+
+#[test]
+fn spread_breakpoint_uses_canvas_and_preserves_right_page_focus() {
+    let mut nav = nav(3000);
+    nav.mode = PreviewViewMode::TwoPageSpread;
+    nav.resize(863., 700., 1.);
+    assert_eq!(nav.view.mode, PreviewViewMode::SingleContinuous);
+    nav.resize(864., 700., 1.);
+    assert_eq!(nav.view.mode, PreviewViewMode::TwoPageSpread);
+    nav.jump(position(1428), None, 0);
+    assert_eq!(nav.current(), Some(1428));
+    let a = nav.layout.rect(1426, nav.view).unwrap();
+    let b = nav.layout.rect(1427, nav.view).unwrap();
+    assert!((b.x - a.x - a.width - 16.).abs() < 1e-6);
+    assert!(nav.layout.hit_test(nav.view, b.x - 8., 100.).is_none());
+    nav.resize(800., 700., 1.);
+    assert_eq!(nav.current(), Some(1428));
+}
+
+#[test]
+fn same_point_survives_zoom_and_dpi_change_near_tail() {
+    let mut nav = nav(3000);
+    nav.jump(position(2999), None, 0);
+    let before = nav.layout.hit_test(nav.view, 400., 270.).unwrap();
+    nav.zoom(4., 400., 270., 10);
+    assert_eq!(nav.zoom_until, 90);
+    nav.resize(920., 700., 2.);
+    let after = nav.layout.hit_test(nav.view, 400., 270.).unwrap();
+    assert_eq!(before.page_1based, after.page_1based);
+    assert!((before.x_pt - after.x_pt).abs() < 1e-7);
+    assert!((before.y_pt - after.y_pt).abs() < 1e-7);
+}
+
+#[test]
+fn scrub_freezes_geometry_and_requests_only_landing() {
+    let mut nav = nav(3000);
+    assert_eq!(nav.thumb().unwrap().height, 28.);
+    nav.begin_scrub(2., 0);
+    assert!(nav.scrubbing());
+    assert!(!nav.resize(1000., 400., 2.));
+    nav.drag(350., 40);
+    assert_eq!(nav.target, None);
+    assert_eq!(nav.sync, SyncLockState::PausedByScroll);
+    nav.drag(3000., 80);
+    assert_eq!(nav.current(), Some(3000));
+    nav.release();
+    assert_eq!(nav.target, Some(3000));
+    assert_eq!(nav.velocity, 0.);
+    assert_eq!(nav.pill_alpha(980), 1.);
+    assert_eq!(nav.pill_alpha(1130), 0.);
+}
+
+#[test]
+fn programmatic_jump_never_pauses_and_manual_scroll_cancels_motion() {
+    let mut nav = nav(12);
+    nav.jump(position(1), None, 100);
+    let start = nav.view;
+    nav.tick(180);
+    assert!(nav.view.scroll_y > start.scroll_y);
+    assert_eq!(nav.sync, SyncLockState::Following);
+    nav.scroll(0., 10., 190);
+    let manual = nav.view;
+    nav.tick(500);
+    assert_eq!(nav.view, manual);
+    assert_eq!(nav.sync, SyncLockState::PausedByScroll);
+    nav.sync = SyncLockState::ClickOnly;
+    nav.scroll(0., -10., 600);
+    assert_eq!(nav.sync, SyncLockState::ClickOnly);
+}
+
+#[test]
+fn beacon_inside_band_stays_put_and_expires_at_700ms() {
+    let mut nav = nav(2);
+    let b = BeaconTarget {
+        page_1based: 1,
+        x_pt: 100.,
+        y_pt: 250.,
+        width_pt: 9.,
+        height_pt: 12.,
+        started_at_ms: 40,
+    };
+    let initial = nav.view;
+    nav.show_beacon(b, 40);
+    assert!(nav.begin_beacon(40));
+    nav.tick(390);
+    assert_eq!(nav.view, initial);
+    assert_eq!(nav.beacon_alpha(390), 0.5);
+    nav.tick(740);
+    assert!(nav.beacon.is_none());
+    nav.show_beacon(
+        BeaconTarget {
+            page_1based: 2,
+            started_at_ms: 800,
+            ..b
+        },
+        800,
+    );
+    assert_eq!(nav.current(), Some(2));
+}
+
+fn published(id: BuildId) -> Publications {
+    Publications {
+        wanted: Some(id),
+        success: Some(id),
+        ..Default::default()
+    }
+}
+
+fn mark(page_1based: u32) -> BeaconTarget {
+    BeaconTarget {
+        page_1based,
+        x_pt: 150.,
+        y_pt: 210.,
+        width_pt: 6.,
+        height_pt: 12.,
+        started_at_ms: 1,
+    }
+}
+
+#[test]
+fn settled_follow_has_no_second_debounce_and_rejects_late_queries() {
+    let id = BuildId::new(1, 42);
+    let mut nav = nav(10);
+    let builds = published(id);
+    nav.follow(id, Some(mark(9)), &builds, Some(id), 120);
+    assert_eq!(nav.current(), Some(9));
+    assert_eq!(nav.beacon.unwrap().started_at_ms, 120);
+    nav.follow(BuildId::new(1, 41), Some(mark(2)), &builds, Some(id), 121);
+    assert_eq!(nav.current(), Some(9));
+    nav.set_sync(SyncLockState::PausedByScroll);
+    nav.follow(id, Some(mark(2)), &builds, Some(id), 122);
+    assert_eq!(nav.current(), Some(9));
+    assert!(nav.beacon.is_none());
+}
+
+#[test]
+fn selection_pause_scroll_and_replacement_revoke_deferred_follows() {
+    let id = BuildId::new(1, 42);
+    let builds = published(id);
+    let old = Some(BuildId::new(1, 41));
+    for cancel in [0, 1, 2, 3] {
+        let mut nav = nav(10);
+        nav.follow(id, Some(mark(9)), &builds, old, 120);
+        match cancel {
+            0 => nav.follow(id, None, &builds, old, 121),
+            1 => nav.set_sync(SyncLockState::ClickOnly),
+            2 => nav.scroll(0., 10., 121),
+            _ => nav.cancel_navigation(),
+        }
+        nav.set_sync(SyncLockState::Following);
+        nav.apply_pending(&builds, Some(id), 800);
+        assert_eq!(nav.current(), Some(1));
+        assert!(nav.beacon.is_none());
+    }
+}
+
+#[test]
+fn deferred_jump_and_beacon_cannot_outlive_build_or_manual_scroll() {
+    let id = BuildId::new(4, 10);
+    let fresh = BuildId::new(4, 11);
+    for action in [
+        Destination::Jump(position(9)),
+        Destination::Beacon(mark(9)),
+        Destination::Follow(mark(9)),
+    ] {
+        for (wanted, success, scroll) in [(fresh, id, false), (fresh, fresh, false), (id, id, true)]
+        {
+            let mut nav = nav(10);
+            let mut builds = published(id);
+            nav.request(action, &builds, None, 120);
+            builds.wanted = Some(wanted);
+            builds.success = Some(success);
+            if scroll {
+                nav.scroll(0., 10., 122);
+                nav.set_sync(SyncLockState::Following);
+            }
+            nav.apply_pending(&builds, Some(success), 800);
+            assert_eq!(nav.current(), Some(1));
+            assert_eq!(nav.target, None);
+            assert!(nav.beacon.is_none());
+        }
+    }
+}
+
+#[test]
+fn click_only_keeps_explicit_beacon_and_fade_waits_for_visible_raster() {
+    let id = BuildId::new(1, 42);
+    let builds = published(id);
+    let mut nav = nav(10);
+    nav.set_sync(SyncLockState::ClickOnly);
+    nav.request(Destination::Beacon(mark(9)), &builds, None, 100);
+    nav.follow(id, Some(mark(2)), &builds, None, 120);
+    nav.follow(id, None, &builds, None, 130);
+    nav.resize(0., 0., 1.);
+    nav.apply_pending(&builds, Some(id), 900);
+    assert!(nav.beacon.is_none());
+    nav.resize(920., 700., 1.);
+    nav.apply_pending(&builds, Some(id), 1600);
+    assert_eq!(nav.current(), Some(9));
+    assert_eq!(nav.beacon.unwrap().started_at_ms, 1600);
+    nav.tick(3000);
+    assert!(nav.begin_beacon(3000));
+    assert!(!nav.begin_beacon(3350));
+    assert_eq!(nav.beacon_alpha(3350), 0.5);
+    nav.tick(3700);
+    assert!(nav.beacon.is_none());
+}
+
+#[test]
+fn focused_right_page_preserves_vertical_offset_from_gutter_across_modes() {
+    for right_height in [842., 280.] {
+        let mut nav = nav(10);
+        let mut pages = vec![
+            PageMeta {
+                width_pt: 595.,
+                height_pt: 842.,
+                structural_hash: 0
+            };
+            10
+        ];
+        pages[5].height_pt = right_height;
+        nav.mode = PreviewViewMode::TwoPageSpread;
+        nav.resize(920., 700., 1.);
+        nav.replace(
+            LayoutIndex::new(Arc::new(PageIndex::new(pages).unwrap())),
+            None,
+            None,
+        );
+        nav.focus = Some(6);
+        // Center the pair horizontally after switching from the single page
+        // view, which would otherwise keep the original left page centered.
+        nav.view.scroll_x = (nav.layout.extent(nav.view).0 - nav.view.width) / 2.;
+        let sheet = nav.layout.rect(5, nav.view).unwrap();
+        nav.view.scroll_y += sheet.y + 80.;
+        let before = nav.layout.rect(5, nav.view).unwrap();
+        assert!((before.x - 468.).abs() < 1e-6);
+        assert!(nav.layout.hit_test(nav.view, 460., 350.).is_none());
+        assert_eq!(nav.center_anchor().unwrap().page_1based, 6);
+        nav.mode = PreviewViewMode::SingleContinuous;
+        nav.resize(920., 700., 1.);
+        let after = nav.layout.rect(5, nav.view).unwrap();
+        assert!((after.y - before.y).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn static_holds_request_one_deadline_instead_of_continuous_frames() {
+    let mut nav = nav(3);
+    nav.scroll(0., 50., 10);
+    assert!(!nav.tick(11));
+    assert_eq!(nav.next_wake(11), Some(911));
+    nav.zoom(2., 400., 300., 12);
+    assert!(!nav.tick(13));
+    assert_eq!(nav.next_wake(13), Some(92));
+    assert_eq!(nav.next_wake(92), Some(911));
+    assert!(nav.tick(911));
+    assert!(!nav.tick(1060));
+    assert_eq!(nav.next_wake(1060), None);
+    nav.reduced = true;
+    nav.show_beacon(mark(2), 1100);
+    assert!(nav.begin_beacon(1120));
+    assert!(!nav.tick(1121));
+    assert_eq!(nav.next_wake(1121), Some(1370));
+    assert!(!nav.tick(1370));
+    assert!(nav.beacon.is_none());
+}
+
+#[test]
+fn chapter_table_handles_unsorted_headings_labels_and_duplicate_pages() {
+    let file_id = typst::syntax::Source::detached("").id();
+    let entry = |kind, page| OutlineEntry {
+        id: 0,
+        level: 1,
+        title: String::new(),
+        page,
+        file_id,
+        byte_offset: 0,
+        kind,
+    };
+    let entries = [
+        entry(OutlineKind::Heading, Some(30)),
+        entry(OutlineKind::Label, Some(25)),
+        entry(OutlineKind::Heading, None),
+        entry(OutlineKind::Heading, Some(20)),
+        entry(OutlineKind::Heading, Some(20)),
+    ];
+    let table = navigation::Chapters::new(&entries);
+    assert_eq!(table.lookup(19), None);
+    assert_eq!(table.lookup(20), Some(3));
+    assert_eq!(table.lookup(29), Some(3));
+    assert_eq!(table.lookup(3000), Some(0));
+}
+
+#[test]
+fn toolbar_rejects_zero_overflow_non_digits_and_out_of_range() {
+    use toolbar::Field;
+    for bad in ["", "0", "-3", "+2", "2.1", "3001", "4294967296"] {
+        assert_eq!(Field::Page.parse(bad, 3000), None);
+    }
+    assert_eq!(
+        Field::Page.parse("1428", 3000),
+        Some(PreviewCommand::Jump(PagePosition {
+            page_1based: 1428,
+            x_pt: 0.,
+            y_pt: 0.
+        }))
+    );
+    assert_eq!(
+        Field::Zoom.parse("175", 3000),
+        Some(PreviewCommand::Zoom(1.75))
+    );
+    assert_eq!(Field::Zoom.parse("6401", 3000), None);
+}
+
+#[test]
+fn render_image_keeps_allocation_and_gpui_channel_order_including_alpha() {
+    let mut pixels = Vec::new();
+    for a in 0..=255u8 {
+        let mut actual = [a / 3, a / 2, a, a];
+        let mut expected = actual;
+        gpui::swap_rgba_pa_to_bgra(&mut expected);
+        crate::layout::swap_rgba_pa_to_bgra(&mut actual);
+        assert_eq!(actual, expected);
+        pixels.extend(actual);
+    }
+    let ptr = pixels.as_ptr();
+    let image = images::into_image(BgraBuffer::new(256, 1, pixels).unwrap());
+    let bytes = image.as_bytes(0).unwrap();
+    assert_eq!(image.frame_count(), 1);
+    assert_eq!(bytes.as_ptr(), ptr);
+    assert_eq!(&bytes[1020..], &[255, 127, 85, 255]);
+}
+
+#[test]
+fn upload_budget_is_byte_exact_and_resets_per_draw() {
+    let mut images = Images::default();
+    let key = RasterKey {
+        page_digest: [0; 32],
+        dpi_bucket: 0,
+        tile_rect: TileRect {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 512,
+        },
+    };
+    assert_eq!(images::UPLOAD_LIMIT, 2 * 1024 * 1024);
+    for n in 0..2 {
+        assert!(images.charge(RasterKey {
+            page_digest: [n; 32],
+            ..key
+        }));
+    }
+    assert_eq!(images.uploaded, images::UPLOAD_LIMIT);
+    assert!(!images.charge(RasterKey {
+        page_digest: [2; 32],
+        tile_rect: TileRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1
+        },
+        ..key
+    }));
+    assert!(images.deferred);
+    images.begin();
+    assert_eq!(images.uploaded, 0);
+    assert!(images.charge(key));
+}
+
+fn snapshot() -> Arc<PreviewSnapshot> {
+    let page = Page {
+        frame: Frame::hard(Size::new(Abs::pt(40.), Abs::pt(20.))),
+        bleed: Default::default(),
+        fill: Smart::Custom(Some(Color::from_u8(25, 100, 225, 255).into())),
+        numbering: None,
+        supplement: Content::empty(),
+        number: 1,
+    };
+    Arc::new(PreviewSnapshot {
+        id: BuildId::new(4, 1),
+        pages: Arc::new(
+            PageIndex::new([PageMeta {
+                width_pt: 40.,
+                height_pt: 20.,
+                structural_hash: 1,
+            }])
+            .unwrap(),
+        ),
+        doc: Arc::new(PagedDocument::new(
+            [page].into_iter().collect(),
+            Default::default(),
+        )),
+        source_map: Arc::default(),
+        outline: Arc::default(),
+        diagnostics: Arc::default(),
+        compile_ms: 0.,
+        is_incremental: false,
+    })
+}
+
+#[test]
+fn failed_generation_retains_last_success_and_blocks_reverse_mapping() {
+    let s = snapshot();
+    let mut publications = Publications {
+        wanted: Some(s.id),
+        success: Some(s.id),
+        sequence: Some(1),
+        ..Default::default()
+    };
+    let mut next = BuildPublication {
+        sequence: 2,
+        id: BuildId::new(4, 2),
+        outcome: CompileOutcome::Failure,
+        last_success: Some(s.clone()),
+        source_map: Arc::default(),
+        diagnostics: Arc::default(),
+        compile_ms: 0.,
+    };
+    assert!(publications.accepts(&next));
+    publications.apply(&next);
+    assert_eq!(publications.success, Some(s.id));
+    assert!(!publications.current(s.id));
+    assert!(!publications.accepts(&next));
+    next.sequence = 3;
+    next.id = BuildId::new(5, 1);
+    assert!(!publications.accepts(&next));
+    next.id = s.id;
+    next.outcome = CompileOutcome::Success;
+    assert!(!publications.accepts(&next));
+}
+
+#[test]
+fn real_layout_release_defers_accounting_until_after_last_draw() {
+    let mut engine = RenderEngine::new(192).unwrap();
+    let s = snapshot();
+    let layout = LayoutIndex::new(s.pages.clone());
+    let view = Viewport {
+        zoom: 0.75,
+        width: 500.,
+        height: 500.,
+        ..Default::default()
+    };
+    engine.publish(Some(s.clone()));
+    engine.demand(
+        RenderDemand {
+            build_id: s.id,
+            view_epoch: ViewEpoch(1),
+            visible: layout.visible_pages(view, 0),
+            target_page: Some(1),
+            bucket: 0,
+            velocity: 0.,
+            paper: PaperColorMode::Standard,
+        },
+        &[],
+    );
+    let mut images = Images::default();
+    let start = Instant::now();
+    let key = loop {
+        engine.pump();
+        images.promote(&mut engine, s.id, ViewEpoch(1));
+        if let Some(hit) = engine.lookup(1, 0, false) {
+            break hit.key;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    };
+    assert!(engine.pin(key));
+    let used = engine.stats().used();
+    assert!(used > 0);
+    engine.publish(None);
+    assert_eq!(engine.stats().retiring, used);
+    let mut releases = 0;
+    images.drain(&mut engine, 32, |img| {
+        assert_eq!(img.as_bytes(0).unwrap()[..4], [225, 100, 25, 255]);
+        releases += 1;
+    });
+    assert_eq!(releases, 1);
+    assert_eq!(images.retiring, vec![key]);
+    assert_eq!(engine.stats().used(), used);
+    engine.ack_retired(key);
+    assert_eq!(engine.stats().used(), 0);
+}
+
+#[test]
+fn latest_click_has_to_match_every_generation_and_the_visible_frame() {
+    let build = BuildId::new(7, 42);
+    let old = BuildId::new(7, 41);
+    let state = Publications {
+        wanted: Some(build),
+        success: Some(build),
+        ..Default::default()
+    };
+    let query = ClickQuery {
+        build_id: build,
+        view_epoch: ViewEpoch(2),
+        query_id: 3,
+        position: position(42),
+    };
+    assert!(state.accepts_click(&query, 3, ViewEpoch(2), Some(build)));
+    assert!(!state.accepts_click(&query, 4, ViewEpoch(2), Some(build)));
+    assert!(!state.accepts_click(&query, 3, ViewEpoch(3), Some(build)));
+    assert!(!state.accepts_click(&query, 3, ViewEpoch(2), Some(old)));
+    assert!(!state.accepts_click(
+        &ClickQuery {
+            build_id: old,
+            ..query
+        },
+        3,
+        ViewEpoch(2),
+        Some(old)
+    ));
+    let mut images = Images::default();
+    let key = RasterKey {
+        page_digest: [3; 32],
+        dpi_bucket: 0,
+        tile_rect: TileRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        },
+    };
+    images.shown.insert(
+        42,
+        images::Drawn {
+            id: old,
+            key,
+            low: false,
+        },
+    );
+    assert!(!images.matches(42, build));
+    assert!(images.matches(42, old));
+    images.clear_frame();
+    assert!(!images.matches(42, old));
+}
+
+#[test]
+fn thumbnail_rail_requests_at_most_one_screen_on_each_side() {
+    let mut strip = thumbnails::Strip::default();
+    assert!(strip.rows(3000, 730., true).is_empty());
+    strip.open = true;
+    strip.track(Some(1428), 3000, 730.);
+    assert_eq!(strip.rows(3000, 730., false).len(), 5);
+    assert_eq!(strip.rows(3000, 730., true).len(), 15);
+    assert_eq!(strip.hit(365., 3000), Some(1428));
+    strip.scroll(f64::MAX, 3000, 730.);
+    assert_eq!(strip.hit(729., 3000), Some(3000));
+    strip.track(Some(1), 1, 730.);
+    assert_eq!(strip.rows(1, 730., true), 0..1);
+    assert_eq!(strip.hit(200., 1), None);
+}
+
+#[test]
+fn reduced_motion_jumps_immediately_and_velocity_settles_without_changing_epoch() {
+    let mut nav = nav(5);
+    nav.reduced = true;
+    nav.jump(position(1), None, 0);
+    assert!(nav.view.scroll_y > 0.);
+    nav.scroll(0., 50., 20);
+    let epoch = nav.epoch;
+    nav.tick(125);
+    assert_eq!(nav.epoch, epoch);
+    assert_eq!(nav.velocity, 0.);
+    assert_eq!(nav.pill_alpha(921), 0.);
+}

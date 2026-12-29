@@ -112,6 +112,7 @@ pub type SourceMap = HashMap<FileId, SourceVersion>;
 pub enum OutlineKind {
     Heading,
     Figure,
+    Table,
     Equation,
     Label,
 }

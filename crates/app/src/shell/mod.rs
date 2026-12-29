@@ -1,0 +1,352 @@
+//! The native shell. A project owns a single VFS and compiler. Tabs retain
+//! their EditorView, while the canvas survives every layout change.
+mod assets;
+mod chrome;
+mod dialogs;
+mod drawer;
+mod export;
+mod navigation;
+mod project;
+mod replay;
+mod session;
+mod settings;
+#[cfg(test)]
+mod tests;
+
+use dialogs::{Modal, Palette};
+use drawer::Drawer;
+use export::Export;
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Root, RopeExt, TitleBar,
+    input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
+use project::{Opened, Overlay, Project, Start};
+pub use replay::WindowReplay;
+use settings::Settings;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use typeditor_core::{
+    compiler::{Compiler, Pressure},
+    contracts::*,
+    vfs::Vfs,
+};
+use typeditor_editor::{
+    contracts::{EditorEvent, SyntaxMode},
+    view::{CursorSettled, EditorDocument, EditorView, SaveReady},
+};
+use typeditor_export::contracts::{
+    ExportFormat, ExportJobRequest, ExportOutcome, ExportProgress, ExportVersion, PdfStandard,
+};
+use typeditor_preview::contracts::{PaperColorMode, PreviewCommand, PreviewViewMode};
+#[cfg(feature = "desktop")]
+use typeditor_preview::{
+    canvas::{CanvasEvent, ExportPreset, PreviewCanvas},
+    contracts::PreviewController,
+    layout::RenderEngine,
+};
+use typeditor_sidebar::{
+    contracts::SidebarTab,
+    panels::{ImportEdit, InsertionMode, Sidebar, SidebarEvent, plan_import},
+};
+use typeditor_theme::tokens::{
+    BUTTON_RADIUS, DIALOG_RADIUS, POPOVER_RADIUS, ROW_INSET, ROW_RADIUS, SEGMENT_TRACK_PADDING,
+    SEGMENT_TRACK_RADIUS,
+};
+use typeditor_theme::{
+    contracts::{
+        I18nBundle, Locale, TextKey as K, ThemeMode, ThemeProvider, Translator, UiColorTokens,
+    },
+    tokens::{METRICS, PILL, Theme},
+};
+
+type Cx<'a> = Context<'a, Workbench>;
+type Editor = Entity<EditorView>;
+
+pub fn run(path: Option<PathBuf>) {
+    run_with_replay(path, |_| {})
+}
+
+/// Deliver a connected driver once the native workbench has been created.
+/// Consumers can move it to a harness thread and await a real build sample.
+pub fn run_with_replay(path: Option<PathBuf>, ready: impl FnOnce(WindowReplay) + 'static) {
+    let _ = tracing_subscriber::fmt().try_init();
+    let settings = Settings::load();
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(settings.reduce);
+            let theme = settings.theme();
+            let bundle = settings.bundle();
+            typeditor_theme::sync_gpui_theme!(cx, &theme, &bundle);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit()
+                }
+            })
+            .detach();
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1340.), px(856.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(510.), px(400.))),
+                ..TitleBar::window_options()
+            };
+            let task = cx.open_window(options, move |window, cx| {
+                window.set_window_title(bundle.text(K::AppName));
+                let shell = cx.new(|cx| Workbench::new(settings, bundle, window, cx));
+                ready(shell.read(cx).replay.driver());
+                let weak = shell.downgrade();
+                window.on_window_should_close(cx, move |w, cx| {
+                    weak.update(cx, |s, cx| s.can_close(w, cx)).unwrap_or(true)
+                });
+                shell.update(cx, |s, cx| {
+                    window.focus(&s.focus, cx);
+                    if let Some(path) = path {
+                        s.open(path, window, cx)
+                    }
+                });
+                cx.new(|cx| Root::new(shell, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(e) = task.await {
+                    tracing::error!("{e}");
+                    cx.update(|cx| cx.quit())
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+}
+
+struct Tab {
+    id: FileId,
+    path: PathBuf,
+    view: Editor,
+    disk: Rope,
+    saved: FileRev,
+    conflict: bool,
+    _subscriptions: Vec<Subscription>,
+}
+impl Tab {
+    fn dirty(&self, cx: &App) -> bool {
+        self.saved != self.view.read(cx).revision()
+    }
+}
+
+pub struct Workbench {
+    focus: FocusHandle,
+    restore: Option<FocusHandle>,
+    settings: Settings,
+    theme: Theme,
+    tr: I18nBundle,
+    sidebar: Entity<Sidebar>,
+    project: Option<Project>,
+    tabs: Vec<Tab>,
+    active: Option<FileId>,
+    layout: LayoutPreset,
+    fraction: f32,
+    temporary: bool,
+    fit: f32,
+    loading: bool,
+    generation: u64,
+    nav_serial: u64,
+    follow_serial: u64,
+    settled: Option<CursorQuery>,
+    #[cfg(feature = "desktop")]
+    canvas: Option<Entity<PreviewCanvas>>,
+    drawer: Drawer,
+    hud: bool,
+    modal: Option<Modal>,
+    input: Entity<InputState>,
+    export_input: Entity<InputState>,
+    palette: Palette,
+    export: Export,
+    notice: Option<(K, String)>,
+    started: Instant,
+    sampled: Instant,
+    scan_at: Instant,
+    perf: PerfSnapshot,
+    pressure: Pressure,
+    replay: replay::Port,
+    _subscriptions: Vec<Subscription>,
+}
+impl Workbench {
+    fn new(settings: Settings, tr: I18nBundle, w: &mut Window, cx: &mut Cx) -> Self {
+        let theme = settings.theme();
+        let focus = cx.focus_handle();
+        let sidebar = cx.new(|cx| Sidebar::new(&theme, tr.clone(), w, cx));
+        sidebar.update(cx, |v, cx| {
+            v.update_model(cx, |m| m.set_pinned(settings.pinned))
+        });
+        if settings.packages().cache != typeditor_sidebar::panels::PackagePaths::default().cache {
+            sidebar.update(cx, |side, cx| {
+                side.reload_packages(settings.packages(), false, cx)
+            })
+        }
+        let input = cx.new(|cx| InputState::new(w, cx));
+        let export_input = cx.new(|cx| InputState::new(w, cx));
+        let weak = cx.weak_entity();
+        let subscriptions = vec![
+            cx.intercept_keystrokes(move |event, w, cx| {
+                let _ = weak.update(cx, |s, cx| s.shortcut(event, w, cx));
+            }),
+            cx.subscribe_in(
+                &sidebar,
+                w,
+                |s, _, event: &SidebarEvent, w, cx| match event {
+                    SidebarEvent::Intent(intent) => s.intent(intent.clone(), w, cx),
+                    SidebarEvent::FocusEditor => s.focus_editor(w, cx),
+                    SidebarEvent::LayoutChanged => cx.notify(),
+                },
+            ),
+            cx.subscribe(&export_input, |s, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && !s.export.busy() {
+                    s.export.invalidate();
+                    cx.notify()
+                }
+            }),
+            cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| match event {
+                InputEvent::Change => {
+                    if matches!(s.modal, Some(Modal::Palette)) {
+                        s.search(w, cx)
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if !s.input.read(cx).is_composing() => {
+                    s.confirm(w, cx)
+                }
+                _ => {}
+            }),
+        ];
+        let started = Instant::now();
+        cx.spawn_in(w, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                if this.update_in(cx, |s, w, cx| s.tick(w, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            focus,
+            restore: None,
+            settings,
+            theme,
+            tr,
+            sidebar,
+            project: None,
+            tabs: vec![],
+            active: None,
+            layout: LayoutPreset::Split,
+            fraction: METRICS.editor_fraction,
+            temporary: false,
+            fit: -1.,
+            loading: false,
+            generation: 0,
+            nav_serial: 0,
+            follow_serial: 0,
+            settled: None,
+            #[cfg(feature = "desktop")]
+            canvas: None,
+            drawer: Drawer::default(),
+            hud: false,
+            modal: None,
+            input,
+            export_input,
+            palette: Palette::default(),
+            export: Export::default(),
+            notice: None,
+            started,
+            sampled: started,
+            scan_at: started,
+            perf: PerfSnapshot::default(),
+            pressure: Pressure::Normal,
+            replay: replay::Port::new(started),
+            _subscriptions: subscriptions,
+        }
+    }
+    fn t(&self, k: K) -> String {
+        self.tr.text(k).to_owned()
+    }
+    fn ui(&self) -> UiColorTokens {
+        *self.theme.ui()
+    }
+    fn active(&self) -> Option<&Tab> {
+        self.tabs.iter().find(|t| Some(t.id) == self.active)
+    }
+    fn editor(&self) -> Option<Editor> {
+        self.active().map(|t| t.view.clone())
+    }
+    fn focus_editor(&self, w: &mut Window, cx: &mut Cx) {
+        if let Some(view) = self.editor() {
+            w.focus(&view.focus_handle(cx), cx)
+        } else {
+            w.focus(&self.focus, cx)
+        }
+    }
+    fn notify_error(&mut self, key: K, detail: impl ToString, cx: &mut Cx) {
+        tracing::warn!(?key,detail=%detail.to_string());
+        self.notice = Some((key, String::new()));
+        cx.notify();
+    }
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+    fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.replay_step(w, cx);
+        self.poll_project(w, cx);
+        self.poll_export(w, cx);
+        if self.sampled.elapsed() >= Duration::from_millis(250) {
+            self.sampled = Instant::now();
+            self.sample(cx);
+        }
+    }
+}
+
+/// Keep file I/O and indexing out of event handlers, including dialogs and
+/// preflight. The callback never runs after its owning window disappears.
+fn work<T: Send + 'static>(
+    w: &Window,
+    cx: &mut Cx,
+    job: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&mut Workbench, T, &mut Window, &mut Cx) + 'static,
+) {
+    let task = cx.background_spawn(async move { job() });
+    cx.spawn_in(w, async move |view, cx| {
+        let value = task.await;
+        let _ = view.update_in(cx, |s, w, cx| done(s, value, w, cx));
+    })
+    .detach()
+}
+
+fn retire<T: Send + 'static>(old: T, cx: &mut Cx) {
+    cx.background_spawn(async move { drop(old) }).detach()
+}
+
+fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+fn col() -> Div {
+    div().flex().flex_col().min_h_0().min_w_0()
+}
+fn spacer() -> Div {
+    div().flex_1()
+}

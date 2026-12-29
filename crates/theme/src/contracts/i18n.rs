@@ -71,6 +71,14 @@ catalog! {
     Paste => "粘贴",
     SelectAll => "全选",
     Settings => "设置",
+    Language => "界面语言",
+    LanguageZhCn => "简体中文",
+    LanguageEnUs => "English",
+    Appearance => "外观主题",
+    EditorFont => "编辑器字体",
+    FontSize => "字号",
+    Shortcuts => "常用快捷键",
+    PreviewPerformance => "预览与性能",
     ThemeDark => "深色",
     ThemeLight => "浅色",
     SwitchTheme => "切换主题",
@@ -85,6 +93,10 @@ catalog! {
     NoResults => "没有匹配结果",
     ShowMore => "加载更多",
     ToggleSidebar => "收起或展开侧栏",
+    PinSidebar => "固定",
+    UnpinSidebar => "取消固定",
+    SidebarModeFloating => "浮动侧栏",
+    SidebarModePinned => "固定侧栏",
     SidebarFiles => "文件",
     SidebarOutline => "大纲",
     SidebarPackages => "宏包",
@@ -102,6 +114,11 @@ catalog! {
     CollapseAll => "全部折叠",
     ExpandAll => "全部展开",
     CollapseToLevel => "折叠至第 {level} 级标题",
+    OutlineHeadings => "标题",
+    OutlineFigures => "图",
+    OutlineTables => "表",
+    OutlineEquations => "公式",
+    OutlineLabels => "标签",
     Heading => "标题",
     Figure => "图表",
     Equation => "公式",
@@ -152,6 +169,7 @@ catalog! {
     TwoPageSpread => "双页并排",
     Thumbnails => "缩略图",
     SyncLock => "同步锁",
+    SyncLockDefault => "同步锁默认模式",
     FollowCursor => "跟随光标",
     ResumeFollowing => "恢复跟随",
     ClickOnly => "仅点击跳转",
@@ -201,7 +219,7 @@ catalog! {
     IncrementalCompile => "增量编译",
     RasterMs => "第 {page} 页光栅化耗时 {ms} 毫秒",
     PreviewCache => "预览缓存",
-    CacheBudget => "缓存预算",
+    CacheBudget => "预览缓存预算",
     TextureMemory => "纹理内存",
     GpuMemory => "显存逻辑占用",
     GpuBudget => "显存预算",
@@ -380,6 +398,44 @@ mod tests {
         }
         assert_eq!(bundle.fmt_errors(2), "2 个错误");
         assert_eq!(bundle.fmt_compile_ms(18.), "编译耗时 18 毫秒");
+    }
+
+    #[test]
+    fn outline_filters_distinguish_figures_and_tables() {
+        let bundle = I18nBundle::default();
+        for (key, expected) in [
+            (TextKey::OutlineHeadings, "标题"),
+            (TextKey::OutlineFigures, "图"),
+            (TextKey::OutlineTables, "表"),
+            (TextKey::OutlineEquations, "公式"),
+            (TextKey::OutlineLabels, "标签"),
+        ] {
+            assert_eq!(bundle.text(key), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn settings_and_sidebar_labels_match_zh_cn() {
+        let bundle = I18nBundle::default();
+        for (key, expected) in [
+            (TextKey::Settings, "设置"),
+            (TextKey::Language, "界面语言"),
+            (TextKey::LanguageZhCn, "简体中文"),
+            (TextKey::LanguageEnUs, "English"),
+            (TextKey::Appearance, "外观主题"),
+            (TextKey::EditorFont, "编辑器字体"),
+            (TextKey::FontSize, "字号"),
+            (TextKey::Shortcuts, "常用快捷键"),
+            (TextKey::PreviewPerformance, "预览与性能"),
+            (TextKey::PinSidebar, "固定"),
+            (TextKey::UnpinSidebar, "取消固定"),
+            (TextKey::SidebarModeFloating, "浮动侧栏"),
+            (TextKey::SidebarModePinned, "固定侧栏"),
+            (TextKey::CacheBudget, "预览缓存预算"),
+            (TextKey::SyncLockDefault, "同步锁默认模式"),
+        ] {
+            assert_eq!(bundle.text(key), expected, "{key:?}");
+        }
     }
 
     #[test]

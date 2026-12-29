@@ -1,0 +1,224 @@
+use super::*;
+use typeditor_sidebar::panels::PackagePaths;
+
+impl AppSettings {
+    pub fn configure_compiler(&self, compiler: &Compiler) {
+        compiler.set_debounce(self.debounce_ms.map(Duration::from_millis));
+    }
+    pub fn open_vfs(
+        &self,
+        mut config: ProjectConfig,
+    ) -> Result<Vfs, typeditor_core::vfs::VfsError> {
+        config.font_paths.clone_from(&self.font_paths);
+        config
+            .package_cache_path
+            .clone_from(&self.package_cache_path);
+        Vfs::with_system_fonts(config, self.scan_system_fonts)
+    }
+    pub fn should_compile(&self, trigger: BuildTrigger) -> bool {
+        match trigger {
+            BuildTrigger::Refresh => true,
+            BuildTrigger::Initial => self.compile_mode != CompileMode::Manual,
+            BuildTrigger::Edit | BuildTrigger::ExternalChange => {
+                self.compile_mode == CompileMode::Live
+            }
+        }
+    }
+    #[cfg(feature = "desktop")]
+    pub fn configure_canvas(&self, canvas: &mut PreviewCanvas) {
+        canvas.set_worker_count(self.render_workers);
+        canvas.command(self.zoom());
+    }
+    pub fn packages(&self) -> PackagePaths {
+        let mut paths = PackagePaths::default();
+        if self.package_cache_path.is_some() {
+            paths.cache.clone_from(&self.package_cache_path)
+        }
+        paths
+    }
+}
+
+impl Workbench {
+    pub(in crate::shell) fn compile_now(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(p) = &self.project {
+            self.expect(p.vfs.build_id(), BuildTrigger::Refresh, w, cx)
+        }
+    }
+    pub(in crate::shell) fn compile_after_save(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.settings.compile_mode == CompileMode::OnSave {
+            self.compile_now(w, cx)
+        }
+    }
+    pub(in crate::shell) fn style_editor(
+        &self,
+        v: &mut EditorView,
+        w: &mut Window,
+        cx: &mut Context<EditorView>,
+    ) {
+        v.set_theme(&self.settings.editor_theme(), cx);
+        v.set_font(Some(self.settings.primary_font.clone().into()), cx);
+        v.set_typography(
+            self.settings.fallback_fonts.clone(),
+            self.settings.ligatures,
+            self.settings.tab_width,
+            w,
+            cx,
+        );
+        v.set_soft_wrap(self.settings.soft_wrap, w, cx);
+        v.set_translator(Arc::new(self.tr.clone()), cx);
+        v.set_format_on_save(self.settings.format, cx);
+        v.set_reduce_motion(self.settings.reduce)
+    }
+    pub(in crate::shell) fn apply_settings(&mut self, w: &mut Window, cx: &mut Cx) {
+        cx.set_reduce_motion(self.settings.reduce);
+        self.theme = self.settings.theme();
+        self.tr = self.settings.bundle();
+        typeditor_theme::sync_gpui_theme!(cx, &self.theme, &self.tr);
+        self.sidebar
+            .update(cx, |v, cx| v.set_style(&self.theme, self.tr.clone(), w, cx));
+        for t in &self.tabs {
+            t.view.update(cx, |v, cx| self.style_editor(v, w, cx))
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, |v, cx| {
+                v.set_appearance(&self.theme, Arc::new(self.tr.clone()), self.settings.reduce);
+                let budget = if self.pressure == Pressure::Normal {
+                    self.settings.budget
+                } else {
+                    192
+                };
+                if v.stats().budget != budget << 20 {
+                    v.set_budget(budget)
+                }
+                if v.paper() != self.settings.paper() {
+                    v.command(PreviewCommand::SetPaper(self.settings.paper()))
+                }
+                cx.notify()
+            })
+        }
+        self.settings.persist(cx);
+        cx.notify()
+    }
+
+    /// Compare the affected preferences to avoid restyling every open editor
+    /// on unrelated changes, or resetting manual zoom and scroll positions.
+    pub(super) fn change_settings(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Cx,
+        edit: impl FnOnce(&mut AppSettings),
+    ) {
+        let old = self.settings.clone();
+        let cfg = &mut self.settings;
+        edit(cfg);
+        cfg.normalize();
+        let cache_changed = old.package_cache_path != cfg.package_cache_path;
+        let reload = cache_changed
+            || old.font_paths != cfg.font_paths
+            || old.scan_system_fonts != cfg.scan_system_fonts;
+        if reload && (self.export.busy() || self.loading) {
+            self.settings = old;
+            self.notify_error(
+                if self.loading {
+                    K::Indexing
+                } else {
+                    K::ExportWriting
+                },
+                "",
+                cx,
+            );
+            return;
+        }
+        let update_editor = old.primary_font != cfg.primary_font
+            || old.fallback_fonts != cfg.fallback_fonts
+            || old.font_size_px != cfg.font_size_px
+            || old.line_height != cfg.line_height
+            || old.ligatures != cfg.ligatures
+            || old.soft_wrap != cfg.soft_wrap
+            || old.tab_width != cfg.tab_width;
+        let zoom_changed = old.default_zoom != cfg.default_zoom;
+        let reschedule =
+            old.compile_mode != cfg.compile_mode && cfg.compile_mode == CompileMode::Live;
+        if let Some(project) = &self.project
+            && old.debounce_ms != cfg.debounce_ms
+        {
+            cfg.configure_compiler(&project.compiler);
+        }
+        if old.pinned != cfg.pinned {
+            self.sidebar
+                .update(cx, |s, cx| s.update_model(cx, |m| m.set_pinned(cfg.pinned)));
+        }
+        if cache_changed {
+            self.sidebar
+                .update(cx, |s, cx| s.reload_packages(cfg.packages(), false, cx));
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, |v, cx| {
+                if old.render_workers != cfg.render_workers {
+                    v.set_worker_count(cfg.render_workers)
+                }
+                if old.budget != cfg.budget {
+                    v.set_budget(if self.pressure == Pressure::Normal {
+                        cfg.budget
+                    } else {
+                        192
+                    })
+                }
+                cx.notify()
+            });
+        }
+        if update_editor {
+            for tab in &self.tabs {
+                tab.view.update(cx, |v, cx| self.style_editor(v, w, cx))
+            }
+        }
+        if zoom_changed {
+            self.preview(self.settings.zoom(), cx)
+        }
+        if reload && let Some(p) = &self.project {
+            // Retained reload checks all tab revisions and disk baselines again
+            // after preparing the new font book and project off the UI thread.
+            self.load(p.vfs.config().clone(), true, w, cx);
+        } else if reschedule {
+            self.compile_now(w, cx);
+        }
+        self.settings.persist(cx);
+        cx.notify()
+    }
+    pub(in crate::shell) fn import_locale(&mut self, w: &mut Window, cx: &mut Cx) {
+        let title = self.t(K::Language);
+        let mut draft = self.settings.clone();
+        work(
+            w,
+            cx,
+            move || {
+                let path = rfd::FileDialog::new()
+                    .set_title(title)
+                    .add_filter("JSON", &["json"])
+                    .pick_file()?;
+                Some(
+                    fs::read_to_string(path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|json| {
+                            draft.install_locale(json).map_err(|e| e.to_string())?;
+                            Ok(draft)
+                        }),
+                )
+            },
+            |s, result, w, cx| match result {
+                Some(Ok(draft)) if s.settings.locale() == draft.locale() => {
+                    s.settings.json = draft.json;
+                    s.settings.translations = draft.translations;
+                    s.apply_settings(w, cx)
+                }
+                Some(Err(e)) => {
+                    tracing::warn!("{e}");
+                    s.notify_error(K::OpenFailed, "", cx)
+                }
+                _ => {}
+            },
+        )
+    }
+}

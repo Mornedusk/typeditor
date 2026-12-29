@@ -1,0 +1,515 @@
+//! Versioned project inputs for the app and the headless benchmark.
+//!
+//! * On an I/O worker construct `Arc::new(Vfs::new(config)?)` per pinned
+//!   entry/configuration. Keep the guard from [Vfs::watch] while live.
+//!   Pass the same Arc as a [WorldProvider] to the compiler.
+//! * Open with [Vfs::file_id] then [Vfs::source] on a worker. File revisions
+//!   start at zero. The latter returns a revision and source together.
+//! * On commit call [Vfs::apply_edit] with the editor's cheap post-edit Rope
+//!   clone. This updates the persistent root immediately without parsing or
+//!   disk access. Send a compiler request only if the build ID changed.
+//! * Subscribe before sampling [Vfs::build_id]. On each capacity-one hint,
+//!   reread the ID and conflict flags. The watcher, package worker, and
+//!   validation may also advance it. Use [Vfs::save_async] for Ctrl+S.
+//! * Headless callers can drive [Vfs::refresh_paths] or [Vfs::rescan]
+//!   directly. Freeze on the compile worker and validate each attempt,
+//!   including errors, before publishing. Retry a conflict at the returned ID.
+
+mod disk;
+mod resources;
+#[cfg(test)]
+mod tests;
+mod version;
+mod watch;
+mod world;
+
+use crate::contracts::{
+    BuildId, EditError, EditTxn, FileId, FileRev, ProjectConfig, Rope, WorldProvider,
+};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use disk::{DiskRead, Probe, Record};
+use parking_lot::Mutex;
+use resources::Packages;
+use rpds::HashTrieMapSync;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use typst::{
+    Library, LibraryExt,
+    diag::{FileError, FileResult},
+    foundations::{Bytes, Dict, Value},
+    utils::LazyHash,
+};
+use typst_kit::fonts::FontStore;
+use typst_syntax::{Source, package::PackageSpec};
+use version::FileVersion;
+use watch::Events;
+pub use watch::WatchGuard;
+
+#[derive(Debug, thiserror::Error)]
+pub enum VfsError {
+    #[error("invalid or uncontained project path: {0}")]
+    InvalidPath(PathBuf),
+    #[error("open this source on an I/O worker before editing")]
+    NotOpen,
+    #[error("file was changed on disk, reload it or explicitly resolve the conflict")]
+    Conflict,
+    #[error("save queue full or stopped")]
+    SaveUnavailable,
+    #[error(transparent)]
+    Edit(#[from] EditError),
+    #[error(transparent)]
+    File(#[from] FileError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Watch(#[from] notify::Error),
+}
+
+/// One immutable configuration and pinned main per epoch. Clones share state.
+#[derive(Clone)]
+pub struct Vfs(Arc<Inner>);
+
+struct Inner {
+    config: ProjectConfig,
+    scan_system_fonts: bool,
+    main: FileId,
+    library: LazyHash<Library>,
+    packages: Packages,
+    events: Events,
+    saves: Sender<watch::Save>,
+    // Serialize I/O writers, never held by the foreground. Lock order is
+    // io -> state. Parsing and disk/network access do not hold state.
+    io: Mutex<()>,
+    state: Mutex<State>,
+}
+
+type Files = HashTrieMapSync<FileId, Arc<FileVersion>>;
+type Roots = HashTrieMapSync<PackageSpec, FileResult<PathBuf>>;
+type Slot = Arc<OnceLock<Arc<FileVersion>>>;
+
+#[derive(Default)]
+struct Discoveries {
+    slots: Mutex<HashMap<FileId, Slot>>,
+    packages: Mutex<HashMap<PackageSpec, FileResult<PathBuf>>>,
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    files: Files,
+    overlays: HashTrieMapSync<PathBuf, Arc<FileVersion>>,
+    roots: Roots,
+    discoveries: Arc<Discoveries>,
+}
+
+struct State {
+    build: BuildId,
+    snapshot: Snapshot,
+    fonts: Arc<FontStore>,
+    records: HashMap<FileId, Record>,
+    aliases: HashMap<PathBuf, HashSet<FileId>>,
+    // Single pinned entry: membership is the reverse FileId -> entry index.
+    dependencies: HashSet<FileId>,
+    signals: Vec<Sender<()>>,
+}
+
+impl State {
+    fn notify(&mut self) {
+        self.signals.retain(|tx| {
+            !matches!(
+                tx.try_send(()),
+                Err(crossbeam_channel::TrySendError::Disconnected(_))
+            )
+        });
+    }
+
+    fn commit(&mut self, rebuild: bool) -> BuildId {
+        self.snapshot.discoveries = Arc::default();
+        if rebuild {
+            self.build.r#gen += 1;
+            self.notify();
+        }
+        self.build
+    }
+
+    fn record(&mut self, id: FileId, read: DiskRead) {
+        if package(id).is_none() {
+            if let Some(old) = self.records.get(&id) {
+                let key = disk::key(&old.probe.real);
+                if let Some(aliases) = self.aliases.get_mut(&key) {
+                    aliases.remove(&id);
+                    if aliases.is_empty() {
+                        self.aliases.remove(&key);
+                    }
+                }
+            }
+            if !read.probe.real.as_os_str().is_empty() {
+                self.aliases
+                    .entry(disk::key(&read.probe.real))
+                    .or_default()
+                    .insert(id);
+            }
+        }
+        self.records.insert(id, Record::new(read));
+    }
+
+    fn publish_edits(&mut self, changes: Vec<Arc<FileVersion>>, path: PathBuf) -> BuildId {
+        let rebuild = changes.iter().any(|v| self.dependencies.contains(&v.id));
+        for version in changes {
+            if let Some(record) = self.records.get_mut(&version.id) {
+                record.dirty = true;
+            }
+            self.snapshot
+                .overlays
+                .insert_mut(path.clone(), version.clone());
+            self.snapshot.files.insert_mut(version.id, version);
+        }
+        self.commit(rebuild)
+    }
+}
+
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn package(id: FileId) -> Option<&'static PackageSpec> {
+    match id.get().root() {
+        typst_syntax::VirtualRoot::Project => None,
+        typst_syntax::VirtualRoot::Package(spec) => Some(spec),
+    }
+}
+
+impl Vfs {
+    /// Worker-only initialization. A missing main is a tracked failed read,
+    /// allowing creation/restore to recover without reconstructing the VFS.
+    pub fn new(config: ProjectConfig) -> Result<Self, VfsError> {
+        Self::with_system_fonts(config, true)
+    }
+
+    /// Construct on a worker. Custom font paths take precedence and embedded
+    /// fonts remain available even when system scanning is disabled.
+    /// The setting also applies to subsequent [Self::reload_fonts] calls.
+    pub fn with_system_fonts(
+        config: ProjectConfig,
+        scan_system_fonts: bool,
+    ) -> Result<Self, VfsError> {
+        Self::open(
+            config,
+            scan_system_fonts,
+            typst_kit::downloader::SystemDownloader::new(concat!(
+                "typeditor/",
+                env!("CARGO_PKG_VERSION")
+            )),
+        )
+    }
+
+    /// Use a caller-provided transport (e.g. for offline or proxy policy).
+    /// Only the background install worker calls the supplied downloader.
+    pub fn with_downloader(
+        config: ProjectConfig,
+        downloader: impl typst_kit::downloader::Downloader,
+    ) -> Result<Self, VfsError> {
+        Self::open(config, true, downloader)
+    }
+
+    fn open(
+        mut config: ProjectConfig,
+        scan_system_fonts: bool,
+        downloader: impl typst_kit::downloader::Downloader,
+    ) -> Result<Self, VfsError> {
+        if !config.root.is_absolute() || config.main.has_root() {
+            return Err(VfsError::InvalidPath(config.root.join(&config.main)));
+        }
+        config.root = disk::normal(&config.root.canonicalize()?);
+        if !config.root.is_dir() {
+            return Err(VfsError::InvalidPath(config.root));
+        }
+        let main = disk::project_id(&config.root, &config.main)?;
+        for path in config
+            .font_paths
+            .iter_mut()
+            .chain(config.package_path.iter_mut())
+            .chain(config.package_cache_path.iter_mut())
+        {
+            *path = config.root.join(&*path);
+        }
+        let mut inputs = Dict::new();
+        for (name, value) in &config.inputs {
+            inputs.insert(name.as_str().into(), Value::Str(value.as_str().into()));
+        }
+        let library = LazyHash::new(Library::builder().with_inputs(inputs).build());
+        let (packages, rx) = Packages::new(&config, downloader);
+        let (saves, jobs) = bounded(16);
+        let state = State {
+            build: BuildId::new(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed), 0),
+            snapshot: Snapshot {
+                files: Files::new_sync(),
+                overlays: HashTrieMapSync::new_sync(),
+                roots: Roots::new_sync(),
+                discoveries: Arc::default(),
+            },
+            fonts: resources::fonts(&config.font_paths, scan_system_fonts, false),
+            records: HashMap::new(),
+            aliases: HashMap::new(),
+            dependencies: HashSet::from([main]),
+            signals: Vec::new(),
+        };
+        let inner = Arc::new(Inner {
+            config,
+            scan_system_fonts,
+            main,
+            library,
+            packages,
+            saves,
+            events: Events::default(),
+            io: Mutex::new(()),
+            state: Mutex::new(state),
+        });
+        inner.packages.start(Arc::downgrade(&inner), rx)?;
+        watch::start_saves(Arc::downgrade(&inner), jobs)?;
+        let vfs = Self(inner);
+        // Cache missing or non-UTF8 entry errors as a normal file version.
+        let _ = vfs.source(main);
+        Ok(vfs)
+    }
+
+    pub fn build_id(&self) -> BuildId {
+        self.0.state.lock().build
+    }
+    pub fn main(&self) -> FileId {
+        self.0.main
+    }
+    pub fn config(&self) -> &ProjectConfig {
+        &self.0.config
+    }
+
+    pub fn subscribe(&self) -> Receiver<()> {
+        let (tx, rx) = bounded(1);
+        self.0.state.lock().signals.push(tx);
+        rx
+    }
+
+    /// Worker-only. Accepts relative and absolute paths, including missing files.
+    pub fn file_id(&self, path: impl AsRef<Path>) -> Result<FileId, VfsError> {
+        let id = disk::project_id(&self.0.config.root, path.as_ref())?;
+        let version = self.0.current(id);
+        if id.vpath().extension() == Some("typ") {
+            let _ = version.source();
+        }
+        Ok(id)
+    }
+
+    /// Worker-only. Pins both outputs to the same immutable file version.
+    pub fn source(&self, id: FileId) -> FileResult<(FileRev, Source)> {
+        let version = self.0.current(id);
+        Ok((version.rev, version.source()?))
+    }
+
+    pub fn revision(&self, id: FileId) -> Option<FileRev> {
+        self.0.state.lock().snapshot.files.get(&id).map(|v| v.rev)
+    }
+
+    /// New-text ranges in replay order. Each range refers to the text after
+    /// that operation. None until parsing finishes or when superseded.
+    pub fn reparsed_ranges(&self, id: FileId, rev: FileRev) -> Option<Vec<std::ops::Range<usize>>> {
+        let state = self.0.state.lock();
+        state
+            .snapshot
+            .files
+            .get(&id)
+            .filter(|v| v.rev == rev)?
+            .reparsed()
+    }
+
+    pub fn is_dirty(&self, id: FileId) -> bool {
+        self.0
+            .state
+            .lock()
+            .records
+            .get(&id)
+            .is_some_and(|r| r.dirty)
+    }
+    pub fn has_conflict(&self, id: FileId) -> bool {
+        self.0
+            .state
+            .lock()
+            .records
+            .get(&id)
+            .is_some_and(|r| r.conflict)
+    }
+    pub fn is_dependency(&self, id: FileId) -> bool {
+        self.0.state.lock().dependencies.contains(&id)
+    }
+
+    pub fn apply_edit(&self, edit: EditTxn) -> Result<BuildId, VfsError> {
+        self.commit_edits(std::slice::from_ref(&edit))
+    }
+
+    /// Apply disjoint ranges from one base revision to one target revision.
+    /// Any supplied Rope must represent the complete post-batch text.
+    pub fn apply_batch(&self, mut edits: Vec<EditTxn>) -> Result<BuildId, VfsError> {
+        edits.sort_by_key(|e| std::cmp::Reverse(e.range_utf8.start));
+        self.commit_edits(&edits)
+    }
+
+    fn commit_edits(&self, edits: &[EditTxn]) -> Result<BuildId, VfsError> {
+        let first = edits.first().ok_or(EditError::InvalidRange)?;
+        let id = first.id;
+        if package(id).is_some() {
+            return Err(FileError::AccessDenied.into());
+        }
+        if edits
+            .iter()
+            .any(|e| e.id != id || e.base_rev != first.base_rev || e.new_rev != first.new_rev)
+        {
+            return Err(EditError::RevisionGap.into());
+        }
+        let mut state = self.0.state.lock();
+        let old = state.snapshot.files.get(&id).ok_or(VfsError::NotOpen)?;
+        let next = Arc::new(old.edited(edits)?);
+        let path = disk::key(&state.records.get(&id).ok_or(VfsError::NotOpen)?.probe.real);
+        if path.as_os_str().is_empty() {
+            return Err(FileError::AccessDenied.into());
+        }
+        let mut changes = Vec::new();
+        if let Some(aliases) = state.aliases.get(&path) {
+            for alias in aliases.iter().filter(|&&alias| alias != id) {
+                if let Some(old) = state.snapshot.files.get(alias) {
+                    let rev = FileRev(old.rev.0.checked_add(1).ok_or(EditError::NonIncreasing)?);
+                    changes.push(Arc::new(next.alias(*alias, rev, old.path.clone())?));
+                }
+            }
+        }
+        changes.push(next);
+        Ok(state.publish_edits(changes, path))
+    }
+
+    /// Worker-only. Existing leases keep their font book.
+    pub fn reload_fonts(&self) -> BuildId {
+        let fonts = resources::fonts(&self.0.config.font_paths, self.0.scan_system_fonts, true);
+        let mut state = self.0.state.lock();
+        state.fonts = fonts;
+        state.commit(true)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Validate,
+    Force,
+}
+
+impl Inner {
+    fn root(&self, id: FileId) -> FileResult<PathBuf> {
+        match package(id) {
+            None => Ok(self.config.root.clone()),
+            Some(spec) => self.packages.resolve(spec),
+        }
+    }
+
+    fn current(&self, id: FileId) -> Arc<FileVersion> {
+        loop {
+            let snapshot = self.state.lock().snapshot.clone();
+            if let Some(version) = snapshot.files.get(&id) {
+                return version.clone();
+            }
+            self.lookup(&snapshot, id);
+            // An overlapping edit may have installed a different alias
+            // overlay while we were reading. Always return the live version.
+            if let Some(version) = self.state.lock().snapshot.files.get(&id) {
+                return version.clone();
+            }
+        }
+    }
+
+    fn lookup(&self, snapshot: &Snapshot, id: FileId) -> Arc<FileVersion> {
+        if let Some(version) = snapshot.files.get(&id) {
+            return version.clone();
+        }
+        let slot = snapshot
+            .discoveries
+            .slots
+            .lock()
+            .entry(id)
+            .or_default()
+            .clone();
+        slot.get_or_init(|| {
+            let _serial = self.io.lock();
+            let root = if let Some(spec) = package(id) {
+                snapshot.roots.get(spec).cloned().unwrap_or_else(|| {
+                    snapshot
+                        .discoveries
+                        .packages
+                        .lock()
+                        .entry(spec.clone())
+                        .or_insert_with(|| self.packages.resolve(spec))
+                        .clone()
+                })
+            } else {
+                self.root(id)
+            };
+            let read = DiskRead::read(self, id, &root);
+            let path = read.probe.path.clone();
+            let missing = read.probe.missing_package();
+            let overlay = package(id)
+                .is_none()
+                .then(|| snapshot.overlays.get(&disk::key(&read.probe.real)))
+                .flatten();
+            let version = Arc::new(
+                overlay
+                    .and_then(|v| v.alias(id, v.rev, path.clone()).ok())
+                    .unwrap_or_else(|| FileVersion::disk(id, FileRev(0), path, read.data.clone())),
+            );
+            let mut state = self.state.lock();
+            // Unrelated edits can rotate the discovery table during I/O.
+            // Promote the read if its inputs still match the current root.
+            let same_inputs = if let Some(spec) = package(id) {
+                state
+                    .snapshot
+                    .roots
+                    .get(spec)
+                    .is_none_or(|latest| latest == &root)
+            } else {
+                let live = state.snapshot.overlays.get(&disk::key(&read.probe.real));
+                match (overlay, live) {
+                    (None, None) => true,
+                    (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                    _ => false,
+                }
+            };
+            if !state.snapshot.files.contains_key(&id) && same_inputs {
+                if let Some(spec) = package(id) {
+                    state.snapshot.roots.insert_mut(spec.clone(), root);
+                }
+                // An alias discovered after an external change must use the
+                // editor's disk baseline, never silently accept the new bytes.
+                let baseline = overlay
+                    .and_then(|v| state.records.get(&v.id))
+                    .map(|r| r.digest.clone());
+                state.record(id, read);
+                if let Some(digest) = baseline
+                    && let Some(record) = state.records.get_mut(&id)
+                {
+                    record.dirty = true;
+                    record.conflict = digest != record.digest;
+                    record.digest = digest;
+                }
+                state.snapshot.files.insert_mut(id, version.clone());
+            } else if !same_inputs
+                && Arc::ptr_eq(&state.snapshot.discoveries, &snapshot.discoveries)
+            {
+                state.snapshot.discoveries = Arc::default();
+            }
+            drop(state);
+            if missing && let Some(spec) = package(id) {
+                self.packages.request(spec);
+            }
+            version
+        })
+        .clone()
+    }
+}

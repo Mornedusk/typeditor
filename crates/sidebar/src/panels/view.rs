@@ -1,0 +1,894 @@
+mod rows;
+use super::*;
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Sizable,
+    input::{self, Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
+use typeditor_core::contracts::OutlineKind;
+use typeditor_theme::contracts::{
+    I18nBundle, TextKey as Key, ThemeProvider, Translator, UiColorTokens,
+};
+
+const OUTLINE_FILTERS: [(OutlineKind, Key); 5] = [
+    (OutlineKind::Heading, Key::OutlineHeadings),
+    (OutlineKind::Figure, Key::OutlineFigures),
+    (OutlineKind::Table, Key::OutlineTables),
+    (OutlineKind::Equation, Key::OutlineEquations),
+    (OutlineKind::Label, Key::OutlineLabels),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SidebarEvent {
+    Intent(AppIntent),
+    FocusEditor,
+    LayoutChanged,
+}
+
+fn labels(tab: SidebarTab) -> (Key, Key) {
+    match tab {
+        SidebarTab::Files => (Key::SidebarFiles, Key::FilterFiles),
+        SidebarTab::Outline => (Key::SidebarOutline, Key::SearchOutline),
+        SidebarTab::Packages => (Key::SidebarPackages, Key::SearchPackages),
+        SidebarTab::Symbols => (Key::SidebarSymbols, Key::SearchSymbols),
+    }
+}
+
+// Mirrors SIDEBAR_ISLAND.margin inside the allocation. Standalone panels
+// depend only on theme contracts, without the tokens feature.
+const ISLAND_MARGIN: f32 = 6.;
+const ISLAND_RADIUS: f32 = 8.;
+const ROW_INSET: f32 = 4.;
+const ROW_RADIUS: f32 = ISLAND_RADIUS - ROW_INSET;
+const BUTTON_RADIUS: f32 = 6.;
+const SLIDE_DURATION: Duration = Duration::from_millis(140);
+const SLIDE_DISTANCE: f32 = 24.;
+
+// GPUI 0.3 snaps a 1px layout border to the nearest device pixel, with
+// half-pixel ties rounded down. Count it once in the island's 4px inset.
+fn inset_padding(scale: f32) -> f32 {
+    ROW_INSET - (scale - 0.5).ceil().max(1.) / scale
+}
+
+#[derive(Default)]
+enum OverlaySlide {
+    #[default]
+    Idle,
+    Pending,
+    Playing(Instant),
+}
+
+impl OverlaySlide {
+    fn transition(&mut self, before: Placement, after: Placement) {
+        if !after.visible || after.pinned {
+            *self = Self::Idle;
+        } else if !before.visible || before.pinned {
+            *self = Self::Pending;
+        }
+    }
+
+    // Keep the clock on the view so replacing a tab's subtree cannot restart it.
+    // A hidden view may have waited before mounting, so start on its first frame.
+    fn offset(&mut self, now: Instant, reduced_motion: bool) -> Option<f32> {
+        let start = match *self {
+            Self::Idle => return None,
+            Self::Pending => now,
+            Self::Playing(start) => start,
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if reduced_motion || elapsed >= SLIDE_DURATION {
+            *self = Self::Idle;
+            return None;
+        }
+        *self = Self::Playing(start);
+        let progress = elapsed.as_secs_f32() / SLIDE_DURATION.as_secs_f32();
+        Some((ease_in_out(progress) - 1.) * SLIDE_DISTANCE)
+    }
+}
+
+struct ResizeHandle;
+
+#[derive(Default)]
+struct Resize {
+    width: f32,
+    pointer_x: Pixels,
+}
+
+impl Resize {
+    fn width_at(&self, x: Pixels) -> f32 {
+        self.width + f32::from(x - self.pointer_x)
+    }
+}
+
+pub struct Sidebar {
+    pub(super) model: SidebarModel,
+    slide: OverlaySlide,
+    resize: Resize,
+    ui: UiColorTokens,
+    i18n: I18nBundle,
+    focus: FocusHandle,
+    inputs: [Entity<InputState>; 4],
+    scroll: [UniformListScrollHandle; 4],
+    paths: PackagePaths,
+    package_generation: u64,
+    local_loaded: bool,
+    refreshing: bool,
+    offline: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<SidebarEvent> for Sidebar {}
+impl Focusable for Sidebar {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Sidebar {
+    pub fn new(
+        theme: &dyn ThemeProvider,
+        i18n: I18nBundle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let inputs = TABS.map(|tab| {
+            cx.new(|cx| {
+                InputState::new(window, cx).placeholder(i18n.text(labels(tab).1).to_owned())
+            })
+        });
+        let subscriptions = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                cx.subscribe_in(
+                    input,
+                    window,
+                    move |this, input, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let query = input.read(cx).value().to_string();
+                            if this.model.state(TABS[i]).query != query {
+                                this.update_model(cx, |m| m.list_mut(TABS[i]).search_ui(query));
+                            }
+                        }
+                    },
+                )
+            })
+            .collect();
+        Self {
+            model: SidebarModel {
+                recycler: Some(cx.background_executor().clone()),
+                ..SidebarModel::default()
+            },
+            slide: OverlaySlide::default(),
+            resize: Resize::default(),
+            ui: *theme.ui(),
+            i18n,
+            focus: cx.focus_handle(),
+            inputs,
+            scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
+            paths: PackagePaths::default(),
+            package_generation: 0,
+            local_loaded: false,
+            refreshing: false,
+            offline: false,
+            _subscriptions: subscriptions,
+        }
+    }
+    pub fn model(&self) -> &SidebarModel {
+        &self.model
+    }
+    pub fn set_style(
+        &mut self,
+        theme: &dyn ThemeProvider,
+        i18n: I18nBundle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui = *theme.ui();
+        self.i18n = i18n;
+        for (tab, input) in TABS.into_iter().zip(&self.inputs) {
+            let placeholder = self.text(labels(tab).1);
+            input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
+        cx.notify();
+    }
+    pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(
+            &self.inputs[self.model.active as usize].focus_handle(cx),
+            cx,
+        );
+    }
+    fn text(&self, key: Key) -> String {
+        self.i18n.text(key).to_owned()
+    }
+    fn height(tab: SidebarTab) -> f32 {
+        match tab {
+            SidebarTab::Files | SidebarTab::Outline => 26.,
+            SidebarTab::Symbols | SidebarTab::Packages => 34.,
+        }
+    }
+
+    fn scroll_anchor(tab: SidebarTab, y: f32) -> (usize, f32) {
+        let h = Self::height(tab);
+        let y = y.max(0.);
+        ((y / h) as usize, y % h)
+    }
+
+    fn scroll_y(tab: SidebarTab, first: usize, offset: f32) -> f32 {
+        first as f32 * Self::height(tab) + offset
+    }
+
+    fn remember_scroll(&mut self) {
+        let tab = self.model.active;
+        let y = -f32::from(self.scroll[tab as usize].0.borrow().base_handle.offset().y);
+        let (first, offset) = Self::scroll_anchor(tab, y);
+        self.model.record_scroll(first, offset);
+    }
+
+    pub fn update_model<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut SidebarModel) -> R,
+    ) -> R {
+        let before = (self.model.active, self.model.placement());
+        self.remember_scroll();
+        let result = change(&mut self.model);
+        self.slide.transition(before.1, self.model.placement());
+        let list = self.model.active_list();
+        let i = list
+            .state
+            .first_visible
+            .and_then(|id| list.index(id))
+            .unwrap_or_default();
+        let offset = Self::scroll_y(self.model.active, i, list.state.offset_px);
+        self.scroll[self.model.active as usize]
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(-offset)));
+        if before != (self.model.active, self.model.placement()) {
+            cx.emit(SidebarEvent::LayoutChanged);
+        }
+        if self.model.active == SidebarTab::Packages
+            && self.model.placement.visible
+            && !self.local_loaded
+        {
+            self.reload_packages(self.paths.clone(), false, cx);
+        }
+        cx.notify();
+        result
+    }
+
+    /// The cached view never requires network access. A registry refresh
+    /// publishes local results first, and keeps them on network failure.
+    pub fn reload_packages(&mut self, paths: PackagePaths, online: bool, cx: &mut Context<Self>) {
+        self.paths = paths.clone();
+        self.local_loaded = true;
+        self.package_generation += 1;
+        self.refreshing = true;
+        self.offline = false;
+        let generation = self.package_generation;
+        cx.spawn(async move |this, cx| {
+            let local_paths = paths.clone();
+            let catalog = cx
+                .background_spawn(async move { PackageCatalog::local(&local_paths) })
+                .await;
+            let accepted = this
+                .update(cx, |s, cx| {
+                    if s.package_generation != generation {
+                        return false;
+                    }
+                    s.refreshing = online;
+                    s.update_model(cx, |m| m.set_packages(catalog.clone()));
+                    true
+                })
+                .unwrap_or(false);
+            if !online || !accepted {
+                return;
+            }
+            let (updated, offline) = cx
+                .background_spawn(async move {
+                    let mut updated = catalog;
+                    let offline = updated.refresh(&paths).is_err();
+                    (updated, offline)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.package_generation == generation {
+                    s.refreshing = false;
+                    s.offline = offline;
+                    s.update_model(cx, |m| m.set_packages(updated));
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn perform(
+        &mut self,
+        id: Option<RowId>,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = self.update_model(cx, |m| {
+            if let Some(id) = id {
+                m.active_list().index(id)?;
+                m.select(id);
+            }
+            m.execute(command)
+        });
+        let list = self.model.active_list();
+        if matches!(
+            command,
+            Command::Up | Command::Down | Command::Left | Command::Right
+        ) && let Some(i) = list.state.selected.and_then(|id| list.index(id))
+        {
+            self.scroll[self.model.active as usize].scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        if id.is_some() {
+            window.focus(&self.focus, cx);
+        }
+        match action {
+            Some(super::Action::Intent(intent)) => cx.emit(SidebarEvent::Intent(intent)),
+            Some(super::Action::Copy(value)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(value))
+            }
+            Some(super::Action::FocusEditor) => cx.emit(SidebarEvent::FocusEditor),
+            None => {}
+        }
+    }
+    fn shortcut(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inputs[self.model.active as usize]
+            .read(cx)
+            .is_composing()
+        {
+            return;
+        }
+        cx.stop_propagation();
+        self.perform(None, cmd, window, cx);
+    }
+    fn keyboard(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let command = match e.keystroke.key.as_str() {
+            "up" => Command::Up,
+            "down" => Command::Down,
+            "left" => Command::Left,
+            "right" => Command::Right,
+            "enter" => Command::Enter,
+            "escape" => Command::Escape,
+            _ => return,
+        };
+        self.shortcut(command, window, cx);
+    }
+
+    fn pill(&self, id: impl Into<ElementId>, label: String, active: bool) -> Stateful<Div> {
+        let ui = self.ui;
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .px(px(8.))
+            .h(px(28.))
+            .rounded(px(BUTTON_RADIUS))
+            .line_height(px(20.))
+            .border_1()
+            .border_color(transparent_black())
+            .whitespace_nowrap()
+            .text_color(rgb(ui.text_secondary))
+            .when(active, |d| {
+                d.bg(rgb(ui.bg_elevated))
+                    .border_color(rgb(ui.border_subtle))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.1)).blur_radius(px(3.)),
+                    ])
+                    .text_color(rgb(ui.text_primary))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |d| {
+                d.hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
+            })
+            .child(label)
+    }
+
+    fn header(&self, cx: &Context<Self>) -> impl IntoElement {
+        let pinned = self.model.placement.pinned;
+        let pin = self.text(if pinned {
+            Key::UnpinSidebar
+        } else {
+            Key::PinSidebar
+        });
+        let tooltip = self.text(if self.model.placement().pinned {
+            Key::SidebarModePinned
+        } else {
+            Key::SidebarModeFloating
+        });
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .h(px(32.))
+            .px(px(4.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(self.text(labels(self.model.active).0)),
+            )
+            .child(
+                self.pill("sidebar-pin", pin, true)
+                    .aria_toggled(pinned.into())
+                    .h(px(24.))
+                    .gap(px(4.))
+                    .child(rows::pin_icon())
+                    .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.update_model(cx, |m| m.set_pinned(!pinned))
+                    })),
+            )
+    }
+
+    fn outline_filters(&self, cx: &Context<Self>) -> Div {
+        let ui = self.ui;
+        // Keep whole localized words together. English and long overrides
+        // wrap between chips instead of squeezing the label or the H1 bar.
+        let mut filters = div()
+            .flex()
+            .flex_wrap()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .text_size(px(12.))
+            .line_height(px(16.));
+        for (kind, key) in OUTLINE_FILTERS {
+            // Publish chips and rows together after the worker has filtered.
+            let active = self.model.chapters.applied.contains(kind);
+            let label = self.text(key);
+            filters = filters.child(
+                div()
+                    .id(("outline-filter", kind as usize))
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .aria_toggled(active.into())
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .min_w(px(24.))
+                    .max_w_full()
+                    .h(px(24.))
+                    .px(px(3.))
+                    .rounded(px(ROW_RADIUS))
+                    .border_1()
+                    .cursor_pointer()
+                    .text_color(rgb(ui.text_secondary))
+                    .border_color(rgb(ui.text_muted))
+                    .when(active, |d| {
+                        d.bg(rgb(ui.accent_selected))
+                            .border_color(rgb(ui.accent_fg))
+                            .text_color(rgb(ui.text_primary))
+                    })
+                    .hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
+                    .child(div().truncate().min_w_0().child(label.clone()))
+                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_outline_kind(kind, cx))),
+            );
+        }
+        filters
+    }
+
+    fn controls(&self, cx: &Context<Self>) -> Div {
+        let bar = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.))
+            .h(px(36.))
+            .text_size(px(12.));
+        match self.model.active {
+            SidebarTab::Outline => {
+                if !self.model.has_headings() && self.model.mode.is_some() {
+                    return bar.child(
+                        self.pill("heading", self.text(Key::InsertHeading), false)
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.perform(None, Command::InsertHeading, w, cx)
+                            })),
+                    );
+                }
+                let mut bar = bar;
+                for level in 1..=3u32 {
+                    let hint = self
+                        .text(Key::CollapseToLevel)
+                        .replace("{level}", &level.to_string());
+                    bar = bar.child(
+                        self.pill(("depth", level as usize), format!("H{level}"), false)
+                            .aria_label(hint.clone())
+                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.update_model(cx, |m| m.collapse_to(level))
+                            })),
+                    );
+                }
+                let hint = self.text(Key::ExpandAll);
+                bar.child(
+                    self.pill("expand", "↕".into(), false)
+                        .aria_label(hint.clone())
+                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.update_model(cx, |m| m.collapse_to(u32::MAX))
+                        })),
+                )
+            }
+            SidebarTab::Packages => {
+                let hint = self.text(Key::PackageRegistry);
+                let refresh = self.text(Key::Refresh);
+                bar.child(
+                    self.pill(
+                        "cache",
+                        self.text(Key::CachedPackages),
+                        !self.model.registry,
+                    )
+                    .on_click(
+                        cx.listener(|s, _, _, cx| s.update_model(cx, |m| m.show_registry(false))),
+                    ),
+                )
+                .child(
+                    self.pill("registry", "@preview".into(), self.model.registry)
+                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.update_model(cx, |m| m.show_registry(true));
+                            s.reload_packages(s.paths.clone(), true, cx);
+                        })),
+                )
+                .child(
+                    self.pill("refresh", "↻".into(), false)
+                        .tooltip(move |w, cx| Tooltip::new(refresh.clone()).build(w, cx))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.reload_packages(s.paths.clone(), s.model.registry, cx)
+                        })),
+                )
+            }
+            _ => div(),
+        }
+    }
+
+    fn visible_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if range.end >= self.model.len() {
+            self.continue_search(window, cx);
+        }
+        self.model
+            .rows(range)
+            .map(|row| self.render_row(row, window, cx))
+            .collect()
+    }
+    fn continue_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.has_more() {
+            return;
+        }
+        let tab = self.model.active;
+        let progress = self.model.active_list().search_progress();
+        let query = self.model.state(tab).query.clone();
+        cx.on_next_frame(window, move |s, _, cx| {
+            if s.model.placement().visible
+                && s.model.active == tab
+                && s.model.active_list().search_progress() == progress
+                && s.model.state(tab).query == query
+                && s.model.has_more()
+            {
+                s.model.active_mut().load_more_ui();
+                cx.notify();
+            }
+        });
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let placement = self.model.placement();
+        if !placement.visible {
+            return div().size_0().into_any_element();
+        }
+        let ui = self.ui;
+        let tab = self.model.active;
+        let input = &self.inputs[tab as usize];
+        let query = &self.model.state(tab).query;
+        if !input.read(cx).is_composing() && input.read(cx).value().as_ref() != query {
+            input.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
+        }
+        let bundle = self.i18n.clone();
+        let mut search = Input::new(input)
+            .small()
+            .rounded(px(BUTTON_RADIUS))
+            .border_1()
+            .border_color(rgb(ui.border_subtle))
+            .context_menu(move |menu, _, _| {
+                menu.menu(bundle.text(Key::Undo).to_owned(), Box::new(input::Undo))
+                    .menu(bundle.text(Key::Redo).to_owned(), Box::new(input::Redo))
+                    .separator()
+                    .menu(bundle.text(Key::Cut).to_owned(), Box::new(input::Cut))
+                    .menu(bundle.text(Key::Copy).to_owned(), Box::new(input::Copy))
+                    .menu(bundle.text(Key::Paste).to_owned(), Box::new(input::Paste))
+                    .menu(
+                        bundle.text(Key::SelectAll).to_owned(),
+                        Box::new(input::SelectAll),
+                    )
+            });
+        if !query.is_empty() {
+            let clear = self.text(Key::ClearSearch);
+            search = search.suffix(
+                div()
+                    .id("clear-search")
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(ROW_RADIUS))
+                    .hover(move |s| s.bg(rgb(ui.accent_selected)))
+                    .cursor_pointer()
+                    .text_color(rgb(ui.text_muted))
+                    .child("×")
+                    .tooltip(move |w, cx| Tooltip::new(clear.clone()).build(w, cx))
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.update_model(cx, |m| m.search(String::new()));
+                        s.focus_search(w, cx);
+                    })),
+            );
+        }
+        let mut content = div()
+            .id("sidebar-island")
+            .occlude()
+            .flex()
+            .flex_col()
+            .size_full()
+            .rounded(px(ISLAND_RADIUS))
+            .bg(rgb(ui.bg_sidebar))
+            .border_1()
+            .border_color(rgb(ui.border_subtle))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.08)).blur_radius(px(8.)),
+            ])
+            .text_color(rgb(ui.text_primary))
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .p(px(inset_padding(window.scale_factor())))
+            .gap(px(4.))
+            .overflow_hidden()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::keyboard))
+            .capture_action(
+                cx.listener(|s, _: &input::MoveDown, w, cx| s.shortcut(Command::Down, w, cx)),
+            )
+            .capture_action(
+                cx.listener(|s, _: &input::MoveUp, w, cx| s.shortcut(Command::Up, w, cx)),
+            )
+            .capture_action(
+                cx.listener(|s, _: &input::Enter, w, cx| s.shortcut(Command::Enter, w, cx)),
+            )
+            .capture_action(
+                cx.listener(|s, _: &input::Escape, w, cx| s.shortcut(Command::Escape, w, cx)),
+            )
+            .child(self.header(cx))
+            .child(search)
+            .child(if tab == SidebarTab::Outline {
+                self.outline_filters(cx).child(self.controls(cx).h(px(28.)))
+            } else {
+                self.controls(cx)
+            });
+        let indexing = self.model.indexing(tab);
+        let status = match tab {
+            SidebarTab::Files if !indexing && self.model.missing_main() => Some(Key::ReselectEntry),
+            SidebarTab::Outline
+                if self.model.chapters.stale && !self.model.chapters.by_page.is_empty() =>
+            {
+                Some(Key::LastSuccess)
+            }
+            SidebarTab::Packages if self.refreshing => Some(Key::Indexing),
+            SidebarTab::Packages if self.offline => Some(Key::Offline),
+            _ => None,
+        };
+        if let Some(key) = status {
+            content = content.child(
+                div()
+                    .mx(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(ui.text_muted))
+                    .child(self.text(key)),
+            );
+        }
+        if self.model.is_empty() && (self.model.has_more() || indexing) {
+            self.continue_search(window, cx);
+            content = content.child(
+                div()
+                    .m(px(8.))
+                    .text_color(rgb(ui.text_muted))
+                    .child(self.text(Key::Indexing)),
+            );
+        } else if self.model.is_empty() {
+            content = content.child(
+                div()
+                    .m(px(8.))
+                    .text_color(rgb(ui.text_muted))
+                    .child(self.text(Key::NoResults)),
+            );
+        } else {
+            content = content.child(
+                uniform_list(
+                    ("sidebar-list", tab as usize),
+                    self.model.len(),
+                    cx.processor(Self::visible_rows),
+                )
+                .track_scroll(&self.scroll[tab as usize])
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            );
+        }
+        let mut slot = div()
+            .relative()
+            .flex_shrink_0()
+            .h_full()
+            .w(px(placement.width))
+            .p(px(ISLAND_MARGIN));
+        if !placement.pinned {
+            // Clip the leading edge to the work area so the rail stays clickable.
+            slot = slot.absolute().top_0().left_0().overflow_hidden();
+            if let Some(offset) = self.slide.offset(Instant::now(), cx.reduce_motion()) {
+                content = content.relative().left(px(offset));
+                window.request_animation_frame();
+            }
+            return slot.child(content).into_any_element();
+        }
+        slot.child(content)
+            .child(
+                div()
+                    .id("sidebar-width")
+                    .absolute()
+                    .right_0()
+                    .top(px(ISLAND_MARGIN))
+                    .bottom(px(ISLAND_MARGIN))
+                    .w(px(8.))
+                    .rounded(px(ROW_RADIUS))
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseDownEvent, _, _| {
+                            s.resize = Resize {
+                                width: placement.width,
+                                pointer_x: e.position.x,
+                            };
+                        }),
+                    )
+                    .on_drag(ResizeHandle, |_, _, _, cx| cx.new(|_| Empty))
+                    .on_drag_move(
+                        cx.listener(|s, event: &DragMoveEvent<ResizeHandle>, _, cx| {
+                            let width = s.resize.width_at(event.event.position.x);
+                            s.update_model(cx, |m| m.resize(width));
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ISLAND_MARGIN, ISLAND_RADIUS, OverlaySlide, ROW_RADIUS, Resize, SLIDE_DISTANCE,
+        SLIDE_DURATION, Sidebar, SidebarModel, SidebarTab, inset_padding,
+    };
+    use gpui::px;
+    use std::time::Instant;
+
+    #[test]
+    fn tree_scroll_round_trips_and_insets_count_the_snapped_border() {
+        for (tab, height) in [
+            (SidebarTab::Files, 26.),
+            (SidebarTab::Outline, 26.),
+            (SidebarTab::Packages, 34.),
+            (SidebarTab::Symbols, 34.),
+        ] {
+            let y = 1428. * height - 0.5;
+            let (row, offset) = Sidebar::scroll_anchor(tab, y);
+            assert_eq!((row, offset), (1427, height - 0.5));
+            assert_eq!(Sidebar::scroll_y(tab, row, offset), y);
+            assert_eq!(Sidebar::scroll_anchor(tab, y + 0.5), (1428, 0.));
+        }
+        for (scale, stroke) in [(1., 1.), (1.25, 1.), (1.5, 1.), (1.75, 2.), (2., 2.)] {
+            let inset = inset_padding(scale) + stroke / scale;
+            assert_eq!(inset + ROW_RADIUS, ISLAND_RADIUS);
+            assert_eq!(240. - 2. * (ISLAND_MARGIN + inset), 220.);
+        }
+    }
+
+    #[test]
+    fn slide_runs_once_per_floating_opening_across_tab_changes() {
+        let mut model = SidebarModel::default();
+        let mut slide = OverlaySlide::default();
+        let start = Instant::now();
+        let docked = model.placement();
+        model.set_pinned(false);
+        let floating = model.placement();
+        slide.transition(docked, floating);
+        assert_eq!(slide.offset(start, false), Some(-SLIDE_DISTANCE));
+        model.rail(SidebarTab::Outline);
+        slide.transition(floating, model.placement());
+        assert_eq!(
+            slide.offset(start + SLIDE_DURATION / 2, false),
+            Some(-SLIDE_DISTANCE / 2.)
+        );
+        assert_eq!(slide.offset(start + SLIDE_DURATION, false), None);
+        model.rail(SidebarTab::Symbols);
+        slide.transition(floating, model.placement());
+        assert_eq!(slide.offset(start + SLIDE_DURATION, false), None);
+
+        model.dismiss_overlay();
+        let hidden = model.placement();
+        slide.transition(floating, hidden);
+        model.toggle();
+        slide.transition(hidden, model.placement());
+        assert_eq!(
+            slide.offset(start + SLIDE_DURATION, false),
+            Some(-SLIDE_DISTANCE)
+        );
+        model.set_pinned(true);
+        slide.transition(floating, model.placement());
+        assert_eq!(slide.offset(start + SLIDE_DURATION, false), None);
+    }
+
+    #[test]
+    fn pinned_reopen_and_reduced_motion_are_static() {
+        let mut model = SidebarModel::default();
+        let mut slide = OverlaySlide::default();
+        let now = Instant::now();
+        model.toggle();
+        let hidden = model.placement();
+        model.toggle();
+        let docked = model.placement();
+        slide.transition(hidden, docked);
+        assert_eq!(slide.offset(now, false), None);
+        model.fit(160.);
+        let collapsed = model.placement();
+        model.rail(SidebarTab::Files);
+        slide.transition(collapsed, model.placement());
+        assert_eq!(slide.offset(now, true), None);
+        assert_eq!(slide.offset(now, false), None);
+    }
+
+    #[test]
+    fn dragging_anywhere_in_the_margin_preserves_the_grab_point() {
+        let mut model = SidebarModel::default();
+        let width = model.placement().occupied_width();
+        for inset in [0., ISLAND_MARGIN / 2., ISLAND_MARGIN] {
+            let x = px(width - inset);
+            let drag = Resize {
+                width,
+                pointer_x: x,
+            };
+            assert_eq!(drag.width_at(x), width);
+            model.resize(drag.width_at(x + px(19.)));
+            assert_eq!(model.placement().occupied_width(), width + 19.);
+            model.resize(drag.width_at(x + px(500.)));
+            assert_eq!(model.placement().occupied_width(), 400.);
+            model.resize(drag.width_at(x - px(500.)));
+            assert_eq!(model.placement().occupied_width(), 184.);
+        }
+    }
+}

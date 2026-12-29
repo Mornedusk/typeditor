@@ -1,0 +1,568 @@
+use super::*;
+use crate::contracts::{
+    CompileOutcome::{Failure, Success},
+    FrozenWorld, PagedDocument,
+    ReadSetStatus::{Conflict, Valid},
+    ServiceError,
+};
+use std::{fs, ops::Range, time::Duration};
+use tempfile::{TempDir, tempdir};
+use typst_syntax::{RootedPath, VirtualPath, VirtualRoot};
+
+pub(super) fn project(main: &str) -> (TempDir, Vfs) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("main.typ"), main).unwrap();
+    let vfs = Vfs::new(ProjectConfig::new(dir.path(), "main.typ")).unwrap();
+    (dir, vfs)
+}
+
+pub(super) fn txn(id: FileId, base: u64, range_utf8: Range<usize>, inserted: &str) -> EditTxn {
+    EditTxn {
+        id,
+        base_rev: FileRev(base),
+        new_rev: FileRev(base + 1),
+        inserted: inserted.into(),
+        range_utf8,
+        rope_snapshot: None,
+    }
+}
+
+fn freeze(vfs: &Vfs) -> Arc<dyn FrozenWorld> {
+    vfs.freeze(vfs.build_id()).unwrap()
+}
+
+fn virtual_id(root: VirtualRoot, path: &str) -> FileId {
+    RootedPath::new(root, VirtualPath::new(path).unwrap()).intern()
+}
+
+#[test]
+fn system_font_policy_separates_caches_and_survives_reload()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let custom = dir.path().join("fonts");
+    fs::create_dir(&custom)?;
+    let file = custom.join("custom.otf");
+    let (face, _) = typst_kit::fonts::embedded()
+        .next()
+        .ok_or("no embedded fonts")?;
+    fs::write(&file, face.data().as_slice())?;
+    fs::write(dir.path().join("main.typ"), "Text and $x^2$")?;
+    let mut config = ProjectConfig::new(dir.path(), "main.typ");
+    config.font_paths.push("fonts".into());
+
+    let default = Vfs::new(config.clone())?;
+    let enabled = Vfs::with_system_fonts(config.clone(), true)?;
+    let disabled = Vfs::with_system_fonts(config.clone(), false)?;
+    let default_world = freeze(&default);
+    let enabled_world = freeze(&enabled);
+    let before = freeze(&disabled);
+    assert!(std::ptr::eq(default_world.book(), enabled_world.book()));
+    assert!(!std::ptr::eq(default_world.book(), before.book()));
+    let embedded = typst_kit::fonts::embedded().count();
+    let custom_faces = typst_kit::fonts::scan(&custom).count();
+    assert!(custom_faces > 0);
+    assert!(before.book().info(embedded + custom_faces - 1).is_some());
+    assert!(before.book().info(embedded + custom_faces).is_none());
+    assert_eq!(
+        before.font(0).ok_or("custom font missing")?.data(),
+        face.data()
+    );
+
+    fs::remove_file(file)?;
+    disabled.reload_fonts();
+    let after = freeze(&disabled);
+    assert!(before.book().info(embedded).is_some());
+    assert!(after.book().info(embedded - 1).is_some());
+    assert!(after.book().info(embedded).is_none());
+    assert!(
+        typst::compile::<PagedDocument>(after.upcast())
+            .output
+            .is_ok()
+    );
+    let reopened = Vfs::with_system_fonts(config, false)?;
+    assert!(std::ptr::eq(after.book(), freeze(&reopened).book()));
+    Ok(())
+}
+
+#[test]
+fn incremental_multibyte_and_batch_keep_frozen_bytes_and_revisions() {
+    let (_dir, vfs) = project("x字🙂z");
+    let id = vfs.main();
+    let old = freeze(&vfs);
+    assert!(matches!(
+        vfs.apply_edit(txn(id, 0, 2..4, "a")),
+        Err(VfsError::Edit(EditError::InvalidRange))
+    ));
+    assert!(vfs.apply_edit(txn(id, 0, 0..usize::MAX, "")).is_err());
+    let rx = vfs.subscribe();
+    vfs.apply_edit(txn(id, 0, 1..4, "汉")).unwrap();
+    vfs.apply_batch(vec![txn(id, 1, 0..1, "前"), txn(id, 1, 8..9, "尾")])
+        .unwrap();
+    assert_eq!(vfs.build_id().r#gen, 2);
+    assert_eq!(rx.len(), 1);
+    assert_eq!(vfs.reparsed_ranges(id, FileRev(2)), None);
+    let world = freeze(&vfs);
+    assert_eq!(world.file(id).unwrap().as_slice(), "前汉🙂尾".as_bytes());
+    assert_eq!(world.source(id).unwrap().text(), "前汉🙂尾");
+    assert_eq!(world.source_map()[&id].rev, FileRev(2));
+    assert_eq!(vfs.reparsed_ranges(id, FileRev(2)).unwrap().len(), 3);
+    assert_eq!(old.file(id).unwrap().as_slice(), "x字🙂z".as_bytes());
+    assert_eq!(old.source(id).unwrap().text(), "x字🙂z");
+    assert_eq!(old.source_map()[&id].rev, FileRev(0));
+    assert_eq!(
+        vfs.validate_read_set(old.as_ref(), Success).unwrap(),
+        Conflict(vfs.build_id())
+    );
+    assert!(matches!(
+        vfs.freeze(old.build_id()),
+        Err(ServiceError::Stale)
+    ));
+    assert!(
+        vfs.apply_batch(vec![txn(id, 2, 0..6, ""), txn(id, 2, 3..6, "")])
+            .is_err()
+    );
+}
+
+#[test]
+fn edit_limit_and_gap_use_utf8_safe_full_rope() {
+    let (_dir, vfs) = project("一🙂");
+    let id = vfs.main();
+    for i in 0..64 {
+        vfs.apply_edit(txn(id, i, 0..0, "a")).unwrap();
+    }
+    assert_eq!(vfs.0.current(id).pending_count(), Some(64));
+    vfs.apply_edit(txn(id, 64, 0..0, "!")).unwrap();
+    assert_eq!(vfs.0.current(id).pending_count(), None);
+    assert_eq!(
+        vfs.source(id).unwrap().1.text(),
+        format!("!{}一🙂", "a".repeat(64))
+    );
+    let mut gap = txn(id, 70, 9999..9999, "ignored");
+    assert!(matches!(
+        vfs.apply_edit(gap.clone()),
+        Err(VfsError::Edit(EditError::RevisionGap))
+    ));
+    gap.rope_snapshot = Some(Rope::from_str("乀🙂"));
+    vfs.apply_edit(gap).unwrap();
+    let (rev, source) = vfs.source(id).unwrap();
+    assert_eq!(rev, FileRev(71));
+    assert_eq!(source.text(), "乀🙂");
+    let paste = "中".repeat(90_000);
+    let mut edit = txn(id, 71, 0..3, &paste);
+    edit.rope_snapshot = Some(Rope::from_str(&format!("{paste}🙂")));
+    vfs.apply_edit(edit).unwrap();
+    assert_eq!(vfs.0.current(id).pending_count(), None);
+    assert_eq!(vfs.source(id).unwrap().1.text(), format!("{paste}🙂"));
+}
+
+#[test]
+fn success_replaces_failure_unions_and_unrelated_changes_are_quiet() {
+    let (dir, vfs) = project("a");
+    fs::write(dir.path().join("a.typ"), "x").unwrap();
+    let a = vfs.file_id("a.typ").unwrap();
+    let b = vfs.file_id("b.typ").unwrap();
+    let first = freeze(&vfs);
+    first.source(a).unwrap();
+    assert_eq!(
+        vfs.validate_read_set(first.as_ref(), Success).unwrap(),
+        Valid
+    );
+    let second = freeze(&vfs);
+    assert!(second.file(b).is_err());
+    assert_eq!(
+        vfs.validate_read_set(second.as_ref(), Failure).unwrap(),
+        Valid
+    );
+    assert!(vfs.is_dependency(a) && vfs.is_dependency(b));
+    fs::write(dir.path().join("b.typ"), "new").unwrap();
+    let next = vfs.refresh_paths(["b.typ"]);
+    assert_eq!(next.r#gen, 1);
+    assert!(second.source(b).is_err());
+    let third = freeze(&vfs);
+    assert_eq!(third.source(b).unwrap().text(), "new");
+    assert_eq!(
+        vfs.validate_read_set(third.as_ref(), Success).unwrap(),
+        Valid
+    );
+    assert!(!vfs.is_dependency(a));
+    fs::write(dir.path().join("a.typ"), "other").unwrap();
+    assert_eq!(vfs.refresh_paths(["a.typ"]), next);
+    assert_eq!(vfs.source(a).unwrap().1.text(), "other");
+    assert_eq!(vfs.apply_edit(txn(a, 1, 0..0, "!")).unwrap(), next);
+}
+
+#[test]
+fn failed_read_creation_conflicts_before_first_dependency_commit() {
+    let (dir, vfs) = project("");
+    let id = virtual_id(VirtualRoot::Project, "missing/data.bin");
+    let world = freeze(&vfs);
+    assert!(matches!(world.file(id), Err(FileError::NotFound(_))));
+    fs::create_dir(dir.path().join("missing")).unwrap();
+    fs::write(dir.path().join("missing/data.bin"), [0xff, 1, 2]).unwrap();
+    assert!(world.file(id).is_err());
+    let result = vfs.validate_read_set(world.as_ref(), Failure).unwrap();
+    assert_eq!(result, Conflict(vfs.build_id()));
+    assert_eq!(vfs.build_id().r#gen, 1);
+    assert!(!vfs.is_dependency(id));
+    let current = freeze(&vfs);
+    assert_eq!(current.file(id).unwrap().as_slice(), &[0xff, 1, 2]);
+    assert!(matches!(current.source(id), Err(FileError::InvalidUtf8)));
+    assert_eq!(
+        vfs.validate_read_set(current.as_ref(), Failure).unwrap(),
+        Valid
+    );
+    assert!(vfs.is_dependency(id));
+}
+
+#[test]
+fn rename_both_ends_delete_and_rescan_restore_binary() {
+    let (dir, vfs) = project("");
+    fs::write(dir.path().join("old.bin"), [0xff]).unwrap();
+    let a = vfs.file_id("old.bin").unwrap();
+    let b = vfs.file_id("new.bin").unwrap();
+    let world = freeze(&vfs);
+    world.file(a).unwrap();
+    assert!(world.file(b).is_err());
+    vfs.validate_read_set(world.as_ref(), Failure).unwrap();
+    fs::rename(dir.path().join("old.bin"), dir.path().join("new.bin")).unwrap();
+    assert_eq!(vfs.refresh_paths(["old.bin", "new.bin"]).r#gen, 1);
+    let changed = freeze(&vfs);
+    assert!(changed.file(a).is_err());
+    assert_eq!(changed.file(b).unwrap().as_slice(), &[0xff]);
+    fs::remove_file(dir.path().join("new.bin")).unwrap();
+    assert_eq!(vfs.rescan().r#gen, 2);
+    fs::write(dir.path().join("new.bin"), [0xaa]).unwrap();
+    assert_eq!(vfs.rescan().r#gen, 3);
+    assert_eq!(vfs.rescan().r#gen, 3);
+}
+
+#[test]
+fn dirty_disk_conflict_blocks_save_and_discard_restores_disk() {
+    let (dir, vfs) = project("old");
+    let id = vfs.main();
+    let build = vfs.apply_edit(txn(id, 0, 0..3, "mine")).unwrap();
+    fs::write(dir.path().join("main.typ"), "external").unwrap();
+    assert_eq!(vfs.rescan(), build);
+    assert!(vfs.has_conflict(id) && vfs.is_dirty(id));
+    assert_eq!(freeze(&vfs).source(id).unwrap().text(), "mine");
+    assert!(matches!(
+        vfs.save_async(id).unwrap().recv().unwrap(),
+        Err(VfsError::Conflict)
+    ));
+    assert!(vfs.discard(id, FileRev(0)).is_err());
+    assert_eq!(vfs.discard(id, FileRev(1)).unwrap().r#gen, 2);
+    assert_eq!(vfs.source(id).unwrap().1.text(), "external");
+    assert!(!vfs.has_conflict(id) && !vfs.is_dirty(id));
+}
+
+#[test]
+fn self_save_does_not_bump_revision_or_build() {
+    let (dir, vfs) = project("abc");
+    let id = vfs.main();
+    let build = vfs.apply_edit(txn(id, 0, 0..0, "新")).unwrap();
+    let world = freeze(&vfs);
+    world.source(id).unwrap();
+    assert_eq!(
+        vfs.save_async(id)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap(),
+        FileRev(1)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("main.typ")).unwrap(),
+        "新abc"
+    );
+    assert_eq!(vfs.refresh_paths(["main.typ"]), build);
+    assert!(!vfs.is_dirty(id));
+    assert_eq!(vfs.revision(id), Some(FileRev(1)));
+    assert_eq!(
+        vfs.validate_read_set(world.as_ref(), Success).unwrap(),
+        Valid
+    );
+}
+
+#[test]
+fn native_watcher_recovers_a_missing_main() {
+    let dir = tempdir().unwrap();
+    let vfs = Vfs::new(ProjectConfig::new(dir.path(), "main.typ")).unwrap();
+    let _guard = vfs.watch().unwrap();
+    let rx = vfs.subscribe();
+    assert!(freeze(&vfs).source(vfs.main()).is_err());
+    fs::write(dir.path().join("main.typ"), "created").unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(vfs.source(vfs.main()).unwrap().1.text(), "created");
+}
+
+#[test]
+fn real_multifile_compile_uses_unsaved_source_inputs_and_embedded_fonts() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.typ"),
+        "#sys.inputs.title\n#include \"chapter.typ\"",
+    )
+    .unwrap();
+    fs::write(dir.path().join("chapter.typ"), "hello").unwrap();
+    let mut config = ProjectConfig::new(dir.path(), "main.typ");
+    config.inputs.insert("title".into(), "Book".into());
+    let vfs = Vfs::new(config).unwrap();
+    let world = freeze(&vfs);
+    assert!(world.font(usize::MAX).is_none());
+    assert!(world.today(None).is_some());
+    let first = typst::compile::<PagedDocument>(world.upcast())
+        .output
+        .unwrap();
+    assert_eq!(first.pages().len(), 1);
+    assert_eq!(
+        vfs.validate_read_set(world.as_ref(), Success).unwrap(),
+        Valid
+    );
+    let chapter = vfs.file_id("chapter.typ").unwrap();
+    assert!(vfs.is_dependency(chapter));
+    vfs.apply_edit(txn(chapter, 0, 5..5, "\n#pagebreak()\nWorld"))
+        .unwrap();
+    let second = freeze(&vfs);
+    assert_eq!(world.main(), second.main());
+    let doc = typst::compile::<PagedDocument>(second.upcast())
+        .output
+        .unwrap();
+    assert_eq!(doc.pages().len(), 2);
+    assert_eq!(second.source_map()[&chapter].rev, FileRev(1));
+    assert_eq!(world.source(chapter).unwrap().text(), "hello");
+    assert_eq!(
+        vfs.validate_read_set(second.as_ref(), Success).unwrap(),
+        Valid
+    );
+}
+
+#[test]
+fn package_and_project_files_stay_distinct_and_epochs_are_isolated() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("main.typ"), "project").unwrap();
+    let mut config = ProjectConfig::new(dir.path(), "main.typ");
+    let data = dir.path().join("data");
+    let package = data.join("preview/sample/1.0.0");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("main.typ"), "package").unwrap();
+    config.package_path = Some(data);
+    let vfs = Vfs::new(config.clone()).unwrap();
+    let id = virtual_id(
+        VirtualRoot::Package("@preview/sample:1.0.0".parse().unwrap()),
+        "main.typ",
+    );
+    let world = freeze(&vfs);
+    assert_eq!(world.source(id).unwrap().text(), "package");
+    assert_eq!(world.source(world.main()).unwrap().text(), "project");
+    assert!(vfs.apply_edit(txn(id, 0, 0..0, "x")).is_err());
+    let second = Vfs::new(config).unwrap();
+    assert_ne!(
+        vfs.build_id().project_epoch,
+        second.build_id().project_epoch
+    );
+    assert!(matches!(
+        second.validate_read_set(world.as_ref(), Success),
+        Err(ServiceError::Stale)
+    ));
+    assert!(vfs.file_id("../escape.typ").is_err());
+}
+
+#[test]
+fn offline_missing_local_package_recovers_on_install() {
+    let dir = tempdir().unwrap();
+    let mut config = ProjectConfig::new(dir.path(), "main.typ");
+    config.package_path = Some(dir.path().join("data"));
+    let vfs = Vfs::new(config).unwrap();
+    let id = virtual_id(
+        VirtualRoot::Package("@local/book:1.0.0".parse().unwrap()),
+        "typst.toml",
+    );
+    let world = freeze(&vfs);
+    assert!(matches!(world.file(id), Err(FileError::Package(_))));
+    assert_eq!(
+        vfs.validate_read_set(world.as_ref(), Failure).unwrap(),
+        Valid
+    );
+    let package = dir.path().join("data/local/book/1.0.0");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("typst.toml"), "installed").unwrap();
+    assert_eq!(vfs.refresh_paths([&package]).r#gen, 1);
+    assert_eq!(freeze(&vfs).file(id).unwrap().as_slice(), b"installed");
+    assert!(world.file(id).is_err());
+}
+
+#[test]
+fn preview_download_is_deduplicated_nonblocking_and_invalidates_failure() {
+    struct Controlled {
+        started: Sender<()>,
+        release: Receiver<()>,
+    }
+    impl typst_kit::downloader::Downloader for Controlled {
+        fn stream(
+            &self,
+            _: &dyn std::any::Any,
+            _: &str,
+        ) -> io::Result<(Option<usize>, Box<dyn io::Read>)> {
+            self.started.send(()).map_err(io::Error::other)?;
+            self.release
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(io::Error::other)?;
+            // Gzip-compressed USTAR fixture, single main.typ containing "installed".
+            let archive: Vec<u8> = vec![
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 207, 49, 10, 131, 64, 16, 5, 208, 57, 74,
+                78, 32, 187, 176, 184, 231, 17, 146, 66, 80, 9, 137, 41, 114, 251, 44, 54, 1, 123,
+                3, 193, 247, 154, 63, 252, 230, 51, 243, 48, 46, 221, 250, 190, 199, 129, 82, 211,
+                151, 178, 101, 179, 207, 148, 114, 254, 222, 91, 95, 75, 174, 113, 73, 241, 3, 175,
+                231, 58, 60, 218, 100, 156, 211, 184, 180, 255, 167, 233, 118, 13, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 254, 201, 7, 173, 61, 134, 63, 0, 40, 0, 0,
+            ];
+            Ok((Some(archive.len()), Box::new(io::Cursor::new(archive))))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let mut config = ProjectConfig::new(dir.path(), "main.typ");
+    config.package_path = Some(dir.path().join("packages"));
+    config.package_cache_path = Some(dir.path().join("cache"));
+    let (started, calls) = bounded(2);
+    let (finish, release) = bounded(1);
+    let vfs = Vfs::with_downloader(config, Controlled { started, release }).unwrap();
+    let wake = vfs.subscribe();
+    let package = VirtualRoot::Package("@preview/book:1.0.0".parse().unwrap());
+    let main = virtual_id(package.clone(), "main.typ");
+    let manifest = virtual_id(package, "typst.toml");
+    let old = freeze(&vfs);
+    assert!(matches!(old.source(main), Err(FileError::Package(_))));
+    calls.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(old.file(manifest).is_err());
+    assert_eq!(vfs.validate_read_set(old.as_ref(), Failure).unwrap(), Valid);
+    finish.send(()).unwrap();
+    wake.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(vfs.build_id().r#gen, 1);
+    assert_eq!(freeze(&vfs).source(main).unwrap().text(), "installed");
+    assert!(old.file(main).is_err());
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn unrelated_edit_before_a_lazy_read_does_not_invalidate_the_build() {
+    let (dir, vfs) = project("main");
+    fs::write(dir.path().join("notes.typ"), "a").unwrap();
+    fs::write(dir.path().join("chapter.typ"), "b").unwrap();
+    let notes = vfs.file_id("notes.typ").unwrap();
+    let world = freeze(&vfs);
+    let chapter = virtual_id(VirtualRoot::Project, "chapter.typ");
+    let build = vfs.apply_edit(txn(notes, 0, 0..1, "unrelated")).unwrap();
+    assert_eq!(world.build_id(), build);
+    assert_eq!(world.source(chapter).unwrap().text(), "b");
+    assert_eq!(
+        vfs.validate_read_set(world.as_ref(), Success).unwrap(),
+        Valid
+    );
+    assert!(vfs.is_dependency(chapter));
+}
+
+#[test]
+fn watcher_follows_missing_external_package_parent() {
+    let dir = tempdir().unwrap();
+    let packages = tempdir().unwrap();
+    let mut config = ProjectConfig::new(dir.path(), "main.typ");
+    let root = packages.path().join("missing/packages");
+    config.package_path = Some(root.clone());
+    let vfs = Vfs::new(config).unwrap();
+    let _watch = vfs.watch().unwrap();
+    let id = virtual_id(
+        VirtualRoot::Package("@local/sample:1.0.0".parse().unwrap()),
+        "lib.typ",
+    );
+    let world = freeze(&vfs);
+    assert!(world.source(id).is_err());
+    assert_eq!(
+        vfs.validate_read_set(world.as_ref(), Failure).unwrap(),
+        Valid
+    );
+    let rx = vfs.subscribe();
+    let path = root.join("local/sample/1.0.0");
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("lib.typ"), "created").unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(freeze(&vfs).source(id).unwrap().text(), "created");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_alias_overlay_and_external_escape_are_distinct() {
+    use std::os::unix::fs::symlink;
+    let (dir, vfs) = project("x");
+    let other = tempdir().unwrap();
+    symlink("main.typ", dir.path().join("alias.typ")).unwrap();
+    symlink(other.path(), dir.path().join("outside")).unwrap();
+    let alias = vfs.file_id("alias.typ").unwrap();
+    let next = vfs.apply_edit(txn(alias, 0, 0..1, "x2")).unwrap();
+    assert_eq!(next.r#gen, 1);
+    assert_eq!(freeze(&vfs).source(vfs.main()).unwrap().text(), "x2");
+    assert!(vfs.file_id("outside/missing.typ").is_err());
+    let escape = virtual_id(VirtualRoot::Project, "outside/missing.typ");
+    assert!(matches!(
+        freeze(&vfs).file(escape),
+        Err(FileError::AccessDenied)
+    ));
+}
+
+#[test]
+fn new_file_overlay_can_save_without_changing_generation() {
+    let (dir, vfs) = project("main");
+    let new = vfs.file_id("new.typ").unwrap();
+    let initial = freeze(&vfs);
+    assert!(initial.source(new).is_err());
+    vfs.validate_read_set(initial.as_ref(), Failure).unwrap();
+    let target = vfs.apply_edit(txn(new, 0, 0..0, "created")).unwrap();
+    assert_eq!(freeze(&vfs).source(new).unwrap().text(), "created");
+    vfs.save_async(new).unwrap().recv().unwrap().unwrap();
+    assert_eq!(vfs.rescan(), target);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("new.typ")).unwrap(),
+        "created"
+    );
+    assert!(initial.source(new).is_err());
+}
+
+#[test]
+fn newly_discovered_alias_cannot_overwrite_a_dirty_disk_conflict() {
+    let (dir, vfs) = project("old");
+    let id = vfs.main();
+    vfs.apply_edit(txn(id, 0, 0..3, "mine")).unwrap();
+    let path = dir.path().join("main.typ");
+    fs::write(&path, "external").unwrap();
+    let alias = FileId::unique(id.get().clone());
+    assert_eq!(vfs.source(alias).unwrap().1.text(), "mine");
+    assert!(vfs.has_conflict(alias));
+    assert!(matches!(
+        vfs.save_async(alias).unwrap().recv().unwrap(),
+        Err(VfsError::Conflict)
+    ));
+    assert_eq!(fs::read_to_string(path).unwrap(), "external");
+}
+
+#[test]
+fn frozen_date_handles_offsets_and_bounds_without_changing_local_time() {
+    let (_dir, vfs) = project("");
+    let world = freeze(&vfs);
+    let local = world.today(None).unwrap();
+    for hours in [-23, -8, 0, 8, 23] {
+        let offset = Some(time::Duration::hours(hours).into());
+        let date = world.today(offset).unwrap();
+        assert_eq!(world.today(offset), Some(date));
+    }
+    assert!(
+        world
+            .today(Some(time::Duration::hours(24).into()))
+            .is_none()
+    );
+    assert!(
+        world
+            .today(Some(time::Duration::hours(-24).into()))
+            .is_none()
+    );
+    assert_eq!(world.today(None), Some(local));
+}

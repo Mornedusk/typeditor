@@ -1,0 +1,622 @@
+//! A single-window preview. Construct with `cx.new(|cx| PreviewCanvas::new(engine,
+//! ide, session_start, cx))` and mount the entity as a flex child. Initialize
+//! gpui-component in the application for tooltips. Use one layout RenderEngine
+//! per active preview, budgeted by the host. Do not share atlas handles.
+//!
+//! Subscribe to [CanvasEvent]. Forward the source intent and pulse together,
+//! suppress the corresponding selection echo, confirm external URLs, and open
+//! the export dialog with the supplied defaults. The clock origin is shared
+//! with editor pulses. Call [PreviewCanvas::expect_build] at edit time and
+//! [PreviewCanvas::publish_build] on compiler wakes. Call `cx.notify()` after
+//! controller or settings mutations inside entity updates. Pass Review as
+//! [PreviewViewMode::TwoPageSpread] (the canvas handles the 864 px breakpoint).
+//! The editor owns the 120 ms debounce. On `CursorSettled`, resolve
+//! `IdeService::jump_from_cursor` off-thread against the exact build lease.
+//! Before forwarding the nearest match to [PreviewCanvas::follow], recheck
+//! the active tab, build, query serial, file revision, caret and IME state.
+//! Invalidate that query and call `follow(id, None)` on selection changes,
+//! composition, tab switches and pause. Do not replay a pre-pause answer
+//! on resume. For an explicit user jump use [PreviewCommand::Beacon], even
+//! in click-only mode. Call [PreviewCanvas::close] before removing the pane
+//! or project.
+//!
+//! Target 240 Hz (4.16 ms per frame, foreground P99 at most 3.5 ms). Pages,
+//! thumbnails and potential reuploads share a 2 MiB per-frame limit. Once
+//! synchronous cold paints consume 600 µs, additional uploads wait for the
+//! next frame. A single driver call may overshoot. These are admission limits
+//! and performance targets. GPUI 0.3 does not expose physical texture
+//! residency, device loss, or presentation timing here.
+
+mod images;
+mod navigation;
+#[cfg(test)]
+mod tests;
+mod thumbnails;
+mod toolbar;
+mod viewport;
+
+use crate::contracts::{PaperColorMode, PreviewCommand, PreviewController, PreviewViewMode};
+use crate::layout::{LayoutIndex, RenderEngine, RenderStats, Viewport};
+use gpui::{
+    App, AppContext, Bounds, Context, EventEmitter, FocusHandle, Focusable, Pixels, Window,
+};
+use images::Images;
+use navigation::{Book, Destination, Navigation};
+use std::{sync::Arc, time::Instant};
+use toolbar::Toolbar;
+use typeditor_core::contracts::{
+    AppIntent, BeaconTarget, BuildId, BuildPublication, ClickQuery, CompileOutcome,
+    EditorPulseTarget, IdeService, JumpTarget, PagePosition, PageRangeSpec, PreviewSnapshot,
+    Severity, SourceLocation, SyncLockState, ViewEpoch,
+};
+use typeditor_theme::{
+    contracts::{I18nBundle, TextKey, ThemeProvider, Translator, UiColorTokens},
+    tokens::Theme,
+};
+
+/// The app maps this preset to its export crate at confirmation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportPreset {
+    Pdf,
+    Png,
+    Svg,
+}
+
+/// User actions only. Programmatic scrolling never generates a reverse jump.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasEvent {
+    Source {
+        intent: AppIntent,
+        pulse: EditorPulseTarget,
+        build_id: BuildId,
+    },
+    Url(String),
+    Problems,
+    Export {
+        intent: AppIntent,
+        format: ExportPreset,
+        range: PageRangeSpec,
+    },
+    Sync(SyncLockState),
+    Paper(PaperColorMode),
+}
+
+#[derive(Default)]
+struct Publications {
+    wanted: Option<BuildId>,
+    sequence: Option<u64>,
+    success: Option<BuildId>,
+    failure: Option<Failure>,
+    pending_since: Option<u64>,
+}
+
+struct Failure {
+    count: usize,
+    message: Option<String>,
+}
+
+impl Publications {
+    fn accepts_click(
+        &self,
+        query: &ClickQuery,
+        latest: u64,
+        epoch: ViewEpoch,
+        displayed: Option<BuildId>,
+    ) -> bool {
+        self.current(query.build_id)
+            && latest == query.query_id
+            && epoch == query.view_epoch
+            && displayed == Some(query.build_id)
+    }
+
+    fn accepts(&self, next: &BuildPublication) -> bool {
+        if let Some(wanted) = self.wanted {
+            if next.id < wanted {
+                return false;
+            }
+            if wanted.project_epoch == next.id.project_epoch
+                && self
+                    .sequence
+                    .is_some_and(|sequence| next.sequence <= sequence)
+            {
+                return false;
+            }
+        }
+        match next.outcome {
+            CompileOutcome::Success => next.last_success.as_ref().is_some_and(|s| s.id == next.id),
+            CompileOutcome::Failure => next
+                .last_success
+                .as_ref()
+                .is_none_or(|s| s.id.project_epoch == next.id.project_epoch && s.id < next.id),
+        }
+    }
+
+    fn current(&self, id: BuildId) -> bool {
+        self.wanted == Some(id) && self.success == Some(id) && self.failure.is_none()
+    }
+
+    fn apply(&mut self, next: &BuildPublication) {
+        self.sequence = Some(next.sequence);
+        self.wanted = Some(next.id);
+        self.pending_since = None;
+        self.failure = (next.outcome == CompileOutcome::Failure).then(|| {
+            let mut errors = next
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error);
+            let message = errors.next().map(|d| d.message.clone());
+            Failure {
+                count: usize::from(message.is_some()) + errors.count(),
+                message,
+            }
+        });
+    }
+}
+
+/// GPUI entity implementing the shell's foreground controller port.
+pub struct PreviewCanvas {
+    focus: FocusHandle,
+    engine: RenderEngine,
+    ide: Arc<dyn IdeService>,
+    start: Instant,
+    ui: UiColorTokens,
+    tr: Arc<dyn Translator>,
+    nav: Navigation,
+    images: Images,
+    bar: Toolbar,
+    captions: toolbar::Captions,
+    strip: thumbnails::Strip,
+    bounds: Bounds<Pixels>,
+    paper: PaperColorMode,
+    builds: Publications,
+    book: Option<Book>,
+    queued: Option<Arc<PreviewSnapshot>>,
+    prepared: Option<Book>,
+    prepare_id: u64,
+    restore: Option<(ViewEpoch, crate::layout::Anchor, [u8; 32])>,
+    source_anchor: Option<(BuildId, PagePosition)>,
+    last_demand: Option<ViewEpoch>,
+    query_id: u64,
+    notice: Option<(TextKey, u64)>,
+    wake: Option<(u64, gpui::Task<()>)>,
+    redraw: bool,
+}
+
+impl EventEmitter<CanvasEvent> for PreviewCanvas {}
+impl Focusable for PreviewCanvas {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl PreviewCanvas {
+    /// Use a host-provided engine so worker creation errors can be surfaced by
+    /// the shell. The default translator is Simplified Chinese.
+    pub fn new(
+        engine: RenderEngine,
+        ide: Arc<dyn IdeService>,
+        session_start: Instant,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.on_release(|this, cx| {
+            this.engine.publish(None);
+            this.images.retire(&mut this.engine, None, cx, usize::MAX);
+        })
+        .detach();
+        Self {
+            focus: cx.focus_handle(),
+            engine,
+            ide,
+            start: session_start,
+            ui: *Theme::default().ui(),
+            tr: Arc::new(I18nBundle::default()),
+            nav: Navigation::default(),
+            images: Images::default(),
+            bar: Toolbar::default(),
+            captions: toolbar::Captions::default(),
+            strip: thumbnails::Strip::default(),
+            bounds: Bounds::default(),
+            paper: PaperColorMode::Standard,
+            builds: Publications::default(),
+            book: None,
+            queued: None,
+            prepared: None,
+            prepare_id: 0,
+            restore: None,
+            source_anchor: None,
+            last_demand: None,
+            query_id: 0,
+            notice: None,
+            wake: None,
+            redraw: false,
+        }
+    }
+
+    pub fn set_appearance(
+        &mut self,
+        theme: &dyn ThemeProvider,
+        tr: Arc<dyn Translator>,
+        reduce_motion: bool,
+    ) {
+        self.ui = *theme.ui();
+        self.captions = toolbar::Captions::default();
+        self.tr = tr;
+        self.nav.reduced = reduce_motion;
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        self.nav.view
+    }
+    pub fn view_epoch(&self) -> ViewEpoch {
+        self.nav.epoch
+    }
+    pub fn sync(&self) -> SyncLockState {
+        self.nav.sync
+    }
+    pub fn paper(&self) -> PaperColorMode {
+        self.paper
+    }
+    pub fn total_pages(&self) -> u32 {
+        self.book
+            .as_ref()
+            .map_or(0, |b| b.snapshot.pages.len() as u32)
+    }
+    pub fn displayed_build(&self) -> Option<BuildId> {
+        self.book.as_ref().map(|b| b.snapshot.id)
+    }
+    pub fn stats(&self) -> RenderStats {
+        self.engine.stats()
+    }
+    pub fn last_upload_bytes(&self) -> usize {
+        self.images.uploaded
+    }
+    pub fn set_budget(&mut self, mib: usize) {
+        self.engine.set_budget(mib);
+    }
+
+    /// Maximum concurrent rasters. In-flight jobs may finish after a reduction.
+    pub fn set_worker_count(&mut self, workers: usize) {
+        self.engine.set_worker_count(workers);
+    }
+
+    /// Inclusive bounds for the preview worker control.
+    pub fn worker_count_range() -> std::ops::RangeInclusive<usize> {
+        RenderEngine::worker_count_range()
+    }
+
+    /// Suspend prefetch and thumbnail work on a host memory warning.
+    pub fn set_pressure(&mut self, pressure: bool) {
+        self.engine.set_pressure(pressure);
+    }
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    /// Invalidate click results before compile debounce. Active edits restore
+    /// a paused lock and leave the user's explicit click-only choice intact.
+    pub fn expect_build(&mut self, id: BuildId, active_edit: bool) {
+        if self.builds.wanted.is_some_and(|old| id <= old) {
+            return;
+        }
+        self.switch_epoch(id);
+        if active_edit && self.nav.sync == SyncLockState::PausedByScroll {
+            self.nav.sync = SyncLockState::Following;
+        }
+        self.nav.cancel_navigation();
+        self.builds.wanted = Some(id);
+        self.builds.pending_since.get_or_insert(self.now());
+        self.builds.failure = None;
+    }
+
+    /// Returns false for obsolete or inconsistent publications. The layout and
+    /// chapter tables are constructed asynchronously on the next render.
+    pub fn publish_build(&mut self, next: &BuildPublication) -> bool {
+        if !self.builds.accepts(next) {
+            return false;
+        }
+        self.switch_epoch(next.id);
+        if self.builds.wanted != Some(next.id) || next.outcome == CompileOutcome::Failure {
+            self.nav.cancel_navigation();
+        }
+        self.builds.apply(next);
+        if let Some(snapshot) = &next.last_success {
+            self.queue(snapshot.clone());
+        }
+        true
+    }
+
+    /// A source anchor resolved by the shell against the incoming build has
+    /// priority over digest and physical-page restoration.
+    pub fn set_reflow_anchor(&mut self, id: BuildId, position: PagePosition) {
+        self.source_anchor = Some((id, position));
+    }
+
+    /// Apply an already settled, revalidated cursor target immediately.
+    /// Only layout preparation or an unmeasured viewport can defer the move.
+    /// Pass None to revoke an automatic follow without cancelling a deliberate
+    /// jump. The shell owns cancellation of any outstanding IDE query.
+    pub fn follow(&mut self, id: BuildId, target: Option<BeaconTarget>) {
+        self.nav
+            .follow(id, target, &self.builds, self.displayed_build(), self.now());
+    }
+
+    /// Immediately remove atlas handles, even when the pane is about to be
+    /// hidden. Logical retirement is acknowledged on the next finished frame.
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.publish(None);
+        self.retire_between_frames(window, cx);
+    }
+
+    /// Invoke on device reset or when moving this entity to another window.
+    pub fn invalidate_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.engine.retire_all();
+        self.images.clear_frame();
+        self.retire_between_frames(window, cx);
+        self.nav.invalidate();
+    }
+
+    fn switch_epoch(&mut self, id: BuildId) {
+        if self
+            .builds
+            .wanted
+            .is_some_and(|old| old.project_epoch != id.project_epoch)
+        {
+            self.publish(None);
+        }
+    }
+
+    fn queue(&mut self, snapshot: Arc<PreviewSnapshot>) {
+        if self.builds.success.is_some_and(|old| old >= snapshot.id) {
+            return;
+        }
+        self.builds.success = Some(snapshot.id);
+        self.prepare_id = self.prepare_id.wrapping_add(1);
+        self.queued = Some(snapshot);
+        self.prepared = None;
+        self.nav.cancel_navigation();
+        self.restore = None;
+    }
+
+    fn prepare(&mut self, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.queued.take() {
+            let serial = self.prepare_id;
+            let task = cx.background_spawn(async move { Book::new(snapshot) });
+            cx.spawn(async move |entity, cx| {
+                let ready = task.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.prepare_id == serial {
+                        this.prepared = Some(ready);
+                        cx.notify();
+                    } else {
+                        cx.background_spawn(async move { drop(ready) }).detach();
+                    }
+                });
+            })
+            .detach();
+        }
+        if self.nav.scrubbing() {
+            return;
+        }
+        if let Some(book) = self.prepared.take() {
+            let anchor = self.nav.center_anchor();
+            let digest = anchor.and_then(|a| self.engine.digest(a.page_1based));
+            let source = self
+                .source_anchor
+                .take()
+                .filter(|(id, _)| *id == book.snapshot.id)
+                .map(|(_, p)| p);
+            self.nav.replace(book.layout.clone(), source, None);
+            self.restore = anchor
+                .zip(digest)
+                .filter(|_| source.is_none())
+                .map(|(a, d)| (self.nav.epoch, a, d));
+            self.engine.publish(Some(book.snapshot.clone()));
+            self.images.stale = !self.images.shown.is_empty();
+            if let Some(old) = self.book.replace(book) {
+                cx.background_spawn(async move { drop(old) }).detach();
+            }
+            self.nav.target = self.nav.current();
+            self.apply_pending();
+        }
+    }
+
+    fn apply_pending(&mut self) {
+        self.nav
+            .apply_pending(&self.builds, self.displayed_build(), self.now());
+    }
+
+    fn finish_reflow(&mut self) {
+        if self.engine.indexed()
+            && let Some((epoch, anchor, digest)) = self.restore.take()
+            && self.nav.epoch == epoch
+            && let Some(page) = self.engine.nearest(digest, anchor.page_1based)
+            && page != anchor.page_1based
+        {
+            self.nav.view = self
+                .nav
+                .layout
+                .restore(self.nav.view, anchor, None, Some(page));
+            self.nav.target = Some(page);
+            self.nav.invalidate();
+        }
+    }
+
+    fn waiting(&mut self) {
+        self.notice = Some((TextKey::WaitingForLayout, self.now() + 1500));
+    }
+
+    fn click(&mut self, position: PagePosition, cx: &mut Context<Self>) {
+        let Some(build_id) = self.displayed_build() else {
+            return;
+        };
+        self.nav.focus = Some(position.page_1based);
+        self.query_id = self.query_id.wrapping_add(1);
+        self.nav.cancel_follow();
+        if !self.builds.current(build_id) || !self.images.matches(position.page_1based, build_id) {
+            self.waiting();
+            return;
+        }
+        let query = ClickQuery {
+            build_id,
+            query_id: self.query_id,
+            view_epoch: self.nav.epoch,
+            position,
+        };
+        let ide = self.ide.clone();
+        let task = cx.background_spawn(async move { ide.jump_from_click(query) });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |this, cx| {
+                if !this.builds.accepts_click(
+                    &query,
+                    this.query_id,
+                    this.nav.epoch,
+                    this.displayed_build(),
+                ) {
+                    return;
+                }
+                match result {
+                    Ok(JumpTarget::File {
+                        file_id,
+                        path,
+                        byte_offset,
+                        line,
+                        col,
+                    }) => {
+                        if this
+                            .book
+                            .as_ref()
+                            .and_then(|b| b.snapshot.source_map.get(&file_id))
+                            .is_some_and(|s| s.path == path)
+                        {
+                            cx.emit(CanvasEvent::Source {
+                                build_id,
+                                pulse: EditorPulseTarget {
+                                    file_path: path.clone(),
+                                    line_0based: line,
+                                    started_at_ms: this.now(),
+                                },
+                                intent: AppIntent::JumpToSource(SourceLocation {
+                                    file_id,
+                                    path,
+                                    byte_offset,
+                                    line,
+                                    col,
+                                }),
+                            });
+                        } else {
+                            this.waiting();
+                        }
+                    }
+                    Ok(JumpTarget::Page {
+                        page_1based,
+                        x_pt,
+                        y_pt,
+                    }) => {
+                        let now = this.now();
+                        this.nav.show_beacon(
+                            BeaconTarget {
+                                page_1based,
+                                x_pt,
+                                y_pt,
+                                width_pt: 8.,
+                                height_pt: 12.,
+                                started_at_ms: now,
+                            },
+                            now,
+                        );
+                    }
+                    Ok(JumpTarget::Url(url)) => cx.emit(CanvasEvent::Url(url)),
+                    Ok(JumpTarget::None) => {}
+                    Err(_) => this.waiting(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl PreviewController for PreviewCanvas {
+    fn current_page(&self) -> Option<u32> {
+        self.nav.current()
+    }
+
+    fn publish(&mut self, snapshot: Option<Arc<PreviewSnapshot>>) {
+        if let Some(snapshot) = snapshot {
+            if self.builds.wanted.is_some_and(|id| snapshot.id < id) {
+                return;
+            }
+            self.switch_epoch(snapshot.id);
+            self.builds.wanted = Some(snapshot.id);
+            self.builds.failure = None;
+            self.builds.pending_since = None;
+            self.queue(snapshot);
+            return;
+        }
+        self.engine.publish(None);
+        self.prepare_id = self.prepare_id.wrapping_add(1);
+        self.query_id = self.query_id.wrapping_add(1);
+        self.nav.release();
+        self.nav
+            .replace(LayoutIndex::new(Default::default()), None, None);
+        self.nav.target = None;
+        self.images.clear_frame();
+        self.builds = Publications::default();
+        self.book = None;
+        self.prepared = None;
+        self.queued = None;
+        self.restore = None;
+        self.source_anchor = None;
+        self.nav.cancel_navigation();
+        self.notice = None;
+        self.wake = None;
+        self.last_demand = None;
+        self.bar = Toolbar::default();
+        self.strip = thumbnails::Strip::default();
+    }
+
+    fn command(&mut self, cmd: PreviewCommand) {
+        let v = self.nav.view;
+        let now = self.now();
+        match cmd {
+            PreviewCommand::SetMode(mode) => {
+                self.nav.mode = mode;
+                self.nav.resize(v.width, v.height, self.nav.scale);
+            }
+            PreviewCommand::SetPaper(paper) => {
+                self.paper = paper;
+                self.nav.invalidate();
+            }
+            PreviewCommand::SetSync(sync) => {
+                self.nav.set_sync(sync);
+            }
+            PreviewCommand::Zoom(value) => self.nav.zoom(value, v.width / 2., v.height / 2., now),
+            PreviewCommand::Beacon(_)
+                if self.builds.wanted != self.builds.success || self.builds.failure.is_some() =>
+            {
+                self.waiting()
+            }
+            PreviewCommand::FitWidth | PreviewCommand::FitPage => self.nav.request(
+                Destination::Fit {
+                    whole_page: cmd == PreviewCommand::FitPage,
+                },
+                &self.builds,
+                self.displayed_build(),
+                now,
+            ),
+            PreviewCommand::Jump(pos) => self.nav.request(
+                Destination::Jump(pos),
+                &self.builds,
+                self.displayed_build(),
+                now,
+            ),
+            PreviewCommand::Beacon(mark) => self.nav.request(
+                Destination::Beacon(mark),
+                &self.builds,
+                self.displayed_build(),
+                now,
+            ),
+        }
+    }
+}

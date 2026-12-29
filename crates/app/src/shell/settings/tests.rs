@@ -1,0 +1,234 @@
+use super::{AppSettings, Category, CompileMode, EditField, Label, Standard, Zoom};
+use std::{
+    fs,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use typeditor_core::{
+    compiler::Compiler,
+    contracts::{BuildTrigger, CompileOutcome, CompilerService, ProjectConfig},
+};
+use typeditor_export::contracts::{ExportFormat, PdfStandard};
+use typeditor_preview::contracts::PreviewCommand;
+use typeditor_theme::contracts::{TextKey as K, ThemeProvider, Translator};
+
+#[test]
+fn custom_font_and_delay_edits_validate_before_changing_live_values() {
+    let mut prefs = AppSettings {
+        editing: EditField::Primary,
+        ..Default::default()
+    };
+    assert!(!prefs.accept("   "));
+    assert!(prefs.accept("Example Mono"));
+    prefs.editing = EditField::Fallback;
+    assert!(!prefs.accept("Example Mono"));
+    assert!(prefs.accept("  汉字测试  "));
+    assert_eq!(prefs.primary_font, "Example Mono");
+    assert_eq!(prefs.fallback_fonts[0], "汉字测试");
+    prefs.editing = EditField::Delay;
+    assert!(!prefs.accept("401"));
+    assert!(!prefs.accept("-1"));
+    assert_eq!(prefs.debounce_ms, None);
+    assert!(prefs.accept("160"));
+    assert_eq!(prefs.debounce_ms, Some(160));
+}
+
+#[test]
+fn serialized_preferences_preserve_font_order_and_skip_transient_state() {
+    let settings = AppSettings {
+        primary_font: "JetBrains Mono".into(),
+        fallback_fonts: vec![
+            "思源黑体".into(),
+            "PingFang SC".into(),
+            "Microsoft YaHei UI".into(),
+        ],
+        font_size_px: 18,
+        line_height: 1.75,
+        ligatures: true,
+        tab_width: 2,
+        soft_wrap: false,
+        format: true,
+        category: Category::Editor,
+        editing: EditField::Delay,
+        invalid: true,
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&settings).unwrap();
+    for key in ["category", "editing", "invalid", "translations"] {
+        assert!(json.get(key).is_none())
+    }
+    assert_eq!(json["format_on_save"], true);
+    assert_eq!(json["font_size_px"], 18);
+    let restored: AppSettings = serde_json::from_value(json).unwrap();
+    assert_eq!(restored.primary_font, settings.primary_font);
+    assert_eq!(restored.fallback_fonts, settings.fallback_fonts);
+    assert_eq!(restored.editor_theme().metrics().editor_line_height, 31.5);
+    assert!(!restored.soft_wrap && restored.ligatures);
+    assert_eq!(restored.tab_width, 2);
+}
+
+#[test]
+fn preference_file_is_replaced_without_leaving_temporary_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "typeditor-settings-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = dir.join("settings.json");
+    let mut settings = AppSettings::default();
+    settings.write(&path, 1).unwrap();
+    settings.budget = 384;
+    settings.write(&path, 2).unwrap();
+    let loaded: AppSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(loaded.budget, 384);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn invalid_preferences_are_bounded_and_fallback_duplicates_are_removed() {
+    let mut cfg: AppSettings = serde_json::from_str(
+        r#"{
+        "primary_font":" abc ", "fallback_fonts":["ABC","Noto"," noto ","","第二"],
+        "font_size_px":255,"line_height":0.5,"tab_width":1,"preview_cache_mib":42,
+        "render_workers":999,"debounce_ms":720,"png_dpi":0,"font_paths":["relative/path"]
+    }"#,
+    )
+    .unwrap();
+    cfg.normalize();
+    assert_eq!(cfg.primary_font, "abc");
+    assert_eq!(cfg.fallback_fonts, ["Noto", "第二"]);
+    assert_eq!(
+        (cfg.font_size_px, cfg.line_height, cfg.tab_width),
+        (24, 1.2, 4)
+    );
+    assert_eq!(
+        (cfg.budget, cfg.png_dpi, cfg.debounce_ms),
+        (256, 144, Some(400))
+    );
+    assert!(
+        typeditor_preview::layout::RenderEngine::worker_count_range().contains(&cfg.render_workers)
+    );
+    assert!(cfg.font_paths.is_empty());
+}
+
+#[test]
+fn manual_build_and_on_save_do_not_schedule_per_edit() {
+    let mut prefs = AppSettings::default();
+    assert!(prefs.should_compile(BuildTrigger::Edit));
+    assert!(prefs.should_compile(BuildTrigger::ExternalChange));
+    for mode in [CompileMode::OnSave, CompileMode::Manual] {
+        prefs.compile_mode = mode;
+        assert!(!prefs.should_compile(BuildTrigger::Edit));
+        assert!(!prefs.should_compile(BuildTrigger::ExternalChange));
+        assert!(prefs.should_compile(BuildTrigger::Refresh));
+        assert_eq!(
+            prefs.should_compile(BuildTrigger::Initial),
+            mode == CompileMode::OnSave
+        );
+    }
+}
+
+#[test]
+fn custom_paths_and_embedded_fonts_reach_a_real_manual_build() {
+    let dir = std::env::temp_dir().join(format!(
+        "typeditor-compiler-settings-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let fonts = dir.join("fonts");
+    let cache = dir.join("packages");
+    fs::create_dir_all(&fonts).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::write(dir.join("main.typ"), "= Typst\n$ integral_0^1 x^2 dif x $").unwrap();
+    let settings = AppSettings {
+        font_paths: vec![fonts.clone()],
+        package_cache_path: Some(cache.clone()),
+        scan_system_fonts: false,
+        debounce_ms: Some(130),
+        compile_mode: CompileMode::Manual,
+        ..Default::default()
+    };
+    let vfs = settings
+        .open_vfs(ProjectConfig::new(&dir, "main.typ"))
+        .unwrap();
+    assert_eq!(vfs.config().font_paths, settings.font_paths);
+    assert_eq!(vfs.config().package_cache_path, settings.packages().cache);
+    let build = vfs.build_id();
+    let compiler = Compiler::new(std::sync::Arc::new(vfs)).unwrap();
+    settings.configure_compiler(&compiler);
+    assert_eq!(compiler.status().wanted, None);
+    let published = compiler.subscribe();
+    compiler.request(build, BuildTrigger::Refresh).unwrap();
+    published
+        .recv_timeout(std::time::Duration::from_secs(45))
+        .unwrap();
+    let publication = compiler.latest().unwrap();
+    assert_eq!(publication.id, build);
+    assert_eq!(publication.outcome, CompileOutcome::Success);
+    assert_eq!(publication.last_success.as_ref().unwrap().pages.len(), 1);
+    drop(compiler);
+    fs::remove_file(dir.join("main.typ")).unwrap();
+    fs::remove_dir(fonts).unwrap();
+    fs::remove_dir(cache).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn export_presets_and_renderer_commands_use_selected_settings() {
+    let mut prefs = AppSettings {
+        default_zoom: Zoom::Actual,
+        png_dpi: 600,
+        ..Default::default()
+    };
+    assert!(matches!(prefs.zoom(), PreviewCommand::Zoom(1.0)));
+    assert_eq!(prefs.png(), ExportFormat::Png { dpi: 600 });
+    for (chosen, expected) in [
+        (Standard::Pdf17, PdfStandard::V_1_7),
+        (Standard::A2b, PdfStandard::A_2b),
+        (Standard::A3b, PdfStandard::A_3b),
+    ] {
+        prefs.pdf_standard = chosen;
+        assert_eq!(
+            prefs.pdf(),
+            ExportFormat::Pdf {
+                pdf_standard: Some(expected)
+            }
+        );
+    }
+}
+
+#[test]
+fn settings_catalog_is_complete_and_overrides_are_atomic() {
+    let mut cfg = AppSettings::default();
+    for &key in Label::ALL {
+        cfg.english = false;
+        let zh = cfg.label(key);
+        cfg.english = true;
+        let en = cfg.label(key);
+        assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+    }
+    cfg.install_locale(r#"{"PrimaryFont":"Police","Settings":"Réglages"}"#.into())
+        .unwrap();
+    assert_eq!(cfg.bundle().text(K::Language), "Interface Language");
+    for bad in [
+        r#"{"PrimaryFont":" "}"#,
+        r#"{"PrimaryFont":"X","PrimaryFont":"Y"}"#,
+        r#"{"Unknown":"X"}"#,
+        r#"{"Pages":"{current}"}"#,
+        r#"{"EditorFonts":"{x}"}"#,
+    ] {
+        assert!(cfg.install_locale(bad.into()).is_err());
+        assert_eq!(cfg.label(Label::PrimaryFont), "Police");
+        assert_eq!(cfg.bundle().text(K::Settings), "Réglages");
+    }
+    cfg.json = None;
+    assert_eq!(cfg.bundle().text(K::Settings), "Settings");
+    assert_eq!(cfg.label(Label::PrimaryFont), "Primary Code Font");
+}

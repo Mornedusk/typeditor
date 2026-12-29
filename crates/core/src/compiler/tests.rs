@@ -1,0 +1,1007 @@
+use super::*;
+use std::{collections::HashMap, path::PathBuf, sync::LazyLock};
+use typst::{
+    Library, LibraryExt, World,
+    diag::{FileError, FileResult, SourceDiagnostic},
+    foundations::{Bytes, Datetime, Duration as TimeDelta},
+    layout::{Frame, FrameItem},
+    text::{Font, FontBook},
+    utils::LazyHash,
+};
+use typst_ide::IdeWorld;
+use typst_kit::fonts::{FontStore, embedded};
+use typst_syntax::{DiagSpan, RootedPath, Source, VirtualPath, VirtualRoot};
+
+static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| LazyHash::new(Library::default()));
+static FONTS: LazyLock<FontStore> = LazyLock::new(|| {
+    let mut fonts = FontStore::new();
+    fonts.extend(embedded());
+    fonts
+});
+fn file(name: &str) -> FileId {
+    RootedPath::new(VirtualRoot::Project, VirtualPath::new(name).unwrap()).intern()
+}
+fn build(n: u64) -> BuildId {
+    BuildId::new(1, n)
+}
+const MAIN: &str = "main.typ";
+const CHAPTER: &str = "chapters/six.typ";
+const WAIT: Duration = Duration::from_secs(60);
+
+struct Gate {
+    entered: Sender<()>,
+    resume: Receiver<()>,
+}
+impl Gate {
+    fn new() -> (Self, Receiver<()>, Sender<()>) {
+        let (entered, wait) = bounded(1);
+        let (resume, rx) = bounded(1);
+        (
+            Self {
+                entered,
+                resume: rx,
+            },
+            wait,
+            resume,
+        )
+    }
+    fn block(self) {
+        self.entered.send(()).unwrap();
+        self.resume.recv_timeout(WAIT).unwrap()
+    }
+}
+struct TestWorld {
+    released: Option<Sender<(BuildId, String)>>,
+    id: BuildId,
+    chapter_rev: FileRev,
+    chapter_read: Mutex<bool>,
+    files: HashMap<FileId, Source>,
+    gate: Mutex<Option<Gate>>,
+}
+impl TestWorld {
+    fn new(id: BuildId, main: &str, chapter: &str, gate: Option<Gate>) -> Self {
+        let files = [(MAIN, main), (CHAPTER, chapter)]
+            .into_iter()
+            .map(|(name, text)| {
+                let id = file(name);
+                (id, Source::new(id, text.into()))
+            })
+            .collect();
+        Self {
+            released: None,
+            id,
+            chapter_rev: FileRev(id.r#gen),
+            chapter_read: Mutex::new(false),
+            files,
+            gate: Mutex::new(gate),
+        }
+    }
+}
+impl Drop for TestWorld {
+    fn drop(&mut self) {
+        if let Some(sender) = &self.released {
+            let _ = sender.try_send((
+                self.id,
+                std::thread::current().name().unwrap_or_default().to_owned(),
+            ));
+        }
+    }
+}
+impl World for TestWorld {
+    fn main(&self) -> FileId {
+        file(MAIN)
+    }
+    fn library(&self) -> &LazyHash<Library> {
+        &LIBRARY
+    }
+    fn book(&self) -> &LazyHash<FontBook> {
+        FONTS.book()
+    }
+    fn font(&self, i: usize) -> Option<Font> {
+        FONTS.font(i)
+    }
+    fn today(&self, _: Option<TimeDelta>) -> Option<Datetime> {
+        None
+    }
+    fn source(&self, id: FileId) -> FileResult<Source> {
+        if id == file(CHAPTER) {
+            *self.chapter_read.lock() = true;
+        }
+        if let Some(g) = self.gate.lock().take() {
+            g.block()
+        }
+        self.files
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| FileError::NotFound(id.vpath().get_without_slash().into()))
+    }
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        Ok(Bytes::from_string(self.source(id)?.text().to_string()))
+    }
+}
+impl IdeWorld for TestWorld {
+    fn upcast(&self) -> &dyn World {
+        self
+    }
+}
+impl FrozenWorld for TestWorld {
+    fn build_id(&self) -> BuildId {
+        self.id
+    }
+    fn path_for(&self, id: FileId) -> Option<PathBuf> {
+        Some(PathBuf::from("project").join(id.vpath().get_without_slash()))
+    }
+    fn source_map(&self) -> Arc<SourceMap> {
+        Arc::new(
+            self.files
+                .keys()
+                .filter(|&&id| id == file(MAIN) || *self.chapter_read.lock())
+                .map(|&id| {
+                    (
+                        id,
+                        SourceVersion {
+                            path: self.path_for(id).unwrap(),
+                            rev: if id == file(CHAPTER) {
+                                self.chapter_rev
+                            } else {
+                                FileRev(self.id.r#gen)
+                            },
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+#[derive(Default)]
+struct Provider {
+    released: Mutex<Option<Sender<(BuildId, String)>>>,
+    provider_drop: Mutex<Option<Sender<String>>>,
+    chapter_rev: Mutex<Option<FileRev>>,
+    text: Mutex<(String, String)>,
+    gate: Mutex<Option<Gate>>,
+    validation: Mutex<Option<Gate>>,
+    requests: Mutex<Vec<BuildId>>,
+    validations: Mutex<Vec<(BuildId, CompileOutcome)>>,
+    conflict: Mutex<Option<BuildId>>,
+}
+impl Drop for Provider {
+    fn drop(&mut self) {
+        if let Some(sender) = self.provider_drop.get_mut() {
+            let _ = sender.try_send(std::thread::current().name().unwrap_or_default().to_owned());
+        }
+    }
+}
+impl Provider {
+    fn setup(main: &str, chapter: &str) -> (Arc<Self>, Compiler, Receiver<()>) {
+        let p = Arc::new(Self::default());
+        *p.text.lock() = (main.to_owned(), chapter.to_owned());
+        let c = Compiler::new(p.clone()).unwrap();
+        let rx = c.subscribe();
+        (p, c, rx)
+    }
+}
+impl WorldProvider for Provider {
+    fn freeze(&self, id: BuildId) -> Result<Arc<dyn FrozenWorld>, ServiceError> {
+        self.requests.lock().push(id);
+        let text = self.text.lock();
+        let mut world = TestWorld::new(id, &text.0, &text.1, self.gate.lock().take());
+        world.released = self.released.lock().clone();
+        if let Some(rev) = *self.chapter_rev.lock() {
+            world.chapter_rev = rev
+        }
+        Ok(Arc::new(world))
+    }
+    fn validate_read_set(
+        &self,
+        world: &dyn FrozenWorld,
+        outcome: CompileOutcome,
+    ) -> Result<ReadSetStatus, ServiceError> {
+        self.validations.lock().push((world.build_id(), outcome));
+        if let Some(g) = self.validation.lock().take() {
+            g.block()
+        }
+        Ok(self
+            .conflict
+            .lock()
+            .take()
+            .map_or(ReadSetStatus::Valid, ReadSetStatus::Conflict))
+    }
+}
+fn publish(c: &Compiler, rx: &Receiver<()>, id: BuildId) -> Arc<BuildPublication> {
+    c.request(id, BuildTrigger::Refresh).unwrap();
+    rx.recv_timeout(WAIT).unwrap();
+    let p = c.latest().unwrap();
+    assert_eq!(p.id, id);
+    p
+}
+fn query(name: &str, offset: usize) -> CursorQuery {
+    CursorQuery {
+        build_id: build(1),
+        file_id: file(name),
+        rev: FileRev(1),
+        byte_offset: offset,
+        query_id: 7,
+    }
+}
+fn click(position: PagePosition) -> ClickQuery {
+    ClickQuery {
+        build_id: build(1),
+        position,
+        view_epoch: ViewEpoch(1),
+        query_id: 5,
+    }
+}
+fn rendered(frame: &Frame, output: &mut String) {
+    for (_, item) in frame.items() {
+        match item {
+            FrameItem::Text(text) => output.push_str(&text.text),
+            FrameItem::Group(g) => rendered(&g.frame, output),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn actual_single_flight_twenty_edits_only_latest_survives() {
+    let (p, c, rx) = Provider::setup("Start", "");
+    let (gate, entered, resume) = Gate::new();
+    *p.gate.lock() = Some(gate);
+    c.request(build(1), BuildTrigger::Initial).unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    for i in 2..=21 {
+        p.text.lock().0 = format!("Value {i}");
+        c.request(build(i), BuildTrigger::Edit).unwrap();
+        let s = c.status();
+        assert_eq!(s.pending, Some(build(i)));
+        assert_eq!(s.running, Some(build(1)));
+    }
+    assert!(matches!(
+        c.request(build(20), BuildTrigger::Refresh),
+        Err(ServiceError::Stale)
+    ));
+    assert!(rx.is_empty());
+    resume.send(()).unwrap();
+    rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(c.latest().unwrap().sequence, 1);
+    assert_eq!(c.snapshot().unwrap().id, build(21));
+    assert_eq!(*p.requests.lock(), [build(1), build(21)]);
+    assert_eq!(
+        *p.validations.lock(),
+        [(build(21), CompileOutcome::Success)]
+    );
+    assert!((1..=4).contains(&c.status().compile_threads));
+}
+
+#[test]
+fn rejected_after_index_and_read_set_conflict() {
+    let (p, c, rx) = Provider::setup("Old", "");
+    let (gate, entered, resume) = Gate::new();
+    *p.validation.lock() = Some(gate);
+    c.request(build(1), BuildTrigger::Initial).unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    c.request(build(2), BuildTrigger::Refresh).unwrap();
+    resume.send(()).unwrap();
+    rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(c.latest().unwrap().sequence, 1);
+    assert_eq!(c.snapshot().unwrap().id, build(2));
+    *p.conflict.lock() = Some(build(4));
+    c.request(build(3), BuildTrigger::Refresh).unwrap();
+    rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(c.latest().unwrap().sequence, 2);
+    assert_eq!(c.snapshot().unwrap().id, build(4));
+    assert_eq!(*p.requests.lock(), [build(1), build(2), build(3), build(4)]);
+}
+
+#[test]
+fn failure_retains_only_same_epoch_and_wakes_coalesce() {
+    let (p, c, rx) = Provider::setup("Valid", "");
+    let slow = c.subscribe();
+    let ok = publish(&c, &rx, build(1));
+    let old = ok.last_success.as_ref().unwrap();
+    p.text.lock().0 = "#unknownvariable".into();
+    let bad = publish(&c, &rx, build(2));
+    assert_eq!(bad.outcome, CompileOutcome::Failure);
+    assert_eq!(p.validations.lock()[1].1, CompileOutcome::Failure);
+    assert!(Arc::ptr_eq(old, bad.last_success.as_ref().unwrap()));
+    assert_eq!(c.ide_lease(build(1)).unwrap().world.build_id(), build(1));
+    assert_eq!(bad.source_map[&file(MAIN)].rev, FileRev(2));
+    let ix = c.diagnostics(build(2)).unwrap();
+    let mut hits = vec![];
+    ix.visit(file(MAIN), FileRev(2), 2..3, |d| hits.push(d));
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].line, hits[0].col), (Some(0), Some(1)));
+    ix.visit(file(MAIN), FileRev(1), 0..99, |_| panic!());
+    assert_eq!(slow.capacity(), Some(1));
+    assert_eq!(slow.len(), 1);
+    let next = BuildId::new(2, 0);
+    c.request(next, BuildTrigger::Edit).unwrap();
+    assert!(c.snapshot().is_none() && c.latest().is_none());
+    assert!(c.ide_lease(build(1)).is_err());
+    rx.recv_timeout(WAIT).unwrap();
+    assert!(c.latest().unwrap().last_success.is_none());
+    c.shutdown();
+    assert!(matches!(
+        c.request(next, BuildTrigger::Refresh),
+        Err(ServiceError::Stopped)
+    ));
+    assert!(rx.recv_timeout(WAIT).is_err());
+}
+
+#[test]
+fn docs_sample_renders_and_jumps_to_calculated_value() {
+    let docs = include_str!("../../../../docs/design/02-editor-and-preview-ux.md");
+    let sample = docs
+        .split("```typst")
+        .last()
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap()
+        .trim();
+    let (_, c, rx) = Provider::setup(sample, "");
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    let snapshot = c.snapshot().unwrap();
+    let mut text = String::new();
+    rendered(&snapshot.doc.pages()[0].frame, &mut text);
+    assert!(text.contains("0.8862"), "{text}");
+    let cursor = query(MAIN, sample.find("area(1)").unwrap() + 1);
+    let positions = c.jump_from_cursor(cursor).unwrap();
+    assert!(!positions.is_empty());
+    let hover = c
+        .hover(query(MAIN, sample.find("round(area").unwrap() + 2))
+        .unwrap()
+        .unwrap();
+    assert!(!hover.text.is_empty());
+}
+
+#[test]
+fn repeated_chapter_exact_utf8_click_round_trip_and_remap() {
+    let chapter = "= Sample\n\nÉté Target";
+    let main = "#include \"chapters/six.typ\"\n#include \"chapters/six.typ\"\n#pagebreak()\n#include \"chapters/six.typ\"";
+    let (_, c, rx) = Provider::setup(main, chapter);
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    let q = query(CHAPTER, chapter.find("Target").unwrap() + 2);
+    let matches = c.jump_from_cursor(q).unwrap();
+    assert_eq!(
+        matches.iter().map(|m| m.page_1based).collect::<Vec<_>>(),
+        [1, 1, 2]
+    );
+    let mut pos = nearest_visible(&matches, 2..=2, 1).unwrap();
+    assert_eq!(pos.page_1based, 2);
+    pos.x_pt += 0.1;
+    pos.y_pt -= 1.;
+    let target = c.jump_from_click(click(pos)).unwrap();
+    assert_eq!(
+        target,
+        JumpTarget::File {
+            file_id: file(CHAPTER),
+            path: PathBuf::from("project").join(CHAPTER),
+            byte_offset: q.byte_offset,
+            line: 2,
+            col: 6
+        }
+    );
+    let edit = EditTxn {
+        id: file(CHAPTER),
+        base_rev: FileRev(1),
+        new_rev: FileRev(2),
+        range_utf8: 0..0,
+        inserted: "汉\n".into(),
+        rope_snapshot: None,
+    };
+    let new = CursorQuery {
+        rev: FileRev(2),
+        byte_offset: q.byte_offset + 4,
+        ..q
+    };
+    assert!(matches!(c.jump_from_cursor(new), Err(ServiceError::Stale)));
+    assert_eq!(
+        c.jump_from_cursor_remapped(new, std::slice::from_ref(&edit))
+            .unwrap(),
+        matches
+    );
+    assert!(
+        matches!(c.jump_from_click_remapped(click(pos),FileRev(2),std::slice::from_ref(&edit)).unwrap(),
+        JumpTarget::File{line:3,col:6,byte_offset,..} if byte_offset==new.byte_offset)
+    );
+    assert!(
+        c.jump_from_cursor_remapped(
+            CursorQuery {
+                byte_offset: 3,
+                ..new
+            },
+            &[edit]
+        )
+        .is_err()
+    );
+    assert!(c.jump_from_cursor_remapped(new, &[]).is_err());
+    let s = c.snapshot().unwrap();
+    let headings: Vec<_> = s
+        .outline
+        .iter()
+        .filter(|e| e.kind == OutlineKind::Heading)
+        .collect();
+    assert_eq!(headings.len(), 3, "{headings:?}");
+    assert_ne!(headings[0].id, headings[1].id);
+    assert_eq!(headings[2].page, Some(2));
+}
+
+#[test]
+fn real_autocomplete_on_incomplete_source() {
+    let (_, c, rx) = Provider::setup("#calc.sq", "");
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Failure);
+    let items = c.complete(query(MAIN, 8), true).unwrap();
+    let sqrt = items.iter().find(|item| item.label == "sqrt").unwrap();
+    assert!(sqrt.insert_text.starts_with("sqrt"));
+    assert_eq!(sqrt.replace_utf8, 6..8);
+    assert!(c.complete(query(MAIN, 99), true).is_err());
+}
+
+#[test]
+fn outline_separates_tables_figures_and_labels_without_duplicate_rows() {
+    use OutlineKind::{Equation, Figure, Heading, Label, Table};
+    let main = r#"
+= Results <results>
+#let icon = bytes("<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><circle r='3'/></svg>")
+#figure(image(icon, format: "svg"), caption: [Photo]) <photo>
+#figure(table(columns: 2, [A], [B]), caption: [Data]) <data>
+#figure([Custom], caption: [Manual], kind: table) <manual>
+#table(columns: 1, [Value]) <standalone>
+#figure(table([Cell]), kind: image, caption: [Diagram]) <diagram>
+$ x = 1 $ <formula>
+"#;
+    let expected = [
+        Heading, Label, Figure, Label, Table, Label, Table, Label, Table, Label, Figure, Label,
+        Equation, Label,
+    ];
+    let kinds = |rows: &[OutlineEntry]| rows.iter().map(|e| e.kind).collect::<Vec<_>>();
+    let syntax = syntax_outline(&Source::new(file(MAIN), main.into()));
+    assert_eq!(kinds(&syntax), expected, "{syntax:?}");
+
+    let (_, c, rx) = Provider::setup(main, "");
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    let ix = c.search_index(build(1)).unwrap();
+    assert_eq!(kinds(&ix.outline), expected, "{:?}", ix.outline);
+    assert!(ix.outline.iter().all(|e| e.page == Some(1)));
+    let titles = ix
+        .outline
+        .iter()
+        .filter(|e| matches!(e.kind, Figure | Table))
+        .map(|e| e.title.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(titles, ["Photo", "Data", "Manual", "standalone", "Diagram"]);
+    assert_eq!(ix.search("#Data", 0).len(), 1);
+    assert_eq!(ix.search("@standalone", 0).len(), 1);
+}
+
+#[test]
+fn resolved_table_kind_replaces_syntax_guess_and_preserves_reused_body() {
+    let main = r#"
+#let data = table([Cell])
+#figure(data, caption: [Computed])
+#pagebreak()
+#data
+"#;
+    let (_, c, rx) = Provider::setup(main, "");
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    let s = c.snapshot().unwrap();
+    assert_eq!(s.outline.len(), 2, "{:?}", s.outline);
+    assert_eq!(s.outline[0].title, "Computed");
+    for (i, e) in s.outline.iter().enumerate() {
+        assert_eq!(e.kind, OutlineKind::Table);
+        assert_eq!(e.page, Some(i as u32 + 1));
+    }
+}
+
+#[test]
+fn geometry_dynamic_outline_and_search() {
+    let main = r#"#set page(width: 220pt, height: 300pt)
+#for n in range(2) { heading(level: 2)[Dynamic #n] }
+#figure([Sample],caption: [Example]) <demo>
+$ x = 1 $ <eq>
+#set page(width: 340pt, height: 400pt)
+= Static
+"#;
+    let (_, c, rx) = Provider::setup(main, "");
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    let s = c.snapshot().unwrap();
+    assert_eq!(&*s.pages.widths, &[220., 340.]);
+    assert_eq!(&*s.pages.heights, &[300., 400.]);
+    assert_ne!(s.pages.structural_hashes[0], s.pages.structural_hashes[1]);
+    let ix = c.search_index(build(1)).unwrap();
+    assert_eq!(ix.search("#Dyn", 0).len(), 2);
+    assert_eq!(ix.search("@demo", 0).len(), 1);
+    assert_eq!(ix.search("/main", 0).len(), 1);
+    for kind in [
+        OutlineKind::Heading,
+        OutlineKind::Figure,
+        OutlineKind::Label,
+        OutlineKind::Equation,
+    ] {
+        assert!(
+            s.outline.iter().any(|e| e.kind == kind && e.page.is_some()),
+            "{:?}",
+            s.outline
+        );
+    }
+    assert_eq!(
+        s.outline
+            .iter()
+            .filter(|e| e.kind == OutlineKind::Heading)
+            .count(),
+        3,
+        "{:?}",
+        s.outline
+    );
+}
+
+#[test]
+fn hints_keep_order_and_secondary_locations() {
+    let world = TestWorld::new(build(1), "abc", "é\n你a", None);
+    let d = SourceDiagnostic::error(DiagSpan::from_range(file(MAIN), 1..2), "error")
+        .with_hint("first")
+        .with_spanned_hint("second", DiagSpan::from_range(file(CHAPTER), 6..7))
+        .with_hint("third");
+    let d = index::diagnostic(&world, &d);
+    assert_eq!(
+        d.hints
+            .iter()
+            .map(|h| h.message.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second", "third"]
+    );
+    assert!(d.hints[0].location.is_none());
+    let loc = d.hints[1].location.as_ref().unwrap();
+    assert_eq!((loc.file_id, loc.line, loc.col), (file(CHAPTER), 1, 1));
+}
+
+#[test]
+fn live_debounce_override_reschedules_only_edits_and_restores_ewma() {
+    let (provider, compiler, wake) = Provider::setup("First", "");
+    let (gate, entered, resume) = Gate::new();
+    *provider.gate.lock() = Some(gate);
+    compiler.set_debounce(Some(Duration::from_millis(37)));
+    compiler.request(build(1), BuildTrigger::Initial).unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+
+    // Keep the lane busy so deadlines can be asserted without sleeping.
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    let due = || compiler.entry.state.lock().pending.unwrap().due;
+    {
+        let mut state = compiler.entry.state.lock();
+        state.timing.sample(600.);
+        state.enqueue(build(2), BuildTrigger::Edit, start);
+        state.enqueue(build(3), BuildTrigger::ExternalChange, start + ms(10));
+    }
+    assert_eq!(due(), start + ms(47));
+    compiler.set_debounce(None);
+    assert_eq!(due(), start + ms(130));
+    compiler.set_debounce(Some(Duration::MAX));
+    assert_eq!(due(), start + ms(400));
+    compiler.set_debounce(Some(Duration::ZERO));
+    assert_eq!(due(), start + ms(10));
+
+    compiler.request(build(3), BuildTrigger::Refresh).unwrap();
+    let immediate = due();
+    compiler.set_debounce(Some(ms(200)));
+    assert_eq!(due(), immediate);
+    resume.send(()).unwrap();
+    wake.recv_timeout(WAIT).unwrap();
+    assert_eq!(compiler.latest().unwrap().id, build(3));
+    assert_eq!(*provider.requests.lock(), [build(1), build(3)]);
+}
+
+#[test]
+fn deterministic_debounce_and_cap() {
+    let mut state = State::default();
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(state.timing.debounce(), ms(50));
+    state.timing.pages = 1000;
+    assert_eq!(state.timing.debounce(), ms(80));
+    state.timing.pages = 0;
+    state.timing.sample(100.);
+    state.timing.sample(500.);
+    assert_eq!(state.timing.ewma, Some(200.));
+    assert_eq!(state.timing.debounce(), ms(80));
+    state.timing.sample(1800.);
+    assert_eq!(state.timing.debounce(), ms(120));
+    state.timing.sample(10000.);
+    assert_eq!(state.timing.debounce(), ms(180));
+    for i in 0..20 {
+        state.enqueue(build(i), BuildTrigger::Edit, start + ms(i * 20));
+    }
+    assert_eq!(state.pending.unwrap().due, start + ms(400));
+    state.enqueue(build(21), BuildTrigger::Refresh, start + ms(381));
+    assert_eq!(state.pending.unwrap().due, start + ms(381));
+}
+
+#[test]
+fn link_clicks_return_url_position_or_miss() {
+    let text = r#"#link("https://example.org")[External] #link(<dest>)[Internal]
+#pagebreak()
+= Destination <dest>"#;
+    let (_, c, rx) = Provider::setup(text, "");
+    let result = publish(&c, &rx, build(1));
+    assert_eq!(
+        result.outcome,
+        CompileOutcome::Success,
+        "{:?}",
+        result.diagnostics
+    );
+    let resolve = |word: &str| {
+        let mut pos = c
+            .jump_from_cursor(query(MAIN, text.find(word).unwrap() + 1))
+            .unwrap()[0];
+        pos.x_pt += 0.1;
+        pos.y_pt -= 1.;
+        c.jump_from_click(click(pos)).unwrap()
+    };
+    assert_eq!(
+        resolve("External"),
+        JumpTarget::Url("https://example.org".into())
+    );
+    assert!(matches!(
+        resolve("Internal"),
+        JumpTarget::Page { page_1based: 2, .. }
+    ));
+    assert_eq!(
+        c.jump_from_click(click(PagePosition {
+            page_1based: 1,
+            x_pt: 0.,
+            y_pt: 0.
+        }))
+        .unwrap(),
+        JumpTarget::None
+    );
+    let ix = c.search_index(build(1)).unwrap();
+    assert_eq!(ix.heading_at_page(2, 500.).unwrap().title, "Destination");
+    assert_eq!(
+        ix.heading_at_source(file(MAIN), text.len()).unwrap().page,
+        Some(2)
+    );
+}
+
+fn flush(runtime: &Runtime) {
+    // Two fences put a complete maintenance turn (including retain) behind
+    // each change in external ownership, independent of the RSS sample clock.
+    struct Fence(Sender<()>);
+    impl Drop for Fence {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    for _ in 0..2 {
+        let (tx, rx) = bounded(1);
+        runtime.send(Event::Release(Box::new(Fence(tx))));
+        rx.recv_timeout(WAIT).unwrap();
+    }
+}
+
+/// Freeze maintenance after all prior handoffs. While parked we can prove
+/// that dropping the last UI lease does not run a destructor on that thread.
+fn park(runtime: &Runtime) -> Sender<()> {
+    struct Park(Gate);
+    impl Drop for Park {
+        fn drop(&mut self) {
+            let _ = self.0.entered.send(());
+            let _ = self.0.resume.recv_timeout(WAIT);
+        }
+    }
+    flush(runtime);
+    let (gate, entered, resume) = Gate::new();
+    runtime.send(Event::Release(Box::new(Park(gate))));
+    entered.recv_timeout(WAIT).unwrap();
+    resume
+}
+
+#[test]
+fn document_only_lease_does_not_pin_the_entire_snapshot() {
+    let (provider, c, rx) = Provider::setup("First", "");
+    let first = publish(&c, &rx, build(1));
+    let old = Arc::downgrade(first.last_success.as_ref().unwrap());
+    let doc = first.last_success.as_ref().unwrap().doc.clone();
+    let document = Arc::downgrade(&doc);
+    drop(first);
+    provider.text.lock().0 = "Second".into();
+    publish(&c, &rx, build(2));
+    let resume = park(&c.entry.runtime);
+    assert!(old.upgrade().is_none());
+    drop(doc);
+    assert_eq!(document.strong_count(), 1);
+    drop(resume);
+    flush(&c.entry.runtime);
+    assert!(document.upgrade().is_none());
+    c.shutdown();
+    flush(&c.entry.runtime);
+    assert_eq!(Arc::strong_count(&provider), 1);
+}
+
+#[test]
+fn independent_ui_leases_retire_on_maintenance_after_switch_and_shutdown() {
+    let (provider, c, rx) = Provider::setup("= Heading\n\nBody", "");
+    let runtime = c.entry.runtime.clone();
+    let (tx, drops) = crossbeam_channel::unbounded();
+    *provider.released.lock() = Some(tx);
+    let slow = c.subscribe();
+    let fast = c.subscribe();
+    let first = publish(&c, &rx, build(1));
+    fast.recv_timeout(WAIT).unwrap();
+    let second_reader = c.latest().unwrap();
+    assert!(Arc::ptr_eq(&first, &second_reader));
+    let snapshot = c.snapshot().unwrap();
+    let pages = snapshot.pages.clone();
+    let outline = snapshot.outline.clone();
+    let doc = snapshot.doc.clone();
+    let sources = first.source_map.clone();
+    let diagnostics = first.diagnostics.clone();
+    let tree = c.diagnostics(build(1)).unwrap();
+    let search = c.search_index(build(1)).unwrap();
+    let world = c.ide_lease(build(1)).unwrap().world;
+    let publication = Arc::downgrade(&first);
+    let preview = Arc::downgrade(&snapshot);
+    drop(first);
+    // Switching entry immediately unpublishes the old result. Both readers
+    // can still hold the data they obtained from the first notification.
+    publish(&c, &rx, BuildId::new(2, 0));
+    assert_eq!(slow.len(), 1);
+    assert_eq!(fast.len(), 1);
+    drop(c);
+    let resume = park(&runtime);
+    drop(second_reader);
+    drop(snapshot);
+    assert_eq!(publication.strong_count(), 1);
+    assert!(preview.strong_count() > 0);
+    drop(resume);
+    let resume = park(&runtime);
+    assert_eq!(publication.strong_count(), 0);
+    assert_eq!(preview.strong_count(), 0);
+    // Every remaining parent and child has a separate background pin.
+    macro_rules! release {
+        ($($value:ident),*) => {
+            $(let $value={
+                let weak=Arc::downgrade(&$value);
+                drop($value);
+                assert!(weak.strong_count()>0,stringify!($value));
+                weak
+            };)*
+        }
+    }
+    release!(
+        tree,
+        search,
+        doc,
+        pages,
+        sources,
+        outline,
+        diagnostics,
+        world
+    );
+    drop(resume);
+    flush(&runtime);
+    for n in [
+        tree.strong_count(),
+        search.strong_count(),
+        doc.strong_count(),
+        pages.strong_count(),
+        sources.strong_count(),
+        outline.strong_count(),
+        diagnostics.strong_count(),
+        world.strong_count(),
+    ] {
+        assert_eq!(n, 0);
+    }
+    let mut actual: Vec<_> = drops.try_iter().collect();
+    actual.sort();
+    assert_eq!(
+        actual,
+        [
+            (build(1), "typst-maintenance".into()),
+            (BuildId::new(2, 0), "typst-maintenance".into())
+        ]
+    );
+}
+
+#[test]
+fn repeated_failures_share_one_success_without_pinning_failed_publications() {
+    let (provider, c, rx) = Provider::setup("= Success", "");
+    let first = publish(&c, &rx, build(1));
+    let old = Arc::downgrade(first.last_success.as_ref().unwrap());
+    let world = Arc::downgrade(&c.ide_lease(build(1)).unwrap().world);
+    drop(first);
+    provider.text.lock().0 = "#unknown_variable".into();
+    let mut failures = Vec::new();
+    for n in 2..=21 {
+        let failure = publish(&c, &rx, build(n));
+        assert_eq!(failure.outcome, CompileOutcome::Failure);
+        assert!(Arc::ptr_eq(
+            failure.last_success.as_ref().unwrap(),
+            &old.upgrade().unwrap()
+        ));
+        failures.push((
+            Arc::downgrade(&failure),
+            Arc::downgrade(&failure.diagnostics),
+            Arc::downgrade(&c.search_index(build(n)).unwrap()),
+            Arc::downgrade(&c.diagnostics(build(n)).unwrap()),
+        ));
+    }
+    flush(&c.entry.runtime);
+    for (p, d, s, t) in &failures[..19] {
+        assert_eq!(
+            (
+                p.strong_count(),
+                d.strong_count(),
+                s.strong_count(),
+                t.strong_count()
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+    // The live publication, snapshot slot, IDE lease and one pin. The
+    // successful world is held only by the IDE lease and one pin.
+    assert_eq!(old.strong_count(), 4);
+    assert_eq!(world.strong_count(), 2);
+    let late = c.latest().unwrap();
+    c.shutdown();
+    let resume = park(&c.entry.runtime);
+    drop(late);
+    assert_eq!(failures[19].0.strong_count(), 1);
+    drop(resume);
+    flush(&c.entry.runtime);
+    assert_eq!(old.strong_count(), 0);
+    assert_eq!(world.strong_count(), 0);
+    assert_eq!(failures[19].1.strong_count(), 0);
+}
+
+#[test]
+fn late_world_drop_is_reaped_without_another_compiler_event() {
+    let (provider, c, rx) = Provider::setup("A", "");
+    let (sender, drops) = bounded(1);
+    *provider.released.lock() = Some(sender);
+    publish(&c, &rx, build(1));
+    let world = c.ide_lease(build(1)).unwrap().world;
+    c.shutdown();
+    flush(&c.entry.runtime);
+    drop(c);
+    assert!(drops.is_empty());
+    drop(world);
+    assert_eq!(
+        drops.recv_timeout(WAIT).unwrap(),
+        (build(1), "typst-maintenance".into())
+    );
+}
+
+#[test]
+fn transient_query_world_and_last_project_release_off_caller() {
+    let (provider, c, rx) = Provider::setup("Main", "#calc.sq");
+    publish(&c, &rx, build(1));
+    let (world_tx, world_rx) = bounded(1);
+    *provider.released.lock() = Some(world_tx);
+    let (project_tx, project_rx) = bounded(1);
+    *provider.provider_drop.lock() = Some(project_tx);
+    drop(provider);
+    // An unrelated file gets an independent freeze, then fails validation.
+    // Neither the early return nor dropping the compiler can destroy it here.
+    let resume = park(&c.entry.runtime);
+    let stale = CursorQuery {
+        rev: FileRev(42),
+        ..query(CHAPTER, 8)
+    };
+    assert!(matches!(c.complete(stale, true), Err(ServiceError::Stale)));
+    drop(c);
+    assert!(world_rx.is_empty() && project_rx.is_empty());
+    drop(resume);
+    assert_eq!(
+        world_rx.recv_timeout(WAIT).unwrap(),
+        (build(1), "typst-maintenance".into())
+    );
+    assert_eq!(project_rx.recv_timeout(WAIT).unwrap(), "typst-maintenance");
+}
+
+#[test]
+fn stale_inflight_build_cannot_publish_after_shutdown() {
+    let (provider, c, rx) = Provider::setup("First", "");
+    let (gate, entered, resume) = Gate::new();
+    *provider.gate.lock() = Some(gate);
+    c.request(build(1), BuildTrigger::Initial).unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    c.shutdown();
+    resume.send(()).unwrap();
+    assert!(rx.recv_timeout(WAIT).is_err());
+    assert!(c.latest().is_none());
+    assert!(c.status().stopped);
+}
+
+#[test]
+fn interval_tree_matches_linear_scan_for_nested_and_empty_ranges() {
+    let world = TestWorld::new(build(1), "", "", None);
+    let file = world.main();
+    let items: Arc<[_]> = (0..1000)
+        .map(|i| {
+            let mut d = index::project_error(i.to_string());
+            d.file_path = world.path_for(file);
+            let start = i * 971 % 1024;
+            d.byte_range = Some(start..start + (i % 27) * 8);
+            d
+        })
+        .collect();
+    let ix = DiagnosticIndex::new(build(1), &world.source_map(), items.clone());
+    for start in (0..1100).step_by(7) {
+        let window = start..start + 17;
+        let mut hits = vec![];
+        ix.visit(file, FileRev(1), window.clone(), |d| hits.push(&d.message));
+        let mut expected: Vec<_> = items
+            .iter()
+            .filter(|d| {
+                let range = d.byte_range.as_ref().unwrap();
+                range.start < window.end && range.end.max(range.start + 1) > window.start
+            })
+            .map(|d| &d.message)
+            .collect();
+        expected.sort_unstable();
+        hits.sort_unstable();
+        assert_eq!(hits, expected)
+    }
+}
+
+#[test]
+fn unrelated_buffer_completes_and_hovers_at_new_revision_without_rebuilding() {
+    let (provider, c, rx) = Provider::setup("Main", "old");
+    let publication = publish(&c, &rx, build(1));
+    assert!(!publication.source_map.contains_key(&file(CHAPTER)));
+    provider.text.lock().1 = "#calc.sq".into();
+    *provider.chapter_rev.lock() = Some(FileRev(2));
+    let q = CursorQuery {
+        rev: FileRev(2),
+        ..query(CHAPTER, 8)
+    };
+    assert!(
+        c.complete(q, true)
+            .unwrap()
+            .iter()
+            .any(|item| item.label == "sqrt")
+    );
+    provider.text.lock().1 = "#calc.sqrt(4)".into();
+    *provider.chapter_rev.lock() = Some(FileRev(3));
+    assert!(matches!(c.complete(q, true), Err(ServiceError::Stale)));
+    assert!(
+        c.hover(CursorQuery {
+            rev: FileRev(3),
+            ..q
+        })
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(c.latest().unwrap().sequence, 1);
+    assert_eq!(provider.validations.lock().len(), 1);
+}
+
+#[test]
+fn one_span_wrapped_across_pages_only_returns_exact_cluster() {
+    let text = format!(
+        "#set page(width: 90pt,height: 60pt,margin: 5pt)\n{}",
+        "天地玄黄".repeat(90)
+    );
+    let (_, c, rx) = Provider::setup(&text, "");
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    let lease = c.ide_lease(build(1)).unwrap();
+    let source = lease.world.source(file(MAIN)).unwrap();
+    let offset = text.len() - 6;
+    let native = typst_ide::jump_from_cursor(&*lease.snapshot.doc, &source, offset);
+    assert!(native.len() > 1, "{native:?}");
+    let exact = c.jump_from_cursor(query(MAIN, offset)).unwrap();
+    assert_eq!(exact.len(), 1, "{exact:?}");
+    assert_eq!(
+        exact[0].page_1based as usize,
+        native.last().unwrap().page.get()
+    );
+}

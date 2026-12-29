@@ -1,0 +1,547 @@
+use super::*;
+use typeditor_export::engine::{ExportEngine, ExportError, ExportHandle};
+
+#[derive(Default)]
+pub(super) struct Export {
+    target: Option<BuildId>,
+    format: ExportFormat,
+    path: PathBuf,
+    pub(super) range: Option<PageRangeSpec>,
+    previous: bool,
+    waiting: bool,
+    checking: bool,
+    serial: u64,
+    conflicts: Vec<PathBuf>,
+    handle: Option<ExportHandle>,
+    progress: Option<ExportProgress>,
+    outcome: Option<ExportOutcome>,
+}
+fn extension(f: ExportFormat) -> &'static str {
+    match f {
+        ExportFormat::Pdf { .. } => "pdf",
+        ExportFormat::Png { .. } => "png",
+        ExportFormat::Svg => "svg",
+    }
+}
+fn timestamp(ms: u64) -> String {
+    let t = ms / 1000;
+    format!("{:02}:{:02}:{:02} UTC", t / 3600 % 24, t / 60 % 60, t % 60)
+}
+impl Export {
+    pub fn busy(&self) -> bool {
+        self.waiting || self.checking || self.handle.is_some()
+    }
+    pub fn invalidate(&mut self) {
+        self.serial += 1;
+        self.waiting = false;
+        self.checking = false;
+        self.conflicts.clear();
+        self.outcome = None;
+    }
+    pub(super) fn range(
+        &self,
+        input: &str,
+        total: u32,
+    ) -> Result<(PageRangeSpec, u32), PageRangeError> {
+        let range = match self.range {
+            Some(r) => r,
+            None => PageRangeSpec::parse(input, total)?,
+        };
+        let pages = range.resolve(total)?;
+        let count = if matches!(self.format, ExportFormat::Pdf { .. }) {
+            1
+        } else {
+            pages.end() - pages.start() + 1
+        };
+        Ok((range, count))
+    }
+    pub(super) fn change(&mut self, format: ExportFormat, page: u32) {
+        self.invalidate();
+        if extension(self.format) != extension(format) {
+            self.range = Some(if matches!(format, ExportFormat::Pdf { .. }) {
+                PageRangeSpec::All
+            } else {
+                PageRangeSpec::Current(page)
+            });
+        }
+        self.format = format;
+        self.path.set_extension(extension(format));
+    }
+    fn cancel(&mut self) {
+        if let Some(handle) = &self.handle {
+            handle.cancel()
+        } else {
+            self.invalidate();
+            self.outcome = Some(ExportOutcome::Cancelled { completed_files: 0 })
+        }
+    }
+}
+impl Workbench {
+    pub(super) fn start_export(
+        &mut self,
+        format: ExportFormat,
+        range: PageRangeSpec,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(p) = &self.project else { return };
+        if !self.export.busy() {
+            self.export = Export {
+                target: Some(p.vfs.build_id()),
+                format,
+                path: p.root().join(p.main()).with_extension(extension(format)),
+                range: Some(range),
+                serial: self.export.serial + 1,
+                ..Default::default()
+            };
+            self.export_input.update(cx, |v, cx| v.set_value("", w, cx));
+        }
+        self.show(Modal::Export, w, cx)
+    }
+    fn choose_output(&mut self, w: &mut Window, cx: &mut Cx) {
+        let title = self.t(K::ChooseLocation);
+        let path = self.export.path.clone();
+        let serial = self.export.serial;
+        work(
+            w,
+            cx,
+            move || {
+                rfd::FileDialog::new()
+                    .set_title(title)
+                    .set_file_name(name(&path))
+                    .save_file()
+            },
+            move |s, chosen, _, cx| {
+                if let Some(mut path) = chosen
+                    && serial == s.export.serial
+                    && !s.export.busy()
+                {
+                    path.set_extension(extension(s.export.format));
+                    s.export.path = path;
+                    s.export.invalidate();
+                    cx.notify()
+                }
+            },
+        )
+    }
+    fn export_request(&self, cx: &App) -> Result<ExportJobRequest, K> {
+        let p = self.project.as_ref().ok_or(K::MissingEntry)?;
+        if p.missing {
+            return Err(K::MissingEntry);
+        }
+        if !p.compiler.memory_status().allow_export() {
+            return Err(K::MemoryPressure);
+        }
+        let e = &self.export;
+        if Some(p.vfs.build_id()) != e.target || self.tabs.iter().any(|t| t.conflict) {
+            return Err(K::ReconfirmExport);
+        }
+        let publication = p.current().ok_or(K::ExportWaiting)?;
+        let snapshot = publication.last_success.clone().ok_or(K::CompileFailed)?;
+        let count = snapshot.pages.len() as u32;
+        let version =
+            if snapshot.id == publication.id && publication.outcome == CompileOutcome::Success {
+                ExportVersion::Current(publication.id)
+            } else if e.previous && publication.outcome == CompileOutcome::Failure {
+                let (_, compiled_at_unix_ms) = p
+                    .success_time
+                    .filter(|(id, _)| *id == snapshot.id)
+                    .ok_or(K::ReconfirmExport)?;
+                ExportVersion::ConfirmedPrevious {
+                    requested: publication.id,
+                    confirmed: snapshot.id,
+                    page_count: count,
+                    compiled_at_unix_ms,
+                }
+            } else {
+                return Err(K::ConfirmOldVersion);
+            };
+        let (range, _) = e
+            .range(&self.export_input.read(cx).value(), count)
+            .map_err(|_| K::InvalidRange)?;
+        Ok(ExportJobRequest {
+            job_id: e.serial,
+            snapshot,
+            version,
+            format: e.format,
+            range,
+            output_path: e.path.clone(),
+            overwrite: Arc::from([]),
+        })
+    }
+    fn submit_export(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.export.busy() {
+            return;
+        }
+        let request = match self.export_request(cx) {
+            Ok(request) => request,
+            Err(K::ExportWaiting) => {
+                self.export.waiting = true;
+                self.compile_now(w, cx);
+                cx.notify();
+                return;
+            }
+            Err(key) => {
+                self.notify_error(key, "", cx);
+                return;
+            }
+        };
+        self.notice = None;
+        self.export.outcome = None;
+        self.export.checking = true;
+        self.export.progress = None;
+        let approved = std::mem::take(&mut self.export.conflicts);
+        let serial = self.export.serial;
+        work(
+            w,
+            cx,
+            move || {
+                let result = ExportEngine::new().preflight(&request);
+                (request, result)
+            },
+            move |s, (r, result), _, cx| {
+                let mut request = r;
+                if s.export.serial != serial {
+                    retire(request, cx);
+                    return;
+                }
+                s.export.checking = false;
+                if s.export_request(cx).is_err() {
+                    retire(request, cx);
+                    s.notify_error(K::ReconfirmExport, "", cx);
+                    return;
+                }
+                match result {
+                    Ok(preview)
+                        if !preview.conflicts.is_empty() && approved != preview.conflicts =>
+                    {
+                        s.export.conflicts = preview.conflicts;
+                    }
+                    Ok(_) => {
+                        request.overwrite = approved.into();
+                        match ExportEngine::new().submit(&request) {
+                            Ok(handle) => s.export.handle = Some(handle),
+                            Err(err) => s.notify_error(K::ExportFailed, err, cx),
+                        }
+                    }
+                    Err(err) => s.notify_error(
+                        if matches!(err, ExportError::Pdf(_)) {
+                            K::PdfComplianceFailed
+                        } else {
+                            K::ExportFailed
+                        },
+                        err,
+                        cx,
+                    ),
+                }
+                retire(request, cx);
+                cx.notify()
+            },
+        );
+        cx.notify()
+    }
+    pub(super) fn poll_export(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.export.waiting
+            && self.project.as_ref().is_some_and(|p| {
+                p.current().is_some() || p.missing || Some(p.vfs.build_id()) != self.export.target
+            })
+        {
+            self.export.waiting = false;
+            self.submit_export(w, cx);
+        }
+        if let Some(handle) = &self.export.handle {
+            if let Ok(progress) = handle.progress.try_recv() {
+                self.export.progress = Some(progress);
+                cx.notify()
+            }
+            let result = match handle.result.try_recv() {
+                Ok(outcome) => outcome,
+                Err(crossbeam_channel::TryRecvError::Empty) => return,
+                Err(_) => ExportOutcome::Failed {
+                    completed_files: 0,
+                    message: String::new(),
+                },
+            };
+            if let ExportOutcome::Failed { message, .. } = &result {
+                tracing::error!("{message}")
+            }
+            self.export.outcome = Some(result);
+            self.export.handle = None;
+            self.export.progress = None;
+            cx.notify()
+        }
+    }
+    pub(super) fn export_caption(&self) -> Option<String> {
+        let e = &self.export;
+        if e.waiting {
+            return Some(self.t(K::ExportWaiting));
+        }
+        if let Some(progress) = e.progress
+            && let Some(total) = progress.total_files
+        {
+            return Some(
+                self.t(K::ExportProgress)
+                    .replace("{current}", &progress.completed_files.to_string())
+                    .replace("{total}", &total.to_string()),
+            );
+        }
+        if e.busy() {
+            return Some(self.t(K::ExportWriting));
+        }
+        e.outcome.as_ref().map(|result| match result {
+            ExportOutcome::Completed { .. } => self.t(K::ExportComplete),
+            ExportOutcome::Cancelled { completed_files } => self
+                .t(K::ExportCancelled)
+                .replace("{count}", &completed_files.to_string()),
+            ExportOutcome::Failed { .. } => self.t(K::ExportFailed),
+        })
+    }
+    pub(super) fn export_body(&self, cx: &mut Cx) -> Div {
+        let Some(p) = &self.project else { return col() };
+        let e = &self.export;
+        let ui = self.ui();
+        let total = self.total().unwrap_or(0);
+        let page = self.page(cx).unwrap_or(1);
+        let target = e.target.unwrap_or_default();
+        let mut body = col().gap_3().child(format!(
+            "{}   ·   {} {}.{}   ·   {}",
+            p.main().display(),
+            self.t(K::SourceVersion),
+            target.project_epoch,
+            target.r#gen,
+            self.t(K::TotalPages).replace("{total}", &total.to_string())
+        ));
+        if let Some(caption) = self.export_caption() {
+            body = body.child(caption);
+            if e.busy() {
+                return body.child(self.action(
+                    "cancel-export",
+                    self.t(K::CancelExport),
+                    false,
+                    cx,
+                    |s, _, cx| {
+                        s.export.cancel();
+                        cx.notify()
+                    },
+                ));
+            }
+            if matches!(e.outcome, Some(ExportOutcome::Completed { .. })) {
+                return body.child(self.primary_action(
+                    "reveal",
+                    self.t(K::OpenOutputFolder),
+                    "folder",
+                    cx,
+                    |s, _, cx| cx.reveal_path(&s.export.path),
+                ));
+            }
+        }
+        if p.missing {
+            return body.child(self.t(K::MissingEntry));
+        }
+        if p.vfs.build_id() != target {
+            return body
+                .child(self.t(K::ReconfirmExport))
+                .child(self.primary_action(
+                    "renew",
+                    self.t(K::Confirm),
+                    "check",
+                    cx,
+                    |s, _, cx| {
+                        s.export.target = s.project.as_ref().map(|p| p.vfs.build_id());
+                        s.export.invalidate();
+                        s.export.previous = false;
+                        cx.notify()
+                    },
+                ));
+        }
+        if p.current()
+            .is_some_and(|b| b.outcome == CompileOutcome::Failure)
+        {
+            body = body.child(self.t(K::CompileFailed));
+            if let Some((id, ms)) = p.success_time {
+                body = body
+                    .child(format!(
+                        "{} · {}.{} · {} · {}",
+                        self.t(K::ConfirmOldVersion),
+                        id.project_epoch,
+                        id.r#gen,
+                        timestamp(ms),
+                        self.t(K::TotalPages).replace("{total}", &total.to_string())
+                    ))
+                    .child(self.action(
+                        "old",
+                        self.t(K::ExportLastSuccess),
+                        e.previous,
+                        cx,
+                        |s, _, cx| {
+                            s.export.invalidate();
+                            s.export.previous = !s.export.previous;
+                            cx.notify()
+                        },
+                    ))
+            }
+            if !e.previous {
+                return body;
+            }
+        }
+        let mut formats = self.track();
+        for (i, f) in [self.settings.pdf(), self.settings.png(), ExportFormat::Svg]
+            .into_iter()
+            .enumerate()
+        {
+            formats = formats.child(self.action(
+                ("format", i),
+                extension(f).to_uppercase(),
+                extension(f) == extension(e.format),
+                cx,
+                move |s, _, cx| {
+                    s.export.change(f, page);
+                    cx.notify()
+                },
+            ))
+        }
+        body = body.child(row().gap_3().child(self.t(K::ExportFormat)).child(formats));
+        let options = match e.format {
+            ExportFormat::Pdf { .. } => vec![
+                (
+                    self.t(K::StandardPdf),
+                    ExportFormat::Pdf {
+                        pdf_standard: Some(PdfStandard::V_1_7),
+                    },
+                ),
+                (
+                    "PDF/A-2b".into(),
+                    ExportFormat::Pdf {
+                        pdf_standard: Some(PdfStandard::A_2b),
+                    },
+                ),
+                (
+                    "PDF/A-3b".into(),
+                    ExportFormat::Pdf {
+                        pdf_standard: Some(PdfStandard::A_3b),
+                    },
+                ),
+            ],
+            ExportFormat::Png { .. } => [144, 300, 600]
+                .map(|dpi| (format!("{dpi} DPI"), ExportFormat::Png { dpi }))
+                .to_vec(),
+            ExportFormat::Svg => vec![],
+        };
+        if !options.is_empty() {
+            body = body.child(
+                row()
+                    .gap_2()
+                    .child(self.t(if matches!(e.format, ExportFormat::Pdf { .. }) {
+                        K::PdfStandard
+                    } else {
+                        K::Resolution
+                    }))
+                    .children(options.into_iter().enumerate().map(|(i, (label, f))| {
+                        self.action(("option", i), label, e.format == f, cx, move |s, _, cx| {
+                            s.export.change(f, page);
+                            cx.notify()
+                        })
+                    })),
+            )
+        }
+        body = body.child(
+            row().gap_2().children(
+                [
+                    (K::AllPages, Some(PageRangeSpec::All)),
+                    (K::CurrentPage, Some(PageRangeSpec::Current(page))),
+                    (K::PageRange, None),
+                ]
+                .into_iter()
+                .map(|(k, r)| {
+                    self.action(
+                        ("range", k as usize),
+                        self.t(k).replace("{total}", &total.to_string()),
+                        e.range == r,
+                        cx,
+                        move |s, w, cx| {
+                            s.export.invalidate();
+                            s.export.range = r;
+                            if r.is_none() {
+                                s.export_input.update(cx, |i, cx| i.focus(w, cx))
+                            }
+                            cx.notify()
+                        },
+                    )
+                }),
+            ),
+        );
+        if e.range.is_none() {
+            body = body.child(
+                row()
+                    .gap_2()
+                    .child(self.t(K::PageRangeExample))
+                    .child(Input::new(&self.export_input)),
+            )
+        }
+        body = body.child(
+            row()
+                .gap_2()
+                .child(
+                    div()
+                        .truncate()
+                        .flex_1()
+                        .child(e.path.display().to_string()),
+                )
+                .child(self.action(
+                    "choose",
+                    self.t(K::ChooseLocation),
+                    false,
+                    cx,
+                    Self::choose_output,
+                )),
+        );
+        let pending = p.current().is_none();
+        match e.range(
+            &self.export_input.read(cx).value(),
+            if pending { u32::MAX } else { total },
+        ) {
+            Ok((_, n)) => {
+                if !pending {
+                    body = body.child(self.t(K::OutputCount).replace("{count}", &n.to_string()))
+                }
+            }
+            Err(error) => {
+                return body.child(div().text_color(rgb(ui.diagnostic_error)).child(self.t(
+                    match error {
+                        PageRangeError::Reversed => K::ReversedRange,
+                        PageRangeError::OutOfBounds { .. } => K::InvalidPage,
+                        _ => K::InvalidRange,
+                    },
+                )));
+            }
+        }
+        let overwrite = !e.conflicts.is_empty();
+        if overwrite {
+            body = body
+                .child(format!(
+                    "{} ({})",
+                    self.t(K::ConfirmOverwrite),
+                    e.conflicts.len()
+                ))
+                .child(
+                    div()
+                        .id("conflicts")
+                        .max_h(px(100.))
+                        .overflow_y_scroll()
+                        .children(
+                            e.conflicts
+                                .iter()
+                                .take(5)
+                                .map(|p| div().child(p.display().to_string())),
+                        ),
+                )
+        }
+        body.child(row().justify_end().child(self.primary_action(
+            "submit",
+            self.t(if overwrite { K::Overwrite } else { K::Export }),
+            "export",
+            cx,
+            Self::submit_export,
+        )))
+    }
+}

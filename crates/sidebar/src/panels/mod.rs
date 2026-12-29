@@ -1,0 +1,368 @@
+//! Mount one [Sidebar] as the first child of the work area when docked,
+//! last when floating (absolute overlay). Use [Sidebar::update_model] for
+//! rail clicks, Ctrl+B, selection changes and [SidebarModel::expect_build].
+//! Then call [Sidebar::queue_files], [Sidebar::queue_source] or
+//! [Sidebar::queue_outline] to prepare and publish indexes asynchronously.
+//! Subscribe to [SidebarEvent] to route navigation and restore editor focus.
+mod index;
+mod outline;
+mod packages;
+mod queue;
+mod view;
+
+use crate::contracts::{AppIntent, PanelState, RowId, SidebarTab};
+use index::List;
+pub use index::{FileKind, Row, RowKind};
+use outline::Chapters;
+pub use outline::source_outline;
+pub use packages::{ImportEdit, PackageCatalog, PackagePaths, PackageRow, plan_import};
+use std::path::{Path, PathBuf};
+pub use view::{Sidebar, SidebarEvent};
+
+pub const TABS: [SidebarTab; 4] = [
+    SidebarTab::Files,
+    SidebarTab::Outline,
+    SidebarTab::Packages,
+    SidebarTab::Symbols,
+];
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum InsertionMode {
+    Markup,
+    Math,
+    Code,
+}
+
+impl InsertionMode {
+    pub fn symbol(self, name: &str) -> String {
+        match self {
+            Self::Markup => format!("${name}$"),
+            Self::Math => name.into(),
+            Self::Code => format!("sym.{name}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Intent(AppIntent),
+    Copy(String),
+    FocusEditor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Preview,
+    SetMain,
+    Copy,
+    CycleVersion,
+    InsertHeading,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    pub visible: bool,
+    pub pinned: bool,
+    pub width: f32,
+}
+
+impl Placement {
+    pub fn occupied_width(self) -> f32 {
+        if self.visible && self.pinned {
+            self.width
+        } else {
+            0.
+        }
+    }
+}
+
+pub struct SidebarModel {
+    active: SidebarTab,
+    placement: Placement,
+    wide_visibility: Option<bool>,
+    available: f32,
+    lists: [List; 4],
+    main: Option<PathBuf>,
+    mode: Option<InsertionMode>,
+    chapters: Chapters,
+    categories: outline::Categories,
+    packages: PackageCatalog,
+    registry: bool,
+    queue: queue::Queues,
+    recycler: Option<gpui::BackgroundExecutor>,
+}
+
+impl Default for SidebarModel {
+    fn default() -> Self {
+        let mut lists = std::array::from_fn(|_| List::default());
+        lists[SidebarTab::Symbols as usize].replace(index::symbols());
+        Self {
+            active: SidebarTab::Files,
+            placement: Placement {
+                visible: true,
+                pinned: true,
+                width: 240.,
+            },
+            wide_visibility: None,
+            available: 400.,
+            lists,
+            main: None,
+            mode: None,
+            chapters: Chapters::default(),
+            categories: outline::Categories::default(),
+            packages: PackageCatalog::default(),
+            registry: false,
+            queue: queue::Queues::default(),
+            recycler: None,
+        }
+    }
+}
+
+impl SidebarModel {
+    pub fn active(&self) -> SidebarTab {
+        self.active
+    }
+    pub fn placement(&self) -> Placement {
+        let mut p = self.placement;
+        if self.wide_visibility.is_some() {
+            p.pinned = false;
+        }
+        if p.pinned {
+            p.width = p.width.min(self.available);
+        }
+        p
+    }
+
+    /// Remaining width after reserving rail and minimum editor/preview
+    /// widths. Temporary narrow overlays leave wide state intact.
+    pub fn fit(&mut self, available: f32) {
+        self.available = available.max(0.);
+        if self.available < 184. {
+            if self.wide_visibility.is_none() {
+                self.wide_visibility = Some(self.placement.visible);
+                self.placement.visible = false;
+            }
+        } else if let Some(visible) = self.wide_visibility.take() {
+            self.placement.visible = visible;
+        }
+    }
+    pub fn resize(&mut self, width: f32) {
+        if width.is_finite() {
+            self.placement.width = width.clamp(184., 400.);
+        }
+    }
+    pub fn set_pinned(&mut self, pinned: bool) {
+        self.placement.pinned = pinned;
+    }
+    pub fn toggle(&mut self) {
+        self.placement.visible = !self.placement.visible;
+    }
+    pub fn dismiss_overlay(&mut self) {
+        if !self.placement().pinned {
+            self.placement.visible = false;
+        }
+    }
+    pub fn show(&mut self, tab: SidebarTab) {
+        self.active = tab;
+        self.placement.visible = true;
+    }
+    pub fn rail(&mut self, tab: SidebarTab) {
+        if self.active == tab {
+            self.toggle()
+        } else {
+            self.show(tab)
+        }
+    }
+    pub fn set_target(&mut self, mode: Option<InsertionMode>) {
+        self.mode = mode;
+    }
+    pub fn set_main(&mut self, main: Option<PathBuf>) {
+        self.main = main;
+    }
+    pub fn main(&self) -> Option<&Path> {
+        self.main.as_deref()
+    }
+    pub fn missing_main(&self) -> bool {
+        self.main
+            .as_ref()
+            .is_some_and(|path| !self.list(SidebarTab::Files).contains(index::id(path)))
+    }
+
+    /// Supply relative paths, or absolute paths under root. Intents carry
+    /// absolute paths when root is absolute.
+    pub fn set_files(
+        &mut self,
+        root: &Path,
+        files: impl IntoIterator<Item = PathBuf>,
+        main: &Path,
+        dependencies: &[PathBuf],
+    ) {
+        self.main = Some(root.join(main));
+        self.list_mut(SidebarTab::Files)
+            .replace(index::files(root, files, dependencies));
+    }
+    pub fn collapse_to(&mut self, level: u32) {
+        self.list_mut(SidebarTab::Outline).expand_to(level);
+    }
+    pub fn set_packages(&mut self, catalog: PackageCatalog) {
+        self.packages = catalog;
+        self.show_registry(self.registry);
+    }
+    pub fn show_registry(&mut self, registry: bool) {
+        self.registry = registry;
+        let mut nodes = self.packages.rows(registry);
+        let old = self.list(SidebarTab::Packages);
+        for node in &mut nodes {
+            if let RowKind::Package(pkg) = &mut node.row.kind
+                && let Some(RowKind::Package(previous)) = old.get(node.row.id).map(|n| &n.row.kind)
+            {
+                pkg.retain_choice(previous);
+            }
+        }
+        self.list_mut(SidebarTab::Packages).replace(nodes);
+    }
+    fn list(&self, tab: SidebarTab) -> &List {
+        &self.lists[tab as usize]
+    }
+    fn list_mut(&mut self, tab: SidebarTab) -> &mut List {
+        &mut self.lists[tab as usize]
+    }
+    fn active_list(&self) -> &List {
+        self.list(self.active)
+    }
+    fn active_mut(&mut self) -> &mut List {
+        self.list_mut(self.active)
+    }
+    pub fn state(&self, tab: SidebarTab) -> &PanelState {
+        &self.list(tab).state
+    }
+    pub fn len(&self) -> usize {
+        self.active_list().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn row(&self, index: usize) -> Option<&Row> {
+        self.active_list().row(index)
+    }
+    /// The lazy slice requested by GPUI. No allocation or enumeration of the
+    /// off-screen prefix, including after a long scroll or a query change.
+    pub fn rows(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = &Row> {
+        (range.start..range.end.min(self.len())).filter_map(|i| self.row(i))
+    }
+    pub fn has_more(&self) -> bool {
+        self.active_list().has_more()
+    }
+    pub fn load_more(&mut self) -> usize {
+        self.active_mut().load_more()
+    }
+    pub fn search(&mut self, query: String) {
+        self.active_mut().search(query);
+    }
+    pub fn select(&mut self, id: RowId) {
+        self.active_mut().select(id);
+    }
+    pub fn toggle_row(&mut self, id: RowId) {
+        self.active_mut().toggle(id);
+    }
+    pub fn record_scroll(&mut self, first: usize, offset_px: f32) {
+        self.active_mut().record_scroll(first, offset_px);
+    }
+
+    pub fn execute(&mut self, command: Command) -> Option<Action> {
+        match command {
+            Command::Escape => {
+                if self.active_list().state.query.is_empty() {
+                    self.dismiss_overlay();
+                    return Some(Action::FocusEditor);
+                }
+                self.search(String::new());
+                return None;
+            }
+            Command::Up | Command::Down | Command::Left | Command::Right => {
+                self.active_mut().navigate(command);
+                return None;
+            }
+            Command::InsertHeading if self.mode.is_some() => {
+                return Some(Action::Intent(AppIntent::InsertText("= ".into())));
+            }
+            _ => {}
+        }
+        let mode = self.mode;
+        let id = self.active_list().state.selected?;
+        let node = self.active_mut().get_mut(id)?;
+        let intent = match (&mut node.row.kind, command) {
+            (
+                RowKind::File {
+                    kind: FileKind::Folder,
+                    ..
+                },
+                Command::Enter,
+            ) => {
+                self.toggle_row(id);
+                return None;
+            }
+            (RowKind::File { path, .. }, Command::Enter) => AppIntent::OpenFile(path.clone()),
+            (
+                RowKind::File {
+                    kind: FileKind::Typst,
+                    path,
+                    ..
+                },
+                Command::SetMain,
+            ) => AppIntent::SetMainEntry(path.clone()),
+            (
+                RowKind::Outline {
+                    location: Some(loc),
+                    ..
+                },
+                Command::Enter,
+            ) => AppIntent::JumpToSource(loc.clone()),
+            (
+                RowKind::Outline {
+                    position: Some(pos),
+                    ..
+                },
+                Command::Preview,
+            ) => AppIntent::JumpToPage(*pos),
+            (RowKind::Symbol { glyph }, Command::Copy) => return Some(Action::Copy(glyph.clone())),
+            (RowKind::Symbol { glyph }, Command::Enter) => {
+                let Some(mode) = mode else {
+                    return Some(Action::Copy(glyph.clone()));
+                };
+                AppIntent::InsertText(mode.symbol(&node.row.title))
+            }
+            (RowKind::Package(pkg), Command::CycleVersion) => {
+                pkg.cycle();
+                return None;
+            }
+            (RowKind::Package(pkg), Command::Copy) => return Some(Action::Copy(pkg.import())),
+            (RowKind::Package(pkg), Command::Enter) if mode.is_some() => {
+                AppIntent::InsertImport(pkg.import())
+            }
+            _ => return None,
+        };
+        if (matches!(intent, AppIntent::JumpToPage(_)) && self.chapters.stale)
+            || (matches!(intent, AppIntent::JumpToSource(_)) && !self.chapters.source_current)
+        {
+            return None;
+        }
+        match &intent {
+            AppIntent::SetMainEntry(path) => self.main = Some(path.clone()),
+            AppIntent::OpenFile(_) | AppIntent::JumpToPage(_) | AppIntent::JumpToSource(_) => {
+                self.dismiss_overlay()
+            }
+            _ => {}
+        }
+        Some(Action::Intent(intent))
+    }
+}
+
+#[cfg(test)]
+mod tests;

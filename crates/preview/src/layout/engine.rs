@@ -1,0 +1,647 @@
+use super::{
+    cache::{Cache, Charge, RenderStats},
+    digest::{Digest, Digests},
+    raster,
+};
+use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, ReadyRaster, RenderDemand};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, HashSet},
+    panic::{self, AssertUnwindSafe},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use typeditor_core::contracts::{BuildId, PreviewSnapshot, ViewEpoch};
+
+const HEAP_LIMIT: usize = 64;
+const READY_LIMIT: usize = 8;
+// Keep the full 64 MiB scratch envelope available even for dark paper.
+const MAX_WORKERS: usize = (64 << 20) / raster::SCRATCH_PER_WORKER;
+const QUIET: Duration = Duration::from_millis(100);
+
+/// A resident image in the canvas's map. Only the same verified drawing
+/// may substitute for a missing density, including a thumbnail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheHit {
+    pub key: RasterKey,
+    pub low_resolution: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tier {
+    Visible,
+    Neighbor,
+    Thumbnail,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Job {
+    build: BuildId,
+    epoch: ViewEpoch,
+    page: u32,
+    paper: PaperColorMode,
+    charge: Charge,
+    tier: Tier,
+    rank: usize,
+}
+
+impl Job {
+    fn priority(self) -> (Tier, usize) {
+        (self.tier, self.rank)
+    }
+    fn key(self) -> RasterKey {
+        self.charge.key
+    }
+}
+
+impl PartialEq for Job {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority() == other.priority()
+    }
+}
+impl Eq for Job {}
+impl PartialOrd for Job {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Job {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.priority().cmp(&self.priority())
+    }
+}
+
+struct Output {
+    // The submitted key identifies the reservation. Only a successful
+    // worker reports the actual allocated raster key.
+    job: Job,
+    raster: Option<(RasterKey, BgraBuffer)>,
+    elapsed: Duration,
+}
+
+struct Ready {
+    job: Job,
+    buffer: BgraBuffer,
+}
+
+struct Running {
+    cancel: Arc<AtomicBool>,
+    tier: Tier,
+}
+
+/// Single foreground owner for the active window. Construct once with 256 MiB
+/// (or a configured 192–384 MiB). No worker touches UI state. All handoff is
+/// by move, and the foreground never joins, waits on a worker, or hashes pages.
+///
+/// Publish the snapshot, submit the latest demand on each view change, and
+/// call begin_frame / pump / take_ready / lookup on subsequent frames while
+/// pending. During a pinch, lookup at the continuous zoom and defer the new
+/// bucket demand until stable for 80 ms. Keep one image map keyed by RasterKey.
+/// Drain retirement notifications even if the project is closed.
+pub struct RenderEngine {
+    pool: ThreadPool,
+    worker_limit: usize,
+    doc: Option<Arc<PreviewSnapshot>>,
+    digests: Arc<Digests>,
+    indexed_count: usize,
+    demand: Option<RenderDemand>,
+    thumbs: Vec<u32>,
+    cache: Cache,
+    queue: BinaryHeap<Job>,
+    running: HashMap<RasterKey, Running>,
+    ready: Vec<Ready>,
+    seen: HashSet<RasterKey>,
+    failed: HashSet<RasterKey>,
+    prefetched: HashSet<RasterKey>,
+    sender: Sender<Output>,
+    receiver: Receiver<Output>,
+    resume: Option<Instant>,
+    dirty: bool,
+    pressure: bool,
+}
+
+impl RenderEngine {
+    /// Construct with the default 256 MiB logical budget.
+    pub fn try_default() -> Result<Self, ThreadPoolBuildError> {
+        Self::new(256)
+    }
+
+    pub fn new(budget_mib: usize) -> Result<Self, ThreadPoolBuildError> {
+        let worker_limit = if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+            MAX_WORKERS
+        } else {
+            1
+        };
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(MAX_WORKERS)
+            .thread_name(|n| format!("typeditor-preview-{n}"))
+            .build()?;
+        // One completion slot per physical slot, even during a live reduction.
+        let (sender, receiver) = bounded(MAX_WORKERS);
+        Ok(Self {
+            pool,
+            worker_limit,
+            doc: None,
+            digests: Arc::default(),
+            indexed_count: 0,
+            demand: None,
+            thumbs: Vec::new(),
+            cache: Cache::new(budget_mib),
+            queue: BinaryHeap::with_capacity(HEAP_LIMIT),
+            running: HashMap::new(),
+            ready: Vec::with_capacity(READY_LIMIT),
+            seen: HashSet::with_capacity(HEAP_LIMIT),
+            failed: HashSet::new(),
+            prefetched: HashSet::new(),
+            sender,
+            receiver,
+            resume: None,
+            dirty: false,
+            pressure: false,
+        })
+    }
+
+    /// Supersede all old work. Old residents remain reusable by visual
+    /// identity within a project. None also initiates full retirement.
+    pub fn publish(&mut self, next: Option<Arc<PreviewSnapshot>>) {
+        if let (Some(old), Some(new)) = (&self.doc, &next) {
+            if new.id < old.id || Arc::ptr_eq(old, new) {
+                return;
+            }
+            if old.id.project_epoch != new.id.project_epoch {
+                self.cache.retire_all()
+            }
+        }
+        self.cancel_all();
+        self.failed.clear();
+        self.indexed_count = 0;
+        self.demand = None;
+        self.thumbs.clear();
+        self.resume = None;
+        self.dirty = false;
+        self.digests.cancel.store(true, Relaxed);
+        let old = std::mem::take(&mut self.digests);
+        let previous = self.doc.take().map(|snapshot| (snapshot, old));
+        self.doc = next.clone();
+        if let Some(doc) = next {
+            let digests = self.digests.clone();
+            self.pool.spawn(move || digests.index(&doc, previous));
+        } else {
+            self.cache.retire_all();
+            self.pool.spawn(move || drop(previous));
+        }
+    }
+
+    pub fn digest(&self, page: u32) -> Option<Digest> {
+        self.digests.get(page)
+    }
+    pub fn nearest(&self, digest: Digest, page: u32) -> Option<u32> {
+        self.digests.nearest(digest, page)
+    }
+    pub fn indexed(&self) -> bool {
+        self.doc.is_none() || self.digests.done()
+    }
+
+    /// The input contains only intersecting pages in physical order. Supply
+    /// the thumbnail list's visible and buffered rows, or [] when closed.
+    pub fn demand(&mut self, next: RenderDemand, thumbnails: &[u32]) {
+        if self.doc.as_ref().is_none_or(|doc| doc.id != next.build_id)
+            || self
+                .demand
+                .as_ref()
+                .is_some_and(|d| d.view_epoch > next.view_epoch)
+        {
+            return;
+        }
+        if next.velocity.abs() > 3. {
+            self.resume = Some(Instant::now() + QUIET)
+        }
+        let same = self.demand.as_ref().is_some_and(|d| {
+            d.view_epoch == next.view_epoch
+                && d.bucket == next.bucket
+                && d.paper == next.paper
+                && d.target_page == next.target_page
+                && d.visible == next.visible
+        });
+        if !same {
+            self.cancel_all();
+        } else if self.thumbs != thumbnails || next.velocity.abs() > 3. {
+            self.prefetched.clear();
+            self.cancel_below(if next.velocity.abs() > 3. {
+                Tier::Visible
+            } else {
+                Tier::Neighbor
+            });
+        }
+        self.thumbs.clear();
+        self.thumbs.extend_from_slice(thumbnails);
+        if !self.indexed() {
+            self.digests.prioritize(&next)
+        }
+        self.demand = Some(next);
+        self.dirty = true;
+    }
+
+    fn cancel_all(&mut self) {
+        self.queue.clear();
+        // A failed preflight is deterministic within a publication. Keep
+        // exact-key failures across scroll events, never across builds.
+        self.prefetched.clear();
+        for task in self.running.values() {
+            task.cancel.store(true, Relaxed)
+        }
+        for output in self.ready.drain(..) {
+            self.cache.dequeue(output.job.charge, false);
+            self.cache.stats.stale_drops += 1;
+        }
+    }
+
+    fn cancel_below(&mut self, priority: Tier) {
+        self.queue.retain(|job| job.tier <= priority);
+        for task in self.running.values().filter(|t| t.tier > priority) {
+            task.cancel.store(true, Relaxed)
+        }
+        self.ready.retain(|output| {
+            if output.job.tier <= priority {
+                return true;
+            }
+            self.cache.dequeue(output.job.charge, false);
+            self.cache.stats.stale_drops += 1;
+            false
+        });
+    }
+
+    fn key(&self, page: u32, demand: &RenderDemand, thumbnail: bool) -> Option<RasterKey> {
+        Some(
+            self.cache.limit(
+                self.digests
+                    .key(page, demand.paper, demand.bucket, thumbnail)?,
+            ),
+        )
+    }
+
+    fn valid(&self, job: Job) -> bool {
+        self.demand.as_ref().is_some_and(|d| {
+            d.build_id == job.build
+                && d.view_epoch == job.epoch
+                && d.paper == job.paper
+                && self.key(job.page, d, job.charge.thumbnail) == Some(job.key())
+        })
+    }
+
+    fn rebuild(&mut self) {
+        self.queue.clear();
+        self.dirty = false;
+        if let Some(demand) = self.demand.take() {
+            self.build_queue(&demand);
+            self.demand = Some(demand);
+        }
+    }
+
+    fn build_queue(&mut self, d: &RenderDemand) {
+        self.seen.clear();
+        let mut rank = 0;
+        let mut push = |this: &mut Self, page: u32, tier: Tier| {
+            let thumb = tier == Tier::Thumbnail;
+            let Some(key) = this.key(page, d, thumb) else {
+                return;
+            };
+            if this.cache.resident(key) {
+                if tier == Tier::Visible {
+                    this.cache.pin(key);
+                }
+                return;
+            }
+            if this.running.contains_key(&key)
+                || this.failed.contains(&key)
+                || (tier != Tier::Visible && this.prefetched.contains(&key))
+                || this.cache.retiring(key)
+                || this.ready.iter().any(|out| out.job.key() == key)
+                || !this.seen.insert(key)
+            {
+                return;
+            }
+            let Some(charge) = Charge::new(key, thumb) else {
+                return;
+            };
+            this.queue.push(Job {
+                build: d.build_id,
+                epoch: d.view_epoch,
+                page,
+                paper: d.paper,
+                charge,
+                tier,
+                rank,
+            });
+            rank += 1;
+        };
+        if let Some(target) = d.target_page {
+            push(self, target, Tier::Visible)
+        }
+        let mut waiting = d.target_page.is_some_and(|p| self.digest(p).is_none());
+        for page in super::center_out(&d.visible) {
+            if self.queue.len() == HEAP_LIMIT {
+                return;
+            }
+            waiting |= self.digest(page).is_none();
+            push(self, page, Tier::Visible);
+        }
+        if (waiting && !self.indexed())
+            || self.pressure
+            || self.resume.is_some()
+            || self.cache.shrinking()
+        {
+            return;
+        }
+        if let (Some(first), Some(last)) = (d.visible.first(), d.visible.last()) {
+            for delta in 1..=2 {
+                let mut neighbors = [
+                    last.page_1based.saturating_add(delta),
+                    first.page_1based.saturating_sub(delta),
+                ];
+                if d.velocity < 0. {
+                    neighbors.reverse()
+                }
+                for page in neighbors {
+                    if self.queue.len() == HEAP_LIMIT {
+                        return;
+                    }
+                    push(self, page, Tier::Neighbor);
+                }
+            }
+        }
+        for i in 0..self.thumbs.len() {
+            if self.queue.len() == HEAP_LIMIT {
+                return;
+            }
+            push(self, self.thumbs[i], Tier::Thumbnail);
+        }
+    }
+
+    fn dispatch(&mut self, job: Job) {
+        let doc = self
+            .doc
+            .clone()
+            .expect("jobs belong to an active publication");
+        let sender = self.sender.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running.insert(
+            job.key(),
+            Running {
+                cancel: cancel.clone(),
+                tier: job.tier,
+            },
+        );
+        self.cache.stats.raster_count += 1;
+        self.pool.spawn(move || {
+            let start = Instant::now();
+            let raster = panic::catch_unwind(AssertUnwindSafe(|| {
+                let page = &doc.doc.pages()[(job.page - 1) as usize];
+                raster::render(page, job.key(), job.paper, &cancel)
+            }))
+            .unwrap_or_else(|_| {
+                tracing::warn!(page = job.page, "preview raster failed");
+                None
+            });
+            // At most one result per active slot. A receiver disconnect
+            // means the whole engine was dropped.
+            let _ = sender.try_send(Output {
+                job,
+                raster: raster.filter(|_| !cancel.load(Relaxed)),
+                elapsed: start.elapsed(),
+            });
+        });
+    }
+
+    /// Collect completions and fill idle slots without blocking. A slot
+    /// reserves both its byte charge and a ready-queue position up front.
+    pub fn pump(&mut self) {
+        if self.resume.is_some_and(|until| Instant::now() >= until) {
+            self.resume = None;
+            self.dirty = true;
+        }
+        while let Ok(output) = self.receiver.try_recv() {
+            let job = output.job;
+            let task = self.running.remove(&job.key()).unwrap();
+            let current = !task.cancel.load(Relaxed) && self.valid(job);
+            if !current {
+                self.cache.finish(job.charge, None);
+                self.cache.stats.stale_drops += 1;
+            } else if let Some((actual, buffer)) = output.raster {
+                // A reduced page may coincide with an earlier thumbnail.
+                // Keep the existing owner and never replace a retiring key.
+                if actual != job.key() {
+                    self.cache.note_limit(actual)
+                }
+                let duplicate = self.cache.resident(actual)
+                    || self.cache.retiring(actual)
+                    || self.ready.iter().any(|entry| entry.job.key() == actual);
+                if duplicate {
+                    self.cache.finish(job.charge, None);
+                } else {
+                    let charge = Charge::new(actual, job.charge.thumbnail)
+                        .expect("a smaller raster fits the original reservation");
+                    self.cache.finish(job.charge, Some(charge));
+                    self.cache.stats.raster_ms = Some(output.elapsed.as_secs_f64() * 1000.);
+                    self.ready.push(Ready {
+                        job: Job { charge, ..job },
+                        buffer,
+                    });
+                }
+            } else {
+                self.cache.finish(job.charge, None);
+                self.failed.insert(job.key());
+            }
+            self.dirty = true;
+        }
+        self.cache.maintain();
+        // Sample before rebuilding. A publication racing the scan will
+        // advance progress and guarantee another pass without polling
+        // individual pages during frames with no new digest.
+        let count = self.digests.progress();
+        if self.dirty || self.indexed_count != count {
+            self.indexed_count = count;
+            self.rebuild();
+        }
+        while self.running.len() < self.worker_limit
+            && self.running.len() + self.ready.len() < READY_LIMIT
+        {
+            let Some(&job) = self.queue.peek() else { break };
+            if job.tier == Tier::Thumbnail
+                && (self
+                    .running
+                    .keys()
+                    .any(|k| k.page_digest == job.key().page_digest)
+                    || self.running.values().any(|t| t.tier == Tier::Visible)
+                    || self.ready.iter().any(|r| r.job.tier == Tier::Visible))
+            {
+                break;
+            }
+            if !self.cache.reserve(job.charge) {
+                if job.tier == Tier::Visible {
+                    self.cancel_below(Tier::Visible)
+                }
+                // If all entries are pinned, retry on actual state changes
+                // (demand, completion, retirement ack, pressure or budget).
+                // Don't keep an otherwise idle window animating forever.
+                self.queue.clear();
+                break;
+            }
+            self.queue.pop();
+            self.dispatch(job);
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.dirty
+            || !self.indexed()
+            || self.indexed_count != self.digests.progress()
+            || !self.queue.is_empty()
+            || !self.running.is_empty()
+            || !self.ready.is_empty()
+            || self.cache.has_events()
+            || self.cache.shrinking()
+            || self.resume.is_some()
+    }
+
+    /// Promote at most one current image within the remaining frame byte
+    /// limit. Move the allocation directly to the canvas image map. On
+    /// upload failure call evict and follow the usual retirement protocol.
+    pub fn take_ready(&mut self, max_bytes: usize) -> Option<ReadyRaster> {
+        loop {
+            let (i, out) = self
+                .ready
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, out)| out.job.priority())?;
+            let job = out.job;
+            if !self.valid(job) {
+                self.ready.swap_remove(i);
+                self.cache.dequeue(job.charge, false);
+                self.cache.stats.stale_drops += 1;
+                continue;
+            }
+            if job.key().tile_rect.byte_len()? > max_bytes {
+                return None;
+            }
+            let buffer = self.ready.swap_remove(i).buffer;
+            self.cache.dequeue(job.charge, true);
+            // Never spin servicing two prefetch requests that cannot fit
+            // together. Visible demand always overrides this suppression.
+            if job.tier != Tier::Visible {
+                self.prefetched.insert(job.key());
+            }
+            self.dirty = true;
+            return Some(ReadyRaster {
+                build_id: job.build,
+                view_epoch: job.epoch,
+                page_1based: job.page,
+                key: job.key(),
+                buffer,
+            });
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.cache.begin_frame()
+    }
+    pub fn pin(&mut self, key: RasterKey) -> bool {
+        self.cache.pin(key)
+    }
+
+    /// Touch and pin the closest verified resident for this frame.
+    pub fn lookup(&mut self, page: u32, bucket: i16, thumbnail: bool) -> Option<CacheHit> {
+        let paper = self
+            .demand
+            .as_ref()
+            .map_or(PaperColorMode::Standard, |d| d.paper);
+        let digest = self.digests.pixels(page, paper)?;
+        // Compare against the requested density, before either output or
+        // scratch limits. A normal paint only reads the digest and cache.
+        let wanted = if thumbnail {
+            self.digests.key(page, paper, bucket, true)?.dpi_bucket
+        } else {
+            bucket
+        };
+        let key = self.cache.closest(digest, wanted)?;
+        self.pin(key);
+        Some(CacheHit {
+            key,
+            low_resolution: key.dpi_bucket < wanted,
+        })
+    }
+
+    pub fn evict(&mut self, key: RasterKey) -> bool {
+        self.cache.evict(key)
+    }
+    pub fn retire_all(&mut self) {
+        self.cancel_all();
+        self.failed.clear();
+        self.cache.retire_all();
+        self.dirty = self.demand.is_some()
+    }
+    pub fn take_retired(&mut self) -> Option<RasterKey> {
+        self.cache.take_retired()
+    }
+
+    /// After removing the map entry, calling the platform drop_image, and
+    /// releasing the last drawing lease, return its logical bytes exactly once.
+    pub fn ack_retired(&mut self, key: RasterKey) {
+        self.cache.ack(key);
+        self.dirty = self.demand.is_some()
+    }
+
+    pub fn stats(&self) -> RenderStats {
+        RenderStats {
+            active_workers: self.running.len(),
+            // Include slots draining after a reduction until pump collects them.
+            total_workers: self.worker_limit.max(self.running.len()),
+            queued: self.queue.len(),
+            ..self.cache.stats
+        }
+    }
+
+    /// Supported concurrent whole-page raster jobs under the scratch budget.
+    pub fn worker_count_range() -> std::ops::RangeInclusive<usize> {
+        1..=MAX_WORKERS
+    }
+
+    /// Change admission on the next pump without rebuilding Rayon or waiting
+    /// for existing reservations. Indexing uses the same persistent pool.
+    pub fn set_worker_count(&mut self, workers: usize) {
+        let range = Self::worker_count_range();
+        self.worker_limit = workers.clamp(*range.start(), *range.end());
+    }
+
+    /// Shrink in two phases. Admissions resume only after enough retirements.
+    pub fn set_budget(&mut self, budget_mib: usize) {
+        self.cache.set_budget(budget_mib);
+        self.dirty = true
+    }
+
+    /// Hook for host RSS warnings. P0 remains live.
+    pub fn set_pressure(&mut self, pressure: bool) {
+        self.pressure = pressure;
+        if pressure {
+            self.cancel_below(Tier::Visible)
+        }
+        self.dirty = true;
+    }
+}
+
+impl Drop for RenderEngine {
+    fn drop(&mut self) {
+        self.digests.cancel.store(true, Relaxed);
+        for task in self.running.values() {
+            task.cancel.store(true, Relaxed)
+        }
+        let doc = self.doc.take();
+        let digests = std::mem::take(&mut self.digests);
+        self.pool.spawn(move || drop((doc, digests)));
+    }
+}

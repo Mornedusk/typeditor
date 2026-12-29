@@ -1,0 +1,423 @@
+use super::*;
+
+pub(super) fn coordinates(rope: &Rope, byte: usize) -> Option<(usize, usize)> {
+    if byte > rope.len() || !rope.is_char_boundary(byte) {
+        return None;
+    }
+    let point = rope.offset_to_point(byte);
+    let col =
+        rope.byte_to_char_idx(byte) - rope.byte_to_char_idx(rope.line_start_offset(point.row));
+    Some((point.row, col))
+}
+
+impl Workbench {
+    pub(super) fn layout(&mut self, preset: LayoutPreset, w: &mut Window, cx: &mut Cx) {
+        self.layout = preset;
+        self.temporary = false;
+        self.hud = false;
+        self.preview(
+            PreviewCommand::SetMode(if preset == LayoutPreset::Review {
+                PreviewViewMode::TwoPageSpread
+            } else {
+                PreviewViewMode::SingleContinuous
+            }),
+            cx,
+        );
+        if preset == LayoutPreset::Review {
+            self.focus_preview(w, cx)
+        } else {
+            self.focus_editor(w, cx)
+        }
+        cx.notify()
+    }
+    pub(super) fn focus_preview(&self, w: &mut Window, cx: &mut Cx) {
+        #[cfg(feature = "desktop")]
+        if let Some(v) = &self.canvas {
+            w.focus(&v.focus_handle(cx), cx);
+            return;
+        }
+        w.focus(&self.focus, cx)
+    }
+    pub(super) fn show_preview(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.temporary = self.layout == LayoutPreset::Write
+            || (self.layout == LayoutPreset::Split
+                && f32::from(w.viewport_size().width) < METRICS.single_pane_below);
+        self.focus_preview(w, cx);
+        cx.notify()
+    }
+    pub(super) fn intent(&mut self, intent: AppIntent, w: &mut Window, cx: &mut Cx) {
+        match intent {
+            AppIntent::OpenFile(path) => self.navigate(path, None, w, cx),
+            AppIntent::SetMainEntry(path) => {
+                let Some(p) = &self.project else { return };
+                let root = p.root().to_owned();
+                let entry = path.strip_prefix(&root).unwrap_or(&path);
+                if entry != p.main() {
+                    self.load(ProjectConfig::new(root, entry), true, w, cx)
+                }
+            }
+            AppIntent::JumpToSource(loc) => {
+                self.navigate(loc.path, Some((loc.byte_offset, self.now())), w, cx)
+            }
+            AppIntent::JumpToPage(pos) => {
+                self.show_preview(w, cx);
+                self.preview(PreviewCommand::Jump(pos), cx)
+            }
+            AppIntent::InsertText(text) => {
+                if let Some(v) = self.editor() {
+                    v.update(cx, |v, cx| v.insert_text(None, &text, w, cx));
+                }
+            }
+            AppIntent::InsertImport(text) => {
+                let (Some(p), Some(tab)) = (&self.project, self.active()) else {
+                    return;
+                };
+                let id = tab.id;
+                let vfs = p.vfs.clone();
+                let editor = tab.view.clone();
+                work(
+                    w,
+                    cx,
+                    move || {
+                        vfs.source(id)
+                            .ok()
+                            .and_then(|(rev, source)| Some((rev, plan_import(&source, &text)?)))
+                    },
+                    move |s, result, w, cx| {
+                        if let Some((rev, edit)) = result
+                            && s.editor().as_ref() == Some(&editor)
+                            && editor.read(cx).revision() == rev
+                        {
+                            match edit {
+                                ImportEdit::Locate(byte) => s.jump(byte, s.now(), w, cx),
+                                ImportEdit::Insert { byte_offset, text } => {
+                                    editor.update(cx, |v, cx| {
+                                        v.insert_text(Some(byte_offset..byte_offset), &text, w, cx)
+                                    });
+                                }
+                            }
+                        } else {
+                            s.notify_error(K::WaitingForLayout, "", cx)
+                        }
+                    },
+                )
+            }
+            AppIntent::TriggerExport => {
+                self.start_export(self.settings.pdf(), PageRangeSpec::All, w, cx)
+            }
+            AppIntent::ToggleDarkPaper => self.command(K::ToggleDarkPaper, w, cx),
+            AppIntent::SetLayoutPreset(preset) => self.layout(preset, w, cx),
+            AppIntent::FormatDocument => self.command(K::FormatDocument, w, cx),
+            AppIntent::SwitchTheme => self.command(K::SwitchTheme, w, cx),
+        }
+        cx.notify()
+    }
+    pub(super) fn activate(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
+        self.nav_serial += 1;
+        self.stop_follow(cx);
+        self.active = Some(id);
+        self.temporary = false;
+        if self.layout == LayoutPreset::Review {
+            self.layout(LayoutPreset::Split, w, cx)
+        }
+        self.sidebar
+            .update(cx, |s, cx| s.update_model(cx, |m| m.dismiss_overlay()));
+        self.selection(cx);
+        self.focus_editor(w, cx);
+        cx.notify()
+    }
+
+    pub(super) fn navigate(
+        &mut self,
+        path: PathBuf,
+        jump: Option<(usize, u64)>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(p) = &self.project else {
+            self.open(path, w, cx);
+            return;
+        };
+        let path = p.root().join(path);
+        let build = p.wanted;
+        if jump.is_some() && p.vfs.build_id() != build {
+            self.notify_error(K::WaitingForLayout, "", cx);
+            return;
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| t.path == path) {
+            if jump.is_some()
+                && (tab.conflict || p.vfs.revision(tab.id) != Some(tab.view.read(cx).revision()))
+            {
+                self.notify_error(K::FileChanged, name(&path), cx);
+                return;
+            }
+            self.activate(tab.id, w, cx);
+            if let Some((byte, at)) = jump {
+                self.jump(byte, at, w, cx)
+            }
+            return;
+        }
+        let vfs = p.vfs.clone();
+        self.nav_serial += 1;
+        let serial = self.nav_serial;
+        work(
+            w,
+            cx,
+            move || Opened::read(&vfs, &path),
+            move |s, result, w, cx| {
+                if s.nav_serial != serial {
+                    return;
+                }
+                let Some(p) = &s.project else { return };
+                let doc = match result {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        s.notify_error(K::OpenFailed, e, cx);
+                        return;
+                    }
+                };
+                if (jump.is_some() && p.vfs.build_id() != build)
+                    || p.vfs.revision(doc.id) != Some(doc.rev)
+                {
+                    s.notify_error(K::WaitingForLayout, "", cx);
+                    return;
+                }
+                let id = doc.id;
+                if s.tabs.iter().all(|t| t.id != id) {
+                    s.add_tab(doc, w, cx)
+                }
+                s.activate(id, w, cx);
+                if let Some((byte, at)) = jump {
+                    s.jump(byte, at, w, cx)
+                }
+            },
+        )
+    }
+
+    pub(super) fn jump(&mut self, byte: usize, at: u64, w: &mut Window, cx: &mut Cx) {
+        let Some(tab) = self.active() else { return };
+        let Some((line, col)) = coordinates(&tab.view.read(cx).snapshot(), byte) else {
+            self.notify_error(K::WaitingForLayout, "", cx);
+            return;
+        };
+        let loc = SourceLocation {
+            file_id: tab.id,
+            path: tab.path.clone(),
+            byte_offset: byte,
+            line,
+            col,
+        };
+        let pulse = EditorPulseTarget {
+            file_path: tab.path.clone(),
+            line_0based: line,
+            started_at_ms: at,
+        };
+        let now = self.now();
+        tab.view
+            .update(cx, |v, cx| v.jump_to(&loc, &pulse, now, w, cx));
+    }
+
+    pub(super) fn selection(&self, cx: &mut Cx) {
+        let sel = self.active().map(|t| t.view.read(cx).selection());
+        let mode = sel.map(|s| match s.mode {
+            SyntaxMode::Markup => InsertionMode::Markup,
+            SyntaxMode::Code => InsertionMode::Code,
+            SyntaxMode::Math => InsertionMode::Math,
+        });
+        self.sidebar.update(cx, |s, cx| {
+            s.update_model(cx, |m| {
+                m.set_target(mode);
+                if let Some(sel) = sel {
+                    m.follow_source(sel.file_id, sel.head_utf8)
+                }
+            })
+        })
+    }
+    pub(super) fn stop_follow(&mut self, cx: &mut Cx) {
+        self.follow_serial += 1;
+        self.settled = None;
+        #[cfg(feature = "desktop")]
+        if let (Some(v), Some(p)) = (&self.canvas, &self.project) {
+            v.update(cx, |v, _| v.follow(p.wanted, None))
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = cx;
+    }
+    pub(super) fn follow(&mut self, q: CursorQuery, w: &mut Window, cx: &mut Cx) {
+        #[cfg(not(feature = "desktop"))]
+        let _ = (q, w, cx);
+        #[cfg(feature = "desktop")]
+        {
+            let (Some(canvas), Some(p)) = (&self.canvas, &self.project) else {
+                return;
+            };
+            if canvas.read(cx).sync() != SyncLockState::Following
+                || q.build_id != p.wanted
+                || self.active != Some(q.file_id)
+            {
+                return;
+            }
+            if p.current().is_none() {
+                self.settled = Some(q);
+                return;
+            }
+            self.follow_serial += 1;
+            let serial = self.follow_serial;
+            let compiler = p.compiler.clone();
+            let page = canvas.read(cx).current_page().unwrap_or(1);
+            work(
+                w,
+                cx,
+                move || {
+                    compiler.jump_from_cursor(q).ok().and_then(|hits| {
+                        typeditor_core::compiler::nearest_visible(&hits, page..=page, page)
+                    })
+                },
+                move |s, pos, _, cx| {
+                    let (Some(canvas), Some(editor), Some(p), Some(pos)) =
+                        (&s.canvas, s.editor(), &s.project, pos)
+                    else {
+                        return;
+                    };
+                    let v = editor.read(cx);
+                    let sel = v.selection();
+                    if s.follow_serial != serial
+                        || p.vfs.build_id() != q.build_id
+                        || p.current().is_none()
+                        || sel.file_id != q.file_id
+                        || sel.rev != q.rev
+                        || sel.head_utf8 != q.byte_offset
+                        || v.is_composing(cx)
+                        || canvas.read(cx).sync() != SyncLockState::Following
+                    {
+                        return;
+                    }
+                    let target = BeaconTarget {
+                        page_1based: pos.page_1based,
+                        x_pt: pos.x_pt,
+                        y_pt: pos.y_pt,
+                        width_pt: 8.,
+                        height_pt: 12.,
+                        started_at_ms: s.now(),
+                    };
+                    canvas.update(cx, |v, cx| {
+                        v.follow(q.build_id, Some(target));
+                        cx.notify()
+                    });
+                },
+            )
+        }
+    }
+
+    pub(super) fn start_canvas(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.close_canvas(w, cx);
+        #[cfg(feature = "desktop")]
+        {
+            let Some(p) = &self.project else { return };
+            let compiler = p.compiler.clone();
+            let engine = match RenderEngine::new(self.settings.budget) {
+                Ok(e) => e,
+                Err(e) => {
+                    self.notify_error(K::PreviewUnavailable, e, cx);
+                    return;
+                }
+            };
+            let canvas = cx.new(|cx| PreviewCanvas::new(engine, compiler, self.started, cx));
+            canvas.update(cx, |v, cx| {
+                v.set_appearance(&self.theme, Arc::new(self.tr.clone()), self.settings.reduce);
+                v.command(PreviewCommand::SetPaper(self.settings.paper()));
+                v.command(PreviewCommand::SetSync(self.settings.sync()));
+                self.settings.configure_canvas(v);
+                if self.layout == LayoutPreset::Review {
+                    v.command(PreviewCommand::SetMode(PreviewViewMode::TwoPageSpread))
+                }
+                v.expect_build(p.wanted, false);
+                cx.notify()
+            });
+            cx.subscribe_in(&canvas, w, |s, v, event: &CanvasEvent, w, cx| {
+                if s.canvas.as_ref() != Some(v) {
+                    return;
+                }
+                match event {
+                    CanvasEvent::Source {
+                        intent: AppIntent::JumpToSource(loc),
+                        pulse,
+                        build_id,
+                    } => {
+                        if s.project
+                            .as_ref()
+                            .is_some_and(|p| p.vfs.build_id() == *build_id)
+                        {
+                            s.navigate(
+                                loc.path.clone(),
+                                Some((loc.byte_offset, pulse.started_at_ms)),
+                                w,
+                                cx,
+                            )
+                        }
+                    }
+                    CanvasEvent::Source { .. } => {}
+                    CanvasEvent::Url(url) => {
+                        if url.starts_with("https://") || url.starts_with("http://") {
+                            s.show(Modal::Url(url.clone()), w, cx)
+                        }
+                    }
+                    CanvasEvent::Problems => s.command(K::DrawerProblems, w, cx),
+                    CanvasEvent::Export { format, range, .. } => s.start_export(
+                        match format {
+                            ExportPreset::Pdf => s.settings.pdf(),
+                            ExportPreset::Png => s.settings.png(),
+                            ExportPreset::Svg => ExportFormat::Svg,
+                        },
+                        *range,
+                        w,
+                        cx,
+                    ),
+                    CanvasEvent::Sync(_) => s.stop_follow(cx),
+                    CanvasEvent::Paper(mode) => {
+                        s.settings.dark_paper = *mode == PaperColorMode::DarkPaper;
+                        s.settings.persist(cx)
+                    }
+                }
+            })
+            .detach();
+            self.canvas = Some(canvas);
+        }
+    }
+    pub(super) fn close_canvas(&mut self, w: &mut Window, cx: &mut Cx) {
+        #[cfg(feature = "desktop")]
+        if let Some(canvas) = self.canvas.take() {
+            canvas.update(cx, |v, cx| v.close(w, cx))
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = (w, cx);
+    }
+    pub(super) fn preview(&mut self, command: PreviewCommand, cx: &mut Cx) {
+        #[cfg(feature = "desktop")]
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, |v, cx| {
+                v.command(command);
+                cx.notify()
+            })
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = (command, cx);
+    }
+    pub(super) fn page(&self, cx: &App) -> Option<u32> {
+        #[cfg(feature = "desktop")]
+        if let Some(v) = &self.canvas {
+            return v.read(cx).current_page();
+        }
+        let _ = cx;
+        None
+    }
+    pub(super) fn total(&self) -> Option<u32> {
+        self.project
+            .as_ref()?
+            .latest
+            .as_ref()?
+            .last_success
+            .as_ref()
+            .map(|s| s.pages.len() as u32)
+    }
+}

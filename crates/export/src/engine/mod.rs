@@ -1,0 +1,360 @@
+//! Single-flight background export of a successful document lease.
+//!
+//! The caller waits for the requested build and passes its snapshot, or obtains
+//! explicit consent for a previous success after a failed build. Keep the time
+//! of publication alongside that snapshot in the caller. The snapshot records
+//! duration, so the caller must attest to the displayed wall-clock timestamp.
+//!
+//! Parse text with [`PageRangeSpec::parse`](crate::contracts::PageRangeSpec::parse).
+//! Run [`ExportEngine::preflight`] on a worker to warm the shared export thread,
+//! display the paths and conflicts,
+//! then set `request.overwrite` to the specific paths approved by the user.
+//! Use absolute output paths if the working directory can change.
+//!
+//! Borrow a named request from its owner. For foreground use, the compiler's
+//! retirement pin or a background owner must keep the snapshot and document
+//! alive until all foreground references have been released. Standalone users
+//! should retire the original request on that background owner, including on
+//! rejection. Borrowing a temporary sole owner would drop it at the end of the
+//! calling statement. A handle does not pin the snapshot for the caller.
+//!
+//! ```no_run
+//! use typeditor_export::contracts::ExportJobRequest;
+//! use typeditor_export::engine::{ExportEngine, ExportError, ExportHandle};
+//!
+//! fn start(request: &ExportJobRequest) -> Result<ExportHandle, ExportError> {
+//!     // The owner retains its request even when submission fails.
+//!     ExportEngine::new().submit(request)
+//! }
+//!
+//! // Keep the handle in the UI, polling once per frame. Call handle.cancel()
+//! // when the user requests cancellation.
+//! # fn poll(handle: &ExportHandle) {
+//! let progress = handle.progress.try_recv().ok();
+//! let outcome = handle.result.try_recv().ok();
+//! # }
+//! ```
+//!
+//! Dropping the handle detaches the job. Cancellation is cooperative. A Typst
+//! call in flight can finish, then its output is discarded before publication.
+//! Each published file is final even if a later page fails or is cancelled.
+//!
+//! PNG uses one canvas per page (up to 256 MiB, 32,768 pixels per edge) and
+//! streams rows to the temporary file. Embedded images and renderer scratch
+//! space may use additional memory. PDF is encoded as one buffer. Partial PDFs
+//! use Typst's physical page filter, which cannot produce tagged output.
+//! Standards requiring tags therefore require the full document.
+
+mod encode;
+mod output;
+#[cfg(test)]
+mod tests;
+
+use crate::contracts::{
+    ExportFormat, ExportJobRequest, ExportOutcome, ExportProgress, ExportStage, ExportVersion,
+    PageRangeError,
+};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use std::{
+    io,
+    ops::RangeInclusive,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+
+pub use output::ExportPreview;
+
+#[derive(Debug, Error)]
+pub enum ExportError {
+    #[error("another export is already running")]
+    Busy,
+    #[error("could not start the export worker: {0}")]
+    Spawn(io::Error),
+    #[error(
+        "the export snapshot does not match the requested build or previous-version confirmation"
+    )]
+    Version,
+    #[error("the export requires a successful document and matching page index")]
+    Document,
+    #[error(transparent)]
+    Range(#[from] PageRangeError),
+    #[error("unsupported PNG resolution {0} DPI (choose 144, 300 or 600)")]
+    Dpi(u32),
+    #[error("page {0} has invalid dimensions or exceeds the PNG raster limit")]
+    Dimensions(u32),
+    #[error("{0}")]
+    Pdf(String),
+    #[error("{path}: {message}")]
+    Output { path: PathBuf, message: String },
+    #[error("export cancelled")]
+    Cancelled,
+}
+
+/// The process has one export slot, shared by all windows and engine instances.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ExportEngine;
+
+#[derive(Debug)]
+pub struct ExportHandle {
+    /// Capacity one. A newer event supersedes an unread event.
+    pub progress: Receiver<ExportProgress>,
+    /// Exactly one terminal outcome, independent of progress consumption.
+    pub result: Receiver<ExportOutcome>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ExportHandle {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct Flight;
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+impl ExportEngine {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Synchronous filesystem inspection for a background dialog task.
+    /// Does not create files, reserve targets or grant overwrite permission.
+    pub fn preflight(&self, request: &ExportJobRequest) -> Result<ExportPreview, ExportError> {
+        let preview = output::inspect(request, selection(request)?, &AtomicBool::new(false))?;
+        Job::channel().map_err(ExportError::Spawn)?;
+        Ok(preview)
+    }
+
+    /// Reject concurrent submissions immediately, without queuing any leases.
+    /// Only clone the request once the slot, selection and worker are ready.
+    /// The worker releases its own lease before reporting the result. The
+    /// caller retains the original and must arrange its background retirement
+    /// on both success and failure (see the [module docs](crate::engine)).
+    ///
+    /// Applications that skip preflight pay thread startup on first use.
+    /// The worker performs all filesystem checks, page scans and encoding,
+    /// reporting errors via `result`.
+    pub fn submit(&self, request: &ExportJobRequest) -> Result<ExportHandle, ExportError> {
+        Self::submit_with(request, Job::channel)
+    }
+
+    fn submit_with(
+        request: &ExportJobRequest,
+        start: impl FnOnce() -> io::Result<Sender<Job>>,
+    ) -> Result<ExportHandle, ExportError> {
+        if ACTIVE.swap(true, Ordering::AcqRel) {
+            return Err(ExportError::Busy);
+        }
+        let flight = Flight;
+        let pages = selection(request)?;
+        let ready = start().map_err(ExportError::Spawn)?;
+        let (finish, result) = bounded(1);
+        let worker = Worker::new(request);
+        let handle = ExportHandle {
+            progress: worker.stale.clone(),
+            result,
+            cancelled: worker.cancelled.clone(),
+        };
+        let job = Job {
+            request: request.clone(),
+            pages,
+            worker,
+            flight,
+            finish,
+        };
+        // Even a failed handoff can only release a non-final clone because
+        // the owner is borrowed for the entire call.
+        ready
+            .try_send(job)
+            .map_err(|_| ExportError::Spawn(io::Error::other("export worker unavailable")))?;
+        Ok(handle)
+    }
+}
+
+struct Job {
+    request: ExportJobRequest,
+    pages: RangeInclusive<u32>,
+    worker: Worker,
+    flight: Flight,
+    finish: Sender<ExportOutcome>,
+}
+
+impl Job {
+    fn channel() -> io::Result<Sender<Self>> {
+        static LANE: OnceLock<Sender<Job>> = OnceLock::new();
+        if let Some(sender) = LANE.get() {
+            return Ok(sender.clone());
+        }
+        // A cold preflight can race another window. Only one sender is ever
+        // published. Any redundant idle receiver disconnects immediately.
+        // Failed starts leave initialization open for subsequent retries.
+        let (tx, rx) = bounded::<Self>(1);
+        thread::Builder::new()
+            .name("typeditor-export".into())
+            .spawn(move || {
+                while let Ok(Job {
+                    request,
+                    pages,
+                    mut worker,
+                    flight,
+                    finish,
+                }) = rx.recv()
+                {
+                    let _span = tracing::info_span!(
+                        "export", job_id = request.job_id, build_id = ?request.snapshot.id
+                    )
+                    .entered();
+                    let outcome = worker.execute(&request, pages);
+                    // A caller may submit another job as soon as it sees the result.
+                    drop(request);
+                    drop(worker);
+                    drop(flight);
+                    let _ = finish.try_send(outcome);
+                }
+            })?;
+        Ok(LANE.get_or_init(|| tx).clone())
+    }
+}
+
+fn selection(request: &ExportJobRequest) -> Result<RangeInclusive<u32>, ExportError> {
+    let snapshot = &request.snapshot;
+    let count = snapshot.doc.pages().len();
+    if count != snapshot.pages.len() {
+        return Err(ExportError::Document);
+    }
+    let total = u32::try_from(count).map_err(|_| ExportError::Document)?;
+    let matches = match request.version {
+        ExportVersion::Current(expected) => expected == snapshot.id,
+        ExportVersion::ConfirmedPrevious {
+            requested,
+            confirmed,
+            page_count,
+            compiled_at_unix_ms,
+        } => {
+            confirmed == snapshot.id
+                && requested.project_epoch == confirmed.project_epoch
+                && requested.r#gen > confirmed.r#gen
+                && page_count == total
+                && compiled_at_unix_ms > 0
+                && SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .is_ok_and(|now| now.as_millis() >= u128::from(compiled_at_unix_ms))
+        }
+    };
+    if !matches {
+        return Err(ExportError::Version);
+    }
+    if let ExportFormat::Png { dpi } = request.format
+        && !matches!(dpi, 144 | 300 | 600)
+    {
+        return Err(ExportError::Dpi(dpi));
+    }
+    Ok(request.range.resolve(total)?)
+}
+
+fn checkpoint(cancelled: &AtomicBool) -> Result<(), ExportError> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(ExportError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+struct Worker {
+    event: ExportProgress,
+    events: Sender<ExportProgress>,
+    stale: Receiver<ExportProgress>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn new(request: &ExportJobRequest) -> Self {
+        let (events, stale) = bounded(1);
+        Self {
+            event: ExportProgress {
+                job_id: request.job_id,
+                build_id: request.snapshot.id,
+                stage: ExportStage::Validating,
+                completed_files: 0,
+                total_files: None,
+            },
+            events,
+            stale,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn report(&mut self, stage: ExportStage) {
+        self.event.stage = stage;
+        if let Err(TrySendError::Full(event)) = self.events.try_send(self.event) {
+            let _ = self.stale.try_recv();
+            let _ = self.events.try_send(event);
+        }
+    }
+
+    fn execute(&mut self, request: &ExportJobRequest, pages: RangeInclusive<u32>) -> ExportOutcome {
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            self.report(ExportStage::Validating);
+            let preview = output::inspect(request, pages.clone(), &self.cancelled)?;
+            self.write_files(request, pages, preview)
+        }));
+        let completed_files = self.event.completed_files;
+        match run {
+            Ok(Ok(files)) => ExportOutcome::Completed { files },
+            Ok(Err(ExportError::Cancelled)) => ExportOutcome::Cancelled { completed_files },
+            Ok(Err(error)) => ExportOutcome::Failed {
+                completed_files,
+                message: error.to_string(),
+            },
+            Err(_) => ExportOutcome::Failed {
+                completed_files,
+                message: "export worker panicked".into(),
+            },
+        }
+    }
+
+    fn write_files(
+        &mut self,
+        request: &ExportJobRequest,
+        pages: RangeInclusive<u32>,
+        preview: ExportPreview,
+    ) -> Result<Vec<PathBuf>, ExportError> {
+        let approved = preview.approved(request)?;
+        let is_pdf = matches!(request.format, ExportFormat::Pdf { .. });
+        if !is_pdf {
+            self.event.total_files = Some(preview.files.len() as u32);
+        }
+        for (path, page) in preview.files.iter().zip(pages.clone()) {
+            checkpoint(&self.cancelled)?;
+            self.report(ExportStage::Encoding);
+            let mut temp = output::create(path)?;
+            self.encode(request, &pages, page, &mut temp, path)?;
+            output::publish(
+                temp,
+                path,
+                approved.contains(path.as_path()),
+                &self.cancelled,
+            )?;
+            self.event.completed_files += 1;
+            self.report(ExportStage::Writing);
+            thread::yield_now();
+        }
+        self.event.total_files = Some(self.event.completed_files);
+        self.report(ExportStage::Finalizing);
+        Ok(preview.files)
+    }
+}

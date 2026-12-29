@@ -98,20 +98,20 @@ pub const METRICS: LayoutMetrics = LayoutMetrics {
 };
 
 pub const DARK_UI: UiColorTokens = UiColorTokens {
-    bg_window: 0x191D23,
-    bg_sidebar: 0x1E232B,
-    bg_editor: 0x15191F,
-    bg_canvas: 0x252B33,
+    bg_window: 0x11141B,
+    bg_sidebar: 0x1E2330,
+    bg_editor: 0x161A23,
+    bg_canvas: 0x11141B,
     bg_paper: 0xFFFFFF,
-    bg_elevated: 0x273039,
-    border_subtle: 0x303741,
-    border_strong: 0x53606D,
-    text_primary: 0xEDF1F5,
+    bg_elevated: 0x262C3B,
+    border_subtle: 0x333C4E,
+    border_strong: 0x5C6B85,
+    text_primary: 0xF0F4F8,
     text_secondary: 0xC0CAD3,
     text_muted: 0x99A7B6,
     accent_brand: 0x239DAD,
-    accent_fg: 0x5CD3DC,
-    accent_selected: 0x20383E,
+    accent_fg: 0x70CDD5,
+    accent_selected: 0x243743,
     diagnostic_error: 0xFF8D91,
     diagnostic_warning: 0xF1C36C,
     diagnostic_info: 0x89BCFF,
@@ -127,7 +127,7 @@ pub const LIGHT_UI: UiColorTokens = UiColorTokens {
     bg_elevated: 0xFFFFFF,
     border_subtle: 0xDDE2E8,
     border_strong: 0xA3AFBB,
-    text_primary: 0x1A242E,
+    text_primary: 0x141B24,
     text_secondary: 0x455564,
     text_muted: 0x596775,
     accent_brand: 0x239DAD,
@@ -140,7 +140,7 @@ pub const LIGHT_UI: UiColorTokens = UiColorTokens {
 };
 
 pub const DARK_SYNTAX: SyntaxColorTokens = SyntaxColorTokens {
-    current_line: 0x202833,
+    current_line: 0x202735,
     text: DARK_UI.text_primary,
     heading: 0x91BCFF,
     strong: 0xF4C18B,

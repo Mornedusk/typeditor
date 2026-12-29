@@ -1,0 +1,91 @@
+//! Background-only compilation of one viewport equation at a time.
+mod cache;
+mod prelude;
+#[cfg(test)]
+mod tests;
+mod world;
+
+use super::vector::{self, VectorMathDisplayList};
+use std::{ops::Range, sync::Arc};
+use typeditor_core::contracts::{BuildId, PagedDocument, WorldProvider};
+use typst_syntax::Source;
+use world::MicroWorld;
+
+const LEFT: &str = r##"#box(width: 1pt, height: 1pt, baseline: bottom, fill: rgb("#010203"))[]"##;
+const RIGHT: &str = r##"#box(width: 1pt, height: 1pt, baseline: bottom, fill: rgb("#030201"))[]"##;
+const MAX_FORMULA: usize = 8192;
+
+#[derive(Default)]
+pub(super) struct Compiler {
+    index: prelude::Index,
+    verification: world::Verification,
+    cache: cache::Cache,
+}
+
+impl Compiler {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compile(
+        &mut self,
+        source: &Source,
+        range: Range<usize>,
+        display: bool,
+        provider: Option<&dyn WorldProvider>,
+        build: BuildId,
+        size: f32,
+        fg: u32,
+        scale: f32,
+    ) -> Option<Arc<VectorMathDisplayList>> {
+        if range.is_empty()
+            || range.len() > MAX_FORMULA
+            || !size.is_finite()
+            || !(1.0..=512.0).contains(&size)
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return None;
+        }
+        let formula = source.text().get(range.clone())?;
+        let prelude = self.index.resolve(source, &range, display)?;
+        let size_q = (size * 64.0).round() as u32;
+        let fg = fg & 0xffffff;
+        let mut text = format!(
+            "#set page(width: auto, height: auto, margin: 0pt)\n#set text(fill: rgb(\"#{fg:06x}\"), size: {}pt)\n",
+            f64::from(size_q) * 0.75 / 64.0
+        );
+        if display {
+            text.push_str("#set math.equation(numbering: none)\n");
+        }
+        let depth = prelude.write(source.text(), &mut text)?;
+        let env = self.verification.freeze(provider, build, source)?;
+        let identity = env.identity(source.id());
+        let key = cache::key(identity, &text, formula, size_q, fg, display);
+        if let Some(list) = self.cache.get(key, scale, &env) {
+            return Some(list);
+        }
+
+        if !display {
+            text.push_str(LEFT);
+        }
+        // Only this segment can yield precise hits. A glyph from a copied
+        // declaration or imported file is resolved by the vector fallback.
+        let synthetic = text.len()..text.len() + formula.len();
+        text.push_str(formula);
+        if !display {
+            text.push_str(RIGHT);
+        }
+        text.extend(std::iter::repeat_n(']', depth));
+
+        let world = MicroWorld::new(Source::new(source.id(), text), &env);
+        let doc = typst::compile::<PagedDocument>(&world).output.ok()?;
+        let [page] = doc.pages() else {
+            return None;
+        };
+        let list = vector::convert(&page.frame, &world, synthetic, display, scale)?;
+        let reads = world.dependencies()?;
+        let latest = self.verification.freeze(provider, build, source)?;
+        if identity != latest.identity(source.id()) || !reads.valid(&latest) {
+            return None;
+        }
+        self.cache.insert(key, scale, reads, list)
+    }
+}

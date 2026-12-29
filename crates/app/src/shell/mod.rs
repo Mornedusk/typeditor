@@ -5,6 +5,7 @@ mod chrome;
 mod dialogs;
 mod drawer;
 mod export;
+mod media;
 mod navigation;
 mod project;
 mod replay;
@@ -12,6 +13,7 @@ mod session;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod title;
 
 use dialogs::{Modal, Palette};
 use drawer::Drawer;
@@ -127,6 +129,12 @@ pub fn run_with_replay(path: Option<PathBuf>, ready: impl FnOnce(WindowReplay) +
         });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabId {
+    Text(FileId),
+    Media(u64),
+}
+
 struct Tab {
     id: FileId,
     path: PathBuf,
@@ -151,11 +159,17 @@ pub struct Workbench {
     sidebar: Entity<Sidebar>,
     project: Option<Project>,
     tabs: Vec<Tab>,
-    active: Option<FileId>,
+    media: Vec<media::MediaTab>,
+    active: Option<TabId>,
+    history: title::History,
+    preview_visible: bool,
+    assistant_open: bool,
+    draft: Entity<gpui_component::input::TextareaState>,
     layout: LayoutPreset,
     fraction: f32,
     temporary: bool,
     fit: f32,
+    scale_factor: f32,
     loading: bool,
     generation: u64,
     nav_serial: u64,
@@ -239,7 +253,7 @@ impl Workbench {
             }
         })
         .detach();
-        Self {
+        let shell = Self {
             focus,
             restore: None,
             settings,
@@ -248,11 +262,17 @@ impl Workbench {
             sidebar,
             project: None,
             tabs: vec![],
+            media: vec![],
             active: None,
+            history: title::History::default(),
+            preview_visible: true,
+            assistant_open: false,
+            draft: cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).rows(9)),
             layout: LayoutPreset::Split,
             fraction: METRICS.editor_fraction,
             temporary: false,
             fit: -1.,
+            scale_factor: w.scale_factor(),
             loading: false,
             generation: 0,
             nav_serial: 0,
@@ -275,16 +295,23 @@ impl Workbench {
             pressure: Pressure::Normal,
             replay: replay::Port::new(started),
             _subscriptions: subscriptions,
-        }
+        };
+        shell.install_menus(cx);
+        shell
     }
     fn t(&self, k: K) -> String {
+        if k == K::DrawerBuildLog && self.tr.text(k) == k.zh_cn() {
+            return self.settings.label(settings::Label::BuildLog);
+        }
         self.tr.text(k).to_owned()
     }
     fn ui(&self) -> UiColorTokens {
         *self.theme.ui()
     }
     fn active(&self) -> Option<&Tab> {
-        self.tabs.iter().find(|t| Some(t.id) == self.active)
+        self.tabs
+            .iter()
+            .find(|t| Some(TabId::Text(t.id)) == self.active)
     }
     fn editor(&self) -> Option<Editor> {
         self.active().map(|t| t.view.clone())

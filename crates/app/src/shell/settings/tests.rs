@@ -12,6 +12,45 @@ use typeditor_preview::contracts::PreviewCommand;
 use typeditor_theme::contracts::{TextKey as K, ThemeProvider, Translator};
 
 #[test]
+fn inline_preferences_upgrade_existing_settings_and_round_trip() {
+    let mut cfg: AppSettings = serde_json::from_str(r#"{"font_size_px":18}"#).unwrap();
+    assert_eq!(cfg.font_size_px, 18);
+    assert!(cfg.inline_refs_citations && cfg.inline_footnotes && cfg.image_hover_preview);
+    assert_eq!(
+        serde_json::to_value(&cfg).unwrap()["inline_math_mode"],
+        "all"
+    );
+    cfg.inline_refs_citations = false;
+    cfg.inline_footnotes = false;
+    cfg.image_hover_preview = false;
+    for mode in ["off", "display_only", "all"] {
+        use typeditor_editor::view::MathConcealMode;
+        let mut json = serde_json::to_value(&cfg).unwrap();
+        json["inline_math_mode"] = mode.into();
+        let restored: AppSettings = serde_json::from_value(json).unwrap();
+        let live = restored.concealment();
+        assert_eq!(
+            live.math_mode,
+            match mode {
+                "all" => MathConcealMode::All,
+                "off" => MathConcealMode::Off,
+                _ => MathConcealMode::DisplayOnly,
+            }
+        );
+        assert!(!live.footnotes && !live.refs_and_citations && !live.image_hover);
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap()["inline_math_mode"],
+            mode
+        );
+        assert!(
+            !restored.inline_refs_citations
+                && !restored.inline_footnotes
+                && !restored.image_hover_preview
+        );
+    }
+}
+
+#[test]
 fn custom_font_and_delay_edits_validate_before_changing_live_values() {
     let mut prefs = AppSettings {
         editing: EditField::Primary,

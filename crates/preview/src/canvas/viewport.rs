@@ -149,7 +149,7 @@ impl PreviewCanvas {
             self.strip
                 .scroll(-dy, self.total_pages(), self.nav.view.height);
             self.last_demand = None;
-        } else if event.modifiers.secondary(cx) {
+        } else if event.modifiers.secondary(cx) || event.modifiers.control {
             let (x, y) = self.local(event.position);
             let zoom = self.nav.view.zoom * (dy / 320.).exp();
             self.nav.zoom(zoom, x, y, now);

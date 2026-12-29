@@ -1,0 +1,643 @@
+use super::super::{SyntaxColorTokens, SyntaxRole};
+use super::{
+    AtomVisual, Bounds, EditorView, Group, Ink, Metrics, Piece, Pixels, Range, Replacement, Rope,
+    RopeExt, Row, ShapedLine, SyntaxSpan, Window, point, px, size,
+};
+use gpui::{Font, FontStyle, FontWeight, SharedString, TextRun, rgb};
+use unicode_segmentation::UnicodeSegmentation;
+
+struct Cluster {
+    bytes: Range<usize>,
+    start: f32,
+    end: f32,
+}
+
+/// Ordinary LTR text uses GPUI directly. Reordered glyphs and ligatures
+/// require visual intervals for each source grapheme, including selections
+/// that cross a directional boundary and have two disconnected rectangles.
+#[derive(Default)]
+pub(in crate::view) struct Carets(Vec<Cluster>);
+
+impl Carets {
+    fn new(line: &ShapedLine) -> Self {
+        let mut glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter());
+        if line.text.is_ascii() && glyphs.by_ref().map(|g| g.index).eq(0..line.len()) {
+            return Self::default();
+        }
+        let mut positions = vec![];
+        for run in &line.runs {
+            let rtl = run
+                .glyphs
+                .first()
+                .zip(run.glyphs.last())
+                .is_some_and(|(a, b)| a.index > b.index);
+            for glyph in &run.glyphs {
+                if line.text.is_char_boundary(glyph.index) && glyph.index < line.len() {
+                    positions.push((glyph.index, f32::from(glyph.position.x), rtl));
+                }
+            }
+        }
+        positions.sort_by(|a, b| a.1.total_cmp(&b.1));
+        positions.dedup_by_key(|g| g.0);
+        let mut logical: Vec<_> = positions
+            .iter()
+            .enumerate()
+            .map(|(i, &(b, x, rtl))| {
+                let right = positions.get(i + 1).map_or(f32::from(line.width), |g| g.1);
+                if rtl { (b, right, x) } else { (b, x, right) }
+            })
+            .collect();
+        logical.sort_unstable_by_key(|&(b, ..)| b);
+        logical.dedup_by_key(|g| g.0);
+        if logical.is_empty() {
+            return Self::default();
+        }
+        let mut graphemes = line.text.grapheme_indices(true).peekable();
+        let mut cells: Vec<Cluster> = vec![];
+        for (i, &(_, left, right)) in logical.iter().enumerate() {
+            let limit = logical.get(i + 1).map_or(line.len(), |g| g.0);
+            let first = cells.len();
+            while let Some(&(b, s)) = graphemes.peek()
+                && b < limit
+            {
+                cells.push(Cluster {
+                    bytes: b..b + s.len(),
+                    start: left,
+                    end: right,
+                });
+                graphemes.next();
+            }
+            let count = cells.len() - first;
+            if count == 0 {
+                if let Some(previous) = cells.last_mut() {
+                    previous.end = right;
+                }
+            } else if count > 1 {
+                let width = (right - left) / count as f32;
+                for (j, cell) in cells[first..].iter_mut().enumerate() {
+                    cell.start = left + width * j as f32;
+                    cell.end = cell.start + width;
+                }
+            }
+        }
+        Self(cells)
+    }
+
+    pub(super) fn hit(&self, line: &ShapedLine, x: f32) -> usize {
+        if self.0.is_empty() {
+            let i = line.closest_index_for_x(px(x));
+            if i == line.len()
+                && let Some(last) = line.runs.iter().rev().find_map(|run| run.glyphs.last())
+                && px(x) < (last.position.x + line.width) * 0.5
+            {
+                return last.index;
+            }
+            return i;
+        }
+        // At a bidi boundary two different bytes can share one x. Prefer
+        // the endpoint of the visual cell under the pointer.
+        if let Some(cell) = self
+            .0
+            .iter()
+            .find(|c| x >= c.start.min(c.end) && x < c.start.max(c.end))
+        {
+            return if (x - cell.start).abs() < (x - cell.end).abs() {
+                cell.bytes.start
+            } else {
+                cell.bytes.end
+            };
+        }
+        self.0
+            .iter()
+            .flat_map(|c| [(c.start, c.bytes.start), (c.end, c.bytes.end)])
+            .min_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()))
+            .map_or(0, |p| p.1)
+    }
+
+    pub(super) fn x(&self, line: &ShapedLine, offset: usize) -> f32 {
+        if let Some(last) = self.0.last() {
+            let i = self.0.partition_point(|c| c.bytes.end <= offset);
+            self.0.get(i).map_or(last.end, |c| c.start)
+        } else {
+            f32::from(line.x_for_index(offset))
+        }
+    }
+
+    pub(super) fn visual_segments(
+        &self,
+        range: Range<usize>,
+        mut emit: impl FnMut(f32, f32),
+    ) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let mut pending: Option<(f32, f32)> = None;
+        let first = self.0.partition_point(|c| c.bytes.end <= range.start);
+        for c in &self.0[first..] {
+            if c.bytes.start >= range.end {
+                break;
+            }
+            let (a, b) = (c.start.min(c.end), c.start.max(c.end));
+            match pending {
+                Some((x, y)) if a <= y + 0.01 && b >= x - 0.01 => {
+                    pending = Some((a.min(x), b.max(y)))
+                }
+                other => {
+                    if let Some((x, y)) = other {
+                        emit(x, y - x);
+                    }
+                    pending = Some((a, b));
+                }
+            }
+        }
+        if let Some((x, y)) = pending {
+            emit(x, y - x);
+        }
+        true
+    }
+}
+
+/// Skip concealed spans with a binary seek. A collapsed chapter should
+/// neither duplicate its token stream nor compare it on every frame.
+pub(super) fn exposed<'a>(
+    mut spans: &'a [SyntaxSpan],
+    mut items: &'a [Replacement],
+) -> impl Iterator<Item = &'a SyntaxSpan> {
+    std::iter::from_fn(move || {
+        loop {
+            let (span, rest) = spans.split_first()?;
+            if let Some((item, remaining)) = items.split_first()
+                && item.source.start <= span.range_utf8.start
+            {
+                items = remaining;
+                let count = spans.partition_point(|s| s.range_utf8.end <= item.source.end);
+                spans = &spans[count..];
+                continue;
+            }
+            spans = rest;
+            return Some(span);
+        }
+    })
+}
+
+fn color(colors: SyntaxColorTokens, role: SyntaxRole) -> u32 {
+    use SyntaxRole::*;
+    match role {
+        Text => colors.text,
+        Heading => colors.heading,
+        Strong => colors.strong,
+        Emphasis => colors.emphasis,
+        Reference => colors.reference,
+        Label => colors.label,
+        MathDelimiter => colors.math_delimiter,
+        MathOperator => colors.math_operator,
+        MathSymbol => colors.math_symbol,
+        MathVariable => colors.math_variable,
+        Number => colors.number,
+        Keyword => colors.keyword,
+        Function => colors.function,
+        String => colors.string,
+        Comment => colors.comment,
+        Raw => colors.raw,
+        Link => colors.link,
+        Punctuation => colors.punctuation,
+        Error => colors.error,
+    }
+}
+
+pub(super) struct Shaper<'a> {
+    pub text: &'a Rope,
+    pub viewport: Bounds<Pixels>,
+    pub step: f32,
+    window: &'a Window,
+    font: Font,
+    size: f32,
+    tab: f32,
+    limit: f32,
+    colors: SyntaxColorTokens,
+    spans: &'a [SyntaxSpan],
+    items: &'a [Replacement],
+    ascent: f32,
+    descent: f32,
+}
+
+impl<'a> Shaper<'a> {
+    pub fn new(
+        view: &'a EditorView,
+        window: &'a Window,
+        bounds: Bounds<Pixels>,
+        font: Font,
+        items: &'a [Replacement],
+    ) -> Self {
+        let text = view.text();
+        let size_px = view.palette.metrics.editor_font_size;
+        let system = window.text_system();
+        let id = system.resolve_font(&font);
+        let advance = |ch| f32::from(system.layout_width(id, px(size_px), ch));
+        let digit = ('0'..='9').map(advance).fold(1., f32::max);
+        let digits = (text.lines_len().max(1).ilog10() + 1).max(3);
+        let gutter = px(30. + digit * digits as f32);
+        let width = (bounds.size.width - gutter).max(px(1.));
+        let viewport = Bounds::new(
+            point(bounds.left() + gutter, bounds.top()),
+            size(width, bounds.size.height),
+        );
+        Self {
+            text,
+            viewport,
+            step: view.palette.metrics.editor_line_height.max(1.),
+            window,
+            font,
+            size: size_px,
+            tab: advance(' ').max(1.) * view.typography.as_ref().map_or(2, |t| t.tab_width) as f32,
+            limit: if view.soft_wrap {
+                (f32::from(width) - 8.).max(1.)
+            } else {
+                f32::INFINITY
+            },
+            colors: view.palette.syntax,
+            spans: if view.composing { &[] } else { &view.spans },
+            items,
+            ascent: f32::from(system.ascent(id, px(size_px))),
+            descent: f32::from(system.descent(id, px(size_px))),
+        }
+    }
+
+    pub fn parts(&self, lines: &Range<usize>) -> (&[SyntaxSpan], &[Replacement]) {
+        let start = self.text.line_start_offset(lines.start);
+        let end = self.text.line_start_offset(lines.end);
+        let a = self.spans.partition_point(|s| s.range_utf8.end <= start);
+        let b = self.spans.partition_point(|s| s.range_utf8.start < end);
+        let i = self.items.partition_point(|s| s.source.end <= start);
+        let j = self.items.partition_point(|s| s.source.start < end);
+        (&self.spans[a..b.max(a)], &self.items[i..j.max(i)])
+    }
+
+    fn run(&self, len: usize, role: SyntaxRole) -> TextRun {
+        let mut font = self.font.clone();
+        match role {
+            SyntaxRole::Heading => font.weight = FontWeight::SEMIBOLD,
+            SyntaxRole::Strong => font.weight = FontWeight::BOLD,
+            SyntaxRole::Emphasis => font.style = FontStyle::Italic,
+            _ => {}
+        }
+        TextRun {
+            len,
+            font,
+            color: rgb(color(self.colors, role)).into(),
+            underline: None,
+            strikethrough: None,
+            background_color: None,
+        }
+    }
+
+    fn shape(&self, s: &str, base: usize) -> ShapedLine {
+        let mut runs = Vec::new();
+        let mut pos = base;
+        let end = base + s.len();
+        let first = self.spans.partition_point(|s| s.range_utf8.end <= base);
+        for span in &self.spans[first..] {
+            if span.range_utf8.start >= end {
+                break;
+            }
+            let start = span.range_utf8.start.max(pos);
+            let stop = span.range_utf8.end.min(end);
+            if stop <= start
+                || !s.is_char_boundary(start - base)
+                || !s.is_char_boundary(stop - base)
+            {
+                continue;
+            }
+            if start > pos {
+                runs.push(self.run(start - pos, SyntaxRole::Text));
+            }
+            runs.push(self.run(stop - start, span.role));
+            pos = stop;
+        }
+        if pos < end {
+            runs.push(self.run(end - pos, SyntaxRole::Text));
+        }
+        self.window
+            .text_system()
+            .shape_line(s.to_owned().into(), px(self.size), &runs, None)
+    }
+
+    pub fn group(&self, lines: Range<usize>, spans: &[SyntaxSpan], items: &[Replacement]) -> Group {
+        let start = self.text.line_start_offset(lines.start);
+        let end = crate::view::text::line_end(self.text, lines.end - 1);
+        let mut layout = Builder {
+            shape: self,
+            rows: vec![],
+            pieces: vec![],
+            start,
+            line: lines.start,
+            first_line: lines.start,
+            ascent: 0.,
+            descent: 0.,
+            pen: 0.,
+            height: 0.,
+            width: 0.,
+        };
+        let mut at = start;
+        for item in items {
+            layout.text(at..item.source.start);
+            layout.atom(item);
+            at = item.source.end;
+        }
+        layout.text(at..end);
+        if !layout.pieces.is_empty() || layout.rows.is_empty() {
+            layout.finish();
+        }
+        if let Some(row) = layout.rows.last_mut() {
+            row.end_of_line = true;
+        }
+        let metrics = Metrics {
+            bytes: self.text.line_start_offset(lines.end) - start,
+            lines: lines.len(),
+            rows: layout.rows.len(),
+            height: layout.height,
+            width: layout.width,
+        };
+        Group {
+            first: lines.start,
+            metrics,
+            rows: layout.rows,
+            spans: exposed(spans, items).cloned().collect(),
+            items: items.to_vec(),
+        }
+    }
+}
+
+struct Builder<'a> {
+    shape: &'a Shaper<'a>,
+    rows: Vec<Row>,
+    pieces: Vec<Piece>,
+    start: usize,
+    first_line: usize,
+    line: usize,
+    pen: f32,
+    ascent: f32,
+    descent: f32,
+    height: f64,
+    width: f32,
+}
+
+fn geometry(ascent: f32, descent: f32, step: f32) -> (f32, f32) {
+    let height = (ascent + descent).max(step);
+    (height, ascent + (height - ascent - descent) * 0.5)
+}
+
+impl Builder<'_> {
+    fn finish(&mut self) {
+        let end = self.pieces.last().map_or(self.start, |p| p.source.end);
+        if self.ascent + self.descent <= 0. {
+            self.ascent = self.shape.ascent;
+            self.descent = self.shape.descent;
+        }
+        let (height, baseline) = geometry(self.ascent, self.descent, self.shape.step);
+        self.rows.push(Row {
+            source: self.start..end,
+            pieces: std::mem::take(&mut self.pieces),
+            lines: self.first_line..self.line + 1,
+            top: self.height,
+            height,
+            baseline,
+            width: self.pen,
+            end_of_line: false,
+            labels: Default::default(),
+            diagnostic: Default::default(),
+        });
+        self.start = end;
+        self.first_line = self.line;
+        self.width = self.width.max(self.pen);
+        self.height += f64::from(height);
+        self.pen = 0.;
+        self.ascent = 0.;
+        self.descent = 0.;
+    }
+
+    fn push(&mut self, source: Range<usize>, ink: Ink, width: f32, ascent: f32, descent: f32) {
+        self.pieces.push(Piece {
+            source,
+            x: self.pen,
+            width,
+            ink,
+        });
+        self.pen += width;
+        self.ascent = self.ascent.max(ascent);
+        self.descent = self.descent.max(descent);
+    }
+
+    fn fit(&mut self, width: f32) {
+        if !self.pieces.is_empty() && self.pen + width > self.shape.limit {
+            self.finish();
+        }
+    }
+
+    fn atom(&mut self, item: &Replacement) {
+        let range = item.source.clone();
+        let mut display = false;
+        if let Some(AtomVisual::Math(list)) = &item.visual {
+            display = list.display;
+            if display {
+                if !self.pieces.is_empty() {
+                    self.finish();
+                }
+                self.pen =
+                    ((f32::from(self.shape.viewport.size.width) - list.advance) * 0.5).max(0.);
+            } else {
+                self.fit(list.advance);
+            }
+            self.push(
+                range,
+                Ink::Math(list.clone()),
+                list.advance,
+                list.ascent,
+                list.descent,
+            );
+        } else {
+            let (label, footnote) = match &item.visual {
+                Some(AtomVisual::RefOrCitation { label, .. }) => (label.clone(), false),
+                Some(AtomVisual::Footnote { label, .. }) => (label.clone(), true),
+                _ => (SharedString::from("…"), false),
+            };
+            let label: SharedString = if label.contains(['\r', '\n']) {
+                label.replace(['\r', '\n'], " ").into()
+            } else {
+                label
+            };
+            let size = self.shape.size * if footnote { 0.72 } else { 0.88 };
+            let lift = if footnote { self.shape.size * 0.33 } else { 0. };
+            let run = self.shape.run(label.len(), SyntaxRole::Reference);
+            let line = self
+                .shape
+                .window
+                .text_system()
+                .shape_line(label, px(size), &[run], None);
+            let width = f32::from(line.width) + 8.;
+            self.fit(width);
+            let (a, d) = (
+                f32::from(line.ascent) + lift + 1.,
+                f32::from(line.descent) - lift + 1.,
+            );
+            self.push(
+                range,
+                Ink::Badge {
+                    line: Box::new(line),
+                    lift,
+                },
+                width,
+                a,
+                d,
+            );
+        }
+        self.line = self.shape.text.offset_to_point(item.source.end).row;
+        if display {
+            self.finish();
+        }
+    }
+
+    fn text(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let string = self.shape.text.slice(range.clone()).to_string();
+        let mut start = 0;
+        for (at, _) in string.match_indices('\t') {
+            self.fragment(&string[start..at], range.start + start);
+            let width = self.shape.tab - self.pen.rem_euclid(self.shape.tab);
+            self.fit(width);
+            let b = range.start + at;
+            self.push(
+                b..b + 1,
+                Ink::Tab,
+                self.shape.tab - self.pen.rem_euclid(self.shape.tab),
+                self.shape.ascent,
+                self.shape.descent,
+            );
+            start = at + 1;
+        }
+        self.fragment(&string[start..], range.start + start);
+    }
+
+    fn piece(&mut self, base: usize, line: ShapedLine) {
+        let (w, a, d) = (
+            f32::from(line.width),
+            f32::from(line.ascent),
+            f32::from(line.descent),
+        );
+        let stops = Carets::new(&line);
+        self.push(
+            base..base + line.len(),
+            Ink::Text(Box::new(line), stops),
+            w,
+            a,
+            d,
+        );
+    }
+
+    fn fragment(&mut self, text: &str, base: usize) {
+        if text.is_empty() {
+            return;
+        }
+        let line = self.shape.shape(text, base);
+        if f32::from(line.width) + self.pen <= self.shape.limit {
+            self.piece(base, line);
+            return;
+        }
+        // Measure once. Cluster boundaries must be both glyph boundaries
+        // and extended grapheme boundaries. Re-shape reordered runs after
+        // breaking, since slicing their visual x coordinates isn't valid.
+        let mut glyphs: Vec<_> = line
+            .runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, f32::from(g.position.x))))
+            .collect();
+        let reordered = !glyphs.iter().map(|g| g.0).is_sorted();
+        let mut x = f32::from(line.width);
+        for (_, pos) in glyphs.iter_mut().rev() {
+            let before = *pos;
+            *pos = (x - before).max(0.);
+            x = before;
+        }
+        if reordered {
+            glyphs.sort_by_key(|g| g.0);
+        }
+        let mut chars = text.grapheme_indices(true).peekable();
+        let mut cursor = line.cursor();
+        let mut start = 0;
+        let mut width = 0.;
+        let mut i = 0;
+        while let Some((at, _)) = chars.next() {
+            let end = chars.peek().map_or(text.len(), |g| g.0);
+            let mut w = 0.;
+            while i < glyphs.len() && glyphs[i].0 < end {
+                w += glyphs[i].1;
+                i += 1;
+            }
+            if w > 0.
+                && width + self.pen + w > self.shape.limit
+                && (start < at || !self.pieces.is_empty())
+            {
+                if at > start {
+                    let part = if reordered {
+                        self.shape.shape(&text[start..at], base + start)
+                    } else {
+                        cursor.take_until(at)
+                    };
+                    self.piece(base + start, part);
+                }
+                self.finish();
+                start = at;
+                width = 0.;
+            }
+            width += w;
+        }
+        let tail = if reordered {
+            self.shape.shape(&text[start..], base + start)
+        } else {
+            cursor.take_until(text.len())
+        };
+        self.piece(base + start, tail);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_centers_only_unused_leading() {
+        assert_eq!(geometry(15., 5., 26.), (26., 18.));
+        assert_eq!(geometry(23., 11., 26.), (34., 23.));
+    }
+
+    #[test]
+    fn mixed_direction_hit_and_disconnected_selection() {
+        let stops = Carets(vec![
+            Cluster {
+                bytes: 0..1,
+                start: 0.,
+                end: 10.,
+            },
+            Cluster {
+                bytes: 1..3,
+                start: 30.,
+                end: 20.,
+            },
+            Cluster {
+                bytes: 3..5,
+                start: 20.,
+                end: 10.,
+            },
+        ]);
+        let line = ShapedLine::default();
+        assert_eq!(stops.hit(&line, 28.), 1);
+        assert_eq!(stops.hit(&line, 11.), 5);
+        assert_eq!(stops.hit(&line, 9.), 1);
+        assert_eq!(stops.x(&line, 3), 20.);
+        let mut rects = vec![];
+        assert!(stops.visual_segments(0..3, |x, w| rects.push((x, w))));
+        assert_eq!(rects, [(0., 10.), (20., 10.)]);
+    }
+}

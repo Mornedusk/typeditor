@@ -5,7 +5,8 @@ mod tests;
 mod ui;
 
 use super::*;
-use catalog::{Catalog, Label};
+use catalog::Catalog;
+pub(super) use catalog::Label;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -48,6 +49,15 @@ enum EditField {
     Primary,
     Fallback,
     Delay,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum InlineMathMode {
+    #[default]
+    All,
+    DisplayOnly,
+    Off,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,6 +106,10 @@ pub(super) struct AppSettings {
     line_height: f32,
     ligatures: bool,
     soft_wrap: bool,
+    inline_math_mode: InlineMathMode,
+    inline_refs_citations: bool,
+    inline_footnotes: bool,
+    image_hover_preview: bool,
     tab_width: usize,
     #[serde(rename = "format_on_save")]
     pub format: bool,
@@ -149,6 +163,10 @@ impl Default for AppSettings {
             line_height: 1.57,
             ligatures: false,
             soft_wrap: true,
+            inline_math_mode: InlineMathMode::All,
+            inline_refs_citations: true,
+            inline_footnotes: true,
+            image_hover_preview: true,
             tab_width: 4,
             format: false,
             compile_mode: CompileMode::Live,
@@ -194,6 +212,9 @@ fn valid_font(name: &str) -> bool {
 }
 
 impl AppSettings {
+    pub fn show_shortcuts(&mut self) {
+        self.category = Category::Shortcuts;
+    }
     fn normalize(&mut self) {
         if ![192, 256, 384].contains(&self.budget) {
             self.budget = 256

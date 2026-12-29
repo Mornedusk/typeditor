@@ -2,6 +2,8 @@ use super::*;
 use typeditor_core::compiler::SearchHit;
 
 pub(super) const SHORTCUTS: &[(K, &str)] = &[
+    (K::NewFile, "Ctrl+N"),
+    (K::OpenFile, "Ctrl+O"),
     (K::CommandPalette, "Ctrl+K"),
     (K::QuickOpen, "Ctrl+P"),
     (K::ToggleSidebar, "Ctrl+B"),
@@ -80,6 +82,7 @@ impl Workbench {
         let k = &event.keystroke;
         let key = k.key.as_str();
         if self.input.read(cx).is_composing()
+            || self.draft.read(cx).is_composing()
             || self.export_input.read(cx).is_composing()
             || self.editor().is_some_and(|v| v.read(cx).is_composing(cx))
         {
@@ -123,6 +126,7 @@ impl Workbench {
                     }
                     (false, "enter") => K::Compile,
                     (false, "o") => K::OpenFile,
+                    (false, "n") => K::NewFile,
                     (false, ",") => K::Settings,
                     (false, "w") => K::CloseTab,
                     (true, "p") => K::ExportPdf,
@@ -152,6 +156,24 @@ impl Workbench {
 
     pub(super) fn command(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         match key {
+            K::NewFile => self.new_document(w, cx),
+            K::SaveAs => self.save_copy(w, cx),
+            K::Shortcuts => {
+                self.settings.show_shortcuts();
+                self.show(Modal::Settings, w, cx);
+            }
+            K::LayoutSplit | K::LayoutWrite | K::LayoutReview => {
+                self.preview_visible = true;
+                self.layout(
+                    match key {
+                        K::LayoutWrite => LayoutPreset::Write,
+                        K::LayoutReview => LayoutPreset::Review,
+                        _ => LayoutPreset::Split,
+                    },
+                    w,
+                    cx,
+                )
+            }
             K::OpenFile
             | K::OpenFolder
             | K::AcademicPaper
@@ -173,9 +195,13 @@ impl Workbench {
             | K::InsertSymbol
             | K::SidebarPackages
             | K::ToggleSidebar => {
-                self.layout(LayoutPreset::Split, w, cx);
+                let was_hidden = self.layout != LayoutPreset::Split;
+                if was_hidden {
+                    self.layout(LayoutPreset::Split, w, cx);
+                }
                 let visible = self.sidebar.update(cx, |s, cx| {
                     s.update_model(cx, |m| match key {
+                        K::ToggleSidebar if was_hidden => m.show(m.active()),
                         K::ToggleSidebar => m.toggle(),
                         K::SidebarOutline => m.show(SidebarTab::Outline),
                         K::InsertSymbol => m.show(SidebarTab::Symbols),
@@ -197,15 +223,26 @@ impl Workbench {
             | K::DrawerBuildLog
             | K::DrawerTiming
             | K::CloseDrawer => {
-                if self.layout == LayoutPreset::Write {
+                let was_hidden = self.layout == LayoutPreset::Write;
+                if was_hidden {
                     self.layout(LayoutPreset::Split, w, cx)
                 }
                 self.hud = false;
-                self.drawer.show(key);
+                if was_hidden && key == K::ToggleDrawer {
+                    self.drawer.open = true;
+                } else {
+                    self.drawer.show(key);
+                }
             }
             K::Performance => self.hud = !self.hud,
             K::TogglePreview => {
-                if self.temporary {
+                if self.preview_shown() {
+                    if self.layout == LayoutPreset::Review {
+                        self.layout(LayoutPreset::Split, w, cx);
+                    }
+                    if self.layout == LayoutPreset::Split {
+                        self.preview_visible = false
+                    }
                     self.temporary = false;
                     self.focus_editor(w, cx)
                 } else {
@@ -230,7 +267,7 @@ impl Workbench {
             }
             K::CloseTab => {
                 if let Some(id) = self.active {
-                    self.close_tab(id, false, w, cx)
+                    self.close_selected(id, w, cx)
                 }
             }
             K::Compile => self.compile_now(w, cx),
@@ -376,6 +413,7 @@ impl Workbench {
                 };
                 if !main && matches!(prefix, ' ' | '>') {
                     for k in [
+                        K::NewFile,
                         K::OpenFile,
                         K::OpenFolder,
                         K::Save,

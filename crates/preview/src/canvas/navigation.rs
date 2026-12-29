@@ -398,7 +398,6 @@ impl Navigation {
         {
             return;
         }
-        self.scrolled = Some(now);
         let left = if (0.0..v.width).contains(&x) {
             x
         } else if pos.x_pt == 0. && mark.is_none() {
@@ -460,20 +459,6 @@ impl Navigation {
         1. - (age as f32 / 700.).min(1.)
     }
 
-    pub fn pill_alpha(&self, now: u64) -> f32 {
-        let Some(start) = self.scrolled else {
-            return 0.;
-        };
-        let age = now.saturating_sub(start);
-        if age <= 900 {
-            1.
-        } else if self.reduced {
-            0.
-        } else {
-            1. - ((age - 900) as f32 / 150.).min(1.)
-        }
-    }
-
     pub fn tick(&mut self, now: u64) -> bool {
         if let Some(m) = &self.motion {
             let t = (now.saturating_sub(m.start) as f64 / 160.).min(1.);
@@ -494,27 +479,21 @@ impl Navigation {
             // an in-flight source click when no geometry has changed.
             self.velocity = 0.;
         }
-        self.motion.is_some()
-            || !self.reduced
-                && (self.beacon.is_some() && self.beacon_started
-                    || !self.scrubbing()
-                        && self
-                            .scrolled
-                            .is_some_and(|start| (901..1050).contains(&now.saturating_sub(start))))
+        self.motion.is_some() || !self.reduced && self.beacon.is_some() && self.beacon_started
     }
 
     /// Fixed holds do not need a redraw every refresh. Use one wake for the
     /// next transition. Active fades and motion use animation frames instead.
     pub fn next_wake(&self, now: u64) -> Option<u64> {
-        let pill = self
+        let velocity = self
             .scrolled
-            .filter(|_| !self.scrubbing())
-            .map(|start| start + 901);
+            .filter(|_| self.velocity != 0. && !self.scrubbing())
+            .map(|start| start + 100);
         let pulse = self
             .beacon
             .filter(|_| self.beacon_started && self.reduced)
             .map(|mark| mark.started_at_ms + 250);
-        [Some(self.zoom_until), pill, pulse]
+        [Some(self.zoom_until), velocity, pulse]
             .into_iter()
             .flatten()
             .filter(|&t| t > now)

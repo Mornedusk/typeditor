@@ -1,0 +1,409 @@
+//! The platform's temporary composition overlays the committed rope via
+//! copy-on-write. Undo and the VFS see just the final replacement.
+use super::*;
+use std::collections::VecDeque;
+
+type Ends = (usize, usize);
+
+#[derive(Clone)]
+struct Change {
+    start: usize,
+    removed: Arc<str>,
+    inserted: Arc<str>,
+    before: Ends,
+    after: Ends,
+}
+impl Change {
+    fn weight(&self) -> usize {
+        self.inserted.len() + self.removed.len()
+    }
+    fn range(&self, undo: bool) -> Range<usize> {
+        self.start
+            ..self.start
+                + if undo {
+                    self.inserted.len()
+                } else {
+                    self.removed.len()
+                }
+    }
+    fn apply(&self, text: &Rope, undo: bool) -> Option<(Rope, Ends)> {
+        let mut next = text.clone();
+        next.try_remove(self.range(undo)).ok()?;
+        let (insert, sel) = if undo {
+            (&self.removed, self.before)
+        } else {
+            (&self.inserted, self.after)
+        };
+        next.try_insert(self.start, insert).ok()?;
+        Some((next, sel))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    undo: VecDeque<Change>,
+    redo: Vec<Change>,
+    bytes: usize,
+}
+impl History {
+    fn push(&mut self, c: Change) {
+        self.redo.clear();
+        self.bytes += c.weight();
+        self.undo.push_back(c);
+        while self.undo.len() > 512 || self.undo.len() > 1 && self.bytes > 8 * 1024 * 1024 {
+            if let Some(expired) = self.undo.pop_front() {
+                self.bytes -= expired.weight();
+            }
+        }
+    }
+    fn step(&mut self, undo: bool) -> Option<Change> {
+        let c = if undo {
+            self.undo.pop_back()?
+        } else {
+            self.redo.pop()?
+        };
+        if undo {
+            self.bytes -= c.weight();
+            self.redo.push(c.clone());
+        } else {
+            self.bytes += c.weight();
+            self.undo.push_back(c.clone());
+        }
+        Some(c)
+    }
+}
+pub(super) struct Preedit {
+    pub text: Rope,
+    pub original: Ends,
+    unchanged: text::Unchanged,
+}
+impl Preedit {
+    fn new(source: &Rope, original: Ends) -> Self {
+        Self {
+            text: source.clone(),
+            original,
+            unchanged: Default::default(),
+        }
+    }
+    pub fn base_start(&self) -> usize {
+        self.unchanged
+            .ranges(self.text.len(), self.text.len())
+            .0
+            .start
+    }
+    fn update(&mut self, range: Range<usize>, value: &str) -> Option<Range<usize>> {
+        let suffix = self.text.len().checked_sub(range.end)?;
+        self.text.try_remove(range.clone()).ok()?;
+        self.text.try_insert(range.start, value).ok()?;
+        self.unchanged.merge(range.start, suffix);
+        Some(range.start..range.start + value.len())
+    }
+    fn resolve(self, source: &Rope) -> (Range<usize>, String, Ends) {
+        let (old, new) = self.unchanged.ranges(source.len(), self.text.len());
+        (old, self.text.slice(new).to_string(), self.original)
+    }
+}
+
+impl EditorView {
+    pub(super) fn selected_range(&self) -> Range<usize> {
+        let (a, b) = self.ends();
+        a.min(b)..a.max(b)
+    }
+    fn ends(&self) -> Ends {
+        (self.selection.anchor_utf8, self.selection.head_utf8)
+    }
+    pub fn insert_text(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ok = self.replace(
+            range.unwrap_or_else(|| self.selected_range()),
+            text,
+            None,
+            window,
+            cx,
+        );
+        if ok {
+            self.focus(window, cx);
+        }
+        ok
+    }
+    pub(super) fn replace(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Option<Ends>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composing
+            || range.start > range.end
+            || !text::valid(&self.committed, range.start)
+            || !text::valid(&self.committed, range.end)
+        {
+            return false;
+        }
+        let end = range.start + text.len();
+        let after = selection.unwrap_or((end, end));
+        let removed = self.committed.slice(range.clone());
+        if removed == text {
+            self.select(after.0, after.1, !self.format.applying, window, cx);
+            return true;
+        }
+        let change = Change {
+            start: range.start,
+            removed: removed.to_string().into(),
+            inserted: text.into(),
+            before: self.ends(),
+            after,
+        };
+        if !self.commit(&change, false, window, cx) {
+            return false;
+        }
+        self.history.push(change);
+        true
+    }
+    pub(super) fn history_step(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composing
+            && let Some(change) = self.history.step(undo)
+        {
+            self.commit(&change, undo, window, cx);
+        }
+    }
+    fn commit(
+        &mut self,
+        c: &Change,
+        undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(rev) = self.rev.0.checked_add(1) else {
+            return false;
+        };
+        let Some((next, (a, h))) = c.apply(&self.committed, undo) else {
+            return false;
+        };
+        if !text::valid(&next, a) || !text::valid(&next, h) {
+            return false;
+        }
+        let range = c.range(undo);
+        let inserted = if undo {
+            c.removed.clone()
+        } else {
+            c.inserted.clone()
+        };
+        let tx = EditTxn {
+            id: self.id,
+            base_rev: self.rev,
+            new_rev: FileRev(rev),
+            range_utf8: range.clone(),
+            inserted: inserted.clone(),
+            rope_snapshot: Some(next.clone()),
+        };
+        self.dirty
+            .merge(range.start, self.committed.len() - range.end);
+        self.projection.edit(&self.committed, range.clone(), &next);
+        self.folded.retain_mut(|r| {
+            if r.end < range.start {
+                return true;
+            }
+            if r.start <= range.end {
+                return false;
+            }
+            r.start = r.start - range.len() + inserted.len();
+            r.end = r.end - range.len() + inserted.len();
+            true
+        });
+        self.folds.clear();
+        self.rev = tx.new_rev;
+        self.committed = next;
+        cx.emit(EditorEvent::Committed(tx));
+        self.clear_diagnostics();
+        self.spans.clear();
+        self.pair = None;
+        self.analysis.reset(cx);
+        self.ide.lease = Default::default();
+        self.pulse = None;
+        self.goal_x = None;
+        self.select(a, h, !self.format.applying, window, cx);
+        window.notify_text_input_changed(&self.focus);
+        if !undo && !self.format.applying {
+            self.schedule_completion(false, window, cx);
+        }
+        true
+    }
+    pub(super) fn select(
+        &mut self,
+        a: usize,
+        h: usize,
+        user: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !text::valid(self.text(), a) || !text::valid(self.text(), h) {
+            return;
+        }
+        let changed = self.ends() != (a, h) || self.selection.rev != self.rev;
+        self.selection.anchor_utf8 = a;
+        self.selection.head_utf8 = h;
+        self.selection.rev = self.rev;
+        self.cursor_serial = self.cursor_serial.wrapping_add(1);
+        self.ide.dismiss();
+        self.follow = None;
+        self.projection.reveal(h, false);
+        window.notify_text_selection_changed(&self.focus);
+        if !self.composing {
+            let count = self.folded.len();
+            self.folded.retain(|r| !intersects(&self.selection, r));
+            if self.folded.len() != count {
+                self.analysis.reset(cx);
+            }
+            if changed {
+                cx.emit(EditorEvent::SelectionChanged(self.selection));
+            }
+            if user && changed {
+                self.pulse = None;
+                let serial = self.cursor_serial;
+                self.follow = Some(cx.spawn(async move |view, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let _ = view.update(cx, |this, cx| {
+                        if serial == this.cursor_serial
+                            && !this.composing
+                            && this.selection.head_utf8 == h
+                        {
+                            cx.emit(CursorSettled(this.query(serial, h)));
+                        }
+                    });
+                }));
+            }
+        }
+        cx.notify();
+    }
+    pub(super) fn cancel_preedit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.preedit.take() {
+            self.marked = None;
+            self.composing = false;
+            self.projection.invalidate();
+            self.select(p.original.0, p.original.1, false, w, cx);
+            w.notify_text_input_changed(&self.focus);
+        }
+    }
+    pub(super) fn ime_update(
+        &mut self,
+        range: Range<usize>,
+        s: &str,
+        selected: Option<Range<usize>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if s.is_empty() {
+            self.cancel_preedit(w, cx);
+            return;
+        }
+        let original = self.ends();
+        let p = self
+            .preedit
+            .get_or_insert_with(|| Preedit::new(&self.committed, original));
+        let Some(mark) = p.update(range, s) else {
+            return;
+        };
+        let base = p.text.offset_to_offset_utf16(mark.start);
+        let offset = |n: usize| {
+            base.checked_add(n)
+                .and_then(|idx| utf16_to_byte(&p.text, idx))
+                .unwrap_or(mark.end)
+                .clamp(mark.start, mark.end)
+        };
+        let (a, h) = selected.map_or((mark.end, mark.end), |r| (offset(r.start), offset(r.end)));
+        self.composing = true;
+        self.marked = Some(mark);
+        self.projection.invalidate();
+        self.select(a, h, false, w, cx);
+        w.notify_text_input_changed(&self.focus);
+    }
+    pub(super) fn ime_commit(
+        &mut self,
+        range: Range<usize>,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut p) = self.preedit.take() {
+            self.marked = None;
+            self.composing = false;
+            self.selection.anchor_utf8 = p.original.0;
+            self.selection.head_utf8 = p.original.1;
+            self.projection.invalidate();
+            let Some(mark) = p.update(range, value) else {
+                cx.notify();
+                return;
+            };
+            let (old, s, _) = p.resolve(&self.committed);
+            self.replace(old, &s, Some((mark.end, mark.end)), w, cx);
+        } else {
+            self.replace(range, value, None, w, cx);
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ime_replacements_are_one_undoable_commit() {
+        let initial = Rope::from("甲🙂乙");
+        let mut pre = Preedit::new(&initial, (7, 3));
+        let mut range = 3..7;
+        for word in ["z", "zhong", "中"] {
+            range = pre.update(range, word).unwrap();
+        }
+        assert_eq!(initial.to_string(), "甲🙂乙");
+        let (old, s, before) = pre.resolve(&initial);
+        assert_eq!(old, 3..7);
+        assert_eq!(s, "中");
+        let mut history = History::default();
+        let c = Change {
+            start: 3,
+            removed: "🙂".into(),
+            inserted: s.into(),
+            before,
+            after: (6, 6),
+        };
+        let (next, sel) = c.apply(&initial, false).unwrap();
+        history.push(c);
+        assert_eq!(sel, (6, 6));
+        let (old, sel) = history.step(true).unwrap().apply(&next, true).unwrap();
+        assert_eq!(sel, (7, 3));
+        assert_eq!(old, initial);
+        assert_eq!(
+            history.step(false).unwrap().apply(&old, false).unwrap().0,
+            next
+        );
+    }
+    #[test]
+    fn caret_and_crossing_selection_expand_transiently() {
+        let mut s = EditorSelection {
+            file_id: Source::detached("").id(),
+            rev: FileRev(7),
+            anchor_utf8: 0,
+            head_utf8: 0,
+            mode: SyntaxMode::Markup,
+        };
+        for (a, h, expanded) in [
+            (0, 0, false),
+            (1, 1, true),
+            (4, 4, true),
+            (8, 0, true),
+            (0, 7, true),
+            (5, 5, false),
+        ] {
+            s.anchor_utf8 = a;
+            s.head_utf8 = h;
+            assert_eq!(intersects(&s, &(1..4)), expanded);
+        }
+    }
+}

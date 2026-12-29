@@ -1,5 +1,5 @@
 use super::*;
-use gpui_component::input::{FoldRange, InputEdit, Point};
+use gpui_component::input::FoldRange;
 use typeditor_core::contracts::{DiagnosticItem, Severity};
 
 #[test]
@@ -177,18 +177,7 @@ fn fold_hierarchy_and_incremental_reparse() {
         src.replace_range(start..start + from.len(), to);
         let text = Rope::from(src.as_str());
         let mut changes = text::Unchanged::default();
-        let p = Point::new(0, 0);
-        changes.include(
-            InputEdit {
-                start_byte: start,
-                old_end_byte: start + from.len(),
-                new_end_byte: start + to.len(),
-                start_position: p,
-                old_end_position: p,
-                new_end_position: p,
-            },
-            &text,
-        );
+        changes.merge(start, text.len() - (start + to.len()));
         let q = request(i as u64 + 2, src.len());
         let (a, folds) = parser.analyze(id, text.clone(), q.clone(), changes);
         let (b, expected) = syntax::Parser::default().analyze(id, text, q, Default::default());

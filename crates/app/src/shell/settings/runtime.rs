@@ -2,6 +2,19 @@ use super::*;
 use typeditor_sidebar::panels::PackagePaths;
 
 impl AppSettings {
+    pub(super) fn concealment(&self) -> typeditor_editor::view::ConcealmentConfig {
+        use typeditor_editor::view::{ConcealmentConfig, MathConcealMode};
+        ConcealmentConfig {
+            math_mode: match self.inline_math_mode {
+                InlineMathMode::All => MathConcealMode::All,
+                InlineMathMode::DisplayOnly => MathConcealMode::DisplayOnly,
+                InlineMathMode::Off => MathConcealMode::Off,
+            },
+            refs_and_citations: self.inline_refs_citations,
+            footnotes: self.inline_footnotes,
+            image_hover: self.image_hover_preview,
+        }
+    }
     pub fn configure_compiler(&self, compiler: &Compiler) {
         compiler.set_debounce(self.debounce_ms.map(Duration::from_millis));
     }
@@ -65,6 +78,7 @@ impl Workbench {
             cx,
         );
         v.set_soft_wrap(self.settings.soft_wrap, w, cx);
+        v.set_concealment_config(self.settings.concealment(), cx);
         v.set_translator(Arc::new(self.tr.clone()), cx);
         v.set_format_on_save(self.settings.format, cx);
         v.set_reduce_motion(self.settings.reduce)
@@ -73,6 +87,7 @@ impl Workbench {
         cx.set_reduce_motion(self.settings.reduce);
         self.theme = self.settings.theme();
         self.tr = self.settings.bundle();
+        self.install_menus(cx);
         typeditor_theme::sync_gpui_theme!(cx, &self.theme, &self.tr);
         self.sidebar
             .update(cx, |v, cx| v.set_style(&self.theme, self.tr.clone(), w, cx));
@@ -172,6 +187,12 @@ impl Workbench {
         if update_editor {
             for tab in &self.tabs {
                 tab.view.update(cx, |v, cx| self.style_editor(v, w, cx))
+            }
+        } else if old.concealment() != cfg.concealment() {
+            let config = cfg.concealment();
+            for tab in &self.tabs {
+                tab.view
+                    .update(cx, |v, cx| v.set_concealment_config(config, cx));
             }
         }
         if zoom_changed {

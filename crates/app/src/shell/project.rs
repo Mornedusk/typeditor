@@ -97,6 +97,9 @@ pub(super) struct Opened {
 }
 impl Opened {
     pub fn read(vfs: &Vfs, path: &Path) -> gpui::Result<Self> {
+        if media::Kind::of(path).is_some() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+        }
         let id = vfs.file_id(path)?;
         let path = id
             .vpath()
@@ -144,6 +147,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Arc<[PathBuf]>> {
 pub(super) enum Start {
     Project(ProjectConfig),
     Empty(PathBuf),
+    Media(media::Attachment),
 }
 
 pub(super) fn resolve(path: PathBuf) -> io::Result<Start> {
@@ -165,8 +169,16 @@ pub(super) fn resolve(path: PathBuf) -> io::Result<Start> {
         };
         return Ok(Start::Project(ProjectConfig::new(path, entry)));
     }
-    if !path.is_file() {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    if let Some(kind) = media::Kind::of(&path) {
+        return Ok(Start::Media(media::Attachment {
+            path,
+            kind,
+            bytes: metadata.len(),
+        }));
     }
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     Ok(Start::Project(ProjectConfig::new(

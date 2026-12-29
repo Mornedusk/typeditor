@@ -1,6 +1,6 @@
 use super::*;
 use gpui::{Bounds, Div, MouseButton, MouseMoveEvent, Pixels, div, px, rgb};
-use gpui_component::input::InputHitArea;
+
 use typeditor_core::contracts::{CompletionItem, CompletionKind, ServiceError};
 
 #[derive(Default)]
@@ -10,6 +10,7 @@ pub(super) struct Queries {
     serial: u64,
     hover: Option<usize>,
     menu: Option<Menu>,
+    thumb: Option<(usize, Arc<gpui::RenderImage>)>,
     docs: Option<(usize, SharedString)>,
     pub lease: CompletionLease,
     pub bounds: Option<Bounds<Pixels>>,
@@ -92,6 +93,15 @@ impl Menu {
 }
 
 impl Queries {
+    pub fn retire(&mut self, w: &mut Window, cx: &mut App) {
+        if let Some((_, img)) = self.thumb.take() {
+            cx.drop_image(img, Some(w));
+        }
+    }
+    pub fn intercepts(&self, k: &str) -> bool {
+        self.menu.is_some() && matches!(k, "up" | "down" | "tab" | "enter")
+            || k == "escape" && self.active()
+    }
     pub fn active(&self) -> bool {
         self.hover.is_some()
             || self.docs.is_some()
@@ -187,12 +197,9 @@ impl EditorView {
         if self.is_composing(cx) || self.ide.service.is_none() {
             return;
         }
-        let head = self.input.read(cx).cursor();
+        let head = self.selection.head_utf8;
         if !explicit {
-            if head == 0
-                || head > self.committed.len()
-                || !self.input.read(cx).selected_range().is_empty()
-            {
+            if head == 0 || head > self.committed.len() || !self.selected_range().is_empty() {
                 return;
             }
             let ch = self
@@ -222,7 +229,7 @@ impl EditorView {
             let Ok(Some((service, query))) = view.update(cx, |this, cx| {
                 if this.ide.serial != serial
                     || this.is_composing(cx)
-                    || this.input.read(cx).cursor() != head
+                    || this.selection.head_utf8 != head
                 {
                     return None;
                 }
@@ -234,7 +241,7 @@ impl EditorView {
                 .background_spawn(async move { service.complete(query, explicit) })
                 .await;
             let _ = view.update(cx, |this, cx| {
-                let current = this.input.read(cx).cursor();
+                let current = this.selection.head_utf8;
                 if !valid_query(query, this.query(this.ide.serial, current), head, current)
                     || this.is_composing(cx)
                 {
@@ -264,85 +271,88 @@ impl EditorView {
         if !self.ide.allows_hover() || self.is_composing(cx) {
             return;
         }
-        let state = self.input.read(cx);
-        let Some(hit) = state.hit_test(event.position) else {
-            self.ide.leave();
-            return;
-        };
-        let byte = match hit.area {
-            InputHitArea::Text { offset, .. } => offset,
-            InputHitArea::Gutter { .. } => {
-                if let Some(row) = hit.row {
-                    state.text().line_start_offset(row)
-                } else {
-                    return;
-                }
-            }
-            _ => return,
-        };
-        if self.ide.hover == Some(byte) {
+        let byte = self.projection.hit(event.position);
+        if byte > self.committed.len() || self.ide.hover == Some(byte) {
             return;
         }
-        let caret = state.cursor();
-        let line = state.text().offset_to_point(byte).row;
-        let diag = self.diagnostic_text(line, cx);
-        // Diagnostic cards never depend on an IDE lease. Do not start a
-        // pointless IDE request for every pixel of a failed generation.
-        if diag.is_none() && (self.ide.service.is_none() || self.ide.lease.available == Some(false))
+        self.ide.retire(window, cx);
+        let caret = self.selection.head_utf8;
+        let line = self.committed.offset_to_point(byte).row;
+        let diag = self.diagnostic_text(line).or_else(|| {
+            self.visible_atoms().find_map(|atom| {
+                if !atom.source.contains(&byte) {
+                    return None;
+                }
+                match &atom.visual {
+                    AtomVisual::RefOrCitation { hover, .. }
+                    | AtomVisual::Footnote { hover, .. } => Some(hover.to_string()),
+                    _ => None,
+                }
+            })
+        });
+        let image = self.image_request(byte);
+        if diag.is_none()
+            && image.is_none()
+            && (self.ide.service.is_none() || self.ide.lease.available == Some(false))
         {
-            if self.ide.hover.is_some() {
-                self.ide.leave();
-                cx.notify();
-            }
+            self.leave_hover(cx);
             return;
         }
         self.ide.dismiss();
         self.ide.hover = Some(byte);
         let service = self.ide.service.clone();
         let query = self.query(self.ide.serial, byte);
-        let scroll = state.scroll_offset();
         self.ide.task = Some(cx.spawn_in(window, async move |view, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(350))
+                .timer(Duration::from_millis(280))
                 .await;
-            let docs = if let Some(message) = diag {
-                Some(message)
-            } else if let Some(service) = service {
-                cx.background_spawn(
-                    async move { service.hover(query).ok().flatten().map(|h| h.text) },
-                )
-                .await
-            } else {
-                None
-            };
+            let result = cx
+                .background_spawn(async move {
+                    if let Some((path, provider)) = image {
+                        let img = semantic::thumbnail(
+                            &path,
+                            query.file_id,
+                            provider.as_ref(),
+                            query.build_id,
+                        );
+                        if img.is_some() {
+                            return (None, img);
+                        }
+                    }
+                    let docs =
+                        diag.or_else(|| service?.hover(query).ok().flatten().map(|h| h.text));
+                    (docs, None)
+                })
+                .await;
             let _ = view.update(cx, |this, cx| {
-                let state = this.input.read(cx);
-                let Some(offset) = this.ide.hover else {
-                    return;
-                };
-                if valid_query(
-                    query,
-                    this.query(this.ide.serial, offset),
-                    caret,
-                    state.cursor(),
-                ) && !state.is_composing()
-                    && state.scroll_offset() == scroll
+                if this.ide.hover == Some(byte)
+                    && !this.composing
+                    && valid_query(
+                        query,
+                        this.query(this.ide.serial, byte),
+                        caret,
+                        this.selection.head_utf8,
+                    )
                 {
-                    this.ide.docs = docs.map(|text| (byte, text.into()));
+                    this.ide.docs = result.0.map(|text| (byte, text.into()));
+                    this.ide.thumb = result.1.map(|img| (byte, img));
                     cx.notify();
                 }
             });
         }));
         cx.notify();
     }
-
-    fn diagnostic_text(&self, row: usize, cx: &App) -> Option<String> {
-        let cache = self.cache.borrow();
-        let folds = self.input.read(cx).display_map().folded_ranges();
-        let end = folds
-            .binary_search_by_key(&row, |f| f.start_line)
-            .map_or(row + 1, |i| folds[i].end_line);
-        let item = cache.diagnostics.first(row..end)?;
+    pub(super) fn leave_hover(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, img)) = self.ide.thumb.take() {
+            cx.drop_image(img, None)
+        }
+        if self.ide.hover.is_some() {
+            self.ide.leave();
+            cx.notify();
+        }
+    }
+    fn diagnostic_text(&self, row: usize) -> Option<String> {
+        let item = self.diagnostics.first(row..row + 1)?;
         let pos = item
             .byte_range
             .as_ref()
@@ -369,7 +379,7 @@ impl EditorView {
         let Some(menu) = self.ide.menu.take() else {
             return;
         };
-        let head = self.input.read(cx).cursor();
+        let head = self.selection.head_utf8;
         if self.query(self.ide.serial, head) != menu.query || self.is_composing(cx) {
             return;
         }
@@ -385,11 +395,13 @@ impl EditorView {
         };
         let (insert, selection) = snippet(value);
         self.ide.dismiss();
-        if self.insert_text(Some(range), &insert, window, cx) {
-            self.input.update(cx, |s, cx| {
-                s.set_selected_range(start + selection.start..start + selection.end, cx)
-            });
-        }
+        self.replace(
+            range,
+            &insert,
+            Some((start + selection.start, start + selection.end)),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -400,8 +412,8 @@ impl EditorView {
         match key {
             "space" => self.show_completions(window, cx),
             "f8" => {
-                let head = self.input.read(cx).cursor();
-                let Some(text) = self.diagnostic_text(self.committed.offset_to_point(head).row, cx)
+                let head = self.selection.head_utf8;
+                let Some(text) = self.diagnostic_text(self.committed.offset_to_point(head).row)
                 else {
                     return;
                 };
@@ -411,6 +423,7 @@ impl EditorView {
             "escape"
                 if self.ide.menu.is_some()
                     || self.ide.docs.is_some()
+                    || self.ide.hover.is_some()
                     || self.ide.lease.retry.is_some() =>
             {
                 self.ide.dismiss()
@@ -424,7 +437,7 @@ impl EditorView {
                 match key {
                     "up" => menu.select((i + n - 1) % n),
                     "down" => menu.select((i + 1) % n),
-                    "tab" => self.accept(i, window, cx),
+                    "tab" | "enter" => self.accept(i, window, cx),
                     _ => return,
                 }
             }
@@ -435,11 +448,15 @@ impl EditorView {
     }
 
     pub(super) fn popup(&self, cx: &Context<Self>) -> Option<Div> {
-        if self.ide.menu.is_none() && self.ide.docs.is_none() {
+        let thumb = self
+            .ide
+            .thumb
+            .as_ref()
+            .filter(|(byte, _)| Some(*byte) == self.ide.hover);
+        if self.ide.menu.is_none() && self.ide.docs.is_none() && thumb.is_none() {
             return None;
         }
         let room = self.ide.bounds?;
-        let state = self.input.read(cx);
         let ui = self.palette.ui;
         let card = div()
             .absolute()
@@ -521,6 +538,28 @@ impl EditorView {
                 px(count as f32 * 24. + 70.),
                 content,
             )
+        } else if let Some((byte, image)) = thumb {
+            let size = image.size(0);
+            let image = image.clone();
+            let owner = cx.weak_entity();
+            let w = px(size.width.0 as f32 / self.scale.max(1.));
+            let h = px(size.height.0 as f32 / self.scale.max(1.));
+            (
+                *byte,
+                h + px(16.),
+                card.items_center().p_2().child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            let _ = owner.update(cx, |editor, _| {
+                                editor.analysis.uploads.paint(bounds, &image, window)
+                            });
+                        },
+                    )
+                    .w(w)
+                    .h(h),
+                ),
+            )
         } else {
             let (byte, docs) = self.ide.docs.as_ref()?;
             (
@@ -536,7 +575,11 @@ impl EditorView {
                 ),
             )
         };
-        let caret = state.range_to_bounds(&(offset..offset))?;
+        let caret = self.projection.bounds(offset).or_else(|| {
+            self.visible_atoms()
+                .find(|a| a.source.contains(&offset))
+                .and_then(|a| self.projection.bounds(a.source.start))
+        })?;
         if !room.intersects(&caret) && !room.contains(&caret.origin) {
             return None;
         }

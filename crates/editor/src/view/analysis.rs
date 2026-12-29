@@ -1,0 +1,512 @@
+//! Single-flight parsing and micro compilation are independent. Neither can
+//! stall typing. The next draw requests the newest viewport after completion.
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use typst_syntax::{LinkedNode, ast};
+
+#[derive(Default)]
+pub(super) struct State {
+    provider: Option<Arc<dyn WorldProvider>>,
+    snapshot: Option<Arc<PreviewSnapshot>>,
+    config: ConcealmentConfig,
+    parsed: Option<(FileRev, Range<usize>, usize)>,
+    desired: Option<Range<usize>>,
+    viewport: Range<usize>,
+    ready: Option<(Range<usize>, u32)>,
+    active: Option<Arc<AtomicBool>>,
+    compiler: Option<math::Compiler>,
+    pub uploads: vector::Uploads,
+    pub atoms: Vec<ConcealmentAtom>,
+    pub images: Vec<(Range<usize>, String)>,
+}
+impl State {
+    pub fn cancel(&self) {
+        if let Some(active) = &self.active {
+            active.store(true, Ordering::Release);
+        }
+    }
+    pub fn retire(&mut self, w: &mut Window, cx: &mut App) {
+        drop_images(&self.atoms, Some(w), cx);
+    }
+    pub fn reset(&mut self, cx: &mut Context<EditorView>) {
+        self.cancel();
+        self.ready = None;
+        self.parsed = None;
+        self.images.clear();
+        drop_images(&self.atoms, None, cx);
+        self.uploads.clear();
+        self.atoms.clear();
+    }
+}
+fn drop_images(atoms: &[ConcealmentAtom], mut w: Option<&mut Window>, cx: &mut App) {
+    for atom in atoms {
+        if let AtomVisual::Math(list) = &atom.visual {
+            for data in list.images() {
+                cx.drop_image(data.clone(), w.as_deref_mut());
+            }
+        }
+    }
+}
+
+/// Split at every folded source interval. A single visible row can represent
+/// thousands of folded lines which must never be queued for micro layout.
+fn exposed(range: Range<usize>, folds: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut at = range.start;
+    let mut visible = Vec::new();
+    for r in folds {
+        if r.start >= range.end {
+            break;
+        }
+        if r.start > at {
+            visible.push(at..r.start);
+        }
+        at = at.max(r.end);
+    }
+    if at < range.end {
+        visible.push(at..range.end);
+    }
+    visible
+}
+
+#[derive(Default)]
+struct Candidates {
+    math: Vec<(Range<usize>, bool)>,
+    refs: Vec<Range<usize>>,
+    images: Vec<(Range<usize>, String)>,
+}
+impl Candidates {
+    fn walk(
+        &mut self,
+        node: &LinkedNode<'_>,
+        base: usize,
+        visible: &Range<usize>,
+        src: &str,
+        config: ConcealmentConfig,
+    ) {
+        let mut range = base + node.range().start..base + node.range().end;
+        if range.end <= visible.start
+            || visible.end <= range.start
+            || self.math.len() + self.refs.len() + self.images.len() >= 256
+        {
+            return;
+        }
+        if let Some(eq) = node.get().cast::<ast::Equation>() {
+            if !node.diagnosis().errors
+                && range.len() <= 8192
+                && match config.math_mode {
+                    MathConcealMode::Off => false,
+                    MathConcealMode::DisplayOnly => eq.block(),
+                    MathConcealMode::All => true,
+                }
+            {
+                self.math.push((range, eq.block()));
+            }
+            return;
+        }
+        if !node.diagnosis().errors {
+            if config.refs_and_citations && node.get().cast::<ast::Ref>().is_some() {
+                self.refs.push(range);
+                return;
+            }
+            if let Some(call) = node.get().cast::<ast::FuncCall>()
+                && let ast::Expr::Ident(name) = call.callee()
+                && range.start > 0
+                && src.as_bytes().get(range.start - 1) == Some(&b'#')
+            {
+                range.start -= 1;
+                match name.get().as_str() {
+                    "ref" if config.refs_and_citations => {
+                        self.refs.push(range);
+                        return;
+                    }
+                    "footnote" if config.footnotes => {
+                        self.refs.push(range);
+                        return;
+                    }
+                    "image" if config.image_hover => {
+                        if let Some(ast::Arg::Pos(ast::Expr::Str(path))) = call
+                            .args()
+                            .items()
+                            .find(|it| matches!(it, ast::Arg::Pos(_)))
+                        {
+                            use typst_syntax::ast::AstNode;
+                            if let Some(n) = node.find(path.span()) {
+                                self.images.push((
+                                    base + n.range().start..base + n.range().end,
+                                    path.get().to_string(),
+                                ));
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for child in node.children() {
+            if child.offset() + base >= visible.end {
+                break;
+            }
+            self.walk(&child, base, visible, src, config);
+        }
+    }
+}
+
+impl EditorView {
+    pub fn set_world_provider(
+        &mut self,
+        provider: Option<Arc<dyn WorldProvider>>,
+        cx: &mut Context<Self>,
+    ) {
+        if same(&self.analysis.provider, &provider) {
+            return;
+        }
+        let old = std::mem::replace(&mut self.analysis.provider, provider);
+        self.analysis.reset(cx);
+        self.ide.dismiss();
+        let cache = self.analysis.compiler.take();
+        cx.background_spawn(async move { drop((old, cache)) })
+            .detach();
+        cx.notify();
+    }
+    pub fn set_preview_snapshot(
+        &mut self,
+        snapshot: Option<Arc<PreviewSnapshot>>,
+        cx: &mut Context<Self>,
+    ) {
+        if same(&self.analysis.snapshot, &snapshot) {
+            return;
+        }
+        let old = std::mem::replace(&mut self.analysis.snapshot, snapshot);
+        cx.background_spawn(async move { drop(old) }).detach();
+        self.analysis.reset(cx);
+        self.ide.leave();
+        cx.notify();
+    }
+    pub fn set_concealment_config(&mut self, config: ConcealmentConfig, cx: &mut Context<Self>) {
+        if config == self.analysis.config {
+            return;
+        }
+        self.analysis.config = config;
+        self.analysis.reset(cx);
+        self.ide.leave();
+        cx.notify();
+    }
+    pub fn concealment_config(&self) -> ConcealmentConfig {
+        self.analysis.config
+    }
+    pub(super) fn image_request(&self, byte: usize) -> Option<(String, Arc<dyn WorldProvider>)> {
+        let (_, path) = self
+            .analysis
+            .images
+            .iter()
+            .find(|(r, _)| r.contains(&byte))?;
+        Some((path.clone(), self.analysis.provider.clone()?))
+    }
+    pub(super) fn analyze(&mut self, visible: Range<usize>, cx: &mut Context<Self>) {
+        if self.composing {
+            return;
+        }
+        let src = &self.committed;
+        let first = src.offset_to_point(visible.start.min(src.len())).row;
+        let last = src.offset_to_point(visible.end.min(src.len())).row;
+        let start = src.line_start_offset(first.saturating_sub(10));
+        let end = if last + 11 < src.lines_len() {
+            src.line_start_offset(last + 11)
+        } else {
+            src.len()
+        };
+        let range = start..end;
+        let request = (self.rev, range.clone(), self.selection.head_utf8);
+        let state = &mut self.analysis;
+        state.viewport = visible;
+        if state.desired.as_ref() != Some(&range) {
+            state.cancel();
+            state.desired = Some(range.clone());
+        }
+        let need_visual = state.ready.as_ref() != Some(&(range.clone(), self.scale.to_bits()))
+            && state.active.is_none();
+        if state.parsed.as_ref() == Some(&request) && !need_visual {
+            return;
+        }
+        let Some(mut parser) = self.parser.take() else {
+            return;
+        };
+        state.parsed = Some(request);
+        let q = syntax::Request {
+            rev: self.rev,
+            cursor: self.selection.head_utf8,
+            visible: exposed(range.clone(), &self.folded),
+        };
+        let id = self.id;
+        let text = self.snapshot();
+        let dirty = std::mem::take(&mut self.dirty);
+        let config = self.analysis.config;
+        let work = cx.background_spawn(async move {
+            let (a, f) = parser.analyze(id, text, q, dirty);
+            let visual = need_visual.then(|| {
+                let mut jobs = Candidates::default();
+                if let Some(source) = parser.source() {
+                    for r in &a.request.visible {
+                        let (root, base) = parser.window(r.clone());
+                        jobs.walk(&LinkedNode::new(&root), base, r, source.text(), config);
+                    }
+                }
+                jobs
+            });
+            (parser, a, f, visual)
+        });
+        cx.spawn(async move |view, cx| {
+            let (parser, result, folds, visual) = work.await;
+            let _ = view.update(cx, move |this, cx| {
+                this.parser = Some(parser);
+                if this.rev == result.request.rev {
+                    if let Some(folds) = folds {
+                        this.folds = folds
+                    }
+                    if !this.composing && this.analysis.desired.as_ref() == Some(&range) {
+                        this.spans = result.spans;
+                        if this.selection.head_utf8 == result.request.cursor {
+                            this.pair = result.pair;
+                            if this.selection.mode != result.mode {
+                                this.selection.mode = result.mode;
+                                cx.emit(EditorEvent::SelectionChanged(this.selection));
+                            }
+                        }
+                        if let Some(jobs) = visual
+                            && this.analysis.config == config
+                            && this.analysis.parsed.is_some()
+                        {
+                            this.start_visuals(range, jobs, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn start_visuals(&mut self, range: Range<usize>, mut jobs: Candidates, cx: &mut Context<Self>) {
+        let state = &mut self.analysis;
+        let key = (range.clone(), self.scale.to_bits());
+        if state.active.is_some() || state.ready.as_ref() == Some(&key) {
+            return;
+        }
+        if jobs.refs.is_empty() && jobs.math.is_empty() {
+            state.ready = Some(key);
+            drop_images(&state.atoms, None, cx);
+            state.atoms.clear();
+            state.images = jobs.images;
+            return;
+        }
+        let Some(parser) = self.parser.as_ref() else {
+            return;
+        };
+        let Some(source) = parser.source() else {
+            return;
+        };
+        let viewport = state.viewport.clone();
+        let config = state.config;
+        let strings = self.strings.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        state.active = Some(stop.clone());
+        let mut compiler = state.compiler.take();
+        let build = self.build;
+        let rev = self.rev;
+        let snapshot = state.snapshot.clone().filter(|s| {
+            s.id == build
+                && s.source_map
+                    .get(&self.id)
+                    .is_some_and(|info| info.rev == rev)
+        });
+        let provider = state.provider.clone();
+        let current_provider = provider.clone();
+        let scale = self.scale;
+        let size = self.palette.metrics.editor_font_size;
+        let fg = self.palette.syntax.text;
+        let work = cx.background_spawn(async move {
+            let mut atoms = vec![];
+            if !jobs.refs.is_empty() && !stop.load(Ordering::Acquire) {
+                atoms = semantic::resolve(
+                    &source,
+                    &jobs.refs,
+                    snapshot.as_deref(),
+                    provider.as_deref(),
+                    build,
+                    config,
+                    strings.as_ref(),
+                );
+            }
+            jobs.math.sort_by_key(|(r, _)| {
+                r.start.saturating_sub(viewport.end) + viewport.start.saturating_sub(r.end)
+            });
+            // Feed at most 32 candidates per batch, checking cancellation
+            // before every call into non-preemptible Typst layout.
+            for (r, display) in jobs.math.chunks(32).flatten().cloned() {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(list) = compiler.get_or_insert_with(Default::default).compile(
+                    &source,
+                    r.clone(),
+                    display,
+                    provider.as_deref(),
+                    build,
+                    size,
+                    fg,
+                    scale,
+                ) {
+                    atoms.push(ConcealmentAtom {
+                        source: r,
+                        visual: AtomVisual::Math(list),
+                    });
+                }
+            }
+            atoms.sort_unstable_by_key(|a| a.source.start);
+            (compiler, atoms, jobs.images, stop)
+        });
+        cx.spawn(async move |view, cx| {
+            let (compiler, atoms, images, stop) = work.await;
+            let _ = view.update(cx, move |this, cx| {
+                let state = &mut this.analysis;
+                state.active = None;
+                if same(&state.provider, &current_provider) {
+                    state.compiler = compiler;
+                    if !stop.load(Ordering::Acquire)
+                        && !this.composing
+                        && this.rev == rev
+                        && this.build == build
+                        && state.desired.as_ref() == Some(&key.0)
+                        && this.scale.to_bits() == key.1
+                    {
+                        state.ready = Some(key);
+                        // Scrolling one row normally reuses almost all images.
+                        // Retire only those no longer owned by the new viewport.
+                        let keep: rustc_hash::FxHashSet<_> = atoms
+                            .iter()
+                            .filter_map(|a| match &a.visual {
+                                AtomVisual::Math(m) => Some(m.images().map(|image| image.id)),
+                                _ => None,
+                            })
+                            .flatten()
+                            .collect();
+                        for a in &state.atoms {
+                            if let AtomVisual::Math(m) = &a.visual {
+                                for image in m.images().filter(|i| !keep.contains(&i.id)) {
+                                    cx.drop_image(image.clone(), None);
+                                }
+                            }
+                        }
+                        state.atoms = atoms;
+                        state.images = images;
+                    }
+                } else {
+                    cx.background_spawn(async move { drop((compiler, atoms)) })
+                        .detach();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+fn same<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn extract(s: &str, r: Range<usize>, config: ConcealmentConfig) -> Candidates {
+        let source = Source::detached(s);
+        let mut c = Candidates::default();
+        c.walk(
+            &LinkedNode::new(source.root()),
+            0,
+            &r,
+            source.text(),
+            config,
+        );
+        c
+    }
+    #[test]
+    fn viewport_inspects_real_ast_including_outer_delimiters() {
+        let s = "中文 $E -> H -> W_1$\n$\n a/b\n$\n@bib #ref(<fig>) #footnote[注] #image(\"a b.png\", width: 5cm)\n`$code$` // $comment$\n";
+        let c = extract(s, 0..s.len(), Default::default());
+        assert_eq!(c.math.len(), 2);
+        assert_eq!(&s[c.math[0].0.clone()], "$E -> H -> W_1$");
+        assert_eq!(
+            c.refs.iter().map(|r| &s[r.clone()]).collect::<Vec<_>>(),
+            ["@bib", "#ref(<fig>)", "#footnote[注]"]
+        );
+        assert_eq!(c.images.len(), 1);
+        assert_eq!(&s[c.images[0].0.clone()], "\"a b.png\"");
+        let p = s.find("a/b").unwrap();
+        let c = extract(
+            s,
+            p..p + 1,
+            ConcealmentConfig {
+                math_mode: MathConcealMode::DisplayOnly,
+                ..Default::default()
+            },
+        );
+        assert_eq!(c.math.len(), 1);
+        assert!(c.math[0].1);
+        assert!(c.refs.is_empty());
+    }
+    #[test]
+    fn config_disables_all_atom_kinds_and_thumbnail_requests() {
+        let s = "$x$ @a #footnote[ok] #image(\"z.png\")";
+        let c = extract(
+            s,
+            0..s.len(),
+            ConcealmentConfig {
+                math_mode: MathConcealMode::Off,
+                refs_and_citations: false,
+                footnotes: false,
+                image_hover: false,
+            },
+        );
+        assert!(c.math.is_empty() && c.refs.is_empty() && c.images.is_empty());
+    }
+    #[test]
+    fn nested_folded_regions_never_queue_their_hidden_source() {
+        assert_eq!(
+            exposed(4..150000, &[0..10, 15..149990, 18..100, 149992..150100]),
+            [10..15, 149990..149992]
+        );
+        assert!(exposed(9..11, &[0..100, 1..22]).is_empty());
+    }
+    #[test]
+    fn five_thousand_equations_only_extract_the_requested_window() {
+        let s = "$x$\n".repeat(5000);
+        let src = Source::detached(&s);
+        let mut parser = syntax::Parser::seeded(Some(src.clone()));
+        let viewport = 4 * 2400..4 * 2421;
+        let request = syntax::Request {
+            rev: FileRev(5),
+            visible: vec![viewport.clone()],
+            cursor: viewport.start,
+        };
+        parser.analyze(
+            src.id(),
+            Rope::from(s.as_str()),
+            request,
+            Default::default(),
+        );
+        let (node, base) = parser.window(viewport.clone());
+        let mut c = Candidates::default();
+        c.walk(
+            &LinkedNode::new(&node),
+            base,
+            &viewport,
+            &s,
+            Default::default(),
+        );
+        assert_eq!(c.math.len(), 21);
+        assert!(c.math.iter().all(|(r, _)| viewport.contains(&r.start)));
+    }
+}

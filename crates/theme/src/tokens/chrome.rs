@@ -70,7 +70,7 @@ impl UiColorTokens {
 
     pub fn active_file_surface(&self) -> Rgb {
         if self.bg_window == super::DARK_UI.bg_window {
-            0x2E3A45
+            0x2C3949
         } else {
             self.bg_elevated
         }

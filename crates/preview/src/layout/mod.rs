@@ -19,7 +19,8 @@
 //!    at [dpi_bucket]. Supply only visible and buffered thumbnail rows.
 //! 4. Each frame begin_frame, pin in-use fallback images, pump, then promote
 //!    take_ready buffers and lookup resident keys. Charge actual platform
-//!    uploads separately, including reuploads, up to 2 MiB and 0.6 ms per frame.
+//!    uploads separately, including reuploads. Allow one whole page, then
+//!    gate further uploads at 2 MiB and 0.6 ms per frame.
 //!    A 240 Hz frame allows about 4.16 ms. The foreground p99 target is
 //!    3.5 ms and needs measurement on the target hardware.
 //!    Drain take_retired, release the corresponding platform images, and call
@@ -39,6 +40,8 @@ pub use cache::RenderStats;
 pub use digest::visual_digest;
 pub use engine::{CacheHit, RenderEngine};
 pub use geometry::{Anchor, LayoutIndex, PaperRect, Viewport, dpi_bucket};
+#[cfg(feature = "canvas")]
+pub(crate) use raster::MAX_BYTES as MAX_RASTER_BYTES;
 pub use raster::swap_rgba_pa_to_bgra;
 
 #[cfg(test)]

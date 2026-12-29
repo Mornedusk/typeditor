@@ -6,6 +6,21 @@ use std::borrow::Cow;
 pub struct Assets;
 
 const SHAPES: &[(&str, &str)] = &[
+    ("left-panel", "M3 4h18v16H3zM9 4v16"),
+    ("bottom-panel", "M3 4h18v16H3zM3 14h18"),
+    ("preview-panel", "M3 4h18v16H3zM14 4v16M17 9h1m-1 4h1"),
+    (
+        "assistant",
+        "M10 3q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9ZM19 3v5m-2.5-2.5h5",
+    ),
+    ("back", "M20 12H4m7-7-7 7 7 7"),
+    ("forward", "M4 12h16m-7-7 7 7-7 7"),
+    ("copy", "M9 9h11v12H9zM15 6V3H4v12h2"),
+    ("external", "M14 3h7v7M21 3 10 14M10 5H4v15h15v-6"),
+    (
+        "image",
+        "M3 4h18v16H3zM3 16l5-5 5 5 3-3 5 5M15 9a1 1 0 1 0 2 0 1 1 0 1 0-2 0",
+    ),
     ("mark", "M4 8V5h16v3M12 5v14M8 19h8M5 12h2m10 0h2"),
     ("files", "M9 3h7l4 4v11H9z M16 3v5h4 M5 7H4v14h11v-1"),
     ("document", "M5 3h9l5 5v13H5zM14 3v6h5M8 12h8M8 16h5"),

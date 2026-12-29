@@ -33,7 +33,7 @@ impl WorkspaceLayout {
     }
 }
 
-fn icon(id: &'static str, size: f32, color: u32) -> Svg {
+pub(super) fn icon(id: &'static str, size: f32, color: u32) -> Svg {
     svg()
         .path(format!("icons/{id}.svg"))
         .size(px(size))
@@ -191,99 +191,6 @@ impl Workbench {
                 cx.stop_propagation()
             })
     }
-    fn title(&self, width: f32, cx: &mut Cx) -> TitleBar {
-        let ui = self.ui();
-        let mut bar =
-            row()
-                .w_full()
-                .min_w_0()
-                .gap_2()
-                .pr(px(10.))
-                .child(icon("mark", 23., ui.accent_fg));
-        if let Some(p) = &self.project {
-            if width > 740. {
-                let file = self
-                    .active()
-                    .map(|t| name(&t.path))
-                    .unwrap_or_else(|| name(p.main()));
-                bar = bar.child(
-                    div()
-                        .max_w(px((width - 665.).clamp(80., 440.)))
-                        .truncate()
-                        .child(format!("{}  /  {file}", name(p.root()))),
-                )
-            }
-            if width > 650. {
-                let hint = self.t(K::SwitchMainEntry);
-                bar = bar.child(
-                    self.button(K::SwitchMainEntry, name(p.main()), true, cx)
-                        .max_w(px(160.))
-                        .h(px(24.))
-                        .gap_1()
-                        .truncate()
-                        .child(icon("pin", 14., ui.accent_fg))
-                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
-                )
-            }
-            bar = bar.child(spacer()).child(
-                self.track().children(
-                    [
-                        (
-                            K::LayoutSplit,
-                            K::TooltipSplit,
-                            LayoutPreset::Split,
-                            "split",
-                        ),
-                        (
-                            K::LayoutWrite,
-                            K::TooltipWrite,
-                            LayoutPreset::Write,
-                            "write",
-                        ),
-                        (
-                            K::LayoutReview,
-                            K::TooltipReview,
-                            LayoutPreset::Review,
-                            "review",
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(key, tip, layout, shape)| {
-                        let active = layout == self.layout;
-                        let tooltip = self.t(tip);
-                        self.pill(("layout", key as usize), active)
-                            .aria_label(self.t(key))
-                            .child(icon(
-                                shape,
-                                16.,
-                                if active {
-                                    ui.accent_fg
-                                } else {
-                                    ui.text_secondary
-                                },
-                            ))
-                            .when(width > 645., |d| d.child(self.t(key)))
-                            .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                cx.stop_propagation();
-                                s.layout(layout, w, cx)
-                            }))
-                    }),
-                ),
-            )
-        } else {
-            bar = bar.child(self.t(K::AppName)).child(spacer())
-        }
-        TitleBar::new()
-            .h(px(METRICS.title_bar_height))
-            .on_close_window(cx.listener(|s, _, w, cx| {
-                if s.can_close(w, cx) {
-                    w.remove_window()
-                }
-            }))
-            .child(bar)
-    }
-
     fn rail(&self, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let model = self.sidebar.read(cx).model();
@@ -451,6 +358,15 @@ impl Workbench {
     }
     fn tabs(&self, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| (TabId::Text(t.id), &t.path))
+            .chain(
+                self.media
+                    .iter()
+                    .map(|t| (TabId::Media(t.id), &t.file.path)),
+            );
         row()
             .id("tabs")
             .w_full()
@@ -460,18 +376,18 @@ impl Workbench {
             .px(px(PILL.padding_x))
             .bg(rgb(ui.bg_sidebar))
             .overflow_x_scroll()
-            .children(self.tabs.iter().enumerate().map(|(i, t)| {
-                let id = t.id;
+            .children(tabs.enumerate().map(|(i, (id, path))| {
                 let active = self.active == Some(id);
-                let dirty = t.dirty(cx);
-                let hint = t.path.display().to_string();
+                let dirty = self.tabs.get(i).is_some_and(|t| t.dirty(cx));
+                let hint = path.display().to_string();
                 let label = if dirty {
-                    format!("{} · {}", name(&t.path), self.t(K::Unsaved))
+                    format!("{} · {}", name(path), self.t(K::Unsaved))
                 } else {
-                    name(&t.path)
+                    name(path)
                 };
-                let glyph = if t
-                    .path
+                let glyph = if media::Kind::of(path) == Some(media::Kind::Image) {
+                    "image"
+                } else if path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
                 {
@@ -480,6 +396,7 @@ impl Workbench {
                     "document"
                 };
                 self.pill(("file", i), active)
+                    .relative()
                     .aria_label(label)
                     .py_0()
                     .pr(px(if active { 1. } else { 2. }))
@@ -487,27 +404,33 @@ impl Workbench {
                         tab.bg(rgb(ui.active_file_surface()))
                             .border_color(rgb(ui.control_border()))
                     })
-                    .on_click(cx.listener(move |s, _, w, cx| s.activate(id, w, cx)))
+                    .on_click(cx.listener(move |s, _, w, cx| s.select_tab(id, w, cx)))
                     .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                    .child(
-                        div()
-                            .size(px(4.))
-                            .rounded(px(2.))
-                            .when(active, |d| d.bg(rgb(ui.accent_fg))),
-                    )
+                    .when(active, |tab| {
+                        tab.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(6.))
+                                .right(px(6.))
+                                .h(px(2.))
+                                .rounded(px(1.))
+                                .bg(rgb(ui.accent_fg)),
+                        )
+                    })
                     .child(icon(
                         glyph,
                         16.,
                         if active { ui.accent_fg } else { ui.text_muted },
                     ))
-                    .child(div().truncate().max_w(px(160.)).child(name(&t.path)))
+                    .child(div().truncate().max_w(px(160.)).child(name(path)))
                     .child(
                         self.action(
                             ("close-tab", i),
                             if dirty { "●" } else { "×" },
                             false,
                             cx,
-                            move |s, w, cx| s.close_tab(id, false, w, cx),
+                            move |s, w, cx| s.close_selected(id, w, cx),
                         )
                         .size(px(24.))
                         .rounded(px(ROW_RADIUS))
@@ -529,8 +452,11 @@ impl Workbench {
             .border_1()
             .border_color(rgb(self.ui().border_subtle))
             .bg(rgb(self.ui().bg_editor));
-        if self.layout != LayoutPreset::Write {
+        if self.layout != LayoutPreset::Write || self.active_media().is_some() {
             panel = panel.child(self.tabs(cx));
+            if let Some(media) = self.active_media() {
+                return panel.child(self.media_body(media, cx));
+            }
             if let (Some(p), Some(tab)) = (&self.project, self.active()) {
                 let path = tab.path.strip_prefix(p.root()).unwrap_or(&tab.path);
                 let mut text = format!("{}  ›  {}", name(p.root()), path.display());
@@ -559,7 +485,7 @@ impl Workbench {
                     .child(self.t(K::FileChanged))
                     .child(
                         self.action("reload", self.t(K::ReloadDisk), false, cx, |s, w, cx| {
-                            if let Some(id) = s.active {
+                            if let Some(TabId::Text(id)) = s.active {
                                 s.show(Modal::Unsaved(Some(id)), w, cx)
                             }
                         }),
@@ -647,6 +573,9 @@ impl Workbench {
                 .top(px(12.))
                 .right(px(12.)),
             );
+        }
+        if !self.preview_visible {
+            return panes.pl(px(inset)).pr(px(gap)).child(self.source(cx));
         }
         if width < 720. {
             return panes.pl(px(inset)).pr(px(gap)).child(
@@ -791,7 +720,7 @@ impl Workbench {
         row()
             .flex_1()
             .min_h_0()
-            .w_full()
+            .min_w_0()
             .when(split, |d| d.child(self.rail(cx)))
             .child(body)
     }
@@ -800,16 +729,25 @@ impl Workbench {
 impl Render for Workbench {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let size = w.viewport_size();
+        self.scale_factor = w.scale_factor();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let dock_assistant = self.assistant_open && width >= 1090.;
+        let workspace_width = width
+            - if dock_assistant {
+                title::ASSISTANT_WIDTH
+            } else {
+                0.
+            };
         let ui = self.ui();
-        if self.fit != width {
-            self.fit = width;
+        if self.fit != workspace_width {
+            self.fit = workspace_width;
             self.sidebar.update(cx, |s, cx| {
-                s.update_model(cx, |m| m.fit(width - METRICS.single_pane_below))
+                s.update_model(cx, |m| m.fit(workspace_width - METRICS.single_pane_below))
             });
         }
         let mut root = col()
             .id("workbench")
+            .on_action(cx.listener(Self::menu_command))
             .track_focus(&self.focus)
             .size_full()
             .relative()
@@ -829,7 +767,14 @@ impl Render for Workbench {
                         .child(self.button(K::SwitchMainEntry, self.t(K::ReselectEntry), true, cx)),
                 )
             }
-            root = root.child(self.workspace(width, height, cx));
+            root = root.child(
+                row()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.workspace(workspace_width, height, cx))
+                    .when(dock_assistant, |d| d.child(self.assistant(cx))),
+            );
             if self.layout != LayoutPreset::Write {
                 root = root.child(self.status(width, cx))
             }
@@ -837,7 +782,21 @@ impl Render for Workbench {
                 root = root.child(self.performance(cx))
             }
         } else {
-            root = root.child(self.welcome(cx))
+            root = if self.active_media().is_some() {
+                root.child(col().flex_1().p(px(WORKSPACE_GAP)).child(self.source(cx)))
+            } else {
+                root.child(self.welcome(cx))
+            }
+        }
+        if self.assistant_open && (!dock_assistant || self.project.is_none()) {
+            root = root.child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top(px(36.))
+                    .bottom(px(24.))
+                    .child(self.assistant(cx)),
+            );
         }
         if self.loading {
             root = root.child(

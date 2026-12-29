@@ -97,6 +97,7 @@ impl TextKey {
             Self::Offline => "Offline",
             Self::CopySymbol => "Copy Symbol",
             Self::InsertSymbol => "Insert Symbol",
+            Self::FootnoteMarker => "[Note {number}]",
             Self::Editor => "Editor",
             Self::ReadOnly => "Read-only",
             Self::Find => "Find",

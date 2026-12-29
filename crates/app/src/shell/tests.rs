@@ -76,6 +76,49 @@ fn wait(p: &Project, id: BuildId) -> Arc<BuildPublication> {
     }
 }
 #[test]
+fn opening_binary_media_never_constructs_a_typst_project() {
+    use super::media::Kind;
+    let temp = Temp::new();
+    for ext in ["PNG", "jpg", "jpeg", "WEBP", "gif", "svg", "pDf"] {
+        let file = temp.0.join(format!("插图.{ext}"));
+        fs::write(&file, [0xff, 0xd8, 0x80, 0x00]).unwrap();
+        let Start::Media(item) = project::resolve(file.clone()).unwrap() else {
+            panic!("unexpected text route")
+        };
+        assert_eq!(item.bytes, 4);
+        assert_eq!(item.path, file);
+        assert_eq!(
+            item.kind,
+            if ext == "pDf" { Kind::Pdf } else { Kind::Image }
+        );
+    }
+    for ext in ["typ", "bib", "md", "json", "toml", "txt"] {
+        let file = temp.0.join(format!("图.png.{ext}"));
+        fs::write(&file, "参考文献").unwrap();
+        assert!(matches!(project::resolve(file).unwrap(), Start::Project(_)));
+    }
+    let folder = temp.0.join("book.pdf");
+    fs::create_dir(&folder).unwrap();
+    assert!(matches!(project::resolve(folder).unwrap(), Start::Empty(_)));
+}
+
+#[test]
+fn pdf_handler_receives_one_literal_absolute_argument() {
+    let temp = Temp::new();
+    let file = temp.0.join("论文 & 100% $(echo) #1.pdf");
+    fs::write(&file, b"%PDF-1.7").unwrap();
+    let command = super::media::pdf_command(&file).unwrap();
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        vec![file.as_os_str()]
+    );
+    assert!(super::media::pdf_command(std::path::Path::new("local.pdf")).is_err());
+    let text = temp.0.join("a.pdf.txt");
+    fs::write(&text, "").unwrap();
+    assert!(super::media::pdf_command(&text).is_err());
+}
+
+#[test]
 fn empty_folder_requires_explicit_creation_and_never_overwrites() {
     let temp = Temp::new();
     assert!(matches!(

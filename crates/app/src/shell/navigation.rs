@@ -39,9 +39,9 @@ impl Workbench {
         w.focus(&self.focus, cx)
     }
     pub(super) fn show_preview(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.preview_visible = true;
         self.temporary = self.layout == LayoutPreset::Write
-            || (self.layout == LayoutPreset::Split
-                && f32::from(w.viewport_size().width) < METRICS.single_pane_below);
+            || (self.layout == LayoutPreset::Split && self.fit < METRICS.single_pane_below);
         self.focus_preview(w, cx);
         cx.notify()
     }
@@ -113,11 +113,17 @@ impl Workbench {
         cx.notify()
     }
     pub(super) fn activate(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
+        self.select_tab(TabId::Text(id), w, cx);
+    }
+    pub(super) fn select_tab(&mut self, id: TabId, w: &mut Window, cx: &mut Cx) {
+        self.history.visit(id);
         self.nav_serial += 1;
         self.stop_follow(cx);
         self.active = Some(id);
         self.temporary = false;
-        if self.layout == LayoutPreset::Review {
+        if self.layout == LayoutPreset::Review
+            || matches!(id, TabId::Media(_)) && self.layout == LayoutPreset::Write
+        {
             self.layout(LayoutPreset::Split, w, cx)
         }
         self.sidebar
@@ -139,6 +145,10 @@ impl Workbench {
             return;
         };
         let path = p.root().join(path);
+        if media::Kind::of(&path).is_some() {
+            self.open(path, w, cx);
+            return;
+        }
         let build = p.wanted;
         if jump.is_some() && p.vfs.build_id() != build {
             self.notify_error(K::WaitingForLayout, "", cx);
@@ -253,7 +263,7 @@ impl Workbench {
             };
             if canvas.read(cx).sync() != SyncLockState::Following
                 || q.build_id != p.wanted
-                || self.active != Some(q.file_id)
+                || self.active != Some(TabId::Text(q.file_id))
             {
                 return;
             }

@@ -1,0 +1,177 @@
+//! Single-worker LRU. The visible atoms and in-flight publications clone
+//! the same Arc. Their entries remain charged until those clones disappear.
+use super::{
+    VectorMathDisplayList,
+    world::{Dependencies, Environment},
+};
+use std::{collections::VecDeque, sync::Arc};
+
+const MAX_ITEMS: usize = 256;
+const MAX_BYTES: usize = 15 * 1024 * 1024 / 2;
+
+pub(super) fn key(
+    identity: u128,
+    prelude: &str,
+    formula: &str,
+    size_q: u32,
+    color: u32,
+    display: bool,
+) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new_derive_key("typeditor.math.probes.v1");
+    for field in [
+        identity.to_le_bytes().as_slice(),
+        prelude.as_bytes(),
+        formula.as_bytes(),
+        &size_q.to_le_bytes(),
+        &color.to_le_bytes(),
+        &[display as u8],
+    ] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    hash.finalize()
+}
+
+struct Entry {
+    key: blake3::Hash,
+    scale: Option<f32>,
+    reads: Dependencies,
+    list: Arc<VectorMathDisplayList>,
+    weight: usize,
+}
+
+pub(super) struct Cache {
+    entries: VecDeque<Entry>,
+    bytes: usize,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        let entries = VecDeque::with_capacity(MAX_ITEMS);
+        Self {
+            bytes: entries.capacity() * size_of::<Entry>(),
+            entries,
+        }
+    }
+}
+
+impl Cache {
+    pub(super) fn get(
+        &mut self,
+        key: blake3::Hash,
+        scale: f32,
+        env: &Environment,
+    ) -> Option<Arc<VectorMathDisplayList>> {
+        let i = self.entries.iter().rposition(|entry| {
+            entry.key == key && entry.scale.is_none_or(|dpi| dpi == scale) && entry.reads.valid(env)
+        })?;
+        let entry = self.entries.remove(i)?;
+        let list = entry.list.clone();
+        self.entries.push_back(entry);
+        Some(list)
+    }
+
+    fn reserve(&mut self, weight: usize) -> Option<()> {
+        let remaining = MAX_BYTES.checked_sub(weight)?;
+        // Refuse an oversize admission without flushing usable entries.
+        if self.bytes > remaining {
+            let reclaimable = self
+                .entries
+                .iter()
+                .filter(|entry| Arc::strong_count(&entry.list) == 1)
+                .map(|entry| entry.weight)
+                .sum::<usize>();
+            if self.bytes - reclaimable > remaining {
+                return None;
+            }
+        }
+        while self.entries.len() >= MAX_ITEMS || self.bytes > remaining {
+            let i = self
+                .entries
+                .iter()
+                .position(|entry| Arc::strong_count(&entry.list) == 1)?;
+            self.bytes -= self.entries.remove(i)?.weight;
+        }
+        self.bytes += weight;
+        Some(())
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: blake3::Hash,
+        scale: f32,
+        reads: Dependencies,
+        list: VectorMathDisplayList,
+    ) -> Option<Arc<VectorMathDisplayList>> {
+        let scale = list.images().next().map(|_| scale);
+        let weight = list
+            .bytes()
+            .checked_add(reads.bytes() + 2 * size_of::<usize>())?;
+        self.reserve(weight)?;
+        let list = Arc::new(list);
+        self.entries.push_back(Entry {
+            key,
+            scale,
+            reads,
+            list: list.clone(),
+            weight,
+        });
+        Some(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::math::{BuildId, Compiler, Source};
+
+    fn render(compiler: &mut Compiler, color: u32) -> Option<Arc<VectorMathDisplayList>> {
+        compiler.compile(
+            &Source::detached("$x$"),
+            0..3,
+            false,
+            None,
+            BuildId::default(),
+            16.0,
+            color,
+            1.0,
+        )
+    }
+
+    #[test]
+    fn weighted_admission_protects_live_results_and_evicts_in_access_order() {
+        let mut compiler = Compiler::default();
+        let mut pinned: Vec<_> = (0..MAX_ITEMS)
+            .map(|color| render(&mut compiler, color as u32).expect("small formula"))
+            .collect();
+        assert!(compiler.cache.bytes <= MAX_BYTES);
+        assert!(render(&mut compiler, 999).is_none());
+        let last = pinned.pop().expect("last");
+        let last_weak = Arc::downgrade(&last);
+        drop(last);
+        let previous = pinned.pop().expect("previous");
+        let previous_weak = Arc::downgrade(&previous);
+        drop(previous);
+        assert!(render(&mut compiler, MAX_ITEMS as u32 - 2).is_some());
+        assert!(render(&mut compiler, 999).is_some());
+        assert!(last_weak.upgrade().is_none());
+        assert!(previous_weak.upgrade().is_some());
+        let before = compiler.cache.bytes;
+        assert!(compiler.cache.reserve(MAX_BYTES).is_none());
+        assert_eq!(compiler.cache.bytes, before);
+        assert_eq!(compiler.cache.entries.len(), MAX_ITEMS);
+        let weight = compiler.cache.entries.back().expect("newest").weight;
+        assert!(
+            compiler
+                .cache
+                .reserve(MAX_BYTES - before + weight)
+                .is_some()
+        );
+        assert_eq!(compiler.cache.bytes, MAX_BYTES);
+        assert!(previous_weak.upgrade().is_none());
+        assert!(Arc::ptr_eq(
+            &pinned[0],
+            &render(&mut compiler, 0).expect("pinned hit")
+        ));
+    }
+}

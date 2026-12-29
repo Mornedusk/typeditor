@@ -1,0 +1,740 @@
+//! Reversible source projection. The row tree stores compact estimates and
+//! measurements. Only the viewport retains shaped text and vector resources.
+mod shape;
+mod tree;
+
+use super::{AtomVisual, EditorView, Rope, RopeExt, SyntaxSpan, vector::VectorMathDisplayList};
+use gpui::{Bounds, Pixels, Point, ShapedLine, Window, point, px, size};
+use shape::Shaper;
+use std::{
+    cell::{Cell, OnceCell},
+    collections::VecDeque,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
+use tree::{Metrics, RowTree};
+
+#[derive(Clone)]
+struct Replacement {
+    source: Range<usize>,
+    visual: Option<AtomVisual>, // None is a user fold.
+}
+
+impl PartialEq for Replacement {
+    fn eq(&self, other: &Self) -> bool {
+        use AtomVisual::*;
+        self.source == other.source
+            && match (&self.visual, &other.visual) {
+                (None, None) => true,
+                (Some(Math(a)), Some(Math(b))) => Arc::ptr_eq(a, b),
+                (Some(RefOrCitation { label: a, .. }), Some(RefOrCitation { label: b, .. }))
+                | (Some(Footnote { label: a, .. }), Some(Footnote { label: b, .. })) => a == b,
+                _ => false,
+            }
+    }
+}
+
+fn outermost(ranges: &mut Vec<Replacement>) {
+    ranges.sort_unstable_by_key(|r| (r.source.start, std::cmp::Reverse(r.source.end)));
+    let mut end = 0;
+    ranges.retain(|r| {
+        if r.source.is_empty() || r.source.start < end {
+            return false;
+        }
+        end = r.source.end;
+        true
+    });
+}
+
+fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
+    result.clear();
+    result.extend(view.visible_folds().map(|source| Replacement {
+        source,
+        visual: None,
+    }));
+    outermost(result);
+    let folds = result.len();
+    for atom in view.visible_atoms() {
+        let i = result[..folds].partition_point(|r| r.source.end <= atom.source.start);
+        if i < folds && result[i].source.start < atom.source.end {
+            continue;
+        }
+        result.push(Replacement {
+            source: atom.source.clone(),
+            visual: Some(atom.visual.clone()),
+        });
+    }
+    let text = view.text();
+    result.retain(|r| {
+        r.source.end <= text.len()
+            && r.source.start < r.source.end
+            && text.is_char_boundary(r.source.start)
+            && text.is_char_boundary(r.source.end)
+    });
+    outermost(result);
+}
+
+/// Connected components of source lines joined by multiline replacements.
+fn joined_lines(text: &Rope, items: &[Replacement], groups: &mut Vec<Range<usize>>) {
+    groups.clear();
+    for r in items {
+        let first = text.offset_to_point(r.source.start).row;
+        let last = text.offset_to_point(r.source.end).row;
+        if first == last {
+            continue;
+        }
+        if let Some(previous) = groups.last_mut()
+            && first < previous.end
+        {
+            previous.end = last + 1;
+        } else {
+            groups.push(first..last + 1);
+        }
+    }
+}
+
+pub(super) enum Ink {
+    Text(Box<ShapedLine>, shape::Carets),
+    Math(Arc<VectorMathDisplayList>),
+    Badge { line: Box<ShapedLine>, lift: f32 },
+    Tab,
+}
+
+pub(super) struct Piece {
+    pub source: Range<usize>,
+    pub x: f32,
+    pub width: f32,
+    pub ink: Ink,
+}
+
+impl Piece {
+    fn hit(&self, x: f32, y: f32) -> usize {
+        let dx = x - self.x;
+        let offset = match &self.ink {
+            Ink::Text(line, stops) => stops.hit(line, dx),
+            Ink::Math(list) => list.hit(dx, y),
+            // Both halves belong to the same hover target. Returning its
+            // exclusive end would open the adjoining atom instead.
+            Ink::Badge { .. } => 0,
+            Ink::Tab => {
+                if dx < self.width * 0.5 {
+                    0
+                } else {
+                    self.source.len()
+                }
+            }
+        };
+        self.source.start + offset.min(self.source.len())
+    }
+
+    fn caret(&self, byte: usize) -> f32 {
+        let offset = byte
+            .saturating_sub(self.source.start)
+            .min(self.source.len());
+        self.x
+            + match &self.ink {
+                Ink::Text(line, stops) => stops.x(line, offset),
+                _ if offset == 0 => 0.,
+                _ => self.width,
+            }
+    }
+
+    pub fn segments(&self, range: &Range<usize>, mut emit: impl FnMut(f32, f32)) {
+        let start = self.source.start.max(range.start);
+        let end = self.source.end.min(range.end);
+        if start >= end {
+            return;
+        }
+        if let Ink::Text(_, stops) = &self.ink
+            && stops.visual_segments(
+                start - self.source.start..end - self.source.start,
+                |x, w| emit(self.x + x, w),
+            )
+        {
+            return;
+        }
+        let (a, b) = (self.caret(start), self.caret(end));
+        emit(a.min(b), (a - b).abs());
+    }
+}
+
+pub(super) struct Row {
+    pub source: Range<usize>,
+    pub lines: Range<usize>,
+    pub pieces: Vec<Piece>,
+    pub baseline: f32,
+    pub height: f32,
+    pub width: f32,
+    pub end_of_line: bool,
+    pub labels: [OnceCell<Box<ShapedLine>>; 2],
+    pub diagnostic: std::cell::RefCell<Option<(u64, Box<ShapedLine>)>>,
+    top: f64,
+}
+
+impl Row {
+    fn hit(&self, x: f32, y: f32) -> usize {
+        let i = self.pieces.partition_point(|p| p.x + p.width <= x);
+        let Some(piece) = self.pieces.get(i).or_else(|| self.pieces.last()) else {
+            return self.source.start;
+        };
+        if x < piece.x {
+            return piece.source.start;
+        }
+        if x >= piece.x + piece.width && !matches!(piece.ink, Ink::Text(..)) {
+            return piece.source.end;
+        }
+        piece.hit(x, y - self.baseline)
+    }
+
+    fn caret(&self, byte: usize) -> f32 {
+        let i = self.pieces.partition_point(|p| p.source.end <= byte);
+        self.pieces
+            .get(i)
+            .or_else(|| self.pieces.last())
+            .map_or(0., |p| p.caret(byte))
+    }
+}
+
+struct Group {
+    first: usize,
+    metrics: Metrics,
+    rows: Vec<Row>,
+    spans: Vec<SyntaxSpan>,
+    items: Vec<Replacement>,
+}
+
+impl Group {
+    fn row(&self, offset: usize, upstream: bool) -> &Row {
+        let i = self.rows.partition_point(|r| {
+            r.source.start < offset || (!upstream && r.source.start == offset)
+        });
+        &self.rows[i.saturating_sub(1)]
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SourceProjection {
+    tree: RowTree,
+    joined: Vec<Range<usize>>,
+    next_joined: Vec<Range<usize>>,
+    replacements: Vec<Replacement>,
+    frame: VecDeque<Rc<Group>>,
+    next_frame: VecDeque<Rc<Group>>,
+    tops: Vec<f64>,
+    upstream: Option<usize>,
+    last_hit: Cell<Option<usize>>,
+    scroll_y: f64,
+    scroll_x: f32,
+    manual: bool,
+    pending: Option<(usize, bool)>,
+    anchor: Option<(usize, f64)>,
+    dirty: bool,
+    caret: usize,
+    pub viewport: Bounds<Pixels>,
+    pub gutter: f32,
+    scale: f32,
+}
+
+impl SourceProjection {
+    pub fn reveal(&mut self, byte: usize, center: bool) {
+        self.upstream = self.last_hit.take().filter(|b| *b == byte && !center);
+        self.pending = Some((byte, center));
+    }
+
+    pub fn scroll(&mut self, dx: f32, dy: f32) {
+        self.pending = None;
+        self.anchor = None;
+        self.manual = true;
+        self.scroll_y = (self.scroll_y + f64::from(dy)).clamp(0., self.max_scroll());
+        self.scroll_x = (self.scroll_x + dx).clamp(0., self.max_x());
+    }
+
+    fn max_scroll(&self) -> f64 {
+        (self.tree.total().height - f64::from(f32::from(self.viewport.size.height))).max(0.)
+    }
+
+    fn max_x(&self) -> f32 {
+        (self.tree.total().width + 8. - f32::from(self.viewport.size.width)).max(0.)
+    }
+
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn edit(&mut self, old: &Rope, replaced: Range<usize>, new: &Rope) {
+        let anchor = self.anchor.or_else(|| self.lock(self.caret));
+        self.anchor = anchor.map(|(byte, y)| {
+            let mapped = if byte < replaced.start {
+                byte
+            } else {
+                new.len()
+                    .saturating_sub(old.len().saturating_sub(byte.max(replaced.end)))
+            };
+            (mapped, y)
+        });
+        self.frame.clear();
+        self.tops.clear();
+        self.last_hit.set(None);
+        self.upstream = None;
+        let total = self.tree.total();
+        if self.dirty || total.lines != old.lines_len() || total.bytes != old.len() {
+            self.dirty = true;
+            return;
+        }
+        let affected = self.tree.edit(old, replaced, new);
+        // The tree retains the suffix by relative length. Rebase only
+        // the sparse set of multiline replacements, never every source line.
+        let shift = |line| new.lines_len() - (total.lines - line);
+        self.joined.retain_mut(|lines| {
+            if lines.end <= affected.start {
+                return true;
+            }
+            if lines.start < affected.end {
+                return false;
+            }
+            *lines = shift(lines.start)..shift(lines.end);
+            true
+        });
+    }
+
+    pub fn origin_x(&self) -> Pixels {
+        self.viewport.left() - px(self.scroll_x)
+    }
+
+    /// Include a small margin in the measured frame for keyboard movement;
+    /// painting and analysis use only rows actually intersecting the viewport.
+    pub fn rows(&self) -> impl Iterator<Item = (&Row, Pixels)> {
+        self.frame.iter().zip(&self.tops).flat_map(move |(g, y)| {
+            let origin = y - self.scroll_y;
+            let first = g
+                .rows
+                .partition_point(|r| origin + r.top + f64::from(r.height) <= 0.);
+            g.rows[first..]
+                .iter()
+                .take_while(move |r| {
+                    origin + r.top < f64::from(f32::from(self.viewport.size.height))
+                })
+                .map(move |r| (r, self.viewport.top() + px((origin + r.top) as f32)))
+        })
+    }
+
+    fn locate(&self, byte: usize) -> Option<(&Row, f64)> {
+        let index = self
+            .frame
+            .partition_point(|g| g.rows[0].source.start <= byte)
+            .checked_sub(1)?;
+        let group = &self.frame[index];
+        let row = group.row(byte, self.upstream == Some(byte));
+        if byte > row.source.end {
+            return None;
+        }
+        let y = self.tops[index];
+        Some((row, y + row.top - self.scroll_y))
+    }
+
+    pub fn bounds(&self, offset: usize) -> Option<Bounds<Pixels>> {
+        let (row, y) = self.locate(offset)?;
+        Some(Bounds::new(
+            point(
+                self.origin_x() + px(row.caret(offset)),
+                self.viewport.top() + px(y as f32),
+            ),
+            size(px(1.), px(row.height)),
+        ))
+    }
+
+    pub fn hit(&self, p: Point<Pixels>) -> usize {
+        let y = f64::from(f32::from(p.y - self.viewport.top())) + self.scroll_y;
+        let i = self.tops.partition_point(|&top| top <= y).saturating_sub(1);
+        let Some(g) = self.frame.get(i) else {
+            return self.caret.min(self.tree.total().bytes);
+        };
+        let y = y - self.tops[i];
+        let index = g.rows.partition_point(|r| r.top <= y).saturating_sub(1);
+        let row = &g.rows[index];
+        let byte = row.hit(f32::from(p.x - self.origin_x()), (y - row.top) as f32);
+        self.last_hit
+            .set((byte == row.source.end && !row.end_of_line).then_some(byte));
+        byte
+    }
+
+    fn lock(&self, caret: usize) -> Option<(usize, f64)> {
+        if self.manual {
+            return None;
+        }
+        if let Some((row, y)) = self.locate(caret)
+            && y + f64::from(row.height) > 0.
+            && y < f64::from(f32::from(self.viewport.size.height))
+        {
+            return Some((caret, y + f64::from(row.baseline)));
+        }
+        self.rows().next().map(|(row, top)| {
+            (
+                row.source.start,
+                f64::from(f32::from(top - self.viewport.top()) + row.baseline),
+            )
+        })
+    }
+
+    fn sync_groups(&mut self, text: &Rope, items: &[Replacement], step: f64) {
+        joined_lines(text, items, &mut self.next_joined);
+        if self.joined == self.next_joined {
+            return;
+        }
+        std::mem::swap(&mut self.joined, &mut self.next_joined);
+        for lines in &self.next_joined {
+            if self
+                .joined
+                .binary_search_by_key(&lines.start, |r| r.start)
+                .is_ok_and(|i| self.joined[i] == *lines)
+            {
+                continue;
+            }
+            self.tree.forget(text, lines.clone());
+        }
+        for lines in &self.joined {
+            if self
+                .next_joined
+                .binary_search_by_key(&lines.start, |r| r.start)
+                .is_ok_and(|i| self.next_joined[i] == *lines)
+            {
+                continue;
+            }
+            self.tree.measure(
+                text,
+                lines.start,
+                Metrics {
+                    lines: lines.len(),
+                    bytes: text.line_start_offset(lines.end) - text.line_start_offset(lines.start),
+                    rows: 1,
+                    height: step,
+                    width: 0.,
+                },
+            );
+        }
+    }
+
+    fn measure(&mut self, line: usize, shape: &Shaper) -> Rc<Group> {
+        let lines = self
+            .joined
+            .binary_search_by_key(&line, |r| r.start)
+            .map_or(line..line + 1, |i| self.joined[i].clone());
+        let (spans, items) = shape.parts(&lines);
+        if let Ok(i) = self.frame.binary_search_by_key(&line, |g| g.first) {
+            let g = &self.frame[i];
+            if g.metrics.lines == lines.len()
+                && g.items == items
+                && g.spans.iter().eq(shape::exposed(spans, items))
+            {
+                return g.clone();
+            }
+        }
+        let group = Rc::new(shape.group(lines, spans, items));
+        self.tree.measure(shape.text, line, group.metrics);
+        group
+    }
+
+    pub fn layout(
+        &mut self,
+        view: &EditorView,
+        bounds: Bounds<Pixels>,
+        font: gpui::Font,
+        window: &Window,
+    ) -> Range<usize> {
+        let text = view.text();
+        let head = view.selection.head_utf8.min(text.len());
+        let lock = self.anchor.take().or_else(|| self.lock(head));
+        let mut items = std::mem::take(&mut self.replacements);
+        replacements(view, &mut items);
+        let shape = Shaper::new(view, window, bounds, font, &items);
+        let total = self.tree.total();
+        if self.dirty
+            || total.lines != text.lines_len()
+            || total.bytes != text.len()
+            || self.viewport.size.width != shape.viewport.size.width
+            || self.scale != window.scale_factor()
+        {
+            self.frame.clear();
+            self.joined.clear();
+            self.tree.reset(text, f64::from(shape.step));
+        }
+        self.scale = window.scale_factor();
+        self.viewport = shape.viewport;
+        self.gutter = f32::from(shape.viewport.left() - bounds.left());
+        self.caret = head;
+        self.dirty = false;
+        self.sync_groups(text, &items, f64::from(shape.step));
+        let height = f64::from(f32::from(bounds.size.height)).max(1.);
+        let margin = f64::from(shape.step) * 2.;
+        let reveal = self.pending.take();
+        let target = reveal.map(|(b, _)| b).or_else(|| lock.map(|(b, _)| b));
+        let prefix = if let Some(byte) = target {
+            self.tree
+                .line(text, text.offset_to_point(byte.min(text.len())).row)
+        } else {
+            self.tree.y(text, self.scroll_y.min(self.max_scroll()))
+        };
+        let group = self.measure(prefix.lines, &shape);
+        if let Some(byte) = target {
+            let row = group.row(byte, self.upstream == Some(byte));
+            let top = prefix.height + row.top;
+            let bottom = top + f64::from(row.height);
+            if let Some((b, y)) = lock
+                && b == byte
+            {
+                self.scroll_y = top + f64::from(row.baseline) - y;
+            }
+            if let Some((_, center)) = reveal {
+                if center {
+                    self.scroll_y = top - height * 0.4;
+                } else if top < self.scroll_y {
+                    self.scroll_y = top;
+                } else if bottom > self.scroll_y + height {
+                    self.scroll_y = (bottom - height).min(top);
+                }
+                let x = row.caret(byte);
+                self.scroll_x = self
+                    .scroll_x
+                    .min(x)
+                    .max(x + 6. - f32::from(self.viewport.size.width));
+            }
+        } else {
+            // A manual scroll can arrive while the tall row under the
+            // viewport shrinks. Don't shape the entire newly exposed gap.
+            self.scroll_y = self.scroll_y.min(prefix.height + group.metrics.height - 1.);
+        }
+        self.manual = false;
+        self.scroll_y = self.scroll_y.clamp(0., self.max_scroll());
+        let mut first = prefix.lines;
+        let mut next = first + group.metrics.lines;
+        let mut y = prefix.height;
+        let mut bottom = y + group.metrics.height;
+        let mut frame = std::mem::take(&mut self.next_frame);
+        frame.push_back(group);
+        while next < text.lines_len() && bottom < self.scroll_y + height + margin {
+            let g = self.measure(next, &shape);
+            next += g.metrics.lines;
+            bottom += g.metrics.height;
+            frame.push_back(g);
+        }
+        self.scroll_y = self.scroll_y.min(self.max_scroll());
+        while first > 0 && y > self.scroll_y - margin {
+            let before = self.tree.line(text, first - 1);
+            let g = self.measure(before.lines, &shape);
+            // Preserve every on-screen baseline as estimates above resolve.
+            self.scroll_y += before.height + g.metrics.height - y;
+            y = before.height;
+            first = before.lines;
+            frame.push_front(g);
+        }
+        items.clear();
+        self.replacements = items;
+        std::mem::swap(&mut self.frame, &mut frame);
+        frame.clear();
+        self.next_frame = frame;
+        self.tops.clear();
+        for g in &self.frame {
+            self.tops.push(y);
+            y += g.metrics.height;
+        }
+        self.scroll_y = self.scroll_y.clamp(0., self.max_scroll());
+        self.scroll_x = self.scroll_x.clamp(0., self.max_x());
+        let mut rows = self.rows();
+        let Some((first, _)) = rows.next() else {
+            return head..head;
+        };
+        first.source.start..rows.last().map_or(first.source.end, |(r, _)| r.source.end)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::math;
+    use typst_syntax::Source;
+
+    #[test]
+    fn disjoint_folds_and_connected_multiline_atoms_reopen_independently() {
+        let text = Rope::from("a\nb\nc\nd\ne\nf\ng\nh\ni\nj");
+        let fold = |source| Replacement {
+            source,
+            visual: None,
+        };
+        let mut items = vec![fold(1..5), fold(1..3), fold(7..11), fold(11..15)];
+        outermost(&mut items);
+        assert_eq!(items.len(), 3);
+        let mut projection = SourceProjection::default();
+        projection.tree.reset(&text, 20.);
+        projection.sync_groups(&text, &items, 20.);
+        assert_eq!(projection.joined, [0..3, 3..8]);
+        assert_eq!(projection.tree.total().rows, 4);
+        assert_eq!(projection.tree.line(&text, 7).lines, 3);
+        assert_eq!(projection.tree.y(&text, 40.).bytes, 16);
+        projection.sync_groups(&text, &items[1..], 20.);
+        assert_eq!(projection.tree.total().rows, 6);
+        assert_eq!(projection.tree.y(&text, 60.).lines, 3);
+        projection.sync_groups(&text, &[], 20.);
+        assert_eq!(projection.tree.total().rows, text.lines_len());
+        assert_eq!(projection.tree.total().bytes, text.len());
+    }
+
+    #[test]
+    fn edit_preserves_unaffected_fold_height_and_skips_hidden_tokens() {
+        let old = Rope::from("a\nb\nc\nd\ne\nf\ng\nh\ni\nj");
+        let new = Rope::from("a\nnew\nb\nc\nd\ne\nf\ng\nh\ni\nj");
+        let mut p = SourceProjection::default();
+        p.tree.reset(&old, 20.);
+        let fold = Replacement {
+            source: 9..15,
+            visual: None,
+        };
+        let spans: Vec<_> = (8..17)
+            .map(|i| SyntaxSpan {
+                range_utf8: i..i + 1,
+                role: crate::view::SyntaxRole::Text,
+            })
+            .collect();
+        let items = [fold];
+        let exposed: Vec<_> = shape::exposed(&spans, &items)
+            .map(|s| s.range_utf8.start)
+            .collect();
+        assert_eq!(exposed, [8, 15, 16]);
+        p.sync_groups(&old, &items, 20.);
+        p.tree.measure(
+            &old,
+            4,
+            Metrics {
+                lines: 4,
+                bytes: 8,
+                rows: 2,
+                height: 43.5,
+                width: 238.,
+            },
+        );
+        p.edit(&old, 2..2, &new);
+        assert_eq!(p.joined.len(), 1);
+        assert_eq!(p.joined[0], 5..9);
+        assert_eq!(p.tree.y(&new, 143.4).lines, 5);
+        assert_eq!(p.tree.y(&new, 143.5).lines, 9);
+        p.sync_groups(&new, &[], 20.);
+        assert_eq!(p.tree.total().height, 220.);
+    }
+
+    #[test]
+    fn manual_scroll_cancels_reveal_and_edits_rebase_source_anchor() {
+        let old = Rope::from("a\nb\nc\nd\ne\nf");
+        let new = Rope::from("a\n中\nb\nc\nd\ne\nf");
+        let mut projection = SourceProjection {
+            viewport: Bounds::new(point(px(40.), px(15.)), size(px(80.), px(50.))),
+            ..Default::default()
+        };
+        projection.tree.reset(&old, 20.);
+        projection.tree.measure(
+            &old,
+            4,
+            Metrics {
+                lines: 1,
+                rows: 1,
+                bytes: 2,
+                height: 30.,
+                width: 200.,
+            },
+        );
+        projection.reveal(10, true);
+        projection.scroll(54.5, 61.25);
+        assert!(projection.pending.is_none());
+        assert_eq!(projection.origin_x(), px(-14.5));
+        assert_eq!(projection.scroll_y, 61.25);
+        projection.scroll(-120., -20.5);
+        assert_eq!(projection.scroll_y, 40.75);
+        assert_eq!(projection.origin_x(), px(40.));
+        projection.anchor = Some((8, 33.5));
+        projection.edit(&old, 2..2, &new);
+        assert_eq!(projection.anchor, Some((12, 33.5)));
+        assert_eq!(projection.tree.total().height, 150.);
+        projection.scroll(1000., 1000.);
+        assert_eq!(projection.scroll_y, 100.);
+        assert!(projection.anchor.is_none());
+        projection.edit(&new, 2..6, &old);
+        projection.scroll(0., 0.);
+        assert_eq!(projection.scroll_y, 80.);
+        projection.scroll(-1000., -1000.);
+        assert_eq!(projection.scroll_y, 0.);
+        assert_eq!(projection.scroll_x, 0.);
+    }
+
+    #[test]
+    fn fraction_hits_include_source_base_scroll_window_origin_and_baseline() {
+        let formula = "$frac(a,b)$";
+        let source = Source::detached(format!("中文 {formula} prose"));
+        let start = "中文 ".len();
+        let range = start..start + formula.len();
+        let list = math::Compiler::default()
+            .compile(
+                &source,
+                range.clone(),
+                false,
+                None,
+                Default::default(),
+                16.,
+                0xd8dee9,
+                1.25,
+            )
+            .expect("inline fraction");
+        let width = list.advance;
+        let baseline = list.ascent + 2.;
+        let height = baseline + list.descent + 2.;
+        let row = Row {
+            source: range.clone(),
+            lines: 0..1,
+            top: 0.,
+            height,
+            baseline,
+            width: width + 45.,
+            end_of_line: true,
+            labels: Default::default(),
+            diagnostic: Default::default(),
+            pieces: vec![Piece {
+                source: range.clone(),
+                x: 45.,
+                width,
+                ink: Ink::Math(list),
+            }],
+        };
+        let deep = 100_000_000.25;
+        let mut projection = SourceProjection {
+            viewport: Bounds::new(point(px(100.), px(80.)), size(px(400.), px(100.))),
+            scroll_x: 15.,
+            scroll_y: deep,
+            tops: vec![deep + 8.5],
+            ..Default::default()
+        };
+        projection.frame.push_back(Rc::new(Group {
+            first: 0,
+            metrics: Metrics {
+                height: height.into(),
+                lines: 1,
+                rows: 1,
+                bytes: range.len(),
+                width: row.width,
+            },
+            rows: vec![row],
+            spans: vec![],
+            items: vec![],
+        }));
+        let top = projection.bounds(start).expect("projected start");
+        assert_eq!(top.origin, point(px(130.), px(88.5)));
+        let x = top.left() + px(width * 0.4);
+        let numerator = projection.hit(point(x, top.top() + px(3.)));
+        let denominator = projection.hit(point(x, top.bottom() - px(3.)));
+        assert!((start + 6..=start + 7).contains(&numerator), "{numerator}");
+        assert!(
+            (start + 8..=start + 9).contains(&denominator),
+            "{denominator}"
+        );
+        assert_eq!(
+            projection.lock(denominator),
+            Some((denominator, 8.5 + f64::from(baseline)))
+        );
+    }
+}

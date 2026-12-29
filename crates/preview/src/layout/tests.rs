@@ -60,10 +60,27 @@ fn dpi_and_fallback_are_bounded() {
     let sheet = page(595., 842., Color::WHITE);
     let key = plan(&sheet, [0; 32], 32, false).unwrap();
     assert!(key.dpi_bucket < 32);
-    assert!(key.tile_rect.byte_len().unwrap() <= 2 << 20);
+    assert!(key.tile_rect.byte_len().unwrap() <= 32 << 20);
     let thumb = plan(&sheet, [0; 32], 32, true).unwrap();
     assert!(thumb.tile_rect.height <= 160);
     assert!(plan(&page(5., 0., Color::WHITE), [0; 32], 5, false).is_none());
+}
+
+#[test]
+fn a4_at_actual_size_renders_at_the_requested_hidpi_bucket() {
+    let sheet = page(595., 842., Color::WHITE);
+    for scale in [1., 1.25, 1.5, 2.] {
+        let bucket = dpi_bucket(1., scale);
+        let key = plan(&sheet, [0; 32], bucket, false).unwrap();
+        assert_eq!(key.dpi_bucket, bucket);
+    }
+    let bucket = dpi_bucket(1., 2.);
+    assert_eq!(bucket, 6);
+    let key = plan(&sheet, [0; 32], bucket, false).unwrap();
+    let (actual, buffer) =
+        raster::render(&sheet, key, PaperColorMode::Standard, &false.into()).unwrap();
+    assert_eq!(actual.dpi_bucket, 6);
+    assert_eq!((buffer.width(), buffer.height()), (1683, 2382));
 }
 
 fn mixed(n: usize) -> Arc<PageIndex> {
@@ -425,7 +442,7 @@ fn until(engine: &mut RenderEngine, mut done: impl FnMut(&mut RenderEngine) -> b
 fn settle(engine: &mut RenderEngine) -> Vec<ReadyRaster> {
     let mut results = Vec::new();
     until(engine, |engine| {
-        while let Some(out) = engine.take_ready(2 << 20) {
+        while let Some(out) = engine.take_ready(raster::MAX_BYTES) {
             results.push(out);
             invariant(engine.stats());
         }
@@ -461,7 +478,7 @@ fn changing_worker_count_preserves_running_jobs_and_limits_new_dispatch() {
             assert_eq!(e.stats().total_workers, 1);
             assert!(e.stats().active_workers <= 1);
         }
-        while let Some(out) = e.take_ready(2 << 20) {
+        while let Some(out) = e.take_ready(raster::MAX_BYTES) {
             pages.push(out.page_1based);
         }
         !e.pending()
@@ -737,7 +754,7 @@ fn cancellation_before_allocation_and_close_during_render() {
     engine.publish(None);
     until(&mut engine, |e| !e.pending());
     assert_eq!(engine.stats().used(), 0);
-    assert!(engine.take_ready(2 << 20).is_none());
+    assert!(engine.take_ready(raster::MAX_BYTES).is_none());
 }
 
 // Exercise the real system glyph path on the desktop target. The synthetic
@@ -857,18 +874,18 @@ fn pressure_and_same_digest_low_resolution_fallback() {
     engine.publish(Some(doc.clone()));
     engine.set_pressure(true);
     let mut d = demand(&doc, 1, [4]);
-    d.bucket = 12;
+    d.bucket = 24;
     engine.demand(d.clone(), &[8]);
     let result = settle(&mut engine);
     assert_eq!(result.len(), 1);
-    let hit = engine.lookup(4, 12, false).unwrap();
+    let hit = engine.lookup(4, d.bucket, false).unwrap();
     assert!(hit.low_resolution);
     assert_eq!(hit.key, result[0].key);
-    assert!(engine.lookup(8, 12, true).is_none());
+    assert!(engine.lookup(8, d.bucket, true).is_none());
     d.paper = PaperColorMode::DarkPaper;
     d.view_epoch = ViewEpoch(2);
     engine.demand(d, &[]);
-    assert!(engine.lookup(4, 12, false).is_none());
+    assert!(engine.lookup(4, 24, false).is_none());
     let dark = settle(&mut engine);
     assert_ne!(dark[0].key.page_digest, hit.key.page_digest);
 }
@@ -1051,8 +1068,8 @@ fn impossible_embedded_draw_quiesces_after_single_admission() {
 }
 
 #[test]
-fn two_mib_upload_slice_handles_exact_and_odd_page_boundaries() {
-    for (width, height, bucket) in [(1024., 512., 0), (723., 725., 0), (723., 727., -1)] {
+fn whole_page_output_handles_exact_and_odd_byte_boundaries() {
+    for (width, height, bucket) in [(4096., 2048., 0), (4095., 2049., -1), (723., 727., 0)] {
         let p = page(width, height, Color::WHITE);
         let key = plan(&p, [0; 32], 0, false).unwrap();
         assert_eq!(key.dpi_bucket, bucket);
@@ -1060,6 +1077,6 @@ fn two_mib_upload_slice_handles_exact_and_odd_page_boundaries() {
             raster::render(&p, key, PaperColorMode::Standard, &false.into()).unwrap();
         assert_eq!(actual, key);
         assert_eq!(buffer.pixels().len(), key.tile_rect.byte_len().unwrap());
-        assert!(buffer.allocated_bytes() <= 2 << 20);
+        assert!(buffer.allocated_bytes() <= 32 << 20);
     }
 }

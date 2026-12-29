@@ -11,7 +11,7 @@ use typeditor_theme::contracts::CatalogError;
 macro_rules! settings_text {
     ($($key:ident => ($zh:literal,$en:literal)),+ $(,)?) => {
         #[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
-        pub(super) enum Label { $($key),+ }
+        pub(in crate::shell) enum Label { $($key),+ }
         impl Label {
             fn parse(key:&str)->Option<Self>{
                 match key { $(stringify!($key)=>Some(Self::$key),)+ _=>None }
@@ -40,6 +40,42 @@ settings_text! {
     LineHeight=>("行高倍率","Line Height"),
     Ligatures=>("字体连字","Font Ligatures"),
     TabWidth=>("Tab 宽度","Tab Width"),
+    InlineRendering=>("行内折叠渲染","Inline Rendering"),
+    MathRendering=>("公式渲染","Math Rendering"),
+    AllMath=>("全部公式","All Equations"),
+    DisplayMath=>("仅块级公式","Display Equations Only"),
+    MathOff=>("关闭","Off"),
+    InlineReferences=>("文献与交叉引用折叠","Citations and Cross-References"),
+    InlineFootnotes=>("脚注折叠","Footnotes"),
+    ImageHover=>("图片路径悬停缩略图","Image Thumbnails on Hover"),
+    MediaFit=>("适屏","Fit"),
+    MediaPixels=>("原始像素","Actual Pixels"),
+    ExternalPdf=>("外部 PDF 文档","External PDF"),
+    PdfExplanation=>("此 PDF 是外部附件，可在系统默认的 PDF 阅读器中查看。","This PDF attachment opens in your default PDF viewer."),
+    OpenPdfViewer=>("使用系统阅读器打开","Open in Default Viewer"),
+    ImageFailed=>("无法解码图片，请检查文件格式。","Could not decode the image. Check the file format."),
+    MediaLoading=>("正在加载图片…","Loading image…"),
+    MenuFile=>("文件","File"),
+    MenuEdit=>("编辑","Edit"),
+    MenuView=>("查看","View"),
+    MenuGo=>("转到","Go"),
+    MenuBuild=>("编译","Build"),
+    MenuHelp=>("帮助","Help"),
+    NewDocument=>("新建文档","New Document"),
+    ToggleLeft=>("切换左侧栏","Toggle Left Sidebar"),
+    ToggleBottom=>("切换底部面板","Toggle Bottom Panel"),
+    ToggleLive=>("切换实时预览","Toggle Live Preview"),
+    ToggleAssistant=>("切换 AI 助手","Toggle AI Assistant"),
+    HistoryBack=>("后退","Go Back"),
+    HistoryForward=>("前进","Go Forward"),
+    Assistant=>("AI 助手","AI Assistant"),
+    AssistantHint=>("尚未连接 AI 服务。可编辑并复制下方内容，粘贴到你的 AI 工具中。","No AI service is connected. Edit and copy this draft into your AI tool."),
+    CopyDraft=>("复制草稿","Copy Draft"),
+    AskFix=>("问 AI 修复","Ask AI to Fix"),
+    FixPrompt=>("请分析以下 Typst 编译信息，解释原因并给出修改建议。","Please explain these Typst build diagnostics and suggest a fix."),
+    ExportLog=>("导出日志","Export Log"),
+    CopyLog=>("复制日志","Copy Log"),
+    BuildLog=>("编译日志","Build Log"),
     CompileMode=>("实时编译模式","Compilation Mode"),
     LiveBuild=>("实时增量编译","Live Incremental"),
     SaveBuild=>("仅保存时编译","On Save"),
@@ -104,7 +140,7 @@ impl<'de> Visitor<'de> for CatalogVisitor {
     }
 }
 impl AppSettings {
-    pub(super) fn label(&self, k: Label) -> String {
+    pub(in crate::shell) fn label(&self, k: Label) -> String {
         if self.json.is_some()
             && let Some(catalog) = &self.translations
             && let Some(value) = catalog.0.extra.get(&k)

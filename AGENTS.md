@@ -70,7 +70,8 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
 ## 3. Core Product & Engineering Mandates
 
 ### Performance (Non-Negotiable)
-- **240 Hz Smoothness on 3,000-Page Documents**: Frame period `4.16 ms`; GPUI foreground work P99 `<= 3.5 ms`; per-frame GPU texture upload strictly capped (`<= 2 MiB` / `<= 0.6 ms`).
+- **240 Hz Smoothness on 3,000-Page Documents**: Frame period `4.16 ms`; GPUI foreground work P99 `<= 3.5 ms`; per-frame GPU texture upload throttled (`<= 2 MiB` / `<= 0.6 ms` for batching, while always admitting the first crisp HiDPI visible page per frame).
+- **Razor-Sharp HiDPI Preview Without Performance Sacrifice**: Preview rendering MUST deliver crisp, native-DPI quality across all integer and fractional display scales (`1×`, `1.25×`, `1.5×`, `1.75×`, `2×`, `2.25×`, `3×`, 4K/Retina — any `window_scale`) and zoom levels (`实际大小`, `适合页宽`, `适合整页`, presets, arbitrary %, `Ctrl+wheel`) — NEVER silently downscale visible pages into blurry thumbnails to satisfy a low byte cap.
 - **Zero Main-Thread Blocking**: Compilation, rasterization, diffing, file I/O, font/package loading, PDF/PNG/SVG export, and dropping large `Arc<PagedDocument>` snapshots MUST run off the UI thread.
 - **Real Algorithms Only**: `ropey::Rope` + `typst-syntax` incremental `Source::edit()` + viewport-bounded 3-mode highlighting; in-process real-time Watch with single-flight coalescing, adaptive EWMA debounce, `comemo::evict`, and `notify` reverse-index; `f64` prefix-sum virtual layout (`O(log N)`), BLAKE3 `PageDigest` diffing, 256 MiB byte-budget LRU + `cx.drop_image`, 64-item priority cancellation heap.
 

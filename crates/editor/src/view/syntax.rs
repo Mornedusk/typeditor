@@ -110,6 +110,9 @@ impl Parser {
         )
     }
 
+    pub(super) fn source(&self) -> Option<Source> {
+        self.source.clone()
+    }
     fn reparse(&mut self, text: &Rope, changes: text::Unchanged) {
         let source = self.source.as_mut().unwrap();
         let old_len = source.text().len();
@@ -152,7 +155,7 @@ impl Parser {
         debug_assert_eq!(self.starts.last(), Some(&text.len()));
     }
 
-    fn window(&self, range: Range<usize>) -> (SyntaxNode, usize) {
+    pub(super) fn window(&self, range: Range<usize>) -> (SyntaxNode, usize) {
         // LinkedChildren has linear seek. Project the real parsed subtrees
         // under their original Markup kind with neighbouring siblings for
         // hashes and calls. Never re-lex a cropped slice of source text.

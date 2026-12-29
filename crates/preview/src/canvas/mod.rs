@@ -21,7 +21,8 @@
 //! or project.
 //!
 //! Target 240 Hz (4.16 ms per frame, foreground P99 at most 3.5 ms). Pages,
-//! thumbnails and potential reuploads share a 2 MiB per-frame limit. Once
+//! thumbnails and potential reuploads share a 2 MiB per-frame allowance.
+//! A larger whole page may use the first upload slot on its own. Once
 //! synchronous cold paints consume 600 µs, additional uploads wait for the
 //! next frame. A single driver call may overshoot. These are admission limits
 //! and performance targets. GPUI 0.3 does not expose physical texture

@@ -1,5 +1,6 @@
 use super::*;
 use crate::contracts::{BgraBuffer, RasterKey};
+use crate::layout::MAX_RASTER_BYTES;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -7,6 +8,16 @@ use std::time::Duration;
 
 pub(super) const UPLOAD_LIMIT: usize = 2 * 1024 * 1024;
 const UPLOAD_CUTOFF: Duration = Duration::from_micros(600);
+
+// Whole pages are indivisible. Admit one at the raster ceiling, then
+// admit only what still fits in the normal frame allowance.
+fn remaining_bytes(used: usize) -> usize {
+    if used == 0 {
+        MAX_RASTER_BYTES
+    } else {
+        UPLOAD_LIMIT.saturating_sub(used)
+    }
+}
 
 /// The image crate is a storage adapter. GPUI consumes *straight BGRA* from
 /// its Frame verbatim. The renderer already unpremultiplied and swizzled it.
@@ -63,9 +74,9 @@ impl Images {
     /// This transfer involves no atlas work. Keep foreground promotion bounded
     /// separately so prefetched pages don't consume the actual paint allowance.
     pub fn promote(&mut self, engine: &mut RenderEngine, id: BuildId, epoch: ViewEpoch) {
-        let mut remaining = UPLOAD_LIMIT;
+        let mut promoted = 0;
         for _ in 0..8 {
-            let Some(ready) = engine.take_ready(remaining) else {
+            let Some(ready) = engine.take_ready(remaining_bytes(promoted)) else {
                 break;
             };
             let key = ready.key;
@@ -77,8 +88,11 @@ impl Images {
                 engine.evict(key);
                 continue;
             }
-            remaining = remaining.saturating_sub(ready.buffer.pixels().len());
+            promoted += ready.buffer.pixels().len();
             self.resident.insert(key, into_image(ready.buffer));
+            if promoted >= UPLOAD_LIMIT {
+                break;
+            }
         }
     }
 
@@ -120,7 +134,9 @@ impl Images {
         let Some(bytes) = key.tile_rect.byte_len() else {
             return false;
         };
-        if bytes > UPLOAD_LIMIT - self.uploaded || self.upload_time >= UPLOAD_CUTOFF {
+        if bytes > remaining_bytes(self.uploaded)
+            || (self.uploaded != 0 && self.upload_time >= UPLOAD_CUTOFF)
+        {
             self.deferred = true;
             return false;
         }
@@ -243,9 +259,14 @@ mod tests {
         // Page was absent from the most recent frame, so it can require
         // reupload even when the CPU cache still owns a handle.
         images.begin();
-        images.upload_time = Duration::from_micros(600);
+        assert!(images.charge(RasterKey {
+            page_digest: [4; 32],
+            ..thumbnail
+        }));
+        images.upload_time = UPLOAD_CUTOFF;
         assert!(!images.charge(page));
         assert!(images.charge(thumbnail));
+        assert!(images.deferred);
         images.begin();
         assert!(images.charge(page));
         assert!(images.charge(thumbnail));

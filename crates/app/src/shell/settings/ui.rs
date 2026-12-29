@@ -445,6 +445,64 @@ impl Workbench {
                 )),
                 narrow,
             ))
+            .child(self.inline_settings(narrow, cx))
+    }
+
+    fn inline_settings(&self, narrow: bool, cx: &mut Cx) -> Div {
+        let cfg = &self.settings;
+        let modes = [
+            (InlineMathMode::All, L::AllMath),
+            (InlineMathMode::DisplayOnly, L::DisplayMath),
+            (InlineMathMode::Off, L::MathOff),
+        ];
+        type Toggle = (L, bool, fn(&mut AppSettings));
+        let toggles: [Toggle; 3] = [
+            (L::InlineReferences, cfg.inline_refs_citations, |c| {
+                c.inline_refs_citations = !c.inline_refs_citations
+            }),
+            (L::InlineFootnotes, cfg.inline_footnotes, |c| {
+                c.inline_footnotes = !c.inline_footnotes
+            }),
+            (L::ImageHover, cfg.image_hover_preview, |c| {
+                c.image_hover_preview = !c.image_hover_preview
+            }),
+        ];
+        col()
+            .gap_2()
+            .child(
+                div()
+                    .mt_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(cfg.label(L::InlineRendering)),
+            )
+            .child(field(
+                cfg.label(L::MathRendering),
+                choices().children(modes.into_iter().map(|(mode, key)| {
+                    self.setting(
+                        ("math-mode", mode as usize),
+                        cfg.label(key),
+                        mode == cfg.inline_math_mode,
+                        cx,
+                        move |c| c.inline_math_mode = mode,
+                    )
+                    .aria_toggled((mode == cfg.inline_math_mode).into())
+                })),
+                narrow,
+            ))
+            .children(toggles.into_iter().map(|(key, on, toggle)| {
+                let label = cfg.label(key);
+                let button = self
+                    .setting(
+                        ("inline-setting", key as usize),
+                        self.enabled(on),
+                        on,
+                        cx,
+                        toggle,
+                    )
+                    .aria_label(label.clone())
+                    .aria_toggled(on.into());
+                field(label, choices().child(button), narrow)
+            }))
     }
 
     fn choose_folder(&mut self, cache: bool, w: &mut Window, cx: &mut Cx) {

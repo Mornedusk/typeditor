@@ -1,0 +1,955 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'">
+<title>Typeditor · 高斯积分的协作审阅</title>
+<style>
+html,body{margin:0}
+.te-app[data-theme="dark"]{
+ --ground:#15181e;--panel:#1e232b;--editor:#191d23;--desk:#272d35;--raise:#2d3540;--hover:#343d49;--line:#353c46;--edge:#737f8f;
+ --ink:#e4e8ed;--sub:#bfc8d2;--muted:#a1adbd;--accent:#a3d0ca;--selected:#293d40;--primary:#344c4e;--bar:#80b6af;
+ --red:#e8aaa9;--del:#38282d;--green:#a5cfb3;--add:#20342e;--gold:#dfbc8d;--blue:#a5bfdf;--violet:#c2addd;color-scheme:dark
+}
+.te-app[data-theme="light"]{
+ --ground:#e8ecf0;--panel:#f6f8fa;--editor:#fff;--desk:#dce2e8;--raise:#fff;--hover:#e6ebf0;--line:#cfd6de;--edge:#798694;
+ --ink:#1d2834;--sub:#3b4855;--muted:#546373;--accent:#205b58;--selected:#dfecea;--primary:#d4e6e3;--bar:#437875;
+ --red:#943c42;--del:#fae9ea;--green:#236143;--add:#e4f3e9;--gold:#80561d;--blue:#325e90;--violet:#70488d;color-scheme:light
+}
+.te-app{--mono:"Cascadia Mono",Consolas,"Microsoft YaHei UI",monospace;--rule:1px solid var(--line);--te-paper:#fff;position:relative;isolation:isolate;display:flex;flex-direction:column;height:760px;width:100%;overflow:hidden;background:var(--ground);color:var(--ink);font:13px/1.55 "Segoe UI Variable","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
+.te-app *{box-sizing:border-box;min-width:0;scrollbar-color:var(--edge) transparent;scrollbar-width:thin}
+[hidden]{display:none!important}
+button,input,textarea{border:0;background:transparent;color:inherit;font:inherit;padding:0}
+button,.row,.head,.top,.status,.track,.actions,.tools{display:flex;align-items:center;gap:6px}
+button{cursor:pointer;justify-content:center;white-space:nowrap;border-radius:6px;color:var(--sub);min-height:24px;padding:2px 7px;font-size:12px;gap:4px}
+button:hover{color:var(--ink);background:var(--hover)}
+button:disabled{opacity:.52;cursor:default}
+button[aria-pressed=true],.soft{background:var(--selected);color:var(--accent)}
+.primary{background:var(--primary);color:var(--ink);font-weight:600}
+.te-app .tools button#send{margin-left:auto}
+.primary:hover{background:color-mix(in srgb,var(--primary) 86%,var(--bar))}
+.close{border-radius:4px}
+.sq,.close{width:24px;padding:0;flex:none}
+.ico{width:14px;height:14px;flex:none;fill:none;stroke:currentColor;stroke-linejoin:round;stroke-linecap:round;stroke-width:1.8}
+:focus-visible{outline:2px solid var(--bar);outline-offset:-2px}
+.end{margin-left:auto}
+.muted,.status{color:var(--muted);font-size:12px}
+.cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.accent,.typ{color:var(--accent)}
+.typ{font:italic bold 16px Georgia,serif}
+.ok{color:var(--green)}.warn{color:var(--gold)}.error{color:var(--red)}
+.top{height:44px;padding:0 12px;gap:10px;position:relative;flex:none}
+.brand{font-size:15px;letter-spacing:-.4px;font-weight:650}
+.logo{width:21px;color:var(--accent)}
+.track{padding:2px;gap:2px;border-radius:8px;background:var(--panel);border:var(--rule)}
+#layouts{position:absolute;left:50%;transform:translateX(-50%)}
+.track button{padding-inline:10px}
+.top .track button[aria-pressed=true]{background:var(--raise);color:var(--ink)}
+.status{padding:0 10px;height:26px;gap:12px;flex:none;white-space:nowrap;overflow:hidden}
+.status button{padding-inline:2px}
+.workspace,#stage,#writing,.rail,.island{display:flex;min-height:0;position:relative;gap:6px}
+.workspace{flex:1;padding:0 6px}
+#stage,#writing{flex:1;container-type:inline-size}
+.rail{flex:0 0 40px;flex-direction:column;align-items:center;padding:4px 0;gap:4px}
+.rail button{width:36px;height:36px;padding:0}
+.rail .ico{width:18px;height:18px}
+#settings{margin-top:auto;flex-direction:column;height:46px;font-size:11px;gap:1px}
+.island{border:var(--rule);border-radius:8px;overflow:hidden;background:var(--panel);flex-direction:column;gap:0}
+#files{flex:0 0 clamp(190px,15.4%,232px)}
+#editor{flex:1.2;background:var(--editor);container-type:inline-size}
+#preview{flex:1;background:var(--desk);container-type:inline-size}
+#ai{flex:0 0 clamp(242px,32%,410px);container-type:inline-size}
+.head{height:34px;padding:0 8px;flex:none;border-bottom:var(--rule);font-weight:600;background:var(--panel);gap:4px}
+.head button{font-weight:400}
+.island.float{position:absolute;z-index:5;top:6px;bottom:6px;border-color:var(--edge);box-shadow:0 4px 16px #0002}
+#files.float{left:0;width:min(244px,94%);z-index:7}
+#ai.float{left:6px;width:min(376px,52%);bottom:14px;top:32px}
+#pair{display:contents}
+#stage[data-fit=compact] #writing{flex-direction:column}
+#stage[data-fit=compact] #pair{display:flex;gap:6px;flex:1;min-height:0}
+#stage[data-fit=compact] .head{height:30px}
+#stage[data-fit=compact] #model{max-width:none}
+#stage[data-fit=compact] #ai:not(.float) #composer{display:grid;grid-template-columns:auto 1fr}
+#stage[data-fit=compact] #ai:not(.float) #composer :is(#question,#implicit){grid-column:1/-1}
+#stage[data-fit=compact] #ai:not(.float) #composer .tools{border-top:var(--rule);padding-top:3px}
+#stage[data-fit=tiny] #ai:not(.float) #composer .tools{display:flex}
+#stage[data-fit=tiny] #ai:not(.float) #composer #drop{border-top:var(--rule)}
+#stage[data-fit=compact] #code{line-height:20px}
+#stage[data-fit=compact] #paperWell{padding:8px}
+#stage[data-fit=compact] .line{min-height:20px}
+#stage[data-fit=compact] #diag{padding-block:1px}
+#stage[data-fit=compact] .actions{padding-block:3px;min-height:30px}
+#stage[data-fit=tiny] #diag{position:absolute;right:76px;top:2px;padding:0;border:none}
+#stage[data-fit=tiny] #diag .info,#stage[data-fit=tiny] #diag button:not(.soft){display:none}
+#stage[data-fit=tiny] #diag:has(.error){position:static;padding:1px 4px}
+#stage[data-fit=tiny] #diag .error{font-size:11px}
+#stage[data-fit=tiny] .head{height:29px}
+#stage[data-fit=tiny] .actions,#stage[data-fit=tiny] .paperActions{min-height:28px;padding:2px}
+#stage[data-fit=tiny] .crumbs{display:none}
+#stage[data-fit=tiny] #paperWell{padding:6px}
+#stage[data-fit=tiny] #files .head{height:25px}
+#stage[data-fit=tiny] #files:not(.float){flex-basis:136px}
+#stage[data-fit=tiny] .sheet{font-size:4cqw}
+#stage[data-fit=tiny] .paper{max-width:300px}
+#stage[data-fit=tiny] #preview .head{height:25px}
+#stage[data-fit=tiny] #files .filter{margin:1px 5px;padding:1px}
+#stage[data-fit=tiny] #preview{flex:.83}
+@container(max-width:265px){
+ #ai #budget{margin-inline:6px}
+ #composer{margin-inline:5px;padding:4px}
+ #thread{padding-inline:8px}
+ .tools{gap:1px}
+ .tools button{padding-inline:3px;font-size:11.5px}
+ .tools .chev{width:10px}
+ .paperActions button{padding-inline:2px}
+ .paperActions{gap:1px;padding-inline:2px}
+ .tab{font-size:11px}
+ #diag{padding:1px 4px}
+}
+#stage[data-fit=compact] #ai:not(.float){flex:0 0 265px}
+#stage[data-fit=compact] #ai.float{width:min(355px,53%);top:6px;bottom:6px}
+#stage[data-fit=tiny] #writing{flex-direction:column}
+#stage[data-fit=tiny] #ai:not(.float){flex:0 0 256px}
+#stage[data-fit=tiny] #ai.float{top:4px;left:4px;width:calc(100% - 8px);height:47%}
+#stage[data-fit=tiny] #ai.float #question{min-height:36px;max-height:52px}
+#stage[data-fit=tiny] #ai.float #composer{margin:3px 6px}
+#stage[data-fit=tiny] #ai.float #thread{padding:3px 8px}
+#stage[data-fit=tiny] #ai.float #budget{margin-bottom:2px}
+
+#stage[data-files=row]{flex-direction:column}
+#stage[data-files=row] #files:not(.float){flex:0 0 138px}
+#stage[data-files=row] #files .hint{display:none}
+.workspace[data-layout=write] #editor{flex:1.9}
+.workspace[data-layout=review] #preview{flex:1.8}
+.workspace[data-layout=review] #ai.float{width:min(338px,32%)}
+.filter{border:var(--rule);background:var(--editor);padding:4px 7px;margin:8px 8px 5px;border-radius:6px;color:var(--muted)}
+.filter input{width:100%;outline:none;font-size:12px}
+.filter:focus-within{border-color:var(--bar)}
+.tree{padding:4px;overflow:auto;flex:1}
+.tree button{justify-content:flex-start;height:26px;gap:6px;padding:0 6px;width:100%;border-radius:4px;font-size:13px}
+.tree button.child{padding-left:25px}
+.tree button.current{background:var(--selected);color:var(--ink)}
+.tree .plusIcon{margin-left:auto;opacity:0}
+.tree button:is(:hover,:focus) .plusIcon{opacity:1}
+.tree .folder{font-weight:600}
+.hint{margin:0 10px;padding:10px 0;border-top:var(--rule)}
+#categories{display:flex;gap:2px;flex-wrap:wrap;padding:0 6px}
+#categories button{padding:0 4px;border-radius:4px}
+#categories button[aria-pressed=true]{box-shadow:inset 0 -2px var(--bar)}
+#editor .head{height:32px;gap:3px;padding:0 4px}
+.tab{height:26px;padding:0 9px;color:var(--muted);gap:6px;position:relative}
+.tab[aria-pressed=true]{color:var(--ink);background:color-mix(in srgb,var(--raise) 92%,var(--ink));box-shadow:inset 0 0 0 1px var(--line);font-weight:600}
+.tab[aria-pressed=true]:before{content:"";height:12px;width:3px;background:var(--bar);border-radius:4px;position:absolute;left:2px}
+.crumbs{flex:none;height:22px;gap:3px;font-size:11.5px;color:var(--muted);padding:0 10px;overflow:hidden;white-space:nowrap}
+#code{flex:1;overflow:auto;padding:5px 0 14px;cursor:text;font:14px/22px var(--mono);font-variant-ligatures:none}
+#code ::selection{background:color-mix(in srgb,var(--bar) 40%,transparent)}
+.line{display:grid;grid-template-columns:40px 20px minmax(0,1fr);min-height:22px;padding-right:6px}
+.num,.sign{font:12px/22px var(--mono);text-align:right;color:var(--muted);user-select:none}
+.sign{text-align:center;font-weight:650;color:inherit}
+.src{white-space:pre-wrap;overflow-wrap:anywhere}
+.h{font-weight:600;color:var(--blue)}.k,.r{color:var(--violet)}.o,.n{color:var(--gold)}.q{color:var(--green)}.s,.f{color:var(--accent)}
+.line.marked{background:var(--selected)}
+.hunk{margin:0;position:relative}
+.minus,.plus{background:var(--del);box-shadow:inset 2px 0 var(--red);color:var(--red);padding-block:2px}
+.plus{background:var(--add);box-shadow:inset 2px 0 var(--green);color:var(--green);user-select:none}
+.hunkActions{display:flex;justify-content:flex-end;gap:4px;align-items:center;height:28px;padding-right:7px;user-select:none}
+.hunkActions button{font-size:12px;gap:4px;padding:0 7px;background:var(--panel);border:var(--rule)}
+.hunkActions button:first-child{color:var(--green)}
+.hunkActions button:hover{background:var(--hover)}
+.hunkActions .ico{width:13px;height:13px}
+#diag,.actions,.paperActions{padding:6px 8px;gap:4px;flex-wrap:wrap;border-top:var(--rule);font-size:12px;background:var(--panel);flex:none}
+#diag{padding-block:3px;background:var(--editor)}
+.actions{min-height:38px}
+.actions button,.paperActions button{min-height:26px}
+.pop,#toast{position:absolute;z-index:12;background:var(--raise);border:1px solid var(--edge);padding:4px;border-radius:8px;box-shadow:0 3px 10px #0002}
+#selBar{max-width:calc(100% - 12px);flex-wrap:wrap;gap:2px}
+#selBar button{font-size:12px;border-radius:4px}
+#toast{bottom:45px;left:50%;transform:translateX(-50%);padding:8px 12px;pointer-events:none;width:max-content;max-width:90%}
+.previewHead{font-size:12px;font-weight:400;gap:2px}
+#paperWell{overflow:auto;flex:1;padding:16px 14px}
+#paperWell.failed{opacity:.94}
+.paper{margin:auto;width:100%;max-width:460px;background:#fff;color:#243239;border-radius:2px;container-type:inline-size;box-shadow:0 2px 5px #0002}
+.sheet{font:3.58cqw/1.86 "Times New Roman","Noto Serif CJK SC",SimSun,serif;padding:7.6cqw 9cqw 6cqw;min-height:141.42cqw;display:flex;flex-direction:column}
+.paperTop,.folio{display:flex;justify-content:space-between;color:#627478;font-size:2.95cqw;letter-spacing:.1em}
+.paperTop{border-bottom:1px solid #a4b9b8;padding-bottom:1.4cqw}
+.folio{margin-top:auto;padding-top:5cqw;justify-content:center}
+.sheet h1,.sheet h2{font-family:"Microsoft YaHei UI","PingFang SC",sans-serif;margin:7cqw 0 3cqw;color:#146F69;font-size:6.3cqw;letter-spacing:.05em}
+.sheet h2{font-size:4.1cqw;color:#233239;margin:0 0 2cqw}
+.sheet p{margin:0;text-align:justify}
+.sheet [data-src]{cursor:pointer;border-radius:4px}
+.sheet [data-src]:hover{background:#e9f7f7;outline:1px solid #8fcacb}
+.math{font:5.4cqw/1.1 "Cambria Math","Times New Roman",serif;display:flex;align-items:center;justify-content:center;gap:1cqw;margin:5.5cqw 0;position:relative}
+.integral{font-size:10cqw;line-height:1}
+.limits{margin-left:-1.7cqw;display:grid;gap:3.4cqw;font-size:3.4cqw}
+.math sup{font-size:65%}
+.frac{display:inline-grid;line-height:1.06;font-size:.86em;text-align:center;vertical-align:middle}
+.frac span:first-child{border-bottom:1px solid;padding:0 .45cqw}
+.radical{font-size:9cqw;margin-right:-1.7cqw;transform:scaleX(.78);transform-origin:right}
+.over{border-top:1px solid;padding:.45cqw .7cqw 0}
+.eqno{position:absolute;right:0;font-size:3.2cqw}
+.sheet figure{margin:5cqw 0 3cqw;text-align:center;font-size:3.2cqw}
+.sheet figure svg{width:96%;display:block;margin:auto}
+.te-app[data-paper="dark"] .paper{background:#20262E;color:#EDF1F5;border-color:#53606D}
+.te-app[data-paper="dark"] .sheet :is(h1,h2){color:#74DCCF}
+.te-app[data-paper="dark"] .sheet :is(.paperTop,.folio){color:#C0CAD3}
+.te-app[data-paper="dark"] .sheet [data-src]:hover{background:#20383E}
+.te-app[data-paper="dark"] .sheet figure svg{background:#fff}
+.sheet figcaption{margin-top:1.2cqw}
+
+.paperActions{justify-content:center}
+@container(max-width:375px){#diag .info,.actions .count,.crumbs .more,.optionalTab{display:none}.head button{padding-inline:4px}.line{grid-template-columns:32px 18px minmax(0,1fr)}#code{font-size:13px}.actions{justify-content:flex-end}.actions button{padding-inline:4px}}
+@container(max-width:299px){#locate,#sample .label,.actions .more,#preview .head .ico:first-child:not(button .ico){display:none}#paperWell{padding:8px}#code{font-size:12px}.tab{padding:0 4px}.paperActions button{padding:2px 4px}.head{padding:0 4px}}
+
+.minus .src{text-decoration:line-through;text-decoration-thickness:1px;text-decoration-color:color-mix(in srgb,var(--red) 76%,transparent)}
+#thread{flex:1;min-height:0;overflow:auto;padding:14px 13px}
+.turn{margin-bottom:14px;overflow-wrap:anywhere}
+.bubble{border-radius:8px;background:var(--raise);padding:9px 12px;margin:0 0 14px 5%;white-space:pre-wrap;line-height:1.8}
+.sender{font-weight:600;gap:7px;font-size:12px}
+.answer{color:var(--sub);white-space:pre-wrap;line-height:1.8;margin:8px 0 12px}
+.receipt,summary{font-size:12px;color:var(--accent);cursor:pointer}
+details pre{white-space:pre-wrap;max-height:110px;overflow:auto;font:12px/18px var(--mono);color:var(--sub)}
+.card{border-radius:8px;border:var(--rule);padding:10px;background:var(--editor);font-size:12px}
+.card .summary{margin:10px 0;border-top:var(--rule);padding-top:8px}
+.card button{width:100%}
+#composer{border:1px solid var(--edge);background:var(--editor);border-radius:8px;margin:6px 9px;padding:6px;position:relative}
+#composer:focus-within{border-color:var(--bar)}
+#question{white-space:pre-wrap;overflow-wrap:anywhere;line-height:25px;padding:3px 4px 6px;min-height:74px;max-height:155px;overflow:auto;outline:none;cursor:text;border-radius:6px}
+#question:empty:before{content:attr(data-hint);color:var(--muted);pointer-events:none}
+.mention{display:inline-flex;vertical-align:middle;align-items:center;max-width:100%;white-space:nowrap;gap:4px;padding:0 3px 0 5px;margin:0 2px;border-radius:4px;background:var(--selected);color:var(--accent);font:12px/22px "Segoe UI","Microsoft YaHei UI",sans-serif;user-select:all}
+.mention button,#implicit button{min-height:20px;width:20px;padding:0;border-radius:4px}
+.mention .ico,#implicit .ico{width:13px;height:13px}
+.mention.stale{color:var(--red);background:var(--del)}
+#implicit{display:flex;align-items:center;margin:0 3px 4px;gap:4px;color:var(--muted);font-size:11px;white-space:nowrap}
+#implicit span{overflow:hidden;text-overflow:ellipsis}
+.tools{display:flex;flex-wrap:wrap;gap:3px}
+.tools button{padding:2px 5px;min-height:25px;font-size:12px}
+.tools .chev{width:11px;height:11px}
+#model{max-width:calc(100% - 30px)}
+#composer .tools:first-of-type{border-top:var(--rule);padding-top:4px}
+#drop{border-top:var(--rule);padding-top:5px;margin-bottom:3px}
+#send{min-width:27px}
+#budget{margin:0 11px 7px;font-size:11px;color:var(--muted)}
+#menu{max-height:min(310px,85%);overflow:auto;min-width:160px;max-width:95%}
+#menu button{width:100%;justify-content:flex-start;padding:5px 8px;border-radius:4px;gap:7px}
+#menu .muted{padding:5px 8px}
+.drag #composer{outline:2px dashed var(--bar)}
+.drag #files.float{bottom:205px}
+#dialog{position:absolute;inset:0;display:grid;place-items:center;z-index:16;background:#080c1459}
+.box{max-width:min(390px,94%);padding:18px;border:var(--rule);border-radius:10px;background:var(--raise)}
+.box h2{font-size:16px;margin:0 0 12px}.box p{color:var(--sub)}
+#stage:not([data-fit=wide]) #ai:not(.float) #thread{padding:5px 10px}
+#stage:not([data-fit=wide]) #ai:not(.float) #question{min-height:40px;max-height:64px}
+#stage:not([data-fit=wide]) #ai:not(.float) .tools{display:inline-flex;vertical-align:middle;border:none;margin:0;padding:0}
+#stage:not([data-fit=wide]) #ai:not(.float) #composer{margin:3px 6px}
+#stage:not([data-fit=wide]) #ai:not(.float) #budget{margin-bottom:3px}
+@media(max-width:860px){.top .path,.status .more{display:none}}
+@media(max-width:620px){.top .brand span,.top .muted,.status .optional{display:none}#layouts{position:static;transform:none}.top{padding:0 6px;gap:5px}#layouts button{padding:0 4px}.rail{flex-basis:32px}.rail button{width:30px}.workspace{padding:0 4px}.top .track .ico{display:none}}
+@media(max-width:410px){#reset,.brand{display:none}.status{gap:4px}#stage[data-files=row] #files:not(.float){flex-basis:120px}.hint{display:none}.actions{padding:3px}.actions .ico{width:14px}.actions button{font-size:11px}.actions .more{display:none}}
+</style></head>
+<body>
+<main class="te-app" data-theme="dark" aria-label="Typeditor 智写工作区">
+ <header class="top">
+  <div class="brand row"><svg class="logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2 3h21l-2.2 6h-1.5c.2-3-.6-4-3.4-4h-2.2l-3.1 13c-.3 1.3.3 1.8 3.2 1.8l-.4 1.8H2.8l.4-1.8c2.3 0 3.2-.5 3.6-1.9L10 5H8c-2.5 0-4.2.9-6 4H.5z"/><circle cx="19.5" cy="19" r="2.5"/></svg><span>Typeditor</span></div>
+  <div class="path row">book-3000p <i data-i="right"></i><span class="chapter">06-gauss.typ</span></div>
+  
+ <nav class="track" id="layouts" aria-label="布局">
+ <button data-layout-mode="split"><i data-i="split"></i>分栏</button><button data-layout-mode="write"><i data-i="pen"></i>专注写作</button><button data-layout-mode="review"><i data-i="book"></i>审阅</button>
+ </nav>
+ <div class="end row"><span class="muted">离线演示</span><button class="sq" id="reset" title="重置演示" data-i="reset"></button><button class="sq" id="theme" title="切换主题"></button></div>
+ </header>
+ <div class="workspace" data-layout="split">
+ <nav class="rail" aria-label="活动栏">
+ <button data-tool="files" data-i="files" title="文件"></button><button data-tool="outline" data-i="outline" title="大纲"></button><button data-tool="packages" data-i="box" title="宏包"></button><button data-tool="symbols" data-i="sigma" title="符号"></button>
+ <button id="aiToggle" data-i="spark" title="AI 助手"></button>
+ <button id="settings"><i data-i="gear"></i>设置</button></nav>
+ <div id="stage">
+ <aside class="island" id="files">
+ <header class="head"><span id="toolTitle">文件</span><button id="leftMode" class="end"></button><button id="closeFiles" title="收起侧栏" class="close" data-i="x"></button></header>
+ <label class="filter row"><i data-i="search"></i><input id="filter" placeholder="筛选文件" aria-label="筛选"></label>
+ <div id="categories" aria-label="大纲分类"></div><div id="tree" class="tree"></div>
+ <div class="muted hint" id="fileHint">拖入提问框，或点击文件名插入行内引用。</div>
+ </aside>
+ <div id="writing"><div id="pair">
+ <section class="island" id="editor" aria-label="源码编辑器">
+ <header class="head"><button class="tab" data-doc="06-gauss.typ"><span class="typ">T</span><span class="cut">06-gauss.typ</span><span id="dirty" hidden>•</span></button><button class="tab" data-doc="main.typ"><span class="typ">T</span>main.typ</button>
+ <button id="sample" class="end" title="选择示例段落"><i data-i="select"></i><span class="label">L24–28</span></button>
+</header>
+ <div class="row crumbs"></div>
+ <div id="code" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="false" aria-label="可选取的源码"></div>
+
+ <div class="row" id="diag"></div><footer id="review" class="actions"></footer>
+ <div id="selBar" class="pop row" hidden><button id="pin" title="引用到 AI · Ctrl+L"><i data-i="pin"></i>引用到 AI</button><button data-quick="润色此段"><i data-i="pen"></i>润色此段</button><button data-quick="解释此段"><i data-i="book"></i>解释此段</button></div>
+ </section>
+ <section class="island" id="preview" aria-label="实时预览">
+ <header class="head previewHead"><i data-i="eye"></i><span id="previewState">实时预览</span><button class="end" id="locate" title="定位源码">1428 / 3000</button><button class="sq" id="zoomOut" title="缩小" data-i="minus"></button><button id="fit" title="适宽">100%</button><button class="sq" id="zoomIn" title="放大" data-i="plus"></button></header>
+ <div id="paperWell"><article class="paper"><div class="sheet">
+    <div class="paperTop"><span>数学分析　·　上册</span><span>第六章</span></div>
+    <h1 data-src="20">第六章　高斯积分</h1>
+    <h2 data-src="22">6.1　正半轴上的积分</h2>
+    <p id="pText" data-src="24"></p>
+    <div class="math" data-src="27"><span class="integral">∫</span><span class="limits"><span>∞</span><span>0</span></span><span><i>e</i><sup>−<i>ax</i>²</sup> d<i>x</i> = </span><span class="frac" id="half" hidden><span>1</span><span>2</span></span><span class="radical">√</span><span class="over"><span class="frac"><span>π</span><span><i>a</i></span></span></span><span class="eqno">(1)</span></div>
+    <p data-src="30">取 <i>a</i> = 1，图 6.1 中的阴影表示曲线与正半轴所围的面积。</p>
+    <figure data-src="32"><svg viewBox="0 0 300 139" role="img" aria-label="高斯函数，正半轴下方以青色填充">
+     <defs><linearGradient id="fill" x2="0" y2="1"><stop stop-color="#39b9b5" stop-opacity=".65"/><stop offset="1" stop-color="#39b9b5" stop-opacity=".15"/></linearGradient></defs>
+     <path stroke="#d5e0e3" stroke-width=".8" stroke-dasharray="3 3" d="M20 18H280M20 67H280M50 18V116M100 18V116M200 18V116M250 18V116"/>
+     <path id="area" fill="url(#fill)"/><path id="curve" stroke="#137f81" stroke-width="2.3" fill="none"/>
+     <path stroke="#627478" stroke-width="1" d="M16 116H286l-4-2m4 2-4 2M150 121V7l-2 4m2-4 2 4M50 116v3m50-3v3m100-3v3m50-3v3"/>
+     <g font-size="12" fill="#3d5055" text-anchor="middle"><text x="49" y="133">−2</text><text x="99" y="133">−1</text><text x="150" y="133">0</text><text x="200" y="133">1</text><text x="250" y="133">2</text><text x="137" y="22">1</text><text x="291" y="123" font-style="italic">x</text></g>
+     <text x="199" y="41" font-style="italic" font-size="15" fill="#146f69">y = e<tspan dy="-6" font-size="11">−x²</tspan></text>
+    </svg><figcaption>图 6.1　高斯函数与正半轴下的面积</figcaption></figure>
+    <p id="conclusion" data-src="36"></p><div class="folio">—　1428　—</div>
+   </div></article></div>
+   
+ <footer class="paperActions row"><button data-quick="润色此段"><i data-i="pen"></i>润色此段</button><button data-quick="解释此段"><i data-i="book"></i>解释此段</button></footer>
+ </section>
+ </div><aside id="ai" class="island" aria-label="AI 助手">
+ <header class="head"><i class="accent" data-i="spark"></i>AI 助手<button id="rightMode" class="end"></button><button class="close" id="closeAI" title="收起 AI 助手" data-i="x"></button></header>
+ <div id="thread" tabindex="0" aria-label="对话"><div class="row" id="paging"></div><div id="messages"></div></div>
+ <div id="composer">
+ <div id="question" contenteditable="true" role="textbox" aria-multiline="true" aria-label="提问，输入 @ 引用文件" spellcheck="false" data-hint="直接提问，或输入 @ 引用文件…"></div>
+ <div id="implicit" hidden></div>
+ <footer id="drop" class="tools"><button id="model" aria-label="选择后端与模型"></button><button class="sq end" id="attach" title="添加行内引用" data-i="clip"></button></footer>
+ <div class="tools"><button id="effort" title="思考等级"></button><button id="fast" title="快速响应"><i data-i="bolt"></i>Fast</button><button id="mode" title="协作模式"></button><button id="send" class="primary end" title="发送 · Enter" data-i="up"></button></div>
+ </div><div id="budget"></div></aside>
+ </div></div></div>
+ <footer class="status"><button id="statusDiag"></button><span class="cut" id="compiled"></span><span class="end optional" id="location"></span><span class="more">UTF-8　 Typst</span></footer>
+ <div id="menu" class="pop" hidden></div><div id="toast" role="status" hidden></div>
+ <div id="dialog" hidden><section role="dialog" class="box" aria-modal="true" aria-labelledby="settingsTitle">
+ <h2 class="row" id="settingsTitle"><i data-i="gear"></i>设置<button id="closeSettings" class="end close" data-i="x" title="关闭"></button></h2>
+ <div class="row">外观<div class="track end"><button data-skin="dark"><i data-i="moon"></i>深色</button><button data-skin="light"><i data-i="sun"></i>浅色</button></div></div>
+ <div class="row" style="margin-top:8px">纸张<div class="track end"><button data-paper-mode="light"><i data-i="page"></i>原色</button><button data-paper-mode="dark"><i data-i="moon"></i>深色纸张</button></div></div>
+ <p>选中源码后直接提问。用 Ctrl+L 或“引用到 AI”固定多段。输入 @、拖入或点选文件，在问题中插入引用。用退格键或 × 移除。</p>
+ <p>每轮最多 8 项。摘录每项 4 KiB，合计 16 KiB。文件只附路径标签。</p>
+ <p>离线演示仅模拟第 1428 页、建议和对话。模型、速度、思考等级均为示例能力。240 Hz 为设计目标，未作性能实测。</p>
+ <button id="restart" class="soft"><i data-i="reset"></i>重置演示</button></section></div>
+</main><script>
+'use strict';
+
+const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
+const app=$('.te-app'),workspace=$('.workspace'),stage=$('#stage'),code=$('#code'),input=$('#question'),menu=$('#menu');
+const paths={
+ moon:'M20 14A9 9 0 0 1 10 3a9.1 9.1 0 1 0 10 11Z',
+ sun:'M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0Z',
+ speed:'M3 18a10 10 0 1 1 18 0M12 14l6-6M3 18h18M7 8l1 1m4-4v2',
+ command:'M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3Z',
+ pulse:'M2 12h5l3-8 4 16 3-8h5',
+ export:'M12 15V3m-5 5 5-5 5 5M4 13v7h16v-7',
+ wand:'m4 20 12-12-3-3L1 17zM9 9l3 3M19 2v5m-2.5-2.5h5M18 14v6m-3-3h6M6 2v4M4 4h4',
+ split:'M3 4h18v16H3zM12 4v16',pen:'m4 16-1 5 5-1L21 7l-4-4ZM14 6l4 4',
+ book:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
+ files:'M8 3h8l5 5v11H8ZM15 3v6h6M5 7H3v15h13',
+ outline:'M4 5h16M4 5v14h5M4 12h5m3 0h8m-8 7h8',
+ box:'M12 2 2.5 7v10L12 22l9.5-5V7zM3 7l9 5 9-5M12 12v10M7 5l10 5',
+ sigma:'M19 8V4H5l8 8-8 8h14v-4',
+ panel:'M3 4h18v16H3zM3 14h18',side:'M3 4h18v16H3zM9 4v16',
+ collapse:'M5 3h14M5 21h14M9 7l3 3 3-3m-6 10 3-3 3 3',
+ search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
+ eye:'M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
+ left:'m14 6-6 6 6 6',right:'m9 6 6 6-6 6',down:'m6 9 6 6 6-6',
+ minus:'M5 12h14',plus:'M5 12h14M12 5v14',
+ lock:'M5 10h14v11H5ZM8 10V7a4 4 0 0 1 8 0v3m-4 4v3',unlock:'M5 10h14v11H5ZM8 10V7a4 4 0 0 1 8 0m-4 7v3',
+ error:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM9 9l6 6m0-6-6 6',
+ warn:'M12 3 1.5 21h21ZM12 10v4m0 3v.5',check:'m4 12 5 5 11-11',x:'m6 6 12 12M6 18 18 6',
+ pin:'M14 3l7 7-3 1-4 4v4l-9-9h4l4-4ZM3 21l6-6',
+ folder:'M2 5h8l2 3h10v12H2Z',open:'M3 19V5h7l2 3h8v3M3 19h16l3-8H6Z',
+ chain:'M10 14a5 5 0 0 1 0-7l3-3a5 5 0 0 1 7 7l-2 2M14 10a5 5 0 0 1 0 7l-3 3a5 5 0 0 1-7-7l2-2',
+ pdf:'M5 2h9l5 5v15H5zM14 2v6h5M8 17l4-7 4 7-8-2',
+ image:'M3 4h18v16H3ZM3 18l6-6 4 4 3-3 5 5M16 8h.1',
+ jump:'M3 12h14m-5-5 5 5-5 5m9-13v16'
+};
+
+Object.assign(paths,{
+spark:'M10 4q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8ZM19 2v6m-3-3h6',
+gear:'M10 2h4l.7 2.8 2 .9 2.6-1.2 2 3.5-2.1 2 .1 3.8 2 2.1-2 3.5-2.7-1.1-2 .9L14 22h-4l-.7-2.8-2-.9-2.6 1.2-2-3.5 2.1-2-.1-3.8-2-2 2-3.5 2.7 1.1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',
+page:'M5 3h9l5 5v13H5zM14 3v6h5',reset:'M3 11a9 9 0 1 1 3 8M3 4v7h7',
+bolt:'M13 2 4 14h7l-1 8 10-13h-8Z',up:'M12 20V4m-7 7 7-7 7 7',float:'M3 13V4h13v3M8 10h13v10H8Z',
+clip:'M20 10 11 19a5.5 5.5 0 0 1-8-8L13 2a4 4 0 1 1 6 6L9 18a2.5 2.5 0 0 1-3.5-3.5L15 5',
+undo:'M4 10h11a6 6 0 0 1 0 12M9 5l-5 5 5 5',select:'M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5M8 12h8',
+chat:'M3 4h18v13H9l-6 4Z',stop:'M6 6h12v12H6Z'
+});
+const icon=(k,cl='')=>'<svg class="ico '+cl+'" viewBox="0 0 24 24" aria-hidden="true"><path d="'+paths[k]+'"/></svg>';
+all('i[data-i]').forEach(e=>e.outerHTML=icon(e.dataset.i,e.className));
+all('button[data-i]').forEach(e=>e.innerHTML=icon(e.dataset.i));
+const action=(id,i,t,cl='')=>'<button data-do="'+id+'" class="'+cl+'">'+icon(i)+t+'</button>';
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const pressed=(el,v)=>el.setAttribute('aria-pressed',String(v));
+const click=(s,f)=>$(s).addEventListener('click',f);
+let toastId;
+function toast(t){clearTimeout(toastId);$('#toast').textContent=t;$('#toast').hidden=false;toastId=setTimeout(()=>$('#toast').hidden=true,3000)}
+function theme(v){
+ app.dataset.theme=v;
+ $('#theme').innerHTML=icon(v==='dark'?'sun':'moon');
+ all('[data-skin]').forEach(el=>pressed(el,v===el.dataset.skin));
+}
+theme('dark');
+click('#theme',()=>theme(app.dataset.theme==='dark'?'light':'dark'));
+all('[data-skin]').forEach(b=>b.onclick=()=>theme(b.dataset.skin));
+function paperMode(mode){
+ app.dataset.paper=mode;
+ all('[data-paper-mode]').forEach(b=>pressed(b,b.dataset.paperMode===mode));
+}
+all('[data-paper-mode]').forEach(b=>b.onclick=()=>paperMode(b.dataset.paperMode));
+paperMode('light');
+
+function settings(open){
+ $('#dialog').hidden=!open;
+ workspace.inert=open;
+ (open?$('#closeSettings'):$('#settings')).focus();
+}
+click('#settings',()=>settings(true));
+click('#closeSettings',()=>settings(false));
+click('#dialog',e=>{if(e.target===$('#dialog'))settings(false)});
+
+
+let pinned=true,docked=true,aiOpen=true,tool='files',fileOpen=null;
+function layout(){
+ const w=stage.clientWidth,files=fileOpen??w>=1190;
+ const row=w<680;
+ stage.dataset.files=row?'row':'side';
+ const available=w-(files&&pinned&&!row?Math.max(190,Math.min(w*.154,232))+6:0);
+ stage.dataset.fit=available>=732?'wide':available>=480?'compact':'tiny';
+ $('#files').hidden=!files;$('#ai').hidden=!aiOpen;
+ for(const [id,toggle,fixed] of [['files','leftMode',pinned],['ai','rightMode',docked]]){
+  $('#'+id).classList.toggle('float',!fixed);
+  const b=$('#'+toggle);
+  b.innerHTML=icon(fixed?'float':'pin')+(fixed?'浮动':'固定');
+  b.title=fixed?'取消固定，切换为浮动':'固定到工作区，重新分栏';
+ }
+ pressed($('#aiToggle'),aiOpen);
+ all('[data-tool]').forEach(b=>pressed(b,files&&tool===b.dataset.tool));
+ all('[data-layout-mode]').forEach(b=>pressed(b,b.dataset.layoutMode===workspace.dataset.layout));
+}
+new ResizeObserver(layout).observe(stage);
+function showAI(){aiOpen=true;if(!pinned)fileOpen=false;layout()}
+click('#leftMode',()=>{pinned=!pinned;fileOpen=true;layout()});
+click('#rightMode',()=>{docked=!docked;layout()});
+click('#closeFiles',()=>{fileOpen=false;layout()});
+click('#closeAI',()=>{aiOpen=false;layout()});
+click('#aiToggle',()=>{aiOpen=!aiOpen;layout()});
+all('[data-layout-mode]').forEach(b=>b.onclick=()=>{workspace.dataset.layout=b.dataset.layoutMode;layout()});
+all('[data-tool]').forEach(b=>b.onclick=()=>{
+ fileOpen=$('#files').hidden||tool!==b.dataset.tool;tool=b.dataset.tool;
+ $('#filter').value='';tree();layout();
+});
+const home='06-gauss.typ',main='main.typ';
+const oldText='这个函数是偶函数，所以只要算右边就行。';
+const newText='高斯核为偶函数，正半轴上的积分恰为全轴积分的一半。';
+const oldEq='  = sqrt(pi / a) $ <gauss>';
+const newEq='  = 1/2 sqrt(pi / a) $ <gauss>';
+const badLine='#round(areaa(1), digits: 4)',goodLine='#round(area(1), digits: 4)';
+const hasError=()=>source[21]===badLine;
+const original=[
+ '#import calc: sqrt as root, round',
+ '#let area(a) = root(calc.pi / a) / 2',
+ '',
+ '= 第六章 高斯积分',
+ '',
+ '== 正半轴上的积分',
+ '',
+ '当 $a > 0$ 时，',oldText,'',
+ '$ integral_0^infinity e^(-a x^2) dif x',oldEq,'',
+ '取 $a = 1$，阴影表示正半轴下的面积。','',
+ '#figure(',
+ '  image("../figures/gauss.svg"),',
+ '  caption: [高斯函数与正半轴下的面积],',
+ ') <fig-gauss>','',
+ '由 @gauss 可得积分的近似值。'
+];
+const entry=['#set text(lang: "zh", size: 11pt)','#set page(paper: "a4")','#set math.equation(numbering: "(1)")','','#outline()','','#include "chapters/05-improper.typ"','#include "chapters/06-gauss.typ"','#include "chapters/07-fourier.typ"','','#bibliography("refs.bib")'];
+let source=original.slice(),file=home,revision=0,history=[],pending=[],decision="";
+const lines=f=>f===home?source:entry;
+const first=f=>f===home?17:1;
+const label=(f,a,b)=>f+':L'+a+(a===b?'':'-'+b);
+const byteLength=s=>new TextEncoder().encode(s).length;
+function highlight(s){
+ if(s.startsWith('='))return '<span class="h">'+esc(s)+'</span>';
+ const re=/(#[a-z]+|".*?"|<[^>]+>|@\w+|\b(?:area|root|round|image)\b|\b(?:infinity|integral|sqrt|dif|pi)\b|\b\d+\b|[$^_=+*/()-])/g;
+ return s.split(re).map((v,i)=>{
+  if(i%2===0)return esc(v);
+  const c=v[0]==='#'?'k':v[0]==='"'?'q':/^[<@]/.test(v)?'r':/^\d/.test(v)?'n':/^(area|root|round|image)$/.test(v)?'f':/^\w\w/.test(v)?'s':'o';
+  return '<span class="'+c+'">'+esc(v)+'</span>';
+ }).join('');
+}
+
+const folders={chapters:['01-limits.typ','02-series.typ','03-derivative.typ','04-integral.typ','05-improper.typ',home,'07-fourier.typ','08-laplace.typ','09-probability.typ','10-numerical.typ'],figures:['gauss.svg','axes.svg'],'':[main,'style.typ','refs.bib','book.pdf']};
+const references=Object.entries(folders).flatMap(([d,list])=>list.map(n=>(d?d+'/':'')+n));
+const opened=new Set(['chapters','figures']),categories=new Set(['标题']);
+const outline=[['标题',20,'第六章 高斯积分'],['标题',22,'6.1 正半轴上的积分'],['公式',27,'式 1 · 高斯积分'],['图',32,'图 6.1 · 高斯函数'],['标签',28,'<gauss>'],['标签',35,'<fig-gauss>'],['表',40,'表 6.1 · 积分值']];
+original.push('', '#table(columns: 2, [参数], [面积],', '  [1], [0.8862])');source=original.slice();
+const fileIcon=n=>icon(n.endsWith('svg')?'image':n.endsWith('bib')?'book':n.endsWith('pdf')?'pdf':'page');
+function tree(){
+ const q=$('#filter').value.toLowerCase(),out=tool==='outline',name={files:'文件',outline:'大纲',packages:'宏包',symbols:'符号'}[tool];
+ $('#filter').placeholder='筛选'+name;$('#toolTitle').textContent=name;
+ $('#categories').hidden=!out;
+ $('#categories').innerHTML=['标题','图','表','公式','标签'].map(k=>'<button aria-pressed="'+categories.has(k)+'" data-cat="'+k+'">'+k+'</button>').join('');
+ const rows=[];
+ if(out){
+  for(const [type,n,t] of outline)if(categories.has(type)&&t.toLowerCase().includes(q))
+   rows.push('<button draggable="true" data-jump="'+n+'" data-ref="chapters/'+home+' · '+esc(t)+'">'+icon(({标题:'outline',图:'image',表:'panel',公式:'sigma',标签:'chain'})[type])+'<span class="cut">'+esc(t)+'</span><span class="plusIcon" data-insert>＋</span></button>');
+ }else if(tool==='files'){
+  for(const [d,list] of Object.entries(folders)){
+   const match=list.filter(n=>n.includes(q));if(!match.length)continue;
+   if(d)rows.push('<button class="folder" data-folder="'+d+'">'+icon(opened.has(d)||q?'down':'right')+icon('folder')+d+'</button>');
+   if(d&&!opened.has(d)&&!q)continue;
+   for(const n of match)rows.push('<button draggable="true" data-ref="'+(d?d+'/':'')+n+'" class="'+(d?'child ':'')+(n===file?'current':'')+'" title="拖动或点击，插入行内引用">'+(n.endsWith('.typ')?'<span class="typ">T</span>':fileIcon(n))+'<span class="cut">'+n+'</span><span class="plusIcon">＋</span></button>');
+  }
+ }else{
+  for(const t of (tool==='packages'?['@preview/cetz','@preview/mitex']:['π','∞','∫','Σ','√','≈','∂','α','β']))if(t.includes(q))rows.push('<button data-token="'+t+'">'+icon('plus')+t+'</button>');
+ }
+ $('#tree').innerHTML=rows.join('')||'<span class="muted">无匹配项</span>';
+ $('#fileHint').textContent=out?'点击定位，拖动或点 ＋ 引用。':'点击或拖到提问框，在光标处插入引用。';
+}
+click('#categories',e=>{const k=e.target.dataset.cat;if(k){if(categories.has(k))categories.delete(k);else categories.add(k);tree()}});
+$('#filter').oninput=tree;
+click('#tree',e=>{
+ const b=e.target.closest('button');if(!b)return;
+ const {folder,jump,ref,token}=b.dataset;
+ if(folder){if(opened.has(folder))opened.delete(folder);else opened.add(folder);tree()}
+ else if(jump&&!e.target.closest('[data-insert]'))openSource(home,+jump);
+ else if(ref)addFile(ref);
+ else if(token){showAI();insertText(token)}
+});
+
+const defaults=[{i:8,old:oldText,next:newText},{i:11,old:oldEq,next:newEq}];
+let auto=null,dismissed='',sourceGesture=false,composing=false;
+const srcAt=n=>code.querySelector('[data-line="'+n+'"] .src');
+function render(){
+ const here=file===home, base=first(file);
+ all('[data-doc]').forEach(b=>pressed(b,b.dataset.doc===file));
+ $('#sample').hidden=!here;$('#dirty').hidden=!history.some(h=>h.file===home);
+ $('.chapter').textContent=file;
+ $('.crumbs').innerHTML=here?'chapters '+icon('right')+'第六章 高斯积分 '+icon('right')+'正半轴':'book-3000p '+icon('right')+'主入口';
+ code.innerHTML=lines(file).map((s,i)=>{
+  const edit=here&&pending.find(d=>d.i===i&&d.old===s);
+  const row=(cls,txt,sign)=>'<div class="line '+cls+'" '+(cls==='plus'?'contenteditable="false"':'data-line="'+(base+i)+'"')+'><span class="num" contenteditable="false">'+(cls==='plus'?'':base+i)+'</span><span class="sign" contenteditable="false">'+sign+'</span><span class="src">'+(txt||'<br>')+'</span></div>';
+  if(!edit)return row('',highlight(s),'');
+  return '<div class="hunk" data-hunk="'+i+'">'+row('minus',esc(s),'−')+row('plus',esc(edit.next),'+')+
+   '<div class="hunkActions" contenteditable="false" aria-label="第 '+(base+i)+' 行建议">'+action('accept','check','接受')+action('reject','x','拒绝')+'</div></div>';
+ }).join('');
+ $('#selBar').hidden=true;$('#diag').hidden=!here;
+ $('#diag').innerHTML=hasError()?'<span class="error">L38 · 未定义变量 areaa</span>'+action('fix','wand','问 AI 修复','end soft'):
+ '<span class="info muted">'+(source[11]===newEq?'公式已更新':'第 6 章 · 正半轴')+'</span>'+action('error','warn','模拟编译错误','end');
+ $('#review').innerHTML=!here?action('back','left','返回章节'):pending.length?
+ '<span class="count muted">'+pending.length+' 处建议</span>'+action('all','check','全部接受','primary end')+action('none','x','全部拒绝')+(history.length?action('undo','undo','撤销'):''):
+ '<span class="count muted cut">'+esc(decision)+'</span>'+(history.length?action('undo','undo','撤销','end'):'')+action('repeat','reset','重新演示','soft');
+ $('#location').textContent=file;
+ $('#statusDiag').innerHTML=hasError()?icon('error')+'1 个错误':icon('check')+'无错误';
+ $('#compiled').textContent=hasError()?'编译失败 · 上次成功':'增量预览（模拟）';
+ $('#paperWell').classList.toggle('failed',hasError());
+ $('#previewState').textContent=hasError()?'上次成功':'实时预览';
+ if(!hasError()){
+  const fixed=source[11]===newEq;
+  $('.sheet h1').textContent=(source[3]||'').replace(/^=\s*/,'');
+  $('.sheet h2').textContent='6.1 '+(source[5]||'').replace(/^==\s*/,'');
+  $('#pText').textContent=[source[7],source[8]].join('').replaceAll('$','');
+  $('.sheet p[data-src="30"]').textContent=(source[13]||'').replaceAll('$','');
+  $('#half').hidden=!fixed;
+  $('#conclusion').textContent='由式 (1) 得，正半轴上的积分约为 '+(fixed?'0.8862':'1.7725')+'。';
+ }
+ chips();updateCard();
+}
+function openSource(f,n){
+ if(file!==f){file=f;clearAuto();render();tree();code.scrollTop=0}
+ if(!pinned){fileOpen=false;layout()}
+ if(n&&srcAt(n)){const row=srcAt(n).closest('.line');code.scrollTop+=row.getBoundingClientRect().top-code.getBoundingClientRect().top-12;row.classList.add('marked');setTimeout(()=>row.classList.remove('marked'),650)}
+ return true;
+}
+all('[data-doc]').forEach(b=>b.onclick=()=>openSource(b.dataset.doc));
+function commit(f,rows,name){
+ history.push({file:f,before:lines(f).slice()});if(history.length>80)history.shift();
+ if(f===home){source=rows;revision++}else entry.splice(0,entry.length,...rows);
+ decision=name;clearAuto();render();
+}
+function undo(){
+ const prev=history.pop();if(!prev)return;
+ file=prev.file;if(file===home){source=prev.before;revision++;pending=[]}else entry.splice(0,entry.length,...prev.before);
+ decision='已撤销';clearAuto();render();tree();
+}
+function review(which,index){
+ const selected=pending.filter(d=>index===undefined||d.i===index);
+ if(!selected.length)return;
+ if(selected.some(d=>source[d.i]!==d.old)){toast('建议已过期，请重新选择');return}
+ pending=pending.filter(d=>!selected.includes(d));
+ if(which==='reject'||which==='none'){decision='已拒绝 '+selected.length+' 处';render();return}
+ const next=source.slice();for(const d of selected)next[d.i]=d.next;
+ commit(home,next,'已接受 '+selected.length+' 处');
+}
+click('#editor',e=>{
+ const b=e.target.closest('[data-do]');if(!b)return;
+ const a=b.dataset.do,h=b.closest('[data-hunk]');
+ if(a==='undo')undo();
+ else if(a==='back')openSource(home);
+ else if(a==='repeat'){pending=defaults.slice();commit(home,original.slice(),'已恢复演示')}
+ else if(a==='error'){const s=source.slice();if(s.length<22){toast('请先恢复示例');return}s[21]=badLine;pending=[];commit(home,s,'模拟诊断');openSource(home,38)}
+ else if(a==='fix')quick('修复');
+ else review(a,h?+h.dataset.hunk:undefined);
+});
+click('#statusDiag',()=>openSource(home,hasError()?38:24));
+click('#locate',()=>openSource(home,24));
+click('.sheet',e=>{const el=e.target.closest('[data-src]');if(el)openSource(home,+el.dataset.src)});
+let zoom=100;
+function scale(n){
+ zoom=Math.min(180,Math.max(70,n));
+ const paper=$('.paper');paper.style.width=zoom+'%';paper.style.maxWidth=4.6*zoom+'px';
+ $('#fit').textContent=zoom+'%';$('#zoomOut').disabled=zoom===70;$('#zoomIn').disabled=zoom===180;
+}
+click('#zoomOut',()=>scale(zoom-10));click('#zoomIn',()=>scale(zoom+10));click('#fit',()=>scale(100));
+const points=Array.from({length:261},(_,i)=>[20+i,(116-98*Math.exp(-(((i-130)/50)**2))).toFixed(2)].join(','));
+$('#curve').setAttribute('d','M'+points.join(' '));
+$('#area').setAttribute('d','M150 116L'+points.slice(130).join(' ')+'V116Z');
+
+
+const key=c=>c.kind==='file'?c.path:[c.file,c.a,c.start,c.b,c.end,c.text].join('|');
+
+const pins=()=>all('#question .mention').map(b=>b.ref).filter(Boolean);
+function attached(){const list=pins();return auto&&!list.some(c=>key(c)===key(auto))?[auto,...list]:list}
+function extract(f,a,start,b,end){
+ const snapshot=lines(f);
+ const chunk=snapshot.slice(a-first(f),b-first(f)+1);
+ if(!chunk.length)return '';
+ chunk[chunk.length-1]=chunk.at(-1).slice(0,end);
+ chunk[0]=chunk[0].slice(start);
+ return chunk.join('\n');
+}
+function excerpt(f,a,start,b,end){
+ const text=extract(f,a,start,b,end);
+ return {kind:'span',file:f,a,start,b,end,text,bytes:byteLength(text),name:label(f,a,b>a&&end===0?b-1:b)};
+}
+function sample(){
+ if(source.length<12)return null;
+ return excerpt(home,24,0,28,source[11].length);
+}
+const stale=c=>c.kind==='span'&&extract(c.file,c.a,c.start,c.b,c.end)!==c.text;
+const total=list=>list.reduce((sum,c)=>sum+(c.bytes||0),0);
+function invalid(list){
+ if(list.length>8)return '每轮最多 8 项，请先移除一项。';
+ if(list.some(c=>c.bytes>4096))return '单个片段超过 4 KiB，请缩小选区。';
+ if(total(list)>16384)return '片段合计超过 16 KiB，请移除部分引用。';
+ if(list.some(stale))return '源码已更改，请移除失效片段并重新选择。';
+ return '';
+}
+
+function clearAuto(){auto=null;dismissed='';$('#selBar').hidden=true;chips()}
+function setAuto(c){
+ if(!c?.text){clearAuto();return}
+ if(key(c)===dismissed)return;
+ dismissed='';auto=c;$('#location').textContent=c.name;chips();
+}
+function pin(){
+ if(!auto){toast('请先选择源码');return}
+ addRef(auto,false);$('#selBar').hidden=true;
+}
+function endpoint(node,offset){
+ const el=node.nodeType===3?node.parentElement:node;
+ const row=el.closest('[data-line]');if(!row)return null;
+ const src=row.querySelector('.src');
+ const r=document.createRange();r.selectNodeContents(src);
+ if(src.contains(node))r.setEnd(node,offset);
+ else if(el.closest('.num')||offset===0)r.collapse(true);
+ return [+row.dataset.line,r.toString().length];
+}
+function readSelection(){
+ if(composing)return;
+ const sel=getSelection();
+ if(!sel.rangeCount||sel.isCollapsed){
+  if(sourceGesture||document.activeElement===code)clearAuto();
+  return;
+ }
+ const range=sel.getRangeAt(0);
+ if(!code.contains(range.commonAncestorContainer))return;
+ const p=endpoint(range.startContainer,range.startOffset),q=endpoint(range.endContainer,range.endOffset);
+ if(!p||!q){clearAuto();return}
+ const c=excerpt(file,p[0],p[1],q[0],q[1]);
+ if(!c.text){clearAuto();return}
+ const rect=range.getBoundingClientRect(),parent=$('#editor').getBoundingClientRect();
+ setAuto(c);
+ if(dismissed===key(c))return;
+ const bar=$('#selBar');
+ bar.style.left='8px';bar.style.top=Math.max(42,rect.top-parent.top-42)+'px';bar.hidden=false;
+}
+let pendingSelection=0;
+document.addEventListener('selectionchange',()=>{
+ if(!sourceGesture&&document.activeElement!==code)return;
+ if(!pendingSelection)pendingSelection=requestAnimationFrame(()=>{pendingSelection=0;readSelection()});
+});
+code.onpointerdown=e=>{if(e.target.closest('button'))return;sourceGesture=true;$('#selBar').hidden=true};
+document.addEventListener('pointerup',()=>{if(sourceGesture){readSelection();sourceGesture=false}});
+document.addEventListener('pointerdown',e=>{
+ if(!code.contains(e.target)&&!$('#selBar').contains(e.target))$('#selBar').hidden=true;
+ if(!menu.contains(e.target)&&!e.target.closest('#model,#effort,#mode,#attach'))closeMenu();
+});
+code.onscroll=()=>$('#selBar').hidden=true;
+$('#selBar').onmousedown=e=>e.preventDefault();
+click('#pin',pin);
+function selectSample(){
+ if(!sample()){toast('当前源码中不存在 L24–28');return}
+ if(!openSource(home))return;
+ code.focus({preventScroll:true});
+ const r=document.createRange(),sel=getSelection();
+ r.setStart(code.querySelector('[data-line="24"] .src'),0);
+ r.setEndAfter(code.querySelector('[data-line="28"] .src'));
+ sel.removeAllRanges();sel.addRange(r);dismissed='';readSelection();
+}
+click('#sample',selectSample);
+
+function sourceRange(){
+ const sel=getSelection();if(!sel.rangeCount)return;
+ const r=sel.getRangeAt(0);if(!code.contains(r.commonAncestorContainer))return;
+ const doc=lines(file),base=first(file);
+ const pos=(node,n)=>{
+  if(node===code)return n?doc.join('\n').length:0;
+  const p=endpoint(node,n);if(!p)return null;
+  return doc.slice(0,p[0]-base).reduce((sum,line)=>sum+line.length+1,0)+p[1];
+ };
+ const start=pos(r.startContainer,r.startOffset),end=pos(r.endContainer,r.endOffset);
+ return start===null||end===null?null:[start,end];
+}
+function caretAt(offset){
+ const prefix=lines(file).join('\n').slice(0,offset).split('\n'),el=srcAt(first(file)+prefix.length-1);
+ if(!el)return;
+ const walk=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);let remaining=prefix.at(-1).length,n;
+ while(n=walk.nextNode()){if(n.length>=remaining){getSelection().collapse(n,remaining);break}remaining-=n.length}
+ if(!n)getSelection().collapse(el,0);
+ if(el.getBoundingClientRect().bottom>code.getBoundingClientRect().bottom||el.getBoundingClientRect().top<code.getBoundingClientRect().top)el.scrollIntoView({block:'nearest'});
+}
+function writeSource(span,text,kind=''){
+ if(!span)return;
+ let [a,b]=span;const old=lines(file).join('\n');
+ if(a===b&&kind.endsWith('Backward'))a-=Array.from(old.slice(0,a)).at(-1)?.length||0;
+ if(a===b&&kind.endsWith('Forward'))b+=Array.from(old.slice(b))[0]?.length||0;
+ const next=old.slice(0,a)+text+old.slice(b);
+ if(next!==old){
+  if(file===home)pending=[];
+  commit(file,next.split('\n'),'已编辑 · 旧建议已失效');
+ }else render();
+ caretAt(a+text.length);
+}
+let imeRange;
+code.oncompositionstart=()=>{composing=true;imeRange=sourceRange()};
+code.oncompositionend=e=>{composing=false;writeSource(imeRange,e.data||'')};
+code.onbeforeinput=e=>{
+ if(composing||e.isComposing)return;
+ e.preventDefault();
+ if(e.inputType==='historyUndo'){undo();return}
+ if(e.inputType.startsWith('delete'))writeSource(sourceRange(),'',e.inputType);
+ else if(e.inputType==='insertParagraph'||e.inputType==='insertLineBreak')writeSource(sourceRange(),'\n');
+ else if(e.inputType==='insertText'||e.inputType==='insertReplacementText')writeSource(sourceRange(),e.data||'');
+};
+code.onpaste=e=>{e.preventDefault();writeSource(sourceRange(),e.clipboardData.getData('text/plain').replaceAll('\r\n','\n'))};
+code.oncopy=e=>{const span=sourceRange();if(span){e.preventDefault();e.clipboardData.setData('text/plain',lines(file).join('\n').slice(...span))}};
+
+let cursor=null,menuPick,menuIndex=0,atRange=null;
+function keepCursor(){
+ const s=getSelection();if(s.rangeCount&&input.contains(s.anchorNode)&&input.contains(s.focusNode))cursor=s.getRangeAt(0).cloneRange();
+}
+document.addEventListener('selectionchange',keepCursor);
+function insertNode(node,focus=true){
+ const r=cursor&&input.contains(cursor.commonAncestorContainer)?cursor.cloneRange():document.createRange();
+ if(!input.contains(r.commonAncestorContainer)){r.selectNodeContents(input);r.collapse(false)}
+ r.deleteContents();r.insertNode(node);r.setStartAfter(node);r.collapse(true);cursor=r.cloneRange();
+ if(focus){input.focus();const s=getSelection();s.removeAllRanges();s.addRange(r);keepCursor()}
+ chips();
+}
+function insertText(t){insertNode(document.createTextNode(t))}
+function chips(){
+ const list=attached(),reason=invalid(list),tag=$('#implicit');
+ tag.hidden=!auto||pins().some(c=>key(c)===key(auto));
+ tag.innerHTML=tag.hidden?'':icon('select')+'<span>自动附带当前选区 · '+esc(auto.name)+'</span><button title="本次不附带当前选区">'+icon('x')+'</button>';
+ tag.title=auto?.text||'';
+ for(const el of all('#question .mention'))el.classList.toggle('stale',stale(el.ref));
+ $('#budget').textContent=reason||('仅本地 · '+list.length+'/8 项 · '+total(list)+' B / 16 KiB');
+ $('#send').disabled=!!reason&&!stream;
+}
+click('#implicit',e=>{if(e.target.closest('button')&&auto){dismissed=key(auto);auto=null;chips()}});
+function addRef(c,focus=true){
+ if(pins().some(x=>key(x)===key(c))){toast('此引用已在问题中');return}
+ const why=invalid([...attached().filter(x=>key(x)!==key(c)),c]);if(why){toast(why);return}
+ const token=document.createElement('span');token.className='mention';token.contentEditable='false';token.ref=c;
+ token.title=c.text||c.path;
+ const short=c.kind==='file'?c.path.split('/').at(-1):c.name;
+ token.innerHTML=(c.kind==='file'?fileIcon(short):'<b>§</b>')+'<span class="cut">'+esc(short)+'</span><button title="移除行内引用" aria-label="移除 '+esc(short)+'">'+icon('x')+'</button>';
+ showAI();insertNode(token,focus);
+}
+function addFile(path){addRef({kind:'file',path,name:path,bytes:0})}
+function removeToken(el){
+ const r=document.createRange();r.setStartBefore(el);r.collapse(true);el.remove();input.focus();getSelection().removeAllRanges();getSelection().addRange(r);keepCursor();chips();
+}
+click('#question',e=>{const b=e.target.closest('button');if(b)removeToken(b.closest('.mention'))});
+function eraseMention(back){
+ keepCursor();if(!cursor?.collapsed)return false;
+ let node=cursor.startContainer,n=cursor.startOffset,adjacent;
+ if(node.nodeType===3){
+  if(back?n>0:n<node.length)return false;
+  adjacent=back?node.previousSibling:node.nextSibling;
+ }else adjacent=node.childNodes[n-(back?1:0)];
+ while(adjacent?.nodeType===3&&!adjacent.length)adjacent=back?adjacent.previousSibling:adjacent.nextSibling;
+ if(!adjacent?.classList?.contains('mention'))return false;
+ removeToken(adjacent);return true;
+}
+function closeMenu(){menu.hidden=true;atRange=null;menuPick=null}
+function popup(anchor,title,items,selected,pick){
+ menu.innerHTML='<div class="muted">'+title+'</div>'+items.map((t,i)=>'<button data-n="'+i+'" aria-pressed="'+(i===selected)+'">'+icon(i===selected?'check':'right')+'<span class="cut">'+esc(t)+'</span></button>').join('');
+ menuIndex=Math.max(0,selected);menuPick=pick;menu.hidden=false;
+ const a=app.getBoundingClientRect(),r=anchor.getBoundingClientRect();
+ menu.style.bottom=Math.max(8,a.bottom-r.top+4)+'px';
+ menu.style.left=Math.max(4,Math.min(a.width-menu.offsetWidth-5,r.left-a.left))+'px';
+}
+menu.onmousedown=e=>e.preventDefault();
+function pickItem(i){const callback=menuPick;callback?.(i);closeMenu()}
+click('#menu',e=>{const b=e.target.closest('button');if(b)pickItem(+b.dataset.n)});
+function mentionMenu(q=''){
+ const choices=references.filter(f=>f.toLowerCase().includes(q.toLowerCase()));
+ if(!choices.length){closeMenu();return}
+ popup(input,'引用项目文件',choices,0,i=>{if(atRange)cursor=atRange;addFile(choices[i])});
+}
+click('#attach',()=>{atRange=null;mentionMenu()});
+input.oninput=e=>{
+ if(e.isComposing)return;
+ if(!input.textContent&&!pins().length)input.replaceChildren();
+ keepCursor();chips();closeMenu();
+ if(!cursor?.collapsed||cursor.startContainer.nodeType!==3)return;
+ const prefix=cursor.startContainer.data.slice(0,cursor.startOffset),hit=prefix.match(/@([^@\s]*)$/);
+ if(hit){atRange=cursor.cloneRange();atRange.setStart(cursor.startContainer,hit.index);mentionMenu(hit[1])}
+};
+input.onpaste=e=>{e.preventDefault();keepCursor();insertText(e.clipboardData.getData('text/plain'))};
+input.onkeydown=e=>{
+ if(e.isComposing||e.keyCode===229)return;
+ if(!menu.hidden&&['ArrowDown','ArrowUp','Enter','Tab'].includes(e.key)){
+  e.preventDefault();const rows=all('#menu button');
+  if(e.key==='Enter'||e.key==='Tab'){pickItem(menuIndex);return}
+  menuIndex=(menuIndex+(e.key==='ArrowUp'?-1:1)+rows.length)%rows.length;
+  rows.forEach((b,i)=>pressed(b,i===menuIndex));rows[menuIndex].scrollIntoView({block:'nearest'});return;
+ }
+ if((e.key==='Backspace'||e.key==='Delete')&&eraseMention(e.key==='Backspace'))e.preventDefault();
+ if(e.key==='Enter'){e.preventDefault();if(e.shiftKey){keepCursor();insertText('\n')}else send()}
+};
+let dragPath='';
+$('#tree').ondragstart=e=>{
+ dragPath=e.target.closest('[data-ref]')?.dataset.ref;
+ if(!dragPath)return;
+ e.dataTransfer.setData('text/plain',dragPath);e.dataTransfer.effectAllowed='copy';
+ app.classList.add('drag');aiOpen=true;layout();
+};
+function stopDrag(){dragPath='';app.classList.remove('drag')}
+document.addEventListener('dragend',stopDrag);
+$('#composer').ondragover=e=>{e.preventDefault();if(dragPath)e.dataTransfer.dropEffect='copy'};
+$('#composer').ondrop=e=>{
+ e.preventDefault();if(!dragPath)return;
+ const point=document.caretPositionFromPoint?.(e.clientX,e.clientY);
+ if(point&&input.contains(point.offsetNode)&&!(point.offsetNode.parentElement?.closest('.mention'))){
+  const r=document.createRange();r.setStart(point.offsetNode,point.offset);r.collapse(true);cursor=r;
+ }
+ addFile(dragPath);stopDrag();
+};
+const profiles=[
+ ['Codex · GPT-6.3-Astra',4,true,3],['AGY · Gemini',3,false,3],['DSH · DeepSeek',2,false,2],['OpenCode',0,false,3],['Claude Code',3,true,3],['自定义 ACP',0,false,2]
+];
+const levels=['Low','Medium','High','XHigh'],modes=['写作','问答','计划'];
+let backend=0,effort=2,fast=false,mode=0;
+function controls(){
+ const [name,count,speed]=profiles[backend];
+ const selector=(id,k,t)=>$('#'+id).innerHTML=icon(k)+'<span class="cut">'+t+'</span>'+icon('down','chev');
+ selector('model','box',name);
+ selector('effort','pulse',count?levels[effort]:'默认');
+ $('#effort').disabled=!count;$('#effort').title=count?'思考等级':'示例后端不支持调整思考等级';
+ $('#fast').disabled=!speed;$('#fast').title=speed?'切换快速响应':'示例后端不支持快速响应';
+ pressed($('#fast'),fast);
+ selector('mode',['pen','chat','outline'][mode],modes[mode]);
+}
+click('#model',()=>popup($('#model'),'后端与模型 · 示例能力',profiles.map(x=>x[0]),backend,i=>{backend=i;effort=Math.max(0,Math.min(profiles[i][1]-1,2));fast=false;mode=0;controls()}));
+click('#effort',()=>popup($('#effort'),'思考等级',levels.slice(0,profiles[backend][1]),effort,i=>{effort=i;controls()}));
+click('#fast',()=>{fast=!fast;controls()});
+click('#mode',()=>popup($('#mode'),'协作模式',modes.slice(0,profiles[backend][3]),mode,i=>{mode=i;controls()}));
+function quick(a,page=false){
+ const fix=a==='修复',edit=fix||a==='润色此段';mode=edit?0:1;controls();
+ const ref=fix?excerpt(home,38,0,38,badLine.length):page||!auto?sample():auto;
+ if(!ref)return;
+ if(fix){ref.diagnostic='未定义变量 areaa';ref.bytes+=byteLength(ref.diagnostic);ref.name+=' · '+ref.diagnostic;addRef(ref)}
+ else{dismissed='';setAuto(ref)}
+ showAI();insertText((input.textContent?' ':'')+(fix?'请修复未定义变量。':edit?'请润色这一段并检查公式。':'请解释正半轴的积分。'));
+}
+all('[data-quick]').forEach(b=>b.onclick=()=>quick(b.dataset.quick,!!b.closest('#preview')));
+
+let turns=[],offset=0,stream=0;
+function receipt(c){
+ return '<details><summary>'+esc((c.implicit?'自动附带 · ':'引用 · ')+c.name)+'</summary><pre>'+esc(c.text||c.path+'（仅标签）')+'</pre></details>';
+}
+function updateCard(){
+ const card=$('#reviewCard');if(!card)return;
+ const n=pending.length;
+ card.innerHTML='<div class="row">'+icon('page')+'<b>'+home+'</b><span class="end muted">'+(n?n+' 处待审':esc(decision))+'</span></div>'+
+ (n?'<div class="summary row muted">'+(pending.some(d=>d.i===11)?'半轴面积　<s>1.7725</s>'+icon('right')+'<span class="ok">0.8862</span>':pending[0].i===21?'变量名 · areaa → area':'改写对称性说明')+'</div>'+action('jump','jump','在编辑器中审阅','soft'):'');
+}
+function thread(bottom=false){
+ const end=turns.length-offset,start=Math.max(0,end-4);
+ $('#paging').hidden=turns.length<=4;
+ $('#paging').innerHTML=action('older','left','较早')+(start+1)+'–'+end+action('newer','right','较新');
+ $('#messages').innerHTML=turns.slice(start,end).map((t,i)=>'<section class="turn"><div class="bubble">'+t.refs.map(receipt).join('')+esc(t.ask)+'</div><div class="sender row">'+icon('spark','accent')+'<span class="cut">'+esc(t.model)+'</span><span class="muted end">模拟</span></div><div class="answer" id="reply'+(start+i)+'">'+esc(t.reply)+'</div>'+(t.card?'<section id="reviewCard" class="card"></section>':'')+'</section>').join('');
+ updateCard();if(bottom)$('#thread').scrollTop=1e7;
+}
+click('#thread',e=>{
+ const k=e.target.closest('button')?.dataset.do;
+ if(k==='jump'&&pending.length)openSource(home,17+pending[0].i);
+ if(k==='older'||k==='newer'){offset=Math.max(0,Math.min(turns.length-1,offset+(k==='older'?4:-4)));thread()}
+});
+function stop(){
+ cancelAnimationFrame(stream);stream=0;$('#send').innerHTML=icon('up');$('#send').title='发送 · Enter';chips();
+}
+function send(){
+ if(stream){stop();turns.at(-1).reply+='（已停止）';thread();return}
+ const refs=attached(),why=invalid(refs);if(why){toast(why);return}
+ const copy=input.cloneNode(true);copy.querySelectorAll('.mention').forEach(el=>el.replaceWith('【'+el.textContent+'】'));
+ const ask=copy.textContent.trim();if(!ask){toast('请输入问题');return}
+ const target=refs.find(c=>c.diagnostic)||refs.find(c=>c===auto)||refs.find(c=>c.kind==='span');
+ const rev=revision,base=pending;
+ const item={ask,refs:refs.map(c=>({...c,implicit:c===auto&&!pins().includes(c)})),reply:'',model:profiles[backend][0]+' · '+modes[mode]+(profiles[backend][1]?' · '+levels[effort]:'')+(fast?' · Fast':'')};
+ const edits=mode===0&&target?.file===home&&/修复|润色|改|校对/.test(ask)?
+ (target.diagnostic?[{i:21,old:badLine,next:goodLine}]:defaults).filter(d=>source[d.i]===d.old&&(target.a<17+d.i||target.a===17+d.i&&!target.start)&&(target.b>17+d.i||target.b===17+d.i&&target.end>=d.old.length)):[];
+ const reply=mode===2?'建议先核对积分范围，再统一文字表述，最后检查数值与图中阴影面积是否一致。':target?.diagnostic?'函数名应为 area。去掉多写的 a，保留四位小数。':target?.file===home?'高斯核是偶函数。正半轴上的积分应为全轴积分的一半，取 a = 1 时约为 0.8862。':refs.length?'已引用 '+refs.length+' 项。可展开问题中的引用，查看本轮实际附带的内容。':'试试在编辑器选中一个公式，直接提问。也可以输入 @ 引用项目文件。';
+ const i=turns.push(item)-1;offset=0;input.replaceChildren();cursor=null;chips();thread(true);
+ $('#send').innerHTML=icon('stop');$('#send').title='停止生成';
+ const start=performance.now();
+ function frame(now){
+  const size=Math.min(reply.length,1+Math.floor((now-start)/15));
+  if(size>item.reply.length){item.reply=reply.slice(0,size);const el=$('#reply'+i);if(el)el.textContent=item.reply}
+  if(size<reply.length){stream=requestAnimationFrame(frame);return}
+  stop();
+  if(edits.length&&revision===rev&&pending===base){
+   pending=edits;turns.forEach(t=>t.card=false);item.card=true;render();thread(true);
+  }else if(!offset)$('#thread').scrollTop=1e7;
+ }
+ stream=requestAnimationFrame(frame);
+}
+click('#send',send);
+document.addEventListener('keydown',e=>{
+ if(e.isComposing)return;
+ if(e.key==='Escape'){
+  if(!menu.hidden)closeMenu();
+  else if(!$('#dialog').hidden)settings(false);
+  else if(!$('#selBar').hidden)$('#selBar').hidden=true;
+  else if(!pinned&&!$('#files').hidden){fileOpen=false;layout()}
+  else if(!docked){aiOpen=false;layout()}
+  return;
+ }
+ if(!$('#dialog').hidden)return;
+ if(e.ctrlKey||e.metaKey){
+  if(e.key.toLowerCase()==='l'){e.preventDefault();if(code.contains(document.activeElement))readSelection();pin()}
+  if(e.key.toLowerCase()==='z'&&!input.contains(e.target)&&!e.target.matches('input')){e.preventDefault();undo()}
+ }
+});
+function reset(){
+ stop();closeMenu();file=home;source=original.slice();entry.splice(0,entry.length,...initialEntry);pending=defaults.slice();decision='';revision=0;history=[];cursor=null;auto=null;dismissed='';
+ input.replaceChildren();$('#toast').hidden=true;$('#filter').value='';tool='files';fileOpen=null;pinned=docked=aiOpen=true;
+ workspace.dataset.layout='split';workspace.inert=false;$('#dialog').hidden=true;
+ categories.clear();categories.add('标题');backend=mode=0;effort=2;fast=false;
+ turns=[{ask:'请润色这段推导，顺便核对积分系数。',model:profiles[0][0],refs:[{...sample(),implicit:true}],reply:'积分只取正半轴，结果应为全轴的一半。我补上了系数 1/2，也改写了前一句，说明对称性和积分范围的关系。',card:true}];
+ offset=0;getSelection().removeAllRanges();layout();tree();thread();render();scale(100);controls();code.scrollTop=$('#paperWell').scrollTop=$('#thread').scrollTop=0;
+ if(stage.dataset.fit!=='wide'){
+  code.scrollTop=srcAt(24).getBoundingClientRect().top-code.getBoundingClientRect().top-3;
+  if(stage.dataset.fit==='tiny')$('#paperWell').scrollTop=$('#pText').getBoundingClientRect().top-$('#paperWell').getBoundingClientRect().top-6;
+ }
+}
+const initialEntry=entry.slice();
+click('#reset',reset);click('#restart',reset);reset();
+</script></body></html>

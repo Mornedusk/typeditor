@@ -123,6 +123,7 @@ catalog! {
     Figure => "图表",
     Equation => "公式",
     Label => "标签",
+    FootnoteMarker => "[注{number}]",
     InsertHeading => "插入一级标题",
     CachedPackages => "已缓存",
     PackageRegistry => "在线宏包",
@@ -308,6 +309,11 @@ pub trait Translator: Send + Sync {
             .replace("{total}", &total.to_string())
     }
 
+    fn fmt_footnote(&self, number: &str) -> String {
+        self.text(TextKey::FootnoteMarker)
+            .replace("{number}", number)
+    }
+
     fn fmt_compile_ms(&self, ms: f64) -> String {
         if !ms.is_finite() || ms < 0.0 {
             return self.text(TextKey::Unmeasured).into();
@@ -401,6 +407,14 @@ mod tests {
     }
 
     #[test]
+    fn footnote_marker_preserves_document_numbering() {
+        assert_eq!(I18nBundle::default().fmt_footnote("12"), "[注12]");
+        let bundle =
+            I18nBundle::from_json(Locale::EnUs, r#"{"FootnoteMarker":"[Note {number}]"}"#).unwrap();
+        assert_eq!(bundle.fmt_footnote("iv"), "[Note iv]");
+    }
+
+    #[test]
     fn outline_filters_distinguish_figures_and_tables() {
         let bundle = I18nBundle::default();
         for (key, expected) in [
@@ -457,6 +471,7 @@ mod tests {
             r#"{"Missing":"Hello"}"#,
             r#"{"Pages":"{total}"}"#,
             r#"{"Errors":"{number}"}"#,
+            r#"{"FootnoteMarker":"[Note]"}"#,
             r#"{"Save":" "}"#,
         ] {
             assert!(I18nBundle::from_json(Locale::EnUs, json).is_err());

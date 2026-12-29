@@ -6,8 +6,10 @@ use gpui::{
 };
 use gpui_component::{
     Sizable,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
+    popover::Popover,
     tooltip::Tooltip,
 };
 use smallvec::SmallVec;
@@ -16,6 +18,41 @@ use smallvec::SmallVec;
 enum Menu {
     More,
     Export,
+    Zoom,
+}
+
+fn zoom_presets(
+    tr: &dyn Translator,
+) -> impl Iterator<Item = (SharedString, PreviewCommand)> + use<> {
+    // The shared toolbar keys use abbreviated Chinese labels. Expand only
+    // their built-in wording here, preserving custom translations.
+    let label = |key: K, expanded: &'static str| {
+        let text = tr.text(key);
+        if text == key.zh_cn() {
+            SharedString::new_static(expanded)
+        } else {
+            SharedString::new(text)
+        }
+    };
+    [
+        (
+            format!("{} (100%)", label(K::ResetZoom, "实际大小")).into(),
+            PreviewCommand::Zoom(1.),
+        ),
+        (label(K::FitWidth, "适合页宽"), PreviewCommand::FitWidth),
+        (label(K::FitPage, "适合整页"), PreviewCommand::FitPage),
+    ]
+    .into_iter()
+    .chain(
+        [50, 75, 100, 125, 150, 200, 300, 400]
+            .into_iter()
+            .map(|percent| {
+                (
+                    format!("{percent}%").into(),
+                    PreviewCommand::Zoom(f64::from(percent) / 100.),
+                )
+            }),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +104,7 @@ pub(super) struct Captions {
     total: u32,
     percent: u32,
     pages: SharedString,
+    pill: SharedString,
     zoom: SharedString,
 }
 
@@ -76,6 +114,7 @@ impl Captions {
             self.current = current;
             self.total = total;
             self.pages = tr.fmt_pages(current, total).into();
+            self.pill = format!("p. {}", self.pages).into();
         }
         let percent = (zoom * 100.).round() as u32;
         if self.zoom.is_empty() || self.percent != percent {
@@ -250,7 +289,8 @@ impl PreviewCanvas {
             .h(px(25.))
             .min_w(px(22.))
             .px(px(5.))
-            .rounded(px(5.))
+            .rounded(px(6.))
+            .when(key == K::JumpToPage, |d| d.flex_none())
             .flex()
             .items_center()
             .justify_center()
@@ -297,6 +337,82 @@ impl PreviewCanvas {
         self.button(field.key(), Some(caption), cx)
     }
 
+    fn zoom_menu(&self, cx: &Context<Self>) -> Popover {
+        let ui = self.ui;
+        let open = self.bar.menu == Some(Menu::Zoom);
+        let label = SharedString::new(self.tr.text(K::Zoom));
+        Popover::new("preview-zoom-presets")
+            .trigger(
+                Button::new("preview-zoom-trigger")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .w(px(22.))
+                    .h(px(25.))
+                    .rounded(px(6.))
+                    .text_color(rgb(ui.text_primary))
+                    .label("▾")
+                    .aria_expanded(open)
+                    .accessibility_label(label.clone())
+                    .tooltip(label),
+            )
+            .open(open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if *open {
+                    this.bar.menu = Some(Menu::Zoom);
+                    this.bar.editing = None;
+                } else if this.bar.menu == Some(Menu::Zoom) {
+                    this.bar.menu = None;
+                }
+                cx.notify();
+            }))
+            .w(px(164.))
+            .rounded(px(8.))
+            .p(px(4.))
+            .bg(rgb(ui.bg_elevated))
+            .border_color(rgb(ui.border_subtle))
+            .text_color(rgb(ui.text_primary))
+            .text_size(px(12.))
+            .when(open, |menu| {
+                let rows = zoom_presets(self.tr.as_ref())
+                    .enumerate()
+                    .map(|(i, (label, cmd))| {
+                        let selected = i >= 3 && cmd == PreviewCommand::Zoom(self.nav.view.zoom);
+                        div()
+                            .id(("preview-zoom-option", i))
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .w_full()
+                            .h(px(25.))
+                            .px(px(8.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .when(i == 3, |d| d.mt(px(4.)))
+                            .when(selected, |d| {
+                                d.bg(rgb(ui.accent_selected)).text_color(rgb(ui.accent_fg))
+                            })
+                            .hover(move |s| s.bg(rgb(ui.border_subtle)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.bar.menu = None;
+                                this.command(cmd);
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }))
+                            .child(label)
+                    });
+                menu.child(
+                    div()
+                        .id("preview-zoom-list")
+                        .max_h((self.bounds.size.height - px(16.)).max(px(50.)))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+            })
+    }
+
     pub(super) fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let glyph = |key, caption: &'static str| {
             self.button(key, Some(SharedString::new_static(caption)), cx)
@@ -317,9 +433,9 @@ impl PreviewCanvas {
             .text_size(px(12.))
             .border_b_1()
             .border_color(rgb(self.ui.border_subtle))
-            .child(glyph(K::PreviousPage, "‹"))
+            .when(width >= 280., |d| d.child(glyph(K::PreviousPage, "‹")))
             .child(self.field(Field::Page, cx))
-            .child(glyph(K::NextPage, "›"))
+            .when(width >= 280., |d| d.child(glyph(K::NextPage, "›")))
             .child(
                 div()
                     .w(px(1.))
@@ -327,9 +443,10 @@ impl PreviewCanvas {
                     .h(px(14.))
                     .bg(rgb(self.ui.border_strong)),
             )
-            .child(glyph(K::ZoomOut, "−"))
+            .when(width >= 280., |d| d.child(glyph(K::ZoomOut, "−")))
             .child(self.field(Field::Zoom, cx))
-            .child(glyph(K::ZoomIn, "+"));
+            .child(self.zoom_menu(cx))
+            .when(width >= 280., |d| d.child(glyph(K::ZoomIn, "+")));
         if width >= 640. {
             bar = bar
                 .child(self.button(K::FitWidth, None, cx))
@@ -382,7 +499,6 @@ impl PreviewCanvas {
                 pages
             }
         };
-        let pill = self.nav.pill_alpha(now);
         if self.nav.scrubbing()
             && let Some(thumb) = self.nav.thumb()
         {
@@ -395,7 +511,8 @@ impl PreviewCanvas {
                     .child(hint(current))
                     .into_any_element(),
             );
-        } else if pill > 0. && total > 0 {
+        }
+        if total > 0 {
             items.push(
                 div()
                     .absolute()
@@ -407,14 +524,13 @@ impl PreviewCanvas {
                         div()
                             .id("preview-page-pill")
                             .occlude()
-                            .rounded_full()
-                            .opacity(pill)
+                            .rounded(px(8.))
                             .bg(rgb(ui.bg_elevated))
                             .shadow_md()
-                            .px(px(6.))
+                            .p(px(2.))
                             .child(self.button(
                                 K::JumpToPage,
-                                Some(self.captions.pages.clone()),
+                                Some(self.captions.pill.clone()),
                                 cx,
                             )),
                     )
@@ -492,20 +608,18 @@ impl PreviewCanvas {
                     .into_any_element(),
             );
         }
-        if let Some((key, _)) = self.notice {
+        let notice = self
+            .notice
+            .map(|(key, _)| key)
+            .or_else(|| self.images.low.then_some(K::LowResolution));
+        if let Some(key) = notice {
             items.push(
                 panel()
-                    .bottom(px(12.))
+                    .bottom(px(if total > 0 { 52. } else { 12. }))
                     .left(px(12.))
+                    .max_w(px((width - 24.).max(0.) as f32))
+                    .truncate()
                     .child(text(key))
-                    .into_any_element(),
-            );
-        } else if self.images.low {
-            items.push(
-                panel()
-                    .bottom(px(12.))
-                    .left(px(12.))
-                    .child(text(K::LowResolution))
                     .into_any_element(),
             );
         }
@@ -531,7 +645,7 @@ impl PreviewCanvas {
                 );
             }
         }
-        if let Some(menu) = self.bar.menu {
+        if let Some(menu @ (Menu::More | Menu::Export)) = self.bar.menu {
             let mut keys = SmallVec::<[K; 8]>::new();
             if menu == Menu::More {
                 if width < 640. {
@@ -562,5 +676,47 @@ impl PreviewCanvas {
             );
         }
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use typeditor_theme::contracts::Locale;
+
+    #[test]
+    fn zoom_menu_preserves_translations_and_dispatches_each_scale() {
+        let options = zoom_presets(&I18nBundle::default()).collect::<Vec<_>>();
+        assert_eq!(options.len(), 11);
+        assert_eq!(
+            options[0],
+            ("实际大小 (100%)".into(), PreviewCommand::Zoom(1.))
+        );
+        assert_eq!(options[1], ("适合页宽".into(), PreviewCommand::FitWidth));
+        assert_eq!(options[2], ("适合整页".into(), PreviewCommand::FitPage));
+        for (option, percent) in options[3..]
+            .iter()
+            .zip([50, 75, 100, 125, 150, 200, 300, 400])
+        {
+            assert_eq!(option.0.as_ref(), format!("{percent}%"));
+            assert_eq!(Some(option.1), Field::Zoom.parse(&percent.to_string(), 0));
+        }
+        let custom =
+            I18nBundle::with_overrides(Locale::EnUs, r#"{"ResetZoom":"Actual Size"}"#).unwrap();
+        let mut labels = zoom_presets(&custom).map(|(label, _)| label);
+        assert_eq!(labels.next().unwrap().as_ref(), "Actual Size (100%)");
+        assert_eq!(labels.next().unwrap().as_ref(), "Fit Width");
+        assert_eq!(labels.next().unwrap().as_ref(), "Fit Page");
+    }
+
+    #[test]
+    fn both_page_captions_follow_the_physical_page_even_at_fixed_zoom() {
+        let mut captions = Captions::default();
+        let tr = I18nBundle::default();
+        captions.update(1, 3000, 1., &tr);
+        captions.update(1428, 3000, 1., &tr);
+        assert_eq!(captions.pages.as_ref(), "1428 / 3000");
+        assert_eq!(captions.pill.as_ref(), "p. 1428 / 3000");
+        assert_eq!(captions.zoom.as_ref(), "100%");
     }
 }

@@ -67,6 +67,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["local-offset"] }
 tracing = "=0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ttf-parser = "=0.25.1"
 unicode-segmentation = "1"
 
 # Full dependency PDBs dominate Windows link time and disk use for GPUI + Typst.

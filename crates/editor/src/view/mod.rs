@@ -13,36 +13,38 @@
 //! [EditorView::set_format_on_save]. The shell can observe [EditorView::format_status]
 //! to display progress. For InsertText pass None to [EditorView::insert_text],
 //! or provide an explicit UTF-8 destination for imports.
-//! All text mutation, including shell insertions, goes through EditorState.
-//! The input handler owns marked text, candidate geometry and undo history.
 
+mod analysis;
+mod buffer;
 mod diagnostics;
 mod format;
-mod highlight;
 mod ide;
+mod input;
+mod math;
 mod paint;
+mod projection;
+mod semantic;
 mod syntax;
 #[cfg(test)]
 mod tests;
 mod text;
+mod vector;
 
 use crate::contracts::{EditorEvent, EditorSelection, SyntaxMode, SyntaxSpan};
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontFallbacks, FontFeatures,
-    SharedString, Subscription, Task, Window, prelude::*,
+    App, Context, EventEmitter, FocusHandle, Focusable, FontFallbacks, FontFeatures, SharedString,
+    Subscription, Task, Window, prelude::*,
 };
-use gpui_component::input::{EditorState, InputEditsEvent, InputEvent, Position, Rope, RopeExt};
+use gpui_component::input::{FoldRange, RopeExt};
 use std::{
-    cell::RefCell,
     ops::Range,
     path::PathBuf,
-    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 use typeditor_core::contracts::{
     AppIntent, BuildId, BuildPublication, CursorQuery, EditTxn, EditorPulseTarget, FileId, FileRev,
-    IdeService, SourceLocation,
+    IdeService, PreviewSnapshot, Rope, SourceLocation, WorldProvider,
 };
 use typeditor_theme::contracts::{
     I18nBundle, LayoutMetrics, SyntaxColorTokens, SyntaxRole, TextKey, ThemeProvider, Translator,
@@ -160,44 +162,100 @@ impl Typography {
     }
 }
 
-/// GPUI host for one document. Keep it alive across tab and layout switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MathConcealMode {
+    #[default]
+    All,
+    DisplayOnly,
+    Off,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConcealmentConfig {
+    pub math_mode: MathConcealMode,
+    pub refs_and_citations: bool,
+    pub footnotes: bool,
+    pub image_hover: bool,
+}
+impl Default for ConcealmentConfig {
+    fn default() -> Self {
+        Self {
+            math_mode: MathConcealMode::All,
+            refs_and_citations: true,
+            footnotes: true,
+            image_hover: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ConcealmentAtom {
+    source: Range<usize>,
+    visual: AtomVisual,
+}
+#[derive(Clone)]
+enum AtomVisual {
+    Math(Arc<vector::VectorMathDisplayList>),
+    RefOrCitation {
+        label: SharedString,
+        hover: SharedString,
+    },
+    Footnote {
+        label: SharedString,
+        hover: SharedString,
+    },
+}
+
+/// The single writer for an open document. All offsets are UTF-8 bytes
+/// until they cross the platform input boundary.
 pub struct EditorView {
-    input: Entity<EditorState>,
+    focus: FocusHandle,
     id: FileId,
     path: PathBuf,
     rev: FileRev,
     build: BuildId,
     committed: Rope,
     selection: EditorSelection,
+    history: buffer::History,
+    preedit: Option<buffer::Preedit>,
+    marked: Option<Range<usize>>,
+    composing: bool,
     palette: Palette,
     strings: Arc<dyn Translator>,
-    label: SharedString,
-    paint_cache: paint::PaintCache,
     font: Option<SharedString>,
     typography: Option<Typography>,
-    cache: Rc<RefCell<highlight::Cache>>,
-    long_lines: gpui_component::input::TextDecorationCollection,
+    soft_wrap: bool,
+    projection: projection::SourceProjection,
+    scale: f32,
+    spans: Vec<SyntaxSpan>,
+    pair: Option<[Range<usize>; 2]>,
+    folds: Vec<FoldRange>,
+    folded: Vec<Range<usize>>,
+    diagnostics: Arc<diagnostics::Index>,
+    diagnostics_serial: u64,
     parser: Option<syntax::Parser>,
     dirty: text::Unchanged,
-    diagnostics_serial: u64,
+    analysis: analysis::State,
     ide: ide::Queries,
     follow: Option<Task<()>>,
     cursor_serial: u64,
     format: format::Formatting,
-    motion: paint::Motion,
-    composing: bool,
+    pulse: Option<(usize, Instant)>,
+    last_pulse: Option<u64>,
+    reduced: bool,
+    dragging: bool,
+    goal_x: Option<gpui::Pixels>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<EditorEvent> for EditorView {}
 impl EventEmitter<CursorSettled> for EditorView {}
 impl EventEmitter<SaveReady> for EditorView {}
+
 impl Focusable for EditorView {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
-
 impl EditorView {
     pub fn new(
         doc: EditorDocument,
@@ -206,45 +264,27 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let palette = Palette::new(theme);
-        let cache = Rc::new(RefCell::new(highlight::Cache::new(palette)));
-        let input = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx)
-                .language("typst")
-                .line_number(true)
-                .folding(true)
-                .soft_wrap(true)
-                .match_brackets(false)
-                .context_menu(false)
-                .default_value(doc.text);
-            let shared = cache.clone();
-            state.set_highlighter_factory(
-                Rc::new(move |_| Some(Box::new(highlight::Adapter(shared.clone())))),
-                cx,
-            );
-            state.create_gutter_decorations_collection(Vec::new(), cx);
-            state
-                .create_line_decorations_collection(Rc::new(highlight::Adapter(cache.clone())), cx);
-            state
-        });
-        let long_lines = input.update(cx, |s, cx| s.create_decorations_collection(Vec::new(), cx));
+
+        let focus = cx.focus_handle();
         let subscriptions = vec![
-            cx.subscribe_in(
-                &input,
-                window,
-                |this, _, event: &InputEditsEvent, window, cx| this.commit(event, window, cx),
-            ),
-            cx.observe_in(&input, window, |this, _, window, cx| {
-                this.observe_input(window, cx)
+            cx.on_blur(&focus, window, |this, window, cx| {
+                this.dragging = false;
+                this.cancel_preedit(window, cx);
+                this.ide.dismiss();
+                this.follow = None;
+                cx.notify();
             }),
-            cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Blur) {
-                    this.ide.dismiss();
-                    this.follow = None;
-                    cx.notify();
-                }
+            cx.on_release_in(window, |this, window, cx| {
+                this.analysis.retire(window, cx);
+                this.ide.retire(window, cx);
+            }),
+            cx.on_release(|this, cx| {
+                let state = std::mem::take(&mut this.analysis);
+                state.cancel();
+                cx.background_spawn(async move { drop(state) }).detach();
             }),
         ];
-        let committed = input.read(cx).text().clone();
+        let committed = Rope::from(doc.text.as_ref());
         let selection = EditorSelection {
             file_id: doc.id,
             rev: doc.rev,
@@ -252,9 +292,9 @@ impl EditorView {
             head_utf8: 0,
             mode: SyntaxMode::Markup,
         };
-        let strings = I18nBundle::default();
+
         Self {
-            input,
+            focus,
             id: doc.id,
             path: doc.path,
             rev: doc.rev,
@@ -262,46 +302,53 @@ impl EditorView {
             committed,
             selection,
             palette,
-            label: strings.text(TextKey::Editor).to_owned().into(),
-            strings: Arc::new(strings),
-            paint_cache: Default::default(),
+            strings: Arc::new(I18nBundle::default()),
             font: None,
             typography: None,
-            cache,
-            long_lines,
+            soft_wrap: true,
             parser: Some(syntax::Parser::seeded(doc.source)),
             dirty: Default::default(),
+            analysis: Default::default(),
+            history: Default::default(),
+            preedit: None,
+            marked: None,
+            composing: false,
+            projection: Default::default(),
+            scale: window.scale_factor(),
+            spans: vec![],
+            pair: None,
+            folds: vec![],
+            folded: vec![],
+            diagnostics: Arc::default(),
             diagnostics_serial: 0,
             ide: Default::default(),
             follow: None,
             cursor_serial: 0,
             format: Default::default(),
-            motion: Default::default(),
-            composing: false,
+            pulse: None,
+            last_pulse: None,
+            reduced: false,
+            dragging: false,
+            goal_x: None,
             _subscriptions: subscriptions,
         }
     }
-
     pub fn set_theme(&mut self, theme: &dyn ThemeProvider, cx: &mut Context<Self>) {
         self.palette = Palette::new(theme);
-        self.cache.borrow_mut().palette = self.palette;
-        self.cache.borrow_mut().prepared = None;
-        self.paint_cache = Default::default();
-        self.refresh_long_lines(cx);
+        self.projection.invalidate();
+        self.analysis.reset(cx);
         cx.notify();
     }
-
     pub fn set_translator(&mut self, strings: Arc<dyn Translator>, cx: &mut Context<Self>) {
-        self.label = strings.text(TextKey::Editor).to_owned().into();
         self.strings = strings;
+        self.analysis.reset(cx);
         cx.notify();
     }
-
     pub fn set_font(&mut self, font: Option<SharedString>, cx: &mut Context<Self>) {
         self.font = font;
+        self.projection.invalidate();
         cx.notify();
     }
-
     /// Apply an ordered fallback chain separately from the primary family.
     /// An empty chain clears custom fallbacks. Width is in spaces (1–16).
     /// Tab stops and indentation change without rewriting the document.
@@ -322,22 +369,18 @@ impl EditorView {
         if self.typography.as_ref() == Some(&typography) {
             return;
         }
-        let mut tab = self.input.read(cx).indent_tab_size();
-        if tab.tab_size != typography.tab_width {
-            tab.tab_size = typography.tab_width;
-            self.input
-                .update(cx, |state, cx| state.set_tab_size(tab, cx));
-        }
+
         self.typography = Some(typography);
-        self.paint_cache = Default::default();
+        self.projection.invalidate();
         cx.notify();
     }
-
-    pub fn set_soft_wrap(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |s, cx| s.set_soft_wrap(enabled, window, cx));
+    pub fn set_soft_wrap(&mut self, enabled: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if enabled != self.soft_wrap {
+            self.soft_wrap = enabled;
+            self.projection.invalidate();
+            cx.notify();
+        }
     }
-
     pub fn set_ide(&mut self, service: Option<Arc<dyn IdeService>>, cx: &mut Context<Self>) {
         self.ide.dismiss();
         self.ide.service = service;
@@ -351,7 +394,7 @@ impl EditorView {
             self.build = build;
             self.ide.new_build();
             self.clear_diagnostics();
-            self.refresh_long_lines(cx);
+            self.analysis.reset(cx);
             cx.notify();
         }
     }
@@ -360,173 +403,130 @@ impl EditorView {
         self.rev
     }
     pub fn selection(&self) -> EditorSelection {
-        self.selection
+        if let Some(preedit) = &self.preedit {
+            let (anchor_utf8, head_utf8) = preedit.original;
+            EditorSelection {
+                anchor_utf8,
+                head_utf8,
+                ..self.selection
+            }
+        } else {
+            self.selection
+        }
     }
     /// Cheap immutable snapshot. Excludes uncommitted IME preedit.
     pub fn snapshot(&self) -> Rope {
         self.committed.clone()
     }
-    pub fn is_composing(&self, cx: &App) -> bool {
-        self.input.read(cx).is_composing()
-    }
 
+    pub fn is_composing(&self, _: &App) -> bool {
+        self.composing
+    }
+    fn text(&self) -> &Rope {
+        self.preedit.as_ref().map_or(&self.committed, |p| &p.text)
+    }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.focus_handle(cx).focus(window, cx);
+        self.focus.focus(window, cx);
     }
-
-    /// Replace the current selection, or insert at a validated byte range.
-    /// Returns false for stale/invalid ranges or an active composition.
-    pub fn insert_text(
+    pub fn set_reduce_motion(&mut self, reduced: bool) {
+        self.reduced = reduced;
+    }
+    pub fn jump_to(
         &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
+        loc: &SourceLocation,
+        pulse: &EditorPulseTarget,
+        _now_ms: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let state = self.input.read(cx);
-        let range = range.unwrap_or_else(|| state.selected_range());
-        if state.is_composing()
-            || range.start > range.end
-            || !text::valid(state.text(), range.start)
-            || !text::valid(state.text(), range.end)
+        if pulse.file_path != loc.path
+            || pulse.line_0based != loc.line
+            || self
+                .last_pulse
+                .is_some_and(|last| last > pulse.started_at_ms)
         {
             return false;
         }
-        self.input.update(cx, |s, cx| {
-            s.replace_ranges([(range, text)], window, cx);
-            s.focus(window, cx);
-        });
+        if loc.file_id != self.id || loc.path != self.path {
+            cx.emit(EditorEvent::Intent(AppIntent::OpenFile(loc.path.clone())));
+            return false;
+        }
+        if self.composing {
+            return false;
+        }
+        let Some(byte) = text::location(&self.committed, loc) else {
+            return false;
+        };
+        self.last_pulse = Some(pulse.started_at_ms);
+        self.focus(window, cx);
+        self.select(byte, byte, false, window, cx);
+        self.projection.reveal(byte, true);
+        self.pulse = Some((byte, Instant::now()));
+        cx.notify();
         true
     }
-
-    fn commit(&mut self, event: &InputEditsEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let hints = std::mem::take(&mut self.cache.borrow_mut().hints);
-        let Some(tx) = text::batch(self.id, self.rev, &self.committed, event.edits(), hints) else {
-            return;
+    pub fn set_folded(&mut self, line: usize, folded: bool, cx: &mut Context<Self>) -> bool {
+        if self.composing {
+            return false;
+        }
+        let Ok(idx) = self.folds.binary_search_by_key(&line, |f| f.start_line) else {
+            return false;
         };
-        self.dirty.merge(
-            tx.range_utf8.start,
-            self.committed.len() - tx.range_utf8.end,
-        );
-        self.rev = tx.new_rev;
-        self.committed = tx
-            .rope_snapshot
-            .clone()
-            .expect("local transactions always include a snapshot");
-        cx.emit(EditorEvent::Committed(tx));
-        self.clear_diagnostics();
-        self.long_lines.clear(cx);
-        self.motion.cancel();
-        self.ide.dismiss();
-        self.ide.lease = Default::default();
-        self.composing = false;
-        let user = !self.format.applying;
-        self.sync_selection(user, cx);
-        if user {
-            self.schedule_completion(false, window, cx);
+        let start = text::line_end(&self.committed, line);
+        let end = text::line_end(&self.committed, self.folds[idx].end_line.saturating_sub(1));
+        if start >= end {
+            return false;
         }
-        cx.notify();
-    }
-
-    fn observe_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = self.input.read(cx);
-        let composing = state.is_composing();
-        if composing && !self.composing {
-            self.long_lines.clear(cx);
-            self.ide.dismiss();
-            self.follow = None;
-            self.motion.cancel();
-        }
-        self.cache.borrow_mut().composing = composing;
-        if self.composing && !composing {
-            // A Change, when present, consumes the hints before this deferred
-            // check. A cancelled preedit needs its original caret direction.
-            let rev = self.rev;
-            let saved = self.selection;
-            cx.defer_in(window, move |this, window, cx| {
-                if this.rev == rev && !this.is_composing(cx) {
-                    let (a, h) = (saved.anchor_utf8, saved.head_utf8);
-                    // An empty preedit over a selection can leave the marked
-                    // replacement deleted in gpui-base without a commit.
-                    // Undo that composition through its own history, never
-                    // create a second writable text model.
-                    if a != h
-                        && this.input.read(cx).text().len() + a.abs_diff(h) == this.committed.len()
-                    {
-                        this.focus_handle(cx).dispatch_action(
-                            &gpui_component::input::Undo,
-                            window,
-                            cx,
-                        );
-                    }
-                    this.input.update(cx, |s, cx| {
-                        s.set_selected_range_with_direction(a.min(h)..a.max(h), a > h, cx)
-                    });
-                    this.cache.borrow_mut().hints = Default::default();
-                    this.sync_selection(false, cx);
-                }
-            });
-        } else if !composing && !self.format.applying {
-            self.sync_selection(true, cx);
-        }
-        self.composing = composing;
-        cx.notify();
-    }
-
-    fn sync_selection(&mut self, user: bool, cx: &mut Context<Self>) {
-        let state = self.input.read(cx);
-        if state.is_composing() {
-            return;
-        }
-        let (anchor, head) = text::endpoints(state);
-        let changed = (
-            self.selection.anchor_utf8,
-            self.selection.head_utf8,
-            self.selection.rev,
-        ) != (anchor, head, self.rev);
-        if changed || !user {
-            self.cache.borrow_mut().set_cursor(state.text(), head);
-            self.cursor_serial += 1;
-            self.ide.dismiss();
-            self.follow = None;
-            if user {
-                self.motion.cancel();
-                let serial = self.cursor_serial;
-                self.follow = Some(cx.spawn(async move |view, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(120))
-                        .await;
-                    let _ = view.update(cx, |this, cx| {
-                        if serial == this.cursor_serial
-                            && !this.is_composing(cx)
-                            && this.input.read(cx).cursor() == head
-                        {
-                            cx.emit(CursorSettled(this.query(serial, head)));
-                        }
-                    });
-                }));
+        self.folded.retain(|r| r.start != start);
+        if folded {
+            if intersects(&self.selection, &(start..end)) {
+                return false;
             }
+            self.folded.push(start..end);
+            self.folded.sort_unstable_by_key(|r| r.start);
         }
-        let mode = self
-            .cache
-            .borrow()
-            .analysis
-            .as_ref()
-            .filter(|a| a.request.rev == self.rev && a.request.cursor == head)
-            .map_or(self.selection.mode, |a| a.mode);
-        let selection = EditorSelection {
-            file_id: self.id,
-            rev: self.rev,
-            anchor_utf8: anchor,
-            head_utf8: head,
-            mode,
-        };
-        if self.selection != selection {
-            self.selection = selection;
-            cx.emit(EditorEvent::SelectionChanged(selection));
-        }
+        self.projection.invalidate();
+        self.analysis.reset(cx);
+        cx.notify();
+        true
     }
-
+    fn fold_state(&self, line: usize) -> Option<bool> {
+        self.folds
+            .binary_search_by_key(&line, |f| f.start_line)
+            .ok()?;
+        let start = text::line_end(&self.committed, line);
+        Some(
+            self.folded
+                .binary_search_by_key(&start, |f| f.start)
+                .is_ok(),
+        )
+    }
+    fn visible_folds(&self) -> impl Iterator<Item = Range<usize>> {
+        self.folded
+            .iter()
+            .filter(|r| !self.composing && !intersects(&self.selection, r))
+            .cloned()
+    }
+    fn visible_atoms(&self) -> impl Iterator<Item = &ConcealmentAtom> {
+        self.analysis.atoms.iter().filter(move |a| {
+            if intersects(&self.selection, &a.source) {
+                return false;
+            }
+            if let Some(pre) = &self.preedit
+                && a.source.end > pre.base_start()
+            {
+                return false;
+            }
+            let i = self
+                .diagnostics
+                .runs
+                .partition_point(|(r, _)| r.end <= a.source.start);
+            !self.diagnostics.runs[i..]
+                .iter()
+                .take_while(|(r, _)| r.start < a.source.end)
+                .any(|(_, s)| *s == typeditor_core::contracts::Severity::Error)
+        })
+    }
     fn query(&self, query_id: u64, byte_offset: usize) -> CursorQuery {
         CursorQuery {
             build_id: self.build,
@@ -536,57 +536,8 @@ impl EditorView {
             byte_offset,
         }
     }
-
-    // Called once after the component has requested the frame's visible runs.
-    // At most one parser job per editor. While it runs, only the latest Rope
-    // and the intersection of its unchanged edges need to be retained.
-    fn analyze(&mut self, cx: &mut Context<Self>) {
-        let mut cache = self.cache.borrow_mut();
-        if self.composing || self.parser.is_none() {
-            cache.requested.clear();
-            return;
-        }
-        let Some(request) = cache.request(self.rev, self.selection.head_utf8) else {
-            return;
-        };
-        let palette = self.palette;
-        let diagnostics = cache.diagnostics.clone();
-        drop(cache);
-        let mut parser = self.parser.take().unwrap();
-        let text = self.snapshot();
-        let dirty = std::mem::take(&mut self.dirty);
-        let id = self.id;
-        let work = cx.background_spawn(async move {
-            let (analysis, folds) = parser.analyze(id, text, request, dirty);
-            let prepared = highlight::Prepared::new(&analysis, palette, &diagnostics);
-            let folds = folds.map(|items| (items.clone(), items));
-            (parser, analysis, folds, prepared, diagnostics)
-        });
-        cx.spawn(async move |view, cx| {
-            let (parser, analysis, folds, prepared, diagnostics) = work.await;
-            let _ = view.update(cx, |this, cx| {
-                this.parser = Some(parser);
-                if analysis.request.rev == this.rev && !this.is_composing(cx) {
-                    let mut cache = this.cache.borrow_mut();
-                    let fresh = Arc::ptr_eq(&cache.diagnostics, &diagnostics)
-                        && palette.syntax == this.palette.syntax
-                        && palette.ui == this.palette.ui;
-                    cache.analysis = Some(analysis);
-                    cache.prepared = fresh.then_some(prepared);
-                    drop(cache);
-                    if fresh {
-                        this.refresh_long_lines(cx);
-                    }
-                    if let Some((saved, folds)) = folds {
-                        this.cache.borrow_mut().folds = saved;
-                        this.input
-                            .update(cx, |s, cx| s.apply_highlighter_fold_candidates(folds, cx));
-                    }
-                    this.sync_selection(true, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
+}
+fn intersects(s: &EditorSelection, r: &Range<usize>) -> bool {
+    let (a, h) = (s.anchor_utf8, s.head_utf8);
+    (r.start..=r.end).contains(&h) || a.min(h) < r.end && a.max(h) > r.start
 }

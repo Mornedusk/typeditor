@@ -11,7 +11,7 @@ use typst_library::{
     visualize::{Color, Gradient, Paint, RelativeTo},
 };
 
-const MAX_BYTES: usize = 2 << 20;
+pub(crate) const MAX_BYTES: usize = 32 << 20;
 const MAX_EDGE: u32 = 4096;
 
 /// Matches GPUI 0.3.0 including its floating point truncation. The input
@@ -88,9 +88,7 @@ fn output_limit(size: Size, thumbnail: bool) -> Option<(i16, TileRect)> {
     }
     let edge = if thumbnail { 160 } else { MAX_EDGE };
     let limit = (4. * (f64::from(edge) / long).log2()).floor() as i16;
-    // No region API in the locked renderer. A small page at high zoom
-    // still falls back to the last whole-page density below 2x at 1 DPI.
-    let start = if thumbnail { limit } else { limit.min(5) }.clamp(-504, 504);
+    let start = limit.clamp(-504, 504);
     for k in (-504..=start).rev() {
         let rect = dimensions(size, k)?;
         if rect.width.max(rect.height) <= edge && rect.byte_len().is_some_and(|n| n <= MAX_BYTES) {
@@ -166,7 +164,8 @@ type Check = Result<(), PreflightError>;
 
 pub(super) const SCRATCH_PER_WORKER: usize = 32 << 20;
 
-// Each of the two workers gets 32 MiB. Preflight the allocations the pinned
+// Each worker gets 32 MiB of scratch in addition to its cache-reserved
+// output (up to 32 MiB). Preflight the allocations the pinned
 // renderer exposes in its model before materializing a dark copy or entering
 // render(). Native decoder internals and global comemo still need RSS monitoring.
 struct Preflight<'a> {

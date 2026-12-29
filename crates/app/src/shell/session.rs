@@ -3,6 +3,44 @@ use crate::contracts::FrameStage;
 use std::collections::HashSet;
 
 impl Workbench {
+    pub(super) fn new_document(&mut self, w: &mut Window, cx: &mut Cx) {
+        let title = self.settings.label(settings::Label::NewDocument);
+        let root = self.project.as_ref().map(|p| p.root().to_owned());
+        let root_for_picker = root.clone();
+        work(
+            w,
+            cx,
+            move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title(title)
+                    .add_filter("Typst", &["typ"])
+                    .set_file_name("main.typ");
+                if let Some(dir) = root_for_picker {
+                    dialog = dialog.set_directory(dir)
+                }
+                let mut path = dialog.save_file()?;
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
+                {
+                    path.set_extension("typ");
+                }
+                Some(std::fs::File::create_new(&path).map(|_| path))
+            },
+            move |s, result, w, cx| match result {
+                Some(Ok(path))
+                    if root.as_ref().is_some_and(|dir| {
+                        path.starts_with(dir) && s.project.as_ref().is_some_and(|p| p.root() == dir)
+                    }) =>
+                {
+                    s.navigate(path, None, w, cx)
+                }
+                Some(Ok(path)) => s.open(path, w, cx),
+                Some(Err(e)) => s.notify_error(K::SaveFailed, e, cx),
+                None => {}
+            },
+        );
+    }
     pub(super) fn pick(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         let title = self.t(key);
         let english = self.tr.locale() == &Locale::EnUs;
@@ -12,7 +50,7 @@ impl Workbench {
             move || {
                 let dialog = rfd::FileDialog::new().set_title(title);
                 match key {
-                    K::OpenFile => dialog.add_filter("Typst", &["typ"]).pick_file().map(Ok),
+                    K::OpenFile => dialog.pick_file().map(Ok),
                     K::OpenFolder => dialog.pick_folder().map(Ok),
                     _ => dialog
                         .pick_folder()
@@ -27,32 +65,41 @@ impl Workbench {
         );
     }
     pub(super) fn open(&mut self, path: PathBuf, w: &mut Window, cx: &mut Cx) {
-        if self.tabs.iter().any(|t| t.dirty(cx)) || self.export.busy() {
-            self.notify_error(
-                if self.export.busy() {
-                    K::ExportWriting
-                } else {
-                    K::SaveChanges
-                },
-                name(&path),
-                cx,
-            );
-            return;
-        }
-        self.loading = true;
-        self.generation += 1;
-        let serial = self.generation;
+        self.nav_serial += 1;
+        let serial = self.nav_serial;
         work(
             w,
             cx,
             move || project::resolve(path),
             move |s, result, w, cx| {
-                if s.generation != serial {
+                if s.nav_serial != serial {
                     return;
                 }
-                s.loading = false;
                 match result {
                     Err(e) => s.notify_error(K::OpenFailed, e, cx),
+                    Ok(Start::Media(file)) => s.open_attachment(file, w, cx),
+                    Ok(Start::Project(config))
+                        if s.project.as_ref().is_some_and(|p| {
+                            config.root == p.root()
+                                && config
+                                    .main
+                                    .extension()
+                                    .is_some_and(|e| !e.eq_ignore_ascii_case("typ"))
+                        }) =>
+                    {
+                        s.navigate(config.main, None, w, cx)
+                    }
+                    Ok(_) if s.export.busy() || s.tabs.iter().any(|t| t.dirty(cx)) => {
+                        s.notify_error(
+                            if s.export.busy() {
+                                K::ExportWriting
+                            } else {
+                                K::SaveChanges
+                            },
+                            "",
+                            cx,
+                        );
+                    }
                     Ok(Start::Empty(dir)) => s.show(Modal::Create(dir), w, cx),
                     Ok(Start::Project(config)) => s.load(config, false, w, cx),
                 }
@@ -141,11 +188,15 @@ impl Workbench {
         self.drawer = Drawer::default();
         self.export = Export::default();
         if !retain {
+            self.history = title::History::default();
             self.tabs.clear();
+            self.clear_media(w, cx);
             self.active = None;
         }
         for t in &self.tabs {
             t.view.update(cx, |v, cx| {
+                v.set_preview_snapshot(None, cx);
+                v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
                 v.set_ide(Some(p.compiler.clone()), cx);
                 v.set_build(p.wanted, cx);
             })
@@ -195,6 +246,7 @@ impl Workbench {
         view.update(cx, |v, cx| {
             v.set_build(p.wanted, cx);
             v.set_ide(Some(p.compiler.clone()), cx);
+            v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
             self.style_editor(v, w, cx);
             if let Some(publication) = p.current() {
                 v.publish(publication, w, cx);
@@ -207,7 +259,9 @@ impl Workbench {
                 }
                 match event {
                     EditorEvent::Committed(edit) => s.commit(edit.clone(), w, cx),
-                    EditorEvent::SelectionChanged(sel) if Some(sel.file_id) == s.active => {
+                    EditorEvent::SelectionChanged(sel)
+                        if Some(TabId::Text(sel.file_id)) == s.active =>
+                    {
                         s.stop_follow(cx);
                         s.selection(cx);
                         cx.notify()
@@ -313,7 +367,7 @@ impl Workbench {
                         if s.project
                             .as_ref()
                             .is_some_and(|p| p.wanted == build && p.vfs.revision(id) == Some(rev))
-                            && s.active == Some(id)
+                            && s.active == Some(TabId::Text(id))
                         {
                             s.sidebar
                                 .update(cx, |side, cx| side.queue_source(build, source, path, cx))
@@ -412,6 +466,7 @@ impl Workbench {
         }
         for tab in &self.tabs {
             tab.view.update(cx, |v, cx| {
+                // EditorView::publish installs the compiler-issued preview lease.
                 v.publish(&next, w, cx);
             })
         }
@@ -570,15 +625,10 @@ impl Workbench {
         }
     }
     fn remove_tab(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
+        self.history.remove(TabId::Text(id));
         self.tabs.retain(|t| t.id != id);
-        if self.active == Some(id) {
-            self.active = None;
-            if let Some(tab) = self.tabs.last() {
-                self.activate(tab.id, w, cx)
-            } else {
-                self.selection(cx);
-                w.focus(&self.focus, cx)
-            }
+        if self.active == Some(TabId::Text(id)) {
+            self.select_remaining(w, cx);
         }
         cx.notify()
     }
@@ -596,6 +646,7 @@ impl Workbench {
             return false;
         }
         self.close_canvas(w, cx);
+        self.clear_media(w, cx);
         true
     }
 }

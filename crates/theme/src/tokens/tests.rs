@@ -2,7 +2,7 @@ use super::*;
 use crate::contracts::{I18nBundle, Locale, TextKey, Translator};
 
 const ROLES: [(SyntaxRole, Rgb, Rgb); 19] = [
-    (SyntaxRole::Text, 0xEDF1F5, 0x1A242E),
+    (SyntaxRole::Text, 0xF0F4F8, 0x141B24),
     (SyntaxRole::Heading, 0x91BCFF, 0x2459A8),
     (SyntaxRole::Strong, 0xF4C18B, 0x894909),
     (SyntaxRole::Emphasis, 0xE8AFD8, 0x903971),
@@ -17,8 +17,8 @@ const ROLES: [(SyntaxRole, Rgb, Rgb); 19] = [
     (SyntaxRole::Function, 0x8EC9FF, 0x185F9F),
     (SyntaxRole::String, 0xA7D99B, 0x356A32),
     (SyntaxRole::Comment, 0x99A7B6, 0x596775),
-    (SyntaxRole::Raw, 0xEDF1F5, 0x1A242E),
-    (SyntaxRole::Link, 0x5CD3DC, 0x006A75),
+    (SyntaxRole::Raw, 0xF0F4F8, 0x141B24),
+    (SyntaxRole::Link, 0x70CDD5, 0x006A75),
     (SyntaxRole::Punctuation, 0xC0CAD3, 0x455564),
     (SyntaxRole::Error, 0xFF8D91, 0xB6293D),
 ];
@@ -32,24 +32,24 @@ fn exact_semantic_palettes() {
     let d = dark.ui();
     let l = light.ui();
     for (actual, expected) in [
-        ((d.bg_window, l.bg_window), (0x191D23, 0xF5F7F9)),
-        ((d.bg_sidebar, l.bg_sidebar), (0x1E232B, 0xEFF2F5)),
-        ((d.bg_editor, l.bg_editor), (0x15191F, 0xFFFFFF)),
-        ((d.bg_canvas, l.bg_canvas), (0x252B33, 0xE6EBF0)),
+        ((d.bg_window, l.bg_window), (0x11141B, 0xF5F7F9)),
+        ((d.bg_sidebar, l.bg_sidebar), (0x1E2330, 0xEFF2F5)),
+        ((d.bg_editor, l.bg_editor), (0x161A23, 0xFFFFFF)),
+        ((d.bg_canvas, l.bg_canvas), (0x11141B, 0xE6EBF0)),
         ((d.bg_paper, l.bg_paper), (0xFFFFFF, 0xFFFFFF)),
-        ((d.bg_elevated, l.bg_elevated), (0x273039, 0xFFFFFF)),
-        ((d.border_subtle, l.border_subtle), (0x303741, 0xDDE2E8)),
-        ((d.border_strong, l.border_strong), (0x53606D, 0xA3AFBB)),
+        ((d.bg_elevated, l.bg_elevated), (0x262C3B, 0xFFFFFF)),
+        ((d.border_subtle, l.border_subtle), (0x333C4E, 0xDDE2E8)),
+        ((d.border_strong, l.border_strong), (0x5C6B85, 0xA3AFBB)),
         (
             (d.control_border(), l.control_border()),
             (0x72869A, 0x708091),
         ),
-        ((d.text_primary, l.text_primary), (0xEDF1F5, 0x1A242E)),
+        ((d.text_primary, l.text_primary), (0xF0F4F8, 0x141B24)),
         ((d.text_secondary, l.text_secondary), (0xC0CAD3, 0x455564)),
         ((d.text_muted, l.text_muted), (0x99A7B6, 0x596775)),
         ((d.accent_brand, l.accent_brand), (0x239DAD, 0x239DAD)),
-        ((d.accent_fg, l.accent_fg), (0x5CD3DC, 0x006A75)),
-        ((d.accent_selected, l.accent_selected), (0x20383E, 0xDDF2F4)),
+        ((d.accent_fg, l.accent_fg), (0x70CDD5, 0x006A75)),
+        ((d.accent_selected, l.accent_selected), (0x243743, 0xDDF2F4)),
         (
             (d.diagnostic_error, l.diagnostic_error),
             (0xFF8D91, 0xB6293D),
@@ -72,7 +72,7 @@ fn exact_semantic_palettes() {
 fn exact_markup_math_code_colors() {
     let dark = Theme::default();
     let light = Theme::new(ThemeMode::Light);
-    assert_eq!(dark.syntax().current_line, 0x202833);
+    assert_eq!(dark.syntax().current_line, 0x202735);
     assert_eq!(light.syntax().current_line, 0xF0F5FA);
     for (role, d, l) in ROLES {
         assert_eq!(dark.syntax().color(role), d, "dark {role:?}");
@@ -306,6 +306,7 @@ fn every_key_has_an_explicit_localized_translation() {
     }
     assert_eq!(zh.text(TextKey::UnpinSidebar), "取消固定");
     assert_eq!(en.text(TextKey::UnpinSidebar), "Unpin");
+    assert_eq!(en.fmt_footnote("12"), "[Note 12]");
     assert_eq!(en.fmt_compile_ms(18.), "Compiled in 18 ms");
 }
 

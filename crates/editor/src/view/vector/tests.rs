@@ -1,0 +1,166 @@
+use super::*;
+
+#[test]
+fn upload_admission_checks_bytes_and_elapsed_time() {
+    let mut budget = Uploads::default();
+    assert!(budget.admit(2 * 1024 * 1024));
+    assert!(!budget.admit(1));
+    budget.begin();
+    assert!(budget.admit(1));
+    budget.elapsed = Duration::from_micros(600);
+    assert!(!budget.admit(1));
+}
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use typeditor_core::{
+    contracts::{FrozenWorld, PagedDocument, ProjectConfig, WorldProvider},
+    vfs::Vfs,
+};
+use typst::{
+    layout::{GroupItem, Ratio},
+    visualize::{Color, Curve, DashPattern, FixedStroke},
+};
+
+pub(in crate::view) struct Project {
+    pub root: PathBuf,
+    pub vfs: Vfs,
+}
+
+impl Project {
+    pub fn new(src: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "typeditor-vector-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("unique project directory");
+        fs::write(root.join("main.typ"), src).expect("write project");
+        let vfs = Vfs::with_system_fonts(ProjectConfig::new(&root, "main.typ"), false)
+            .expect("embedded fonts");
+        Self { root, vfs }
+    }
+
+    pub fn compile(&self) -> (Arc<dyn FrozenWorld>, PagedDocument) {
+        let world = self.vfs.freeze(self.vfs.build_id()).expect("frozen VFS");
+        let doc = typst::compile::<PagedDocument>(world.upcast())
+            .output
+            .expect("real Typst document");
+        (world, doc)
+    }
+
+    pub fn png(&self) {
+        image::RgbaImage::from_pixel(512, 256, image::Rgba([10, 20, 30, 128]))
+            .save(self.root.join("test.png"))
+            .expect("save PNG");
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+const SETUP: &str = "#set page(width:auto,height:auto,margin:0pt)\n#set text(size:12pt)\n";
+const LEFT: &str = r##"#box(width: 1pt, height: 1pt, baseline: bottom, fill: rgb("#010203"))[]"##;
+const RIGHT: &str = r##"#box(width: 1pt, height: 1pt, baseline: bottom, fill: rgb("#030201"))[]"##;
+
+#[test]
+fn fraction_is_vector_with_separate_numerator_and_denominator_hits() {
+    let math = "$frac(a,b)$";
+    let project = Project::new(&[SETUP, LEFT, math, RIGHT].concat());
+    let (world, doc) = project.compile();
+    let start = SETUP.len() + LEFT.len();
+    let formula = start..start + math.len();
+    let frame = &doc.pages()[0].frame;
+    let list = convert(frame, world.upcast(), formula.clone(), false, 1.25).expect("valid probes");
+    assert_eq!(list.ops.len(), 3);
+    assert!(list.images().next().is_none());
+    assert!((f32::from(list.baseline.y) - 8.196 * 4. / 3.).abs() < 0.01);
+    assert_eq!(list.hits.len(), 2);
+    for (hit, expected) in list.hits.iter().zip([6..7, 8..9]) {
+        let left = hit.bounds.left_center() - list.baseline;
+        let right = hit.bounds.right_center() - list.baseline;
+        assert_eq!(list.hit(left.x.into(), left.y.into()), expected.start);
+        assert_eq!(list.hit(right.x.into(), right.y.into()), expected.end);
+    }
+    assert!(list.descent >= f32::from(list.hits[1].bounds.bottom() - list.baseline.y));
+    let mut missing = Frame::soft(frame.size());
+    for (p, item) in frame.items() {
+        if matches!(item, FrameItem::Group(_)) {
+            continue;
+        }
+        missing.push(*p, item.clone());
+    }
+    assert!(convert(&missing, world.upcast(), formula, false, 1.).is_none());
+}
+
+#[test]
+fn nested_transforms_and_rectangular_masks_constrain_actual_ink() {
+    let project = Project::new("$ x $");
+    let (world, _) = project.compile();
+    let mut shape = Frame::soft(Size::splat(Abs::pt(10.)));
+    let mut stroke = FixedStroke::from_pair(Color::BLUE, Abs::pt(0.5));
+    stroke.dash = Some(DashPattern {
+        array: vec![Abs::pt(1.), Abs::pt(2.)],
+        phase: Abs::zero(),
+    });
+    let mut rect = Geometry::Rect(shape.size()).filled(Color::RED);
+    rect.stroke = Some(stroke);
+    shape.push(Point::zero(), FrameItem::Shape(rect, Span::detached()));
+    let mut group = GroupItem::new(shape);
+    group.transform = Transform::scale(Ratio::new(2.), Ratio::new(2.));
+    group.clip = Some(Curve::rect(Size::splat(Abs::pt(5.))));
+    let make = |group| {
+        let mut frame = Frame::soft(Size::splat(Abs::pt(30.)));
+        frame.push(Point::splat(Abs::pt(2.)), FrameItem::Group(group));
+        frame.clip(Curve::rect(Size::splat(Abs::pt(9.))));
+        convert(&frame, world.upcast(), 0..5, true, 1.)
+    };
+    let list = make(group.clone()).expect("transformed rect with dash");
+    let op = &list.ops[0];
+    assert_eq!(op.ink.left(), px(2. * 4. / 3.));
+    assert_eq!(op.ink.right(), px(12.));
+    assert_eq!(op.ink, op.clip.expect("intersected masks"));
+    let Drawing::Path(path) = &op.drawing else {
+        panic!("shape must stay vector")
+    };
+    assert!(
+        path.build(point(px(20.), px(40.)), gpui::PathBuilder::fill())
+            .is_some()
+    );
+    group.clip = Some(Curve::ellipse(Size::splat(Abs::pt(5.))));
+    assert!(make(group.clone()).is_none());
+    group.clip = None;
+    group.transform = Transform::scale(Ratio::new(2.), Ratio::new(3.));
+    assert!(make(group).is_none());
+}
+
+#[test]
+fn image_leaf_uses_device_pixels_and_straight_alpha() {
+    let math = r#"$ #image("test.png",width:12pt) $"#;
+    let project = Project::new(&[SETUP, math].concat());
+    project.png();
+    let (world, doc) = project.compile();
+    let list = convert(
+        &doc.pages()[0].frame,
+        world.upcast(),
+        SETUP.len()..SETUP.len() + math.len(),
+        true,
+        2.,
+    )
+    .expect("raster leaf");
+    let image = list.images().next().expect("image");
+    let data = image.as_bytes(0).expect("first frame");
+    assert_eq!(data.len(), 32 * 16 * 4);
+    assert_eq!(&data[..4], &[30, 20, 10, 128]);
+    assert!(list.bytes() > data.len());
+    for i in 0..100 {
+        let byte = list.hit(list.advance * i as f32 / 100., 0.);
+        assert!((1..math.len()).contains(&byte) && math.is_char_boundary(byte));
+    }
+}

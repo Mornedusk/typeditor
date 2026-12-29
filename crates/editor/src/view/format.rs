@@ -209,31 +209,13 @@ impl EditorView {
                     FormatStatus::Idle
                 };
                 if let Ok(Some(change)) = result {
+                    let sel = this.selection;
+                    let endpoints = (change.map(sel.anchor_utf8), change.map(sel.head_utf8));
                     this.format.applying = true;
-                    this.input.update(cx, |s, cx| {
-                        let selections = s
-                            .selections()
-                            .into_iter()
-                            .map(|(r, rev)| (change.map(r.start)..change.map(r.end), rev))
-                            .collect();
-                        let h = s
-                            .line_height()
-                            .map(|h| f64::from(f32::from(h)))
-                            .unwrap_or(22.)
-                            .max(1.);
-                        let y = s.scroll_y_f64();
-                        let row = (-y / h).floor() as usize;
-                        let anchor =
-                            change.map(s.display_map().display_row_column_to_offset(row, 0));
-                        s.replace_ranges([(change.range, change.insert)], window, cx);
-                        s.set_selections(selections, cx);
-                        let target = s.display_map().offset_to_display_row(anchor, false);
-                        s.set_scroll_y_f64(y + (row as f64 - target as f64) * h, cx);
-                    });
-                    cx.defer_in(window, |this, _, _| this.format.applying = false);
+                    this.replace(change.range, &change.insert, Some(endpoints), window, cx);
+                    this.format.applying = false;
                 }
-                // InputEditsEvent is queued by replace_ranges and must cross
-                // the VFS boundary before the shell receives SaveReady.
+                // Preserve ordering between the transaction and the save event.
                 if save {
                     cx.defer_in(window, move |this, _, cx| {
                         if this.format.serial == serial {

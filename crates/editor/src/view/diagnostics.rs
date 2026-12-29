@@ -114,9 +114,7 @@ pub(super) fn color(ui: UiColorTokens, severity: Severity) -> gpui::Hsla {
 impl EditorView {
     pub(super) fn clear_diagnostics(&mut self) {
         self.diagnostics_serial += 1;
-        let mut cache = self.cache.borrow_mut();
-        cache.diagnostics = Arc::default();
-        cache.prepared = None;
+        self.diagnostics = Arc::default();
     }
 
     /// Accept diagnostics only for the current wanted build and exact file
@@ -135,6 +133,7 @@ impl EditorView {
                 .last_success
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.id == self.build);
+        self.set_preview_snapshot(publication.last_success.clone(), cx);
         if !available {
             self.ide.publication(false);
             cx.notify();
@@ -156,10 +155,7 @@ impl EditorView {
             let index = work.await;
             let _ = view.update(cx, |this, cx| {
                 if this.diagnostics_serial == serial {
-                    this.cache.borrow_mut().diagnostics = index;
-                    this.cache.borrow_mut().prepared = None;
-                    this.paint_cache.invalidate_overlay();
-                    this.refresh_long_lines(cx);
+                    this.diagnostics = index;
                     cx.notify();
                 }
             });

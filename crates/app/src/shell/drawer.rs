@@ -1,4 +1,5 @@
 use super::*;
+use settings::Label as L;
 use std::collections::HashSet;
 
 pub(super) const LOG_LIMIT: usize = 2000;
@@ -228,7 +229,7 @@ impl Workbench {
         let v = self.active()?.view.read(cx);
         navigation::coordinates(&v.snapshot(), v.selection().head_utf8)
     }
-    fn log_text(&self, sample: Sample) -> String {
+    fn log_text(tr: &I18nBundle, sample: Sample) -> String {
         let k = if sample.success {
             K::Compile
         } else {
@@ -236,16 +237,113 @@ impl Workbench {
         };
         let mut line = format!(
             "{} {}.{}    {}    {}",
-            self.t(K::BuildVersion),
+            tr.text(K::BuildVersion),
             sample.build.project_epoch,
             sample.build.r#gen,
-            self.t(k),
-            self.tr.fmt_compile_ms(sample.ms)
+            tr.text(k),
+            tr.fmt_compile_ms(sample.ms)
         );
         if let Some(ms) = sample.raster {
-            line.push_str(&format!("    {}  {ms:.1} ms", self.t(K::Preview)))
+            line.push_str(&format!("    {}  {ms:.1} ms", tr.text(K::Preview)))
         }
         line
+    }
+
+    fn share_log(&mut self, export: bool, w: &mut Window, cx: &mut Cx) {
+        let logs = self.drawer.logs.clone();
+        if logs.is_empty() {
+            return;
+        }
+        let tr = self.tr.clone();
+        let caption = self.settings.label(L::ExportLog);
+        work(
+            w,
+            cx,
+            move || -> std::io::Result<Option<String>> {
+                let mut text = String::new();
+                for sample in logs {
+                    text.push_str(&Self::log_text(&tr, sample));
+                    text.push('\n');
+                }
+                if !export {
+                    return Ok(Some(text));
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title(caption)
+                    .set_file_name("typeditor.log")
+                    .add_filter("LOG", &["log"])
+                    .save_file()
+                {
+                    if !path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                    {
+                        return Err(std::io::ErrorKind::InvalidInput.into());
+                    }
+                    std::fs::write(path, text)?;
+                }
+                Ok(None)
+            },
+            |s, result, _, cx| match result {
+                Ok(Some(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Ok(None) => {}
+                Err(err) => s.notify_error(K::SaveFailed, err, cx),
+            },
+        );
+    }
+
+    fn prepare_fix(&mut self, index: Option<usize>, w: &mut Window, cx: &mut Cx) {
+        let mut text = Self::fix_context(
+            &self.tr,
+            &self.drawer,
+            index,
+            self.settings.label(L::FixPrompt),
+        );
+        self.assistant_open = true;
+        self.draft.update(cx, |draft, cx| {
+            let current = draft.value().to_string();
+            if !current.trim().is_empty() {
+                text = format!("{current}\n\n{text}")
+            }
+            draft.set_value(text, w, cx);
+            draft.focus(w, cx)
+        });
+        cx.notify()
+    }
+
+    fn fix_context(tr: &I18nBundle, d: &Drawer, index: Option<usize>, mut text: String) -> String {
+        let diagnostics = match index {
+            Some(i) => d
+                .problems
+                .items
+                .get(i)
+                .map_or(&[][..], std::slice::from_ref),
+            None => &d.problems.items,
+        };
+        for item in diagnostics
+            .iter()
+            .filter(|item| item.severity == Severity::Error)
+            .take(5)
+        {
+            text.push('\n');
+            if let Some(path) = &item.file_path {
+                text.push_str(&path.display().to_string());
+                if let Some(line) = item.line {
+                    text.push_str(&format!(":{}", line + 1))
+                }
+                text.push_str("  ");
+            }
+            text.extend(item.message.chars().take(1200));
+            for hint in item.hints.iter().take(2) {
+                text.push_str("\n  ");
+                text.extend(hint.message.chars().take(400));
+            }
+        }
+        for sample in d.logs.iter().rev().take(5).rev() {
+            text.push('\n');
+            text.push_str(&Self::log_text(tr, *sample));
+        }
+        text
     }
     fn drawer_rows(
         &mut self,
@@ -273,7 +371,7 @@ impl Workbench {
                         d.timing.get(i)?
                     };
                     return Some(
-                        base.child(self.log_text(sample))
+                        base.child(Self::log_text(&self.tr, sample))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 let d = &mut s.drawer;
                                 if let Some(index) =
@@ -357,7 +455,33 @@ impl Workbench {
                 let build = d.build;
                 Some(
                     base.text_color(rgb(color))
-                        .child(div().truncate().child(message.clone()))
+                        .child(div().flex_1().truncate().child(message.clone()))
+                        .when(
+                            matches!(visible, ProblemRow::Item(_))
+                                && item.severity == Severity::Error,
+                            |row| {
+                                row.child(
+                                    self.action(
+                                        ("fix-diagnostic", idx),
+                                        self.settings.label(L::AskFix),
+                                        false,
+                                        cx,
+                                        move |s, w, cx| {
+                                            if s.drawer.build == build {
+                                                s.prepare_fix(Some(idx), w, cx)
+                                            }
+                                        },
+                                    )
+                                    .h(px(22.))
+                                    .gap_1()
+                                    .child(chrome::icon(
+                                        "assistant",
+                                        14.,
+                                        ui.accent_fg,
+                                    )),
+                                )
+                            },
+                        )
                         .tooltip(move |w, cx| Tooltip::new(message.clone()).build(w, cx))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             if let Some((path, byte)) = &location {
@@ -417,6 +541,35 @@ impl Workbench {
             }
         }
         if d.tab == K::DrawerBuildLog {
+            let mut actions = row()
+                .id("log-actions")
+                .min_w_0()
+                .gap_1()
+                .overflow_x_scroll();
+            for (key, glyph) in [
+                (L::ExportLog, "export"),
+                (L::CopyLog, "copy"),
+                (L::AskFix, "assistant"),
+            ] {
+                actions = actions.child(
+                    self.action(
+                        ("log", key as usize),
+                        self.settings.label(key),
+                        false,
+                        cx,
+                        move |s, w, cx| {
+                            if key == L::AskFix {
+                                s.prepare_fix(None, w, cx)
+                            } else {
+                                s.share_log(key == L::ExportLog, w, cx)
+                            }
+                        },
+                    )
+                    .gap_1()
+                    .child(chrome::icon(glyph, 15., self.ui().text_secondary)),
+                );
+            }
+            head = head.child(actions);
             head =
                 head.child(
                     self.action("clear-log", self.t(K::ClearLog), false, cx, |s, _, cx| {
@@ -708,5 +861,45 @@ impl Workbench {
                     }),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Drawer, Problems, Sample, Workbench};
+    use typeditor_core::contracts::{BuildId, DiagnosticItem, Severity};
+    use typeditor_theme::contracts::{I18nBundle, TextKey, Translator};
+
+    #[test]
+    fn fix_context_includes_selected_diagnostic_and_latest_five_log_lines() {
+        let tr = I18nBundle::default();
+        let mut drawer = Drawer::default();
+        let errors = ["first", "second"]
+            .into_iter()
+            .map(|msg| DiagnosticItem {
+                file_path: Some("章.typ".into()),
+                severity: Severity::Error,
+                line: Some(6),
+                col: Some(9),
+                byte_range: None,
+                message: msg.into(),
+                hints: vec![],
+            })
+            .collect();
+        drawer.apply(BuildId::new(1, 6), Problems::new(errors));
+        for generation in 1..=6 {
+            drawer.logs.push_back(Sample {
+                build: BuildId::new(1, generation),
+                ms: 25.,
+                success: false,
+                raster: None,
+            });
+        }
+        let draft = Workbench::fix_context(&tr, &drawer, Some(1), "修复".into());
+        assert!(draft.contains("章.typ:7  second"));
+        assert!(!draft.contains("first"));
+        assert_eq!(draft.matches(tr.text(TextKey::CompileFailed)).count(), 5);
+        assert!(draft.contains("1.6"));
+        assert!(!draft.contains("1.1"));
     }
 }

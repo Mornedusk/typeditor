@@ -80,8 +80,7 @@ fn scrub_freezes_geometry_and_requests_only_landing() {
     nav.release();
     assert_eq!(nav.target, Some(3000));
     assert_eq!(nav.velocity, 0.);
-    assert_eq!(nav.pill_alpha(980), 1.);
-    assert_eq!(nav.pill_alpha(1130), 0.);
+    assert_eq!(nav.next_wake(81), None);
 }
 
 #[test]
@@ -282,14 +281,13 @@ fn static_holds_request_one_deadline_instead_of_continuous_frames() {
     let mut nav = nav(3);
     nav.scroll(0., 50., 10);
     assert!(!nav.tick(11));
-    assert_eq!(nav.next_wake(11), Some(911));
+    assert_eq!(nav.next_wake(11), Some(110));
     nav.zoom(2., 400., 300., 12);
     assert!(!nav.tick(13));
     assert_eq!(nav.next_wake(13), Some(92));
-    assert_eq!(nav.next_wake(92), Some(911));
-    assert!(nav.tick(911));
-    assert!(!nav.tick(1060));
-    assert_eq!(nav.next_wake(1060), None);
+    assert_eq!(nav.next_wake(92), Some(110));
+    assert!(!nav.tick(110));
+    assert_eq!(nav.next_wake(110), None);
     nav.reduced = true;
     nav.show_beacon(mark(2), 1100);
     assert!(nav.begin_beacon(1120));
@@ -344,6 +342,15 @@ fn toolbar_rejects_zero_overflow_non_digits_and_out_of_range() {
         Some(PreviewCommand::Zoom(1.75))
     );
     assert_eq!(Field::Zoom.parse("6401", 3000), None);
+    assert_eq!(Field::Zoom.parse("0", 3000), None);
+    assert_eq!(
+        Field::Zoom.parse("1", 3000),
+        Some(PreviewCommand::Zoom(0.01))
+    );
+    assert_eq!(
+        Field::Zoom.parse("6400", 3000),
+        Some(PreviewCommand::Zoom(64.))
+    );
 }
 
 #[test]
@@ -403,34 +410,100 @@ fn upload_budget_is_byte_exact_and_resets_per_draw() {
 }
 
 fn snapshot() -> Arc<PreviewSnapshot> {
-    let page = Page {
-        frame: Frame::hard(Size::new(Abs::pt(40.), Abs::pt(20.))),
+    sized_snapshot(&[(40., 20.)])
+}
+
+fn sized_snapshot(sizes: &[(f64, f64)]) -> Arc<PreviewSnapshot> {
+    let pages = sizes.iter().map(|&(width, height)| Page {
+        frame: Frame::hard(Size::new(Abs::pt(width), Abs::pt(height))),
         bleed: Default::default(),
         fill: Smart::Custom(Some(Color::from_u8(25, 100, 225, 255).into())),
         numbering: None,
         supplement: Content::empty(),
         number: 1,
-    };
+    });
     Arc::new(PreviewSnapshot {
         id: BuildId::new(4, 1),
         pages: Arc::new(
-            PageIndex::new([PageMeta {
-                width_pt: 40.,
-                height_pt: 20.,
-                structural_hash: 1,
-            }])
+            PageIndex::new(
+                sizes
+                    .iter()
+                    .map(|&(width_pt, height_pt)| PageMeta {
+                        width_pt,
+                        height_pt,
+                        structural_hash: 1,
+                    })
+                    .collect::<Vec<_>>(),
+            )
             .unwrap(),
         ),
-        doc: Arc::new(PagedDocument::new(
-            [page].into_iter().collect(),
-            Default::default(),
-        )),
+        doc: Arc::new(PagedDocument::new(pages.collect(), Default::default())),
         source_map: Arc::default(),
         outline: Arc::default(),
         diagnostics: Arc::default(),
         compile_ms: 0.,
         is_incremental: false,
     })
+}
+
+#[test]
+fn hidpi_pages_promote_and_charge_one_per_frame_without_starvation() {
+    // At bucket 4, 768 x 1216 pt becomes 1536 x 2432 px (14.25 MiB).
+    let s = sized_snapshot(&[(768., 1216.), (769., 1216.)]);
+    let layout = LayoutIndex::new(s.pages.clone());
+    let view = Viewport {
+        zoom: 0.75,
+        width: 900.,
+        height: 1600.,
+        ..Default::default()
+    };
+    let bucket = crate::layout::dpi_bucket(view.zoom, 2.);
+    let epoch = ViewEpoch(1);
+    let mut engine = RenderEngine::try_default().unwrap();
+    engine.publish(Some(s.clone()));
+    engine.demand(
+        RenderDemand {
+            build_id: s.id,
+            view_epoch: epoch,
+            visible: layout.visible_pages(view, bucket),
+            target_page: Some(1),
+            bucket,
+            velocity: 0.,
+            paper: PaperColorMode::Standard,
+        },
+        &[],
+    );
+    let start = Instant::now();
+    while engine.stats().ready_items < 2 {
+        engine.pump();
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut images = Images::default();
+    images.begin();
+    images.promote(&mut engine, s.id, epoch);
+    assert_eq!(engine.stats().ready_items, 1);
+    let first = engine.lookup(1, bucket, false).unwrap();
+    assert!(!first.low_resolution);
+
+    // Prefetch completes on the next frame. Both cold pages become visible together.
+    images.begin();
+    images.promote(&mut engine, s.id, epoch);
+    assert_eq!(engine.stats().ready_items, 0);
+    let second = engine.lookup(2, bucket, false).unwrap();
+    assert!(!second.low_resolution);
+    assert!(images.charge(first.key));
+    assert_eq!(images.uploaded, 1536 * 2432 * 4);
+    assert!(!images.deferred);
+    assert!(!images.charge(second.key));
+    assert!(images.deferred);
+    assert_eq!(images.uploaded, 1536 * 2432 * 4);
+
+    images.begin();
+    assert!(images.charge(second.key));
+    assert_eq!(images.uploaded, 1538 * 2432 * 4);
+    assert!(!images.deferred);
+    assert!(engine.stats().used() <= 256 << 20);
 }
 
 #[test]
@@ -596,5 +669,5 @@ fn reduced_motion_jumps_immediately_and_velocity_settles_without_changing_epoch(
     nav.tick(125);
     assert_eq!(nav.epoch, epoch);
     assert_eq!(nav.velocity, 0.);
-    assert_eq!(nav.pill_alpha(921), 0.);
+    assert_eq!(nav.next_wake(125), None);
 }

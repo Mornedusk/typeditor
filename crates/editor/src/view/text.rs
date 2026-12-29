@@ -1,7 +1,6 @@
 //! UTF-8 is authoritative. Reject interior offsets instead of rounding an
 //! invalid replacement outwards (especially important at a surrogate pair).
 use super::*;
-use gpui_component::input::InputEdit;
 
 /// Convert an absolute platform offset, rejecting a split surrogate pair.
 pub fn utf16_to_byte(text: &Rope, units: usize) -> Option<usize> {
@@ -21,6 +20,16 @@ pub(super) fn valid(text: &Rope, offset: usize) -> bool {
     offset <= text.len() && text.is_char_boundary(offset)
 }
 
+/// RopeExt splits on LF. Treat a preceding CR as part of the same break.
+pub(super) fn line_end(text: &Rope, line: usize) -> usize {
+    let end = text.line_end_offset(line);
+    if end > 0 && end < text.len() && text.byte(end - 1) == b'\r' {
+        end - 1
+    } else {
+        end
+    }
+}
+
 pub(super) fn location(text: &Rope, loc: &SourceLocation) -> Option<usize> {
     if loc.line >= text.lines_len() {
         return None;
@@ -33,15 +42,6 @@ pub(super) fn location(text: &Rope, loc: &SourceLocation) -> Option<usize> {
     (pos == loc.byte_offset).then_some(pos)
 }
 
-pub(super) fn endpoints(state: &EditorState) -> (usize, usize) {
-    let sel = state.selected_range();
-    if state.is_selection_reversed() {
-        (sel.end, sel.start)
-    } else {
-        (sel.start, sel.end)
-    }
-}
-
 /// Every change preserves a prefix and a suffix. The intersection of those
 /// unchanged regions covers arbitrary successive replacements, even if an IME
 /// moves its marked range. Only offsets are kept, never another writable Rope.
@@ -51,13 +51,6 @@ pub(super) struct Unchanged(Option<(usize, usize)>);
 impl Unchanged {
     pub fn is_dirty(self) -> bool {
         self.0.is_some()
-    }
-
-    pub fn include(&mut self, edit: InputEdit, after: &Rope) {
-        if edit.start_byte == edit.old_end_byte && edit.start_byte == edit.new_end_byte {
-            return;
-        }
-        self.merge(edit.start_byte, after.len() - edit.new_end_byte);
     }
 
     pub fn merge(&mut self, prefix: usize, suffix: usize) {
@@ -76,76 +69,10 @@ impl Unchanged {
     }
 }
 
-/// Collapse one component change (including batched undo of IME edits)
-/// before exposing its final state. No intermediate marked text escapes.
-pub(super) fn batch(
-    id: FileId,
-    rev: FileRev,
-    before: &Rope,
-    edits: &[(InputEdit, Rope)],
-    hints: Unchanged,
-) -> Option<EditTxn> {
-    let (edit, after) = edits.last()?;
-    if edits.len() == 1 {
-        return transaction(id, rev, before, after, *edit, hints);
-    }
-    let mut edges = Unchanged::default();
-    for (edit, snapshot) in edits {
-        edges.include(*edit, snapshot);
-    }
-    let (old, new) = edges.ranges(before.len(), after.len());
-    replace(id, rev, before, after, old, new)
-}
-
-pub(super) fn transaction(
-    id: FileId,
-    base_rev: FileRev,
-    before: &Rope,
-    after: &Rope,
-    edit: InputEdit,
-    hints: Unchanged,
-) -> Option<EditTxn> {
-    // gpui-base emits one synthetic full replacement on composition commit.
-    // Its highlighter, in contrast, sees each exact preedit replacement.
-    let (old, new) = if edit.start_byte == 0
-        && edit.old_end_byte == before.len()
-        && edit.new_end_byte == after.len()
-    {
-        hints.ranges(before.len(), after.len())
-    } else {
-        (
-            edit.start_byte..edit.old_end_byte,
-            edit.start_byte..edit.new_end_byte,
-        )
-    };
-    replace(id, base_rev, before, after, old, new)
-}
-
-fn replace(
-    id: FileId,
-    base_rev: FileRev,
-    before: &Rope,
-    after: &Rope,
-    old: Range<usize>,
-    new: Range<usize>,
-) -> Option<EditTxn> {
-    if before.slice(old.clone()) == after.slice(new.clone()) {
-        return None;
-    }
-    Some(EditTxn {
-        id,
-        base_rev,
-        new_rev: FileRev(base_rev.0.checked_add(1).expect("exhausted file revisions")),
-        range_utf8: old,
-        inserted: after.slice(new).to_string().into(),
-        rope_snapshot: Some(after.clone()),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_component::input::Point;
+
     #[test]
     fn cjk_and_surrogates() {
         let text = Rope::from("中文🙂a\u{301}\r\n甲");
@@ -183,55 +110,5 @@ mod tests {
         assert_eq!(location(&text, &loc), None);
         loc.col = 3;
         assert_eq!(location(&text, &loc), None);
-    }
-
-    fn input(start: usize, old: usize, new: usize) -> InputEdit {
-        let p = Point::new(0, start);
-        InputEdit {
-            start_byte: start,
-            old_end_byte: old,
-            new_end_byte: new,
-            start_position: p,
-            old_end_position: Point::new(0, old),
-            new_end_position: Point::new(0, new),
-        }
-    }
-
-    #[test]
-    fn ime_marked_changes_are_one_local_transaction() {
-        let mut hints = Unchanged::default();
-        let old = Rope::from("甲🙂乙");
-        let after = Rope::from("甲中乙");
-        hints.include(input(3, 7, 4), &Rope::from("甲z乙"));
-        hints.include(input(3, 4, 6), &Rope::from("甲zho乙"));
-        hints.include(input(3, 6, 6), &after);
-        let id = Source::detached("").id();
-        let tx = transaction(id, FileRev(6), &old, &after, input(0, 10, 9), hints).unwrap();
-        assert_eq!(tx.range_utf8, 3..7);
-        assert_eq!(&*tx.inserted, "中");
-        assert_eq!(tx.new_rev, FileRev(7));
-        assert!(tx.validate(FileRev(6), "甲🙂乙").is_ok());
-        assert_eq!(tx.rope_snapshot.unwrap(), after);
-        assert!(transaction(id, FileRev(6), &old, &old, input(0, 10, 10), hints).is_none());
-    }
-
-    #[test]
-    fn undo_never_publishes_intermediate_preedit() {
-        let id = Source::detached("").id();
-        let tx = batch(
-            id,
-            FileRev(7),
-            &Rope::from("甲中乙"),
-            &[
-                (input(3, 6, 6), Rope::from("甲zho乙")),
-                (input(3, 6, 4), Rope::from("甲z乙")),
-                (input(3, 4, 7), Rope::from("甲🙂乙")),
-            ],
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(tx.range_utf8, 3..6);
-        assert_eq!(&*tx.inserted, "🙂");
-        assert_eq!(tx.new_rev, FileRev(8));
     }
 }

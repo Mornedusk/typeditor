@@ -368,6 +368,13 @@ fn name(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+/// Horizontal layout for panes. Leave cross-axis alignment at stretch so
+/// children can resolve percentage heights against the allocated workspace.
+pub(super) fn hbox() -> Div {
+    div().flex().flex_row().min_h_0().min_w_0()
+}
+
+/// A single line of vertically centered controls, labels or toolbar items.
 fn row() -> Div {
     div().flex().flex_row().items_center()
 }

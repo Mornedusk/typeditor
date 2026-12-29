@@ -654,6 +654,7 @@ impl Render for Sidebar {
         }
         let mut content = div()
             .id("sidebar-island")
+            .debug_selector(|| "sidebar-island".into())
             .occlude()
             .flex()
             .flex_col()
@@ -736,14 +737,16 @@ impl Render for Sidebar {
                     cx.processor(Self::visible_rows),
                 )
                 .track_scroll(&self.scroll[tab as usize])
+                .debug_selector(|| "sidebar-list".into())
                 .flex_1()
                 .min_h_0()
-                .w_full(),
+                .size_full(),
             );
         }
         let mut slot = div()
             .relative()
             .flex_shrink_0()
+            .min_h_0()
             .h_full()
             .w(px(placement.width))
             .p(px(ISLAND_MARGIN));

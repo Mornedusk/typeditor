@@ -121,6 +121,7 @@ impl Workbench {
     pub(super) fn assistant(&self, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let panel = col()
+            .debug_selector(|| "assistant-panel".into())
             .size_full()
             .occlude()
             .rounded(px(POPOVER_RADIUS))

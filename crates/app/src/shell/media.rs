@@ -376,11 +376,12 @@ impl Workbench {
             let factor = zoom.factor(dims, Size::default(), device_scale);
             let width = px(dims.width.0 as f32 * factor);
             let height = px(dims.height.0 as f32 * factor);
-            row()
+            col()
                 .w(width)
                 .h(height)
                 .min_w_full()
                 .min_h_full()
+                .items_center()
                 .justify_center()
                 .child(picture.w(width).h(height))
         };

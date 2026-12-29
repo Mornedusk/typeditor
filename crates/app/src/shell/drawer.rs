@@ -584,6 +584,7 @@ impl Workbench {
                 .as_ref()
                 .is_none_or(|p| Some(p.wanted) != d.build);
         col()
+            .debug_selector(|| "bottom-drawer".into())
             .w_full()
             .h(px(height))
             .flex_shrink_0()

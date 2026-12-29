@@ -808,7 +808,12 @@ impl Workbench {
                             .child(self.button(K::Close, "×", false, cx)),
                     )
                     .child(if matches!(modal, Modal::Settings) {
-                        col().flex_1().child(body).into_any_element()
+                        col()
+                            .flex_1()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(body)
+                            .into_any_element()
                     } else {
                         div()
                             .id("dialog-scroll")

@@ -47,7 +47,7 @@ impl AppSettings {
 }
 
 fn choices() -> Div {
-    row().flex_wrap().gap(px(4.)).min_w_0()
+    hbox().flex_wrap().gap(px(4.))
 }
 fn field(title: String, controls: Div, narrow: bool) -> Div {
     let label = div()
@@ -72,8 +72,8 @@ impl Workbench {
         let ui = self.ui();
         let width = f32::from(w.viewport_size().width);
         let narrow = width < 818.;
-        let height = (f32::from(w.viewport_size().height) - 148.).clamp(220., 540.);
         let nav = col()
+            .debug_selector(|| "settings-nav".into())
             .flex_shrink_0()
             .w(px(if width < 650. { 136. } else { 178. }))
             .h_full()
@@ -117,13 +117,14 @@ impl Workbench {
             Category::Preview => self.preview_panel(narrow, cx),
             Category::Shortcuts => self.shortcuts_panel(),
         };
-        row()
-            .h(px(height))
+        hbox()
+            .debug_selector(|| "settings-columns".into())
+            .size_full()
             .gap(px(16.))
-            .items_start()
             .child(nav)
             .child(
                 col()
+                    .debug_selector(|| "settings-content".into())
                     .flex_1()
                     .h_full()
                     .gap_3()

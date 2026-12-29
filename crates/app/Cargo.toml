@@ -47,3 +47,6 @@ crossbeam-channel.workspace = true
 arc-swap.workspace = true
 sysinfo.workspace = true
 rfd = { workspace = true, optional = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

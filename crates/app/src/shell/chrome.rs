@@ -196,6 +196,7 @@ impl Workbench {
         let model = self.sidebar.read(cx).model();
         let active = model.placement().visible.then_some(model.active());
         let mut rail = col()
+            .debug_selector(|| "activity-rail".into())
             .w(px(METRICS.activity_rail_width))
             .h_full()
             .flex_shrink_0()
@@ -290,7 +291,7 @@ impl Workbench {
             )
             .child(self.section(K::NewFromTemplate))
             .child(
-                row().flex_wrap().gap_2().children(
+                hbox().flex_wrap().gap_2().children(
                     [K::AcademicPaper, K::Book3000, K::Resume, K::Slides]
                         .into_iter()
                         .map(|k| {
@@ -331,10 +332,11 @@ impl Workbench {
                         .aria_label(self.t(K::RemoveRecent)),
                     )
             }));
-        row()
+        hbox()
             .relative()
             .flex_1()
-            .min_h_0()
+            .w_full()
+            .debug_selector(|| "welcome-body".into())
             .bg(rgb(ui.bg_editor))
             .child(
                 div().id("welcome").size_full().overflow_y_scroll().child(
@@ -500,21 +502,31 @@ impl Workbench {
             )
         }
         if let Some(editor) = self.editor() {
-            panel = panel.child(col().flex_1().child(editor))
+            panel = panel.child(
+                col()
+                    .debug_selector(|| "editor-viewport".into())
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(editor),
+            )
         } else {
-            panel = panel.child(row().size_full().justify_center().child(self.button(
-                K::QuickOpen,
-                self.t(K::QuickOpen),
-                true,
-                cx,
-            )))
+            panel = panel.child(
+                col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(self.button(K::QuickOpen, self.t(K::QuickOpen), true, cx)),
+            )
         }
         panel
     }
     fn preview_pane(&self) -> Div {
         let pane = col()
+            .debug_selector(|| "preview-pane".into())
             .flex_1()
-            .h_full()
+            .size_full()
             .overflow_hidden()
             .rounded(px(POPOVER_RADIUS))
             .border_1()
@@ -532,11 +544,11 @@ impl Workbench {
         let offset = layout.offset;
         let gap = WORKSPACE_GAP;
         let inset = if layout.dock > 0. { 0. } else { gap };
-        let mut panes = row()
+        let mut panes = hbox()
+            .debug_selector(|| "workspace-panes".into())
             .relative()
             .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
             .py(px(gap))
             .overflow_hidden();
         if self.layout == LayoutPreset::Review {
@@ -701,11 +713,11 @@ impl Workbench {
                         )),
                 )
             });
-        let body = row()
+        let body = hbox()
+            .debug_selector(|| "workspace-body".into())
             .flex_1()
             .relative()
             .h_full()
-            .min_w_0()
             .when(layout.dock > 0., |d| {
                 d.child(
                     col()
@@ -717,10 +729,10 @@ impl Workbench {
             })
             .child(center)
             .when(layout.overlay, |d| d.child(self.sidebar.clone()));
-        row()
+        hbox()
+            .debug_selector(|| "workspace".into())
             .flex_1()
-            .min_h_0()
-            .min_w_0()
+            .h_full()
             .when(split, |d| d.child(self.rail(cx)))
             .child(body)
     }
@@ -768,10 +780,9 @@ impl Render for Workbench {
                 )
             }
             root = root.child(
-                row()
+                hbox()
                     .w_full()
                     .flex_1()
-                    .min_h_0()
                     .child(self.workspace(workspace_width, height, cx))
                     .when(dock_assistant, |d| d.child(self.assistant(cx))),
             );

@@ -75,6 +75,116 @@ fn wait(p: &Project, id: BuildId) -> Arc<BuildPublication> {
         }
     }
 }
+// GPUI records debug selectors only in debug builds with test-support.
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn open_project_stretches_workspace_to_window_height() {
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext, px, size};
+
+    let _lane = WORKFLOW.lock();
+    let temp = Temp::new();
+    fs::write(temp.0.join("main.typ"), "= 第一章\nHello").unwrap();
+    let settings = Settings::default();
+    let (project, doc) = Project::open(
+        ProjectConfig::new(&temp.0, "main.typ"),
+        vec![],
+        settings.clone(),
+    )
+    .unwrap();
+    let bundle = settings.bundle();
+    let theme = settings.theme();
+    let mut app = TestAppContext::single();
+    app.update(|cx| {
+        gpui_component::init(cx);
+        typeditor_theme::sync_gpui_theme!(cx, &theme, &bundle);
+    });
+    let viewport = size(px(1340.), px(856.));
+    let mut workbench = None;
+    let window = app.open_window(viewport, |w, cx| {
+        let shell = cx.new(|cx| super::Workbench::new(settings, bundle, w, cx));
+        workbench = Some(shell.clone());
+        gpui_component::Root::new(shell, w, cx)
+    });
+    let shell = workbench.unwrap();
+    let mut visual = VisualTestContext::from_window(*window, &app);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("welcome-body").unwrap().size.height > px(700.));
+    visual.update(|w, cx| {
+        assert_eq!(w.viewport_size(), viewport);
+        shell.update(cx, |s, cx| {
+            s.install(project, doc, false, w, cx);
+            assert!(s.editor().is_some() && s.canvas.is_some());
+            assert!(s.sidebar.read(cx).model().placement().pinned);
+        });
+    });
+    visual.run_until_parked();
+    let bounds = |visual: &mut VisualTestContext, name| {
+        let b = visual
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        eprintln!("{name} {b:?}");
+        assert!(b.size.height > px(700.), "{name} collapsed to {b:?}");
+        b
+    };
+    let workspace = bounds(&mut visual, "workspace");
+    let rail = bounds(&mut visual, "activity-rail");
+    let sidebar = bounds(&mut visual, "sidebar-island");
+    bounds(&mut visual, "workspace-body");
+    bounds(&mut visual, "workspace-panes");
+    let editor = bounds(&mut visual, "editor-viewport");
+    let preview = bounds(&mut visual, "preview-pane");
+    assert_eq!(workspace.size.height, rail.size.height);
+    assert!(rail.right() <= sidebar.left() && sidebar.right() <= editor.left());
+    assert!(editor.right() <= preview.left());
+    let list = visual.debug_bounds("sidebar-list").unwrap();
+    assert!(
+        list.size.height > px(600.),
+        "file tree collapsed to {list:?}"
+    );
+
+    // A floating sidebar preserves its height and releases its entire dock.
+    visual.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.sidebar.update(cx, |side, cx| {
+                side.update_model(cx, |m| m.set_pinned(false))
+            });
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    let overlay = bounds(&mut visual, "sidebar-island");
+    let expanded = bounds(&mut visual, "editor-viewport");
+    assert_eq!(overlay.size.height, sidebar.size.height);
+    assert!(expanded.left() < overlay.right() && expanded.size.width > editor.size.width);
+
+    // Docking the assistant changes only width. The drawer consumes pane
+    // height below the editor and preview without shortening the sidebars.
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant_open = true;
+            s.drawer.show(K::DrawerProblems);
+            s.show(super::Modal::Settings, w, cx);
+        });
+    });
+    visual.run_until_parked();
+    let assistant = bounds(&mut visual, "assistant-panel");
+    let workspace = bounds(&mut visual, "workspace");
+    assert!(workspace.right() <= assistant.left());
+    let panes = visual.debug_bounds("workspace-panes").unwrap();
+    let drawer = visual.debug_bounds("bottom-drawer").unwrap();
+    assert!(panes.size.height > px(400.) && drawer.size.height >= px(120.));
+    assert!(panes.bottom() <= drawer.top() && drawer.bottom() <= workspace.bottom());
+    let columns = visual.debug_bounds("settings-columns").unwrap();
+    assert!(columns.size.height > px(500.));
+    for part in ["settings-nav", "settings-content"] {
+        assert_eq!(
+            visual.debug_bounds(part).unwrap().size.height,
+            columns.size.height
+        );
+    }
+    app.quit();
+}
+
 #[test]
 fn opening_binary_media_never_constructs_a_typst_project() {
     use super::media::Kind;

@@ -161,7 +161,10 @@ impl Workbench {
                     return;
                 }
                 match result {
-                    Ok((project, doc)) => s.install(project, doc, retain, w, cx),
+                    Ok((project, doc)) => {
+                        s.install(project, doc, retain, w, cx);
+                        s.settings.persist(cx);
+                    }
                     Err(e) => {
                         s.sync_files(cx);
                         s.notify_error(K::OpenFailed, e, cx)
@@ -178,7 +181,14 @@ impl Workbench {
             .collect()
     }
 
-    fn install(&mut self, p: Project, doc: Opened, retain: bool, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn install(
+        &mut self,
+        p: Project,
+        doc: Opened,
+        retain: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         self.notice = None;
         self.nav_serial += 1;
         self.follow_serial += 1;
@@ -204,7 +214,6 @@ impl Workbench {
         self.settings.recent.retain(|path| path != &doc.path);
         self.settings.recent.insert(0, doc.path.clone());
         self.settings.recent.truncate(6);
-        self.settings.persist(cx);
         w.set_window_title(&format!("{} · {}", p.main().display(), self.t(K::AppName)));
         let build = p.wanted;
         let previous = self.project.replace(p);

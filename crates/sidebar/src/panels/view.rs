@@ -31,7 +31,7 @@ pub enum SidebarEvent {
 }
 
 // Pass each native path as a single argument. Never invoke a shell.
-fn reveal(path: &std::path::Path) -> std::io::Result<()> {
+pub fn reveal(path: &std::path::Path) -> std::io::Result<()> {
     use std::process::Command;
     let path = std::path::absolute(path)?;
     #[cfg(windows)]

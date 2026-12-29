@@ -9,6 +9,196 @@ use typst_library::{
     visualize::Color,
 };
 
+mod compile_status {
+    use super::*;
+    use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+    use typeditor_core::contracts::{CompletionItem, CursorQuery, HoverInfo, ServiceError};
+
+    struct UnavailableIde;
+    impl IdeService for UnavailableIde {
+        fn complete(&self, _: CursorQuery, _: bool) -> Result<Vec<CompletionItem>, ServiceError> {
+            Err(ServiceError::NotReady)
+        }
+        fn hover(&self, _: CursorQuery) -> Result<Option<HoverInfo>, ServiceError> {
+            Err(ServiceError::NotReady)
+        }
+        fn jump_from_click(&self, _: ClickQuery) -> Result<JumpTarget, ServiceError> {
+            Err(ServiceError::NotReady)
+        }
+        fn jump_from_cursor(&self, _: CursorQuery) -> Result<Vec<PagePosition>, ServiceError> {
+            Err(ServiceError::NotReady)
+        }
+    }
+
+    fn pending() -> (TestAppContext, VisualTestContext, Entity<PreviewCanvas>) {
+        let mut app = TestAppContext::single();
+        app.update(gpui_component::init);
+        let mut canvas = None;
+        let window = app.open_window(size(px(600.), px(480.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = PreviewCanvas::new(
+                    RenderEngine::try_default().unwrap(),
+                    Arc::new(UnavailableIde),
+                    Instant::now() - Duration::from_secs(1),
+                    cx,
+                );
+                view.expect_build(BuildId::new(4, 1), false);
+                view.builds.pending_since = Some(0);
+                view
+            });
+            canvas = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let mut visual = VisualTestContext::from_window(*window, &app);
+        visual.run_until_parked();
+        assert!(frame(&mut visual) > 0);
+        (app, visual, canvas.unwrap())
+    }
+
+    fn frame(visual: &mut VisualTestContext) -> usize {
+        let callbacks = visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+        callbacks
+    }
+
+    fn idle(visual: &mut VisualTestContext, canvas: &Entity<PreviewCanvas>) {
+        // Let the last request made before suspension run once.
+        visual.run_until_parked();
+        frame(visual);
+        visual.update(|_, cx| {
+            let view = canvas.read(cx);
+            assert!(!view.redraw && view.wake.is_none());
+            assert_eq!(view.compile.progress_at(&view.builds), None);
+        });
+        for _ in 0..240 {
+            assert_eq!(frame(visual), 0);
+        }
+    }
+
+    #[test]
+    fn paused_progress_stops_and_only_explicit_retry_emits() {
+        let (mut app, mut visual, canvas) = pending();
+        let mut events = app.events::<CanvasEvent, _>(&canvas);
+        canvas.update(&mut app, |view, cx| {
+            view.set_compile_paused(true, Some(3_328_599_654), cx);
+            assert_eq!(view.compile.pause.unwrap().gib_tenths, Some(31));
+        });
+        idle(&mut visual, &canvas);
+        assert!(events.try_recv().is_err());
+        #[cfg(debug_assertions)]
+        {
+            let button = visual.debug_bounds("preview-retry").unwrap();
+            visual.simulate_click(button.center(), Default::default());
+            visual.run_until_parked();
+            assert_eq!(events.try_recv().unwrap(), CanvasEvent::RetryCompile);
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn deferred_stays_idle_through_pressure_recovery_and_resumes_on_admission() {
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |view, cx| {
+            view.set_compile_deferred(true, cx);
+            view.set_compile_paused(true, None, cx);
+            view.set_compile_paused(false, None, cx);
+        });
+        idle(&mut visual, &canvas);
+        #[cfg(debug_assertions)]
+        assert!(visual.debug_bounds("preview-retry").is_some());
+        canvas.update(&mut app, |view, cx| view.set_compile_deferred(false, cx));
+        visual.run_until_parked();
+        assert!(frame(&mut visual) > 0);
+        assert!(frame(&mut visual) > 0);
+        visual.update(|w, cx| canvas.update(cx, |view, cx| view.close(w, cx)));
+        idle(&mut visual, &canvas);
+    }
+
+    #[test]
+    fn closing_many_residents_releases_atlas_in_batches_without_frame_polling() {
+        let (app, mut visual, canvas) = pending();
+        let count = images::RETIRE_BATCH + 1;
+        let sizes = (0..count)
+            .map(|i| (40. + i as f64, 20.))
+            .collect::<Vec<_>>();
+        let snap = sized_snapshot(&sizes);
+        let visible = LayoutIndex::new(snap.pages.clone()).visible_pages(
+            Viewport {
+                zoom: 1.,
+                width: 600.,
+                height: 4000.,
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(visible.len(), count);
+        visual.update(|window, cx| {
+            canvas.update(cx, |view, cx| {
+                let engine = &mut view.engine;
+                engine.publish(Some(snap.clone()));
+                engine.demand(
+                    RenderDemand {
+                        build_id: snap.id,
+                        view_epoch: ViewEpoch(1),
+                        visible,
+                        target_page: None,
+                        bucket: 0,
+                        velocity: 0.,
+                        paper: PaperColorMode::Standard,
+                    },
+                    &[],
+                );
+                let start = Instant::now();
+                while engine.pending() {
+                    engine.pump();
+                    view.images.promote(engine, snap.id, ViewEpoch(1));
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::yield_now();
+                }
+                assert_eq!(engine.stats().raster_count as usize, count);
+                view.nav.zoom_until = view.now() + 1000;
+                view.close(window, cx);
+                assert_eq!(view.stats().resident_cpu, 0);
+                assert!(view.stats().retiring > 0);
+                assert!(view.images.retiring.is_empty());
+            });
+        });
+        idle(&mut visual, &canvas);
+        app.executor().advance_clock(Duration::from_millis(10));
+        visual.run_until_parked();
+        visual.update(|_, cx| assert_eq!(canvas.read(cx).images.retiring.len(), count));
+        assert_eq!(frame(&mut visual), 0);
+    }
+
+    #[test]
+    fn paused_banner_keeps_the_last_valid_book_interactive() {
+        let (mut app, mut visual, canvas) = pending();
+        let snap = snapshot();
+        canvas.update(&mut app, |view, cx| {
+            view.publish(Some(snap.clone()));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        frame(&mut visual);
+        canvas.update(&mut app, |view, cx| {
+            assert_eq!(view.displayed_build(), Some(snap.id));
+            view.expect_build(BuildId::new(4, 2), false);
+            view.set_compile_paused(true, None, cx);
+        });
+        visual.run_until_parked();
+        frame(&mut visual);
+        #[cfg(debug_assertions)]
+        assert!(visual.debug_bounds("preview-retry").is_some());
+        app.read(|cx| {
+            let view = canvas.read(cx);
+            assert_eq!(view.total_pages(), 1);
+            assert_eq!(view.current_page(), Some(1));
+            assert!(Arc::ptr_eq(&view.book.as_ref().unwrap().snapshot, &snap));
+            assert!(view.compile.progress_at(&view.builds).is_none());
+        });
+    }
+}
+
 fn nav(count: usize) -> Navigation {
     let pages = PageIndex::new(vec![
         PageMeta {

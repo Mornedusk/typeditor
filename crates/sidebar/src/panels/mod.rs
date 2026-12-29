@@ -17,7 +17,7 @@ use outline::Chapters;
 pub use outline::source_outline;
 pub use packages::{ImportEdit, PackageCatalog, PackagePaths, PackageRow, plan_import};
 use std::path::{Path, PathBuf};
-pub use view::{Sidebar, SidebarEvent};
+pub use view::{Sidebar, SidebarEvent, reveal};
 
 pub const TABS: [SidebarTab; 4] = [
     SidebarTab::Files,

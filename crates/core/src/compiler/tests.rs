@@ -215,6 +215,81 @@ fn publish(c: &Compiler, rx: &Receiver<()>, id: BuildId) -> Arc<BuildPublication
     assert_eq!(p.id, id);
     p
 }
+
+#[test]
+fn pressure_wakes_all_entries_defers_initial_allows_refresh_and_resumes() {
+    // The scheduler and pressure policy are process-wide. Exercise the real
+    // maintenance clock without pausing unrelated parallel compiler tests.
+    const CHILD: &str = "TYPEDITOR_PRESSURE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (a, first, first_rx) = Provider::setup("first", "");
+    let (b, second, second_rx) = Provider::setup("second", "");
+    let slow = first.subscribe();
+    first.set_memory_pressure(Pressure::Warning);
+    for rx in [&first_rx, &second_rx] {
+        rx.recv_timeout(WAIT).unwrap();
+    }
+    assert_eq!(second.memory_status().pressure, Pressure::Warning);
+    first.set_memory_pressure(Pressure::Critical);
+    for rx in [&first_rx, &second_rx] {
+        rx.recv_timeout(WAIT).unwrap();
+    }
+    assert_eq!(first.memory_status().pressure, Pressure::Critical);
+    // The first transition evicts. A sustained critical sample pauses.
+    if !first.memory_status().compile_paused {
+        first_rx.recv_timeout(WAIT).unwrap();
+        second_rx.recv_timeout(WAIT).unwrap();
+    }
+    assert!(second.memory_status().compile_paused);
+    assert_eq!(slow.len(), 1);
+    // Critical and pause may have landed on either side of the first receive.
+    flush(&first.entry.runtime);
+    let _ = first_rx.try_recv();
+    let _ = second_rx.try_recv();
+    first.request(build(1), BuildTrigger::Initial).unwrap();
+    second.request(build(2), BuildTrigger::Initial).unwrap();
+    assert!(first_rx.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(a.requests.lock().is_empty());
+    assert_eq!(first.status().pending, Some(build(1)));
+    let forced = publish(&first, &first_rx, build(1));
+    assert_eq!(forced.outcome, CompileOutcome::Success);
+    assert_eq!(*a.requests.lock(), [build(1)]);
+    assert!(second.memory_status().compile_paused);
+    assert!(b.requests.lock().is_empty());
+    assert_eq!(second.status().pending, Some(build(2)));
+
+    // Block the resumed build before publication. Both wakes must therefore
+    // come from recovery, including the idle entry with no pending request.
+    let (gate, started, release) = Gate::new();
+    *b.gate.lock() = Some(gate);
+    first.set_memory_pressure(Pressure::Normal);
+    first_rx.recv_timeout(WAIT).unwrap();
+    second_rx.recv_timeout(WAIT).unwrap();
+    assert!(!second.memory_status().compile_paused);
+    assert_eq!(second.memory_status().pressure, Pressure::Normal);
+    started.recv_timeout(WAIT).unwrap();
+    assert!(second.latest().is_none());
+    release.send(()).unwrap();
+    second_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(second.latest().unwrap().id, build(2));
+    assert_eq!(*b.requests.lock(), [build(2)]);
+}
+
 fn query(name: &str, offset: usize) -> CursorQuery {
     CursorQuery {
         build_id: build(1),

@@ -8,9 +8,11 @@
 //!     let compiler=Arc::new(Compiler::new(provider)?);
 //!     let wake=compiler.subscribe();
 //!     compiler.request(id,BuildTrigger::Initial)?;
-//!     // In a background bridge, read once on subscribe and after every wake.
+//!     // Wakes coalesce publications and pressure or pause changes.
+//!     // Read both states once on subscribe and after every wake.
 //!     let mut seq=0;
 //!     loop {
+//!         let memory = compiler.memory_status();
 //!         if let Some(p)=compiler.latest() && p.sequence>seq {
 //!             seq=p.sequence;
 //!             // Post a redraw. At frame time reload latest and check the ID
@@ -27,7 +29,7 @@
 //! Use a greater epoch for entry/root/config switches. Run [IdeService] on a
 //! query worker and check query ID, view epoch, revision and cursor again at
 //! application time. Pass only the successful snapshot to preview/export.
-//! Poll [Compiler::memory_status] for admission limits and forward OS pressure
+//! Read [Compiler::memory_status] on subscriber wakes and forward OS pressure
 //! notifications via [Compiler::set_memory_pressure]. Shutdown is asynchronous.
 //! Release UI leases after removing their views so reclamation can finish.
 //!

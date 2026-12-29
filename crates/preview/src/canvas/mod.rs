@@ -73,6 +73,8 @@ pub enum CanvasEvent {
     },
     Url(String),
     Problems,
+    /// Explicit user request. The host owns admission and the build lease.
+    RetryCompile,
     Export {
         intent: AppIntent,
         format: ExportPreset,
@@ -80,6 +82,29 @@ pub enum CanvasEvent {
     },
     Sync(SyncLockState),
     Paper(PaperColorMode),
+}
+
+/// Host policy outlives individual build generations. Memory pressure can
+/// temporarily mask a deferred build without changing the user's compile mode.
+#[derive(Default)]
+struct CompilePolicy {
+    pause: Option<MemoryPause>,
+    deferred: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MemoryPause {
+    // Keep frequent RSS samples from invalidating an unchanged static banner.
+    gib_tenths: Option<u64>,
+}
+
+impl CompilePolicy {
+    fn progress_at(&self, builds: &Publications) -> Option<u64> {
+        if self.pause.is_some() || self.deferred {
+            return None;
+        }
+        builds.pending_since.map(|start| start.saturating_add(150))
+    }
 }
 
 #[derive(Default)]
@@ -170,6 +195,7 @@ pub struct PreviewCanvas {
     bounds: Bounds<Pixels>,
     paper: PaperColorMode,
     builds: Publications,
+    compile: CompilePolicy,
     book: Option<Book>,
     queued: Option<Arc<PreviewSnapshot>>,
     prepared: Option<Book>,
@@ -200,7 +226,7 @@ impl PreviewCanvas {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.on_release(|this, cx| {
-            this.engine.publish(None);
+            this.release_project(cx);
             this.images.retire(&mut this.engine, None, cx, usize::MAX);
         })
         .detach();
@@ -219,6 +245,7 @@ impl PreviewCanvas {
             bounds: Bounds::default(),
             paper: PaperColorMode::Standard,
             builds: Publications::default(),
+            compile: CompilePolicy::default(),
             book: None,
             queued: None,
             prepared: None,
@@ -289,6 +316,33 @@ impl PreviewCanvas {
     pub fn set_pressure(&mut self, pressure: bool) {
         self.engine.set_pressure(pressure);
     }
+
+    /// A compile pause does not revoke the last book or suspend interaction.
+    pub fn set_compile_paused(
+        &mut self,
+        paused: bool,
+        rss_bytes: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let pause = paused.then(|| MemoryPause {
+            gib_tenths: rss_bytes.map(|n| ((u128::from(n) * 10 + (1 << 29)) >> 30) as u64),
+        });
+        if self.compile.pause != pause {
+            self.compile.pause = pause;
+            self.wake = None;
+            cx.notify();
+        }
+    }
+
+    /// Manual, save-only and missing-entry builds wait for an explicit wake.
+    pub fn set_compile_deferred(&mut self, deferred: bool, cx: &mut Context<Self>) {
+        if self.compile.deferred != deferred {
+            self.compile.deferred = deferred;
+            self.wake = None;
+            cx.notify();
+        }
+    }
+
     fn now(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
     }
@@ -341,11 +395,20 @@ impl PreviewCanvas {
             .follow(id, target, &self.builds, self.displayed_build(), self.now());
     }
 
-    /// Immediately remove atlas handles, even when the pane is about to be
-    /// hidden. Logical retirement is acknowledged on the next finished frame.
+    /// Cancel the project without scheduling draws on a disappearing window.
+    /// Atlas retirement continues independently of the view's lifetime.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_project(cx);
+        self.retire_closed(window, cx);
+    }
+
+    fn release_project(&mut self, cx: &mut App) {
+        // Any of these may own the final reference to a large PagedDocument.
+        let old = (self.book.take(), self.prepared.take(), self.queued.take());
         self.publish(None);
-        self.retire_between_frames(window, cx);
+        if old.0.is_some() || old.1.is_some() || old.2.is_some() {
+            cx.background_spawn(async move { drop(old) }).detach();
+        }
     }
 
     /// Invoke on device reset or when moving this entity to another window.
@@ -383,15 +446,16 @@ impl PreviewCanvas {
             let serial = self.prepare_id;
             let task = cx.background_spawn(async move { Book::new(snapshot) });
             cx.spawn(async move |entity, cx| {
-                let ready = task.await;
+                let mut ready = Some(task.await);
                 let _ = entity.update(cx, |this, cx| {
                     if this.prepare_id == serial {
-                        this.prepared = Some(ready);
+                        this.prepared = ready.take();
                         cx.notify();
-                    } else {
-                        cx.background_spawn(async move { drop(ready) }).detach();
                     }
                 });
+                if let Some(stale) = ready {
+                    cx.background_spawn(async move { drop(stale) }).detach();
+                }
             })
             .detach();
         }
@@ -559,6 +623,8 @@ impl PreviewController for PreviewCanvas {
         self.prepare_id = self.prepare_id.wrapping_add(1);
         self.query_id = self.query_id.wrapping_add(1);
         self.nav.release();
+        self.nav.velocity = 0.;
+        self.nav.zoom_until = 0;
         self.nav
             .replace(LayoutIndex::new(Default::default()), None, None);
         self.nav.target = None;
@@ -572,6 +638,7 @@ impl PreviewController for PreviewCanvas {
         self.nav.cancel_navigation();
         self.notice = None;
         self.wake = None;
+        self.redraw = false;
         self.last_demand = None;
         self.bar = Toolbar::default();
         self.strip = thumbnails::Strip::default();

@@ -5,6 +5,9 @@ mod chrome;
 mod dialogs;
 mod drawer;
 mod export;
+mod headless;
+mod launch;
+pub use launch::run_cli;
 mod media;
 mod navigation;
 mod project;
@@ -35,7 +38,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use typeditor_core::{
-    compiler::{Compiler, Pressure},
+    compiler::{Compiler, MemoryStatus, Pressure},
     contracts::*,
     vfs::Vfs,
 };
@@ -78,6 +81,10 @@ pub fn run(path: Option<PathBuf>) {
 /// Deliver a connected driver once the native workbench has been created.
 /// Consumers can move it to a harness thread and await a real build sample.
 pub fn run_with_replay(path: Option<PathBuf>, ready: impl FnOnce(WindowReplay) + 'static) {
+    run_desktop(path.map(launch::Open::Path), ready)
+}
+
+fn run_desktop(path: Option<launch::Open>, ready: impl FnOnce(WindowReplay) + 'static) {
     let _ = tracing_subscriber::fmt().try_init();
     let settings = Settings::load();
     gpui_platform::application()
@@ -114,7 +121,7 @@ pub fn run_with_replay(path: Option<PathBuf>, ready: impl FnOnce(WindowReplay) +
                 shell.update(cx, |s, cx| {
                     window.focus(&s.focus, cx);
                     if let Some(path) = path {
-                        s.open(path, window, cx)
+                        s.open_request(path, window, cx)
                     }
                 });
                 cx.new(|cx| Root::new(shell, window, cx))
@@ -192,7 +199,7 @@ pub struct Workbench {
     activity_pending: bool,
     updates: Option<Task<()>>,
     perf: PerfSnapshot,
-    pressure: Pressure,
+    memory: MemoryStatus,
     replay: replay::Port,
     _subscriptions: Vec<Subscription>,
 }
@@ -299,7 +306,7 @@ impl Workbench {
             activity_pending: false,
             updates: None,
             perf: PerfSnapshot::default(),
-            pressure: Pressure::Normal,
+            memory: MemoryStatus::default(),
             replay,
             _subscriptions: subscriptions,
         };

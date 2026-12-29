@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::io::Read;
 use std::path::Component;
 use std::time::SystemTime;
 use typst::diag::PackageError;
@@ -29,7 +30,9 @@ pub(super) fn key(path: &Path) -> PathBuf {
     path
 }
 
-pub(super) fn project_id(root: &Path, path: &Path) -> Result<FileId, VfsError> {
+/// Preserve the lexical identity for Typst and return the checked disk target
+/// for callers that need to inspect the file immediately.
+pub(super) fn project_id(root: &Path, path: &Path) -> Result<(FileId, PathBuf), VfsError> {
     let path = normal(path);
     let full = root.join(path);
     let vpath =
@@ -38,8 +41,8 @@ pub(super) fn project_id(root: &Path, path: &Path) -> Result<FileId, VfsError> {
         return Err(VfsError::InvalidPath(full));
     }
     let lexical = vpath.realize(root).map_err(FileError::from)?;
-    contained(root, &lexical).map_err(|_| VfsError::InvalidPath(lexical))?;
-    Ok(RootedPath::new(VirtualRoot::Project, vpath).intern())
+    let real = contained(root, &lexical).map_err(|_| VfsError::InvalidPath(lexical))?;
+    Ok((RootedPath::new(VirtualRoot::Project, vpath).intern(), real))
 }
 
 /// Canonicalize the nearest existing ancestor too. This protects new files
@@ -138,6 +141,36 @@ impl Probe {
         fs::read(&self.real)
             .map(Bytes::new)
             .map_err(|e| FileError::from_io(e, &self.path))
+    }
+}
+
+/// Worker-only disk inspection for paths selected before a project exists.
+/// This does not enforce a project root. Use [Vfs::inspect_for_editor] for
+/// project-relative paths or when containment is required.
+pub fn inspect_path_for_editor(path: &Path, limit: u64) -> Result<FileKindCheck, VfsError> {
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        return Err(FileError::IsDirectory.into());
+    }
+    if !meta.is_file() {
+        return Err(FileError::AccessDenied.into());
+    }
+    // Reject oversized files before opening a handle for content access.
+    let bytes = meta.len();
+    if bytes > limit {
+        return Ok(FileKindCheck::TooLarge { bytes, limit });
+    }
+    let mut buffer = [0; 8192];
+    let len = bytes.min(buffer.len() as u64) as usize;
+    let prefix = &mut buffer[..len];
+    fs::File::open(path)?.read_exact(prefix)?;
+    // A partial final scalar is inconclusive only at the sampling boundary.
+    let invalid = std::str::from_utf8(prefix)
+        .is_err_and(|error| error.error_len().is_some() || bytes == len as u64);
+    if prefix.contains(&0) || invalid {
+        Ok(FileKindCheck::Binary { bytes })
+    } else {
+        Ok(FileKindCheck::Text { bytes })
     }
 }
 

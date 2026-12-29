@@ -27,6 +27,7 @@ use crate::contracts::{
     BuildId, EditError, EditTxn, FileId, FileRev, ProjectConfig, Rope, WorldProvider,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
+pub use disk::inspect_path_for_editor;
 use disk::{DiskRead, Probe, Record};
 use parking_lot::Mutex;
 use resources::Packages;
@@ -50,7 +51,15 @@ use typst_kit::fonts::FontStore;
 use typst_syntax::{Source, package::PackageSpec};
 use version::FileVersion;
 use watch::Events;
-pub use watch::WatchGuard;
+pub use watch::{IGNORED_TREE_DIRS, WatchGuard};
+
+/// Disk size and a bounded prefix check for interactive editor admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileKindCheck {
+    Text { bytes: u64 },
+    TooLarge { bytes: u64, limit: u64 },
+    Binary { bytes: u64 },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum VfsError {
@@ -239,7 +248,7 @@ impl Vfs {
         if !config.root.is_dir() {
             return Err(VfsError::InvalidPath(config.root));
         }
-        let main = disk::project_id(&config.root, &config.main)?;
+        let (main, _) = disk::project_id(&config.root, &config.main)?;
         for path in config
             .font_paths
             .iter_mut()
@@ -302,9 +311,21 @@ impl Vfs {
         self.0.state.lock().signals.subscribe()
     }
 
+    /// Worker-only preflight before opening a disk file with [Self::file_id].
+    /// Checks at most 8192 bytes without caching a file or changing the read set.
+    /// Later reads can still encounter changed data or invalid UTF-8.
+    pub fn inspect_for_editor(
+        &self,
+        path: impl AsRef<Path>,
+        max_text_bytes: u64,
+    ) -> Result<FileKindCheck, VfsError> {
+        let (_, path) = disk::project_id(&self.0.config.root, path.as_ref())?;
+        inspect_path_for_editor(&path, max_text_bytes)
+    }
+
     /// Worker-only. Accepts relative and absolute paths, including missing files.
     pub fn file_id(&self, path: impl AsRef<Path>) -> Result<FileId, VfsError> {
-        let id = disk::project_id(&self.0.config.root, path.as_ref())?;
+        let (id, _) = disk::project_id(&self.0.config.root, path.as_ref())?;
         let version = self.0.current(id);
         if id.vpath().extension() == Some("typ") {
             let _ = version.source();

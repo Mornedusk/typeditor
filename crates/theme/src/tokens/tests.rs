@@ -290,6 +290,20 @@ fn workbench_corners_are_concentric() {
 }
 
 #[test]
+fn english_compile_states_are_actionable() {
+    let en = I18nBundle::builtin(Locale::EnUs);
+    assert_eq!(
+        en.text(TextKey::MemoryPaused),
+        "Low memory — compilation and export paused"
+    );
+    assert_eq!(en.text(TextKey::RetryCompile), "Retry compile now");
+    assert_eq!(
+        en.text(TextKey::CompileDeferred),
+        "Waiting for save or manual compile"
+    );
+}
+
+#[test]
 fn every_key_has_an_explicit_localized_translation() {
     let zh = I18nBundle::builtin(Locale::ZhCn);
     let en = I18nBundle::builtin(Locale::EnUs);

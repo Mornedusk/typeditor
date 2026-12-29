@@ -99,7 +99,7 @@ impl Workbench {
         if let Some(canvas) = &self.canvas {
             canvas.update(cx, |v, cx| {
                 v.set_appearance(&self.theme, Arc::new(self.tr.clone()), self.settings.reduce);
-                let budget = if self.pressure == Pressure::Normal {
+                let budget = if self.memory.pressure == Pressure::Normal {
                     self.settings.budget
                 } else {
                     192
@@ -177,7 +177,7 @@ impl Workbench {
                     v.set_worker_count(cfg.render_workers)
                 }
                 if old.budget != cfg.budget {
-                    v.set_budget(if self.pressure == Pressure::Normal {
+                    v.set_budget(if self.memory.pressure == Pressure::Normal {
                         cfg.budget
                     } else {
                         192

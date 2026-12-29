@@ -1,4 +1,6 @@
+mod resolve;
 use super::*;
+pub(super) use resolve::{Plan, Start, explicit, is_typ, resolve, scan};
 use std::{
     fs,
     io::{self, Write},
@@ -48,6 +50,41 @@ impl Signals {
     }
 }
 
+/// Both desktop and JSONL sessions use the same file admission, fonts,
+/// watch guard, compiler runtime and debounce policy.
+pub(super) struct Engine {
+    pub vfs: Vfs,
+    pub compiler: Arc<Compiler>,
+    pub watch: WatchGuard,
+}
+
+fn require_text(check: typeditor_core::vfs::FileKindCheck) -> io::Result<()> {
+    if matches!(check, typeditor_core::vfs::FileKindCheck::Text { .. }) {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+impl Engine {
+    pub fn open(config: ProjectConfig, settings: &Settings) -> gpui::Result<Self> {
+        // VFS construction eagerly loads main. Reject invalid entries first.
+        let path = resolve::entry_path(&config)?;
+        require_text(typeditor_core::vfs::inspect_path_for_editor(
+            &path,
+            media::TEXT_LIMIT,
+        )?)?;
+        let vfs = settings.open_vfs(config)?;
+        let watch = vfs.watch()?;
+        let compiler = Arc::new(Compiler::new(Arc::new(vfs.clone()))?);
+        settings.configure_compiler(&compiler);
+        Ok(Self {
+            vfs,
+            compiler,
+            watch,
+        })
+    }
+}
+
 pub(super) struct Project {
     pub signals: Signals,
     pub scanning: bool,
@@ -60,6 +97,7 @@ pub(super) struct Project {
     pub success_time: Option<(BuildId, u64)>,
     pub dependencies: Vec<PathBuf>,
     pub missing: bool,
+    pub deferred: bool,
     _watch: WatchGuard,
 }
 
@@ -76,15 +114,20 @@ impl Project {
             .filter(|p| p.id == self.wanted && self.vfs.build_id() == p.id)
     }
     pub fn open(
-        config: ProjectConfig,
+        plan: impl Into<Plan>,
         overlays: Vec<Overlay>,
         settings: Settings,
     ) -> gpui::Result<(Self, Opened)> {
-        let vfs = settings.open_vfs(config)?;
-        let watch = vfs.watch()?;
+        let Plan { config, inventory } = plan.into();
+        let Engine {
+            vfs,
+            compiler,
+            watch,
+        } = Engine::open(config, &settings)?;
         for saved in overlays {
             // A fresh epoch starts revisions at zero. Only transfer local changes
             // if its actual on-disk baseline still matches the old editor.
+            require_text(vfs.inspect_for_editor(&saved.path, media::TEXT_LIMIT)?)?;
             let id = vfs.file_id(&saved.path)?;
             let (_, source) = vfs.source(id)?;
             if id != saved.id || saved.disk != source.text() {
@@ -102,12 +145,14 @@ impl Project {
             }
         }
         let doc = Opened::read(&vfs, &vfs.config().main)?;
-        let compiler = Arc::new(Compiler::new(Arc::new(vfs.clone()))?);
         let signals = Signals::new(&compiler, &vfs)?;
-        let files = scan(&vfs.config().root)?;
-        settings.configure_compiler(&compiler);
+        let files = match inventory {
+            Some(snapshot) if snapshot.is_current(&vfs.config().root) => snapshot.files,
+            _ => scan(&vfs.config().root)?,
+        };
         let wanted = vfs.build_id();
-        if settings.should_compile(BuildTrigger::Initial) {
+        let deferred = !settings.should_compile(BuildTrigger::Initial);
+        if !deferred {
             compiler.request(wanted, BuildTrigger::Initial)?;
         }
         Ok((
@@ -123,6 +168,7 @@ impl Project {
                 success_time: None,
                 dependencies: vec![],
                 missing: false,
+                deferred,
                 _watch: watch,
             },
             doc,
@@ -145,8 +191,20 @@ pub(super) struct Opened {
     pub source: typst_syntax::Source,
     pub doc: EditorDocument,
 }
+pub(super) enum TabContent {
+    Document(Opened),
+    Attachment(media::Attachment),
+}
+
 impl Opened {
-    pub fn read(vfs: &Vfs, path: &Path) -> gpui::Result<Self> {
+    pub fn inspect(vfs: &Vfs, path: &Path) -> gpui::Result<TabContent> {
+        let check = vfs.inspect_for_editor(path, media::TEXT_LIMIT)?;
+        if let Some(file) = media::Attachment::from_check(path, check) {
+            return Ok(TabContent::Attachment(file));
+        }
+        Self::read(vfs, path).map(TabContent::Document)
+    }
+    fn read(vfs: &Vfs, path: &Path) -> gpui::Result<Self> {
         if media::Kind::of(path).is_some() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
@@ -165,128 +223,6 @@ impl Opened {
             doc,
         })
     }
-}
-
-pub(super) fn scan(root: &Path) -> io::Result<Arc<[PathBuf]>> {
-    let mut stack = vec![root.to_owned()];
-    let mut files = Vec::new();
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) if dir != root => continue,
-            Err(err) => return Err(err),
-        };
-        for e in entries.flatten() {
-            let Ok(kind) = e.file_type() else { continue };
-            if kind.is_dir()
-                && !matches!(
-                    e.file_name().to_str(),
-                    Some(".git" | ".hg" | ".svn" | "node_modules" | "target")
-                )
-            {
-                stack.push(e.path());
-            } else if kind.is_file() {
-                files.push(e.path())
-            }
-        }
-    }
-    files.sort();
-    Ok(files.into())
-}
-
-pub(super) enum Start {
-    Project(ProjectConfig),
-    Empty(PathBuf),
-    Media(media::Attachment),
-}
-
-// Only static strings in real Typst module expressions may enlarge the
-// project. Comments, quoted examples, package specs and dynamic paths cannot.
-fn import_depth(source: &str) -> usize {
-    use typst_syntax::{ast, parse};
-    let syntax = parse(source);
-    let mut nodes = vec![&syntax];
-    let mut depth = 0;
-    while let Some(node) = nodes.pop() {
-        nodes.extend(node.children());
-        let expr = if let Some(import) = node.cast::<ast::ModuleImport>() {
-            import.source()
-        } else if let Some(include) = node.cast::<ast::ModuleInclude>() {
-            include.source()
-        } else {
-            continue;
-        };
-        if let ast::Expr::Str(string) = expr {
-            let path = string.get();
-            let mut inside = 0usize;
-            let mut up = 0;
-            if path.starts_with(['@', '/']) {
-                continue;
-            }
-            for part in path.split('/') {
-                match part {
-                    "" | "." => {}
-                    ".." if inside > 0 => inside -= 1,
-                    ".." => up += 1,
-                    _ => inside += 1,
-                }
-            }
-            depth = depth.max(up);
-        }
-    }
-    depth
-}
-
-pub(super) fn resolve(path: PathBuf) -> io::Result<Start> {
-    let path = std::path::absolute(path)?;
-    if path.is_dir() {
-        let entry = if path.join("main.typ").is_file() {
-            PathBuf::from("main.typ")
-        } else {
-            let files = scan(&path)?;
-            let Some(file) = files
-                .iter()
-                .find(|p| p.extension().is_some_and(|e| e == "typ"))
-            else {
-                return Ok(Start::Empty(path));
-            };
-            file.strip_prefix(&path)
-                .map_err(|_| io::ErrorKind::InvalidInput)?
-                .to_path_buf()
-        };
-        return Ok(Start::Project(ProjectConfig::new(path, entry)));
-    }
-    let metadata = path.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::from(io::ErrorKind::NotFound));
-    }
-    if let Some(kind) = media::Kind::of(&path) {
-        return Ok(Start::Media(media::Attachment {
-            path,
-            kind,
-            bytes: metadata.len(),
-        }));
-    }
-    let mut root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
-    {
-        let depth = import_depth(&fs::read_to_string(&path)?);
-        if depth > 0 {
-            // Never promote a malformed import to a recursive drive-root watch.
-            if let Some(candidate) = root.ancestors().nth(depth)
-                && candidate.parent().is_some()
-                && candidate.is_dir()
-            {
-                root = candidate;
-            }
-        }
-    }
-    let main = path
-        .strip_prefix(root)
-        .map_err(|_| io::ErrorKind::InvalidInput)?;
-    Ok(Start::Project(ProjectConfig::new(root, main)))
 }
 
 /// Explicit creation only. A second launch or a concurrent project creator

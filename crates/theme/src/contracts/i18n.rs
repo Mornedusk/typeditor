@@ -295,6 +295,9 @@ catalog! {
     DownloadFailed => "下载失败",
     MissingPackage => "找不到所需宏包",
     MemoryPressure => "内存不足，已暂停编译和导出",
+    MemoryPaused => "内存不足，已暂停编译和导出",
+    RetryCompile => "立即重试编译",
+    CompileDeferred => "等待保存或手动编译",
     PreviewUnavailable => "暂时无法显示预览",
     TooltipSplit => "并排显示编辑器和预览",
     TooltipWrite => "隐藏工具面板，专注写作",
@@ -410,6 +413,18 @@ mod tests {
         }
         assert_eq!(bundle.fmt_errors(2), "2 个错误");
         assert_eq!(bundle.fmt_compile_ms(18.), "编译耗时 18 毫秒");
+    }
+
+    #[test]
+    fn compile_status_and_retry_labels_match_zh_cn() {
+        let bundle = I18nBundle::default();
+        for (key, expected) in [
+            (TextKey::MemoryPaused, "内存不足，已暂停编译和导出"),
+            (TextKey::RetryCompile, "立即重试编译"),
+            (TextKey::CompileDeferred, "等待保存或手动编译"),
+        ] {
+            assert_eq!(bundle.text(key), expected, "{key:?}");
+        }
     }
 
     #[test]

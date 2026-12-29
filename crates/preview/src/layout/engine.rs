@@ -517,6 +517,13 @@ impl RenderEngine {
             || self.resume.is_some()
     }
 
+    /// A closed viewport only needs to drain outstanding atlas releases.
+    /// Cancelled workers return through the channel on reuse or engine drop.
+    #[cfg(feature = "canvas")]
+    pub(crate) fn has_retirements(&self) -> bool {
+        self.cache.has_events()
+    }
+
     /// Promote at most one current image within the remaining frame byte
     /// limit. Move the allocation directly to the canvas image map. On
     /// upload failure call evict and follow the usual retirement protocol.

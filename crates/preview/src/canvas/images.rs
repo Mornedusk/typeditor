@@ -8,6 +8,7 @@ use std::time::Duration;
 
 pub(super) const UPLOAD_LIMIT: usize = 2 * 1024 * 1024;
 const UPLOAD_CUTOFF: Duration = Duration::from_micros(600);
+pub(super) const RETIRE_BATCH: usize = 32;
 
 // Whole pages are indivisible. Admit one at the raster ceiling, then
 // admit only what still fits in the normal frame allowance.
@@ -55,6 +56,7 @@ impl Images {
         self.shown.clear();
         self.low = false;
         self.stale = false;
+        self.deferred = false;
     }
 
     pub fn matches(&self, page: u32, id: BuildId) -> bool {
@@ -176,28 +178,61 @@ impl Images {
 }
 
 impl PreviewCanvas {
+    /// Atlas handles are GPUI-owned. Unregister one batch now, then yield
+    /// between batches on the app executor even if the view is removed.
+    /// CPU pixel storage is released off-thread. No worker polling or
+    /// animation callbacks are needed once the pane is gone.
+    pub(super) fn retire_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut buffers = Vec::with_capacity(self.images.resident.len());
+        self.images.drain(&mut self.engine, usize::MAX, |img| {
+            buffers.push(img);
+        });
+        if buffers.is_empty() {
+            return;
+        }
+        for image in buffers.iter().take(RETIRE_BATCH) {
+            cx.drop_image(image.clone(), Some(window));
+        }
+        if buffers.len() <= RETIRE_BATCH {
+            cx.background_spawn(async move { drop(buffers) }).detach();
+            return;
+        }
+        // If the entity is reused, these charges are acknowledged only after
+        // the last batch and a real paint boundary, just like live evictions.
+        let keys = std::mem::take(&mut self.images.retiring);
+        cx.spawn(async move |view, cx| {
+            for chunk in buffers.chunks(RETIRE_BATCH).skip(1) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1))
+                    .await;
+                cx.update(|cx| {
+                    for image in chunk {
+                        cx.drop_image(image.clone(), None);
+                    }
+                });
+            }
+            cx.background_spawn(async move { drop(buffers) }).detach();
+            let _ = view.update(cx, |this, cx| {
+                this.images.retiring.extend(keys);
+                if this.book.is_some() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Input handlers run between draws. GPUI drains next-frame callbacks
     /// *before* drawing that frame, so cross one draw boundary before the
-    /// normal post-paint acknowledgement. A pane removed by the shell will
-    /// no longer paint, but cancelled jobs still have reservations to return.
+    /// normal post-paint acknowledgement on a live device reset.
     pub(super) fn retire_between_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.images
             .retire(&mut self.engine, Some(window), cx, usize::MAX);
         cx.on_next_frame(window, |this, window, cx| {
             window.refresh();
             this.after_frame(window, cx);
-            this.drain_closed(window, cx);
         });
         cx.notify();
-    }
-
-    fn drain_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.book.is_none() && self.engine.pending() {
-            self.engine.pump();
-            if self.engine.pending() && self.engine.stats().active_workers > 0 {
-                cx.on_next_frame(window, Self::drain_closed);
-            }
-        }
     }
 
     pub(super) fn after_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {

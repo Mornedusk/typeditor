@@ -51,15 +51,33 @@ pub(super) struct Batch {
     tree_changed: bool,
 }
 
+/// Directory names excluded by project discovery and tree notifications.
+/// This list does not limit explicit compiler inputs.
+pub const IGNORED_TREE_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".tox",
+    ".cache",
+    "dist",
+    "build",
+];
+
 // Compare lexical keys because deleted paths and rename sources no longer
 // exist. Match the Workbench's directory exclusions relative to this root.
 fn visible_in_tree(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|relative| {
         relative.iter().all(|part| {
-            !matches!(
-                part.to_str(),
-                Some(".." | ".git" | ".hg" | ".svn" | "node_modules" | "target")
-            )
+            part.to_str()
+                .is_none_or(|name| name != ".." && !IGNORED_TREE_DIRS.contains(&name))
         })
     })
 }
@@ -569,7 +587,7 @@ mod tests {
             assert!(events.enqueue(root, Ok(event)));
             std::mem::take(&mut *events.pending.lock())
         };
-        for name in [".git", ".hg", ".svn", "node_modules", "target"] {
+        for name in IGNORED_TREE_DIRS {
             let path = root.join("nested").join(name).join("file.typ");
             let ignored = batch(Event::new(create).add_path(path.clone()));
             assert!(!ignored.tree_changed);

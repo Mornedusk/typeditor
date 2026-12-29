@@ -287,11 +287,13 @@ impl PreviewCanvas {
             // Collect cancelled completions even while the project is closed.
             self.engine.pump();
         }
-        self.images.retire(&mut self.engine, Some(window), cx, 32);
+        self.images
+            .retire(&mut self.engine, Some(window), cx, images::RETIRE_BATCH);
         self.after_frame(window, cx);
         // Coalesce animation, bounds, beacon and worker wakes in one callback.
         if std::mem::take(&mut self.redraw)
-            || self.engine.pending()
+            || self.engine.has_retirements()
+            || self.book.is_some() && self.engine.pending()
             || self.images.deferred
             || old_flags != (self.images.stale, self.images.low)
             || self.restore.is_some() && self.engine.indexed()
@@ -368,10 +370,10 @@ impl PreviewCanvas {
     }
 
     fn schedule_overlays(&mut self, now: u64, cx: &mut Context<Self>) {
-        let progress = self.builds.pending_since.map(|t| t + 150);
-        if self.nav.tick(now) || !self.nav.reduced && progress.is_some_and(|t| t <= now) {
+        let progress = self.compile.progress_at(&self.builds);
+        self.redraw = self.nav.tick(now) || !self.nav.reduced && progress.is_some_and(|t| t <= now);
+        if self.redraw {
             self.wake = None;
-            self.redraw = true;
             return;
         }
         let until = [

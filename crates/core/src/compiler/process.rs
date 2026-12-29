@@ -85,6 +85,32 @@ impl Runtime {
     pub(super) fn wake(&self) {
         let _ = self.signal.try_send(());
     }
+    pub(super) fn update_memory(&self, status: MemoryStatus) {
+        // The scheduler checks memory while holding entry state. Release the
+        // memory lock before visiting any entry to avoid reversing that order.
+        let old = std::mem::replace(&mut *self.memory.lock(), status);
+        let admission_changed = old.compile_paused != status.compile_paused;
+        if admission_changed || old.pressure != status.pressure {
+            self.notify_subscribers();
+        }
+        if admission_changed {
+            self.wake();
+        }
+    }
+
+    fn notify_subscribers(&self) {
+        self.entries.lock().retain(|weak| {
+            let Some(entry) = weak.upgrade() else {
+                return false;
+            };
+            let mut state = entry.state.lock();
+            if state.stopped {
+                return false;
+            }
+            state.notify();
+            true
+        });
+    }
     pub(super) fn send(&self, event: Event) {
         let _ = self.events.send(event);
     }

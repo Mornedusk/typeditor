@@ -191,14 +191,17 @@ impl Workbench {
         work(
             w,
             cx,
-            move || Opened::read(&vfs, &path),
+            move || Opened::inspect(&vfs, &path),
             move |s, result, w, cx| {
                 if s.nav_serial != serial {
                     return;
                 }
                 let Some(p) = &s.project else { return };
                 let doc = match result {
-                    Ok(doc) => doc,
+                    Ok(project::TabContent::Document(doc)) => doc,
+                    Ok(project::TabContent::Attachment(file)) => {
+                        return s.open_attachment(file, w, cx);
+                    }
                     Err(e) => {
                         s.notify_error(K::OpenFailed, e, cx);
                         return;
@@ -404,7 +407,10 @@ impl Workbench {
                 if self.layout == LayoutPreset::Review {
                     v.command(PreviewCommand::SetMode(PreviewViewMode::TwoPageSpread))
                 }
-                v.expect_build(p.wanted, false);
+                v.set_compile_deferred(p.deferred, cx);
+                if !p.deferred {
+                    v.expect_build(p.wanted, false);
+                }
                 cx.notify()
             });
             cx.subscribe_in(&canvas, w, |s, v, event: &CanvasEvent, w, cx| {
@@ -435,6 +441,7 @@ impl Workbench {
                             s.show(Modal::Url(url.clone()), w, cx)
                         }
                     }
+                    CanvasEvent::RetryCompile => s.compile_now(w, cx),
                     CanvasEvent::Problems => s.command(K::DrawerProblems, w, cx),
                     CanvasEvent::Export { format, range, .. } => s.start_export(
                         match format {

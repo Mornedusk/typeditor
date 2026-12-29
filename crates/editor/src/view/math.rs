@@ -14,12 +14,14 @@ use world::MicroWorld;
 const LEFT: &str = r##"#box(width: 1pt, height: 1pt, baseline: bottom, fill: rgb("#010203"))[]"##;
 const RIGHT: &str = r##"#box(width: 1pt, height: 1pt, baseline: bottom, fill: rgb("#030201"))[]"##;
 const MAX_FORMULA: usize = 8192;
+const MAINTENANCE_INTERVAL: u8 = 32;
 
 #[derive(Default)]
 pub(super) struct Compiler {
     index: prelude::Index,
     verification: world::Verification,
     cache: cache::Cache,
+    fresh_compiles: u8,
 }
 
 impl Compiler {
@@ -85,7 +87,15 @@ impl Compiler {
             text.extend(std::iter::repeat_n(']', depth));
 
             let world = MicroWorld::new(Source::new(source.id(), text), &env);
-            let doc = match typst::compile::<PagedDocument>(&world).output {
+            let output = typst::compile::<PagedDocument>(&world).output;
+            // Typst tracks a world even on error. Age its process-wide cache
+            // on this worker, including failed wildcard attempts and retries.
+            self.fresh_compiles += 1;
+            if self.fresh_compiles == MAINTENANCE_INTERVAL {
+                typst::comemo::evict(5);
+                self.fresh_compiles = 0;
+            }
+            let doc = match output {
                 Ok(doc) => doc,
                 Err(_) if !bare && prelude.wildcard => continue,
                 Err(_) => return None,

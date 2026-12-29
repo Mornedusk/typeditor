@@ -36,6 +36,107 @@ fn virtual_id(root: VirtualRoot, path: &str) -> FileId {
 }
 
 #[test]
+fn editor_inspection_bounds_utf8_sampling_and_rejects_binary()
+-> Result<(), Box<dyn std::error::Error>> {
+    use FileKindCheck::{Binary, Text};
+    let (dir, vfs) = project("main");
+    let path = dir.path().join("sample.txt");
+    let check = |contents: &[u8], expected: FileKindCheck| -> Result<(), VfsError> {
+        fs::write(&path, contents)?;
+        assert_eq!(vfs.inspect_for_editor(&path, 9000)?, expected);
+        Ok(())
+    };
+    check(b"", Text { bytes: 0 })?;
+    check("文本".as_bytes(), Text { bytes: 6 })?;
+    check(b"ok\0end", Binary { bytes: 6 })?;
+    check(b"\xFFx", Binary { bytes: 2 })?;
+    check(b"\xE4\xB8", Binary { bytes: 2 })?;
+    for split in [1, 2] {
+        let text = format!("{}中", "a".repeat(8192 - split));
+        check(
+            text.as_bytes(),
+            Text {
+                bytes: text.len() as u64,
+            },
+        )?;
+        check(&text.as_bytes()[..8192], Binary { bytes: 8192 })?;
+    }
+    let mut data = vec![b'a'; 8193];
+    data[8192] = 0;
+    check(&data, Text { bytes: 8193 })?;
+    data[8191] = 0xff;
+    check(&data, Binary { bytes: 8193 })?;
+    assert_eq!(vfs.inspect_for_editor("main.typ", 4)?, Text { bytes: 4 });
+    assert!(vfs.inspect_for_editor(dir.path(), 10).is_err());
+    assert!(vfs.inspect_for_editor("missing", 10).is_err());
+    let outside = tempdir()?;
+    let standalone = outside.path().join("outside.txt");
+    fs::write(&standalone, "text")?;
+    assert_eq!(inspect_path_for_editor(&standalone, 10)?, Text { bytes: 4 });
+    assert!(vfs.inspect_for_editor(&standalone, 10).is_err());
+    Ok(())
+}
+
+#[test]
+fn editor_oversize_check_precedes_open_and_does_not_cache() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (dir, vfs) = project("main");
+    let path = dir.path().join("asset.bin");
+    fs::write(&path, [0; 8193])?;
+    #[cfg(windows)]
+    let _exclusive = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)?;
+        assert!(fs::File::open(&path).is_err());
+        guard
+    };
+    let id = virtual_id(VirtualRoot::Project, "asset.bin");
+    assert_eq!(
+        vfs.inspect_for_editor("asset.bin", 8192)?,
+        FileKindCheck::TooLarge {
+            bytes: 8193,
+            limit: 8192
+        }
+    );
+    assert_eq!(vfs.revision(id), None);
+    assert!(!vfs.is_dependency(id));
+    Ok(())
+}
+
+#[test]
+fn editor_limits_and_ignored_tree_dirs_do_not_restrict_world_reads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, vfs) = project("main");
+    let asset = ".venv/data.bin";
+    fs::create_dir(dir.path().join(".venv"))?;
+    fs::write(dir.path().join(asset), b"a\0b")?;
+    assert_eq!(
+        vfs.inspect_for_editor(asset, 3)?,
+        FileKindCheck::Binary { bytes: 3 }
+    );
+    assert_eq!(
+        vfs.inspect_for_editor(asset, 2)?,
+        FileKindCheck::TooLarge { bytes: 3, limit: 2 }
+    );
+    let id = virtual_id(VirtualRoot::Project, asset);
+    let world = freeze(&vfs);
+    assert_eq!(world.file(id)?.as_slice(), b"a\0b");
+    assert_eq!(vfs.validate_read_set(world.as_ref(), Success)?, Valid);
+    assert!(vfs.is_dependency(id));
+    let tree = vfs.subscribe_tree();
+    let builds = vfs.subscribe();
+    let _guard = vfs.watch()?;
+    fs::remove_file(dir.path().join(asset))?;
+    builds.recv_timeout(Duration::from_secs(5))?;
+    assert!(tree.is_empty());
+    assert!(freeze(&vfs).file(id).is_err());
+    Ok(())
+}
+
+#[test]
 fn system_font_policy_separates_caches_and_survives_reload()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
@@ -497,6 +598,12 @@ fn symlink_alias_overlay_and_external_escape_are_distinct() {
     let other = tempdir().unwrap();
     symlink("main.typ", dir.path().join("alias.typ")).unwrap();
     symlink(other.path(), dir.path().join("outside")).unwrap();
+    fs::write(other.path().join("external.typ"), "external").unwrap();
+    assert!(vfs.inspect_for_editor("outside/external.typ", 64).is_err());
+    assert_eq!(
+        vfs.inspect_for_editor("alias.typ", 1).unwrap(),
+        FileKindCheck::Text { bytes: 1 }
+    );
     let alias = vfs.file_id("alias.typ").unwrap();
     let next = vfs.apply_edit(txn(alias, 0, 0..1, "x2")).unwrap();
     assert_eq!(next.r#gen, 1);

@@ -322,11 +322,12 @@ fn directly_opened_paper_includes_parent_template_in_root() {
 #title"#,
     )
     .unwrap();
-    let Start::Project(config) = project::resolve(entry.clone()).unwrap() else {
+    let Start::Project(config) = project::resolve(entry.clone(), &Default::default()).unwrap()
+    else {
         panic!()
     };
-    assert_eq!(config.root, t.0);
-    assert_eq!(config.main, PathBuf::from("paper/paper.typ"));
+    assert_eq!(config.config.root, t.0);
+    assert_eq!(config.config.main, PathBuf::from("paper/paper.typ"));
     let (p, _) = Project::open(config, vec![], Settings::default()).unwrap();
     assert!(wait(&p, p.wanted).last_success.is_some());
     fs::write(
@@ -334,10 +335,10 @@ fn directly_opened_paper_includes_parent_template_in_root() {
         r#"#include "../../../../../../../../../../escape.typ""#,
     )
     .unwrap();
-    let Start::Project(config) = project::resolve(entry).unwrap() else {
+    let Start::Project(config) = project::resolve(entry, &Default::default()).unwrap() else {
         panic!()
     };
-    assert_eq!(config.root, folder);
+    assert_eq!(config.config.root, folder);
 }
 
 #[test]
@@ -347,7 +348,8 @@ fn opening_binary_media_never_constructs_a_typst_project() {
     for ext in ["PNG", "jpg", "jpeg", "WEBP", "gif", "svg", "pDf"] {
         let file = temp.0.join(format!("插图.{ext}"));
         fs::write(&file, [0xff, 0xd8, 0x80, 0x00]).unwrap();
-        let Start::Media(item) = project::resolve(file.clone()).unwrap() else {
+        let Start::Media(item) = project::resolve(file.clone(), &Default::default()).unwrap()
+        else {
             panic!("unexpected text route")
         };
         assert_eq!(item.bytes, 4);
@@ -360,11 +362,17 @@ fn opening_binary_media_never_constructs_a_typst_project() {
     for ext in ["typ", "bib", "md", "json", "toml", "txt"] {
         let file = temp.0.join(format!("图.png.{ext}"));
         fs::write(&file, "参考文献").unwrap();
-        assert!(matches!(project::resolve(file).unwrap(), Start::Project(_)));
+        assert!(matches!(
+            project::resolve(file, &Default::default()).unwrap(),
+            Start::Project(_)
+        ));
     }
     let folder = temp.0.join("book.pdf");
     fs::create_dir(&folder).unwrap();
-    assert!(matches!(project::resolve(folder).unwrap(), Start::Empty(_)));
+    assert!(matches!(
+        project::resolve(folder, &Default::default()).unwrap(),
+        Start::Empty(_)
+    ));
 }
 
 #[test]
@@ -387,7 +395,7 @@ fn pdf_handler_receives_one_literal_absolute_argument() {
 fn empty_folder_requires_explicit_creation_and_never_overwrites() {
     let temp = Temp::new();
     assert!(matches!(
-        project::resolve(temp.0.clone()).unwrap(),
+        project::resolve(temp.0.clone(), &Default::default()).unwrap(),
         Start::Empty(_)
     ));
     let path = project::create(&temp.0, K::CreateMain, false).unwrap();
@@ -611,4 +619,255 @@ fn connected_replay_records_only_observed_events() {
         ..Default::default()
     });
     assert_eq!(driver.performance().total_pages, Some(3));
+}
+
+#[test]
+fn directory_entry_ranking_and_persisted_main_respect_workspace_boundaries() {
+    let _lane = WORKFLOW.lock();
+    let t = Temp::new();
+    let other = Temp::new();
+    for ignored in typeditor_core::vfs::IGNORED_TREE_DIRS {
+        let dir = t.0.join(ignored);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("hidden.typ"), "= Not an entry").unwrap();
+    }
+    for (path, body) in [
+        ("main.typ", ""),
+        ("a.typ", "#let template(body) = [= Helper\n#body]"),
+        ("b.typ", "// #show: helper\n#let f=42"),
+        ("book.typ", "= 文稿\n正文"),
+        ("chapter.typ", "= Annex"),
+    ] {
+        fs::write(t.0.join(path), body).unwrap();
+    }
+    let mut settings = Settings::default();
+    let choose = |s: &Settings| {
+        let Start::Project(plan) = project::resolve(t.0.clone(), &s.workspace_mains).unwrap()
+        else {
+            panic!()
+        };
+        plan
+    };
+    let plan = choose(&settings);
+    assert_eq!(plan.config.main, PathBuf::from("book.typ"));
+    let (p, _) = Project::open(plan, vec![], settings.clone()).unwrap();
+    assert_eq!(p.files.len(), 5);
+    settings.remember_main(p.root(), std::path::Path::new("chapter.typ"));
+    settings.remember_main(&other.0, std::path::Path::new("other.typ"));
+    let restored: Settings =
+        serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+    assert_eq!(restored.workspace_mains.len(), 2);
+    assert_eq!(choose(&restored).config.main, PathBuf::from("chapter.typ"));
+    fs::remove_file(t.0.join("chapter.typ")).unwrap();
+    assert_eq!(choose(&restored).config.main, PathBuf::from("book.typ"));
+    fs::write(t.0.join("main.typ"), "Preferred").unwrap();
+    assert_eq!(choose(&restored).config.main, PathBuf::from("main.typ"));
+    fs::write(t.0.join("chapter.typ"), "= Restored").unwrap();
+    assert_eq!(choose(&restored).config.main, PathBuf::from("main.typ"));
+}
+
+#[test]
+fn absolute_asset_references_promote_only_to_the_nearest_matching_ancestor() {
+    let t = Temp::new();
+    let folder = t.0.join("docs/nested");
+    fs::create_dir_all(&folder).unwrap();
+    let entry = folder.join("entry.typ");
+    for expr in [
+        r#"#image("/assets/figure.png")"#,
+        r#"#bibliography("/assets/ref.bib")"#,
+        r#"#include "/assets/body.typ""#,
+        r#"#import "/assets/lib.typ": *"#,
+    ] {
+        fs::write(
+            &entry,
+            format!("// #image(\"/not-real.png\")\n#import \"../theme.typ\": *\n{expr}"),
+        )
+        .unwrap();
+        let asset = expr.split('"').nth(1).unwrap().trim_start_matches('/');
+        let target = t.0.join(asset);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, b"test").unwrap();
+        let Start::Project(plan) = project::resolve(entry.clone(), &Default::default()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(plan.config.root, t.0);
+        let near = t.0.join("docs").join(asset);
+        fs::create_dir_all(near.parent().unwrap()).unwrap();
+        fs::write(near, b"test").unwrap();
+        let Start::Project(plan) = project::resolve(entry.clone(), &Default::default()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(plan.config.root, t.0.join("docs"));
+    }
+}
+
+#[test]
+fn metadata_cards_precede_editor_and_vfs_admission() {
+    use super::{
+        media::{Kind, TEXT_LIMIT},
+        project::Opened,
+    };
+    let _lane = WORKFLOW.lock();
+    let t = Temp::new();
+    fs::write(t.0.join("main.typ"), "= Main").unwrap();
+    let p = t.open();
+    let large = t.0.join("large.typ");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(TEXT_LIMIT + 1)
+        .unwrap();
+    let binary = t.0.join("binary.unknown");
+    fs::write(&binary, b"prefix\0tail").unwrap();
+    let invalid = t.0.join("bad.typ");
+    fs::write(&invalid, b"hey\xff").unwrap();
+    for (path, kind) in [
+        (large, Kind::TooLarge),
+        (binary, Kind::Binary),
+        (invalid, Kind::Binary),
+    ] {
+        let Start::Media(item) = project::resolve(path.clone(), &Default::default()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(item.kind, kind);
+        assert_eq!(item.bytes, path.metadata().unwrap().len());
+        let project::TabContent::Attachment(card) = Opened::inspect(&p.vfs, &path).unwrap() else {
+            panic!()
+        };
+        assert_eq!(card.kind, kind);
+        assert!(
+            project::Engine::open(
+                ProjectConfig::new(&t.0, path.file_name().unwrap()),
+                &Settings::default()
+            )
+            .is_err()
+        );
+        // A previous VFS read would retain the rejected bytes in its file version.
+        fs::write(&path, "safe").unwrap();
+        assert!(matches!(
+            Opened::inspect(&p.vfs, &path).unwrap(),
+            project::TabContent::Document(_)
+        ));
+    }
+    let split = t.0.join("boundary.txt");
+    fs::write(&split, format!("{}中", "a".repeat(8191))).unwrap();
+    assert!(matches!(
+        project::resolve(split.clone(), &Default::default()).unwrap(),
+        Start::Project(_)
+    ));
+    assert!(matches!(
+        Opened::inspect(&p.vfs, &split).unwrap(),
+        project::TabContent::Document(_)
+    ));
+}
+
+#[test]
+fn headless_protocol_compiles_and_queries_a_real_document() -> gpui::Result<()> {
+    let _lane = WORKFLOW.lock();
+    let t = Temp::new();
+    fs::write(t.0.join("main.typ"), "= Hello\nA paragraph here.")?;
+    fs::write(t.0.join("data.bin"), b"hi\0")?;
+    let commands = r#"{"cmd":"status"}
+{"cmd":"compile"}
+{"cmd":"outline"}
+{"cmd":"diagnostics"}
+{"cmd":"memory"}
+{"cmd":"inspect_file","path":"data.bin"}
+{"cmd":"jump_from_cursor","file":"main.typ","offset":12}
+{"cmd":"inspect_file","path":"../escape"}
+invalid
+{"cmd":"quit"}
+{"cmd":"status"}
+"#;
+    let config = ProjectConfig::new(&t.0, "main.typ");
+    let mut output = vec![];
+    super::headless::serve(
+        config.clone(),
+        &Settings::default(),
+        commands.as_bytes(),
+        &mut output,
+    )?;
+    let replies: Vec<serde_json::Value> = String::from_utf8(output)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(replies.len(), 10);
+    assert!(replies[..7].iter().all(|r| r["ok"] == true), "{replies:?}");
+    assert_eq!(replies[0]["pages"], 1);
+    assert_eq!(replies[1]["outcome"], "success");
+    assert_ne!(replies[0]["sequence"], replies[1]["sequence"]);
+    assert_eq!(replies[2]["outline"][0]["title"], "Hello");
+    assert_eq!(replies[3]["diagnostics"], serde_json::json!([]));
+    assert!(replies[4]["compile_paused"].is_boolean());
+    assert_eq!(replies[5]["kind"], "binary");
+    assert_eq!(replies[6]["positions"][0]["page"], 1);
+    assert_eq!(replies[7]["ok"], false);
+    assert_eq!(replies[8]["ok"], false);
+    assert_eq!(replies[9]["cmd"], "quit");
+    fs::write(t.0.join("main.typ"), "#unknown()")?;
+    let mut failure = Vec::new();
+    super::headless::serve(
+        config,
+        &Settings::default(),
+        b"{\"cmd\":\"diagnostics\"}\n".as_slice(),
+        &mut failure,
+    )?;
+    let result: serde_json::Value = serde_json::from_slice(&failure)?;
+    assert_eq!(result["diagnostics"][0]["severity"], "error");
+    Ok(())
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn compile_pause_and_deferred_preview_offer_a_real_retry() {
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window("= Intro");
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings =
+                serde_json::from_str(r#"{"compile_mode":"manual","reduce_motion":true}"#).unwrap();
+            let id = s.project.as_ref().unwrap().wanted;
+            s.expect(id, BuildTrigger::Edit, w, cx);
+            s.start_canvas(w, cx);
+            let project = s.project.as_ref().unwrap();
+            assert!(project.deferred);
+            assert_eq!(s.compile_badge(project).0, s.t(K::CompileDeferred));
+        })
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("preview-retry").is_some());
+    visual.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.apply_memory(
+                super::MemoryStatus {
+                    compile_paused: true,
+                    pressure: super::Pressure::Critical,
+                    rss_bytes: Some(4 << 30),
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(
+                s.compile_badge(s.project.as_ref().unwrap()).0,
+                s.t(K::MemoryPaused)
+            );
+        })
+    });
+    visual.run_until_parked();
+    let retry = visual.debug_bounds("preview-retry").unwrap();
+    visual.simulate_click(retry.center(), Default::default());
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let p = s.project.as_ref().unwrap();
+            assert!(!p.deferred);
+            assert_eq!(p.compiler.status().wanted, Some(p.wanted));
+            s.apply_memory(super::MemoryStatus::default(), cx);
+        })
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("preview-retry").is_none());
+    app.quit();
 }

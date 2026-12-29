@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 const GIB: u64 = 1 << 30;
 
@@ -46,8 +46,11 @@ impl MemoryStatus {
     }
 }
 
-#[derive(Default)]
 struct Policy {
+    warning: u64,
+    critical: u64,
+    recover: u64,
+    normal: u64,
     status: MemoryStatus,
     alert: Pressure,
     above: bool,
@@ -56,6 +59,28 @@ struct Policy {
 }
 
 impl Policy {
+    // Unavailable RAM information falls back to the small-machine limits.
+    fn for_ram(total: u64) -> Self {
+        Self::with_thresholds(
+            (total / 8).clamp(2 * GIB, 4 * GIB),
+            (total / 6).clamp(3 * GIB, 6 * GIB),
+        )
+    }
+
+    fn with_thresholds(warning_bytes: u64, critical_bytes: u64) -> Self {
+        Self {
+            warning: warning_bytes,
+            critical: critical_bytes,
+            recover: critical_bytes * 5 / 6,
+            normal: warning_bytes * 17 / 20,
+            status: MemoryStatus::default(),
+            alert: Pressure::Normal,
+            above: false,
+            below_critical: None,
+            below_warning: None,
+        }
+    }
+
     fn finish(&self) -> Option<usize> {
         match self.status.pressure {
             Pressure::Normal => Some(5),
@@ -66,7 +91,7 @@ impl Policy {
 
     fn sample(&mut self, now: Instant, rss: Option<u64>, idle: bool) -> Option<usize> {
         self.status.rss_bytes = rss;
-        let high = rss.is_some_and(|n| n >= 2 * GIB);
+        let high = rss.is_some_and(|n| n >= self.warning);
         let warning = self.alert == Pressure::Warning || (high && self.above);
         self.above = high;
         self.update(now, warning, idle)
@@ -87,18 +112,15 @@ impl Policy {
         }
         let state = &mut self.status;
         let critical =
-            self.alert == Pressure::Critical || state.rss_bytes.is_some_and(|n| n >= 3 * GIB);
+            self.alert == Pressure::Critical || state.rss_bytes.is_some_and(|n| n >= self.critical);
         let recover = sustained(
             &mut self.below_critical,
-            self.alert != Pressure::Critical && state.rss_bytes.is_some_and(|n| n < 5 * GIB / 2),
+            self.alert != Pressure::Critical && state.rss_bytes.is_some_and(|n| n < self.recover),
             now,
         );
         let normal = sustained(
             &mut self.below_warning,
-            self.alert == Pressure::Normal
-                && state
-                    .rss_bytes
-                    .is_some_and(|n| n.saturating_mul(10) < 17 * GIB),
+            self.alert == Pressure::Normal && state.rss_bytes.is_some_and(|n| n < self.normal),
             now,
         );
         if critical {
@@ -135,7 +157,11 @@ pub(super) enum Event {
 pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
     let pid = Pid::from_u32(std::process::id());
     let mut sys = System::new();
-    let mut policy = Policy::default();
+    let total = sys.as_mut().map_or(0, |sys| {
+        sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        sys.total_memory()
+    });
+    let mut policy = Policy::for_ram(total);
     let mut retired = Retired::default();
     let mut projects = 0usize;
     let mut closing = false;
@@ -194,6 +220,8 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
                 transition.or_else(|| age.and_then(|_| policy.finish()))
             };
         }
+        // Admission and UI state must be visible before potentially costly drops.
+        runtime.update_memory(policy.status);
         retired.sweep();
         if closing && retired.typst_drained() {
             closing = false;
@@ -203,13 +231,8 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
             let start = Instant::now();
             typst::comemo::evict(age);
             policy.status.last_eviction = Some((age, start.elapsed()));
+            runtime.memory.lock().last_eviction = policy.status.last_eviction;
             tracing::debug!(age,elapsed=?start.elapsed(),"Typst cache eviction");
-        }
-        let paused = policy.status.compile_paused;
-        let was_paused =
-            std::mem::replace(&mut *runtime.memory.lock(), policy.status).compile_paused;
-        if was_paused != paused {
-            runtime.wake()
         }
     }
 }
@@ -218,8 +241,51 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
 mod tests {
     use super::*;
     #[test]
+    fn ram_thresholds_scale_between_floor_and_cap() {
+        for (ram, warning, critical) in [
+            (0, 2 * GIB, 3 * GIB),
+            (8, 2 * GIB, 3 * GIB),
+            (16, 2 * GIB, 3 * GIB),
+            (24, 3 * GIB, 4 * GIB),
+            (32, 4 * GIB, 32 * GIB / 6),
+            (64, 4 * GIB, 6 * GIB),
+            (256, 4 * GIB, 6 * GIB),
+        ] {
+            let p = Policy::for_ram(ram * GIB);
+            assert_eq!((p.warning, p.critical), (warning, critical));
+            assert_eq!((p.normal, p.recover), (warning * 17 / 20, critical * 5 / 6));
+        }
+    }
+
+    #[test]
+    fn scaled_pressure_recovers_only_below_each_watermark() {
+        let mut p = Policy::for_ram(64 * GIB);
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        p.sample(t, Some(3 * GIB), true);
+        p.sample(at(1), Some(3 * GIB), true);
+        assert_eq!(p.status.pressure, Pressure::Normal);
+        assert_eq!(p.sample(at(2), Some(4 * GIB), true), None);
+        assert_eq!(p.sample(at(3), Some(4 * GIB), true), Some(2));
+        assert_eq!(p.sample(at(4), Some(6 * GIB), true), Some(0));
+        p.sample(at(5), Some(6 * GIB), true);
+        p.sample(at(6), Some(p.recover), true);
+        p.sample(at(16), Some(p.recover), true);
+        assert!(p.status.compile_paused);
+        p.sample(at(17), Some(p.recover - 1), true);
+        assert_eq!(p.sample(at(27), Some(p.recover - 1), true), Some(2));
+        assert!(!p.status.compile_paused);
+        p.sample(at(28), Some(p.normal), true);
+        p.sample(at(38), Some(p.normal), true);
+        assert_eq!(p.status.pressure, Pressure::Warning);
+        p.sample(at(39), Some(p.normal - 1), true);
+        p.sample(at(49), Some(p.normal - 1), true);
+        assert_eq!(p.status.pressure, Pressure::Normal);
+    }
+
+    #[test]
     fn memory_hysteresis_and_once_per_transition() {
-        let mut p = Policy::default();
+        let mut p = Policy::with_thresholds(2 * GIB, 3 * GIB);
         let t = Instant::now();
         let at = |s| t + Duration::from_secs(s);
         assert_eq!(p.finish(), Some(5));

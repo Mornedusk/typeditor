@@ -32,6 +32,22 @@ fn standalone(
 }
 
 #[test]
+fn only_fresh_typst_invocations_advance_maintenance() {
+    let mut compiler = Compiler::default();
+    for n in 1..=65 {
+        let eq = format!("$x_{n}$");
+        let list = standalone(&mut compiler, &eq, &eq).unwrap();
+        assert_eq!(compiler.fresh_compiles, n % 32);
+        let hit = standalone(&mut compiler, &eq, &eq).unwrap();
+        assert!(Arc::ptr_eq(&list, &hit));
+        assert_eq!(compiler.fresh_compiles, n % 32);
+    }
+    let invalid = "$missingmathidentifier$";
+    assert!(standalone(&mut compiler, invalid, invalid).is_none());
+    assert_eq!(compiler.fresh_compiles, 2);
+}
+
+#[test]
 fn inline_probes_display_and_real_outlines() {
     let mut compiler = Compiler::default();
     for eq in [

@@ -474,7 +474,24 @@ impl Workbench {
                         .flex_shrink_0()
                         .text_size(px(12.))
                         .text_color(rgb(self.ui().text_muted))
-                        .child(div().truncate().child(text)),
+                        .child(div().flex_1().min_w_0().truncate().child(text))
+                        .when(project::is_typ(path) && path != p.main(), |row| {
+                            let entry = tab.path.clone();
+                            row.child(
+                                self.action(
+                                    "pin-active-entry",
+                                    self.t(K::SetMainEntry),
+                                    false,
+                                    cx,
+                                    move |s, w, cx| {
+                                        s.intent(AppIntent::SetMainEntry(entry.clone()), w, cx)
+                                    },
+                                )
+                                .h(px(21.))
+                                .flex_shrink_0()
+                                .text_color(rgb(self.ui().text_secondary)),
+                            )
+                        }),
                 )
             }
         }

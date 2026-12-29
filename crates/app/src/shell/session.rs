@@ -65,12 +65,19 @@ impl Workbench {
         );
     }
     pub(super) fn open(&mut self, path: PathBuf, w: &mut Window, cx: &mut Cx) {
+        self.open_request(launch::Open::Path(path), w, cx)
+    }
+    pub(super) fn open_request(&mut self, request: launch::Open, w: &mut Window, cx: &mut Cx) {
         self.nav_serial += 1;
         let serial = self.nav_serial;
+        let mains = self.settings.workspace_mains.clone();
         work(
             w,
             cx,
-            move || project::resolve(path),
+            move || match request {
+                launch::Open::Path(path) => project::resolve(path, &mains),
+                launch::Open::Exact(config) => project::explicit(config),
+            },
             move |s, result, w, cx| {
                 if s.nav_serial != serial {
                     return;
@@ -78,16 +85,17 @@ impl Workbench {
                 match result {
                     Err(e) => s.notify_error(K::OpenFailed, e, cx),
                     Ok(Start::Media(file)) => s.open_attachment(file, w, cx),
-                    Ok(Start::Project(config))
+                    Ok(Start::Project(plan))
                         if s.project.as_ref().is_some_and(|p| {
-                            config.root == p.root()
-                                && config
+                            plan.config.root == p.root()
+                                && plan
+                                    .config
                                     .main
                                     .extension()
                                     .is_some_and(|e| !e.eq_ignore_ascii_case("typ"))
                         }) =>
                     {
-                        s.navigate(config.main, None, w, cx)
+                        s.navigate(plan.config.main, None, w, cx)
                     }
                     Ok(_) if s.export.busy() || s.tabs.iter().any(|t| t.dirty(cx)) => {
                         s.notify_error(
@@ -110,7 +118,7 @@ impl Workbench {
 
     pub(super) fn load(
         &mut self,
-        config: ProjectConfig,
+        plan: impl Into<project::Plan>,
         retain: bool,
         w: &mut Window,
         cx: &mut Cx,
@@ -119,6 +127,7 @@ impl Workbench {
             self.notify_error(K::ExportWriting, "", cx);
             return;
         }
+        let plan = plan.into();
         let versions = self.tab_versions(cx);
         let overlays = if retain {
             self.tabs
@@ -141,7 +150,7 @@ impl Workbench {
         work(
             w,
             cx,
-            move || Project::open(config, overlays, settings),
+            move || Project::open(plan, overlays, settings),
             move |s, result, w, cx| {
                 if serial != s.generation {
                     retire(result, cx);
@@ -194,7 +203,7 @@ impl Workbench {
         self.follow_serial += 1;
         self.settled = None;
         self.perf = PerfSnapshot::default();
-        self.pressure = Pressure::Normal;
+        self.memory = MemoryStatus::default();
         self.drawer = Drawer::default();
         self.export = Export::default();
         if !retain {
@@ -211,6 +220,7 @@ impl Workbench {
                 v.set_build(p.wanted, cx);
             })
         }
+        self.settings.remember_main(p.root(), p.main());
         self.settings.recent.retain(|path| path != &doc.path);
         self.settings.recent.insert(0, doc.path.clone());
         self.settings.recent.truncate(6);
@@ -348,10 +358,9 @@ impl Workbench {
             return;
         }
         p.wanted = build;
-        if !p.missing
-            && self.settings.should_compile(trigger)
-            && let Err(e) = p.compiler.request(build, trigger)
-        {
+        let deferred = p.missing || !self.settings.should_compile(trigger);
+        p.deferred = deferred;
+        if !deferred && let Err(e) = p.compiler.request(build, trigger) {
             self.notify_error(K::CompileFailed, e, cx);
             return;
         }
@@ -364,7 +373,10 @@ impl Workbench {
         #[cfg(feature = "desktop")]
         if let Some(canvas) = &self.canvas {
             canvas.update(cx, |v, cx| {
-                v.expect_build(build, trigger == BuildTrigger::Edit);
+                v.set_compile_deferred(deferred, cx);
+                if !deferred {
+                    v.expect_build(build, trigger == BuildTrigger::Edit);
+                }
                 cx.notify()
             })
         }
@@ -427,6 +439,7 @@ impl Workbench {
         }));
         // A fast initial publication can precede installation of the window.
         self.refresh_project(w, cx);
+        self.sample(cx);
     }
 
     pub(super) fn refresh_project(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -478,7 +491,9 @@ impl Workbench {
                     };
                     p.scanning = false;
                     let again = std::mem::take(&mut p.rescan);
+                    let changed = p.missing != missing;
                     let restored = p.missing && !missing;
+                    let update = files.is_some() || changed;
                     let current = p.vfs.build_id();
                     p.missing = missing;
                     if let Some(files) = files {
@@ -487,11 +502,15 @@ impl Workbench {
                     }
                     if restored {
                         s.expect(current, BuildTrigger::Refresh, w, cx)
+                    } else if changed {
+                        s.expect(current, BuildTrigger::ExternalChange, w, cx)
                     }
                     if again {
                         s.refresh_files(w, cx)
                     }
-                    cx.notify()
+                    if update {
+                        cx.notify()
+                    }
                 },
             );
         }

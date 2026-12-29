@@ -181,6 +181,7 @@ pub(super) struct AppSettings {
     render_workers: usize,
     pub hud_details: bool,
     pub recent: Vec<PathBuf>,
+    pub workspace_mains: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     category: Category,
     #[serde(skip)]
@@ -239,6 +240,7 @@ impl Default for AppSettings {
             render_workers: 2,
             hud_details: true,
             recent: vec![],
+            workspace_mains: Default::default(),
             category: Category::General,
             editing: EditField::None,
             invalid: false,
@@ -267,6 +269,15 @@ fn valid_font(name: &str) -> bool {
 }
 
 impl AppSettings {
+    pub fn remember_main(&mut self, root: &Path, main: &Path) {
+        // VFS has canonicalized the root and verified main is relative.
+        if project::is_typ(main)
+            && let (Some(key), Some(entry)) = (root.to_str(), main.to_str())
+        {
+            self.workspace_mains
+                .insert(key.to_owned(), entry.to_owned());
+        }
+    }
     pub fn show_shortcuts(&mut self) {
         self.category = Category::Shortcuts;
     }

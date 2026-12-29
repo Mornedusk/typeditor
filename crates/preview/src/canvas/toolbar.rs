@@ -231,6 +231,7 @@ impl PreviewCanvas {
                 cx.emit(CanvasEvent::Paper(paper));
             }
             K::ViewProblems => cx.emit(CanvasEvent::Problems),
+            K::RetryCompile => cx.emit(CanvasEvent::RetryCompile),
             K::Thumbnails => self.set_thumbnails(!self.strip.open),
             K::More => self.bar.menu = (menu != Some(Menu::More)).then_some(Menu::More),
             K::ExportFormat => self.bar.menu = (menu != Some(Menu::Export)).then_some(Menu::Export),
@@ -280,10 +281,17 @@ impl PreviewCanvas {
             K::JumpToPage => Some("ctrl-g"),
             K::PreviousPage => Some("pageup"),
             K::NextPage => Some("pagedown"),
+            K::RetryCompile => Some("ctrl-enter"),
             _ => None,
         };
         div()
             .id(("preview-control", key as usize))
+            .when(key == K::RetryCompile, |d| {
+                d.debug_selector(|| "preview-retry".into())
+                    .flex_none()
+                    .bg(rgb(ui.accent_selected))
+                    .text_color(rgb(ui.accent_fg))
+            })
             .role(Role::Button)
             .aria_label(label.clone())
             .h(px(25.))
@@ -537,7 +545,52 @@ impl PreviewCanvas {
                     .into_any_element(),
             );
         }
-        if let Some(failure) = &self.builds.failure {
+        let deferred_prompt = self.compile.deferred && total == 0 && self.builds.failure.is_none();
+        if self.compile.pause.is_some() || deferred_prompt {
+            let message = match self.compile.pause {
+                Some(MemoryPause {
+                    gib_tenths: Some(n),
+                }) => format!("{} · {}.{} GiB", text(K::MemoryPaused), n / 10, n % 10).into(),
+                Some(_) => text(K::MemoryPaused),
+                None => text(K::CompileDeferred),
+            };
+            let stacked = total == 0 || width < 490.;
+            let top = if total == 0 {
+                (32. + self.nav.view.height * 0.45 - 30.).max(38.)
+            } else {
+                38.
+            };
+            let retry = format!("{} (Ctrl+Enter)", text(K::RetryCompile));
+            items.push(
+                div()
+                    .absolute()
+                    .top(px(top as f32))
+                    .left(px(8.))
+                    .right(px(8.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("preview-compile-notice")
+                            .occlude()
+                            .flex()
+                            .when(stacked, |d| d.flex_col())
+                            .max_w_full()
+                            .items_center()
+                            .gap(px(6.))
+                            .p(px(6.))
+                            .rounded(px(8.))
+                            .bg(rgb(ui.bg_elevated))
+                            .border_1()
+                            .border_color(rgb(ui.border_subtle))
+                            .text_size(px(12.))
+                            .shadow_md()
+                            .child(div().px(px(4.)).child(message))
+                            .child(self.button(K::RetryCompile, Some(retry.into()), cx)),
+                    )
+                    .into_any_element(),
+            );
+        } else if let Some(failure) = &self.builds.failure {
             let state = if total == 0 {
                 K::CompileFailed
             } else {
@@ -589,8 +642,8 @@ impl PreviewCanvas {
                     .into_any_element(),
             );
         }
-        if let Some(start) = self.builds.pending_since
-            && now.saturating_sub(start) >= 150
+        if let Some(due) = self.compile.progress_at(&self.builds)
+            && now >= due
         {
             let x = if self.nav.reduced {
                 0.

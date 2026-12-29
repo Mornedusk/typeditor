@@ -158,10 +158,34 @@ fn mib(n: u64) -> String {
 }
 
 impl Workbench {
+    pub(super) fn apply_memory(&mut self, memory: MemoryStatus, cx: &mut Cx) {
+        let previous = std::mem::replace(&mut self.memory, memory);
+        let changed = previous.pressure != memory.pressure
+            || previous.compile_paused != memory.compile_paused;
+        if !changed && (!memory.compile_paused || previous.rss_bytes == memory.rss_bytes) {
+            return;
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, |v, cx| {
+                v.set_compile_paused(memory.compile_paused, memory.rss_bytes, cx);
+                if previous.pressure != memory.pressure {
+                    v.set_pressure(!memory.allow_prefetch());
+                    v.set_budget(
+                        (memory.preview_budget((self.settings.budget as u64) << 20) >> 20) as usize,
+                    );
+                    cx.notify()
+                }
+            });
+        }
+        cx.notify()
+    }
     pub(super) fn sample(&mut self, cx: &mut Cx) {
         self.check_conflicts(cx);
         let Some(p) = &self.project else { return };
         let memory = p.compiler.memory_status();
+        self.apply_memory(memory, cx);
+        let Some(p) = &self.project else { return };
         let old_page = self.perf.current_page;
         let perf = PerfSnapshot {
             compile_ms: p.latest.as_ref().map(|b| b.compile_ms),
@@ -175,16 +199,6 @@ impl Workbench {
         let mut perf = perf;
         #[cfg(feature = "desktop")]
         if let Some(canvas) = &self.canvas {
-            if self.pressure != memory.pressure {
-                canvas.update(cx, |v, cx| {
-                    v.set_pressure(!memory.allow_prefetch());
-                    v.set_budget(
-                        (memory.preview_budget((self.settings.budget as u64) << 20) >> 20) as usize,
-                    );
-                    cx.notify()
-                });
-                self.pressure = memory.pressure;
-            }
             let stats = canvas.read(cx).stats();
             perf.cache_used_bytes = Some(stats.used() as u64);
             perf.cache_budget_bytes = Some(stats.budget as u64);
@@ -615,11 +629,13 @@ impl Workbench {
                 )
             })
     }
-    fn compile_badge(&self, p: &Project) -> (String, u32) {
+    pub(super) fn compile_badge(&self, p: &Project) -> (String, u32) {
         let ui = self.ui();
-        let memory = p.compiler.memory_status();
-        if memory.compile_paused {
-            return (self.t(K::MemoryPressure), ui.diagnostic_warning);
+        if self.memory.compile_paused {
+            return (self.t(K::MemoryPaused), ui.diagnostic_warning);
+        }
+        if p.deferred {
+            return (self.t(K::CompileDeferred), ui.text_muted);
         }
         let status = p.compiler.status();
         if status.running.is_some() || status.pending.is_some() {

@@ -7,6 +7,8 @@ use std::{io, process::Command};
 pub(super) enum Kind {
     Image,
     Pdf,
+    Binary,
+    TooLarge,
 }
 
 impl Kind {
@@ -25,7 +27,36 @@ pub(super) struct Attachment {
     pub bytes: u64,
 }
 
+pub(super) const TEXT_LIMIT: u64 = 32 << 20;
+
 impl Attachment {
+    pub fn from_check(path: &Path, check: typeditor_core::vfs::FileKindCheck) -> Option<Self> {
+        use typeditor_core::vfs::FileKindCheck;
+        let (kind, bytes) = match check {
+            FileKindCheck::Text { .. } => return None,
+            FileKindCheck::Binary { bytes } => (Kind::Binary, bytes),
+            FileKindCheck::TooLarge { bytes, .. } => (Kind::TooLarge, bytes),
+        };
+        Some(Self {
+            path: path.into(),
+            kind,
+            bytes,
+        })
+    }
+
+    pub fn inspect(path: &Path) -> io::Result<Option<Self>> {
+        if let Some(kind) = Kind::of(path) {
+            return Ok(Some(Self {
+                path: path.into(),
+                kind,
+                bytes: path.metadata()?.len(),
+            }));
+        }
+        let check = typeditor_core::vfs::inspect_path_for_editor(path, TEXT_LIMIT)
+            .map_err(io::Error::other)?;
+        Ok(Self::from_check(path, check))
+    }
+
     fn metadata(&self) -> String {
         let format = self
             .path
@@ -38,10 +69,23 @@ impl Attachment {
             format!("{} B", self.bytes)
         } else if self.bytes < 1024 * 1024 {
             format!("{:.1} KiB", bytes / 1024.)
+        } else if self.bytes < 1 << 30 {
+            format!("{:.2} MiB", bytes / (1 << 20) as f64)
+        } else if self.bytes < 1 << 40 {
+            format!("{:.2} GiB", bytes / (1_u64 << 30) as f64)
         } else {
-            format!("{:.2} MiB", bytes / (1024. * 1024.))
+            format!("{:.2} TiB", bytes / (1_u64 << 40) as f64)
         };
-        format!("{format}   ·   {size}")
+        let size = if self.bytes >= 1024 {
+            format!("{size} ({} B)", self.bytes)
+        } else {
+            size
+        };
+        if format.is_empty() {
+            size
+        } else {
+            format!("{format}   ·   {size}")
+        }
     }
 }
 
@@ -98,7 +142,7 @@ impl Zoom {
 struct Pan(u64);
 
 enum Content {
-    Pdf,
+    Metadata,
     Loading,
     Failed,
     Image(Arc<RenderImage>),
@@ -137,7 +181,7 @@ impl Workbench {
         }
         let id = self.nav_serial;
         let content = match file.kind {
-            Kind::Pdf => Content::Pdf,
+            Kind::Pdf | Kind::Binary | Kind::TooLarge => Content::Metadata,
             Kind::Image => {
                 // GPUI performs its guarded local-file read, animation decoding and
                 // SVG rasterization inside the future on the background executor.
@@ -208,10 +252,21 @@ impl Workbench {
         }
     }
 
-    fn pdf_card(&self, file: &Attachment, cx: &mut Cx) -> Stateful<Div> {
+    fn metadata_card(&self, file: &Attachment, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
         let path = file.path.clone();
         let title = name(&path);
+        let (kind, explanation) = match file.kind {
+            Kind::Binary => (L::BinaryFile, L::BinaryExplanation),
+            Kind::TooLarge => (L::LargeFile, L::LargeExplanation),
+            _ => (L::ExternalPdf, L::PdfExplanation),
+        };
+        let pdf = file.kind == Kind::Pdf;
+        let action = if pdf {
+            self.settings.label(L::OpenPdfViewer)
+        } else {
+            self.t(K::RevealInFileManager)
+        };
         let card = col()
             .p_4()
             .gap_3()
@@ -225,7 +280,7 @@ impl Workbench {
                 row()
                     .gap_2()
                     .child(chrome::icon("document", 20., ui.accent_fg))
-                    .child(self.settings.label(L::ExternalPdf))
+                    .child(self.settings.label(kind))
                     .child(spacer())
                     .child(file.metadata()),
             )
@@ -244,11 +299,11 @@ impl Workbench {
             .child(
                 div()
                     .text_color(rgb(ui.text_secondary))
-                    .child(self.settings.label(L::PdfExplanation)),
+                    .child(self.settings.label(explanation)),
             )
             .child(row().child(self.primary_action(
-                "open-pdf",
-                self.settings.label(L::OpenPdfViewer),
+                "attachment-action",
+                action,
                 "external",
                 cx,
                 move |_, w, cx| {
@@ -256,7 +311,13 @@ impl Workbench {
                     work(
                         w,
                         cx,
-                        move || open_pdf(&path),
+                        move || {
+                            if pdf {
+                                open_pdf(&path)
+                            } else {
+                                typeditor_sidebar::panels::reveal(&path)
+                            }
+                        },
                         |s, result, _, cx| {
                             if let Err(e) = result {
                                 s.notify_error(K::OpenFailed, e, cx)
@@ -265,21 +326,25 @@ impl Workbench {
                     );
                 },
             )));
-        col().id("pdf-view").flex_1().overflow_y_scroll().child(
-            col()
-                .min_h_full()
-                .items_center()
-                .justify_center()
-                .p_3()
-                .child(card),
-        )
+        col()
+            .id("attachment-view")
+            .flex_1()
+            .overflow_y_scroll()
+            .child(
+                col()
+                    .min_h_full()
+                    .items_center()
+                    .justify_center()
+                    .p_3()
+                    .child(card),
+            )
     }
 
     pub(super) fn media_body(&self, tab: &MediaTab, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let body = col().flex_1().bg(rgb(ui.bg_canvas));
         let image = match &tab.content {
-            Content::Pdf => return body.child(self.pdf_card(&tab.file, cx)),
+            Content::Metadata => return body.child(self.metadata_card(&tab.file, cx)),
             Content::Image(image) => image,
             Content::Loading | Content::Failed => {
                 return body

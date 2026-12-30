@@ -42,15 +42,31 @@ fn collapse_secondary_values_before_hiding_model() {
     assert_eq!(allocation(142., 420., 115., &[60., 64.]), (24., true));
 }
 
-fn usage_ring(progress: Option<f64>, ui: UiColorTokens) -> Div {
-    let p = progress.unwrap_or_default().clamp(0., 100.) as f32;
-    let color = if p >= 95. {
+fn usage_color(p: f32, ui: UiColorTokens) -> u32 {
+    if p >= 95. {
         ui.diagnostic_error
     } else if p >= 80. {
         ui.diagnostic_warning
     } else {
-        ui.accent_fg
-    };
+        ui.text_secondary
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn usage_color_only_changes_at_actual_thresholds() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let ui = *Theme::new(mode).ui();
+        assert_eq!(usage_color(79.99, ui), ui.text_secondary);
+        assert_eq!(usage_color(80., ui), ui.diagnostic_warning);
+        assert_eq!(usage_color(94.99, ui), ui.diagnostic_warning);
+        assert_eq!(usage_color(95., ui), ui.diagnostic_error);
+    }
+}
+
+fn usage_ring(progress: Option<f64>, ui: UiColorTokens) -> Div {
+    let p = progress.unwrap_or_default().clamp(0., 100.) as f32;
+    let color = usage_color(p, ui);
     div()
         .debug_selector(|| "usage-ring".into())
         .size(px(14.))
@@ -280,7 +296,11 @@ impl Workbench {
         // commands must never be issued into an in-flight turn.
         let locked = !model && self.assistant.chat.running();
         let arrow = options.iter().any(|o| o.choices.len() > 1);
-        let tint = self.ui().text_secondary;
+        let tint = if locked {
+            self.ui().text_muted
+        } else {
+            self.ui().text_secondary
+        };
         row()
             .id(selector)
             .debug_selector(move || selector.into())
@@ -308,14 +328,18 @@ impl Workbench {
             .when(arrow && !pending && width > 36., |d| {
                 d.child(chrome::icon("chevron-down", 12., tint).flex_shrink_0())
             })
-            .when(locked, |d| d.opacity(0.55).cursor_default())
+            .when(locked, |d| {
+                d.text_color(rgb(tint))
+                    .aria_description(self.t(K::Disabled))
+                    .cursor_default()
+            })
             .when(
                 !locked && !rows.is_empty() && (arrow || model || more),
                 |d| {
                     d.cursor_pointer()
                         .tab_index(0)
                         .hover({
-                            let bg = self.theme.toolbar_hover_bg();
+                            let bg = self.ui().bg_editor;
                             move |d| d.bg(rgb(bg))
                         })
                         .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {

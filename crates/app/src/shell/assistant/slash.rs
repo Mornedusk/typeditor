@@ -158,11 +158,7 @@ impl Workbench {
                     })
                     .children(list.rows.iter().enumerate().map(|(i, c)| {
                         let active = list.selected == i;
-                        let muted = if active {
-                            bg.selection_fg
-                        } else {
-                            ui.text_secondary
-                        };
+                        let muted = ui.text_secondary;
                         col()
                             .id(("slash", i))
                             .h(px(34.))
@@ -173,14 +169,14 @@ impl Workbench {
                             .cursor_pointer()
                             .debug_selector(move || format!("slash-row-{i}"))
                             .when(active, |d| {
-                                d.bg(rgb(bg.selection_bg))
-                                    .text_color(rgb(bg.selection_fg))
-                                    .border_l_2()
-                                    .border_color(rgb(ui.accent_fg))
+                                d.bg(rgb(bg.active_bg(bg.popup_bg)))
+                                    .text_color(rgb(ui.text_primary))
+                                    .border_2()
+                                    .px(px(6.))
+                                    .py_0()
+                                    .border_color(rgb(ui.accent_brand))
                             })
-                            .when(!active, |d| {
-                                d.hover(move |d| d.bg(rgba(bg.toolbar_hover_rgba)))
-                            })
+                            .when(!active, |d| d.hover(move |d| d.bg(rgb(ui.bg_editor))))
                             .child(
                                 row()
                                     .h(px(16.))

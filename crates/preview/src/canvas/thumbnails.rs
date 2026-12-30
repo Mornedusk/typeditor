@@ -114,7 +114,7 @@ impl PreviewCanvas {
                 );
                 let active = page == Some(i + 1);
                 let color: Hsla = rgb(if active {
-                    self.ui.accent_fg
+                    self.ui.accent_brand
                 } else {
                     self.ui.text_secondary
                 })

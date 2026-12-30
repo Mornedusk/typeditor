@@ -11,6 +11,23 @@ pub(super) fn icon(id: &'static str, size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
+/// A command names the main entry without identifying a document in the tree.
+pub(super) fn command_icon(id: &'static str, size: f32, color: u32) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .size(px(size))
+        .child(icon(id, size, color))
+        .when(id == "file-typst-main", |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(icon("main-mark", size, color)),
+            )
+        })
+}
+
 pub(super) fn breadcrumb_segments(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.split(['/', '\\']).filter(|s| !s.is_empty())
 }
@@ -58,7 +75,7 @@ impl Workbench {
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         active: bool,
-        hover: u32,
+        hover: Option<u32>,
         cx: &mut Cx,
         callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
@@ -79,12 +96,17 @@ impl Workbench {
                     .text_color(rgb(ui.text_primary))
                     .font_weight(FontWeight::SEMIBOLD)
             })
-            .when(callback.is_some(), |d| d.hover(move |d| d.bg(rgb(hover))))
             .map(|button| {
                 let Some(callback) = callback else {
-                    return button.cursor_default().opacity(0.45);
+                    return button
+                        .cursor_default()
+                        .text_color(rgb(ui.text_muted))
+                        .aria_description(self.t(K::Disabled));
                 };
                 button
+                    .when_some(hover.filter(|_| !active), |d, hover| {
+                        d.hover(move |d| d.bg(rgb(hover)))
+                    })
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, w, cx| {
                         w.prevent_default();
@@ -110,7 +132,7 @@ impl Workbench {
             id,
             label.clone(),
             active,
-            self.theme.toolbar_hover_bg(),
+            Some(self.theme.toolbar_hover_bg()),
             cx,
             Some(callback),
         )
@@ -149,11 +171,11 @@ impl Workbench {
             id,
             label.clone(),
             active,
-            self.theme.toolbar_hover_bg(),
+            Some(self.theme.toolbar_hover_bg()),
             cx,
             Some(callback),
         );
-        icon_caption(button, glyph, label, self.ui().text_primary)
+        icon_caption(button, glyph, label, self.ui().text_secondary)
     }
 
     pub(super) fn primary_action(
@@ -177,22 +199,35 @@ impl Workbench {
     ) -> Stateful<Div> {
         let theme = self.theme;
         let label = label.into();
+        let enabled = callback.is_some();
         let button = self.action_frame(
             id,
             label.clone(),
-            true,
-            theme.primary_button_bg(true),
+            false,
+            Some(theme.primary_button_bg(true)),
             cx,
             callback,
         );
-        icon_caption(
-            button,
-            glyph,
-            label,
-            theme.mode().surfaces().primary_button_fg,
-        )
-        .text_color(rgb(theme.mode().surfaces().primary_button_fg))
-        .bg(rgb(theme.primary_button_bg(false)))
+        let s = theme.mode().surfaces();
+        let ink = if enabled {
+            s.primary_button_fg
+        } else {
+            self.ui().text_muted
+        };
+        icon_caption(button, glyph, label, ink)
+            .text_color(rgb(ink))
+            .when(enabled, |d| {
+                d.font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgb(s.primary))
+                    .active(move |d| d.bg(rgb(s.primary_pressed)))
+                    .when_some(s.primary_border, |d, border| {
+                        d.shadow(vec![
+                            BoxShadow::new(px(0.), px(0.), rgb(border).into())
+                                .spread_radius(px(1.))
+                                .inset(),
+                        ])
+                    })
+            })
     }
     pub(super) fn button(
         &self,
@@ -287,16 +322,39 @@ impl Workbench {
         cx: &mut Cx,
         run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        let wash = self.theme.mode().surfaces().active_bg(host);
-        let hover = if active {
-            wash
+        self.action_frame(
+            id,
+            "",
+            false,
+            (!active).then(|| self.theme.hover_surface(host)),
+            cx,
+            Some(run),
+        )
+        .relative()
+        .aria_toggled(active.into())
+        .when(active, |d| d.bg(rgb(self.theme.active_surface(host))))
+    }
+
+    pub(super) fn tool_toggle(
+        &self,
+        id: impl Into<ElementId>,
+        active: bool,
+        host: u32,
+        cx: &mut Cx,
+        run: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
+    ) -> Stateful<Div> {
+        let enabled = run.is_some();
+        let button = self.action_frame(id, "", false, None, cx, run);
+        if enabled {
+            typeditor_theme::tokens::toggle_frame(
+                button.tab_index(0),
+                self.theme.mode(),
+                host,
+                active,
+            )
         } else {
-            self.theme.toolbar_hover_bg()
-        };
-        self.action_frame(id, "", false, hover, cx, Some(run))
-            .relative()
-            .aria_toggled(active.into())
-            .when(active, |d| d.bg(rgb(wash)))
+            button
+        }
     }
 
     fn rail(&self, cx: &mut Cx) -> Div {
@@ -383,15 +441,9 @@ impl Workbench {
                 .rounded(px(TAB_RADIUS))
                 .px_0()
                 .relative()
-                .child(icon(
-                    glyph,
-                    18.,
-                    if selected {
-                        palette.blue
-                    } else {
-                        ui.text_secondary
-                    },
-                )),
+                .tab_index(0)
+                .focus_visible(move |d| d.border_2().border_color(rgb(palette.blue)))
+                .child(icon(glyph, 18., ui.text_secondary)),
             )
         }
         rail
@@ -437,26 +489,29 @@ impl Workbench {
             .rfind('.')
             .filter(|&i| i > 0 && filename[i..].eq_ignore_ascii_case(".typ"))
             .map_or((filename, ""), |i| filename.split_at(i));
-        trail = trail.child(separator()).child(
-            row()
-                .min_w_0()
-                .child(
-                    div()
-                        .debug_selector(|| "breadcrumb-stem".into())
-                        .min_w_0()
-                        .truncate()
-                        .text_ellipsis_middle()
-                        .child(stem.to_owned()),
-                )
-                .when(!extension.is_empty(), |d| {
-                    d.child(
+        trail = trail
+            .child(separator())
+            .child(self.document_icon(&tab.path))
+            .child(
+                row()
+                    .min_w_0()
+                    .child(
                         div()
-                            .debug_selector(|| "breadcrumb-extension".into())
-                            .flex_shrink_0()
-                            .child(extension.to_owned()),
+                            .debug_selector(|| "breadcrumb-stem".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .child(stem.to_owned()),
                     )
-                }),
-        );
+                    .when(!extension.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "breadcrumb-extension".into())
+                                .flex_shrink_0()
+                                .child(extension.to_owned()),
+                        )
+                    }),
+            );
         let offset = tab.view.read(cx).selection().head_utf8;
         // Even a published error can have an index with only a partial read set.
         let current = p.compiler.search_index(p.wanted).ok();
@@ -1049,9 +1104,7 @@ impl Render for Workbench {
                     })
                     .children(self.handles(cx)),
             );
-            if self.layout.preset != LayoutPreset::Write {
-                root = root.child(self.status(width, cx))
-            }
+            root = root.children(self.status(width, cx));
         } else {
             root = self.browse_body(root, width, w, cx);
         }

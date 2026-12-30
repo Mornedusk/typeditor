@@ -14,16 +14,39 @@ use gpui_component::{
 };
 use smallvec::SmallVec;
 use typeditor_theme::{
-    contracts::{IconRole, MotionKind, PANE_PADDING_X, ROW_RADIUS},
+    contracts::{MotionKind, PANE_PADDING_X, ROW_RADIUS},
     tokens::{popup_frame, popup_frame_compact},
 };
-fn control_role(key: K, active: bool) -> IconRole {
+/// One-shot actions never acquire a pressed shape or toggle semantics.
+fn toggle_state(
+    key: K,
+    zoom: navigation::ZoomMode,
+    thumbnails: bool,
+    dark_paper: bool,
+) -> Option<bool> {
     match key {
-        K::Export => IconRole::Azure,
-        _ if active => IconRole::Blue,
-        _ => IconRole::Neutral,
+        K::FitWidth => Some(zoom == navigation::ZoomMode::FitWidth),
+        K::FitPage => Some(zoom == navigation::ZoomMode::FitPage),
+        K::FollowCursor => Some(true),
+        K::ResumeFollowing | K::ClickOnly => Some(false),
+        K::Thumbnails => Some(thumbnails),
+        K::DarkPaper => Some(dark_paper),
+        _ => None,
     }
 }
+
+fn control_ink(key: K, page: u32, total: u32, ui: UiColorTokens) -> (bool, u32) {
+    let disabled = key == K::PreviousPage && page <= 1 || key == K::NextPage && page >= total;
+    (
+        disabled,
+        if disabled {
+            ui.text_muted
+        } else {
+            ui.text_secondary
+        },
+    )
+}
+
 const HEIGHT: f32 = 40.;
 const ZOOM_WIDTH: f32 = 52.;
 
@@ -347,17 +370,17 @@ impl PreviewCanvas {
         cx: &Context<Self>,
     ) -> AnyElement {
         let ui = self.ui;
-        let active = key == K::FitWidth && self.nav.zoom_mode == navigation::ZoomMode::FitWidth
-            || key == K::FitPage && self.nav.zoom_mode == navigation::ZoomMode::FitPage
-            || key == K::FollowCursor
-            || key == K::Thumbnails && self.strip.open
-            || key == K::DarkPaper && self.paper == PaperColorMode::DarkPaper;
-        let selected = rgb(self.surfaces.active_bg(ui.bg_editor));
-        let tint = self.surfaces.icon(control_role(key, active));
-        let hover = gpui::rgba(self.surfaces.toolbar_hover_rgba);
+        let toggle = toggle_state(
+            key,
+            self.nav.zoom_mode,
+            self.strip.open,
+            self.paper == PaperColorMode::DarkPaper,
+        );
+        let popup = matches!(key, K::RetryCompile | K::ViewProblems);
+        let hover = if popup { ui.bg_editor } else { ui.bg_elevated };
         let page = self.captions.current;
-        let disabled =
-            key == K::PreviousPage && page <= 1 || key == K::NextPage && page >= self.total_pages();
+        let total = self.total_pages();
+        let (disabled, tint) = control_ink(key, page, total, ui);
         let hint = match key {
             K::DarkPaper => K::TooltipDarkPaper,
             K::Export => K::TooltipExport,
@@ -380,10 +403,7 @@ impl PreviewCanvas {
                 d.debug_selector(|| "preview-problems".into())
             })
             .when(key == K::RetryCompile, |d| {
-                d.debug_selector(|| "preview-retry".into())
-                    .flex_none()
-                    .bg(rgb(ui.accent_selected))
-                    .text_color(rgb(ui.accent_fg))
+                d.debug_selector(|| "preview-retry".into()).flex_none()
             })
             .role(Role::Button)
             .aria_label(label.clone())
@@ -416,32 +436,41 @@ impl PreviewCanvas {
             .items_center()
             .when(key != K::Zoom, |d| d.justify_center())
             .whitespace_nowrap()
-            .when(active, |d| {
-                d.relative().bg(selected).aria_toggled(true.into()).child(
-                    div()
-                        .absolute()
-                        .left(px(5.))
-                        .bottom(px(1.))
-                        .w(px(14.))
-                        .h(px(2.))
-                        .rounded(px(1.))
-                        .bg(rgb(tint)),
-                )
+            .text_color(rgb(if disabled {
+                ui.text_muted
+            } else {
+                ui.text_primary
+            }))
+            .when(disabled, |d| {
+                d.cursor_default().aria_description(format!(
+                    "{} · {}",
+                    tr.text(K::Disabled),
+                    tr.fmt_pages(page, total)
+                ))
             })
-            .when(disabled, |d| d.opacity(0.45))
             .when(!disabled, |d| {
+                let d = if let Some(active) = toggle {
+                    typeditor_theme::tokens::toggle_frame(d, self.mode, ui.bg_editor, active)
+                } else {
+                    d.hover(move |d| d.bg(rgb(hover)))
+                        .focus_visible(move |d| d.border_2().border_color(rgb(ui.accent_brand)))
+                };
                 d.cursor_pointer()
-                    .when(!active, |d| d.hover(move |s| s.bg(hover)))
+                    .when(icon.is_some(), |d| d.tab_index(0))
                     .on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
             })
             .tooltip(move |window, cx| {
-                Tooltip::new(SharedString::new(tr.text(hint)))
-                    .key_binding(
-                        shortcut
-                            .and_then(|s| Keystroke::parse(s).ok())
-                            .map(Kbd::new),
-                    )
-                    .build(window, cx)
+                Tooltip::new(if disabled {
+                    SharedString::from(format!("{} · {}", tr.text(hint), tr.fmt_pages(page, total)))
+                } else {
+                    SharedString::new(tr.text(hint))
+                })
+                .key_binding(
+                    shortcut
+                        .and_then(|s| Keystroke::parse(s).ok())
+                        .map(Kbd::new),
+                )
+                .build(window, cx)
             })
             .child(match icon {
                 Some(path) => gpui::svg()
@@ -510,7 +539,7 @@ impl PreviewCanvas {
                     .w(px(24.))
                     .h(px(28.))
                     .rounded(px(ROW_RADIUS))
-                    .text_color(rgb(ui.text_primary))
+                    .text_color(rgb(ui.text_secondary))
                     .icon(
                         gpui_component::Icon::default()
                             .path("icons/chevron-down.svg")
@@ -571,14 +600,16 @@ impl PreviewCanvas {
                     .rounded(px(ROW_RADIUS))
                     .when(i == 3, |d| d.mt(px(4.)))
                     .when(selected, |d| {
-                        d.bg(rgb(ui.accent_selected))
+                        d.bg(rgb(self.surfaces.active_bg(self.surfaces.popup_bg)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(ui.text_primary))
                     })
                     .when(open, |d| {
                         d.role(Role::Button)
                             .aria_label(label.clone())
                             .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(ui.border_subtle)))
+                            .aria_selected(selected)
+                            .when(!selected, |d| d.hover(move |s| s.bg(rgb(ui.bg_editor))))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.bar.zoom_open = false;
                                 this.command(cmd);
@@ -587,6 +618,14 @@ impl PreviewCanvas {
                             }))
                     })
                     .child(label)
+                    .when(selected, |d| {
+                        d.child(div().flex_1()).child(
+                            gpui::svg()
+                                .path("icons/check.svg")
+                                .size(px(14.))
+                                .text_color(rgb(ui.accent_brand)),
+                        )
+                    })
             });
         popup_frame(self.mode)
             .debug_selector(|| "preview-zoom-surface".into())
@@ -987,9 +1026,38 @@ mod tests {
 
     #[test]
     fn semantic_toolbar_roles() {
-        assert_eq!(control_role(K::Export, false), IconRole::Azure);
-        assert_eq!(control_role(K::FollowCursor, true), IconRole::Blue);
-        assert_eq!(control_role(K::ResumeFollowing, false), IconRole::Neutral);
+        use navigation::ZoomMode;
+        use typeditor_theme::contracts::ThemeMode;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let ui = *Theme::new(mode).ui();
+            for key in [K::Export, K::RetryCompile, K::ZoomIn] {
+                assert_eq!(toggle_state(key, ZoomMode::FitWidth, true, true), None);
+                assert_eq!(control_ink(key, 1, 1, ui), (false, ui.text_secondary));
+            }
+            for key in [K::NextPage, K::PreviousPage] {
+                assert_eq!(control_ink(key, 1, 1, ui), (true, ui.text_muted));
+                assert_eq!(control_ink(key, 2, 3, ui), (false, ui.text_secondary));
+            }
+            for key in [K::FollowCursor, K::FitWidth, K::Thumbnails, K::DarkPaper] {
+                assert_eq!(
+                    toggle_state(key, ZoomMode::FitWidth, true, true),
+                    Some(true)
+                );
+                assert_eq!(control_ink(key, 1, 1, ui), (false, ui.text_secondary));
+            }
+            for key in [
+                K::ResumeFollowing,
+                K::ClickOnly,
+                K::FitPage,
+                K::Thumbnails,
+                K::DarkPaper,
+            ] {
+                assert_eq!(
+                    toggle_state(key, ZoomMode::FitWidth, false, false),
+                    Some(false)
+                );
+            }
+        }
     }
 
     #[test]

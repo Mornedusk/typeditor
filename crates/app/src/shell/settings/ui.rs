@@ -362,7 +362,6 @@ impl Workbench {
                 let i = category as usize;
                 let active = page == category;
                 let label = self.settings.category_name(category, &self.tr);
-                let ink = [s.blue, s.teal, s.emerald, s.azure, s.violet, s.amber][i];
                 let state = filter.clone();
                 let offset = if filtered || popup {
                     0.
@@ -391,17 +390,19 @@ impl Workbench {
                         ui.text_secondary
                     }))
                     .when(active, |d| {
-                        d.bg(rgb(s.active_bg(base))).child(
-                            div()
-                                .debug_selector(move || format!("settings-indicator-{i}"))
-                                .absolute()
-                                .left(px(3.))
-                                .top(px(6. + offset))
-                                .w(px(2.))
-                                .h(px(14.))
-                                .rounded(px(1.))
-                                .bg(rgb(s.blue)),
-                        )
+                        d.bg(rgb(s.active_bg(base)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("settings-indicator-{i}"))
+                                    .absolute()
+                                    .left(px(3.))
+                                    .top(px(6. + offset))
+                                    .w(px(2.))
+                                    .h(px(14.))
+                                    .rounded(px(1.))
+                                    .bg(rgb(s.blue)),
+                            )
                     })
                     .when(!active, |d| {
                         d.hover(move |d| {
@@ -409,7 +410,7 @@ impl Workbench {
                         })
                     })
                     .focus_visible(move |d| d.border_2().border_color(rgb(s.blue)).px(px(6.)))
-                    .child(chrome::icon(category.icon(), 16., ink).flex_shrink_0())
+                    .child(chrome::icon(category.icon(), 16., ui.text_secondary).flex_shrink_0())
                     .child(
                         div()
                             .debug_selector(move || format!("settings-label-{i}"))

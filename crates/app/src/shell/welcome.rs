@@ -32,11 +32,6 @@ impl Workbench {
         let palette = self.theme.mode().surfaces();
         let active = self.home.tab == key;
         let label = self.t(key);
-        let ink = if active {
-            palette.blue
-        } else {
-            ui.text_secondary
-        };
         self.panel_toggle(
             ("home-tab", key as usize),
             active,
@@ -55,10 +50,10 @@ impl Workbench {
         .gap(px(8.))
         .when(active, |d| {
             d.text_color(rgb(ui.text_primary))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
         })
         .focus_visible(move |d| d.border_2().border_color(rgb(palette.blue)).px(px(8.)))
-        .child(icon(glyph, 16., ink).flex_shrink_0())
+        .child(icon(glyph, 16., ui.text_secondary).flex_shrink_0())
         .child(
             div()
                 .debug_selector(move || format!("home-label-{glyph}"))
@@ -236,10 +231,8 @@ impl Workbench {
                                     .border_1()
                                     .border_color(rgb(ui.border_strong))
                                     .bg(rgb(ui.bg_elevated))
-                                    .group_hover("home-card", move |d| {
-                                        d.bg(rgb(ui.accent_selected))
-                                    })
-                                    .child(icon(g, 20., ui.text_primary)),
+                                    .group_hover("home-card", move |d| d.bg(rgb(ui.bg_editor)))
+                                    .child(icon(g, 20., ui.text_secondary)),
                             )
                             .child(self.t(key))
                             .on_click(cx.listener(move |s, _, w, cx| s.home_action(key, w, cx)))
@@ -272,7 +265,7 @@ impl Workbench {
                     .rounded(px(TAB_RADIUS))
                     .justify_start()
                     .gap(px(12.))
-                    .child(icon(g, 24., self.theme.link()))
+                    .child(icon(g, 24., self.theme.icon_fg()))
                     .child(
                         col()
                             .child(div().text_color(rgb(ui.text_primary)).child(self.t(key)))
@@ -373,15 +366,13 @@ impl Workbench {
                         .child(if path.extension().is_some() {
                             typeditor_sidebar::panels::FileKind::document_icon(
                                 path,
-                                true,
+                                false,
                                 self.theme.mode(),
                             )
                         } else {
-                            div().size(px(16.)).child(icon(
-                                "folder",
-                                16.,
-                                self.theme.mode().surfaces().sand,
-                            ))
+                            div()
+                                .size(px(16.))
+                                .child(icon("folder", 16., ui.text_secondary))
                         })
                         .child(
                             col()
@@ -570,7 +561,7 @@ mod tests {
                     let has_ring = quads.iter().any(|q| {
                         q.bounds == bounds
                             && q.border_color == rgb(palette.blue).into()
-                            && q.border_widths.left == px(1.).scale(scale)
+                            && q.border_widths.left == px(2.).scale(scale)
                     });
                     assert_eq!(has_ring, focused);
                     assert!(!quads.iter().any(|q| {

@@ -235,6 +235,15 @@ impl Workbench {
                     .bg(rgb(self.ui().border_subtle)),
             )
     }
+    pub(super) fn document_icon(&self, path: &Path) -> Div {
+        let main = self
+            .session
+            .project
+            .as_ref()
+            .is_some_and(|p| path.strip_prefix(p.root()).unwrap_or(path) == p.main());
+        typeditor_sidebar::panels::FileKind::document_icon(path, main, self.theme.mode())
+    }
+
     fn tab_item(&self, i: usize, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
         let th = self.theme;
@@ -247,11 +256,6 @@ impl Workbench {
         };
         let hint = meta.hint.clone();
         let typ = project::is_typ(path);
-        let main = self
-            .session
-            .project
-            .as_ref()
-            .is_some_and(|p| path.strip_prefix(p.root()).unwrap_or(path) == p.main());
         let palette = th.mode().surfaces();
         self.pill(("file", i), active)
             .w(meta.width)
@@ -264,7 +268,6 @@ impl Workbench {
             .h(px(28.))
             .rounded(px(TAB_RADIUS))
             .text_size(px(13.))
-            .font_weight(FontWeight::NORMAL)
             .gap(px(6.))
             .when(active, |d| d.bg(rgb(palette.active_bg(ui.bg_sidebar))))
             .on_click(cx.listener(move |s, _, w, cx| s.select_tab(id, w, cx)))
@@ -273,11 +276,7 @@ impl Workbench {
                 cx.listener(move |s, _, w, cx| s.close_selected(id, w, cx)),
             )
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-            .child(typeditor_sidebar::panels::FileKind::document_icon(
-                path,
-                main,
-                th.mode(),
-            ))
+            .child(self.document_icon(path))
             .child(
                 div()
                     .flex_1()

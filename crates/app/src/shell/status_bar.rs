@@ -4,7 +4,7 @@ use super::*;
 use typeditor_theme::contracts::IconRole;
 const GROUP_GAP: f32 = 12.;
 
-fn diagnostic_colors(theme: Theme, errors: usize, warnings: usize) -> [u32; 2] {
+pub(super) fn diagnostic_colors(theme: Theme, errors: usize, warnings: usize) -> [u32; 2] {
     [(errors, IconRole::Crimson), (warnings, IconRole::Amber)].map(|(count, role)| {
         if count == 0 {
             theme.ui().text_secondary
@@ -22,6 +22,10 @@ fn diagnostics_only_light_up_nonzero_counts() {
         let neutral = theme.ui().text_secondary;
         assert_eq!(diagnostic_colors(theme, 0, 0), [neutral; 2]);
         assert_eq!(
+            diagnostic_colors(theme, 1, 2),
+            [mode.surfaces().crimson, mode.surfaces().amber]
+        );
+        assert_eq!(
             diagnostic_colors(theme, 1, 0),
             [mode.surfaces().crimson, neutral]
         );
@@ -30,6 +34,153 @@ fn diagnostics_only_light_up_nonzero_counts() {
             [neutral, mode.surfaces().amber]
         );
     }
+}
+
+const SUCCESS_DURATION: Duration = Duration::from_millis(1200);
+type Publication = (BuildId, u64);
+
+/// Refresh can publish again for the same build. Keep the last sequence
+/// consumed even after cancellation, so an old check never flashes twice.
+#[derive(Default)]
+pub(super) struct CompileFeedback {
+    seen: Option<Publication>,
+    expiry: Option<Task<()>>,
+}
+
+impl CompileFeedback {
+    pub(super) fn cancel(&mut self) {
+        self.expiry = None;
+    }
+
+    fn observe(&mut self, state: CompileState, cx: &mut Cx) {
+        let CompileState::Success(event, _) = state else {
+            self.cancel();
+            return;
+        };
+        if self.seen == Some(event) {
+            return;
+        }
+        self.seen = Some(event);
+        let timer = cx.background_executor().timer(SUCCESS_DURATION);
+        self.expiry = Some(cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |shell, cx| {
+                let feedback = &mut shell.session.drawer.feedback;
+                if feedback.seen == Some(event) {
+                    feedback.cancel();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CompileState {
+    Paused,
+    Deferred,
+    Busy,
+    Waiting,
+    Failure,
+    Success(Publication, f64),
+}
+
+impl CompileState {
+    fn resolve(p: &Project, paused: bool) -> Self {
+        if paused {
+            return Self::Paused;
+        }
+        if p.deferred {
+            return Self::Deferred;
+        }
+        let status = p.compiler.status();
+        if status.running.is_some() || status.pending.is_some() {
+            return Self::Busy;
+        }
+        match p.current() {
+            None => Self::Waiting,
+            Some(b) if b.outcome == CompileOutcome::Failure => Self::Failure,
+            Some(b) => Self::Success((b.id, b.sequence), b.compile_ms),
+        }
+    }
+
+    fn icon(self, theme: Theme, feedback: &CompileFeedback) -> (&'static str, u32) {
+        let ui = theme.ui();
+        match self {
+            Self::Paused => ("memory", ui.diagnostic_warning),
+            Self::Failure => ("error", ui.diagnostic_error),
+            Self::Success(event, _)
+                if feedback.seen == Some(event) && feedback.expiry.is_some() =>
+            {
+                ("check", ui.diagnostic_success)
+            }
+            Self::Success(..) => ("check", ui.text_secondary),
+            _ => ("compiler", ui.text_secondary),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn compile_success_expires_once_and_never_replays_on_redraw_or_cancellation() {
+    let _lane = super::tests::WORKFLOW.lock();
+    let (_temp, app, mut v, shell) = super::tests::project_window("= Intro");
+    let check = |v: &mut gpui::VisualTestContext, active| {
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let p = s.session.project.as_ref().expect("project");
+            let (caption, state) = s.compile_badge(p);
+            assert!(caption.ends_with(" ms"));
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let theme = Theme::new(mode);
+                let feedback = &s.session.drawer.feedback;
+                assert_eq!(
+                    state.icon(theme, feedback),
+                    (
+                        "check",
+                        if active {
+                            theme.ui().diagnostic_success
+                        } else {
+                            theme.ui().text_secondary
+                        }
+                    )
+                );
+                assert_eq!(
+                    CompileState::Busy.icon(theme, feedback),
+                    ("compiler", theme.ui().text_secondary)
+                );
+                assert_eq!(
+                    CompileState::Failure.icon(theme, feedback),
+                    ("error", theme.ui().diagnostic_error)
+                );
+            }
+        });
+    };
+    check(&mut v, true);
+    v.executor().advance_clock(Duration::from_millis(1199));
+    v.update(|_, cx| shell.update(cx, |_, cx| cx.notify()));
+    check(&mut v, true);
+    v.executor().advance_clock(Duration::from_millis(1));
+    check(&mut v, false);
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let feedback = &mut s.session.drawer.feedback;
+            let (id, sequence) = feedback.seen.expect("consumed success");
+            let next = CompileState::Success((id, sequence + 1), 0.);
+            feedback.observe(next, cx);
+            assert!(feedback.expiry.is_some());
+            feedback.observe(CompileState::Busy, cx);
+            assert!(feedback.expiry.is_none());
+            feedback.observe(next, cx);
+            assert!(feedback.expiry.is_none());
+            feedback.observe(CompileState::Success((id, sequence + 2), 1.), cx);
+            assert!(feedback.expiry.is_some());
+            feedback.observe(CompileState::Failure, cx);
+            assert!(feedback.expiry.is_none());
+        })
+    });
+    app.quit();
 }
 
 fn status_group(id: &'static str) -> Div {
@@ -54,30 +205,24 @@ impl Workbench {
         let v = self.active()?.view.read(cx);
         navigation::coordinates(&v.snapshot(), v.selection().head_utf8)
     }
-    pub(super) fn compile_badge(&self, p: &Project) -> (String, u32) {
-        let ui = self.ui();
-        if self.activity.memory.compile_paused {
-            return (self.t(K::MemoryPaused), ui.diagnostic_warning);
-        }
-        if p.deferred {
-            return (self.t(K::CompileDeferred), ui.text_muted);
-        }
-        let status = p.compiler.status();
-        if status.running.is_some() || status.pending.is_some() {
-            return (self.t(K::Compiling), ui.text_primary);
-        }
-        match p.current() {
-            None => (self.t(K::WaitingForBuild), ui.text_muted),
-            Some(b) if b.outcome == CompileOutcome::Failure => (
-                if let Some((errors, _)) = self.session.drawer.counts(b.id) {
-                    self.tr.fmt_errors(errors)
-                } else {
-                    self.t(K::CompileFailed)
-                },
-                ui.diagnostic_error,
+    pub(super) fn compile_badge(&self, p: &Project) -> (String, CompileState) {
+        let state = CompileState::resolve(p, self.activity.memory.compile_paused);
+        let caption = match state {
+            CompileState::Paused => self.t(K::MemoryPaused),
+            CompileState::Deferred => self.t(K::CompileDeferred),
+            CompileState::Busy => self.t(K::Compiling),
+            CompileState::Waiting => self.t(K::WaitingForBuild),
+            CompileState::Failure => self.current_counts(p).map_or_else(
+                || self.t(K::CompileFailed),
+                |(errors, _)| self.tr.fmt_errors(errors),
             ),
-            Some(b) => (format!("{:.0} ms", b.compile_ms), ui.diagnostic_success),
-        }
+            CompileState::Success(_, ms) => format!("{ms:.0} ms"),
+        };
+        (caption, state)
+    }
+
+    fn current_counts(&self, p: &Project) -> Option<(usize, usize)> {
+        self.session.drawer.counts(p.current()?)
     }
 
     fn status_button(&self, key: K, label: String, cx: &mut Cx) -> Stateful<Div> {
@@ -89,7 +234,7 @@ impl Workbench {
 
     fn build_status(&self, p: &Project, width: f32, cx: &mut Cx) -> Div {
         let mut group = row().gap_1().min_w_0().overflow_hidden();
-        if let Some((errors, warnings)) = self.session.drawer.counts(p.wanted) {
+        if let Some((errors, warnings)) = self.current_counts(p) {
             let [error, warning] = diagnostic_colors(self.theme, errors, warnings);
             group = group.child(
                 self.status_button(K::DrawerProblems, String::new(), cx)
@@ -113,7 +258,7 @@ impl Workbench {
                     .overflow_hidden()
                     .gap(px(4.))
                     .child(
-                        chrome::icon("file-typst-main", 14., self.theme.mode().surfaces().teal)
+                        chrome::command_icon("file-typst-main", 14., self.ui().text_secondary)
                             .flex_shrink_0(),
                     )
                     .child(
@@ -128,7 +273,7 @@ impl Workbench {
         }
         if let Some(progress) = self.export_caption() {
             group = group.child(
-                self.action("export-status", progress, true, cx, |s, w, cx| {
+                self.action("export-status", progress, false, cx, |s, w, cx| {
                     s.show(Modal::Export, w, cx)
                 })
                 .h(px(24.))
@@ -207,7 +352,7 @@ impl Workbench {
         Some(group)
     }
 
-    fn document_status(&self, project: &Project, width: f32, cx: &mut Cx) -> Div {
+    fn document_status(&self, badge: (String, CompileState), width: f32, cx: &mut Cx) -> Div {
         let groups = [
             self.editor_status(width, cx),
             self.formatter_status(width, cx),
@@ -226,19 +371,16 @@ impl Workbench {
                     .bg(rgb(self.ui().border_subtle)),
             );
         }
-        right.child(self.performance_trigger(project, cx))
+        right.child(self.performance_trigger(badge, cx))
     }
 
-    fn performance_trigger(&self, project: &Project, cx: &mut Cx) -> Stateful<Div> {
+    fn performance_trigger(
+        &self,
+        (caption, state): (String, CompileState),
+        cx: &mut Cx,
+    ) -> Stateful<Div> {
         let ui = self.ui();
-        let (caption, color) = self.compile_badge(project);
-        let glyph = if self.activity.memory.compile_paused {
-            "memory"
-        } else if color == ui.diagnostic_success {
-            "success"
-        } else {
-            "compiler"
-        };
+        let (glyph, color) = state.icon(self.theme, &self.session.drawer.feedback);
         #[cfg(feature = "desktop")]
         let cache = self
             .session
@@ -253,29 +395,41 @@ impl Workbench {
             self.t(K::TooltipPerformance),
             self.t(K::PreviewCache)
         );
-        self.button(K::Performance, "", self.overlay.hud, cx)
-            .debug_selector(|| "perf-trigger".into())
-            .h(px(24.))
-            .px_1()
-            .gap_1()
-            .rounded(px(ROW_RADIUS))
-            .aria_label(hint.clone())
-            .aria_toggled(self.overlay.hud.into())
-            .child(chrome::icon(glyph, 16., color))
-            .child(
-                div()
-                    .debug_selector(|| "perf-compile".into())
-                    .max_w(px(142.))
-                    .truncate()
-                    .text_color(rgb(color))
-                    .child(caption),
-            )
-            .child(chrome::icon("memory", 16., ui.text_primary).ml_1())
-            .child(div().debug_selector(|| "perf-memory".into()).child(value))
-            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+        self.panel_toggle(
+            "performance-status",
+            self.overlay.hud,
+            ui.bg_window,
+            cx,
+            |s, w, cx| s.command(K::Performance, w, cx),
+        )
+        .debug_selector(|| "perf-trigger".into())
+        .h(px(24.))
+        .px_1()
+        .gap_1()
+        .rounded(px(ROW_RADIUS))
+        .aria_label(hint.clone())
+        .child(chrome::icon(glyph, 16., color))
+        .child(
+            div()
+                .debug_selector(|| "perf-compile".into())
+                .max_w(px(142.))
+                .truncate()
+                .text_color(rgb(ui.text_secondary))
+                .child(caption),
+        )
+        .child(chrome::icon("memory", 16., ui.text_secondary).ml_1())
+        .child(div().debug_selector(|| "perf-memory".into()).child(value))
+        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
     }
 
-    pub(super) fn status(&self, width: f32, cx: &mut Cx) -> Div {
+    pub(super) fn status(&mut self, width: f32, cx: &mut Cx) -> Option<Div> {
+        let project = self.session.project.as_ref()?;
+        let badge = self.compile_badge(project);
+        // Consume each publication even when writing mode hides the bar.
+        self.session.drawer.feedback.observe(badge.1, cx);
+        if self.layout.preset == LayoutPreset::Write {
+            return None;
+        }
         let bar = row()
             .debug_selector(|| "status-bar".into())
             .h(px(METRICS.status_bar_height))
@@ -287,11 +441,10 @@ impl Workbench {
             .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
             .line_height(px(17.))
             .text_color(rgb(self.ui().text_secondary));
-        let Some(project) = &self.session.project else {
-            return bar;
-        };
-        bar.child(self.build_status(project, width, cx))
-            .child(spacer().min_w(px(8.)))
-            .child(self.document_status(project, width, cx))
+        Some(
+            bar.child(self.build_status(project, width, cx))
+                .child(spacer().min_w(px(8.)))
+                .child(self.document_status(badge, width, cx)),
+        )
     }
 }

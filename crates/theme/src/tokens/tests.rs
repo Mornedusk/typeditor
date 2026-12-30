@@ -28,9 +28,9 @@ fn frame_palette() {
     for (th, bases, selected, text, icons) in [
         (
             MODES[0],
-            [0x1E2024, 0x23252A, 0x27292E, 0x2D3036, 0x33363D, 0x17191E],
-            [0x253145, 0x29364A, 0x37445A],
-            [0xDFE3EB, 0xB9C0CE, 0xADB7C7, 0x929CAD],
+            [0x141518, 0x191A1E, 0x1E1F22, 0x24262C, 0x292B32, 0x111215],
+            [0x22272F, 0x262B34, 0x2A3038, 0x2F3540, 0x333945, 0x20252D],
+            [0xDFE3EB, 0xB9C0CE, 0xADB7C7, 0x7E8590],
             [
                 0x8DB9FF, 0x68C995, 0xFF9399, 0x79B8FF, 0xBCA5FF, 0xE2B665, 0x5DCCC7, 0xCFB58A,
             ],
@@ -38,8 +38,8 @@ fn frame_palette() {
         (
             MODES[1],
             [0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xFFFFFF, 0xE6E9EF],
-            [0xC5D2EA, 0xCEDAF1, 0xDBE5FA],
-            [0x222630, 0x404753, 0x495460, 0x626C7C],
+            [0xCFD7E3, 0xD8DFE9, 0xDFE5EE, 0xE2E8F1, 0xE5EBF2, 0xD1D9E5],
+            [0x222630, 0x404753, 0x495460, 0x707782],
             [
                 0x1D52A6, 0x0F653D, 0xA02638, 0x11569A, 0x603CAE, 0x794D00, 0x005F65, 0x6A502F,
             ],
@@ -63,10 +63,7 @@ fn frame_palette() {
                 .windows(2)
                 .all(|p| luminance(p[0]) < luminance(p[1]))
         );
-        assert_eq!(
-            [ui.bg_window, ui.bg_sidebar, th.popup_bg()].map(|b| th.active_surface(b)),
-            selected
-        );
+        assert_eq!(bases.map(|b| th.active_surface(b)), selected);
         assert_eq!(
             [
                 ui.text_primary,
@@ -84,8 +81,8 @@ fn frame_palette() {
                 ui.diagnostic_info,
                 s.violet,
                 ui.diagnostic_warning,
-                ui.accent_fg,
-                th.icon_fg()
+                s.teal,
+                s.sand
             ],
             icons
         );
@@ -93,12 +90,14 @@ fn frame_palette() {
             [s.primary, s.primary_hover, s.primary_pressed],
             [0x3062C6, 0x2856AD, 0x224A97]
         );
-        assert_eq!((ui.bg_paper, s.dark_paper_bg), (0xffffff, 0x191A1C));
+        assert_eq!(ui.bg_paper, 0xffffff);
+        assert_eq!(s.dark_paper_bg, th.pair(0x1A1C20, 0x191A1C));
+        assert_eq!(ui.border_subtle, th.pair(0x2B2E36, 0xD1D6DF));
         assert_eq!(
             (s.primary_button_fg, s.primary_border),
             (0xffffff, (th.mode() == ThemeMode::Dark).then_some(0xA2C3FF))
         );
-        assert_eq!(s.active_wash, th.pair(0x4781DE, 0x3871E1));
+        assert_eq!(s.active_wash, th.pair(0x637B9A, 0x708EB8));
         let syntax = th.syntax();
         assert_eq!(
             [
@@ -115,7 +114,7 @@ fn frame_palette() {
                 s.teal,
                 s.azure,
                 ui.text_muted,
-                ui.bg_elevated
+                th.pair(0x24272E, 0xFBFCFD)
             ]
         );
     }
@@ -150,8 +149,16 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
         let ui = theme.ui();
         assert_eq!(s.gutter_line_number, ui.text_muted);
         assert_contrast(s.gutter_line_number, ui.bg_editor, 4.5);
-        assert_contrast(ui.text_primary, s.toolbar_selected, 4.5);
-        assert_contrast(ui.text_primary, s.toolbar_selected_hover, 4.5);
+        assert_eq!(theme.icon_fg(), ui.text_secondary);
+        assert_eq!(theme.link(), ui.accent_brand);
+        assert_eq!(ui.accent_selected, s.active_bg(ui.bg_editor));
+        assert_eq!(ui.border_strong, s.control_border);
+        assert_contrast(s.inlay_fg, s.inlay_bg, 4.5);
+        if theme.mode() == ThemeMode::Dark {
+            assert_eq!((s.inlay_fg, s.inlay_bg), (0xA2A5AA, 0x252830));
+            assert_contrast(s.inlay_fg, s.inlay_bg, 5.96);
+            assert_contrast(s.control_border, s.active_bg(s.popup_bg), 3.11);
+        }
         for base in [
             ui.bg_window,
             ui.bg_sidebar,
@@ -160,7 +167,20 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
             s.popup_bg,
             ui.bg_canvas,
         ] {
-            for bg in [base, theme.active_surface(base)] {
+            let hover = theme.hover_surface(base);
+            assert_eq!(
+                hover,
+                if [s.popup_bg, ui.bg_elevated].contains(&base) {
+                    ui.bg_editor
+                } else {
+                    ui.bg_elevated
+                }
+            );
+            for bg in [base, theme.active_surface(base), hover] {
+                let thumb = |shift: u32| {
+                    (85 * ((ui.text_muted >> shift) & 255) + 15 * ((bg >> shift) & 255) + 50) / 100
+                };
+                assert_contrast(thumb(16) << 16 | thumb(8) << 8 | thumb(0), bg, 3.);
                 for role in [
                     IconRole::Neutral,
                     IconRole::Blue,
@@ -178,7 +198,6 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
                     ui.text_primary,
                     ui.text_secondary,
                     ui.text_muted,
-                    theme.success_on_selection(),
                     theme.input_muted(),
                 ] {
                     assert_contrast(ink, bg, 4.5);
@@ -197,7 +216,6 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
         }
         assert_eq!(theme.selected_bg(), s.active_bg(s.popup_bg));
         assert_eq!(theme.selected_fg(), ui.text_primary);
-        assert_eq!((theme.pdf_fg(), theme.image_fg()), (s.crimson, s.emerald));
     }
 }
 

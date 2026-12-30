@@ -3,7 +3,6 @@ use gpui_component::Icon;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use typeditor_core::contracts::OutlineKind;
-use typeditor_theme::contracts::IconRole;
 
 static TABULAR: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
@@ -29,63 +28,54 @@ pub(super) fn icon(name: &str) -> Icon {
         .path(format!("icons/{name}.svg"))
         .with_size(px(16.))
 }
-pub(super) fn outline_role(kind: OutlineKind) -> IconRole {
-    match kind {
-        OutlineKind::Heading => IconRole::Blue,
-        OutlineKind::Figure => IconRole::Emerald,
-        OutlineKind::Table => IconRole::Amber,
-        OutlineKind::Equation => IconRole::Violet,
-        OutlineKind::Label => IconRole::Teal,
-    }
-}
 
 impl FileKind {
-    /// Document tabs and tree rows resolve the same file glyph and tint.
+    /// Tabs, breadcrumbs and the tree share the same page and main-entry mark.
     pub fn document_icon(path: &Path, main: bool, mode: ThemeMode) -> Div {
         Self::of(path).render_icon(path, false, main, mode)
     }
-    fn glyph(self, path: &Path, open: bool, main: bool) -> (&'static str, IconRole) {
+
+    fn glyph(self, path: &Path, open: bool, main: bool) -> (&'static str, bool) {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default();
-        match self {
-            Self::Folder if open => ("folder-open", IconRole::Sand),
-            Self::Folder => ("folder", IconRole::Sand),
-            Self::Typst if main => ("file-typst-main", IconRole::Teal),
-            Self::Typst => ("file-typst", IconRole::Azure),
-            Self::Bibliography => ("file-bib", IconRole::Amber),
-            Self::Image if ext.eq_ignore_ascii_case("svg") => ("file-svg", IconRole::Violet),
-            Self::Image => ("file-png", IconRole::Emerald),
-            Self::Pdf => ("file-pdf", IconRole::Crimson),
-            Self::Attachment => (
-                match ext.to_ascii_lowercase().as_str() {
-                    "md" => "file-md",
-                    "toml" => "file-toml",
-                    "json" => "file-json",
-                    _ => "file-generic",
-                },
-                IconRole::Neutral,
-            ),
-        }
+        let name = match self {
+            Self::Folder if open => "folder-open",
+            Self::Folder => "folder",
+            Self::Typst if main => return ("file-typst-main", true),
+            Self::Typst => "file-typst",
+            Self::Bibliography => "file-bib",
+            Self::Image if ext.eq_ignore_ascii_case("svg") => "file-svg",
+            Self::Image => "file-png",
+            Self::Pdf => "file-pdf",
+            Self::Attachment => match ext.to_ascii_lowercase().as_str() {
+                "md" => "file-md",
+                "toml" => "file-toml",
+                "json" => "file-json",
+                _ => "file-generic",
+            },
+        };
+        (name, false)
     }
+
     fn render_icon(self, path: &Path, open: bool, main: bool, mode: ThemeMode) -> Div {
-        let (glyph, role) = self.glyph(path, open, main);
+        let (glyph, marked) = self.glyph(path, open, main);
         let palette = mode.surfaces();
-        let tint = palette.icon(role);
-        let frame = div().relative().flex_shrink_0().size(px(16.));
-        if self == Self::Pdf {
-            frame
-                .child(icon(glyph).text_color(rgb(palette.neutral)))
-                .child(
+        div()
+            .relative()
+            .flex_shrink_0()
+            .size(px(16.))
+            .text_color(rgb(palette.neutral))
+            .child(icon(glyph))
+            .when(marked, |d| {
+                d.child(
                     div()
                         .absolute()
                         .inset_0()
-                        .child(icon("pdf-corner").text_color(rgb(tint))),
+                        .child(icon("main-mark").text_color(rgb(palette.blue))),
                 )
-        } else {
-            frame.child(icon(glyph).text_color(rgb(tint)))
-        }
+            })
     }
 }
 
@@ -111,10 +101,7 @@ impl Sidebar {
             .rounded(px(ROW_RADIUS))
             .cursor_pointer()
             .text_color(rgb(ui.text_secondary))
-            .hover(move |s| {
-                s.bg(rgb(ui.accent_selected))
-                    .text_color(rgb(ui.text_primary))
-            })
+            .hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
             .aria_label(text.clone())
             .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| {
@@ -176,10 +163,10 @@ impl Sidebar {
             .pl(px(indent + pad))
             .pr(px(pad + typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH))
             .rounded(px(ROW_RADIUS))
-            .border_1()
+            .border_2()
             .border_color(transparent_black())
             .cursor_pointer()
-            .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .when(selected || current, |d| d.font_weight(FontWeight::SEMIBOLD))
             .when(selected || current, |d| {
                 d.bg(rgb(palette.active_bg(ui.bg_sidebar)))
                     .when(focused, |d| d.border_color(rgb(palette.blue)))
@@ -197,7 +184,7 @@ impl Sidebar {
                         div()
                             .absolute()
                             .left(px(x + pad + 8.))
-                            .top(px(-1.))
+                            .top(px(-2.))
                             .w(px(1.))
                             .h(px(if continues { 24. } else { 12. }))
                             .bg(rgb(ui.border_strong))
@@ -227,7 +214,7 @@ impl Sidebar {
                     .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                     .debug_selector(|| format!("disclose-{}", row.title))
                     .rounded(px(ROW_RADIUS))
-                    .hover(move |s| s.bg(rgb(ui.accent_selected)))
+                    .hover(move |s| s.bg(rgb(ui.bg_elevated)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -388,7 +375,7 @@ impl Sidebar {
         level: u32,
         badge: Stateful<Div>,
     ) -> AnyElement {
-        let color = self.mode.surfaces().icon(outline_role(kind));
+        let color = self.ui.text_secondary;
         let prefix = if kind == OutlineKind::Heading {
             div()
                 .text_size(px(11.5))
@@ -463,7 +450,7 @@ impl Sidebar {
             .when(enabled, |d| {
                 d.cursor_pointer()
                     .rounded(px(ROW_RADIUS))
-                    .hover(move |s| s.bg(rgb(ui.accent_selected)))
+                    .hover(move |s| s.bg(rgb(ui.bg_elevated)))
             })
             .when(!enabled, |d| d.cursor_default())
             .on_click(cx.listener(move |s, _, w, cx| {
@@ -558,11 +545,7 @@ impl Sidebar {
             .border_color(rgb(ui.border_subtle))
             .px(px(6.))
             .rounded(px(ROW_RADIUS))
-            .bg(rgb(if pkg.cached() {
-                self.mode.surfaces().active_bg(ui.bg_sidebar)
-            } else {
-                ui.bg_window
-            }))
+            .bg(rgb(ui.bg_window))
             .text_color(rgb(ui.text_primary))
             .text_size(px(11.))
             .child(pkg.version().to_string());
@@ -598,31 +581,37 @@ fn page_digits(total_pages: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileKind, IconRole, OUTLINE_FILTERS, Path, outline_role, page_digits};
+    use super::{FileKind, Path, ThemeMode, page_digits};
+    use gpui::{Styled, rgb};
+
     #[test]
-    fn semantic_file_and_outline_roles() {
-        use IconRole::*;
-        for (name, main, role) in [
-            ("main.typ", true, Teal),
-            ("part.typ", false, Azure),
-            ("a.BIB", false, Amber),
-            ("a.pdf", false, Crimson),
-            ("a.svg", false, Violet),
-            ("a.PNG", false, Emerald),
-            ("a.jpg", false, Emerald),
-            ("a.webp", false, Emerald),
+    fn only_main_typst_files_add_a_mark_to_the_neutral_glyph() {
+        for (name, main, expected) in [
+            ("main.typ", true, ("file-typst-main", true)),
+            ("main.typ", false, ("file-typst", false)),
+            ("a.BIB", false, ("file-bib", false)),
+            ("a.pdf", true, ("file-pdf", false)),
+            ("a.svg", false, ("file-svg", false)),
+            ("a.PNG", false, ("file-png", false)),
+            ("a.jpg", false, ("file-png", false)),
+            ("a.webp", false, ("file-png", false)),
         ] {
             let path = Path::new(name);
-            assert_eq!(FileKind::of(path).glyph(path, false, main).1, role);
+            assert_eq!(FileKind::of(path).glyph(path, false, main), expected);
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let mut icon = FileKind::document_icon(path, main, mode);
+                assert_eq!(
+                    icon.style().text.color,
+                    Some(rgb(mode.surfaces().neutral).into())
+                );
+            }
         }
-        assert_eq!(
-            FileKind::Folder.glyph(Path::new("dir"), true, false).1,
-            Sand
-        );
-        assert_eq!(
-            OUTLINE_FILTERS.map(|(kind, _, _)| outline_role(kind)),
-            [Blue, Emerald, Amber, Violet, Teal]
-        );
+        for (open, name) in [(true, "folder-open"), (false, "folder")] {
+            assert_eq!(
+                FileKind::Folder.glyph(Path::new("dir"), open, true),
+                (name, false)
+            );
+        }
     }
     #[test]
     fn page_column_reserves_digits_through_each_decimal_boundary() {

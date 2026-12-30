@@ -98,10 +98,10 @@ fn labels(tab: SidebarTab) -> (Key, Key) {
     }
 }
 
-// GPUI 0.3 snaps a 1px layout border to the nearest device pixel, with
+// GPUI 0.3 snaps a 2px focus border to the nearest device pixel, with
 // half-pixel ties rounded down. Count it once in the island's 4px inset.
 fn inset_padding(scale: f32) -> f32 {
-    ROW_INSET - (scale - 0.5).ceil().max(1.) / scale
+    ROW_INSET - (2. * scale - 0.5).ceil().max(1.) / scale
 }
 
 pub struct Sidebar {
@@ -112,7 +112,6 @@ pub struct Sidebar {
     filter: bool,
     locate: Option<PathBuf>,
     mode: ThemeMode,
-    indicator: typeditor_theme::contracts::Rgb,
     island_frame: fn(ThemeMode, Div) -> AnyElement,
     i18n: I18nBundle,
     focus: FocusHandle,
@@ -188,7 +187,6 @@ impl Sidebar {
             filter: false,
             locate: None,
             mode: theme.mode(),
-            indicator: theme.syntax().link,
             island_frame: |_, content| content.into_any_element(),
             i18n,
             focus: cx.focus_handle(),
@@ -221,7 +219,6 @@ impl Sidebar {
     ) {
         self.ui = *theme.ui();
         self.mode = theme.mode();
-        self.indicator = theme.syntax().link;
         self.i18n = i18n;
         self.workspace_search.update(cx, |panel, cx| {
             panel.set_style(self.mode, self.i18n.clone(), window, cx)
@@ -676,9 +673,14 @@ impl Sidebar {
         let scale = window.scale_factor();
         px(((PANE_PADDING_X + 30. * index as f32) * scale).round() / scale)
     }
-    fn outline_filter_button(mode: ThemeMode, host: u32, kind: OutlineKind, active: bool) -> Div {
-        let surface = mode.surfaces();
-        div()
+    fn outline_filter_button(
+        mode: ThemeMode,
+        host: u32,
+        index: usize,
+        active: bool,
+    ) -> Stateful<Div> {
+        let button = div()
+            .id(("outline-filter", index))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -686,16 +688,10 @@ impl Sidebar {
             .size(px(26.))
             .rounded(px(BUTTON_RADIUS))
             .cursor_pointer()
-            .border_2()
-            .border_color(transparent_black())
-            .text_color(rgb(surface.icon(rows::outline_role(kind))))
-            .when(active, |d| d.bg(rgb(surface.active_bg(host))))
-            .when(!active, |d| {
-                d.hover(move |d| d.bg(rgba(surface.toolbar_hover_rgba)))
-            })
+            .text_color(rgb(mode.surfaces().neutral));
+        typeditor_theme::tokens::toggle_frame(button, mode, host, active)
     }
     fn outline_filters(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let indicator = self.indicator;
         let mut bar = div()
             .debug_selector(|| "outline-filters".into())
             .relative()
@@ -714,8 +710,7 @@ impl Sidebar {
             };
             let focus = &self.filter_focus[index];
             let mut button =
-                Self::outline_filter_button(self.mode, self.ui.bg_sidebar, kind, active)
-                    .id(("outline-filter", index))
+                Self::outline_filter_button(self.mode, self.ui.bg_sidebar, index, active)
                     .absolute()
                     .top_0()
                     .left(Self::outline_left(index, window))
@@ -724,8 +719,6 @@ impl Sidebar {
                     .tab_index(index as isize)
                     .role(Role::Button)
                     .aria_label(label.clone())
-                    .aria_toggled(active.into())
-                    .focus_visible(move |d| d.border_color(rgb(indicator)))
                     .child(rows::icon(glyph));
             if focus.is_focused(window) && window.last_input_was_keyboard() {
                 let view = tip(label.clone()).build(window, cx);
@@ -1090,7 +1083,7 @@ mod tests {
     use typeditor_theme::contracts::{ISLAND_GAP, ROW_INSET};
 
     #[test]
-    fn outline_filters_use_the_sidebar_fill_and_keep_their_icon_tint() {
+    fn outline_filters_share_neutral_ink_and_an_outlined_sidebar_selection() {
         use gpui::{Styled, rgb};
         use typeditor_theme::{
             contracts::{ThemeMode, ThemeProvider},
@@ -1101,12 +1094,17 @@ mod tests {
             let host = Theme::new(mode).ui().bg_sidebar;
             let wash = mode.surfaces().active_bg(host);
             assert_ne!(wash, host);
-            for (kind, _, _) in super::OUTLINE_FILTERS {
-                let mut active = Sidebar::outline_filter_button(mode, host, kind, true);
-                let mut idle = Sidebar::outline_filter_button(mode, host, kind, false);
+            for index in 0..super::OUTLINE_FILTERS.len() {
+                let mut active = Sidebar::outline_filter_button(mode, host, index, true);
+                let mut idle = Sidebar::outline_filter_button(mode, host, index, false);
                 assert_eq!(active.style().background, Some(rgb(wash).into()));
                 assert_eq!(idle.style().background, None);
-                let tint = mode.surfaces().icon(super::rows::outline_role(kind));
+                let tint = mode.surfaces().neutral;
+                assert_eq!(
+                    active.style().border_color,
+                    Some(rgb(mode.surfaces().control_border).into())
+                );
+                assert_eq!(idle.style().border_color, None);
                 assert_eq!(active.style().text.color, Some(rgb(tint).into()));
                 assert_eq!(idle.style().text.color, active.style().text.color);
             }
@@ -1145,7 +1143,7 @@ mod tests {
             assert_eq!(Sidebar::scroll_y(tab, row, offset), y);
             assert_eq!(Sidebar::scroll_anchor(tab, y + 0.5), (1428, 0.));
         }
-        for (scale, stroke) in [(1., 1.), (1.25, 1.), (1.5, 1.), (1.75, 2.), (2., 2.)] {
+        for (scale, stroke) in [(1., 2.), (1.25, 2.), (1.5, 3.), (1.75, 3.), (2., 4.)] {
             let inset = inset_padding(scale) + stroke / scale;
             assert_eq!(ROW_RADIUS + ROW_INSET, ISLAND_RADIUS);
             assert_eq!(240. - 2. * (ISLAND_GAP + inset), 220.);

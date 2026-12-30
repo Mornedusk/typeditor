@@ -78,11 +78,6 @@ pub struct SurfaceTokens {
     /// Dark controls need a contrasting outline. Light controls stand alone.
     pub primary_border: Option<Rgb>,
     pub popup_bg: Rgb,
-    pub popup_border: Rgb,
-    pub toolbar_hover_rgba: u32,
-    pub toolbar_selected: Rgb,
-    pub toolbar_selected_hover: Rgb,
-    pub tree_selected_inactive: Rgb,
     pub selection_bg: Rgb,
     pub selection_fg: Rgb,
     /// Shared by the preview beacon and editor pulse for bidirectional jumps.
@@ -96,13 +91,7 @@ pub struct SurfaceTokens {
     pub gutter_line_number: Rgb,
     pub gutter_border: Rgb,
     pub dark_paper_bg: Rgb,
-    pub file_icon_folder: Rgb,
-    pub file_icon_typst: Rgb,
-    pub file_icon_bib: Rgb,
-    pub file_icon_image: Rgb,
-    pub file_icon_pdf: Rgb,
     pub primary_button_fg: Rgb,
-    pub resize_hover_rgba: u32,
     pub modal_scrim_rgba: u32,
 }
 
@@ -153,35 +142,24 @@ impl ThemeMode {
                 amber: 0xE2B665,
                 teal: 0x5DCCC7,
                 sand: 0xCFB58A,
-                control_border: 0x929CAD,
-                active_wash: 0x4781DE,
+                control_border: 0x7E8590,
+                active_wash: 0x637B9A,
                 primary: 0x3062C6,
                 primary_hover: 0x2856AD,
                 primary_pressed: 0x224A97,
                 primary_border: Some(0xA2C3FF),
-                popup_bg: 0x33363D,
-                popup_border: 0x33353B,
-                toolbar_hover_rgba: 0xFFFFFF17,
-                toolbar_selected: 0x2E4D89,
-                toolbar_selected_hover: 0x2F5EB9,
-                tree_selected_inactive: 0x33353B,
+                popup_bg: 0x292B32,
                 selection_bg: 0x2A4371,
                 selection_fg: 0xDFE1E5,
                 jump_beacon: 0xFF5A36,
                 diff_inserted: 0x294436,
                 diff_deleted: 0x45302B,
-                inlay_bg: 0x393B40,
+                inlay_bg: 0x252830,
                 inlay_fg: 0xA2A5AA,
                 gutter_line_number: self.text_muted(),
                 gutter_border: 0x26282C,
-                dark_paper_bg: 0x191A1C,
-                file_icon_folder: 0xCED0D6,
-                file_icon_typst: 0x70CDD5,
-                file_icon_bib: 0x71A1FE,
-                file_icon_image: 0x548AF7,
-                file_icon_pdf: 0xF06A6C,
+                dark_paper_bg: 0x1A1C20,
                 primary_button_fg: 0xFFFFFF,
-                resize_hover_rgba: 0x3871E155,
                 modal_scrim_rgba: 0x00000066,
             },
             Self::Light => SurfaceTokens {
@@ -194,18 +172,13 @@ impl ThemeMode {
                 amber: 0x794D00,
                 teal: 0x005F65,
                 sand: 0x6A502F,
-                control_border: 0x626C7C,
-                active_wash: 0x3871E1,
+                control_border: 0x707782,
+                active_wash: 0x708EB8,
                 primary: 0x3062C6,
                 primary_hover: 0x2856AD,
                 primary_pressed: 0x224A97,
                 primary_border: None,
                 popup_bg: 0xFFFFFF,
-                popup_border: 0xD1D3D9,
-                toolbar_hover_rgba: 0x00000012,
-                toolbar_selected: 0xD0DFFE,
-                toolbar_selected_hover: 0xBDD3FF,
-                tree_selected_inactive: 0xE9EAEE,
                 selection_bg: 0xE3EBFE,
                 selection_fg: 0x000000,
                 jump_beacon: 0xE5481F,
@@ -216,13 +189,7 @@ impl ThemeMode {
                 gutter_line_number: self.text_muted(),
                 gutter_border: 0xEBECF0,
                 dark_paper_bg: 0x191A1C,
-                file_icon_folder: 0x6C707E,
-                file_icon_typst: 0x006A75,
-                file_icon_bib: 0x2F5EB9,
-                file_icon_image: 0x3574F0,
-                file_icon_pdf: 0xD9383A,
                 primary_button_fg: 0xFFFFFF,
-                resize_hover_rgba: 0x3871E144,
                 modal_scrim_rgba: 0x00000033,
             },
         }
@@ -243,7 +210,6 @@ pub struct UiColorTokens {
     pub text_secondary: Rgb,
     pub text_muted: Rgb,
     pub accent_brand: Rgb,
-    pub accent_fg: Rgb,
     pub accent_selected: Rgb,
     pub diagnostic_error: Rgb,
     pub diagnostic_warning: Rgb,
@@ -343,7 +309,7 @@ mod tests {
     fn surfaces_resolve_opaque_colors_and_alpha_overlays_by_mode() {
         const DARK: SurfaceTokens = ThemeMode::Dark.surfaces();
         const LIGHT: SurfaceTokens = ThemeMode::Light.surfaces();
-        assert_eq!((DARK.popup_bg, LIGHT.popup_bg), (0x33363D, 0xFFFFFF));
+        assert_eq!((DARK.popup_bg, LIGHT.popup_bg), (0x292B32, 0xFFFFFF));
         assert_eq!(
             (DARK.selection_bg, LIGHT.selection_bg),
             (0x2A4371, 0xE3EBFE)
@@ -353,29 +319,24 @@ mod tests {
             (0xDFE1E5, 0x000000)
         );
         assert_eq!((DARK.jump_beacon, LIGHT.jump_beacon), (0xFF5A36, 0xE5481F));
-        assert_eq!((DARK.inlay_bg, LIGHT.inlay_bg), (0x393B40, 0xEDEDED));
+        assert_eq!((DARK.inlay_bg, LIGHT.inlay_bg), (0x252830, 0xEDEDED));
         assert_eq!(
             (DARK.diff_deleted, LIGHT.diff_deleted),
             (0x45302B, 0xFFD5CC)
         );
         assert_eq!(
-            (DARK.file_icon_typst, LIGHT.file_icon_typst),
-            (0x70CDD5, 0x006A75)
-        );
-        assert_eq!(
-            (DARK.toolbar_hover_rgba, LIGHT.toolbar_hover_rgba),
-            (0xFFFFFF17, 0x00000012)
-        );
-        assert_eq!(
-            (DARK.resize_hover_rgba, LIGHT.resize_hover_rgba),
-            (0x3871E155, 0x3871E144)
+            (DARK.control_border, LIGHT.control_border),
+            (0x7E8590, 0x707782)
         );
         assert_eq!(
             (DARK.modal_scrim_rgba, LIGHT.modal_scrim_rgba),
             (0x00000066, 0x00000033)
         );
+        assert_eq!(
+            (DARK.dark_paper_bg, LIGHT.dark_paper_bg),
+            (0x1A1C20, 0x191A1C)
+        );
         for surface in [DARK, LIGHT] {
-            assert_eq!(surface.dark_paper_bg, 0x191A1C);
             assert_eq!(surface.primary_button_fg, 0xFFFFFF);
         }
     }
@@ -384,12 +345,12 @@ mod tests {
     fn active_wash_rounds_each_channel_on_the_host_surface() {
         let dark = ThemeMode::Dark.surfaces();
         let light = ThemeMode::Light.surfaces();
-        assert_eq!(dark.active_bg(0x1E2024), 0x253145);
-        assert_eq!(dark.active_bg(0x23252A), 0x29364A);
-        assert_eq!(dark.active_bg(dark.popup_bg), 0x37445A);
-        assert_eq!(light.active_bg(0xE4E7EC), 0xC5D2EA);
-        assert_eq!(light.active_bg(0xEFF1F4), 0xCEDAF1);
-        assert_eq!(light.active_bg(light.popup_bg), 0xDBE5FA);
+        assert_eq!(dark.active_bg(0x141518), 0x22272F);
+        assert_eq!(dark.active_bg(0x191A1E), 0x262B34);
+        assert_eq!(dark.active_bg(dark.popup_bg), 0x333945);
+        assert_eq!(light.active_bg(0xE4E7EC), 0xCFD7E3);
+        assert_eq!(light.active_bg(0xEFF1F4), 0xD8DFE9);
+        assert_eq!(light.active_bg(light.popup_bg), 0xE5EBF2);
     }
 
     #[test]

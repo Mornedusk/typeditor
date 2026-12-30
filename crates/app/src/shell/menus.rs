@@ -43,6 +43,7 @@ const DETAIL_SIZE: f32 = 12.;
 pub(super) struct MenuRow {
     label: String,
     description: Option<String>,
+    disabled_hint: Option<String>,
     glyph: Option<&'static str>,
     command: Command,
     enabled: bool,
@@ -61,6 +62,7 @@ impl MenuRow {
             shortcut,
             label,
             description: None,
+            disabled_hint: None,
             glyph,
             command,
             enabled: true,
@@ -84,6 +86,14 @@ impl MenuRow {
     pub fn checked(mut self, value: bool) -> Self {
         self.checked = value;
         self
+    }
+
+    fn leading_ink(&self, theme: Theme) -> u32 {
+        if self.enabled {
+            theme.icon_fg()
+        } else {
+            theme.ui().text_muted
+        }
     }
 
     fn is_heading(&self) -> bool {
@@ -122,7 +132,16 @@ impl MenuRow {
         width
     }
     pub fn frame(id: impl Into<ElementId>, theme: Theme, active: bool) -> Stateful<Div> {
-        let hover = theme.mode().surfaces().toolbar_hover_rgba;
+        Self::item_frame(id, theme, active, true)
+    }
+
+    fn item_frame(
+        id: impl Into<ElementId>,
+        theme: Theme,
+        active: bool,
+        enabled: bool,
+    ) -> Stateful<Div> {
+        let hover = theme.hover_surface(theme.popup_bg());
         row()
             .id(id)
             .h(px(24.))
@@ -130,10 +149,11 @@ impl MenuRow {
             .rounded(px(ROW_RADIUS))
             .px_2()
             .gap_2()
-            .when(active, |d| {
-                d.bg(rgb(theme.mode().surfaces().active_bg(theme.popup_bg())))
+            .when(enabled && active, |d| {
+                d.bg(rgb(theme.selected_bg()))
+                    .font_weight(FontWeight::SEMIBOLD)
             })
-            .when(!active, |d| d.hover(move |d| d.bg(rgba(hover))))
+            .when(enabled && !active, |d| d.hover(move |d| d.bg(rgb(hover))))
     }
 
     fn render(
@@ -162,7 +182,8 @@ impl MenuRow {
                         .child(self.label.clone()),
                 );
         }
-        Self::frame(("menu-row", i), theme, active)
+        let ink = self.leading_ink(theme);
+        Self::item_frame(("menu-row", i), theme, active, self.enabled)
             .h(px(26.))
             .px(px(ROW_PADDING))
             .gap(px(COLUMN_GAP))
@@ -174,7 +195,13 @@ impl MenuRow {
                 d.h(px(42.))
                     .tooltip(move |w, cx| Tooltip::new(description.clone()).build(w, cx))
             })
-            .when(!self.enabled, |d| d.opacity(0.45))
+            .when(!self.enabled, |d| {
+                d.text_color(rgb(ink))
+                    .when_some(self.disabled_hint.clone(), |d, hint| {
+                        d.aria_description(hint.clone())
+                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                    })
+            })
             .when(self.enabled && interactive, |d| {
                 let command = self.command.clone();
                 d.cursor_pointer().on_click(cx.listener(move |s, _, w, cx| {
@@ -188,12 +215,8 @@ impl MenuRow {
                         .size(px(ICON_SIZE))
                         .flex_shrink_0()
                         .when_some(self.glyph, |d, g| {
-                            let tint = match self.command {
-                                Command::Title(op) => theme.mode().surfaces().icon(op.role()),
-                                _ => theme.icon_fg(),
-                            };
                             d.debug_selector(move || format!("menu-icon-{i}"))
-                                .child(chrome::icon(g, ICON_SIZE, tint))
+                                .child(chrome::command_icon(g, ICON_SIZE, ink))
                         }),
                 )
             })
@@ -214,7 +237,7 @@ impl MenuRow {
                                 .truncate()
                                 .text_size(px(DETAIL_SIZE))
                                 .line_height(px(16.))
-                                .text_color(rgb(theme.ui().text_secondary))
+                                .text_color(rgb(ink))
                                 .child(text),
                         )
                     }),
@@ -227,7 +250,7 @@ impl MenuRow {
                         .min_w_0()
                         .truncate()
                         .text_size(px(DETAIL_SIZE))
-                        .text_color(rgb(theme.ui().text_secondary))
+                        .text_color(rgb(ink))
                         .child(keys),
                 )
             })
@@ -242,7 +265,11 @@ impl MenuRow {
                                 chrome::icon(
                                     if radio { "radio" } else { "check" },
                                     CHECK_SIZE,
-                                    theme.mode().surfaces().blue,
+                                    if self.enabled {
+                                        theme.mode().surfaces().blue
+                                    } else {
+                                        ink
+                                    },
                                 ),
                             )
                         }),
@@ -417,7 +444,33 @@ impl Workbench {
         ));
         self.open_menu(ContextMenu::new(at, actions), w, cx);
     }
-    pub(super) fn open_menu(&mut self, menu: ContextMenu, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn open_menu(&mut self, mut menu: ContextMenu, w: &mut Window, cx: &mut Cx) {
+        for item in menu
+            .items
+            .iter_mut()
+            .filter(|item| !item.enabled && !item.is_heading())
+        {
+            let reason = item
+                .description
+                .clone()
+                .unwrap_or_else(|| match item.command {
+                    Command::Title(title::MenuCommand::Run(K::StopCompile)) => {
+                        self.t(K::WaitingForBuild)
+                    }
+                    Command::Title(title::MenuCommand::Run(_))
+                        if self.session.project.is_none() || self.active().is_none() =>
+                    {
+                        self.t(K::OpenFile)
+                    }
+                    Command::Editor(_, K::JumpToPreview) => self.t(K::WaitingForLayout),
+                    _ => self.t(K::Disabled),
+                });
+            item.disabled_hint = Some(if reason == self.t(K::Disabled) {
+                reason
+            } else {
+                format!("{} · {reason}", self.t(K::Disabled))
+            });
+        }
         let scope = menu
             .items
             .first()
@@ -613,5 +666,30 @@ impl Workbench {
             file(K::CollapseAll, "collapse-all", FileCommand::CollapseAll).divider(true),
         ]);
         self.open_menu(ContextMenu::new(position, items), w, cx)
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn menu_commands_never_inherit_title_or_file_colors() {
+    use title::MenuCommand::{Assistant, Run};
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let theme = Theme::new(mode);
+        for command in [
+            Command::Title(Run(K::OpenFolder)),
+            Command::Title(Run(K::Export)),
+            Command::Title(Assistant),
+            Command::Title(Run(K::Compile)),
+            Command::Title(Run(K::StopCompile)),
+            Command::Title(Run(K::SwitchMainEntry)),
+            Command::Recent(PathBuf::from("main.typ")),
+        ] {
+            let item = MenuRow::new(String::new(), None, command).checked(true);
+            assert_eq!(item.leading_ink(theme), theme.ui().text_secondary);
+            assert_eq!(
+                item.enabled(false).leading_ink(theme),
+                theme.ui().text_muted
+            );
+        }
     }
 }

@@ -102,7 +102,7 @@ impl DiagnosticDetail {
                 let color = match item.severity {
                     Severity::Error => ui.diagnostic_error,
                     Severity::Warning => ui.diagnostic_warning,
-                    Severity::Info => ui.diagnostic_info,
+                    Severity::Info => ui.text_secondary,
                 };
                 let pos = item
                     .line
@@ -132,6 +132,7 @@ pub(super) struct Drawer {
     filter: Option<Severity>,
     pub(super) publication: Option<(BuildId, u64)>,
     pub(super) problems: Problems,
+    pub(super) feedback: status_bar::CompileFeedback,
     pub(super) logs: build_log::BuildLog,
     pub(super) scroll: [UniformListScrollHandle; 2],
 }
@@ -143,6 +144,7 @@ impl Default for Drawer {
             filter: None,
             publication: None,
             problems: Problems::default(),
+            feedback: Default::default(),
             logs: build_log::BuildLog::default(),
             scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
         }
@@ -167,9 +169,8 @@ impl Drawer {
         }
         self.problems = problems;
     }
-    pub fn counts(&self, build: BuildId) -> Option<(usize, usize)> {
-        self.publication
-            .is_some_and(|(id, _)| id == build)
+    pub fn counts(&self, build: &BuildPublication) -> Option<(usize, usize)> {
+        (self.publication == Some((build.id, build.sequence)))
             .then_some((self.problems.errors, self.problems.warnings))
     }
     fn index(&self) -> usize {
@@ -249,6 +250,7 @@ impl Workbench {
         if matches!(visible, ProblemRow::Group(_)) {
             let path = problems.items.get(idx)?.file_path.clone();
             let (errors, warnings) = problems.counts.get(&path)?;
+            let [error, warning] = status_bar::diagnostic_colors(self.theme, *errors, *warnings);
             let state = if problems.collapsed.contains(&path) {
                 "chevron-right"
             } else {
@@ -273,10 +275,10 @@ impl Workbench {
                     .gap_1()
                     .child(chrome::icon(state, 16., ui.text_secondary))
                     .child(div().truncate().child(label))
-                    .child(chrome::icon("error", 16., ui.diagnostic_error))
-                    .child(errors.to_string())
-                    .child(chrome::icon("warning", 16., ui.diagnostic_warning))
-                    .child(warnings.to_string())
+                    .child(chrome::icon("error", 16., error))
+                    .child(div().text_color(rgb(error)).child(errors.to_string()))
+                    .child(chrome::icon("warning", 16., warning))
+                    .child(div().text_color(rgb(warning)).child(warnings.to_string()))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         let p = &mut s.session.drawer.problems;
                         if !p.collapsed.remove(&path) {
@@ -390,13 +392,9 @@ impl Workbench {
                                     })
                                     .h(px(24.))
                                     .rounded(px(typeditor_theme::contracts::TAB_RADIUS))
-                                    .border_1()
-                                    .border_color(if d.tab == key {
-                                        rgb(self.ui().border_subtle).into()
-                                    } else {
-                                        transparent_black()
+                                    .when(d.tab == key, |d| {
+                                        d.bg(rgb(self.theme.active_surface(self.ui().bg_window)))
                                     })
-                                    .font_weight(FontWeight::MEDIUM)
                                     .px(px(10.))
                                     .justify_center()
                                     .py_0()
@@ -424,32 +422,31 @@ impl Workbench {
                 .into_iter()
                 .enumerate()
             {
-                let palette = self.theme.mode().surfaces();
-                let (hint, tint) = if filter == Severity::Error {
-                    (L::FilterErrors, palette.crimson)
+                let hint = if filter == Severity::Error {
+                    L::FilterErrors
                 } else {
-                    (L::FilterWarnings, palette.amber)
+                    L::FilterWarnings
                 };
                 let active = d.filter == Some(filter);
                 head = head.child(
-                    self.panel_toggle(
+                    self.tool_toggle(
                         ("filter", i),
                         active,
                         self.ui().bg_sidebar,
                         cx,
-                        move |s, _, cx| {
+                        Some(move |s: &mut Self, _: &mut Window, cx: &mut Cx| {
                             let d = &mut s.session.drawer;
                             d.filter = (d.filter != Some(filter)).then_some(filter);
                             d.problems.rebuild(d.filter);
                             cx.notify()
-                        },
+                        }),
                     )
                     .debug_selector(move || format!("drawer-filter-{label}"))
                     .tab_index(0)
                     .icon_hint(self.settings.label(hint))
                     .size(px(24.))
                     .p_0()
-                    .child(chrome::icon(label, 14., tint)),
+                    .child(chrome::icon(label, 14., self.ui().text_secondary)),
                 );
             }
         }
@@ -477,24 +474,24 @@ impl Workbench {
             .gap_1()
             .overflow_x_scroll()
             .child(
-                self.panel_toggle(
+                self.tool_toggle(
                     "filter-log",
                     active,
                     self.ui().bg_sidebar,
                     cx,
-                    |s, _, cx| {
+                    Some(|s: &mut Self, _: &mut Window, cx: &mut Cx| {
                         let drawer = &mut s.session.drawer;
                         drawer.logs.filtered = !drawer.logs.filtered;
                         drawer.scroll[1].scroll_to_bottom();
                         cx.notify()
-                    },
+                    }),
                 )
                 .debug_selector(|| "filter-log".into())
                 .tab_index(0)
                 .icon_hint(self.settings.label(L::LogIssues))
                 .size(px(24.))
                 .p_0()
-                .child(chrome::icon("warning", 14., self.ui().diagnostic_warning)),
+                .child(chrome::icon("warning", 14., self.ui().text_secondary)),
             );
         for (key, glyph) in [
             (L::ExportLog, "export"),
@@ -549,9 +546,9 @@ impl Workbench {
                 let (glyph, color, key) = if stale {
                     ("clock", palette.neutral, K::WaitingForBuild)
                 } else if d.tab == K::DrawerProblems && d.filter.is_none() {
-                    ("success", palette.emerald, K::NoProblems)
+                    ("success", palette.neutral, K::NoProblems)
                 } else {
-                    ("info", palette.azure, K::NoResults)
+                    ("info", palette.neutral, K::NoResults)
                 };
                 v.child(
                     row()

@@ -157,13 +157,7 @@ pub fn button(
 ) -> Stateful<Div> {
     let theme = Theme::new(mode);
     let ui = *theme.ui();
-    let colors = mode.surfaces();
-    let icon_color = if active {
-        ui.text_primary
-    } else {
-        ui.text_secondary
-    };
-    strip()
+    let button = strip()
         .id(id)
         .role(Role::Button)
         .tab_index(0)
@@ -174,17 +168,9 @@ pub fn button(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         .rounded(px(BUTTON_RADIUS))
-        .focus_visible(move |d| d.border_2().border_color(rgb(ui.accent_fg)))
-        .when(active, |d| {
-            d.bg(rgb(colors.toolbar_selected))
-                .border_1()
-                .border_color(rgb(colors.control_border))
-        })
-        .when(!active, |d| {
-            d.hover(move |d| d.bg(rgba(colors.toolbar_hover_rgba)))
-        })
         .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-        .child(icon.render(icon_color))
+        .child(icon.render(ui.text_secondary));
+    typeditor_theme::tokens::toggle_frame(button, mode, ui.bg_sidebar, active)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1031,7 +1017,10 @@ impl SearchPanel {
                     .cursor_pointer()
                     .pl(px(4. + 14. * row.depth.min(5) as f32))
                     .pr(px(4.))
-                    .when(selected, |d| d.bg(rgb(palette.active_bg(ui.bg_sidebar))))
+                    .when(selected, |d| {
+                        d.bg(rgb(palette.active_bg(ui.bg_sidebar)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
                     .when(!selected, |d| d.hover(move |d| d.bg(rgb(ui.bg_elevated))))
                     .on_click(cx.listener(move |s, _, w, cx| s.choose(index, w, cx)));
                 if !hit {
@@ -1093,8 +1082,7 @@ impl SearchPanel {
                             + (m.line_text[start..r.start].len()
                                 - m.line_text[start..r.start].trim_start().len());
                         let highlight = HighlightStyle {
-                            background_color: Some(rgb(palette.selection_bg).into()),
-                            color: Some(rgb(palette.selection_fg).into()),
+                            color: Some(rgb(palette.blue).into()),
                             font_weight: Some(FontWeight::SEMIBOLD),
                             ..Default::default()
                         };

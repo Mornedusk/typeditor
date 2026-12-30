@@ -1664,7 +1664,14 @@ fn pending_edits_and_failed_builds_preserve_breadcrumb_and_dependency_tree() {
             let s = shell.read(cx);
             let p = s.session.project.as_ref().unwrap();
             assert_eq!(p.current().unwrap().sequence, seq);
-            assert!(s.session.drawer.counts(p.wanted).unwrap().0 > 0);
+            assert!(
+                s.session
+                    .drawer
+                    .counts(p.current().expect("current build"))
+                    .expect("current counts")
+                    .0
+                    > 0
+            );
             assert_eq!(p.dependencies, deps);
             assert_eq!(
                 s.session.sidebar.read(cx).model().row(1).unwrap().title,

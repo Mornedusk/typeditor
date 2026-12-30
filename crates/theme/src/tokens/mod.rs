@@ -23,7 +23,7 @@ mod chrome;
 mod english;
 mod gpui;
 #[cfg(feature = "gpui")]
-pub use gpui::{input_frame, popup_frame, popup_frame_compact};
+pub use gpui::{input_frame, popup_frame, popup_frame_compact, toggle_frame};
 mod locale;
 #[cfg(feature = "gpui")]
 pub mod scrollbar;
@@ -106,7 +106,7 @@ const fn palette(mode: ThemeMode) -> UiColorTokens {
     let (bg_window, bg_sidebar, bg_editor, bg_elevated, bg_canvas, text_primary, hairline) =
         match mode {
             ThemeMode::Dark => (
-                0x1E2024, 0x23252A, 0x27292E, 0x2D3036, 0x17191E, 0xDFE3EB, 0x41454E,
+                0x141518, 0x191A1E, 0x1E1F22, 0x24262C, 0x111215, 0xDFE3EB, 0x2B2E36,
             ),
             ThemeMode::Light => (
                 0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xE6E9EF, 0x222630, 0xD1D6DF,
@@ -125,7 +125,6 @@ const fn palette(mode: ThemeMode) -> UiColorTokens {
         text_secondary: s.neutral,
         text_muted: mode.text_muted(),
         accent_brand: s.blue,
-        accent_fg: s.teal,
         accent_selected: s.active_bg(bg_editor),
         diagnostic_error: s.crimson,
         diagnostic_warning: s.amber,
@@ -141,7 +140,10 @@ const fn syntax(mode: ThemeMode) -> SyntaxColorTokens {
     let ui = palette(mode);
     let s = mode.surfaces();
     SyntaxColorTokens {
-        current_line: ui.bg_elevated,
+        current_line: match mode {
+            ThemeMode::Dark => 0x24272E,
+            ThemeMode::Light => ui.bg_elevated,
+        },
         text: ui.text_primary,
         heading: s.blue,
         strong: ui.text_primary,

@@ -511,7 +511,7 @@ impl Workbench {
     fn composer(&self, width: f32, cx: &mut Cx) -> Stateful<Div> {
         let review_height = self.review_height();
         let focus = self.motion.ai_focus.value();
-        let ring = self.theme.link();
+        let ring = self.ui().accent_brand;
         let accent = self.ui().accent_brand;
         let ui = self.ui();
         let draft = self.assistant.draft.clone();
@@ -773,22 +773,30 @@ impl Workbench {
                     .id("attach-current")
                     .role(Role::Button)
                     .justify_center()
-                    .cursor_pointer()
-                    .hover({
-                        let hover = self.theme.toolbar_hover_bg();
-                        move |d| d.bg(rgb(hover))
-                    })
-                    .child(icon("paperclip", 16., self.ui().text_secondary))
+                    .child(icon(
+                        "paperclip",
+                        16.,
+                        if editing {
+                            self.ui().text_secondary
+                        } else {
+                            self.ui().text_muted
+                        },
+                    ))
                     .when(editing, |d| {
-                        d.on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
-                            s.attachment_menu(e.position(), w, cx)
-                        }))
+                        let hover = self.ui().bg_editor;
+                        d.cursor_pointer()
+                            .hover(move |d| d.bg(rgb(hover)))
+                            .on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
+                                s.attachment_menu(e.position(), w, cx)
+                            }))
                     })
                     .debug_selector(|| "attach-current".into())
                     .size(px(ICON_BUTTON))
                     .px_0()
                     .rounded(px(TAB_RADIUS))
-                    .when(!editing, |d| d.opacity(0.45).cursor_default())
+                    .when(!editing, |d| {
+                        d.aria_description(self.t(K::Disabled)).cursor_default()
+                    })
                     .aria_label(attach.clone())
                     .tooltip(move |w, cx| Tooltip::new(attach.clone()).build(w, cx)),
             )
@@ -905,7 +913,7 @@ impl Workbench {
             L::CheckingHarness
         });
         let count = text.chars().count().max(1) as f32;
-        let fg = self.theme.link();
+        let fg = self.ui().text_secondary;
         row()
             .id("assistant-busy")
             .justify_start()
@@ -923,7 +931,7 @@ impl Workbench {
                         let glow = cycle.shimmer_band((i as f32 + 0.5) / count);
                         div()
                             .text_color(
-                                rgb(self.ui().text_secondary).blend(rgb(fg).opacity(0.18 * glow)),
+                                rgb(fg).blend(rgb(self.ui().text_primary).opacity(0.18 * glow)),
                             )
                             .child(c.to_string())
                     })),
@@ -939,12 +947,13 @@ impl Workbench {
 
     fn assistant_header(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let (status, color) = if self.live.connecting {
-            (L::Connecting, ui.accent_brand)
+        let color = ui.text_secondary;
+        let status = if self.live.connecting {
+            L::Connecting
         } else if self.live.connected() {
-            (L::Connected, ui.diagnostic_success)
+            L::Connected
         } else {
-            (L::Disconnected, ui.diagnostic_error)
+            L::Disconnected
         };
         let hint = self.settings.label(status);
         let mut control =
@@ -956,7 +965,7 @@ impl Workbench {
             .relative()
             .h(px(METRICS.toolbar_height))
             .flex_shrink_0()
-            .child(icon("assistant", 16., self.theme.mode().surfaces().violet))
+            .child(icon("assistant", 16., ui.text_secondary))
             .child(
                 div()
                     .ml(px(6.))
@@ -994,7 +1003,7 @@ impl Workbench {
                     row()
                         .debug_selector(|| "copy-confirmed".into())
                         .opacity(self.motion.ai_copy_badge.value())
-                        .child(icon("check", 14., ui.diagnostic_success))
+                        .child(icon("check", 14., ui.text_secondary))
                         .when(width > 440., |d| d.child(self.settings.label(L::Copied))),
                 )
             })

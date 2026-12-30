@@ -50,9 +50,6 @@ impl Theme {
     pub fn input_muted(self) -> Rgb {
         self.ui().text_muted
     }
-    pub fn success_on_selection(self) -> Rgb {
-        self.0.surfaces().emerald
-    }
     pub const fn popup_bg(self) -> Rgb {
         self.0.surfaces().popup_bg
     }
@@ -63,7 +60,7 @@ impl Theme {
         self.active_surface(palette(self.0).bg_editor)
     }
     pub const fn tab_selected_border(self) -> Rgb {
-        self.0.surfaces().blue
+        self.control_border()
     }
     pub const fn tab_inactive_bg(self) -> Rgb {
         palette(self.0).bg_window
@@ -87,17 +84,19 @@ impl Theme {
     pub const fn control_border(self) -> Rgb {
         self.0.surfaces().control_border
     }
-    pub fn link(self) -> Rgb {
-        self.syntax().link
+    pub const fn link(self) -> Rgb {
+        self.0.surfaces().blue
     }
     pub const fn icon_fg(self) -> Rgb {
-        self.0.surfaces().sand
+        self.0.surfaces().neutral
     }
-    pub const fn pdf_fg(self) -> Rgb {
-        self.0.surfaces().crimson
-    }
-    pub const fn image_fg(self) -> Rgb {
-        self.0.surfaces().emerald
+    pub const fn hover_surface(self, host: Rgb) -> Rgb {
+        let ui = palette(self.0);
+        if host == ui.bg_elevated || host == self.popup_bg() {
+            ui.bg_editor
+        } else {
+            ui.bg_elevated
+        }
     }
     pub const fn primary_button_bg(self, hovered: bool) -> Rgb {
         let surface = self.0.surfaces();

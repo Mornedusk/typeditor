@@ -71,10 +71,10 @@ enum Level {
 impl Level {
     fn style(self, ui: UiColorTokens) -> (&'static str, u32) {
         match self {
-            Self::Ok => ("success", ui.diagnostic_success),
+            Self::Ok => ("success", ui.text_secondary),
             Self::Warning => ("warning", ui.diagnostic_warning),
             Self::Error => ("error", ui.diagnostic_error),
-            Self::Info => ("info", ui.diagnostic_info),
+            Self::Info => ("info", ui.text_secondary),
         }
     }
 
@@ -417,6 +417,7 @@ impl Drawer {
     }
 
     pub(super) fn compiler_failure(&mut self, id: BuildId, error: impl ToString) {
+        self.feedback.cancel();
         self.event(id, Level::Error, Line::Compiler(error.to_string()));
     }
 
@@ -767,6 +768,17 @@ mod tests {
     use crate::shell::tests::{Temp, WORKFLOW, wait};
     use drawer::Problems;
     use std::prelude::v1::test;
+
+    #[test]
+    fn history_only_colors_errors_and_warnings() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let ui = *Theme::new(mode).ui();
+            assert_eq!(Level::Ok.style(ui), ("success", ui.text_secondary));
+            assert_eq!(Level::Info.style(ui), ("info", ui.text_secondary));
+            assert_eq!(Level::Error.style(ui), ("error", ui.diagnostic_error));
+            assert_eq!(Level::Warning.style(ui), ("warning", ui.diagnostic_warning));
+        }
+    }
 
     fn english() -> Settings {
         let mut settings = Settings::default();

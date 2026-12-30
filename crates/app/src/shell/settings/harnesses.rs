@@ -394,7 +394,7 @@ impl Workbench {
                 .child(text)
         };
         let (label, ink) = match c.agent.detection.get(id) {
-            Some(Some(_)) => (self.t(K::HarnessDetected), ui.diagnostic_success),
+            Some(Some(_)) => (self.t(K::HarnessDetected), ui.text_secondary),
             None if c.agent.busy => (c.label(L::HarnessDetecting), ui.text_secondary),
             _ => (self.t(K::HarnessNotFound), ui.text_secondary),
         };
@@ -404,9 +404,9 @@ impl Workbench {
             .child(status(label, ink))
             .when(id == c.agent.active, |d| {
                 let (label, ink) = if self.live.connected() {
-                    (L::Connected, ui.diagnostic_info)
+                    (L::Connected, ui.text_secondary)
                 } else if self.live.connecting {
-                    (L::Connecting, ui.diagnostic_info)
+                    (L::Connecting, ui.text_secondary)
                 } else {
                     (L::Disconnected, ui.text_muted)
                 };
@@ -475,7 +475,7 @@ impl Workbench {
                                 })
                             }))
                     })
-                    .child(chrome::icon(icon(profile), 16., s.violet).flex_shrink_0())
+                    .child(chrome::icon(icon(profile), 16., ui.text_secondary).flex_shrink_0())
                     .child(
                         div()
                             .flex_1()

@@ -1,3 +1,35 @@
+/// Keep the pressed outline visible under keyboard focus. Two concentric
+/// shadows leave a host-colored gap without moving the glyph or hit target.
+#[cfg(feature = "gpui")]
+pub fn toggle_frame(
+    button: ::gpui::Stateful<::gpui::Div>,
+    mode: crate::contracts::ThemeMode,
+    host: crate::contracts::Rgb,
+    active: bool,
+) -> ::gpui::Stateful<::gpui::Div> {
+    use ::gpui::{BoxShadow, prelude::*, px, rgb};
+    let s = mode.surfaces();
+    let hover = super::Theme::new(mode).hover_surface(host);
+    button
+        .aria_toggled(active.into())
+        .when(active, |d| {
+            d.bg(rgb(s.active_bg(host)))
+                .border_1()
+                .border_color(rgb(s.control_border))
+        })
+        .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
+        .focus_visible(move |d| {
+            if active {
+                d.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), rgb(s.blue).into()).spread_radius(px(4.)),
+                    BoxShadow::new(px(0.), px(0.), rgb(host).into()).spread_radius(px(2.)),
+                ])
+            } else {
+                d.border_2().border_color(rgb(s.blue))
+            }
+        })
+}
+
 #[cfg(feature = "gpui")]
 pub fn popup_frame(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
     use ::gpui::{BoxShadow, Styled, black, div, px, rgb};
@@ -10,7 +42,7 @@ pub fn popup_frame(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
         .rounded(px(crate::contracts::POPOVER_RADIUS))
         .bg(rgb(colors.popup_bg))
         .border_1()
-        .border_color(rgb(colors.popup_border))
+        .border_color(rgb(colors.control_border))
         .shadow(vec![
             BoxShadow::new(px(0.), px(8.), black().opacity(alpha)).blur_radius(px(24.)),
         ])
@@ -95,7 +127,7 @@ macro_rules! sync_gpui_theme {
             c.secondary_foreground = color(ui.text_secondary);
             c.muted = c.secondary;
             c.muted_foreground = color(palette.input_muted());
-            c.accent = color(ui.accent_selected);
+            c.accent = color(palette.hover_surface(palette.popup_bg()));
             c.accent_foreground = c.foreground;
             // GPUI Base paints the selection over inline objects and custom blocks.
             c.selection = color(ui.accent_brand).opacity(match provider.mode() {
@@ -105,22 +137,22 @@ macro_rules! sync_gpui_theme {
             c.popover = color(palette.popup_bg());
             c.popover_foreground = c.foreground;
             c.secondary_hover = color(ui.bg_elevated);
-            c.secondary_active = c.accent;
+            c.secondary_active = color(palette.active_surface(ui.bg_sidebar));
             c.button = c.secondary;
             c.button_foreground = c.foreground;
             c.button_hover = c.secondary_hover;
-            c.button_active = c.accent;
+            c.button_active = c.secondary_active;
             c.sidebar = c.secondary;
             c.sidebar_border = c.border;
             c.sidebar_foreground = c.foreground;
-            c.sidebar_accent = color(palette.active_surface(ui.bg_sidebar));
+            c.sidebar_accent = c.secondary_active;
             c.sidebar_accent_foreground = c.foreground;
             c.sidebar_primary = c.primary;
             c.sidebar_primary_foreground = c.primary_foreground;
             c.list = c.sidebar;
             c.list_head = c.sidebar;
             c.list_even = c.sidebar;
-            c.list_hover = color(palette.toolbar_hover_bg());
+            c.list_hover = color(palette.hover_surface(ui.bg_sidebar));
             c.list_active = c.sidebar_accent;
             c.list_active_border = c.ring;
             c.list_highlight_foreground = c.ring;

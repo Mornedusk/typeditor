@@ -211,17 +211,14 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "slides",
         "M2 2.5h12v8H2zM8 10.5v3.5M5.5 14l2.5-2.5 2.5 2.5M5.5 5.5h5.5M5.5 8h3.5",
     ),
-    (
-        "export",
-        "M8 10V2M4.5 5.5l3.5-3.5 3.5 3.5M2.5 8.5v4.5h10.5v-4.5",
-    ),
+    ("export", "M8 10V2M4.5 5.5 8 2l3.5 3.5M2.5 9v4.5h11V9"),
     (
         "save",
         "M2.5 2h8.5l2.5 2.5v9.5H2.5zM5.5 2v4h5.5V2M5.5 14v-5.5h6v5.5",
     ),
     (
         "file-typst",
-        "M3.5 1.5h6.5l3.5 3.5v10H3.5zM10 1.5v4h3.5M5.5 7.5h6m-3 0v4.5M6.5 12h3.5",
+        "M3 1.5h6.5L13 5v9.5H3zM9.5 1.5V5H13M5.5 7.5h5M8 7.5V12",
     ),
     ("outline", "M2 2v5m4-5v5M2 4.5h4M9 3h5M9 6h3M4 9v3h3M9 12h5"),
     (
@@ -244,7 +241,7 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ),
     (
         "folder",
-        "M2 4q0-1.5 1.5-1.5h3.5l1.5 2h4.5q1.5 0 1.5 1.5v6.5H2z",
+        "M1.5 4.5Q1.5 3 3 3h3.5L8 5h5q1.5 0 1.5 1.5V13h-13z",
     ),
     (
         "locate-current",
@@ -272,17 +269,23 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ("unpin", "M2 2l12 12M6 2h5m-1 0v4l2 3M4 6l-2 3h7M7 9v5"),
     ("new-file", "M9 14H3V2h6l4 4v2M9 2v4h4M10 12h5m-2.5-2.5v5"),
     ("new-folder", "M8 13H1V3h5l2 2h6v3M9 12h6m-3-3v6"),
-    ("folder-open", "M2 13V3h5l2 2h4v2M2 13l2-6h11l-2 6z"),
+    (
+        "folder-open",
+        "M1.5 13V3h5L8 5h4.5v2.5M1.5 13l2-5.5H15L13 13z",
+    ),
     (
         "file-typst-main",
-        "M8 14.5H2.5v-13h7l3.5 3.5v2M9.5 1.5V5H13M5 7h4M7 7v5M13 9l.8 1.8 1.7.2-1.4 1.2.4 1.8-1.5-1-1.5 1 .4-1.8-1.4-1.2 1.7-.2z",
+        "M8 14.5H3v-13h6.5L13 5v3M9.5 1.5V5H13M5.5 7.5h5M8 7.5V12",
+    ),
+    (
+        "main-mark",
+        "M12.5 10l.75 1.6L15 12l-1.3 1.2.35 1.8-1.55-.9-1.55.9.35-1.8L10 12l1.75-.4z",
     ),
     ("file-bib", "M3 2h10v12H3q-2-1 0-3h10M6 5h4M6 8h3"),
     (
         "file-pdf",
         "M3 8V2h6l4 4v2M9 2v4h4M1 14v-4h3v2H1M6 14v-4q5 2 0 4M11 14v-4h3m-3 2h2",
     ),
-    ("pdf-corner", "M9 1.5v5h5z"),
     ("file-svg", "M8 1l5 8-3 5H6L3 9zM8 1v7M5 12h6"),
     (
         "file-png",
@@ -322,7 +325,10 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "clear-log",
         "M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M7 7v4M9 7v4",
     ),
-    ("more-horizontal", "M3 8h.5M8 8h.5M13 8h.5"),
+    (
+        "more-horizontal",
+        "M4.25 8a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 1 1 2.5 0ZM9.25 8a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 1 1 2.5 0ZM14.25 8a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 1 1 2.5 0Z",
+    ),
     (
         "problems",
         "M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 1 1 0-13M8 4.5v4M8 11v.2",
@@ -354,7 +360,7 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ),
     (
         "completion-path",
-        "M2 4q0-1.5 1.5-1.5h3.5l1.5 2h4.5q1.5 0 1.5 1.5v6.5H2z",
+        "M1.5 4.5Q1.5 3 3 3h3.5L8 5h5q1.5 0 1.5 1.5V13h-13z",
     ),
     (
         "completion-package",
@@ -379,30 +385,20 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
 ];
 
 fn mask_svg(id: &str, path: &str) -> Vec<u8> {
-    let rail_icon = matches!(
-        id,
-        "files"
-            | "outline"
-            | "packages"
-            | "symbols"
-            | "assistant"
-            | "settings"
-            | "preview"
-            | "thumbnails"
-            | "build-log"
-            | "problems"
-    );
-    let (fill, stroke) = match id {
-        "dirty" | "play" | "stop" | "radio" | "pdf-corner" => ("black", 0.),
-        "more-horizontal" => ("none", 2.),
-        _ if rail_icon || id.starts_with("chevron-") || id == "x" => ("none", 1.5),
-        _ => ("none", 1.25),
+    let paint = match id {
+        "dirty" | "play" | "stop" | "radio" | "more-horizontal" | "main-mark" => {
+            r#"fill="black" stroke="none""#
+        }
+        _ => {
+            r#"fill="none" stroke="black" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round""#
+        }
     };
     format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-        <path d="{path}" fill="{fill}" stroke="black" stroke-width="{stroke}" stroke-linejoin="round" stroke-linecap="round"/>
+        <path d="{path}" {paint}/>
         </svg>"#
-    ).into_bytes()
+    )
+    .into_bytes()
 }
 
 impl AssetSource for Assets {
@@ -455,7 +451,10 @@ fn optical_masks_are_addressable_and_unique() {
             .expect("load")
             .expect("known id");
         let raster = renderer
-            .render_single_frame(&mask, 1.)
+            .render_parsed(
+                &renderer.parse_svg(&mask).expect("valid SVG"),
+                SvgSize::ExactSize(size(DevicePixels(16), DevicePixels(16))),
+            )
             .expect("rasterize vector mask");
         assert!(
             raster.as_bytes(0).is_some_and(|pixels| pixels
@@ -465,7 +464,31 @@ fn optical_masks_are_addressable_and_unique() {
                 .any(|px| px[3] > 0)),
             "empty {id}"
         );
-        assert!(String::from_utf8_lossy(&mask).contains("0 0 16 16"));
+        let source = String::from_utf8_lossy(&mask);
+        assert!(source.contains(r#"viewBox="0 0 16 16""#));
+        if matches!(
+            id,
+            "play" | "stop" | "radio" | "dirty" | "more-horizontal" | "main-mark"
+        ) {
+            assert!(source.contains(r#"fill="black" stroke="none""#), "{id}");
+        } else {
+            for attr in [
+                r#"fill="none""#,
+                r#"stroke-width="1.5""#,
+                r#"stroke-linejoin="round""#,
+                r#"stroke-linecap="round""#,
+            ] {
+                assert!(source.contains(attr), "{id}: {attr}");
+            }
+        }
+        if id == "main-mark" {
+            let pixels = raster.as_bytes(0).expect("mark frame");
+            for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                if px[3] != 0 {
+                    assert!((10..15).contains(&(i % 16)) && (10..15).contains(&(i / 16)));
+                }
+            }
+        }
     }
 }
 

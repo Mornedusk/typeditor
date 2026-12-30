@@ -3,7 +3,6 @@ use super::*;
 use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
-use typeditor_theme::contracts::IconRole;
 
 #[derive(Default)]
 pub(super) struct History {
@@ -172,17 +171,6 @@ impl MenuCommand {
                 K::Shortcuts => "keybindings",
                 _ => "command",
             },
-        }
-    }
-    pub(super) fn role(self) -> IconRole {
-        match self {
-            Assistant => IconRole::Violet,
-            Run(K::Export) => IconRole::Azure,
-            Run(K::Compile) => IconRole::Emerald,
-            Run(K::StopCompile) => IconRole::Crimson,
-            Run(K::SidebarPackages | K::OpenFolder) => IconRole::Sand,
-            Run(K::SwitchMainEntry) => IconRole::Teal,
-            _ => IconRole::Neutral,
         }
     }
     pub(super) fn radio(self) -> bool {
@@ -448,7 +436,12 @@ impl Workbench {
         };
         let op = Run(key);
         let glyph = op.glyph();
-        let color = self.theme.mode().surfaces().icon(op.role());
+        let palette = self.theme.mode().surfaces();
+        let color = if key == K::Compile {
+            palette.emerald
+        } else {
+            palette.crimson
+        };
         let duration = self
             .session
             .project
@@ -551,21 +544,28 @@ impl Workbench {
             let enabled = self.available(op);
             let active = enabled && active;
             bar = bar.child(
-                self.panel_toggle(glyph, active, ui.bg_window, cx, move |s, w, cx| {
-                    s.menu_command(&op, w, cx)
-                })
+                self.tool_toggle(
+                    glyph,
+                    active,
+                    ui.bg_window,
+                    cx,
+                    enabled.then_some(move |s: &mut Self, w: &mut Window, cx: &mut Cx| {
+                        s.menu_command(&op, w, cx)
+                    }),
+                )
                 .debug_selector(move || format!("title-toggle-{glyph}"))
                 .aria_label(tip.clone())
                 .size(px(26.))
                 .px_0()
-                .when(!enabled, |d| d.opacity(0.45).cursor_default())
                 .child(icon(
                     glyph,
                     16.,
-                    if active && op != Assistant {
-                        palette.blue
+                    if !enabled {
+                        ui.text_muted
+                    } else if op == Assistant {
+                        palette.violet
                     } else {
-                        palette.icon(op.role())
+                        palette.neutral
                     },
                 ))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),

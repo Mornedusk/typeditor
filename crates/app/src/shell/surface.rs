@@ -241,7 +241,7 @@ impl Workbench {
                 .shortcut
                 .as_ref()
                 .map_or_else(|| a.label.clone(), |key| format!("{}  {key}", a.label));
-            let hover = self.theme.toolbar_hover_bg();
+            let hover = self.theme.hover_surface(self.theme.popup_bg());
             let button = row()
                 .id(a.id)
                 .debug_selector(move || a.id.into())
@@ -256,7 +256,7 @@ impl Workbench {
                 .cursor_pointer()
                 .whitespace_nowrap()
                 .hover(move |d| d.bg(rgb(hover)))
-                .focus_visible(move |d| d.border_color(rgb(ui.accent_fg)))
+                .focus_visible(move |d| d.border_color(rgb(ui.accent_brand)))
                 .child(chrome::icon(a.glyph, 13., ui.text_secondary))
                 .when(show_labels, |d| {
                     d.child(
@@ -453,7 +453,7 @@ mod tests {
             let style = card.style();
             let palette = mode.surfaces();
             assert_eq!(style.background, Some(rgb(palette.popup_bg).into()));
-            assert_eq!(style.border_color, Some(rgb(palette.popup_border).into()));
+            assert_eq!(style.border_color, Some(rgb(palette.control_border).into()));
             assert_eq!(
                 style.box_shadow,
                 Some(vec![

@@ -1,7 +1,7 @@
 //! The viewport is a single GPUI element. Prepaint resolves geometry once;
 //! mouse hits, platform input bounds and painting all see this generation.
 use super::{
-    EditorView, FormatStatus, SelectionAnchor, TextKey, diagnostics,
+    EditorView, FormatStatus, Palette, SelectionAnchor, TextKey, diagnostics,
     projection::{Ink, Row, RowKind},
 };
 use gpui::{
@@ -12,7 +12,7 @@ use gpui::{
 use gpui_component::ActiveTheme;
 use std::{ops::Range, time::Duration};
 use typeditor_core::contracts::Severity;
-use typeditor_theme::contracts::ROW_RADIUS;
+use typeditor_theme::contracts::{ROW_RADIUS, Rgb};
 
 struct EditorElement {
     view: Entity<EditorView>,
@@ -113,6 +113,15 @@ impl Element for EditorElement {
             });
         });
     }
+}
+
+// Cover the selection with one opaque 15% tint over the editor background.
+fn active_match_bg(palette: &Palette) -> Rgb {
+    let base = palette.ui.bg_editor;
+    let beacon = palette.surfaces.jump_beacon;
+    let channel =
+        |shift: u32| (85 * ((base >> shift) & 255) + 15 * ((beacon >> shift) & 255) + 50) / 100;
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 fn pulse_alpha(elapsed: Duration, reduced: bool) -> Option<f32> {
@@ -443,6 +452,9 @@ impl EditorView {
         ));
         window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
             let x = projection.origin_x();
+            let beacon = Hsla::from(rgb(surfaces.jump_beacon));
+            let active_fill = Hsla::from(rgb(active_match_bg(&self.palette)));
+            let inactive_fill = beacon.opacity(0.15);
             for (row, top) in projection.rows() {
                 let baseline = top + px(row.baseline);
                 let rect = |left: f32, w: f32| {
@@ -470,7 +482,6 @@ impl EditorView {
                         || row.source.clone(),
                         |p| p.source_window(self.committed.len(), row.source.clone()),
                     );
-                    let beacon = Hsla::from(rgb(surfaces.jump_beacon));
                     for (r, active) in self.find.result.touching(visible) {
                         let r = &r;
                         let projected;
@@ -487,7 +498,7 @@ impl EditorView {
                             let bounds = rect(left, width);
                             window.paint_quad(fill(
                                 bounds,
-                                beacon.opacity(if active { 0.27 } else { 0.15 }),
+                                if active { active_fill } else { inactive_fill },
                             ));
                             if active {
                                 window.paint_quad(
@@ -720,6 +731,61 @@ impl Render for EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_match_preserves_syntax_contrast() {
+        use typeditor_theme::contracts::{SyntaxRole::*, ThemeMode};
+        use typeditor_theme::tokens::Theme;
+
+        fn luminance(color: Rgb) -> f64 {
+            let [_, r, g, b] = color.to_be_bytes().map(|channel| {
+                let c = f64::from(channel) / 255.;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = Palette::new(&Theme::new(mode));
+            let fill = active_match_bg(&palette);
+            let base = palette.ui.bg_editor.to_be_bytes();
+            let beacon = palette.surfaces.jump_beacon.to_be_bytes();
+            for (i, channel) in fill.to_be_bytes().into_iter().enumerate() {
+                let expected = 0.85 * f64::from(base[i]) + 0.15 * f64::from(beacon[i]);
+                assert_eq!(channel, expected.round() as u8);
+            }
+            let bg = luminance(fill);
+            for role in [
+                Text,
+                Heading,
+                Strong,
+                Emphasis,
+                Reference,
+                Label,
+                MathDelimiter,
+                MathOperator,
+                MathSymbol,
+                MathVariable,
+                Number,
+                Keyword,
+                Function,
+                String,
+                Comment,
+                Raw,
+                Link,
+                Punctuation,
+                Error,
+            ] {
+                let fg = luminance(palette.syntax.color(role));
+                let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                assert!(ratio >= 4.5, "{mode:?} {role:?} on #{fill:06X}: {ratio}:1");
+            }
+        }
+    }
 
     #[test]
     fn pulse_fades_and_expires_even_without_motion() {

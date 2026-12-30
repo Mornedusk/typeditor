@@ -447,13 +447,19 @@ fn assert_composer(v: &mut gpui::VisualTestContext) {
     assert!(thread.bottom() <= card.top() && footer.bottom() <= card.bottom());
     assert_eq!(footer.size.height, px(30.));
     let mut end = footer.left();
-    for selector in [
-        "attach-current",
-        "assistant-model",
-        "assistant-effort",
-        "assistant-fast",
-        "send-chat",
-    ] {
+    let compact = v.debug_bounds("assistant-more").is_some();
+    let mut controls = vec!["attach-current", "assistant-model"];
+    if compact {
+        assert!(
+            v.debug_bounds("assistant-effort").is_none()
+                && v.debug_bounds("assistant-fast").is_none()
+        );
+        controls.push("assistant-more");
+    } else {
+        controls.extend(["assistant-effort", "assistant-fast"]);
+    }
+    controls.push("send-chat");
+    for selector in controls {
         let b = v
             .debug_bounds(selector)
             .or_else(|| {
@@ -649,13 +655,13 @@ fn status_has_one_right_hand_performance_button_for_build_and_memory() {
         assert_eq!(dividers.len(), groups.len() - 1);
         for (divider, pair) in dividers.iter().zip(groups.windows(2)) {
             assert_eq!(divider.size, size(px(1.), px(11.)));
-            assert_eq!(divider.left() - pair[0].right(), px(10.));
-            assert_eq!(pair[1].left() - divider.right(), px(10.));
+            assert_eq!(divider.left() - pair[0].right(), px(12.));
+            assert_eq!(pair[1].left() - divider.right(), px(12.));
         }
         let button = v.debug_bounds("perf-trigger").unwrap();
         let latency = v.debug_bounds("perf-compile").unwrap();
         let memory = v.debug_bounds("perf-memory").unwrap();
-        assert_eq!(button.right(), bar.right() - px(10.));
+        assert_eq!(button.right(), bar.right() - px(12.));
         assert!(latency.left() >= button.left() && latency.right() < memory.left());
         assert!(memory.right() <= button.right());
         for (part, open) in [(latency, true), (memory, false)] {
@@ -740,7 +746,7 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
                     + typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH)
     );
     let trigger = v.debug_bounds("perf-trigger").unwrap();
-    assert_eq!(trigger.right(), px(1430.));
+    assert_eq!(trigger.right(), px(1428.));
     v.simulate_click(trigger.center(), Default::default());
     v.run_until_parked();
     let hud = v.debug_bounds("performance-hud").unwrap();
@@ -784,8 +790,8 @@ fn tab_popup_uses_compact_rows_and_dismisses_with_escape() {
     v.run_until_parked();
     let menu = v.debug_bounds("workbench-menu").unwrap();
     let first = v.debug_bounds("menu-row-0").unwrap();
-    assert_eq!(first.top() - menu.top(), px(7.));
-    assert_eq!(first.size.height, px(24.));
+    assert_eq!(first.top() - menu.top(), px(4.));
+    assert_eq!(first.size.height, px(26.));
     v.simulate_keystrokes("down escape");
     v.run_until_parked();
     assert!(v.debug_bounds("workbench-menu").is_none());
@@ -3259,7 +3265,11 @@ mod wave6 {
                             ][..],
                         ] {
                             for (i, id) in ids.iter().enumerate() {
-                                let expected = 8. + i as f32 * 30.;
+                                let expected = if *id == "outline-expand" {
+                                    8. + 2. * 30. + 28. + 12.
+                                } else {
+                                    8. + i as f32 * 30.
+                                };
                                 let x = get(id).left() - sidebar.left();
                                 if ((f32::from(x) - expected) * scale).abs() > 0.501 {
                                     failures.push(format!("{width}@{scale} {id} {x:?}"));

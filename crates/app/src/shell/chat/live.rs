@@ -486,12 +486,13 @@ impl Workbench {
             } => m.steps.observe(
                 call_id,
                 ToolStep {
+                    expanded: false,
                     name: name.into(),
                     detail: detail.into(),
                     done,
                     status: status.map(Into::into),
-                    input: input.map(Into::into),
-                    output: output.map(Into::into),
+                    input: input.filter(|s| !s.is_empty()).map(Into::into),
+                    output: output.filter(|s| !s.is_empty()).map(Into::into),
                     exit_code,
                 },
             ),
@@ -652,6 +653,7 @@ impl Workbench {
         self.assistant.trace_open = false;
         chat.messages.push(Message {
             prompt: send.prompt,
+            tools_open: true,
             quotes: send.quotes,
             started: Some(Instant::now()),
             ..Default::default()

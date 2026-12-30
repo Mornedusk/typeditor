@@ -347,7 +347,7 @@ impl Workbench {
             .filter_map(|i| {
                 let base = row()
                     .id(("drawer-row", i))
-                    .h(px(26.))
+                    .h(px(24.))
                     .mx(px(ROW_INSET))
                     .px(px(ROW_INSET))
                     .gap_2()
@@ -499,6 +499,7 @@ impl Workbench {
             .child(
                 self.track()
                     .debug_selector(|| "drawer-track".into())
+                    .text_size(px(12.))
                     .h(px(28.))
                     .gap(px(2.))
                     .children(
@@ -549,36 +550,50 @@ impl Workbench {
                 .into_iter()
                 .enumerate()
             {
-                head = head.child(self.icon_button(
-                    ("filter", i),
-                    label,
-                    self.settings.label(if filter == Severity::Error {
-                        L::FilterErrors
-                    } else {
-                        L::FilterWarnings
-                    }),
-                    d.filter == Some(filter),
-                    cx,
-                    move |s, _, cx| {
-                        let d = &mut s.session.drawer;
-                        d.filter = (d.filter != Some(filter)).then_some(filter);
-                        d.problems.rebuild(d.filter);
-                        cx.notify()
-                    },
-                ))
+                let palette = self.theme.mode().surfaces();
+                let (hint, tint) = if filter == Severity::Error {
+                    (L::FilterErrors, palette.crimson)
+                } else {
+                    (L::FilterWarnings, palette.amber)
+                };
+                let active = d.filter == Some(filter);
+                head = head.child(
+                    self.panel_toggle(
+                        ("filter", i),
+                        active,
+                        self.ui().bg_sidebar,
+                        cx,
+                        move |s, _, cx| {
+                            let d = &mut s.session.drawer;
+                            d.filter = (d.filter != Some(filter)).then_some(filter);
+                            d.problems.rebuild(d.filter);
+                            cx.notify()
+                        },
+                    )
+                    .tab_index(0)
+                    .icon_hint(self.settings.label(hint))
+                    .relative()
+                    .size(px(24.))
+                    .p_0()
+                    .when(active, |d| d.child(title::bottom_indicator(palette.blue)))
+                    .child(chrome::icon(label, 14., tint)),
+                );
             }
         }
         if d.tab == K::DrawerBuildLog {
             head = head.child(self.log_actions(cx));
         }
-        head.child(self.icon_button(
-            "close-drawer",
-            "x",
-            self.t(K::CloseDrawer),
-            false,
-            cx,
-            |s, w, cx| s.command(K::CloseDrawer, w, cx),
-        ))
+        head.child(
+            self.icon_button(
+                "close-drawer",
+                "x",
+                self.t(K::CloseDrawer),
+                false,
+                cx,
+                |s, w, cx| s.command(K::CloseDrawer, w, cx),
+            )
+            .ml(px(8.)),
+        )
     }
 
     fn log_actions(&self, cx: &mut Cx) -> Stateful<Div> {
@@ -635,13 +650,23 @@ impl Workbench {
             .pb(px(6.))
             .child(self.drawer_header(cx))
             .when(n == 0 || stale, |v| {
-                v.child(div().p_3().child(self.t(if stale {
-                    K::WaitingForBuild
+                let palette = self.theme.mode().surfaces();
+                let (glyph, color, key) = if stale {
+                    ("clock", palette.neutral, K::WaitingForBuild)
                 } else if d.tab == K::DrawerProblems && d.filter.is_none() {
-                    K::NoProblems
+                    ("success", palette.emerald, K::NoProblems)
                 } else {
-                    K::NoResults
-                })))
+                    ("info", palette.azure, K::NoResults)
+                };
+                v.child(
+                    row()
+                        .p(px(12.))
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(rgb(self.ui().text_secondary))
+                        .child(chrome::icon(glyph, 14., color))
+                        .child(self.t(key)),
+                )
             })
             .when(n != 0 && !stale, |v| {
                 v.child(

@@ -5,6 +5,157 @@ use super::{
 use typeditor_ai::{SessionCommand as Cmd, SessionEvent as Ev, *};
 
 #[::core::prelude::v1::test]
+fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    let snapshot = |id: &str, output: &str, exit_code: Option<i32>| Ev::ToolActivity {
+        call_id: Some(id.into()),
+        name: "shell".into(),
+        detail: "cargo test\nsecond line".into(),
+        input: Some("cargo test".into()),
+        output: Some(output.into()),
+        status: Some(
+            if exit_code.is_some() {
+                "completed"
+            } else {
+                "running"
+            }
+            .into(),
+        ),
+        done: exit_code.is_some(),
+        exit_code,
+    };
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            s.consume(snapshot("a", "first", None), w, cx);
+            s.consume(snapshot("b", "ok", Some(0)), w, cx);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert_eq!(
+        v.debug_bounds("tool-header-0-0").unwrap().size.height,
+        px(26.)
+    );
+    assert!(v.debug_bounds("tool-details-0-0").is_none());
+    click_chat(&mut v, "tool-header-0-0");
+    click_chat(&mut v, "tool-copy-input-0-0");
+    v.update(|w, cx| {
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("cargo test")
+        );
+        shell.update(cx, |s, cx| {
+            s.consume(snapshot("a", "first\nsecond", None), w, cx);
+            s.consume(
+                snapshot("a", &"first\nsecond\n".repeat(40), Some(17)),
+                w,
+                cx,
+            );
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            let message = &s.assistant.chat.messages[0];
+            let rows = &message.steps.rows;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].detail.as_ref(), "cargo test\nsecond line");
+            assert_eq!(rows[0].summary().as_ref(), "cargo test");
+            assert!(rows[0].expanded && rows[0].failed());
+            assert!(!rows[1].expanded && !rows[1].failed());
+            assert!(message.duration_label(false).starts_with("工作了 "));
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("worked-0").is_some());
+    assert!(v.debug_bounds("thinking-0").is_none());
+    assert!(v.debug_bounds("tool-exit-0-0-17").is_some());
+    assert!(v.debug_bounds("tool-exit-0-1-0").is_some());
+    assert!(v.debug_bounds("tool-details-0-1").is_none());
+    assert_eq!(
+        v.debug_bounds("tool-details-0-0").unwrap().size.height,
+        px(180.)
+    );
+    click_chat(&mut v, "tool-copy-output-0-0");
+    v.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("first\nsecond\n".repeat(40))
+        )
+    });
+    click_chat(&mut v, "tool-header-0-0");
+    assert!(v.debug_bounds("tool-details-0-0").is_none());
+    click_chat(&mut v, "tool-header-0-1");
+    assert!(v.debug_bounds("tool-details-0-1").is_some());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn thinking_uses_themed_markdown_and_its_own_code_actions() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            s.consume(
+                Ev::ThinkingDelta("**Plan**\n\n~~~rust\nlet count = 3;\n~~~".into()),
+                w,
+                cx,
+            );
+            s.consume(Ev::TextDelta("Reply $x$".into()), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            cx.notify();
+        })
+    });
+    click_chat(&mut v, "thinking-0");
+    assert!(v.debug_bounds("reasoning-0").is_some());
+    assert!(v.debug_bounds("worked-0").is_none());
+    assert!(v.debug_bounds("copy-code").is_some());
+    click_chat(&mut v, "thinking-0");
+    assert!(v.debug_bounds("reasoning-0").is_none());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn narrow_composer_keeps_the_active_model_and_exposes_secondary_choices() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    let label = "GPT-6.3 Astra";
+    let needed = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(260.);
+            s.live.snapshot.options[0].choices[0].label = label.into();
+            cx.notify();
+            surface::advance(w, label, 12.) + px(38.)
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("assistant-model").unwrap().size.width >= needed);
+    assert!(
+        v.debug_bounds("assistant-effort").is_none() && v.debug_bounds("assistant-fast").is_none()
+    );
+    click_chat(&mut v, "assistant-more");
+    assert!(
+        v.debug_bounds("menu-heading-0").is_some() && v.debug_bounds("menu-heading-3").is_some()
+    );
+    v.simulate_keystrokes("escape");
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.assistant_width = Some(600.);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(
+        v.debug_bounds("assistant-effort").is_some() && v.debug_bounds("assistant-fast").is_some()
+    );
+    assert!(v.debug_bounds("assistant-more").is_none());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
 fn live_commands_use_advertised_prefixes_and_utf8_cursor_ranges() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
@@ -393,6 +544,10 @@ fn wave7_interactive_requests_review_and_vector_math() {
         v.simulate_click(b.center(), Default::default());
         v.run_until_parked();
     };
+    v.run_until_parked();
+    for id in ["request-0-0-0", "request-0-1-submit"] {
+        assert_eq!(v.debug_bounds(id).unwrap().size.height, px(28.));
+    }
     for id in ["request-0-0-0", "request-0-1-0", "request-0-1-submit"] {
         click(&mut v, id)
     }
@@ -912,7 +1067,7 @@ fn compact_footer_keeps_full_quote_available_and_code_controls_inside_header() {
     v.run_until_parked();
     let bar = v.debug_bounds("code-actions").unwrap();
     let copy = v.debug_bounds("copy-code").unwrap();
-    assert_eq!(bar.size.height, px(24.));
+    assert_eq!(bar.size.height, px(28.));
     assert_eq!(copy.size.height, px(20.));
     assert_eq!(bar.center().y, copy.center().y);
     assert!(v.debug_bounds("quote-0").is_some());
@@ -1327,7 +1482,7 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
     click_chat(&mut v, "assistant-mode");
     let heading = v.debug_bounds("menu-heading-0").unwrap();
     let label = v.debug_bounds("menu-heading-label-0").unwrap();
-    assert_eq!(label.left(), heading.left() + px(10.));
+    assert_eq!(label.left(), heading.left() + px(8.));
     assert_eq!(
         label.left(),
         v.debug_bounds("menu-option-label-1").unwrap().left()

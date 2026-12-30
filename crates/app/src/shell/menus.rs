@@ -24,6 +24,12 @@ pub(super) enum Command {
     Toolbar(surface::RunAction),
 }
 
+#[derive(Clone, Copy)]
+struct Columns {
+    icons: bool,
+    checks: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct MenuRow {
     label: String,
@@ -33,11 +39,17 @@ pub(super) struct MenuRow {
     enabled: bool,
     divider: bool,
     checked: bool,
+    shortcut: Option<String>,
 }
 
 impl MenuRow {
     pub fn new(label: String, glyph: Option<&'static str>, command: Command) -> Self {
+        let shortcut = match &command {
+            Command::Title(op) => op.shortcut(),
+            _ => None,
+        };
         Self {
+            shortcut,
             label,
             description: None,
             glyph,
@@ -65,6 +77,25 @@ impl MenuRow {
         self
     }
 
+    fn measured_width(&self, w: &Window, columns: Columns) -> Pixels {
+        let mut text = surface::advance(w, &self.label, 13.);
+        if let Some(desc) = &self.description {
+            text = text.max(surface::advance(w, desc, 11.5));
+        }
+        // Four outside and eight inside on each edge. The two optional
+        // gutters include their gap to the adjacent text.
+        let mut width = text + px(24.);
+        if columns.icons {
+            width += px(24.);
+        }
+        if columns.checks {
+            width += px(22.);
+        }
+        if let Some(keys) = &self.shortcut {
+            width += px(16.) + surface::advance(w, keys, 12.);
+        }
+        width
+    }
     pub fn frame(id: impl Into<ElementId>, theme: Theme, active: bool) -> Stateful<Div> {
         let hover = theme.mode().surfaces().toolbar_hover_rgba;
         row()
@@ -74,8 +105,10 @@ impl MenuRow {
             .rounded(px(ROW_RADIUS))
             .px_2()
             .gap_2()
-            .when(active, |d| d.bg(rgb(theme.selected_bg())))
-            .hover(move |d| d.bg(rgba(hover)))
+            .when(active, |d| {
+                d.bg(rgb(theme.mode().surfaces().active_bg(theme.popup_bg())))
+            })
+            .when(!active, |d| d.hover(move |d| d.bg(rgba(hover))))
     }
 
     fn render(
@@ -83,7 +116,7 @@ impl MenuRow {
         i: usize,
         active: bool,
         interactive: bool,
-        has_icons: bool,
+        columns: Columns,
         theme: Theme,
         cx: &mut Cx,
     ) -> Stateful<Div> {
@@ -94,7 +127,7 @@ impl MenuRow {
             return row()
                 .id(("group", i))
                 .debug_selector(move || format!("menu-heading-{i}"))
-                .px(px(10.))
+                .px(px(8.))
                 .pt(px(6.))
                 .pb(px(4.))
                 .line_height(px(16.))
@@ -108,7 +141,10 @@ impl MenuRow {
                 );
         }
         Self::frame(("menu-row", i), theme, active)
-            .px(px(10.))
+            .h(px(26.))
+            .px(px(8.))
+            .gap(px(8.))
+            .text_size(px(13.))
             .debug_selector(move || format!("menu-row-{i}"))
             .role(Role::MenuItem)
             .aria_label(self.label.clone())
@@ -124,18 +160,24 @@ impl MenuRow {
                     s.finish_menu(Some(command.clone()), w, cx);
                 }))
             })
-            .when(has_icons, |d| {
+            .when(columns.icons, |d| {
                 d.child(
                     div()
                         .size(px(16.))
                         .flex_shrink_0()
                         .when_some(self.glyph, |d, g| {
-                            d.child(chrome::icon(g, 16., theme.icon_fg()))
+                            let tint = match self.command {
+                                Command::Title(op) => theme.mode().surfaces().icon(op.role()),
+                                _ => theme.icon_fg(),
+                            };
+                            d.debug_selector(move || format!("menu-icon-{i}"))
+                                .child(chrome::icon(g, 16., tint))
                         }),
                 )
             })
             .child(
                 col()
+                    .min_w_0()
                     .flex_1()
                     .child(
                         div()
@@ -155,8 +197,27 @@ impl MenuRow {
                         )
                     }),
             )
-            .when(self.checked, |d| {
-                d.child(chrome::icon("check", 16., theme.link()))
+            .when_some(self.shortcut.clone(), |d, keys| {
+                d.child(
+                    div()
+                        .ml(px(8.))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme.ui().text_secondary))
+                        .child(keys),
+                )
+            })
+            .when(columns.checks, |d| {
+                let radio = matches!(self.command, Command::Title(op) if op.radio());
+                d.child(div().size(px(14.)).flex_shrink_0().when(self.checked, |d| {
+                    d.debug_selector(move || format!("menu-checked-{i}"))
+                        .child(chrome::icon(
+                            if radio { "radio" } else { "check" },
+                            14.,
+                            theme.mode().surfaces().blue,
+                        ))
+                }))
             })
     }
 }
@@ -173,7 +234,14 @@ impl ContextMenu {
         Self {
             anchor,
             corner: Anchor::TopLeft,
-            items: items.into_iter().collect(),
+            items: items
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut item)| {
+                    item.divider &= i != 0;
+                    item
+                })
+                .collect(),
             selected: None,
             scroll: ScrollHandle::new(),
         }
@@ -204,7 +272,16 @@ impl ContextMenu {
         w: &Window,
         cx: &mut Cx,
     ) -> Deferred {
-        let has_icons = self.items.iter().any(|item| item.glyph.is_some());
+        let columns = Columns {
+            icons: self.items.iter().any(|item| item.glyph.is_some()),
+            checks: self.items.iter().any(|item| item.checked),
+        };
+        let width = self
+            .items
+            .iter()
+            .map(|item| item.measured_width(w, columns))
+            .fold(px(176.), Pixels::max)
+            .min((w.viewport_size().width - px(12.)).max(px(0.)));
         let body = col()
             .id("menu-body")
             .min_h_0()
@@ -216,16 +293,18 @@ impl ContextMenu {
                     .when(item.divider, |d| {
                         d.child(
                             div()
+                                .debug_selector(move || format!("menu-divider-{i}"))
+                                .mx(px(8.))
                                 .my(px(4.))
                                 .h(px(1.))
-                                .bg(rgb(theme.mode().surfaces().popup_border)),
+                                .bg(rgb(theme.mode().surfaces().control_border)),
                         )
                     })
                     .child(item.render(
                         i,
                         self.selected == Some(i),
                         focus.is_some(),
-                        has_icons,
+                        columns,
                         theme,
                         cx,
                     ))
@@ -243,16 +322,9 @@ impl ContextMenu {
         .when_some(focus, |d, focus| d.track_focus(focus))
         .debug_selector(|| "workbench-menu".into())
         .occlude()
-        .w(px(
-            if self.items.iter().any(|item| item.description.is_some()) {
-                368.
-            } else {
-                252.
-            },
-        ))
-        .max_w(w.viewport_size().width - px(12.))
+        .w(width)
         .max_h(w.viewport_size().height - px(12.))
-        .p(px(6.))
+        .p(px(3.))
         .when(focus.is_some(), |d| {
             d.on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss_menu(w, cx)))
         })
@@ -418,11 +490,11 @@ impl Workbench {
         let row =
             |key, icon| MenuRow::new(self.t(key), icon, Command::Editor(editor.entity_id(), key));
         let items = [
-            row(K::Cut, None).enabled(e.has_selection),
+            row(K::Cut, Some("cut")).enabled(e.has_selection),
             row(K::Copy, Some("copy")).enabled(e.has_selection),
-            row(K::Paste, None).enabled(e.can_paste),
-            row(K::SelectAll, None),
-            row(K::FormatDocument, Some("editor")).divider(true),
+            row(K::Paste, Some("paste")).enabled(e.can_paste),
+            row(K::SelectAll, Some("select-all")),
+            row(K::FormatDocument, Some("format")).divider(true),
             row(K::JumpToPreview, Some("preview")).enabled(e.has_cursor_jump),
             row(K::ToggleInlineMath, Some("inline-math"))
                 .divider(true)

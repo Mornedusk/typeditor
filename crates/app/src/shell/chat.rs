@@ -214,9 +214,12 @@ struct Timeline {
     by_id: HashMap<String, usize>,
 }
 impl Timeline {
-    fn observe(&mut self, id: Option<String>, step: ToolStep) {
+    fn observe(&mut self, id: Option<String>, mut step: ToolStep) {
         let index = id.map(|key| *self.by_id.entry(key).or_insert(self.rows.len()));
         if let Some(row) = index.and_then(|i| self.rows.get_mut(i)) {
+            // The adapter sends cumulative snapshots. Disclosure belongs to
+            // the card and survives replacement, even during output deltas.
+            step.expanded = row.expanded && step.has_details();
             *row = step;
         } else {
             self.rows.push(step);
@@ -246,6 +249,7 @@ impl Timeline {
 
 #[derive(Default)]
 struct ToolStep {
+    expanded: bool,
     done: bool,
     name: SharedString,
     detail: SharedString,
@@ -256,19 +260,33 @@ struct ToolStep {
 }
 
 impl ToolStep {
+    fn has_details(&self) -> bool {
+        self.input.is_some() || self.output.is_some()
+    }
+    fn failed(&self) -> bool {
+        self.exit_code.is_some_and(|code| code != 0)
+            || self.status.as_deref().is_some_and(|s| {
+                [
+                    "failed",
+                    "error",
+                    "cancelled",
+                    "canceled",
+                    "denied",
+                    "declined",
+                    "interrupted",
+                ]
+                .iter()
+                .any(|v| s.eq_ignore_ascii_case(v))
+            })
+    }
     fn summary(&self) -> SharedString {
-        if !self.detail.is_empty() {
-            return self.detail.clone();
+        if self.detail.is_empty() {
+            self.status.clone().unwrap_or_default()
+        } else if let Some((line, _)) = self.detail.split_once(['\r', '\n']) {
+            line.to_owned().into()
+        } else {
+            self.detail.clone()
         }
-        if let Some(code) = self.exit_code {
-            return format!("{} ({code})", self.status.as_deref().unwrap_or(&self.name)).into();
-        }
-        self.status
-            .as_ref()
-            .or(self.output.as_ref())
-            .or(self.input.as_ref())
-            .cloned()
-            .unwrap_or_default()
     }
 }
 impl Message {
@@ -446,6 +464,9 @@ impl Workbench {
                     ui,
                 }),
             )
+        } else if id.0 == "reasoning" {
+            // Formula offsets and syntax plans belong exclusively to the reply.
+            (source, extensions)
         } else {
             self.assistant
                 .chat
@@ -464,8 +485,7 @@ impl Workbench {
             .style(self.markdown_style(cx))
             .inline_code_style(self.inline_code_style())
             .when_some(
-                prompt
-                    .is_none()
+                (id.0 == "answer")
                     .then(|| self.assistant.chat.math.highlighter(id.1))
                     .flatten(),
                 |view, highlighter| view.shared_code_block_highlighter(highlighter),
@@ -477,7 +497,7 @@ impl Workbench {
                     px(16. + 4. + 12. + 14. + 4.) + measure(&code_label).max(measure(&copied));
                 row()
                     .debug_selector(|| "code-actions".into())
-                    .h(px(24.))
+                    .h(px(28.))
                     .p(px(1.))
                     .rounded(px(6.))
                     .bg(rgb(ui.bg_elevated))
@@ -591,6 +611,195 @@ impl Workbench {
             reduced: self.settings.reduce,
         }
     }
+    fn tool_card(
+        &self,
+        turn: usize,
+        index: usize,
+        step: &ToolStep,
+        running: bool,
+        cx: &mut Cx,
+    ) -> Stateful<Div> {
+        use gpui_component::{Icon, Sizable, spinner::Spinner};
+        let ui = self.ui();
+        let palette = self.theme.mode().surfaces();
+        let failed = step.failed();
+        let ink = if failed {
+            palette.crimson
+        } else if step.done {
+            palette.emerald
+        } else {
+            palette.neutral
+        };
+        let state = if !step.done && running && !failed && !self.settings.reduce {
+            Spinner::new()
+                .icon(Icon::default().path("icons/spinner.svg"))
+                .with_size(px(14.))
+                .color(rgb(palette.blue).into())
+                .into_any_element()
+        } else {
+            chrome::icon(
+                if failed {
+                    "error"
+                } else if step.done {
+                    "check"
+                } else {
+                    "clock"
+                },
+                14.,
+                ink,
+            )
+            .into_any_element()
+        };
+        let mut heading = step.name.to_string();
+        if !step.detail.is_empty() {
+            heading.push_str(" · ");
+            heading.push_str(&step.detail);
+        }
+        if let Some(status) = &step.status
+            && status != &step.detail
+        {
+            heading.push_str(" · ");
+            heading.push_str(status);
+        }
+        let header = row()
+            .id(("tool-header", index))
+            .debug_selector(move || format!("tool-header-{turn}-{index}"))
+            .h(px(26.))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(6.))
+            .gap(px(6.))
+            .rounded(px(5.))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(rgb(ui.text_secondary))
+            .aria_label(heading.clone())
+            .tooltip(move |w, cx| Tooltip::new(heading.clone()).build(w, cx))
+            .child(div().size(px(14.)).flex_shrink_0().child(state))
+            .child(
+                div()
+                    .max_w(relative(0.42))
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(ui.text_primary))
+                    .child(step.name.clone()),
+            )
+            .child(div().min_w_0().flex_1().truncate().child(step.summary()))
+            .when_some(step.exit_code, |d, code| {
+                d.child(
+                    div()
+                        .debug_selector(move || format!("tool-exit-{turn}-{index}-{code}"))
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .px(px(4.))
+                        .text_size(px(11.5))
+                        .bg(rgb(ui.bg_canvas))
+                        .text_color(rgb(ink))
+                        .child(format!("exit {code}")),
+                )
+            })
+            .when(step.has_details(), |d| {
+                d.tab_index(0)
+                    .role(Role::Button)
+                    .aria_expanded(step.expanded)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(ui.bg_editor)))
+                    .child(
+                        chrome::icon(
+                            if step.expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            14.,
+                            palette.neutral,
+                        )
+                        .flex_shrink_0(),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(step) = s
+                            .assistant
+                            .chat
+                            .messages
+                            .get_mut(turn)
+                            .and_then(|m| m.steps.rows.get_mut(index))
+                            && step.has_details()
+                        {
+                            step.expanded = !step.expanded;
+                            cx.notify();
+                        }
+                    }))
+            });
+        let en = self.settings.english;
+        col()
+            .id(SharedString::from(format!("tool-{turn}-{index}")))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .bg(rgb(ui.bg_elevated))
+            .child(header)
+            .when(step.expanded, |card| {
+                let sections = [
+                    (
+                        "input",
+                        if en {
+                            "Input / Command"
+                        } else {
+                            "输入 / 命令"
+                        },
+                        step.input.as_ref(),
+                    ),
+                    (
+                        "output",
+                        if en { "Output" } else { "输出" },
+                        step.output.as_ref(),
+                    ),
+                ];
+                card.child(
+                    col()
+                        .id("tool-details")
+                        .debug_selector(move || format!("tool-details-{turn}-{index}"))
+                        .overflow_y_scroll()
+                        .max_h(px(180.))
+                        .min_w_0()
+                        .p(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .bg(rgb(ui.bg_canvas))
+                        .children(sections.into_iter().filter_map(|(key, label, value)| {
+                            let value = value?;
+                            Some(
+                                col()
+                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .child(
+                                        row()
+                                            .h(px(24.))
+                                            .text_color(rgb(ui.text_secondary))
+                                            .child(label)
+                                            .child(spacer())
+                                            .child(self.chat_copy(
+                                                format!("tool-copy-{key}-{turn}-{index}"),
+                                                value.clone(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_color(rgb(ui.text_primary))
+                                            .child(value.clone()),
+                                    ),
+                            )
+                        })),
+                )
+            })
+    }
+
     pub(super) fn conversation(&self, cx: &mut Cx) -> impl IntoElement + use<> {
         let chat = &self.assistant.chat;
         let n = chat.messages.len().max(1);
@@ -621,6 +830,8 @@ impl Workbench {
             .line_height(px(21.));
         if chat.messages.is_empty() {
             return list
+                .pt(px(4.))
+                .px(px(4.))
                 .text_size(px(12.))
                 .text_color(rgb(ui.text_secondary))
                 .child(self.settings.label(L::AssistantHint));
@@ -703,6 +914,7 @@ impl Workbench {
                 .when(m.summary.is_empty() && m.completed.is_some(), |d| {
                     d.child(
                         div()
+                            .debug_selector(move || format!("worked-{i}"))
                             .text_size(px(12.))
                             .text_color(rgb(ui.text_secondary))
                             .h(px(24.))
@@ -713,29 +925,36 @@ impl Workbench {
                     )
                 })
                 .when(!m.summary.is_empty(), |d| {
-                    d.child(row().child(self.chat_action(
-                        ("thinking", i),
-                        if expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        duration,
-                        expanded,
-                        cx,
-                        move |s, _, cx| {
-                            if i + 1 == s.assistant.chat.messages.len() {
-                                s.assistant.trace_open = !s.assistant.trace_open;
-                            } else if let Some(old) = s.assistant.chat.messages.get_mut(i) {
-                                s.motion
-                                    .summaries
-                                    .entry(i)
-                                    .or_insert_with(|| motion::Track::at(old.expanded));
-                                old.expanded = !old.expanded;
-                            }
-                            cx.notify();
-                        },
-                    )))
+                    d.child(
+                        row().child(
+                            self.chat_action(
+                                ("thinking", i),
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                duration,
+                                expanded,
+                                cx,
+                                move |s, _, cx| {
+                                    if i + 1 == s.assistant.chat.messages.len() {
+                                        s.assistant.trace_open = !s.assistant.trace_open;
+                                    } else if let Some(old) = s.assistant.chat.messages.get_mut(i) {
+                                        s.motion
+                                            .summaries
+                                            .entry(i)
+                                            .or_insert_with(|| motion::Track::at(old.expanded));
+                                        old.expanded = !old.expanded;
+                                    }
+                                    cx.notify();
+                                },
+                            )
+                            .debug_selector(move || format!("thinking-{i}"))
+                            .aria_expanded(expanded)
+                            .tab_index(0),
+                        ),
+                    )
                     .when(progress > 0., |d| {
                         d.child(
                             div()
@@ -744,7 +963,13 @@ impl Workbench {
                                 .overflow_y_scroll()
                                 .text_size(px(12.))
                                 .text_color(rgb(ui.text_secondary))
-                                .child(m.summary.display()),
+                                .debug_selector(move || format!("reasoning-{i}"))
+                                .child(self.markdown(
+                                    ("reasoning", i),
+                                    m.summary.display(),
+                                    None,
+                                    cx,
+                                )),
                         )
                     })
                 })
@@ -772,31 +997,11 @@ impl Workbench {
                         },
                     )))
                     .when(tools > 0., |d| {
-                        d.children(m.steps.rows.iter().map(|step| {
-                            row()
-                                .opacity(tools)
-                                .h(px(24. * tools))
-                                .line_height(px(18.))
-                                .overflow_hidden()
-                                .text_size(px(12.))
-                                .gap(px(8.))
-                                .text_color(rgb(ui.text_secondary))
-                                .child(div().flex_1().min_w_0().truncate().child(step.name.clone()))
-                                .child(
-                                    div()
-                                        .max_w(relative(0.65))
-                                        .truncate()
-                                        .bg(rgb(ui.bg_elevated))
-                                        .px_1()
-                                        .rounded(px(4.))
-                                        .text_color(rgb(if step.done {
-                                            ui.text_secondary
-                                        } else {
-                                            ui.accent_fg
-                                        }))
-                                        .child(step.summary()),
-                                )
-                        }))
+                        d.child(col().gap(px(4.)).opacity(tools).children(
+                            m.steps.rows.iter().enumerate().map(|(j, step)| {
+                                self.tool_card(i, j, step, latest && chat.running(), cx)
+                            }),
+                        ))
                     })
                 })
                 .children(
@@ -945,6 +1150,7 @@ fn wave6_chat_renders_selectable_markdown_copies_and_opens_local_lines() {
 #[::core::prelude::v1::test]
 fn wave6_tool_calls_keep_order_across_parallel_updates() {
     let read = |detail: &str, done| ToolStep {
+        expanded: false,
         name: "read".into(),
         detail: detail.to_owned().into(),
         done,
@@ -959,7 +1165,7 @@ fn wave6_tool_calls_keep_order_across_parallel_updates() {
     }
     assert_eq!(single.label(true), "1 tool call");
     assert!(single.rows[0].done);
-    assert_eq!(single.rows[0].summary().as_ref(), "completed (0)");
+    assert_eq!(single.rows[0].summary().as_ref(), "completed");
     assert_eq!(single.rows[0].input.as_deref(), Some("main.typ"));
     assert_eq!(single.rows[0].output.as_deref(), Some("hello"));
     let mut steps = Timeline::default();

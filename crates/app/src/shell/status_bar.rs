@@ -1,7 +1,36 @@
 //! Status items on the bottom edge of the frame.
 use super::*;
 
-const GROUP_GAP: f32 = 10.;
+use typeditor_theme::contracts::IconRole;
+const GROUP_GAP: f32 = 12.;
+
+fn diagnostic_colors(theme: Theme, errors: usize, warnings: usize) -> [u32; 2] {
+    [(errors, IconRole::Crimson), (warnings, IconRole::Amber)].map(|(count, role)| {
+        if count == 0 {
+            theme.ui().text_secondary
+        } else {
+            theme.mode().surfaces().icon(role)
+        }
+    })
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn diagnostics_only_light_up_nonzero_counts() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let theme = Theme::new(mode);
+        let neutral = theme.ui().text_secondary;
+        assert_eq!(diagnostic_colors(theme, 0, 0), [neutral; 2]);
+        assert_eq!(
+            diagnostic_colors(theme, 1, 0),
+            [mode.surfaces().crimson, neutral]
+        );
+        assert_eq!(
+            diagnostic_colors(theme, 0, 2),
+            [neutral, mode.surfaces().amber]
+        );
+    }
+}
 
 fn status_group(id: &'static str) -> Div {
     row()
@@ -59,21 +88,19 @@ impl Workbench {
     }
 
     fn build_status(&self, p: &Project, width: f32, cx: &mut Cx) -> Div {
-        let ui = self.ui();
         let mut group = row().gap_1().min_w_0().overflow_hidden();
-        if width > 700.
-            && let Some((errors, warnings)) = self.session.drawer.counts(p.wanted)
-        {
+        if let Some((errors, warnings)) = self.session.drawer.counts(p.wanted) {
+            let [error, warning] = diagnostic_colors(self.theme, errors, warnings);
             group = group.child(
                 self.status_button(K::DrawerProblems, String::new(), cx)
                     .debug_selector(|| "status-problems".into())
                     .icon_hint(self.t(K::DrawerProblems))
                     .aria_toggled(self.drawer_tab_active(K::DrawerProblems).into())
                     .gap_1()
-                    .child(chrome::icon("error", 16., ui.diagnostic_error))
-                    .child(errors.to_string())
-                    .child(chrome::icon("warning", 16., ui.diagnostic_warning))
-                    .child(warnings.to_string()),
+                    .child(chrome::icon("error", 14., error))
+                    .child(div().text_color(rgb(error)).child(errors.to_string()))
+                    .child(chrome::icon("warning", 14., warning))
+                    .child(div().text_color(rgb(warning)).child(warnings.to_string())),
             );
         }
         if width > 1050. {
@@ -85,8 +112,18 @@ impl Workbench {
                     .max_w(px(180.))
                     .overflow_hidden()
                     .gap(px(4.))
-                    .child(chrome::icon("file-typst-main", 14., ui.accent_fg).flex_shrink_0())
-                    .child(div().flex_1().min_w_0().truncate().child(name(p.main()))),
+                    .child(
+                        chrome::icon("file-typst-main", 14., self.theme.mode().surfaces().teal)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .child(name(p.main())),
+                    ),
             )
         }
         if let Some(progress) = self.export_caption() {
@@ -245,10 +282,11 @@ impl Workbench {
             .pb(px(3.))
             .overflow_hidden()
             .flex_shrink_0()
-            .px(px(10.))
+            .px(px(GROUP_GAP))
             .gap_1()
-            .text_size(px(13.))
-            .line_height(px(18.2))
+            .text_size(px(12.))
+            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+            .line_height(px(17.))
             .text_color(rgb(self.ui().text_secondary));
         let Some(project) = &self.session.project else {
             return bar;

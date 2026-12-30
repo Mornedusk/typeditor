@@ -303,8 +303,9 @@ impl Workbench {
             let gap = px(8.);
             let cancel_label = self.t(K::Cancel);
             let submit_label = self.t(K::AddComment);
-            let labels =
-                surface::advance(w, &cancel_label, 12.) + surface::advance(w, &submit_label, 12.);
+            let labels = surface::advance(w, &cancel_label, 12.)
+                + surface::advance(w, &submit_label, 12.)
+                + px(2. * (16. + 6.));
             let pad_x = px(10.);
             let inner = width - (pad_x + px(1.)) * 2.;
             let button_pad = ((inner - gap - labels) / 4.).floor().clamp(px(4.), px(12.));
@@ -333,10 +334,17 @@ impl Workbench {
             let max_input = line * (available / line).floor().clamp(1., 5.);
             let can_send = !ed.draft.read(cx).value().trim().is_empty();
             let cancel = self
-                .action("cancel-comment", cancel_label, false, cx, |s, w, cx| {
-                    s.cancel_comment(w, cx);
-                    cx.notify();
-                })
+                .icon_action(
+                    "cancel-comment",
+                    "x",
+                    cancel_label,
+                    false,
+                    cx,
+                    |s, w, cx| {
+                        s.cancel_comment(w, cx);
+                        cx.notify();
+                    },
+                )
                 .debug_selector(|| "cancel-comment".into())
                 .h(button_height)
                 .px(button_pad - px(1.))
@@ -344,18 +352,16 @@ impl Workbench {
                 .border_color(rgb(self.theme.action_border()))
                 .bg(rgb(ui.bg_elevated));
             let submit = self
-                .action(
+                .primary_action(
                     "submit-comment",
                     submit_label,
-                    false,
+                    "comment",
                     cx,
                     Self::save_comment,
                 )
                 .debug_selector(|| "submit-comment".into())
                 .h(button_height)
                 .px(button_pad)
-                .bg(rgb(ui.accent_brand))
-                .text_color(white())
                 .when(!can_send, |d| d.opacity(0.45).cursor_default());
             let focused = ed.draft.focus_handle(cx).is_focused(w);
             let card = typeditor_theme::tokens::popup_frame(self.theme.mode())

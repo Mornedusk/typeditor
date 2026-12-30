@@ -253,7 +253,16 @@ impl Workbench {
             .enumerate()
             .filter(|(_, path)| path.display().to_string().to_lowercase().contains(&query))
             .collect::<Vec<_>>();
+        let action_width = ACTIONS
+            .iter()
+            .map(|(key, _)| {
+                // Icon, label gap, insets, border and gap before the next control.
+                surface::advance(w, &self.t(*key), 13.) + px(16. + 6. + 12. + 2. + 4.)
+            })
+            .sum::<Pixels>();
+        let labels = px(width) >= action_width + px(90. + 32. + 4.);
         let header = row()
+            .text_size(px(13.))
             .flex_wrap()
             .mx(px(12.))
             .py(px(12.))
@@ -277,7 +286,7 @@ impl Workbench {
             .children(ACTIONS.map(|(key, g)| {
                 let caption = self.t(key);
                 let id = ("home-action", key as usize);
-                let label = if width > 740. {
+                let label = if labels {
                     caption.clone()
                 } else {
                     String::new()
@@ -316,24 +325,39 @@ impl Workbench {
                     row()
                         .id(("recent", i))
                         .group("recent")
-                        .h(px(54.))
-                        .rounded(px(TAB_RADIUS))
-                        .p(px(8.))
-                        .gap(px(12.))
+                        .h(px(34.))
+                        .rounded(px(ROW_RADIUS))
+                        .px(px(8.))
+                        .gap(px(6.))
                         .cursor_pointer()
                         .hover(move |d| d.bg(rgb(ui.bg_elevated)))
                         .on_click(cx.listener(move |s, _, w, cx| s.open(open.clone(), w, cx)))
-                        .child(assets::BrandMark(32.))
+                        .child(if path.extension().is_some() {
+                            typeditor_sidebar::panels::FileKind::document_icon(
+                                path,
+                                true,
+                                self.theme.mode(),
+                            )
+                        } else {
+                            div().size(px(16.)).child(icon(
+                                "folder",
+                                16.,
+                                self.theme.mode().surfaces().sand,
+                            ))
+                        })
                         .child(
                             col()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(2.))
-                                .child(div().truncate().child(name(path)))
+                                .line_height(px(16.))
+                                .text_size(px(13.))
+                                .child(div().truncate().text_ellipsis_middle().child(name(path)))
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(12.))
+                                        .text_ellipsis_middle()
+                                        .text_size(px(11.5))
+                                        .line_height(px(14.))
                                         .text_color(rgb(ui.text_secondary))
                                         .child(path.display().to_string()),
                                 ),
@@ -352,8 +376,10 @@ impl Workbench {
                                     },
                                 )
                             })
+                            .size(px(24.))
+                            .p_0()
                             .icon_hint(self.t(K::RevealInFileManager))
-                            .child(icon("external", 16., ui.text_secondary))
+                            .child(icon("external", 14., ui.text_secondary))
                             .invisible()
                             .group_hover("recent", |d| d.visible()),
                         )
@@ -365,6 +391,8 @@ impl Workbench {
                                     cx.notify()
                                 }
                             })
+                            .size(px(24.))
+                            .p_0()
                             .icon_hint(self.t(K::RemoveRecent))
                             .child(icon("x", 14., ui.text_secondary))
                             .invisible()

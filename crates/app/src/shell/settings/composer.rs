@@ -7,6 +7,41 @@ use typeditor_ai::{ConfigCategory as Cat, ConfigOption, ContextUsage};
 
 pub(in crate::shell) const USAGE_WIDTH: f32 = 54.;
 
+const TRIGGER: f32 = 24.;
+const OPTION_GAP: f32 = 4.;
+
+fn current(option: &ConfigOption) -> &str {
+    option
+        .choices
+        .iter()
+        .find(|c| c.value == option.current_value)
+        .map_or(option.current_value.as_str(), |c| c.label.as_str())
+}
+
+fn allocation(width: f32, model: f32, minimum: f32, secondary: &[f32]) -> (f32, bool) {
+    let needed = model + secondary.iter().map(|w| w + OPTION_GAP).sum::<f32>();
+    let more = !secondary.is_empty() && needed > width;
+    let available = width - if more { TRIGGER + OPTION_GAP } else { 0. };
+    let primary = if available >= minimum {
+        model.min(available)
+    } else {
+        TRIGGER
+    };
+    (primary, more)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn collapse_secondary_values_before_hiding_model() {
+    assert_eq!(allocation(232., 100., 100., &[60., 64.]), (100., false));
+    assert_eq!(allocation(231., 100., 100., &[60., 64.]), (100., true));
+    assert_eq!(allocation(128., 100., 100., &[60., 64.]), (100., true));
+    assert_eq!(allocation(127., 100., 100., &[60., 64.]), (24., true));
+    assert_eq!(allocation(100., 100., 100., &[]), (100., false));
+    assert_eq!(allocation(200., 420., 115., &[60., 64.]), (172., true));
+    assert_eq!(allocation(142., 420., 115., &[60., 64.]), (24., true));
+}
+
 fn usage_ring(progress: Option<f64>, ui: UiColorTokens) -> Div {
     let p = progress.unwrap_or_default().clamp(0., 100.) as f32;
     let color = if p >= 95. {
@@ -164,10 +199,21 @@ impl Workbench {
         }
         rows
     }
+    fn model_caption(&self) -> String {
+        self.settings
+            .current_profile()
+            .filter(|_| self.live.snapshot.name.is_empty())
+            .map_or_else(
+                || self.live.snapshot.name.clone(),
+                |p| p.display_name.clone(),
+            )
+    }
+
     fn option_button(
         &self,
         options: &[&ConfigOption],
         model: bool,
+        more: bool,
         width: f32,
         cx: &mut Cx,
     ) -> Stateful<Div> {
@@ -181,14 +227,9 @@ impl Workbench {
                     "assistant-profile"
                 },
                 profile.map_or("assistant", icon),
-                profile
-                    .filter(|_| self.live.snapshot.name.is_empty())
-                    .map_or_else(
-                        || self.live.snapshot.name.clone(),
-                        |p| p.display_name.clone(),
-                    ),
+                self.model_caption(),
             )
-        } else if options.len() > 1 {
+        } else if more {
             (
                 "assistant-more",
                 "more-horizontal",
@@ -205,22 +246,23 @@ impl Workbench {
                 _ => ("assistant-mode", "settings", self.t(K::ExecutionMode)),
             }
         };
-        let label = if options.len() == 1 {
-            option
-                .map(|o| {
-                    o.choices
-                        .iter()
-                        .find(|c| c.value == o.current_value)
-                        .map_or_else(|| o.current_value.clone(), |c| c.label.clone())
-                })
-                .unwrap_or_default()
+        let label = if more {
+            options
+                .iter()
+                .map(|o| format!("{} · {}", self.option_heading(o), current(o)))
+                .collect::<Vec<_>>()
+                .join(" / ")
         } else {
-            caption.clone()
+            option.map_or_else(|| caption.clone(), |o| current(o).to_owned())
         };
         let pending = options
             .iter()
             .any(|o| self.live.snapshot.pending.contains_key(&o.id));
-        let title = format!("{caption} · {label}");
+        let title = if label == caption {
+            label.clone()
+        } else {
+            format!("{caption} · {label}")
+        };
         let mut rows = self.group_options(options);
         if model {
             rows.extend(self.settings.profiles().iter().enumerate().map(|(i, p)| {
@@ -243,9 +285,9 @@ impl Workbench {
             .id(selector)
             .debug_selector(move || selector.into())
             .h(px(24.))
-            .max_w(px(width))
+            .w(px(width))
+            .flex_shrink_0()
             .px(px(4.))
-            .min_w(px(width.min(24.)))
             .rounded(px(4.))
             .gap(px(2.))
             .aria_label(title.clone())
@@ -253,26 +295,36 @@ impl Workbench {
             .child(chrome::icon(glyph, 14., tint).flex_shrink_0())
             .when(width <= 36., |d| d.justify_center())
             .when(width > 36., |d| {
-                d.child(div().min_w_0().truncate().text_size(px(12.)).child(label))
+                d.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when(model, |d| d.text_ellipsis_middle())
+                        .text_size(px(12.))
+                        .child(label),
+                )
             })
-            .when(pending, |d| d.child("…"))
+            .when(pending && width > 36., |d| d.child("…"))
             .when(arrow && !pending && width > 36., |d| {
                 d.child(chrome::icon("chevron-down", 12., tint).flex_shrink_0())
             })
             .when(locked, |d| d.opacity(0.55).cursor_default())
-            .when(!locked && !rows.is_empty() && (arrow || model), |d| {
-                d.cursor_pointer()
-                    .tab_index(0)
-                    .hover({
-                        let bg = self.theme.toolbar_hover_bg();
-                        move |d| d.bg(rgb(bg))
-                    })
-                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                        s.open_menu(ContextMenu::new(e.position(), rows.clone()).above(), w, cx)
-                    }))
-            })
+            .when(
+                !locked && !rows.is_empty() && (arrow || model || more),
+                |d| {
+                    d.cursor_pointer()
+                        .tab_index(0)
+                        .hover({
+                            let bg = self.theme.toolbar_hover_bg();
+                            move |d| d.bg(rgb(bg))
+                        })
+                        .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                            s.open_menu(ContextMenu::new(e.position(), rows.clone()).above(), w, cx)
+                        }))
+                },
+            )
     }
-    pub(in crate::shell) fn assistant_controls(&self, width: f32, cx: &mut Cx) -> Div {
+    pub(in crate::shell) fn assistant_controls(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let snap = &self.live.snapshot;
         let available = |cat| {
             snap.options
@@ -284,36 +336,50 @@ impl Workbench {
             .into_iter()
             .flat_map(available)
             .collect::<Vec<_>>();
-        let space = width - 36.;
-        let compact = space < 28. * controls.len() as f32;
-        let n = if compact { 1 } else { controls.len() };
-        let extra = ((space - 28. * n as f32) / (n + 1) as f32).max(0.);
-        // Keep all adjacent option triggers in the same representation.
-        let show_labels = !compact && (n == 0 || extra > 12.);
-        let mut bar = row().gap(px(4.)).min_w_0().child(self.option_button(
-            &models,
-            true,
-            if show_labels {
-                (36. + extra).min(168.)
+        let measure = |label: &str, arrow: bool| {
+            // Insets + icon + gap, then the disclosure slot when selectable.
+            24. + f32::from(surface::advance(w, label, 12.)) + if arrow { 14. } else { 0. }
+        };
+        let model = models
+            .first()
+            .map_or_else(|| self.model_caption(), |o| current(o).to_owned());
+        let arrow = models.iter().any(|o| o.choices.len() > 1);
+        let model_width = measure(&model, arrow);
+        // Keep the family and variant visible for long custom model IDs.
+        // Short names should fit in full or be available via the icon hint.
+        let minimum = if model_width > width - TRIGGER - OPTION_GAP {
+            use unicode_segmentation::UnicodeSegmentation;
+            let parts = model.graphemes(true).collect::<Vec<_>>();
+            if parts.len() > 12 {
+                measure(
+                    &format!(
+                        "{}…{}",
+                        parts[..6].concat(),
+                        parts[parts.len() - 6..].concat()
+                    ),
+                    arrow,
+                )
+                .min(model_width)
             } else {
-                24.
-            },
-            cx,
-        ));
-        if compact {
-            bar = bar.child(self.option_button(&controls, false, 24., cx));
+                model_width
+            }
         } else {
-            for o in controls {
-                bar = bar.child(self.option_button(
-                    &[o],
-                    false,
-                    if show_labels {
-                        (24. + extra).min(94.)
-                    } else {
-                        24.
-                    },
-                    cx,
-                ));
+            model_width
+        };
+        let sizes = controls
+            .iter()
+            .map(|o| measure(current(o), o.choices.len() > 1))
+            .collect::<Vec<_>>();
+        let (primary, more) = allocation(width, model_width, minimum, &sizes);
+        let mut bar = row()
+            .gap(px(OPTION_GAP))
+            .min_w_0()
+            .child(self.option_button(&models, true, false, primary, cx));
+        if more {
+            bar = bar.child(self.option_button(&controls, false, true, TRIGGER, cx));
+        } else {
+            for (o, size) in controls.into_iter().zip(sizes) {
+                bar = bar.child(self.option_button(&[o], false, false, size, cx));
             }
         }
         bar

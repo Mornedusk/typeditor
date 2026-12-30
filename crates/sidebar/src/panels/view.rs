@@ -231,7 +231,8 @@ impl Sidebar {
         match tab {
             SidebarTab::Files | SidebarTab::Outline => 24.,
             SidebarTab::Search => 26.,
-            SidebarTab::Symbols | SidebarTab::Packages => 34.,
+            SidebarTab::Symbols => 28.,
+            SidebarTab::Packages => 34.,
         }
     }
 
@@ -697,11 +698,22 @@ impl Sidebar {
                 .border_2()
                 .border_color(transparent_black())
                 .focus_visible(move |d| d.border_color(rgb(indicator)))
-                .text_color(rgb(self.ui.text_secondary))
+                .text_color(rgb(surface.icon(rows::outline_role(kind))))
                 .when(active, |d| {
-                    d.bg(rgb(surface.selection_bg)).text_color(rgb(indicator))
+                    d.bg(rgb(surface.active_bg(self.ui.bg_sidebar))).child(
+                        div()
+                            .absolute()
+                            .bottom(px(1.))
+                            .left(px(4.))
+                            .w(px(14.))
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(rgb(surface.blue)),
+                    )
                 })
-                .hover(move |d| d.bg(rgba(surface.toolbar_hover_rgba)))
+                .when(!active, |d| {
+                    d.hover(move |d| d.bg(rgba(surface.toolbar_hover_rgba)))
+                })
                 .child(rows::icon(glyph));
             if focus.is_focused(window) && window.last_input_was_keyboard() {
                 let view = tip(label.clone()).build(window, cx);
@@ -742,6 +754,10 @@ impl Sidebar {
                     );
                 }
                 let mut bar = bar.relative().px_0();
+                let level_width = 28.;
+                let stride = level_width + 2.;
+                let scale = window.scale_factor();
+                let left = |x: f32| px(((PANE_PADDING_X + x) * scale).round() / scale);
                 for level in 1..=3u32 {
                     let hint = self
                         .text(Key::CollapseToLevel)
@@ -749,10 +765,11 @@ impl Sidebar {
                     bar = bar.child(
                         self.pill(("depth", level as usize), format!("H{level}"), false)
                             .px_0()
-                            .size(px(26.))
+                            .w(px(level_width))
+                            .h(px(24.))
                             .absolute()
                             .top(px(1.))
-                            .left(Self::outline_left(level as usize - 1, window))
+                            .left(left((level - 1) as f32 * stride))
                             .debug_selector(move || format!("outline-level-{level}"))
                             .aria_label(hint.clone())
                             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
@@ -768,7 +785,7 @@ impl Sidebar {
                         .size(px(26.))
                         .absolute()
                         .top(px(1.))
-                        .left(Self::outline_left(3, window))
+                        .left(left(2. * stride + level_width + 12.))
                         .debug_selector(|| "outline-expand".into())
                         .child(rows::icon("expand-selected"))
                         .aria_label(hint.clone())
@@ -1076,7 +1093,7 @@ mod tests {
             (SidebarTab::Search, 26.),
             (SidebarTab::Outline, 24.),
             (SidebarTab::Packages, 34.),
-            (SidebarTab::Symbols, 34.),
+            (SidebarTab::Symbols, 28.),
         ] {
             let y = 1428. * height - 0.5;
             let (row, offset) = Sidebar::scroll_anchor(tab, y);

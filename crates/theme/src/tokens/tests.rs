@@ -148,6 +148,8 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
     for theme in MODES {
         let s = theme.mode().surfaces();
         let ui = theme.ui();
+        assert_contrast(ui.text_primary, s.toolbar_selected, 4.5);
+        assert_contrast(ui.text_primary, s.toolbar_selected_hover, 4.5);
         for base in [
             ui.bg_window,
             ui.bg_sidebar,

@@ -83,46 +83,86 @@ pub fn field(input: &Entity<InputState>, mode: ThemeMode, focused: bool) -> Div 
         )
 }
 
-fn glyph(name: &'static str) -> AnyElement {
-    // Match the shell's 16-unit stroke grid for search-specific commands.
-    let path = match name {
-        "Aa" | "ab" | ".*" | "AB" => {
-            return div()
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .when(name == "ab", |d| d.underline())
-                .child(name)
-                .into_any_element();
+// Keep the shell's asset coverage test exhaustive as either search surface grows.
+macro_rules! search_icons {
+    ($($icon:ident => $name:literal,)+) => {
+        #[derive(Clone, Copy)]
+        pub enum Glyph {
+            Text(&'static str),
+            $($icon,)+
         }
-        "replace" => "M2 2h6v4H2zM8 10h6v4H8zM2 8v4h3m-2-2 2 2-2 2",
-        "replace-all" => "M1 2h5v4H1zM9 2h5v4H9zM8 10h6v4H8zM2 8v4h3m-2-2 2 2-2 2",
-        "selection" => "M2 3h8M2 8h12M2 13h8M1 6v4M15 6v4",
-        "tree" => "M2 2h5v4H2zM9 10h5v4H9zM4 6v6h5",
-        "list" => "M2 3h1m3 0h8M2 8h1m3 0h8M2 13h1m3 0h8",
-        "up" => "M8 14V2M3 7l5-5 5 5",
-        "down" => "M8 2v12M3 9l5 5 5-5",
-        "ignore" => "M2 3h12L9 8v5l-2 1V8zM2 14 14 2",
-        _ => {
-            return svg()
-                .path(format!("icons/{name}.svg"))
-                .size(px(14.))
-                .into_any_element();
+
+        impl Glyph {
+            pub const SVG_PATHS: &'static [&'static str] = &[$(concat!("icons/", $name, ".svg"),)+];
+
+            fn render(self, icon_color: u32) -> AnyElement {
+                let path = match self {
+                    Self::Text(text) => return text_glyph(text, icon_color),
+                    $(Self::$icon => concat!("icons/", $name, ".svg"),)+
+                };
+                svg_glyph(path, icon_color).into_any_element()
+            }
         }
     };
-    svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="{path}" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4"/></svg>"#).as_bytes())
-        .size(px(14.)).into_any_element()
+}
+
+search_icons! {
+    Refresh => "retry",
+    Clear => "clear-search",
+    Tree => "tree",
+    List => "list",
+    ExpandAll => "expand-selected",
+    CollapseAll => "collapse-all",
+    ChevronRight => "chevron-right",
+    ChevronDown => "chevron-down",
+    Details => "more-horizontal",
+    OpenEditors => "open-editors",
+    Ignore => "ignore",
+    Folder => "folder",
+    Up => "up",
+    Down => "down",
+    Selection => "selection",
+    Replace => "replace",
+    ReplaceAll => "replace-all",
+    Check => "check",
+    Close => "close",
+}
+
+// GPUI skips SVG paint unless the element itself has a text color.
+fn svg_glyph(path: &'static str, icon_color: u32) -> Svg {
+    svg()
+        .path(path)
+        .size(px(14.))
+        .flex_shrink_0()
+        .text_color(rgb(icon_color))
+}
+
+fn text_glyph(text: &'static str, color: u32) -> AnyElement {
+    div()
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(rgb(color))
+        .font_weight(FontWeight::SEMIBOLD)
+        .when(text == "ab", |d| d.underline())
+        .child(text)
+        .into_any_element()
 }
 
 pub fn button(
     id: &'static str,
-    icon: &'static str,
+    icon: Glyph,
     hint: String,
     active: bool,
     mode: ThemeMode,
 ) -> Stateful<Div> {
     let theme = Theme::new(mode);
+    let ui = *theme.ui();
     let colors = mode.surfaces();
+    let icon_color = if active {
+        ui.text_primary
+    } else {
+        ui.text_secondary
+    };
     strip()
         .id(id)
         .role(Role::Button)
@@ -134,22 +174,17 @@ pub fn button(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         .rounded(px(BUTTON_RADIUS))
-        .focus_visible(move |d| d.border_2().border_color(rgb(theme.ui().accent_fg)))
-        .text_color(rgb(theme.ui().text_primary))
+        .focus_visible(move |d| d.border_2().border_color(rgb(ui.accent_fg)))
         .when(active, |d| {
             d.bg(rgb(colors.toolbar_selected))
                 .border_1()
                 .border_color(rgb(colors.control_border))
         })
-        .hover(move |d| {
-            d.bg(if active {
-                rgb(colors.toolbar_selected_hover)
-            } else {
-                rgba(colors.toolbar_hover_rgba)
-            })
+        .when(!active, |d| {
+            d.hover(move |d| d.bg(rgba(colors.toolbar_hover_rgba)))
         })
         .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-        .child(glyph(icon))
+        .child(icon.render(icon_color))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -655,13 +690,7 @@ impl SearchPanel {
         cx.notify();
     }
 
-    fn tool(
-        &self,
-        id: &'static str,
-        icon: &'static str,
-        hint: String,
-        active: bool,
-    ) -> Stateful<Div> {
+    fn tool(&self, id: &'static str, icon: Glyph, hint: String, active: bool) -> Stateful<Div> {
         button(id, icon, hint, active, self.mode)
     }
     fn header(&self, cx: &Cx) -> Div {
@@ -686,14 +715,19 @@ impl SearchPanel {
                     .child(self.text(K::SidebarSearch)),
             )
             .child(
-                self.tool("search-refresh", "retry", self.text(K::Refresh), false)
-                    .size(px(24.))
-                    .on_click(cx.listener(|s, _, _, cx| s.request(true, cx))),
+                self.tool(
+                    "search-refresh",
+                    Glyph::Refresh,
+                    self.text(K::Refresh),
+                    false,
+                )
+                .size(px(24.))
+                .on_click(cx.listener(|s, _, _, cx| s.request(true, cx))),
             )
             .child(
                 self.tool(
                     "search-clear",
-                    "clear-log",
+                    Glyph::Clear,
                     self.text(K::ClearSearch),
                     false,
                 )
@@ -708,12 +742,8 @@ impl SearchPanel {
             .child(
                 self.tool(
                     "search-layout",
-                    if tree { "list" } else { "tree" },
-                    if tree {
-                        self.local("列表视图", "List View")
-                    } else {
-                        self.local("树状视图", "Tree View")
-                    },
+                    if tree { Glyph::List } else { Glyph::Tree },
+                    self.text(K::ToggleTreeList),
                     false,
                 )
                 .size(px(24.))
@@ -727,9 +757,9 @@ impl SearchPanel {
                 self.tool(
                     "search-fold",
                     if expand {
-                        "expand-selected"
+                        Glyph::ExpandAll
                     } else {
-                        "collapse-all"
+                        Glyph::CollapseAll
                     },
                     self.text(if expand { K::ExpandAll } else { K::CollapseAll }),
                     false,
@@ -765,8 +795,8 @@ impl SearchPanel {
             ("search-word", "ab", K::WholeWord, self.query.whole_word),
             ("search-regex", ".*", K::UseRegex, self.query.use_regex),
         ] {
-            query = query.child(self.tool(id, mark, self.text(k), on).on_click(cx.listener(
-                move |s, _, _, cx| {
+            query = query.child(self.tool(id, Glyph::Text(mark), self.text(k), on).on_click(
+                cx.listener(move |s, _, _, cx| {
                     let flag = match k {
                         K::MatchCase => &mut s.query.case_sensitive,
                         K::WholeWord => &mut s.query.whole_word,
@@ -774,50 +804,48 @@ impl SearchPanel {
                     };
                     *flag = !*flag;
                     s.request(true, cx);
-                },
-            )));
+                }),
+            ));
         }
         let ui = *Theme::new(self.mode).ui();
-        let mut controls = div()
+        let expand = self
+            .tool(
+                "search-expand",
+                if self.expanded {
+                    Glyph::ChevronDown
+                } else {
+                    Glyph::ChevronRight
+                },
+                self.text(K::ReplaceInFiles),
+                false,
+            )
+            .h_auto()
+            .self_stretch()
+            .aria_expanded(self.expanded)
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.expanded = !s.expanded;
+                s.confirm = false;
+                if !s.expanded && s.inputs[1].focus_handle(cx).is_focused(w) {
+                    s.focus_query(None, w, cx);
+                }
+                cx.notify();
+            }));
+        let mut fields = div()
             .flex()
             .flex_col()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .gap(px(4.))
-            .mx(px(PANE_PADDING_X))
-            .child(
-                strip()
-                    .child(
-                        self.tool(
-                            "search-expand",
-                            if self.expanded {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            self.text(K::ReplaceInFiles),
-                            false,
-                        )
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            s.expanded = !s.expanded;
-                            s.confirm = false;
-                            if !s.expanded && s.inputs[1].focus_handle(cx).is_focused(w) {
-                                s.focus_query(None, w, cx);
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(query),
-            );
+            .child(strip().child(query));
         if self.expanded {
-            controls = controls.child(
+            fields = fields.child(
                 strip()
-                    .pl(px(22.))
                     .gap(px(2.))
                     .child(
                         field_at(1).child(
                             self.tool(
                                 "search-preserve",
-                                "AB",
+                                Glyph::Text("AB"),
                                 self.text(K::PreserveCase),
                                 self.preserve,
                             )
@@ -831,22 +859,29 @@ impl SearchPanel {
                     .child(
                         self.tool(
                             "search-replace-all",
-                            "replace-all",
+                            Glyph::ReplaceAll,
                             self.text(K::ReplaceAll),
                             false,
                         )
                         .when(
                             self.running || self.replacing || self.results.total == 0,
-                            |d| d.opacity(0.5),
+                            |d| d.cursor_default(),
                         )
                         .on_click(cx.listener(|s, _, _, cx| s.replace(None, cx))),
                     ),
             );
         }
+        let mut controls = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .mx(px(PANE_PADDING_X))
+            .child(strip().child(expand).child(fields));
         let details = self
             .tool(
                 "search-details",
-                "more-horizontal",
+                Glyph::Details,
                 self.local("搜索详细信息", "Search Details"),
                 self.details,
             )
@@ -907,42 +942,37 @@ impl SearchPanel {
             };
             controls = controls
                 .child(caption(K::FilesToInclude))
-                .child(strip().child(field_at(2)))
+                .child(
+                    strip().child(
+                        field_at(2).child(
+                            self.tool(
+                                "search-open",
+                                Glyph::OpenEditors,
+                                self.text(K::OnlyOpenEditors),
+                                self.query.only_open_files,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.query.only_open_files = !s.query.only_open_files;
+                                s.request(true, cx);
+                            })),
+                        ),
+                    ),
+                )
                 .child(caption(K::FilesToExclude))
                 .child(
                     strip().child(
-                        field_at(3)
-                            .child(
-                                self.tool(
-                                    "search-ignore",
-                                    "ignore",
-                                    self.local(
-                                        "使用排除设置和忽略文件 (.gitignore)",
-                                        "Use Exclude Settings and Ignore Files (.gitignore)",
-                                    ),
-                                    self.query.use_ignore_files,
-                                )
-                                .on_click(cx.listener(
-                                    |s, _, _, cx| {
-                                        s.query.use_ignore_files = !s.query.use_ignore_files;
-                                        s.request(true, cx);
-                                    },
-                                )),
+                        field_at(3).child(
+                            self.tool(
+                                "search-ignore",
+                                Glyph::Ignore,
+                                self.text(K::UseIgnoreFiles),
+                                self.query.use_ignore_files,
                             )
-                            .child(
-                                self.tool(
-                                    "search-open",
-                                    "files",
-                                    self.text(K::OnlyOpenEditors),
-                                    self.query.only_open_files,
-                                )
-                                .on_click(cx.listener(
-                                    |s, _, _, cx| {
-                                        s.query.only_open_files = !s.query.only_open_files;
-                                        s.request(true, cx);
-                                    },
-                                )),
-                            ),
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.query.use_ignore_files = !s.query.use_ignore_files;
+                                s.request(true, cx);
+                            })),
+                        ),
                     ),
                 );
         }
@@ -956,11 +986,11 @@ impl SearchPanel {
                         &format!("Replace {n} matches in {m} files?"),
                     )))
                     .child(
-                        self.tool("search-confirm", "check", self.text(K::Confirm), true)
+                        self.tool("search-confirm", Glyph::Check, self.text(K::Confirm), true)
                             .on_click(cx.listener(|s, _, _, cx| s.replace(None, cx))),
                     )
                     .child(
-                        self.tool("search-cancel", "close", self.text(K::Cancel), false)
+                        self.tool("search-cancel", Glyph::Close, self.text(K::Cancel), false)
                             .on_click(cx.listener(|s, _, _, cx| s.escape(cx))),
                     ),
             );
@@ -1010,16 +1040,19 @@ impl SearchPanel {
                     .on_click(cx.listener(move |s, _, w, cx| s.choose(index, w, cx)));
                 if !hit {
                     let closed = self.results.closed.contains(path);
-                    line = line.aria_expanded(!closed).child(glyph(if closed {
-                        "chevron-right"
+                    let arrow = if closed {
+                        Glyph::ChevronRight
                     } else {
-                        "chevron-down"
-                    }));
+                        Glyph::ChevronDown
+                    };
+                    line = line
+                        .aria_expanded(!closed)
+                        .child(arrow.render(ui.text_secondary));
                 }
                 let muted = || div().text_color(rgb(ui.text_secondary)).text_size(px(11.5));
                 let hint = match &row.item {
                     Item::Folder(dir, start) => {
-                        line = line.child(glyph("folder")).child(
+                        line = line.child(Glyph::Folder.render(ui.text_secondary)).child(
                             div()
                                 .min_w_0()
                                 .truncate()
@@ -1087,7 +1120,11 @@ impl SearchPanel {
                             d.child(
                                 self.tool(
                                     "search-replace-row",
-                                    if hit { "replace" } else { "replace-all" },
+                                    if hit {
+                                        Glyph::Replace
+                                    } else {
+                                        Glyph::ReplaceAll
+                                    },
                                     if hit {
                                         self.local("替换匹配项", "Replace Match")
                                     } else {
@@ -1107,7 +1144,7 @@ impl SearchPanel {
                         .child(
                             self.tool(
                                 "search-dismiss",
-                                "close",
+                                Glyph::Close,
                                 if hit {
                                     self.local("忽略匹配项", "Dismiss Match")
                                 } else {
@@ -1199,6 +1236,22 @@ impl Render for SearchPanel {
 #[cfg(test)]
 mod tests {
     use super::{FileSearchResult, Item, Results, SearchQuery};
+
+    #[test]
+    fn svg_masks_have_explicit_ink_in_both_themes() {
+        use gpui::{Styled, rgb};
+        use typeditor_theme::contracts::{ThemeMode, ThemeProvider};
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = super::Theme::new(mode);
+            for color in [theme.ui().text_primary, theme.ui().text_secondary] {
+                for &path in super::Glyph::SVG_PATHS {
+                    let mut icon = super::svg_glyph(path, color);
+                    assert_eq!(icon.text_style().color, Some(rgb(color).into()), "{path}");
+                }
+            }
+        }
+    }
+
     fn file(path: &str) -> FileSearchResult {
         let query = SearchQuery {
             pattern: "项".into(),

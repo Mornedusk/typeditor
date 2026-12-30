@@ -3,7 +3,7 @@
 use super::*;
 use std::ops::Range;
 use typeditor_editor::view::{FindQuery, ReplaceOptions};
-use typeditor_sidebar::panels::search::{button, field, label};
+use typeditor_sidebar::panels::search::{Glyph, button, field, label};
 
 pub(super) struct FindBar {
     focus: FocusHandle,
@@ -302,31 +302,24 @@ impl Workbench {
         let query = field(&bar.inputs[0], mode, bar.focused == Some(0))
             .child(tool(
                 "find-case",
-                "Aa",
+                Glyph::Text("Aa"),
                 self.t(K::MatchCase),
                 bar.query.case_sensitive,
                 Command::Case,
             ))
             .child(tool(
                 "find-word",
-                "ab",
+                Glyph::Text("ab"),
                 self.t(K::WholeWord),
                 bar.query.whole_word,
                 Command::Word,
             ))
             .child(tool(
                 "find-regex",
-                ".*",
+                Glyph::Text(".*"),
                 self.t(K::UseRegex),
                 bar.query.use_regex,
                 Command::Regex,
-            ))
-            .child(tool(
-                "find-selection",
-                "selection",
-                local("在选定内容中查找", "Find in Selection"),
-                status.in_selection,
-                Command::Selection,
             ));
         let counter = if status.error.is_some() {
             local("正则错误", "Regex error")
@@ -357,21 +350,28 @@ impl Workbench {
             .child(count)
             .child(tool(
                 "find-prev",
-                "up",
+                Glyph::Up,
                 local("上一个匹配项  Shift+Enter", "Previous Match  Shift+Enter"),
                 false,
                 Command::Prev,
             ))
             .child(tool(
                 "find-next",
-                "down",
+                Glyph::Down,
                 local("下一个匹配项  Enter", "Next Match  Enter"),
                 false,
                 Command::Next,
             ))
             .child(tool(
+                "find-selection",
+                Glyph::Selection,
+                local("在选定内容中查找", "Find in Selection"),
+                status.in_selection,
+                Command::Selection,
+            ))
+            .child(tool(
                 "find-close",
-                "close",
+                Glyph::Close,
                 format!("{}  Esc", self.t(K::Close)),
                 false,
                 Command::Close,
@@ -382,21 +382,22 @@ impl Workbench {
             _ => self.layout.grid.center,
         };
         let tight = width < 410.;
-        let mut top = row()
-            .gap(px(4.))
-            .child(tool(
-                "find-expand",
-                if bar.expanded {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                local("切换替换", "Toggle Replace"),
-                false,
-                Command::Toggle,
-            ))
-            .child(query);
-        let mut lines = col().gap(px(4.));
+        let expand = tool(
+            "find-expand",
+            if bar.expanded {
+                Glyph::ChevronDown
+            } else {
+                Glyph::ChevronRight
+            },
+            local("切换替换", "Toggle Replace"),
+            false,
+            Command::Toggle,
+        )
+        .h_auto()
+        .self_stretch()
+        .aria_expanded(bar.expanded);
+        let mut top = row().gap(px(4.)).child(query);
+        let mut lines = col().flex_1().gap(px(4.));
         if tight {
             lines = lines.child(top).child(nav.justify_end());
         } else {
@@ -407,11 +408,10 @@ impl Workbench {
             lines = lines.child(
                 row()
                     .gap(px(4.))
-                    .pl(px(26.))
                     .child(
                         field(&bar.inputs[1], mode, bar.focused == Some(1)).child(tool(
                             "find-preserve",
-                            "AB",
+                            Glyph::Text("AB"),
                             self.t(K::PreserveCase),
                             bar.options.preserve_case,
                             Command::Preserve,
@@ -419,14 +419,14 @@ impl Workbench {
                     )
                     .child(tool(
                         "find-replace",
-                        "replace",
+                        Glyph::Replace,
                         local("替换  Enter", "Replace  Enter"),
                         false,
                         Command::Replace,
                     ))
                     .child(tool(
                         "find-replace-all",
-                        "replace-all",
+                        Glyph::ReplaceAll,
                         format!(
                             "{}  {}",
                             self.t(K::ReplaceAll),
@@ -450,7 +450,7 @@ impl Workbench {
                 .p(px(5.))
                 .border_color(rgb(mode.surfaces().control_border))
                 .text_color(rgb(ui.text_primary))
-                .child(lines),
+                .child(row().gap(px(4.)).child(expand).child(lines)),
         )
     }
 }
@@ -528,6 +528,15 @@ mod tests {
             v.debug_bounds("find-case").unwrap().size,
             size(px(22.), px(22.))
         );
+        let mut edge = v.debug_bounds("find-count").unwrap().right();
+        for id in ["find-prev", "find-next", "find-selection", "find-close"] {
+            let button = v.debug_bounds(id).unwrap();
+            assert!(
+                button.left() >= edge && button.right() <= bar.right(),
+                "{id}"
+            );
+            edge = button.right();
+        }
         assert!(v.debug_bounds("find-replace").is_none());
         v.update(|w, cx| {
             let s = shell.read(cx);
@@ -548,7 +557,11 @@ mod tests {
             "ctrl-h"
         });
         v.run_until_parked();
-        assert!(v.debug_bounds("find-replace").is_some());
+        let expand = v.debug_bounds("find-expand").unwrap();
+        let replace = v.debug_bounds("find-replace").unwrap();
+        let case = v.debug_bounds("find-case").unwrap();
+        assert!(expand.top() < case.top() && expand.bottom() > replace.bottom());
+        assert!(replace.right() <= v.debug_bounds("find-replace-all").unwrap().left());
         v.simulate_keystrokes("tab");
         v.simulate_input("end");
         v.simulate_keystrokes("enter");

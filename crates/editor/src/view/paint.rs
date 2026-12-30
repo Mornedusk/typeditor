@@ -472,6 +472,7 @@ impl EditorView {
                     );
                     let beacon = Hsla::from(rgb(surfaces.jump_beacon));
                     for (r, active) in self.find.result.touching(visible) {
+                        let r = &r;
                         let projected;
                         let r = if let Some(pre) = &self.preedit {
                             let Some(range) = pre.projected_range(self.committed.len(), r) else {

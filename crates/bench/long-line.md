@@ -12,6 +12,20 @@ Each fixture repeats a Chinese paragraph containing inline Typst math. The mixed
 
 The timer covers the foreground command, rope edit and history where applicable, projected text layout and minimap geometry. Initial loading, background analysis, painting, GPU uploads and display presentation are outside the timer. The results measure CPU work against the frame budget. They do not establish end-to-end display or IME latency.
 
+## Active find
+
+The 1 MiB wrapped paragraph runs with both `位移|能量` and `\p{Han}` regex searches. A third 1 MiB fixture repeats `新` to exercise dense literal matches. Each fixture waits for the initial scan, verifies its hit count against a fresh search, and measures 20 bursts of 12 insert/backspace pairs at the midpoint. GPUI drains pending work between bursts. The test checks that the final count converges after every burst, foreground P99 stays below 1 ms for each command, no row-tree resets occur after warmup, and per-edit scroll drift stays below 0.5 px.
+
+Windows release run with rustc 1.101.0, after compilation finished. All three fixtures recorded zero resets and 0.000 px maximum absolute scroll drift.
+
+| Search | Hits | Insert P99 (µs) | Backspace P99 (µs) |
+|---|---:|---:|---:|
+| Regex `位移\|能量` | 8,630 | 590.6 | 569.6 |
+| Regex `\p{Han}` | 293,430 | 606.0 | 578.2 |
+| Literal `新` | 349,525 | 332.7 | 341.4 |
+
+Run latency measurements separately from concurrent builds. During a parallel dependency build, the first regex fixture recorded 1,021.2 µs insertion P99 and tripped the same 1 ms gate.
+
 ## Results
 
 Windows, Intel Core i7-13790F, rustc 1.101.0, release profile. Each cell gives **P50 / P95 / P99 in microseconds** for 240 samples per command. The nested row-tree timer collects all 1,440 edits per fixture, including the restoring undo. Timings vary with machine load.

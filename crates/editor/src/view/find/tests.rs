@@ -1,6 +1,14 @@
 use super::*;
 use crate::view::tests::mounted;
 
+fn ranges(state: &State) -> Vec<Range<usize>> {
+    state
+        .result
+        .touching(0..usize::MAX)
+        .map(|(r, _)| r)
+        .collect()
+}
+
 fn literal(s: &str) -> FindQuery {
     FindQuery {
         pattern: s.into(),
@@ -36,7 +44,8 @@ fn incremental_search_agrees_with_fresh_scan_at_every_boundary() {
                 let mut text = old.clone();
                 text.try_remove(range.clone()).unwrap();
                 text.try_insert(at, inserted).unwrap();
-                let mut state = State::new(query.clone(), &old, 0, FindQuery::compile);
+                let mut state = State::default();
+                state.install(Some(query.clone()), &old, 0, 0, FindQuery::compile);
                 state.edit(
                     &buffer::EditShift {
                         removed: range,
@@ -47,7 +56,7 @@ fn incremental_search_agrees_with_fresh_scan_at_every_boundary() {
                     at,
                 );
                 assert_eq!(
-                    state.result.matches,
+                    ranges(&state),
                     query.search(&text).matches,
                     "{query:?} {at} {inserted}"
                 );
@@ -108,7 +117,7 @@ fn scoped_replace_all_one_commit_undo_redo_and_live_edit() {
             assert_eq!(v.committed.to_string(), "cat TIGER Tiger tiger cat");
             v.history_step(true, w, cx);
             assert!(v.replace(0..0, "猫", None, w, cx));
-            assert_eq!(v.find.result.matches, [7..10, 11..14, 15..18]);
+            assert_eq!(ranges(&v.find), [7..10, 11..14, 15..18]);
             assert!(v.replace_active(&opts, cx));
             assert_eq!(v.selected_range(), 13..16);
             assert_eq!(v.find_status().total, 2);
@@ -243,7 +252,214 @@ fn preedit_does_not_mutate_find_or_accept_replacement() {
             assert_eq!(v.replace_all(&Default::default(), cx), 0);
             assert!(!v.find_next(cx));
             v.ime_commit(0..6, "文", w, cx);
-            assert_eq!(v.find.result.matches, std::slice::from_ref(&(4..7)));
+            assert_eq!(ranges(&v.find), std::slice::from_ref(&(4..7)));
         })
     });
+}
+
+#[test]
+fn replacement_templates_match_workspace_search() {
+    use typeditor_core::{ReplaceSpec, SearchQuery, replace_in_text};
+
+    for (text, pattern, replacement, preserve_case, expected) in [
+        ("foo", "(foo)", "$1suffix", false, "foosuffix"),
+        (
+            "foo",
+            "(?P<name>foo)",
+            r"$0/${1}/${name}/$$/$$1/$1suffix",
+            false,
+            "foo/foo/foo/$/$1/foosuffix",
+        ),
+        ("foo", "(foo)", r"x\ny\tz\\w\q", false, "x\ny\tz\\w\\q"),
+        ("foo", "(foo)", r"$1\n\t\\", false, "foo\n\t\\"),
+        (
+            "AB ab Ab aB",
+            "(ab)",
+            "$1sUfFiX",
+            true,
+            "ABSUFFIX absuffix Absuffix aBsUfFiX",
+        ),
+        ("Ab", "(ab)", "-tIGER", true, "-Tiger"),
+    ] {
+        let query = SearchQuery {
+            pattern: pattern.into(),
+            use_regex: true,
+            ..Default::default()
+        };
+        let spec = ReplaceSpec {
+            replacement: replacement.into(),
+            preserve_case,
+        };
+        let (workspace, n) = replace_in_text(text, &query, &spec).expect("valid pattern");
+        assert_eq!(workspace, expected);
+        let (_, mut visual, editor) = mounted(text);
+        visual.update(|_, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_find_query(
+                    Some(FindQuery {
+                        use_regex: true,
+                        ..literal(pattern)
+                    }),
+                    cx,
+                );
+                let opts = ReplaceOptions {
+                    replacement: replacement.into(),
+                    preserve_case,
+                };
+                assert_eq!(v.replace_all(&opts, cx), n);
+                assert_eq!(v.committed.to_string(), workspace);
+            })
+        });
+    }
+}
+
+#[test]
+fn regex_replace_advances_after_publication_and_respects_selection_scope() {
+    let (_, mut visual, editor) = mounted("foo foo foo");
+    visual.update(|_, cx| {
+        editor.update(cx, |v, cx| {
+            let query = FindQuery {
+                use_regex: true,
+                in_selection: Some(0..7),
+                ..literal("(foo)")
+            };
+            v.set_find_query(Some(query), cx);
+            let opts = ReplaceOptions {
+                replacement: "$1suffix".into(),
+                preserve_case: false,
+            };
+            assert!(v.replace_active(&opts, cx));
+            assert_eq!(v.committed.to_string(), "foosuffix foo foo");
+            assert!(v.find_status().pending);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let v = editor.read(cx);
+        assert!(!v.find_status().pending);
+        assert_eq!(ranges(&v.find), [0..3, 10..13]);
+        assert_eq!(v.selected_range(), 10..13);
+    });
+}
+
+#[test]
+fn stale_highlights_shift_but_cannot_replace_and_latest_revision_wins() {
+    let (_, mut visual, editor) = mounted("foo bar foo");
+    let query = FindQuery {
+        use_regex: true,
+        ..literal("foo|中")
+    };
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_find_query(Some(query.clone()), cx);
+            assert!(v.replace(0..0, "中", None, w, cx));
+            let first = v.find.running.clone().expect("scan dispatched");
+            assert!(v.find_status().pending);
+            assert_eq!(ranges(&v.find), [3..6, 11..14]);
+            assert!(v.replace(4..5, "文", None, w, cx));
+            assert!(first.load(Relaxed));
+            assert_eq!(ranges(&v.find), std::slice::from_ref(&(13..16)));
+            let rev = v.revision();
+            assert!(!v.replace_active(&Default::default(), cx));
+            assert_eq!(v.replace_all(&Default::default(), cx), 0);
+            assert!(!v.find_next(cx));
+            assert_eq!(v.revision(), rev);
+            assert!(v.replace(0..3, "foo中", None, w, cx));
+            assert!(Arc::ptr_eq(
+                &first,
+                v.find.running.as_ref().expect("single flight")
+            ));
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        editor.update(cx, |v, cx| {
+            assert!(!v.find_status().pending);
+            assert_eq!(v.selected_range(), 6..6);
+            assert_eq!(ranges(&v.find), query.search(&v.committed).matches);
+            assert_eq!(v.replace_all(&Default::default(), cx), 3);
+        })
+    });
+}
+
+#[test]
+fn changed_query_retriggers_on_same_revision_without_stealing_cursor() {
+    let src = "中".repeat(INLINE_BYTES / 3 + 1) + "foo bar";
+    let (_, mut visual, editor) = mounted(&src);
+    let query = |pattern| FindQuery {
+        use_regex: true,
+        ..literal(pattern)
+    };
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_find_query(Some(query("中")), cx);
+            let token = v.find.running.clone().expect("large scan dispatched");
+            v.set_find_query(Some(query("bar$")), cx);
+            assert!(token.load(Relaxed));
+            assert!(v.find_status().pending);
+            v.select(3, 3, false, w, cx);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        editor.update(cx, |v, cx| {
+            assert!(!v.find_status().pending);
+            assert_eq!(v.selected_range(), 3..3);
+            assert_eq!(
+                ranges(&v.find),
+                std::slice::from_ref(&(src.len() - 3..src.len()))
+            );
+            v.set_find_query(Some(query("中")), cx);
+            v.set_find_query(None, cx);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| assert_eq!(editor.read(cx).find_status(), FindStatus::default()));
+}
+
+#[test]
+fn overlapping_literal_defers_unbounded_repair() {
+    let src = "a".repeat(INLINE_BYTES * 2);
+    let (_, mut visual, editor) = mounted(&src);
+    let query = literal("aa");
+    visual.update(|_, cx| editor.update(cx, |v, cx| v.set_find_query(Some(query.clone()), cx)));
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            assert!(!v.find_status().pending);
+            assert!(v.replace(0..0, "a", None, w, cx));
+            assert!(v.find_status().pending);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let v = editor.read(cx);
+        assert!(!v.find_status().pending);
+        assert_eq!(ranges(&v.find), query.search(&v.committed).matches);
+    });
+}
+
+#[test]
+fn distant_literal_edits_keep_index_order_and_utf8_boundaries() {
+    let mut text = Rope::from("中aa文a 中 aa".repeat(128).as_str());
+    let query = literal("aa");
+    let mut state = State::default();
+    state.install(Some(query.clone()), &text, 0, 0, FindQuery::compile);
+    for i in 0..180 {
+        let at = text.floor_char_boundary(i * 7919 % text.len());
+        let end = text.ceil_char_boundary((at + (i % 5)).min(text.len()));
+        let insert = ["aa", "中", "", "a文a"][i % 4];
+        text.try_remove(at..end).expect("valid range");
+        text.try_insert(at, insert).expect("valid boundary");
+        state.edit(
+            &buffer::EditShift {
+                removed: at..end,
+                inserted: insert.len(),
+                ..Default::default()
+            },
+            &text,
+            at,
+        );
+        assert_eq!(ranges(&state), query.search(&text).matches, "edit {i}");
+    }
 }

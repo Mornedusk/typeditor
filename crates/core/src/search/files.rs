@@ -1,6 +1,7 @@
 use super::{SearchError, SearchQuery};
 use crate::paths::{key, normal};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use ignore::IncrementalIgnore;
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
@@ -21,13 +22,20 @@ impl Filters {
 
     pub fn excluded(&self, relative: &Path) -> bool {
         relative
-            .iter()
-            .any(|part| part.eq_ignore_ascii_case(".git"))
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
             || self.excludes.is_match(relative)
     }
 
-    pub fn accepts(&self, relative: &Path) -> bool {
-        !self.excluded(relative) && (self.includes.is_empty() || self.includes.is_match(relative))
+    /// Disk traversal already pruned excluded directories and applied ignore
+    /// files. Replay both checks for buffers using the same walker's rules.
+    pub fn accepts(&self, relative: &Path, rules: Option<&mut IncrementalIgnore>) -> bool {
+        !self.excluded(relative)
+            && (self.includes.is_empty() || self.includes.is_match(relative))
+            && rules.is_none_or(|rules| {
+                !relative.ancestors().skip(1).any(|dir| self.excluded(dir))
+                    && !rules.matched(relative, false).is_ignore()
+            })
     }
 }
 

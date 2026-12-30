@@ -5,7 +5,6 @@ use super::{
 use crate::paths::key;
 use grep_matcher::{Captures, Matcher};
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
@@ -34,7 +33,9 @@ impl<'a> Replacer<'a> {
         Ok(Self {
             pattern: Pattern::new(query)?,
             spec,
-            template: query.use_regex.then(|| template(&spec.replacement)),
+            template: query
+                .use_regex
+                .then(|| parse_replacement_template(&spec.replacement)),
         })
     }
 
@@ -81,7 +82,7 @@ impl<'a> Replacer<'a> {
                 };
                 output.push_str(&text[cursor..hit.range.start]);
                 if self.spec.preserve_case {
-                    output.push_str(&preserve(&text[hit.range.clone()], replacement));
+                    output.push_str(&apply_preserve_case(&text[hit.range.clone()], replacement));
                 } else {
                     output.push_str(replacement);
                 }
@@ -99,8 +100,11 @@ impl<'a> Replacer<'a> {
     }
 }
 
-// Delimit numeric references so that "$1suffix" retains the literal suffix.
-fn template(source: &str) -> String {
+/// Prepare a regex replacement once for `regex::Captures::expand` or
+/// `grep_matcher::Captures::interpolate`. Decode `\n`, `\t` and `\\`, and
+/// delimit numeric captures so `$1suffix` keeps its literal suffix. The
+/// expander resolves named and braced references and turns `$$` into `$`.
+pub fn parse_replacement_template(source: &str) -> String {
     let mut result = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
     while let Some(c) = chars.next() {
@@ -134,34 +138,34 @@ fn template(source: &str) -> String {
     result
 }
 
-fn preserve<'a>(matched: &str, replacement: &'a str) -> Cow<'a, str> {
-    let mut letters = matched
+/// Transfer upper, lower or initial capital case to an expanded replacement.
+/// Mixed-case and uncased matches leave the replacement unchanged.
+pub fn apply_preserve_case(original: &str, replacement: &str) -> String {
+    let mut letters = original
         .chars()
         .filter(|c| c.is_uppercase() || c.is_lowercase());
     let Some(first) = letters.next() else {
-        return Cow::Borrowed(replacement);
+        return replacement.to_owned();
     };
     if first.is_uppercase() && letters.clone().all(char::is_uppercase) {
-        return Cow::Owned(replacement.to_uppercase());
+        return replacement.to_uppercase();
     }
     if letters.all(char::is_lowercase) {
-        if first.is_lowercase() {
-            return Cow::Owned(replacement.to_lowercase());
+        let mut lower = replacement.to_lowercase();
+        if first.is_uppercase()
+            && let Some((i, c)) = lower.char_indices().find(|(_, c)| c.is_lowercase())
+        {
+            lower.replace_range(i..i + c.len_utf8(), &c.to_uppercase().to_string());
         }
-        let mut chars = replacement.chars();
-        if let Some(initial) = chars.next() {
-            let mut output = initial.to_uppercase().to_string();
-            output.push_str(&chars.as_str().to_lowercase());
-            return Cow::Owned(output);
-        }
+        return lower;
     }
-    Cow::Borrowed(replacement)
+    replacement.to_owned()
 }
 
 /// Apply only the reviewed matches still present in the supplied batches.
-/// Pass the current open buffers, including clean tabs. All selected ranges
-/// are checked before committing any file. Each rename is atomic, but an I/O
-/// error during the commit phase can leave earlier files already committed.
+/// Pass the current open buffers, including clean tabs. Full scan digests and
+/// selected ranges are checked before committing any file. Each rename is
+/// atomic, but a failure during commit can leave earlier files committed.
 pub fn replace_in_files(
     root: &Path,
     files: &[FileSearchResult],
@@ -187,11 +191,11 @@ pub fn replace_in_files(
             continue;
         }
         let skipped = dismissed.matches.get(path);
-        let mut selected: HashMap<_, _> = file
+        let mut selected: HashSet<_> = file
             .matches
             .iter()
             .filter(|m| !skipped.is_some_and(|set| set.contains(&m.byte_range)))
-            .map(|m| (m.byte_range.clone(), m))
+            .map(|m| &m.byte_range)
             .collect();
         if selected.is_empty() {
             continue;
@@ -203,28 +207,18 @@ pub fn replace_in_files(
         let overlay = buffers.get(&id);
         let disk;
         let text = if let Some((_, text)) = overlay {
+            check_digest(file, text.as_bytes())?;
             *text
         } else {
             if query.only_open_files {
                 return Err(SearchError::Stale(path.clone()));
             }
-            check_path(&canonical, path)?;
-            disk = fs::read_to_string(path).map_err(|e| SearchError::Io(path.clone(), e))?;
-            if disk.contains('\0') {
-                return Err(SearchError::Stale(path.clone()));
-            }
-            &disk
+            disk = read_reviewed_file(&canonical, file)?;
+            std::str::from_utf8(&disk).map_err(|e| {
+                SearchError::Io(path.clone(), io::Error::new(io::ErrorKind::InvalidData, e))
+            })?
         };
-        let (updated, count) = replacer.apply(text, |hit| {
-            if selected
-                .get(&hit.range)
-                .is_some_and(|m| **m == hit.preview())
-            {
-                selected.remove(&hit.range);
-                return true;
-            }
-            false
-        })?;
+        let (updated, count) = replacer.apply(text, |hit| selected.remove(&hit.range))?;
         if !selected.is_empty() {
             return Err(SearchError::Stale(path.clone()));
         }
@@ -235,31 +229,38 @@ pub fn replace_in_files(
             result.updated_overlays.push((open_path.clone(), updated));
         } else {
             let temp = stage(path, &updated).map_err(|e| SearchError::Io(path.clone(), e))?;
-            pending.push((path, temp, blake3::hash(text.as_bytes())));
+            pending.push((file, temp));
         }
         result.files_modified += 1;
         result.replacements_made += count;
     }
-    for (path, temp, before) in pending {
-        check_path(&canonical, path)?;
-        let current = fs::read(path).map_err(|e| SearchError::Io(path.clone(), e))?;
-        if blake3::hash(&current) != before {
-            return Err(SearchError::Stale(path.clone()));
-        }
-        temp.persist(path)
-            .map_err(|e| SearchError::Io(path.clone(), e.error))?;
+    for (file, temp) in pending {
+        // Recheck the path and scan digest after staging, immediately before rename.
+        read_reviewed_file(&canonical, file)?;
+        temp.persist(&file.path)
+            .map_err(|e| SearchError::Io(file.path.clone(), e.error))?;
     }
     Ok(result)
 }
 
-fn check_path(root: &Path, path: &Path) -> Result<(), SearchError> {
+fn check_digest(file: &FileSearchResult, bytes: &[u8]) -> Result<(), SearchError> {
+    if blake3::hash(bytes).as_bytes() != &file.content_digest {
+        return Err(SearchError::Stale(file.path.clone()));
+    }
+    Ok(())
+}
+
+fn read_reviewed_file(root: &Path, file: &FileSearchResult) -> Result<Vec<u8>, SearchError> {
+    let path = &file.path;
     let real = path
         .canonicalize()
         .map_err(|e| SearchError::Io(path.to_owned(), e))?;
     if !real.starts_with(root) || path.is_symlink() || !path.is_file() {
         return Err(SearchError::InvalidPath(path.to_owned()));
     }
-    Ok(())
+    let bytes = fs::read(path).map_err(|e| SearchError::Io(path.clone(), e))?;
+    check_digest(file, &bytes)?;
+    Ok(bytes)
 }
 
 fn stage(path: &Path, updated: &str) -> io::Result<TempPath> {

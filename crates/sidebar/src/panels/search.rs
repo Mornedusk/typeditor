@@ -351,6 +351,7 @@ impl Results {
                 vec![Arc::new(FileSearchResult {
                     path: file.path.clone(),
                     rel_path: file.rel_path.clone(),
+                    content_digest: file.content_digest,
                     matches: vec![file.matches[*j].clone()],
                 })]
             }
@@ -1206,6 +1207,7 @@ mod tests {
         FileSearchResult {
             path: path.into(),
             rel_path: path.into(),
+            content_digest: [0xA5; 32],
             matches: typeditor_core::search::search_in_text("项目 项目", &query).unwrap(),
         }
     }
@@ -1242,7 +1244,9 @@ mod tests {
     fn dismissals_filter_targets_by_exact_offset_even_in_collapsed_files() {
         let mut model = Results::default();
         model.append([file("b.typ"), file("a.typ")].into_iter());
-        assert_eq!(model.targets(Some(1))[0].matches[0].byte_range, 0..3);
+        let hit = model.targets(Some(1));
+        assert_eq!(hit[0].matches[0].byte_range, 0..3);
+        assert_eq!(hit[0].content_digest, model.files[0].content_digest);
         assert_eq!(model.targets(Some(0))[0].matches.len(), 2);
         model.dismiss(1);
         model.dismiss(2);

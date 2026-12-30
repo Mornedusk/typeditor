@@ -122,6 +122,8 @@ catalog! {
     PreserveCase => "保留大小写",
     FilesToInclude => "要包含的文件",
     FilesToExclude => "要排除的文件",
+    IncludeGlobExample => "例如 *.typ, chapters/**",
+    ExcludeGlobExample => "例如 *.pdf, build/**",
     UseIgnoreFiles => "使用排除设置和忽略文件 (.gitignore)",
     OnlyOpenEditors => "仅在打开的编辑器中搜索",
     ToggleTreeList => "切换树形与列表视图",

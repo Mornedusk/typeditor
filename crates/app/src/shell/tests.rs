@@ -638,6 +638,7 @@ fn status_has_one_right_hand_performance_button_for_build_and_memory() {
         v.simulate_resize(size(px(width), px(720.)));
         v.run_until_parked();
         let bar = v.debug_bounds("status-bar").unwrap();
+        assert_eq!(bar.size.height, px(26.));
         let groups = [
             "status-editor",
             "status-formatter",
@@ -659,6 +660,7 @@ fn status_has_one_right_hand_performance_button_for_build_and_memory() {
             assert_eq!(pair[1].left() - divider.right(), px(12.));
         }
         let button = v.debug_bounds("perf-trigger").unwrap();
+        assert_eq!(button.center().y, bar.center().y);
         let latency = v.debug_bounds("perf-compile").unwrap();
         let memory = v.debug_bounds("perf-memory").unwrap();
         assert_eq!(button.right(), bar.right() - px(12.));
@@ -777,7 +779,11 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
     v.simulate_click(trigger.center(), Default::default());
     v.run_until_parked();
     let hud = v.debug_bounds("performance-hud").unwrap();
-    assert_eq!(hud.bottom_right(), gpui::point(px(1430.), px(862.)));
+    let bar = v.debug_bounds("status-bar").unwrap();
+    assert_eq!(
+        hud.bottom_right(),
+        gpui::point(px(1430.), bar.top() - px(6.))
+    );
     assert_eq!(hud.size.width, px(360.));
     let label = v.debug_bounds("perf-label-0").unwrap();
     let value = v.debug_bounds("perf-value-0").unwrap();
@@ -1673,6 +1679,72 @@ fn disclosure_loads_one_directory_without_switching_the_main() {
 fn breadcrumb_uses_components_for_mixed_windows_and_unix_paths() {
     let segments = super::chrome::breadcrumb_segments(r"papers\energy_deposition//中文.typ");
     assert!(segments.eq(["papers", "energy_deposition", "中文.typ"]));
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn deep_breadcrumb_keeps_the_extension_when_the_filename_shrinks() {
+    use gpui::px;
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Hi");
+    assert!(v.debug_bounds("breadcrumb-ancestors").is_none());
+    let stem = "文档-chapter-".repeat(10);
+    let path = dir.0.join("src/deeper").join(format!("{stem}.typ"));
+    fs::write(&path, "Body").unwrap();
+    v.update(|w, cx| shell.update(cx, |s, cx| s.navigate(path, None, w, cx)));
+    v.run_until_parked();
+    let ancestors = v.debug_bounds("breadcrumb-ancestors").unwrap();
+    let name = v.debug_bounds("breadcrumb-stem").unwrap();
+    let suffix = v.debug_bounds("breadcrumb-extension").unwrap();
+    let (full, ext) = v.update(|w, _| {
+        (
+            super::surface::advance(w, &stem, 12.),
+            super::surface::advance(w, ".typ", 12.),
+        )
+    });
+    assert!(ancestors.right() < name.left());
+    assert!(name.size.width > px(0.) && name.size.width < full);
+    assert_eq!(name.right(), suffix.left());
+    assert!(suffix.size.width >= ext - px(1.));
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions, not(target_os = "macos")))]
+#[test]
+fn view_menu_fits_the_full_chinese_drawer_label_at_fractional_dpi() {
+    use super::{settings::Label, surface::advance, title::MenuCommand};
+    use gpui::px;
+    static VIEW: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuView as usize));
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    for scale in [1.25, 1.5] {
+        v.simulate_scale_factor_change(scale);
+        v.run_until_parked();
+        let button = v.debug_bounds(&VIEW).unwrap();
+        v.simulate_click(button.center(), Default::default());
+        v.run_until_parked();
+        let label = v.debug_bounds("menu-option-label-1").unwrap();
+        let keys = v.debug_bounds("menu-shortcut-1").unwrap();
+        let (text_width, key_width) = v.update(|w, cx| {
+            assert_eq!(w.scale_factor(), scale);
+            let text = shell.read(cx).settings.label(Label::ToggleBottom);
+            assert_eq!(text, "切换底部面板");
+            let shortcut = MenuCommand::Run(K::ToggleDrawer).shortcut().unwrap();
+            (advance(w, &text, 13.), advance(w, &shortcut, 12.))
+        });
+        // At most two logical pixels of the 8 px reserve may be lost to
+        // independently snapped edges. The full shaped label must still fit.
+        assert!(
+            label.size.width >= text_width + px(6.),
+            "{scale}: {label:?} has insufficient room for {text_width:?}"
+        );
+        assert!(keys.size.width >= key_width - px(1.));
+        assert!(keys.left() >= label.right() + px(15.));
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+    }
+    app.quit();
 }
 
 #[test]
@@ -3362,6 +3434,7 @@ mod wave6 {
 
     #[test]
     fn channels_are_centered_and_drawer_reaches_dynamic_limit() {
+        use typeditor_theme::contracts::{ISLAND_GAP, WORKSPACE_MIN_HEIGHT};
         let _lane = WORKFLOW.lock();
         let (_dir, app, mut v, shell) = project_window("Test");
         v.update(|_, cx| {
@@ -3377,6 +3450,8 @@ mod wave6 {
         let preview = v.debug_bounds("preview-pane").unwrap();
         let assistant = v.debug_bounds("assistant-panel").unwrap();
         let drawer = v.debug_bounds("bottom-drawer").unwrap();
+        let drawer_limit = v.debug_bounds("workspace").unwrap().size.height
+            - px(WORKSPACE_MIN_HEIGHT + ISLAND_GAP);
         for (id, a, b) in [
             ("sidebar-width-ink", sidebar.right(), editor.left()),
             ("split-resize-ink", editor.right(), preview.left()),
@@ -3405,7 +3480,7 @@ mod wave6 {
         v.run_until_parked();
         assert_eq!(
             v.debug_bounds("bottom-drawer").unwrap().size.height,
-            px(662.)
+            drawer_limit
         );
         v.simulate_resize(gpui::size(px(1440.), px(350.)));
         v.run_until_parked();
@@ -3415,7 +3490,7 @@ mod wave6 {
         v.run_until_parked();
         assert_eq!(
             v.debug_bounds("bottom-drawer").unwrap().size.height,
-            px(662.)
+            drawer_limit
         );
         app.quit();
     }

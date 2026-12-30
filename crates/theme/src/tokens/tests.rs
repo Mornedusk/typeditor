@@ -148,6 +148,8 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
     for theme in MODES {
         let s = theme.mode().surfaces();
         let ui = theme.ui();
+        assert_eq!(s.gutter_line_number, ui.text_muted);
+        assert_contrast(s.gutter_line_number, ui.bg_editor, 4.5);
         assert_contrast(ui.text_primary, s.toolbar_selected, 4.5);
         assert_contrast(ui.text_primary, s.toolbar_selected_hover, 4.5);
         for base in [
@@ -225,7 +227,7 @@ fn frame_metrics() {
             m.breadcrumb_height,
             m.drawer_height
         ),
-        (40., 32., 40., 40., 24., 18., 24., 180.)
+        (40., 26., 40., 40., 24., 18., 24., 180.)
     );
 }
 #[test]

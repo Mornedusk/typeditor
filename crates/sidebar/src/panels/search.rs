@@ -66,7 +66,7 @@ pub fn field(input: &Entity<InputState>, mode: ThemeMode, focused: bool) -> Div 
         .flex_1()
         .h(px(28.))
         .rounded(px(BUTTON_RADIUS))
-        .bg(rgb(theme.ui().bg_editor))
+        .bg(rgb(theme.ui().bg_elevated))
         .when(focused, |d| d.border_2().px(px(1.)))
         .when(!focused, |d| d.border_1().px(px(2.)))
         .border_color(rgb(stroke))
@@ -417,6 +417,12 @@ pub struct SearchPanel {
 impl EventEmitter<Request> for SearchPanel {}
 
 impl SearchPanel {
+    const PLACEHOLDERS: [K; 3] = [
+        K::ReplaceInFiles,
+        K::IncludeGlobExample,
+        K::ExcludeGlobExample,
+    ];
+
     pub(super) fn new(
         input: Entity<InputState>,
         mode: ThemeMode,
@@ -424,15 +430,9 @@ impl SearchPanel {
         w: &mut Window,
         cx: &mut Cx,
     ) -> Self {
-        let make = |key: K, w: &mut Window, cx: &mut Cx| {
-            cx.new(|cx| InputState::new(w, cx).placeholder(tr.text(key).to_owned()))
-        };
-        let inputs = [
-            input,
-            make(K::ReplaceInFiles, w, cx),
-            make(K::FilesToInclude, w, cx),
-            make(K::FilesToExclude, w, cx),
-        ];
+        let [replace, include, exclude] = Self::PLACEHOLDERS
+            .map(|key| cx.new(|cx| InputState::new(w, cx).placeholder(tr.text(key).to_owned())));
+        let inputs = [input, replace, include, exclude];
         let subscriptions = inputs
             .iter()
             .enumerate()
@@ -492,11 +492,7 @@ impl SearchPanel {
     ) {
         self.mode = mode;
         self.tr = tr;
-        for (field, k) in
-            self.inputs[1..]
-                .iter()
-                .zip([K::ReplaceInFiles, K::FilesToInclude, K::FilesToExclude])
-        {
+        for (field, k) in self.inputs[1..].iter().zip(Self::PLACEHOLDERS) {
             field.update(cx, |s, cx| s.set_placeholder(self.text(k), w, cx));
         }
         cx.notify();

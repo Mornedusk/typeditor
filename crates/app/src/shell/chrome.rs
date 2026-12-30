@@ -11,7 +11,7 @@ pub(super) fn icon(id: &'static str, size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
-pub(super) fn breadcrumb_segments(path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn breadcrumb_segments(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.split(['/', '\\']).filter(|s| !s.is_empty())
 }
 
@@ -411,11 +411,52 @@ impl Workbench {
             .overflow_hidden()
             .child(icon("folder", 12., self.theme.icon_fg()).flex_shrink_0())
             .child(div().min_w_0().truncate().child(name(p.root())));
-        for part in breadcrumb_segments(&path.to_string_lossy()) {
-            trail = trail
-                .child(separator())
-                .child(div().min_w_0().truncate().child(part.to_owned()));
+        let relative = path.to_string_lossy();
+        let mut parts = breadcrumb_segments(&relative);
+        let filename = parts.next_back().unwrap_or_default();
+        if let Some(parent) = parts.next() {
+            trail = trail.child(separator());
+            if parts.next().is_some() {
+                let full_path = relative.to_string();
+                trail = trail.child(
+                    div()
+                        .id("breadcrumb-ancestors")
+                        .debug_selector(|| "breadcrumb-ancestors".into())
+                        .flex_shrink_0()
+                        .aria_label(full_path.clone())
+                        .tooltip(move |w, cx| Tooltip::new(full_path.clone()).build(w, cx))
+                        .child("…"),
+                );
+            } else {
+                trail = trail.child(div().min_w_0().truncate().child(parent.to_owned()));
+            }
         }
+        // Keep the extension outside the shrinking stem, even when a heading
+        // and the main-entry action compete for space in a narrow pane.
+        let (stem, extension) = filename
+            .rfind('.')
+            .filter(|&i| i > 0 && filename[i..].eq_ignore_ascii_case(".typ"))
+            .map_or((filename, ""), |i| filename.split_at(i));
+        trail = trail.child(separator()).child(
+            row()
+                .min_w_0()
+                .child(
+                    div()
+                        .debug_selector(|| "breadcrumb-stem".into())
+                        .min_w_0()
+                        .truncate()
+                        .text_ellipsis_middle()
+                        .child(stem.to_owned()),
+                )
+                .when(!extension.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "breadcrumb-extension".into())
+                            .flex_shrink_0()
+                            .child(extension.to_owned()),
+                    )
+                }),
+        );
         let offset = tab.view.read(cx).selection().head_utf8;
         // Even a published error can have an index with only a partial read set.
         let current = p.compiler.search_index(p.wanted).ok();
@@ -427,6 +468,7 @@ impl Workbench {
             trail = trail.child(separator()).child(
                 div()
                     .debug_selector(|| "breadcrumb-heading".into())
+                    .min_w_0()
                     .truncate()
                     .child(h.title.clone()),
             );

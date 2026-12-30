@@ -134,6 +134,13 @@ impl SurfaceTokens {
 }
 
 impl ThemeMode {
+    pub(crate) const fn text_muted(self) -> Rgb {
+        match self {
+            Self::Dark => 0xADB7C7,
+            Self::Light => 0x495460,
+        }
+    }
+
     pub const fn surfaces(self) -> SurfaceTokens {
         match self {
             Self::Dark => SurfaceTokens {
@@ -165,7 +172,7 @@ impl ThemeMode {
                 diff_deleted: 0x45302B,
                 inlay_bg: 0x393B40,
                 inlay_fg: 0xA2A5AA,
-                gutter_line_number: 0x7F8389,
+                gutter_line_number: self.text_muted(),
                 gutter_border: 0x26282C,
                 dark_paper_bg: 0x191A1C,
                 file_icon_folder: 0xCED0D6,
@@ -206,7 +213,7 @@ impl ThemeMode {
                 diff_deleted: 0xFFD5CC,
                 inlay_bg: 0xEDEDED,
                 inlay_fg: 0x696B71,
-                gutter_line_number: 0x737680,
+                gutter_line_number: self.text_muted(),
                 gutter_border: 0xEBECF0,
                 dark_paper_bg: 0x191A1C,
                 file_icon_folder: 0x6C707E,

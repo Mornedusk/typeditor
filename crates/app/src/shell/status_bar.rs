@@ -279,7 +279,6 @@ impl Workbench {
         let bar = row()
             .debug_selector(|| "status-bar".into())
             .h(px(METRICS.status_bar_height))
-            .pb(px(3.))
             .overflow_hidden()
             .flex_shrink_0()
             .px(px(GROUP_GAP))

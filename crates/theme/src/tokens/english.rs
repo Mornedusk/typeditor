@@ -63,6 +63,8 @@ impl TextKey {
             Self::PreserveCase => "Preserve Case",
             Self::FilesToInclude => "Files to Include",
             Self::FilesToExclude => "Files to Exclude",
+            Self::IncludeGlobExample => "e.g. *.typ, chapters/**",
+            Self::ExcludeGlobExample => "e.g. *.pdf, build/**",
             Self::UseIgnoreFiles => "Use Exclude Settings and Ignore Files (.gitignore)",
             Self::OnlyOpenEditors => "Search Only in Open Editors",
             Self::ToggleTreeList => "Toggle Tree/List View",

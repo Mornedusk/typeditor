@@ -179,21 +179,10 @@ impl Sidebar {
             .border_1()
             .border_color(transparent_black())
             .cursor_pointer()
-            .relative()
             .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
             .when(selected || current, |d| {
                 d.bg(rgb(palette.active_bg(ui.bg_sidebar)))
                     .when(focused, |d| d.border_color(rgb(palette.blue)))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(1.))
-                            .top(px((Self::height(tab) - 14.) / 2. - 1.))
-                            .w(px(2.))
-                            .h(px(14.))
-                            .rounded(px(1.))
-                            .bg(rgb(palette.blue)),
-                    )
             })
             .when(!selected && !current, |d| {
                 d.hover(move |s| s.bg(rgb(ui.bg_elevated)))

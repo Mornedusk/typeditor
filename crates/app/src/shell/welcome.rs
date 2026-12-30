@@ -10,6 +10,13 @@ const ACTIONS: [(K, &str); 4] = [
     (K::OpenFile, "document"),
     (K::WelcomeTemplates, "academic"),
 ];
+
+const HOME_TABS: [(K, &str); 3] = [
+    (K::WelcomeProjects, "folder-open"),
+    (K::WelcomeTemplates, "academic"),
+    (K::WelcomeCustomize, "appearance"),
+];
+
 impl Workbench {
     fn home_action(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         match key {
@@ -19,6 +26,46 @@ impl Workbench {
         }
         cx.notify()
     }
+
+    fn home_tab(&self, key: K, glyph: &'static str, cx: &mut Cx) -> Stateful<Div> {
+        let ui = self.ui();
+        let palette = self.theme.mode().surfaces();
+        let active = self.home.tab == key;
+        let label = self.t(key);
+        let ink = if active {
+            palette.blue
+        } else {
+            ui.text_secondary
+        };
+        self.panel_toggle(
+            ("home-tab", key as usize),
+            active,
+            ui.bg_sidebar,
+            cx,
+            move |s, w, cx| s.home_action(key, w, cx),
+        )
+        .debug_selector(move || format!("home-tab-{glyph}"))
+        .aria_label(label.clone())
+        .tab_index(0)
+        .w_full()
+        .justify_start()
+        .h(px(30.))
+        .rounded(px(ROW_RADIUS))
+        .px(px(10.))
+        .gap(px(8.))
+        .when(active, |d| {
+            d.text_color(rgb(ui.text_primary))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .focus_visible(move |d| d.border_2().border_color(rgb(palette.blue)).px(px(8.)))
+        .child(icon(glyph, 16., ink).flex_shrink_0())
+        .child(
+            div()
+                .debug_selector(move || format!("home-label-{glyph}"))
+                .child(label),
+        )
+    }
+
     pub(super) fn welcome(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let nav_width = if width <= 560. { 160. } else { 240. };
@@ -28,18 +75,20 @@ impl Workbench {
             K::LanguageEnUs
         };
         let nav = col()
+            .debug_selector(|| "welcome-nav".into())
             .w(px(nav_width))
             .flex_shrink_0()
             .h_full()
+            .px(px(10.))
             .pt(px(28.))
             .pb(px(14.))
             .border_r_1()
             .border_color(rgb(ui.border_strong))
-            .bg(rgb(ui.bg_elevated))
+            .bg(rgb(ui.bg_sidebar))
             .child(
                 row()
-                    .px(px(18.))
-                    .gap(px(6.))
+                    .px(px(4.))
+                    .gap(px(10.))
                     .mb(px(20.))
                     .child(assets::BrandMark(40.))
                     .child(
@@ -58,26 +107,15 @@ impl Workbench {
                             ),
                     ),
             )
-            .children(
-                [K::WelcomeProjects, K::WelcomeTemplates, K::WelcomeCustomize].map(|key| {
-                    self.action(
-                        ("home-tab", key as usize),
-                        self.t(key),
-                        key == self.home.tab,
-                        cx,
-                        move |s, w, cx| s.home_action(key, w, cx),
-                    )
-                    .h(px(34.))
-                    .rounded(px(TAB_RADIUS))
-                    .self_center()
-                    .px(px(12.))
-                }),
+            .child(
+                col()
+                    .gap(px(4.))
+                    .children(HOME_TABS.map(|(key, glyph)| self.home_tab(key, glyph, cx))),
             )
             .child(spacer())
             .child(
                 row()
-                    .px(px(4.))
-                    .gap_1()
+                    .gap(px(4.))
                     .flex_wrap()
                     .child(self.icon_button(
                         "home-settings",
@@ -400,5 +438,148 @@ impl Workbench {
                         )
                 })),
         )
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+mod tests {
+    use super::super::tests::Temp;
+    use super::*;
+    use std::prelude::v1::test;
+
+    fn welcome_window(
+        light: bool,
+        english: bool,
+    ) -> (TestAppContext, VisualTestContext, Entity<Workbench>) {
+        let mut settings = Settings::default();
+        settings.set_probe_state(false, true);
+        settings.reduce = true;
+        settings.light = light;
+        settings.english = english;
+        let bundle = settings.bundle();
+        let theme = settings.theme();
+        let mut app = TestAppContext::single();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            typeditor_theme::sync_gpui_theme!(cx, &theme, &bundle);
+        });
+        let mut shell = None;
+        let window = app.open_window(size(px(1200.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| Workbench::new(settings, bundle, w, cx));
+            shell = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let visual = VisualTestContext::from_window(*window, &app);
+        visual.run_until_parked();
+        (app, visual, shell.expect("welcome window"))
+    }
+
+    #[test]
+    fn welcome_rows_share_a_rail_and_move_the_selection_on_click() {
+        for (light, english) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (app, mut v, shell) = welcome_window(light, english);
+            let theme = v.update(|_, cx| shell.read(cx).theme);
+            let wash = theme.active_surface(theme.ui().bg_sidebar);
+            for (width, rail) in [(560., 160.), (1200., 240.), (1440., 240.)] {
+                v.simulate_resize(size(px(width), px(720.)));
+                v.run_until_parked();
+                let nav = v.debug_bounds("welcome-nav").expect("navigation rail");
+                assert_eq!(nav.size.width, px(rail));
+                let rows = [
+                    "home-tab-folder-open",
+                    "home-tab-academic",
+                    "home-tab-appearance",
+                ]
+                .map(|id| v.debug_bounds(id).expect(id));
+                let labels = [
+                    "home-label-folder-open",
+                    "home-label-academic",
+                    "home-label-appearance",
+                ]
+                .map(|id| v.debug_bounds(id).expect(id));
+                for (row, label) in rows.into_iter().zip(labels) {
+                    assert_eq!(row.left(), nav.left() + px(10.));
+                    assert!(row.size.width >= nav.size.width - px(32.));
+                    assert_eq!(row.size, size(rows[0].size.width, px(30.)));
+                    assert_eq!(label.left(), row.left() + px(10. + 16. + 8.));
+                    assert!(label.right() <= row.right() - px(10.));
+                }
+                for (active, target) in rows.iter().enumerate() {
+                    v.simulate_click(target.center(), Default::default());
+                    v.run_until_parked();
+                    v.update(|w, cx| {
+                        assert_eq!(shell.read(cx).home.tab, HOME_TABS[active].0);
+                        let quads = w.painted_quads();
+                        for (i, row) in rows.iter().enumerate() {
+                            let selected = quads.iter().any(|q| {
+                                q.bounds == row.scale(w.scale_factor())
+                                    && q.background == rgb(wash).into()
+                            });
+                            assert_eq!(selected, i == active);
+                        }
+                    });
+                }
+            }
+            app.quit();
+        }
+    }
+
+    #[test]
+    fn opening_a_folder_keeps_only_the_row_wash_and_keyboard_focus_border() {
+        let dir = Temp::new();
+        std::fs::create_dir(dir.0.join("chapter")).expect("create folder");
+        for light in [false, true] {
+            let (app, mut v, shell) = welcome_window(light, false);
+            let tree = explorer::Explorer::open(&dir.0, None).expect("read folder");
+            let sidebar = v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.browse(tree, w, cx);
+                    s.session.sidebar.clone()
+                })
+            });
+            v.run_until_parked();
+            for focused in [false, true] {
+                v.update(|w, cx| {
+                    if focused {
+                        w.focus(&sidebar.focus_handle(cx), cx);
+                    } else {
+                        w.blur(cx);
+                    }
+                    sidebar.update(cx, |side, cx| {
+                        side.update_model(cx, |model| {
+                            let id = model.row(0).expect("chapter").id;
+                            model.select(id);
+                        });
+                    });
+                });
+                v.run_until_parked();
+                let row = v.debug_bounds("tree-file-chapter").expect("file tree row");
+                v.update(|w, cx| {
+                    let theme = shell.read(cx).theme;
+                    let palette = theme.mode().surfaces();
+                    let wash = palette.active_bg(theme.ui().bg_sidebar);
+                    let scale = w.scale_factor();
+                    let bounds = row.scale(scale);
+                    let quads = w.painted_quads();
+                    // GPUI paints the fill before children and the border after them.
+                    assert!(
+                        quads
+                            .iter()
+                            .any(|q| { q.bounds == bounds && q.background == rgb(wash).into() })
+                    );
+                    let has_ring = quads.iter().any(|q| {
+                        q.bounds == bounds
+                            && q.border_color == rgb(palette.blue).into()
+                            && q.border_widths.left == px(1.).scale(scale)
+                    });
+                    assert_eq!(has_ring, focused);
+                    assert!(!quads.iter().any(|q| {
+                        bounds.contains(&q.bounds.center())
+                            && q.bounds.size == size(px(2.), px(14.)).scale(scale)
+                    }));
+                });
+            }
+            app.quit();
+        }
     }
 }

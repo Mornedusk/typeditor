@@ -341,6 +341,7 @@ impl Transaction {
         }
         let mut seen = HashSet::new();
         let mut transaction = Self::default();
+        let mut pending = Vec::new();
         for change in edit.changes {
             if !change.path.is_absolute() {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -349,8 +350,15 @@ impl Transaction {
             if !path.starts_with(&root) || !seen.insert(path.clone()) || !path.is_file() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            let apply =
-                |text: &str| apply_text_edits(text, &change.edits).map_err(io::Error::other);
+            let apply = |text: &str| {
+                if change
+                    .base_digest
+                    .is_some_and(|base| blake3::hash(text.as_bytes()).as_bytes() != &base)
+                {
+                    return Err(io::ErrorKind::ResourceBusy.into());
+                }
+                apply_text_edits(text, &change.edits).map_err(io::Error::other)
+            };
             if let Some((id, revision, rope)) = buffers.remove(&path) {
                 let before = rope.to_string();
                 let after = apply(&before)?;
@@ -390,15 +398,19 @@ impl Transaction {
                 if before == after {
                     continue;
                 }
-                transaction.files.push(DiskEdit {
-                    backup: StagedFile::write(&path, &before, permissions.clone())?,
-                    next: StagedFile::write(&path, &after, permissions)?,
-                    path,
-                    before,
-                    after,
-                    written: false,
-                });
+                pending.push((path, before, after, permissions));
             }
+        }
+        // No temporary files until every decoded snapshot and range has passed.
+        for (path, before, after, permissions) in pending {
+            transaction.files.push(DiskEdit {
+                backup: StagedFile::write(&path, &before, permissions.clone())?,
+                next: StagedFile::write(&path, &after, permissions)?,
+                path,
+                before,
+                after,
+                written: false,
+            });
         }
         Ok(transaction)
     }
@@ -407,7 +419,7 @@ impl Transaction {
             if item.path.canonicalize()? != item.path
                 || fs::read_to_string(&item.path)? != item.before
             {
-                return Err(io::Error::other("File changed"));
+                return Err(io::ErrorKind::ResourceBusy.into());
             }
             fs::rename(&item.next.0, &item.path)?;
             item.written = true;
@@ -416,6 +428,12 @@ impl Transaction {
     }
 }
 impl Workbench {
+    fn workspace_changed(&mut self, cx: &mut Cx) {
+        self.session.drawer.service.notice = Some(self.t(K::WorkspaceChanged));
+        self.overlay.notice = Some(K::WorkspaceChanged);
+        cx.notify();
+    }
+
     fn workspace_edit(
         &mut self,
         title: String,
@@ -459,6 +477,10 @@ impl Workbench {
             };
             let mut tx = match result {
                 Ok(tx) => tx,
+                Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                    s.workspace_changed(cx);
+                    return;
+                }
                 Err(e) => {
                     s.lsp_notice(format!("{title} · {} ({e})", s.t(K::SaveFailed)), cx);
                     return;
@@ -486,7 +508,7 @@ impl Workbench {
                 views.filter(|_| s.session.tabs.iter().map(|t| t.view.entity_id()).eq(ids))
             else {
                 retire(tx, cx);
-                s.notify_error(K::FileChanged, &title, cx);
+                s.workspace_changed(cx);
                 return;
             };
             // No event dispatch between validation and insertion. Ranges were
@@ -496,7 +518,7 @@ impl Workbench {
                     v.insert_text(Some(change.range.clone()), &change.replacement, w, cx)
                 }) {
                     retire(tx, cx);
-                    s.notify_error(K::FileChanged, &title, cx);
+                    s.workspace_changed(cx);
                     return;
                 }
             }
@@ -1415,9 +1437,8 @@ mod tests {
             Ok(())
         }
 
-        #[::core::prelude::v1::test]
-        fn real_tinymist_reports_ready_and_reaps_process() -> gpui::Result<()> {
-            let Some(binary) = std::env::var_os("TYPEDITOR_TINYMIST_PATH")
+        fn sidecar() -> Option<PathBuf> {
+            std::env::var_os("TYPEDITOR_TINYMIST_PATH")
                 .map(PathBuf::from)
                 .or_else(|| {
                     std::env::var_os("CARGO_TARGET_DIR")
@@ -1434,7 +1455,53 @@ mod tests {
                         .join(format!("tinymist{}", std::env::consts::EXE_SUFFIX));
                     bundled.is_file().then_some(bundled)
                 })
-            else {
+        }
+
+        #[::core::prelude::v1::test]
+        fn live_rename_rejects_disk_change_after_decode() -> gpui::Result<()> {
+            let Some(binary) = sidecar() else {
+                return Ok(());
+            };
+            let _guard = WORKFLOW.lock();
+            let root = Temp::new();
+            let main = root.0.join("main.typ");
+            let lib = root.0.join("utils.typ");
+            let source = "#import \"utils.typ\": calc\n#calc(1, 2)\n";
+            let original = "#let calc(left, right) = left + right\n";
+            fs::write(&main, source)?;
+            fs::write(&lib, original)?;
+            let client = LspClient::start(
+                &root.0,
+                LspConfig {
+                    override_path: Some(binary.canonicalize()?),
+                    ..Default::default()
+                },
+            );
+            client.open_document(&main, source)?;
+            client.set_main_file(Some(main.clone()))?;
+            let batch = client
+                .rename(&main, source.find("#calc").unwrap() + 2, "sum")
+                .recv_timeout(Duration::from_secs(15))?;
+            client.shutdown();
+            assert_eq!(batch.changes.len(), 2);
+            assert!(batch.changes.iter().all(|file| file.base_digest.is_some()));
+            let newer = original.replace("calc", "safe");
+            fs::write(&lib, &newer)?;
+            let project = root.open();
+            let open = HashMap::from([(
+                main.clone(),
+                (project.vfs.main(), FileRev(0), Rope::from(source)),
+            )]);
+            let result = Transaction::stage(&root.0, open, batch).and_then(Transaction::publish);
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::ResourceBusy));
+            assert_eq!(fs::read_to_string(lib)?, newer);
+            assert_eq!(fs::read_to_string(main)?, source);
+            Ok(())
+        }
+
+        #[::core::prelude::v1::test]
+        fn real_tinymist_reports_ready_and_reaps_process() -> gpui::Result<()> {
+            let Some(binary) = sidecar() else {
                 return Ok(());
             };
             let _guard = WORKFLOW.lock();

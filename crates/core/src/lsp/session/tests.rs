@@ -51,8 +51,7 @@ impl Peer {
         let msg = self.next();
         assert_eq!(msg["method"], "initialize");
         assert_eq!(
-            msg["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]
-                ["insertReplaceSupport"],
+            msg["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["insertReplaceSupport"],
             true
         );
         let opts = &msg["params"]["initializationOptions"];

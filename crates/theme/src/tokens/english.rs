@@ -218,6 +218,7 @@ impl TextKey {
             Self::CreateMain => "Create main.typ",
             Self::MissingEntry => "Main file missing",
             Self::ReselectEntry => "Choose Another Main File",
+            Self::WorkspaceChanged => "Workspace files changed; edit cancelled",
             Self::FileChanged => "The file changed on disk.",
             Self::ReloadDisk => "Reload from Disk",
             Self::OpenFailed => "Could not open file",

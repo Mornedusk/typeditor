@@ -7982,6 +7982,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-channel",
+ "blake3",
  "crossbeam-channel",
  "gpui",
  "gpui-base",

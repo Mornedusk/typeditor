@@ -293,6 +293,7 @@ catalog! {
     CreateMain => "创建 main.typ",
     MissingEntry => "主入口文件不存在",
     ReselectEntry => "重新选择主入口",
+    WorkspaceChanged => "工作区文件已变更，已取消跨文件修改",
     FileChanged => "文件已在外部更改",
     ReloadDisk => "重新加载磁盘版本",
     OpenFailed => "打开失败",

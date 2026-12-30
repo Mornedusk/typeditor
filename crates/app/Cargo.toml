@@ -55,6 +55,7 @@ parking_lot.workspace = true
 crossbeam-channel.workspace = true
 async-channel.workspace = true
 arc-swap.workspace = true
+blake3.workspace = true
 rfd = { workspace = true, optional = true }
 
 [dev-dependencies]

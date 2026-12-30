@@ -1,0 +1,331 @@
+//! Editor language service regression tests.
+
+mod live;
+use super::*;
+use crate::view::tests::{hints_at, mounted};
+use gpui::VisualTestContext;
+use lookup::Choices;
+use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
+
+fn item(index: usize) -> LspCompletionItem {
+    LspCompletionItem {
+        kind: Some(3),
+        label: format!("text{index}"),
+        detail: Some("content".into()),
+        documentation_markdown: Some(format!("**Details** for `text{index}`.")),
+        filter_text: None,
+        sort_text: None,
+        insert_text: "text(${1:中文})$0".into(),
+        is_snippet: true,
+        text_edit: None,
+        additional_text_edits: Vec::new(),
+        commit_characters: vec!["(".into(), ".".into()],
+    }
+}
+
+fn signature() -> LspSignatureHelp {
+    let s = LspSignatureInfo {
+        label: "text(font: str, size: length)".into(),
+        documentation_markdown: None,
+        parameters: vec!["font: str".into(), "size: length".into()],
+        active_parameter: None,
+    };
+    LspSignatureHelp {
+        signatures: vec![s.clone(), s],
+        active_signature: Some(1),
+        active_parameter: Some(1),
+    }
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+}
+
+#[test]
+fn collision_example_and_fallbacks() {
+    let safe = rect(8., 8., 1264., 784.);
+    let caret = rect(944., 734., 1., 22.);
+    let list = layout::place(safe, caret, size(px(320.), px(270.)), px(910.)).expect("lookup");
+    assert_eq!(list, rect(910., 460., 320., 270.));
+    let preview = layout::dock(safe, list).expect("left dock");
+    assert_eq!(preview, rect(569., 460., 340., 270.));
+    let strip = param_info::strip_bounds(
+        safe,
+        caret,
+        Some(list.union(&preview)),
+        px(944.),
+        size(px(300.), px(26.)),
+    )
+    .expect("strip");
+    assert_eq!(strip.bottom(), list.top() - px(4.));
+    assert!(layout::dock(rect(8., 8., 400., 300.), rect(20., 40., 280., 230.)).is_none());
+    assert!(
+        param_info::strip_bounds(
+            rect(8., 8., 270., 60.),
+            rect(9., 10., 1., 24.),
+            Some(rect(8., 38., 220., 28.)),
+            px(9.),
+            size(px(240.), px(26.))
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn tab_stops_edits_and_unicode_matching() {
+    assert_eq!(
+        edits::snippet("π($2,${1:文字},$0)"),
+        ("π(,文字,)".into(), 4..10)
+    );
+    assert_eq!(edits::snippet("a$0b$1"), ("ab".into(), 2..2));
+    assert_eq!(edits::snippet(r"\$1$0"), ("$1".into(), 2..2));
+    assert_eq!(lookup::matches("Te文xt", "tw"), Vec::<Range<usize>>::new());
+    assert_eq!(lookup::matches("Te文xt", "T文x"), [0..1, 2..5, 5..6]);
+    assert_eq!(lookup::matches("e\u{301}日", "e\u{301}日"), [0..3, 3..6]);
+    let help = signature();
+    assert_eq!(param_info::active_range(&help.signatures[0], None), None);
+    assert_eq!(
+        param_info::active_range(&help.signatures[0], Some(1)),
+        Some(16..28)
+    );
+    let mut candidate = item(0);
+    let source = Rope::from("中#te");
+    candidate.text_edit = Some(LspTextEdit {
+        range_utf8: 4..6,
+        new_text: "替换".into(),
+    });
+    candidate.is_snippet = false;
+    candidate.additional_text_edits.push(LspTextEdit {
+        range_utf8: 1..1,
+        new_text: "invalid".into(),
+    });
+    assert!(edits::insertion(&source, &candidate, 0..0, None).is_none());
+    candidate.additional_text_edits[0].range_utf8 = 5..5;
+    assert!(edits::insertion(&source, &candidate, 0..0, None).is_none());
+    candidate.additional_text_edits[0].range_utf8 = 0..0;
+    assert_eq!(
+        edits::insertion(&source, &candidate, 0..0, None)
+            .expect("valid")
+            .text,
+        "invalid中#替换"
+    );
+}
+
+#[test]
+fn commit_character_respects_snippet_and_one_undo_including_import() {
+    let (app, mut visual, editor) = mounted("#te");
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.focus(w, cx);
+            v.select(3, 3, false, w, cx);
+            let mut candidate = item(0);
+            candidate.additional_text_edits.push(LspTextEdit {
+                range_utf8: 0..0,
+                new_text: "#import \"a.typ\": text\n".into(),
+            });
+            let menu = Menu::new(Choices::Lookup(vec![candidate]), 1, "te".into(), w, v, cx);
+            v.ide.popup.show(Card::Completion(menu), cx);
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    visual.simulate_input("(");
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert_eq!(v.snapshot(), "#import \"a.typ\": text\n#text(中文)");
+        assert_eq!(v.snapshot().slice(v.selected_range()), "中文");
+    });
+    visual.update(|w, cx| editor.update(cx, |v, cx| v.history_step(true, w, cx)));
+    app.read(|cx| assert_eq!(editor.read(cx).snapshot(), "#te"));
+}
+
+#[test]
+fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let src = "\n\n\n#te";
+        let (mut app, mut visual, editor) = mounted(src);
+        let mut events = app.events::<LspEditorEvent, _>(&editor);
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_theme(&Theme::new(mode), cx);
+                v.set_reduce_motion(true);
+                v.focus(w, cx);
+                v.select(src.len(), src.len(), false, w, cx);
+                hints_at(v, &[3], &[4], cx);
+            })
+        });
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                let menu = Menu::new(
+                    Choices::Lookup((0..12).map(item).collect()),
+                    4,
+                    "te".into(),
+                    w,
+                    v,
+                    cx,
+                );
+                v.ide.popup.show(Card::Completion(menu), cx);
+                v.ide.signature = Some(signature());
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("ctrl-q pagedown down");
+        app.read(|cx| {
+            let v = editor.read(cx);
+            let Some(Card::Completion(m)) = v.ide.current() else {
+                panic!("no lookup")
+            };
+            assert_eq!(m.selected, 11);
+            assert!(m.documentation == lookup::Documentation::Docked);
+            assert_eq!(m.rows, 10);
+            assert_eq!(v.analysis.hints.len(), 2);
+        });
+        #[cfg(debug_assertions)]
+        {
+            let lookup = visual.debug_bounds("editor-ide-popup").expect("lookup");
+            let preview = visual.debug_bounds("lsp-quickdoc").expect("preview");
+            let list = visual.debug_bounds("lsp-list").expect("list");
+            let strip = visual
+                .debug_bounds("lsp-signature")
+                .expect("parameter info");
+            assert_eq!(lookup.size.height, px(270.));
+            assert!(preview.left() >= list.right());
+            assert!(!strip.intersects(&lookup));
+            assert_eq!(strip.size.height, px(26.));
+        }
+        visual.simulate_keystrokes("escape up pageup enter");
+        app.read(|cx| assert_eq!(editor.read(cx).snapshot(), "\n\n\n#text(中文)"));
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                v.history_step(true, w, cx);
+                v.ide.popup.show(
+                    Card::Documentation(
+                        4,
+                        Document::markdown(
+                            Some("let text(size: 12pt)".into()),
+                            "**Hello**\n\n".repeat(40),
+                        ),
+                    ),
+                    cx,
+                );
+                v.ide.hover = Some(4);
+                v.leave_hover(cx);
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        #[cfg(debug_assertions)]
+        {
+            let hover = visual.debug_bounds("editor-ide-popup").expect("hover");
+            assert!(hover.size.width <= px(480.) && hover.size.height <= px(340.));
+            visual.simulate_mouse_move(hover.center(), None, Default::default());
+            visual.executor().advance_clock(Duration::from_millis(170));
+            visual.run_until_parked();
+            app.read(|cx| assert!(editor.read(cx).ide.popup.open));
+        }
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                v.ide.dismiss();
+                v.open_rename(4..6, w, cx);
+            })
+        });
+        visual.run_until_parked();
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            visual
+                .debug_bounds("lsp-rename")
+                .expect("rename")
+                .size
+                .height,
+            px(28.)
+        );
+        visual.simulate_input("renamed");
+        visual.simulate_keystrokes("escape");
+        app.read(|cx| {
+            let v = editor.read(cx);
+            assert!(!v.ide.renaming());
+            assert_eq!(v.snapshot(), src);
+        });
+        let edit = LspWorkspaceEdit {
+            changes: vec![LspFileTextEdit {
+                path: "test.typ".into(),
+                version: Some(1),
+                edits: vec![LspTextEdit {
+                    range_utf8: 4..6,
+                    new_text: "text".into(),
+                }],
+            }],
+        };
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                let action = LspCodeAction {
+                    title: "Fix".into(),
+                    kind: Some("quickfix".into()),
+                    is_preferred: true,
+                    edit: Some(edit.clone()),
+                };
+                v.show_actions(vec![action], w, cx);
+            })
+        });
+        visual.run_until_parked();
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                visual
+                    .debug_bounds("editor-ide-popup")
+                    .expect("actions")
+                    .size
+                    .height,
+                px(34.)
+            );
+            assert!(visual.debug_bounds("lsp-lightbulb").is_some());
+        }
+        visual.simulate_keystrokes("enter");
+        assert_eq!(
+            events.try_recv().expect("ApplyWorkspaceEdit"),
+            LspEditorEvent::ApplyWorkspaceEdit {
+                title: "Fix".into(),
+                edit
+            }
+        );
+        app.read(|cx| assert_eq!(editor.read(cx).snapshot(), src));
+    }
+}
+
+#[test]
+fn motion_dismissal_drops_input_immediately_and_stops_scheduling() {
+    let (mut app, mut visual, editor) = mounted("example");
+    let frame = |visual: &mut VisualTestContext, ms| {
+        visual.executor().advance_clock(Duration::from_millis(ms));
+        let n = visual.update(|w, cx| w.simulate_next_frame(cx));
+        visual.run_until_parked();
+        n
+    };
+    for open in [true, false] {
+        editor.update(&mut app, |v, cx| {
+            if open {
+                v.ide
+                    .popup
+                    .show(Card::Documentation(0, Document::plain("text".into())), cx);
+            } else {
+                v.ide.dismiss();
+            }
+            assert_eq!(v.ide.current().is_some(), open);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(frame(&mut visual, 16) > 0);
+        app.read(|cx| {
+            let p = &editor.read(cx).ide.popup;
+            assert!(p.card.is_some() && p.anchor.is_some());
+            assert!(p.track.value() > 0. && p.track.value() < 1.);
+        });
+        for _ in 0..if open { 4 } else { 3 } {
+            assert!(frame(&mut visual, 25) > 0);
+        }
+        app.read(|cx| assert_eq!(editor.read(cx).ide.popup.card.is_some(), open));
+        assert_eq!(frame(&mut visual, 0), 0);
+    }
+}

@@ -2,7 +2,7 @@
 //! worker. The same index supplies gutter summaries, including collapsed rows.
 use super::*;
 use std::{collections::BTreeSet, path::Path};
-use typeditor_core::contracts::{CompileOutcome, DiagnosticItem, Severity};
+use typeditor_core::contracts::{DiagnosticItem, Severity};
 
 #[derive(Clone, Default)]
 pub(super) struct Index {
@@ -219,26 +219,17 @@ impl EditorView {
     }
 
     /// Accept diagnostics only for the current wanted build and exact file
-    /// revision. Automatic completion retries once the matching lease arrives.
+    /// revision.
     pub fn publish(
         &mut self,
         publication: &BuildPublication,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if publication.id != self.build {
             return false;
         }
-        let available = publication.outcome == CompileOutcome::Success
-            && publication
-                .last_success
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.id == self.build);
         self.set_preview_snapshot(publication.last_success.clone(), cx);
-        if !available {
-            self.ide.publication(false);
-            cx.notify();
-        }
         if !publication
             .source_map
             .get(&self.id)
@@ -262,9 +253,6 @@ impl EditorView {
             });
         })
         .detach();
-        if available && let Some(explicit) = self.ide.publication(true) {
-            self.schedule_completion(explicit, window, cx);
-        }
         true
     }
 }

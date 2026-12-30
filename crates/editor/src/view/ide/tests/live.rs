@@ -1,0 +1,191 @@
+use super::*;
+use std::{fs, thread};
+
+struct Workspace {
+    client: LspClient,
+    root: PathBuf,
+}
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.client.shutdown();
+        let start = Instant::now();
+        while self.client.status() != LspStatus::Stopped && start.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        for name in ["main.typ", "utils.typ"] {
+            let _ = fs::remove_file(self.root.join(name));
+        }
+        let _ = fs::remove_dir(&self.root);
+    }
+}
+
+fn wait(visual: &mut VisualTestContext, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    loop {
+        visual.executor().advance_clock(Duration::from_millis(20));
+        visual.run_until_parked();
+        if ready() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "no editor reply");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn live_tinymist_editor_requests_and_events() {
+    let binary = std::env::var_os("TYPEDITOR_TINYMIST_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("D:/projects/typeditor/target/sidecar/tinymist.exe"));
+    if !binary.is_file() {
+        eprintln!(
+            "Live editor test skipped, no sidecar at {}",
+            binary.display()
+        );
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("typeditor-lsp-ui-{}", std::process::id()));
+    fs::create_dir(&root).expect("isolated workspace");
+    let workspace = Workspace {
+        client: LspClient::start(
+            &root,
+            LspConfig {
+                override_path: Some(binary),
+                ..Default::default()
+            },
+        ),
+        root,
+    };
+    let client = &workspace.client;
+    let path = workspace.root.join("main.typ");
+    let utils = workspace.root.join("utils.typ");
+    let lib =
+        "/// Adds two numbers.\n#let calc(left, right) = left + right\n#let another = calc(2, 3)\n";
+    let source = "#import \"utils.typ\": calc\n#let amount = 42\n你好🙂 #calc(1, 2)\n#text()\n";
+    fs::write(&path, source).expect("main.typ");
+    fs::write(&utils, lib).expect("utils.typ");
+    client.open_document(&utils, lib).expect("open utils");
+    client.open_document(&path, source).expect("open main");
+    client.set_main_file(Some(path.clone())).expect("main");
+    let (mut app, mut visual, editor) = mounted(source);
+    let mut events = app.events::<LspEditorEvent, _>(&editor);
+    let at = source.find("#calc").expect("call") + 2;
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_reduce_motion(true);
+            v.focus(w, cx);
+            v.select(at, at, false, w, cx);
+            v.set_lsp_client(Some(client.clone()), Some(path.clone()), cx);
+        })
+    });
+    wait(&mut visual, || {
+        !matches!(client.status(), LspStatus::Starting)
+    });
+    assert_eq!(
+        client.status(),
+        LspStatus::Ready {
+            version: "0.15.14".into()
+        }
+    );
+    wait(&mut visual, || {
+        app.read(|cx| !editor.read(cx).analysis.hints.is_empty())
+    });
+    app.read(|cx| {
+        let hints = &editor.read(cx).analysis.hints;
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.kind == LspInlayKind::Parameter && h.label == "left:"),
+            "{hints:?}"
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.kind == LspInlayKind::Type && h.label == ": int"),
+            "{hints:?}"
+        );
+    });
+    let settled = || app.read(|cx| editor.read(cx).ide.task.is_none());
+    visual.simulate_keystrokes("f12");
+    wait(&mut visual, settled);
+    let location = events.try_recv().expect("navigation");
+    assert!(
+        matches!(&location,LspEditorEvent::NavigateLocation(loc) if loc.path==utils && &lib[loc.range_utf8.clone()]=="calc"),
+        "{location:?}"
+    );
+    let point = app.read(|cx| {
+        editor
+            .read(cx)
+            .projection
+            .bounds(at)
+            .expect("call site")
+            .center()
+    });
+    visual.simulate_click(
+        point,
+        gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+    wait(&mut visual, settled);
+    assert!(
+        matches!(events.try_recv(), Ok(LspEditorEvent::NavigateLocation(loc)) if loc.path==utils)
+    );
+    visual.simulate_keystrokes("shift-f12");
+    wait(&mut visual, settled);
+    let refs = events.try_recv().expect("references");
+    assert!(
+        matches!(&refs,LspEditorEvent::ReferencesReady{symbol,locations} if symbol=="calc" && locations.iter().any(|l|l.path==utils)),
+        "{refs:?}"
+    );
+    visual.simulate_keystrokes("ctrl-q");
+    wait(&mut visual, settled);
+    app.read(|cx| {
+        assert!(matches!(
+            editor.read(cx).ide.current(),
+            Some(Card::Documentation(..))
+        ))
+    });
+    visual.simulate_keystrokes("escape f2");
+    wait(&mut visual, settled);
+    app.read(|cx| assert!(editor.read(cx).ide.renaming()));
+    visual.simulate_input("sum");
+    visual.simulate_keystrokes("enter");
+    wait(&mut visual, settled);
+    let renamed = events.try_recv().expect("rename edit");
+    assert!(
+        matches!(&renamed,LspEditorEvent::ApplyWorkspaceEdit{edit,..} if edit.changes.len()==2 && edit.changes.iter().all(|f|f.edits.iter().all(|e|e.new_text=="sum"))),
+        "{renamed:?}"
+    );
+    visual.simulate_keystrokes("alt-enter");
+    wait(&mut visual, settled);
+    app.read(|cx| {
+        assert!(
+            matches!(editor.read(cx).ide.current(),Some(Card::Completion(m)) if m.actions())
+                || matches!(events.try_recv(), Ok(LspEditorEvent::LspNotice(_)))
+        )
+    });
+    let cursor = |visual: &mut VisualTestContext, offset| {
+        visual.update(|w, cx| editor.update(cx, |v, cx| v.select(offset, offset, false, w, cx)))
+    };
+    cursor(&mut visual, source.find("#text(").expect("text") + 6);
+    visual.simulate_keystrokes("ctrl-shift-space");
+    wait(&mut visual, || {
+        app.read(|cx| editor.read(cx).ide.signature_task.is_none())
+    });
+    app.read(|cx| assert!(editor.read(cx).ide.signature.is_some()));
+    cursor(&mut visual, source.find("#text(").expect("text") + 3);
+    visual.simulate_keystrokes("ctrl-space");
+    wait(&mut visual, settled);
+    app.read(|cx| {
+        assert!(
+            matches!(editor.read(cx).ide.current(),Some(Card::Completion(menu)) if !menu.actions())
+        )
+    });
+    visual.simulate_keystrokes("escape f12 escape");
+    visual.run_until_parked();
+    assert!(events.try_recv().is_err());
+    app.read(|cx| assert_eq!(editor.read(cx).snapshot(), source));
+}

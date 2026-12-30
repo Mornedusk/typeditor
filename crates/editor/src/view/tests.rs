@@ -311,6 +311,31 @@ pub(super) fn mounted(
     visual.run_until_parked();
     (app, visual, view.unwrap())
 }
+/// Fixed protocol fixtures isolate rendering from server availability.
+pub(super) fn hints_at(
+    v: &mut EditorView,
+    types: &[usize],
+    parameters: &[usize],
+    cx: &mut Context<EditorView>,
+) {
+    use typeditor_core::lsp::LspInlayKind::*;
+    v.analysis.hints = types
+        .iter()
+        .map(|&at| inlay::Hint {
+            at,
+            label: ": int".into(),
+            kind: Type,
+        })
+        .chain(parameters.iter().map(|&at| inlay::Hint {
+            at,
+            label: "red:".into(),
+            kind: Parameter,
+        }))
+        .collect();
+    v.analysis.hints.sort_by_key(|h| h.at);
+    cx.notify();
+}
+
 #[test]
 fn edit_preserves_decorations_before_the_next_parser_result() {
     let source = "#let n = 42\nbody\n= Figures\n#image(\"a.png\")\n#rgb(1,2,3)\n";
@@ -334,6 +359,7 @@ fn edit_preserves_decorations_before_the_next_parser_result() {
                 &[item(at - 1), item(anchor)],
             ));
             let spans = view.spans.clone();
+            hints_at(view, &[6], &[anchor + 4], cx);
             let hints = view.analysis.hints.clone();
             let images = view.analysis.images.clone();
             let folds = view.folds.clone();
@@ -393,14 +419,16 @@ fn edit_preserves_decorations_before_the_next_parser_result() {
 #[test]
 fn inlays_occupy_pixels_only_and_toggle_without_editing() {
     let text = "#let n = 42\n#rgb(1,2,3)";
-    let (app, mut visual, editor) = mounted(text);
+    let (mut app, mut visual, editor) = mounted(text);
+    editor.update(&mut app, |v, cx| hints_at(v, &[6], &[17, 19, 21], cx));
+    visual.run_until_parked();
     visual.update(|w, cx| {
         editor.update(cx, |view, cx| {
             let projection = &view.projection;
             let positions: Vec<_> = projection
                 .rows()
                 .flat_map(|(row, y)| row.pieces.iter().map(move |piece| (piece, y)))
-                .filter(|(p, _)| matches!(p.ink, projection::Ink::Hint(_)))
+                .filter(|(p, _)| matches!(p.ink, projection::Ink::Hint(..)))
                 .collect();
             assert_eq!(positions.len(), 4);
             for (p, y) in positions {
@@ -439,6 +467,7 @@ fn ime_projects_hints_but_suspends_review_until_unmarked() {
     let text = "#rgb(1,2,3)\nbody";
     let (mut app, mut visual, editor) = mounted(text);
     editor.update(&mut app, |v, cx| {
+        hints_at(v, &[], &[5, 7, 9], cx);
         v.set_inline_diff(vec![proposal(1, 12..16, "proposal")], cx)
     });
     visual.run_until_parked();
@@ -455,7 +484,7 @@ fn ime_projects_hints_but_suspends_review_until_unmarked() {
                 .projection
                 .rows()
                 .flat_map(|(r, _)| &r.pieces)
-                .filter(|p| matches!(p.ink, projection::Ink::Hint(_)))
+                .filter(|p| matches!(p.ink, projection::Ink::Hint(..)))
                 .map(|p| p.source.start)
                 .collect::<Vec<_>>();
             assert_eq!(hints, if expected { [5, 7, 9] } else { [8, 10, 12] });

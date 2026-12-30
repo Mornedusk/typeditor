@@ -1,5 +1,8 @@
 use super::*;
-use crate::view::{SyntaxRole, tests::mounted};
+use crate::view::{
+    SyntaxRole,
+    tests::{hints_at, mounted},
+};
 use std::time::Duration;
 
 fn document() -> String {
@@ -25,7 +28,7 @@ fn hints(view: &EditorView) -> Vec<usize> {
     view.projection
         .rows()
         .flat_map(|(r, _)| &r.pieces)
-        .filter(|p| matches!(p.ink, Ink::Hint(_)) && p.width > 0.)
+        .filter(|p| matches!(p.ink, Ink::Hint(..)) && p.width > 0.)
         .map(|p| p.source.start)
         .collect()
 }
@@ -47,6 +50,13 @@ fn chinese_composition_projects_each_frame_and_restores_on_cancel() {
     let (app, mut visual, editor) = mounted(&src);
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
+            let rgb = src.find("12,").unwrap();
+            hints_at(
+                v,
+                &[src.find("n =").unwrap() + 1, src.find("s =").unwrap() + 1],
+                &[rgb, rgb + 4, rgb + 8],
+                cx,
+            );
             v.set_soft_wrap(true, w, cx);
             v.select(at, at + 3, false, w, cx);
             v.projection.reveal(at, true);
@@ -141,6 +151,13 @@ fn rapid_typing_keeps_ink_and_hints_before_and_after_superseded_parses() {
     let (app, mut visual, editor) = mounted(&src);
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
+            let rgb = src.find("12,").unwrap();
+            hints_at(
+                v,
+                &[src.find("n =").unwrap() + 1, src.find("s =").unwrap() + 1],
+                &[rgb, rgb + 4, rgb + 8],
+                cx,
+            );
             v.set_soft_wrap(true, w, cx);
             let at = src.find("甲文乙").unwrap();
             v.select(at, at, false, w, cx);
@@ -201,6 +218,7 @@ fn committed_analysis_can_finish_or_start_during_composition() {
         visual.update(|w, cx| {
             editor.update(cx, |v, cx| {
                 assert!(v.replace(at..at, "#rgb(1,2,3)", None, w, cx));
+                hints_at(v, &[6], &[at + 5, at + 7, at + 9], cx);
                 if in_flight {
                     v.analyze(0..v.committed.len(), cx);
                 }
@@ -233,7 +251,19 @@ fn malformed_expressions_keep_shifted_hints_until_repaired() {
         ("#{rgb(1, 2, 3)}\n#let n = 1\n#rgb(1,2,3)", "}"),
     ] {
         let at = source.find(delimiter).unwrap();
-        let (app, mut visual, editor) = mounted(source);
+        let (mut app, mut visual, editor) = mounted(source);
+        let n = source.find("n =").unwrap() + 1;
+        let args = source.find("rgb(").unwrap() + 4;
+        let step = if source.contains("1, 2") { 3 } else { 2 };
+        editor.update(&mut app, |v, cx| {
+            hints_at(
+                v,
+                &[n, source.find(" =").unwrap()],
+                &[args, args + step, args + step * 2],
+                cx,
+            )
+        });
+        visual.run_until_parked();
         let before = app.read(|cx| hints(editor.read(cx)));
         assert!(before.len() >= 5);
         for repair in [false, true] {

@@ -2,6 +2,7 @@
 //! the VFS boundary once as an EditTxn, including an IME commit.
 use std::ops::Range;
 use typeditor_core::contracts::{AppIntent, EditTxn, FileId, FileRev};
+use typeditor_core::lsp::{LspLocation, LspWorkspaceEdit};
 use typeditor_theme::contracts::SyntaxRole;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,4 +33,36 @@ pub enum EditorEvent {
     Committed(EditTxn),
     SelectionChanged(EditorSelection),
     Intent(AppIntent),
+}
+
+/// Workbench-owned operations. The editor never writes other documents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspEditorEvent {
+    NavigateLocation(LspLocation),
+    ReferencesReady {
+        symbol: String,
+        locations: Vec<LspLocation>,
+    },
+    ApplyWorkspaceEdit {
+        title: String,
+        edit: LspWorkspaceEdit,
+    },
+    LspNotice(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlayHintsConfig {
+    pub enabled: bool,
+    pub parameter_names: bool,
+    pub type_hints: bool,
+}
+
+impl Default for InlayHintsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            parameter_names: true,
+            type_hints: true,
+        }
+    }
 }

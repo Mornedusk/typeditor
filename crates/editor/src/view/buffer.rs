@@ -404,14 +404,13 @@ impl EditorView {
         self.committed = next;
         self.schedule_find(cx);
         cx.emit(EditorEvent::Committed(tx));
-        self.ide.lease = Default::default();
         self.pulse = None;
         self.goal_x = None;
         self.select_source(a, h, !self.format.applying, window.as_deref_mut(), cx);
         if let Some(window) = window {
             window.notify_text_input_changed(&self.focus);
             if !undo && !self.format.applying {
-                self.schedule_completion(false, window, cx);
+                self.typed(window, cx);
             }
         } else {
             self.pending_input = true;

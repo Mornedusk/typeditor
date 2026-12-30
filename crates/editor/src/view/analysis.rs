@@ -90,13 +90,10 @@ pub(super) struct State {
     pub atoms: AtomStore,
     labels: Arc<parking_lot::Mutex<semantic::SemanticLabelTable>>,
     pub hints: Vec<inlay::Hint>,
+    pub incomplete: Vec<Range<usize>>,
     pub images: Vec<(Range<usize>, String)>,
 }
 impl State {
-    pub fn invalidate_hints(&mut self) {
-        self.parsed = None;
-        self.hints.clear();
-    }
     pub fn cancel(&self) {
         if let Some(active) = &self.active {
             active.store(true, Ordering::Release);
@@ -112,6 +109,7 @@ impl State {
     }
     pub fn edit(&mut self, edit: &buffer::EditShift, cx: &mut App) {
         self.refresh();
+        self.incomplete.retain_mut(|r| edit.range(r));
         self.hints.retain_mut(|hint| edit.hint(&mut hint.at));
         self.images.retain_mut(|(source, _)| edit.range(source));
         if edit.gaps.is_empty() {
@@ -129,7 +127,6 @@ impl State {
         self.refresh();
         let labels = std::mem::take(&mut self.labels);
         cx.background_spawn(async move { drop(labels) }).detach();
-        self.invalidate_hints();
         self.images.clear();
         retire_images(&self.atoms.0, [], None, cx);
         self.uploads.clear();
@@ -190,29 +187,10 @@ fn exposed(range: Range<usize>, folds: &[Range<usize>]) -> Vec<Range<usize>> {
 /// Typst may absorb otherwise intact siblings into an unclosed call,
 /// string or block. Use shifted ink only inside those damaged expressions.
 /// Fresh siblings, newly exposed bytes and new error markers still publish.
-fn preserve_incomplete(
-    result: &mut syntax::Analysis,
-    previous: &[SyntaxSpan],
-    hints: &mut Vec<inlay::Hint>,
-    old_hints: &[inlay::Hint],
-) {
+fn preserve_incomplete(result: &mut syntax::Analysis, previous: &[SyntaxSpan]) {
     if result.incomplete.is_empty() {
         return;
     }
-    let mut retained = Vec::new();
-    for part in &result.incomplete {
-        let i = old_hints.partition_point(|h| h.at < part.start);
-        for hint in old_hints[i..].iter().take_while(|h| h.at < part.end) {
-            let j = hints.partition_point(|h| h.at < hint.at);
-            if hints.get(j).is_none_or(|h| h.at != hint.at) {
-                retained.push(hint.clone());
-            }
-        }
-    }
-    hints.extend(retained);
-    hints.sort_by_key(|h| h.at);
-    hints.truncate(inlay::MAX_HINTS);
-
     let mut ink = Vec::with_capacity(result.spans.len());
     let mut old = previous;
     let mut parts = result.incomplete.as_slice();
@@ -505,6 +483,8 @@ impl EditorView {
             Some(p) => p.source_window(src.len(), visible),
             None => visible,
         };
+        self.request_hints(visible.clone(), cx);
+        let src = &self.committed;
         let first = src.offset_to_point(visible.start.min(src.len())).row;
         let last = src.offset_to_point(visible.end.min(src.len())).row;
         let range = analysis_range(src, &visible, first..last + 1);
@@ -552,7 +532,6 @@ impl EditorView {
         let text = self.snapshot();
         let dirty = std::mem::take(&mut self.dirty);
         let changed = self.clusters.pending.clone();
-        let hint_config = self.hint_config;
         let config = self.analysis.config;
         let mut verified = Vec::new();
         if need_visual {
@@ -569,16 +548,6 @@ impl EditorView {
                     range.start,
                 ))
             });
-            let mut hints = vec![];
-            if hint_config.enabled {
-                for r in &a.request.visible {
-                    let (root, base) = parser.window(r.clone());
-                    parser
-                        .signatures
-                        .extract(&root, base, r, hint_config, &mut hints);
-                }
-                hints.sort_by_key(|h| h.at);
-            }
             let mini = mini.map(|mut request| {
                 if let Some(lines) = &a.reparsed {
                     request.invalidate(lines);
@@ -596,10 +565,10 @@ impl EditorView {
                 }
                 jobs
             });
-            (parser, a, f, visual, mini, hints, clusters)
+            (parser, a, f, visual, mini, clusters)
         });
         cx.spawn(async move |view, cx| {
-            let (parser, mut result, folds, visual, mini, mut hints, clusters) = work.await;
+            let (parser, mut result, folds, visual, mini, clusters) = work.await;
             let _ = view.update(cx, move |this, cx| {
                 if this.document_epoch != epoch {
                     cx.background_spawn(async move { drop(parser) }).detach();
@@ -620,15 +589,8 @@ impl EditorView {
                         this.folds = folds
                     }
                     if this.analysis.desired.as_ref() == Some(&range) {
-                        preserve_incomplete(
-                            &mut result,
-                            &this.spans,
-                            &mut hints,
-                            &this.analysis.hints,
-                        );
-                        if this.hint_config == hint_config {
-                            this.analysis.hints = hints;
-                        }
+                        preserve_incomplete(&mut result, &this.spans);
+                        this.analysis.incomplete = result.incomplete;
                         this.spans = result.spans;
                         if let Some(pre) = &mut this.preedit {
                             pre.project_spans(this.committed.len(), &this.spans);

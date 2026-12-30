@@ -43,7 +43,7 @@ impl PartialEq for Replacement {
         self.source == other.source
             && match (&self.visual, &other.visual) {
                 (Fold, Fold) | (Cluster, Cluster) => true,
-                (Atom(Hint(a)), Atom(Hint(b))) => a == b,
+                (Atom(Hint(a, k)), Atom(Hint(b, l))) => a == b && k == l,
                 (Atom(Math(a)), Atom(Math(b))) => Arc::ptr_eq(a, b),
                 (Atom(RefOrCitation { label: a, .. }), Atom(RefOrCitation { label: b, .. }))
                 | (Atom(Footnote { label: a, .. }), Atom(Footnote { label: b, .. })) => a == b,
@@ -118,7 +118,7 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
         }
         result.push(Replacement {
             source: at..at,
-            visual: ReplacementKind::Atom(AtomVisual::Hint(hint.label.clone())),
+            visual: ReplacementKind::Atom(AtomVisual::Hint(hint.label.clone(), hint.kind)),
         });
     }
     if result.len() > count {
@@ -152,7 +152,7 @@ pub(super) enum Ink {
     Text(Box<ShapedLine>, shape::Carets),
     Math(Arc<VectorMathDisplayList>),
     Badge { line: Box<ShapedLine>, lift: f32 },
-    Hint(Box<ShapedLine>),
+    Hint(Box<ShapedLine>, bool),
     Tab,
 }
 
@@ -171,7 +171,7 @@ impl Piece {
             Ink::Math(list) => list.hit(dx, y),
             // Both halves belong to the same hover target. Returning its
             // exclusive end would open the adjoining atom instead.
-            Ink::Badge { .. } | Ink::Hint(_) => 0,
+            Ink::Badge { .. } | Ink::Hint(..) => 0,
             Ink::Tab => {
                 if dx < self.width * 0.5 {
                     0

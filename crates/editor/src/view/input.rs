@@ -81,6 +81,9 @@ impl EntityInputHandler for EditorView {
         if range.is_none() && s.is_empty() && self.composing {
             self.cancel_preedit(w, cx);
         } else if let Some(r) = self.replacement(range) {
+            if !self.composing && r == self.selected_range() && self.commit_character(s, w, cx) {
+                return;
+            }
             // Only native typing at the current selection can pair. Preedit
             // commits and replacements elsewhere must stay byte-for-byte exact.
             if self.auto_pair
@@ -329,6 +332,13 @@ impl EditorView {
         }
         self.goal_x = None;
         let h = h.min(self.committed.len());
+        if (e.modifiers.secondary(cx) || e.modifiers.control)
+            && self.projection.viewport.contains(&e.position)
+        {
+            self.definition_at(h, w, cx);
+            cx.stop_propagation();
+            return;
+        }
         let row = self.committed.offset_to_point(h).row;
         let gutter = self.projection.viewport.left() - e.position.x;
         if gutter > px(0.)
@@ -379,8 +389,7 @@ impl EditorView {
         }
         let mods = e.keystroke.modifiers;
         let cmd = mods.secondary(cx);
-        if key == "f8" || key == "space" && cmd || self.ide.intercepts(key) {
-            self.key(key, w, cx);
+        if self.ide_key(key, mods, w, cx) {
             return;
         }
         let h = self.selection.head_utf8;

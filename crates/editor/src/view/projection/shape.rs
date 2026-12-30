@@ -531,20 +531,23 @@ impl Builder<'_> {
             self.cluster(range);
             return;
         }
-        if let ReplacementKind::Atom(AtomVisual::Hint(label)) = &item.visual {
+        if let ReplacementKind::Atom(AtomVisual::Hint(label, kind)) = &item.visual {
             let mut run = self.shape.window.text_style().to_run(label.len());
+            let parameter = *kind == typeditor_core::lsp::LspInlayKind::Parameter;
+            if parameter {
+                run.font.weight = gpui::FontWeight::MEDIUM;
+            }
             run.color = rgb(self.shape.inlay_fg).into();
             let line = self.shape.window.text_system().shape_line(
                 label.clone(),
-                px((self.shape.size - 1.).max(10.)),
+                px((self.shape.size - 1.5).max(10.5)),
                 &[run],
                 None,
             );
-            let width = f32::from(line.width) + 12.;
+            let width = f32::from(line.width) + 10.;
             self.fit(width);
-            let a = f32::from(line.ascent) + 1.;
-            let d = f32::from(line.descent) + 1.;
-            self.push(range, Ink::Hint(Box::new(line)), width, a, d);
+            // Source glyphs own row height and baseline even with a tall fallback font.
+            self.push(range, Ink::Hint(Box::new(line), parameter), width, 0., 0.);
         } else if let ReplacementKind::Atom(AtomVisual::Math(list)) = &item.visual {
             display = list.display;
             if display {

@@ -2,7 +2,8 @@
 //! construct with `cx.new(|cx| EditorView::new(doc, &theme, window, cx))`.
 //! Prepare [EditorDocument::from_rope] or [EditorDocument::from_source] on the
 //! loader worker. Transfer both handles to the same entity on external reload.
-//! Install [EditorView::set_ide] and subscribe to [EditorEvent]. Forward each
+//! Install [EditorView::set_lsp_client] after opening the LSP document.
+//! Subscribe to [EditorEvent] and [LspEditorEvent]. Forward each
 //! Committed delta in order, then call [EditorView::set_build] with the new
 //! wanted generation, before compilation. Pass publications to
 //! [EditorView::publish] even on failure. Subscribe to [CursorSettled] for
@@ -60,6 +61,7 @@ use typeditor_theme::contracts::{
 };
 use typst_syntax::Source;
 
+pub use crate::LspEditorEvent;
 pub use diff::InlineDiffHunk;
 pub use find::{FindMatches, FindQuery, FindStatus, ReplaceOptions};
 pub use format::{FormatStatus, SaveReady};
@@ -236,7 +238,7 @@ impl ConcealmentAtom {
 #[derive(Clone)]
 enum AtomVisual {
     Math(Arc<vector::VectorMathDisplayList>),
-    Hint(SharedString),
+    Hint(SharedString, typeditor_core::lsp::LspInlayKind),
     RefOrCitation {
         label: SharedString,
         hover: SharedString,
@@ -284,7 +286,7 @@ pub struct EditorView {
     dirty: text::Unchanged,
     analysis: analysis::State,
     review: diff::Review,
-    hint_config: InlayHintsConfig,
+    hint_config: crate::InlayHintsConfig,
     ide: ide::Queries,
     follow: Option<Task<()>>,
     cursor_serial: u64,
@@ -309,6 +311,7 @@ pub struct SelectionAnchor {
     pub text_bounds: gpui::Bounds<gpui::Pixels>,
 }
 
+impl EventEmitter<LspEditorEvent> for EditorView {}
 impl EventEmitter<EditorEvent> for EditorView {}
 impl EventEmitter<JumpToPreview> for EditorView {}
 impl EventEmitter<CursorSettled> for EditorView {}
@@ -351,7 +354,9 @@ impl EditorView {
                 this.dragging = false;
                 this.chrome.dismiss();
                 this.cancel_preedit(window, cx);
-                this.ide.dismiss();
+                if !this.ide.renaming() {
+                    this.ide.dismiss();
+                }
                 this.follow = None;
                 cx.notify();
             }),
@@ -445,6 +450,9 @@ impl EditorView {
         };
         self.document_epoch = self.document_epoch.wrapping_add(1);
         self.format.abort(self.id, cx);
+        if self.path != doc.path {
+            self.ide.binding = None;
+        }
         self.id = doc.id;
         self.path = doc.path;
         self.rev = doc.rev;
@@ -475,7 +483,9 @@ impl EditorView {
         self.chrome.reset_document(cx);
         self.find = Default::default();
         self.ide.dismiss();
-        self.ide.lease = Default::default();
+        self.ide.reset_document();
+        self.analysis.hints = Vec::new();
+        self.analysis.incomplete = Vec::new();
         self.clear_diagnostics();
         self.set_preview_snapshot(None, cx);
         self.analysis.reset(cx);
@@ -549,7 +559,14 @@ impl EditorView {
         }
     }
     pub fn set_ide(&mut self, service: Option<Arc<dyn IdeService>>, cx: &mut Context<Self>) {
-        self.ide.dismiss();
+        self.set_ide_service(service, cx);
+    }
+    /// Compiler-backed preview jumps remain independent of language service requests.
+    pub fn set_ide_service(
+        &mut self,
+        service: Option<Arc<dyn IdeService>>,
+        cx: &mut Context<Self>,
+    ) {
         self.ide.service = service;
         cx.notify();
     }
@@ -559,6 +576,8 @@ impl EditorView {
     pub fn set_build(&mut self, build: BuildId, cx: &mut Context<Self>) {
         if self.build != build {
             if self.build.project_epoch != build.project_epoch {
+                self.ide.dismiss();
+                self.ide.reset_document();
                 self.analysis.reset(cx);
                 self.clear_diagnostics();
             } else {
@@ -568,7 +587,6 @@ impl EditorView {
                 self.diagnostics_serial += 1;
             }
             self.build = build;
-            self.ide.new_build();
             cx.notify();
         }
     }

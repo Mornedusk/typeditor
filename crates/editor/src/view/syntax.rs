@@ -29,7 +29,6 @@ pub(super) struct Parser {
     source: Option<Source>,
     rev: Option<FileRev>,
     starts: Vec<usize>,
-    pub signatures: inlay::Index,
     regions: Vec<Region>,
 }
 
@@ -59,7 +58,6 @@ impl Parser {
         let changed = self.rev != Some(request.rev) || self.source.is_none();
         if self.rev.is_none() || self.source.is_none() {
             self.starts.clear();
-            self.signatures = Default::default();
             self.regions.clear();
             // A tab can receive commands while hidden, before its first
             // request for visible styles arrives.
@@ -75,7 +73,6 @@ impl Parser {
             self.starts.push(0);
             let mut offset = 0;
             for node in source.root().children() {
-                self.signatures.record(node, offset);
                 collect_regions(node, offset, &mut self.regions);
                 offset += node.len();
                 self.starts.push(offset);
@@ -150,13 +147,10 @@ impl Parser {
         let end = self.starts[last];
         let nodes = source.root().children().as_slice();
         let tail_len = self.starts.len() - 1 - last;
-        self.signatures
-            .rebase(start..end, |b| text.len() - (old_len - b));
         let mut offset = start;
         let mut regions = Vec::new();
         let mut bounds = Vec::new();
         for node in &nodes[first..nodes.len() - tail_len] {
-            self.signatures.record(node, offset);
             collect_regions(node, offset, &mut regions);
             offset += node.len();
             bounds.push(offset);
@@ -397,4 +391,17 @@ fn role(n: &LinkedNode<'_>, inherited: SyntaxRole) -> SyntaxRole {
         Some(Tag::Punctuation | Tag::Operator | Tag::Escape | Tag::ListMarker) => R::Punctuation,
         _ => inherited,
     }
+}
+
+pub(super) fn signature_spans(label: &str) -> Vec<SyntaxSpan> {
+    let mut spans = Vec::new();
+    let root = typst_syntax::parse_code(label);
+    collect(
+        &LinkedNode::new(&root),
+        0,
+        &(0..label.len()),
+        SyntaxRole::Text,
+        &mut spans,
+    );
+    spans
 }

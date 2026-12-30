@@ -68,6 +68,7 @@ impl Element for EditorElement {
             let mut projection = std::mem::take(&mut view.projection);
             let visible = projection.layout(view, bounds, self.font.clone(), window);
             view.projection = projection;
+            view.check_popup_anchor(window, cx);
             view.update_rail(bounds);
             view.analyze(visible, cx);
         });
@@ -429,7 +430,9 @@ impl EditorView {
                 window,
                 cx,
             );
-            if let Some(item) = diagnostic(row) {
+            if let Some(item) = diagnostic(row)
+                && !(active && self.bulb_visible(window))
+            {
                 let dot = Bounds::new(
                     point(bounds.left() + px(4.), top + px(row.height * 0.5 - 3.5)),
                     size(px(7.), px(7.)),
@@ -521,11 +524,22 @@ impl EditorView {
                         Ink::Math(list) => {
                             list.paint(point(left, baseline), window, &mut self.analysis.uploads)
                         }
-                        Ink::Badge { line, .. } | Ink::Hint(line) => {
-                            let y = match &piece.ink {
-                                Ink::Badge { lift, .. } => baseline - px(*lift),
-                                _ => baseline,
-                            };
+                        Ink::Hint(line, parameter) => {
+                            let x = left + px(if *parameter { 0. } else { 2. });
+                            let height = (line.ascent + line.descent + px(2.))
+                                .max(px(16.))
+                                .min(px(row.height));
+                            let top = (baseline - line.ascent - px(1.))
+                                .clamp(top, top + (px(row.height) - height));
+                            let area =
+                                Bounds::new(point(x, top), size(px(piece.width - 2.), height));
+                            window.paint_quad(
+                                fill(area, rgb(surfaces.inlay_bg)).corner_radii(px(ROW_RADIUS)),
+                            );
+                            paint_text(line, x + px(4.), baseline, window, cx);
+                        }
+                        Ink::Badge { line, lift, .. } => {
+                            let y = baseline - px(*lift);
                             let area = Bounds::new(
                                 point(left, y - line.ascent - px(1.)),
                                 size(px(piece.width), line.ascent + line.descent + px(2.)),
@@ -708,7 +722,7 @@ impl Render for EditorView {
                     this.leave_hover(cx)
                 }
             }))
-            .children(self.popup(window, cx))
+            .children(self.popups(window, cx))
             .when_some(notice, |d, key| {
                 d.child(
                     div()

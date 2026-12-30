@@ -3,6 +3,7 @@ use super::*;
 use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
+use typeditor_theme::contracts::IconRole;
 
 #[derive(Default)]
 pub(super) struct History {
@@ -57,65 +58,150 @@ pub(super) enum MenuCommand {
 }
 use MenuCommand::{Assistant, Back, Forward, Run};
 
-const GROUPS: &[(L, &[MenuCommand])] = &[
+type Sections = &'static [&'static [MenuCommand]];
+const GROUPS: &[(L, Sections)] = &[
     (
         L::MenuFile,
         &[
-            Run(K::OpenFolder),
-            Run(K::OpenFile),
-            Run(K::NewFile),
-            Run(K::Save),
-            Run(K::SaveAs),
-            Run(K::Export),
-            Run(K::Settings),
+            &[Run(K::OpenFolder), Run(K::OpenFile), Run(K::NewFile)],
+            &[Run(K::Save), Run(K::SaveAs)],
+            &[Run(K::Export)],
+            &[Run(K::Settings)],
         ],
     ),
     (
         L::MenuEdit,
         &[
-            Run(K::FormatDocument),
-            Run(K::InsertSymbol),
-            Run(K::SidebarPackages),
+            &[Run(K::FormatDocument)],
+            &[Run(K::InsertSymbol), Run(K::SidebarPackages)],
         ],
     ),
     (
         L::MenuView,
         &[
-            Run(K::ToggleSidebar),
-            Run(K::ToggleDrawer),
-            Run(K::TogglePreview),
-            Assistant,
-            Run(K::LayoutSplit),
-            Run(K::LayoutWrite),
-            Run(K::LayoutReview),
-            Run(K::SwitchTheme),
+            &[
+                Run(K::ToggleSidebar),
+                Run(K::ToggleDrawer),
+                Run(K::TogglePreview),
+                Assistant,
+            ],
+            &[
+                Run(K::LayoutSplit),
+                Run(K::LayoutWrite),
+                Run(K::LayoutReview),
+            ],
+            &[Run(K::SwitchTheme)],
         ],
     ),
     (
         L::MenuGo,
         &[
-            Back,
-            Forward,
-            Run(K::QuickOpen),
-            Run(K::GoToLine),
-            Run(K::JumpToPage),
-            Run(K::JumpToPreview),
-            Run(K::SidebarOutline),
+            &[Back, Forward],
+            &[Run(K::QuickOpen), Run(K::GoToLine)],
+            &[
+                Run(K::JumpToPage),
+                Run(K::JumpToPreview),
+                Run(K::SidebarOutline),
+            ],
         ],
     ),
     (
         L::MenuBuild,
         &[
-            Run(K::Compile),
-            Run(K::StopCompile),
-            Run(K::SwitchMainEntry),
-            Run(K::DrawerProblems),
-            Run(K::DrawerBuildLog),
-            Run(K::Export),
+            &[Run(K::Compile), Run(K::StopCompile)],
+            &[Run(K::SwitchMainEntry)],
+            &[Run(K::DrawerProblems), Run(K::DrawerBuildLog)],
+            &[Run(K::Export)],
         ],
     ),
-    (L::MenuHelp, &[Run(K::Shortcuts), Run(K::CommandPalette)]),
+    (L::MenuHelp, &[&[Run(K::Shortcuts), Run(K::CommandPalette)]]),
 ];
+
+fn commands(sections: Sections) -> impl Iterator<Item = (bool, MenuCommand)> {
+    sections
+        .iter()
+        .filter(|group| !group.is_empty())
+        .enumerate()
+        .flat_map(|(g, group)| {
+            group
+                .iter()
+                .enumerate()
+                .map(move |(i, &op)| (g > 0 && i == 0, op))
+        })
+}
+
+pub(super) fn bottom_indicator(blue: u32) -> Div {
+    div()
+        .absolute()
+        .bottom(px(1.))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(div().w(px(14.)).h(px(2.)).rounded(px(1.)).bg(rgb(blue)))
+}
+
+impl MenuCommand {
+    fn glyph(self) -> &'static str {
+        match self {
+            Back => "back",
+            Forward => "forward",
+            Assistant => "assistant",
+            Run(k) => match k {
+                K::OpenFolder => "folder-open",
+                K::OpenFile => "document",
+                K::NewFile => "new-file",
+                K::Save => "save",
+                K::SaveAs => "save-as",
+                K::Export => "export",
+                K::Settings => "settings",
+                K::FormatDocument => "format",
+                K::InsertSymbol => "symbols",
+                K::SidebarPackages => "packages",
+                K::TogglePreview => "preview-panel",
+                K::ToggleSidebar => "left-panel",
+                K::ToggleDrawer => "bottom-panel",
+                K::LayoutSplit => "layout-split",
+                K::LayoutWrite => "layout-write",
+                K::LayoutReview => "layout-review",
+                K::SwitchTheme => "theme",
+                K::QuickOpen => "search",
+                K::GoToLine => "line-number",
+                K::JumpToPage => "page-number",
+                K::JumpToPreview => "locate-current",
+                K::SidebarOutline => "outline",
+                K::Compile => "play",
+                K::StopCompile => "stop",
+                K::SwitchMainEntry => "file-typst-main",
+                K::DrawerProblems => "problems",
+                K::DrawerBuildLog => "build-log",
+                K::Shortcuts => "keybindings",
+                _ => "command",
+            },
+        }
+    }
+    pub(super) fn role(self) -> IconRole {
+        match self {
+            Assistant => IconRole::Violet,
+            Run(K::Export) => IconRole::Azure,
+            Run(K::Compile) => IconRole::Emerald,
+            Run(K::StopCompile) => IconRole::Crimson,
+            Run(K::SidebarPackages | K::OpenFolder) => IconRole::Sand,
+            Run(K::SwitchMainEntry) => IconRole::Teal,
+            _ => IconRole::Neutral,
+        }
+    }
+    pub(super) fn radio(self) -> bool {
+        matches!(self, Run(K::LayoutSplit | K::LayoutWrite | K::LayoutReview))
+    }
+    pub(super) fn shortcut(self) -> Option<String> {
+        let Run(k) = self else { return None };
+        dialogs::SHORTCUTS
+            .iter()
+            .find(|(key, _)| *key == k)
+            .map(|(_, keys)| dialogs::keys(keys))
+    }
+}
 impl Workbench {
     fn menu_label(&self, command: MenuCommand) -> String {
         let label = match command {
@@ -142,11 +228,14 @@ impl Workbench {
             let app = Menu::new(self.t(K::AppName))
                 .items([MenuItem::action(self.t(K::Settings), Run(K::Settings))]);
             let groups = GROUPS.iter().map(|(label, items)| {
-                Menu::new(self.settings.label(*label)).items(
-                    items
-                        .iter()
-                        .map(|&command| MenuItem::action(self.menu_label(command), command)),
-                )
+                Menu::new(self.settings.label(*label)).items(commands(items).flat_map(
+                    |(divider, op)| {
+                        divider
+                            .then(MenuItem::separator)
+                            .into_iter()
+                            .chain([MenuItem::action(self.menu_label(op), op)])
+                    },
+                ))
             });
             cx.set_menus(std::iter::once(app).chain(groups))
         }
@@ -200,14 +289,15 @@ impl Workbench {
             Run(k) => self.command(k, w, cx),
         }
     }
-    fn menu_button(&self, label: L, items: &'static [MenuCommand], cx: &mut Cx) -> Stateful<Div> {
+    fn menu_button(&self, label: L, items: Sections, cx: &mut Cx) -> Stateful<Div> {
         self.action(
             ("title-menu", label as usize),
             self.settings.label(label),
             false,
             cx,
             move |s, w, cx| {
-                let rows = items.iter().map(|&op| s.command_row(op, s.menu_label(op)));
+                let rows = commands(items)
+                    .map(|(divider, op)| s.command_row(op, s.menu_label(op), cx).divider(divider));
                 s.open_menu(
                     ContextMenu::new(
                         point(w.mouse_position().x, px(METRICS.title_bar_height)),
@@ -219,39 +309,39 @@ impl Workbench {
             },
         )
         .h(px(26.))
-        .px(px(5.))
+        .px(px(6.))
         .text_size(px(13.))
         .debug_selector(move || format!("title-menu-{}", label as usize))
     }
-    fn command_row(&self, op: MenuCommand, label: String) -> MenuRow {
-        let glyph = match op {
-            Back => Some("back"),
-            Forward => Some("forward"),
-            Run(K::OpenFolder) => Some("folder-open"),
-            Run(K::OpenFile) => Some("document"),
-            Run(K::NewFile) => Some("new-file"),
-            Run(K::Settings) => Some("settings"),
-            Run(K::Export) => Some("export"),
-            Run(K::Compile) => Some("play"),
-            Run(K::StopCompile) => Some("stop"),
-            Run(K::DrawerProblems) => Some("problems"),
-            Run(K::DrawerBuildLog) => Some("build-log"),
-            Run(K::TogglePreview) => Some("preview-panel"),
-            Run(K::ToggleSidebar) => Some("left-panel"),
-            Run(K::ToggleDrawer) => Some("bottom-panel"),
-            Assistant => Some("assistant"),
-            _ => None,
-        };
-        MenuRow::new(label, glyph, Command::Title(op)).enabled(self.available(op))
+    fn checked(&self, op: MenuCommand, cx: &App) -> bool {
+        match op {
+            Assistant => self.assistant.open,
+            Run(K::ToggleSidebar) => {
+                self.layout.preset == LayoutPreset::Split
+                    && self.session.sidebar.read(cx).model().placement().visible
+            }
+            Run(K::ToggleDrawer) => self.drawer_visible(),
+            Run(K::TogglePreview) => self.preview_shown(),
+            Run(K::LayoutSplit) => self.layout.preset == LayoutPreset::Split,
+            Run(K::LayoutWrite) => self.layout.preset == LayoutPreset::Write,
+            Run(K::LayoutReview) => self.layout.preset == LayoutPreset::Review,
+            Run(k @ (K::DrawerProblems | K::DrawerBuildLog)) => self.drawer_tab_active(k),
+            _ => false,
+        }
+    }
+    fn command_row(&self, op: MenuCommand, label: String, cx: &App) -> MenuRow {
+        MenuRow::new(label, Some(op.glyph()), Command::Title(op))
+            .enabled(self.available(op))
+            .checked(self.checked(op, cx))
     }
     fn more_menus(&mut self, file_visible: bool, w: &mut Window, cx: &mut Cx) {
         let mut rows = Vec::new();
         for &(label, items) in GROUPS.iter().skip(usize::from(file_visible)) {
-            for (i, &op) in items.iter().enumerate() {
+            for (i, (divider, op)) in commands(items).enumerate() {
                 let text = format!("{}  /  {}", self.settings.label(label), self.menu_label(op));
                 rows.push(
-                    self.command_row(op, text)
-                        .divider(i == 0 && !rows.is_empty()),
+                    self.command_row(op, text, cx)
+                        .divider(divider || (i == 0 && !rows.is_empty())),
                 );
             }
         }
@@ -300,7 +390,7 @@ impl Workbench {
                             |s, w, cx| s.more_menus(true, w, cx),
                         )
                         .h(px(26.))
-                        .px(px(5.))
+                        .px(px(6.))
                         .text_size(px(13.)),
                     );
             } else {
@@ -352,17 +442,14 @@ impl Workbench {
         cx.notify()
     }
     fn build_button(&self, compact: bool, cx: &mut Cx) -> Stateful<Div> {
-        let ui = self.ui();
-        let (key, glyph, color, shortcut) = if self.compiling() {
-            (K::StopCompile, "stop", ui.diagnostic_error, "Shift+F5")
+        let key = if self.compiling() {
+            K::StopCompile
         } else {
-            (
-                K::Compile,
-                "play",
-                ui.diagnostic_success,
-                "F5 / Ctrl+Shift+B / Ctrl+Enter",
-            )
+            K::Compile
         };
+        let op = Run(key);
+        let glyph = op.glyph();
+        let color = self.theme.mode().surfaces().icon(op.role());
         let duration = self
             .session
             .project
@@ -373,7 +460,7 @@ impl Workbench {
             "{} · {} · {}",
             self.settings.mode_label(),
             duration,
-            dialogs::keys(shortcut)
+            op.shortcut().unwrap_or_default()
         );
         let label = self.t(key);
         self.action("build-action", "", false, cx, move |s, w, cx| {
@@ -405,9 +492,9 @@ impl Workbench {
                 )
             })
             .chain([
-                self.command_row(Run(K::OpenFolder), self.t(K::OpenFolder))
+                self.command_row(Run(K::OpenFolder), self.t(K::OpenFolder), cx)
                     .divider(true),
-                self.command_row(Run(K::OpenFile), self.t(K::OpenFile)),
+                self.command_row(Run(K::OpenFile), self.t(K::OpenFile), cx),
             ]);
         self.open_menu(
             ContextMenu::new(point(w.mouse_position().x, px(40.)), items),
@@ -427,7 +514,7 @@ impl Workbench {
             bar = bar.child(
                 self.action("switch-project", "", false, cx, Self::switch_project)
                     .debug_selector(|| "switch-project".into())
-                    .ml(px(6.))
+                    .ml(px(10.))
                     .h(px(26.))
                     .max_w(px(144.))
                     .gap(px(4.))
@@ -452,36 +539,34 @@ impl Workbench {
                     .mx(px(6.))
                     .bg(rgb(ui.border_strong)),
             );
-        let side = self.session.sidebar.read(cx).model().placement();
-        for (op, glyph, active) in [
-            (
-                Run(K::ToggleSidebar),
-                "left-panel",
-                self.layout.preset == LayoutPreset::Split && side.visible,
-            ),
-            (Run(K::ToggleDrawer), "bottom-panel", self.drawer_visible()),
-            (Run(K::TogglePreview), "preview-panel", self.preview_shown()),
-            (Assistant, "assistant", self.assistant.open),
+        let palette = self.theme.mode().surfaces();
+        for op in [
+            Run(K::ToggleSidebar),
+            Run(K::ToggleDrawer),
+            Run(K::TogglePreview),
+            Assistant,
         ] {
+            let glyph = op.glyph();
+            let active = self.checked(op, cx);
             let tip = self.menu_label(op);
             let enabled = self.available(op);
             let active = enabled && active;
             bar = bar.child(
-                self.action(glyph, "", active, cx, move |s, w, cx| {
+                self.panel_toggle(glyph, active, ui.bg_window, cx, move |s, w, cx| {
                     s.menu_command(&op, w, cx)
                 })
                 .aria_label(tip.clone())
-                .aria_toggled(active.into())
                 .size(px(26.))
                 .px_0()
                 .when(!enabled, |d| d.opacity(0.45).cursor_default())
+                .when(active, |d| d.child(bottom_indicator(palette.blue)))
                 .child(icon(
                     glyph,
                     16.,
-                    if active {
-                        ui.text_primary
+                    if active && op != Assistant {
+                        palette.blue
                     } else {
-                        ui.text_secondary
+                        palette.icon(op.role())
                     },
                 ))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
@@ -503,7 +588,90 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{History, TabId};
+    use super::{GROUPS, History, TabId, commands};
+    #[test]
+    fn menu_sections_and_icons_match_native_and_compact_order() {
+        for ((_, groups), (len, starts)) in GROUPS.iter().zip([
+            (7, &[3, 5, 6][..]),
+            (3, &[1]),
+            (8, &[4, 7]),
+            (7, &[2, 4]),
+            (6, &[2, 3, 5]),
+            (2, &[]),
+        ]) {
+            let rows = commands(groups).collect::<Vec<_>>();
+            assert_eq!(rows.len(), len);
+            assert_eq!(
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(i, (divider, _))| divider.then_some(i))
+                    .collect::<Vec<_>>(),
+                starts
+            );
+            assert!(rows.iter().all(|(_, op)| !op.glyph().is_empty()));
+        }
+    }
+    #[cfg(all(feature = "desktop", debug_assertions))]
+    #[test]
+    fn view_menu_measures_its_rows_and_keeps_checks_and_icons_separate() {
+        use super::super::{
+            surface,
+            tests::{WORKFLOW, project_window},
+        };
+        use gpui::px;
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Hi");
+        let (label, groups) = GROUPS[2];
+        let expected = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let expected = commands(groups)
+                    .map(|(_, op)| {
+                        let keys = op
+                            .shortcut()
+                            .map_or(px(0.), |text| px(16.) + surface::advance(w, &text, 12.));
+                        surface::advance(w, &s.menu_label(op), 13.) + keys + px(24. + 24. + 22.)
+                    })
+                    .fold(px(176.), gpui::Pixels::max);
+                let rows = commands(groups)
+                    .map(|(divider, op)| s.command_row(op, s.menu_label(op), cx).divider(divider));
+                s.open_menu(
+                    super::ContextMenu::new(gpui::point(px(50.), px(50.)), rows),
+                    w,
+                    cx,
+                );
+                expected
+            })
+        });
+        v.run_until_parked();
+        let menu = v.debug_bounds("workbench-menu").unwrap();
+        assert!(
+            (menu.size.width - expected).abs() <= px(1.),
+            "menu {:?} expected {expected:?}",
+            label as usize
+        );
+        for selector in [
+            "menu-icon-0",
+            "menu-icon-1",
+            "menu-icon-2",
+            "menu-icon-3",
+            "menu-icon-4",
+            "menu-icon-5",
+            "menu-icon-6",
+            "menu-icon-7",
+            "menu-checked-4",
+        ] {
+            assert!(v.debug_bounds(selector).is_some(), "{selector}");
+        }
+        assert!(
+            v.debug_bounds("menu-checked-5").is_none()
+                && v.debug_bounds("menu-checked-6").is_none()
+        );
+        assert!(v.debug_bounds("menu-divider-0").is_none());
+        for selector in ["menu-divider-4", "menu-divider-7"] {
+            assert_eq!(v.debug_bounds(selector).unwrap().size.height, px(1.));
+        }
+        app.quit();
+    }
     #[test]
     fn closing_a_background_tab_does_not_change_the_active_history_position() {
         let mut h = History::default();

@@ -193,16 +193,37 @@ impl Workbench {
                 "{key}-{}",
                 choice.map_or_else(|| "submit".to_string(), |i| i.to_string())
             );
-            self.action(
-                SharedString::from(selector.clone()),
-                label,
-                active,
-                cx,
-                move |s, w, cx| s.answer_request((g, i, &id), choice, w, cx),
-            )
-            .text_size(px(12.))
-            .debug_selector(move || selector.clone())
-            .tab_index(0)
+            let run = move |s: &mut Workbench, w: &mut Window, cx: &mut Cx| {
+                s.answer_request((g, i, &id), choice, w, cx)
+            };
+            let id = SharedString::from(selector.clone());
+            let action = match (&r.content, choice) {
+                (Content::Approval(a), Some(index)) => {
+                    let option = &a.options[index];
+                    let glyph = if option.allow {
+                        match a.kind {
+                            ApprovalKind::Command => "play",
+                            ApprovalKind::FileChange => "diff",
+                            ApprovalKind::Permission => "check",
+                        }
+                    } else if matches!(
+                        option.id.as_str(),
+                        "decline" | "deny" | "cancel" | "reject_once" | "reject_always"
+                    ) {
+                        "x"
+                    } else {
+                        "chevron-right"
+                    };
+                    self.icon_action(id, glyph, label, active, cx, run)
+                        .h(px(28.))
+                }
+                (_, None) => self.primary_action(id, label, "check", cx, run).h(px(28.)),
+                _ => self.action(id, label, active, cx, run),
+            };
+            action
+                .text_size(px(12.))
+                .debug_selector(move || selector.clone())
+                .tab_index(0)
         };
         let accent = if matches!(&r.content,Content::Approval(a) if a.kind==ApprovalKind::Permission)
         {
@@ -276,7 +297,7 @@ impl Workbench {
                             col()
                                 .gap(px(4.))
                                 .id("answers")
-                                .max_h(px(240.))
+                                .max_h(px(120.))
                                 .overflow_y_scroll()
                                 .children(q.options.iter().enumerate().map(|(i, o)| {
                                     col()

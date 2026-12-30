@@ -85,9 +85,51 @@ const FRAMEWORK_ICONS: &[(&str, &str)] = &[
 ];
 
 const TYPEDITOR_ICONS: &[(&str, &str)] = &[
+    ("spinner", "M14 8a6 6 0 1 1-6-6"),
     ("send", "M8 14V2M2.5 7.5L8 2l5.5 5.5"),
     ("play", "M4 2.5L13 8L4 13.5Z"),
-    ("stop", "M4 4h8v8H4z"),
+    ("stop", "M3 3h10v10H3z"),
+    (
+        "save-as",
+        "M6 14H2V2h9l3 3v2M5 2v4h5V2M8 14l1-3 4-4 2 2-4 4z",
+    ),
+    (
+        "format",
+        "M2 3h12M5 6.5h7M5 10h5M2 13.5h12M1.5 6.5l2 1.75-2 1.75",
+    ),
+    (
+        "insert-package",
+        "M2 4l5-2.5L12 4 7 7zM2 4v6l5 3V7M10 11h5m-2.5-2.5v5",
+    ),
+    ("layout-split", "M1.5 2.5h13v11h-13zM8 2.5v11"),
+    ("layout-write", "M5 2h6v12H5zM1 6l2 2-2 2M15 6l-2 2 2 2"),
+    (
+        "layout-review",
+        "M6 14H2V2h9v3M13 10a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M12 12.5l2.5 2",
+    ),
+    (
+        "theme",
+        "M8 2a6 6 0 1 0 0 12zM10.5 3l1.5-1M12 5.5l2-1M12 8h2.5M12 10.5l2 1M10.5 13l1.5 1",
+    ),
+    (
+        "line-number",
+        "M3 3l-1 1m1-1v4M1.5 10q3-2 2 1l-2 2h2.5M7 4h7M7 8h7M7 12h5",
+    ),
+    (
+        "page-number",
+        "M3 2h10v12H3zM7 5l-1 6m4-6-1 6M5.5 7h6M5 9h6",
+    ),
+    ("command", "M1.5 3h13v10h-13zM4 6l2 2-2 2M8 10h3"),
+    ("radio", "M12 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0"),
+    (
+        "cut",
+        "M5 11 14 2M5 5l9 9M5.5 4a2 2 0 1 1-4 0 2 2 0 1 1 4 0M5.5 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
+    ),
+    ("paste", "M5 3H2v11h12V3h-3M5 2h6v3H5zM5 8h6m-6 3h4"),
+    (
+        "select-all",
+        "M2 5V2h3m6 0h3v3m0 6v3h-3m-6 0H2v-3M5 5h6v6H5z",
+    ),
     (
         "language",
         "M1 3h8M5 1v2M7 3c0 4-2 6-6 8M3 5c1 2 2 4 5 5M8 15l3.5-9 3.5 9M9 12h5",
@@ -181,10 +223,7 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "file-typst",
         "M3.5 1.5h6.5l3.5 3.5v10H3.5zM10 1.5v4h3.5M5.5 7.5h6m-3 0v4.5M6.5 12h3.5",
     ),
-    (
-        "outline",
-        "M2.5 3.5h1.5m2.5 0h6.5M2.5 8h1.5m2.5 0h6.5M2.5 12.5h1.5m2.5 0h6.5",
-    ),
+    ("outline", "M2 2v5m4-5v5M2 4.5h4M9 3h5M9 6h3M4 9v3h3M9 12h5"),
     (
         "packages",
         "M2 4.5l6-3.5 6 3.5v6.5l-6 3.5-6-3.5z M2 4.5l6 3.5 6-3.5M8 8v6.5M5 3l6 3.5",
@@ -220,13 +259,14 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ("folder-open", "M2 13V3h5l2 2h4v2M2 13l2-6h11l-2 6z"),
     (
         "file-typst-main",
-        "M2 4V2h9v2M6.5 2v11M4 13h5M12 6v6m-2-6h4m-4 4h4",
+        "M8 14.5H2.5v-13h7l3.5 3.5v2M9.5 1.5V5H13M5 7h4M7 7v5M13 9l.8 1.8 1.7.2-1.4 1.2.4 1.8-1.5-1-1.5 1 .4-1.8-1.4-1.2 1.7-.2z",
     ),
     ("file-bib", "M3 2h10v12H3q-2-1 0-3h10M6 5h4M6 8h3"),
     (
         "file-pdf",
         "M3 8V2h6l4 4v2M9 2v4h4M1 14v-4h3v2H1M6 14v-4q5 2 0 4M11 14v-4h3m-3 2h2",
     ),
+    ("pdf-corner", "M9 1.5v5h5z"),
     ("file-svg", "M8 1l5 8-3 5H6L3 9zM8 1v7M5 12h6"),
     (
         "file-png",
@@ -267,8 +307,14 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M7 7v4M9 7v4",
     ),
     ("more-horizontal", "M3 8h.5M8 8h.5M13 8h.5"),
-    ("problems", "M2 4h2m3 0h7M2 8h2m3 0h7M2 12h2m3 0h7"),
-    ("build-log", "M2 3h12v10H2zM4 6l2 2-2 2M8 10h3"),
+    (
+        "problems",
+        "M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 1 1 0-13M8 4.5v4M8 11v.2",
+    ),
+    (
+        "build-log",
+        "M3 1.5h7l3 3v10H3zM10 1.5v3.5h3M5.5 7h5M5.5 9.5h5M5.5 12h3",
+    ),
     ("warning", "M1 14L8 2l7 12zM8 6v3M8 11.5v.2"),
     ("info", "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M8 7v4M8 5v.1"),
     ("success", "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M5 8l2 2 4-4"),
@@ -331,7 +377,7 @@ fn mask_svg(id: &str, path: &str) -> Vec<u8> {
             | "problems"
     );
     let (fill, stroke) = match id {
-        "dirty" => ("black", 0.),
+        "dirty" | "play" | "stop" | "radio" | "pdf-corner" => ("black", 0.),
         _ if rail_icon || id.starts_with("chevron-") || id == "x" => ("none", 1.5),
         _ => ("none", 1.25),
     };

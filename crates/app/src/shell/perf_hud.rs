@@ -97,7 +97,8 @@ impl Workbench {
 const REFRESH: Duration = Duration::from_millis(250);
 const HISTORY: usize = 240;
 const EDGE: f32 = 10.;
-const BOTTOM: f32 = 38.;
+const BOTTOM: f32 = METRICS.status_bar_height + 6.;
+const UI_BUDGET_MS: f64 = 3.5;
 const PADDING: f32 = 12.;
 const GAP: f32 = 12.;
 const HEADER: f32 = 28.;
@@ -111,6 +112,7 @@ const SHELL: f32 = 2. * (PADDING + 1.);
 struct HudSamples {
     frames: VecDeque<Duration>,
     refreshed: Option<Instant>,
+    over_budget: bool,
     rows: Vec<(SharedString, SharedString)>,
 }
 
@@ -136,7 +138,9 @@ impl HudSamples {
             .refreshed
             .is_none_or(|last| now.saturating_duration_since(last) >= REFRESH)
         {
-            self.rows = rows(self.p99());
+            let p99 = self.p99();
+            self.over_budget = p99.is_some_and(|ms| ms > UI_BUDGET_MS);
+            self.rows = rows(p99);
             self.refreshed = Some(now);
         }
     }
@@ -170,7 +174,7 @@ impl Workbench {
                 self.t(K::MainEntry),
                 format!(
                     "{} · {}.{}",
-                    name(project.main()),
+                    project.main().display(),
                     id.project_epoch,
                     id.r#gen
                 ),
@@ -242,7 +246,7 @@ impl Workbench {
         samples.update(cx, |hud, cx| {
             hud.refresh(start, |p99| self.measurements(p99, cx))
         });
-        let table = self.metrics_table(width, height, &samples.read(cx).rows);
+        let table = self.metrics_table(width, height, samples.read(cx));
         let close = self
             .action("close-hud", "", false, cx, |s, _, cx| {
                 s.overlay.hud = false;
@@ -259,6 +263,7 @@ impl Workbench {
             surface::PopoverOrigin::AnchoredBottom(BOTTOM),
         )
         .debug_selector(|| "performance-hud".into())
+        .border_color(rgb(self.theme.mode().surfaces().control_border))
         .right(px(EDGE))
         .w(px(width))
         .max_h(px(height))
@@ -292,12 +297,10 @@ impl Workbench {
         )
     }
 
-    fn metrics_table(
-        &self,
-        width: f32,
-        height: f32,
-        rows: &[(SharedString, SharedString)],
-    ) -> Stateful<Div> {
+    fn metrics_table(&self, width: f32, height: f32, samples: &HudSamples) -> Stateful<Div> {
+        let rows = &samples.rows;
+        let p99_index = if self.session.project.is_some() { 2 } else { 0 };
+        let amber = self.theme.mode().surfaces().amber;
         let label_width = (width - SHELL - GAP).max(0.) * (142. / 322.);
         let table_height = (height - SHELL - HEADER)
             .max(0.)
@@ -312,7 +315,15 @@ impl Workbench {
             .text_size(px(12.))
             .line_height(px(18.))
             .children(rows.iter().enumerate().map(|(i, (label, value))| {
-                let hint = format!("{label}  {value}");
+                let warning = i == p99_index && samples.over_budget;
+                let mut hint = format!("{label}  {value}");
+                if warning {
+                    hint.push_str(if self.settings.english {
+                        " · Over the 3.5 ms UI budget"
+                    } else {
+                        " · 超出 3.5 ms 界面帧预算"
+                    });
+                }
                 row()
                     .id(("perf-row", i))
                     .h(px(ROW))
@@ -329,12 +340,15 @@ impl Workbench {
                             .text_color(rgb(self.ui().text_secondary))
                             .child(label.clone()),
                     )
+                    .when(warning, |d| d.child(chrome::icon("warning", 14., amber)))
                     .child(
                         div()
                             .debug_selector(move || format!("perf-value-{i}"))
+                            .when(warning, |d| d.text_color(rgb(amber)))
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .when(i == 0, |d| d.text_ellipsis_middle())
                             .text_right()
                             .font_features(features.clone())
                             .child(value.clone()),
@@ -347,6 +361,18 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{Duration, HISTORY, HudSamples, Instant, REFRESH};
+
+    #[test]
+    fn ui_budget_is_strict_and_sampled_with_the_value() {
+        let mut hud = HudSamples::default();
+        let now = Instant::now();
+        hud.observe(Duration::from_micros(3500));
+        hud.refresh(now, |_| vec![]);
+        assert!(!hud.over_budget);
+        hud.observe(Duration::from_micros(3501));
+        hud.refresh(now + REFRESH, |_| vec![]);
+        assert!(hud.over_budget);
+    }
 
     #[test]
     fn hud_samples_are_bounded_and_refresh_at_most_four_times_per_second() {

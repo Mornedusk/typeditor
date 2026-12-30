@@ -278,10 +278,32 @@ impl Workbench {
                 cx.stop_propagation()
             })
     }
+    /// A selected rail or panel control keeps its host's wash on hover.
+    pub(super) fn panel_toggle(
+        &self,
+        id: impl Into<ElementId>,
+        active: bool,
+        host: u32,
+        cx: &mut Cx,
+        run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        let wash = self.theme.mode().surfaces().active_bg(host);
+        let hover = if active {
+            wash
+        } else {
+            self.theme.toolbar_hover_bg()
+        };
+        self.action_frame(id, "", false, hover, cx, Some(run))
+            .relative()
+            .aria_toggled(active.into())
+            .when(active, |d| d.bg(rgb(wash)))
+    }
+
     fn rail(&self, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let model = self.session.sidebar.read(cx).model();
         let active = model.placement().visible.then_some(model.active());
+        let palette = self.theme.mode().surfaces();
         let mut rail = col()
             .debug_selector(|| "activity-rail".into())
             .w(px(METRICS.activity_rail_width))
@@ -322,24 +344,42 @@ impl Workbench {
                 hint.push_str(&format!("  {}", dialogs::keys(shortcut)));
             }
             rail = rail.child(
-                self.action(("tool", key as usize), "", selected, cx, move |s, w, cx| {
-                    if let Some(tab) = tab {
-                        let visible = s.session.sidebar.update(cx, |v, cx| {
-                            v.update_model(cx, |m| m.rail(tab));
-                            let visible = v.model().placement().visible;
-                            if visible {
-                                v.focus_search(w, cx)
+                self.panel_toggle(
+                    ("tool", key as usize),
+                    selected,
+                    ui.bg_window,
+                    cx,
+                    move |s, w, cx| {
+                        if let Some(tab) = tab {
+                            let visible = s.session.sidebar.update(cx, |v, cx| {
+                                v.update_model(cx, |m| m.rail(tab));
+                                let visible = v.model().placement().visible;
+                                if visible {
+                                    v.focus_search(w, cx)
+                                }
+                                visible
+                            });
+                            if !visible {
+                                s.focus_editor(w, cx)
                             }
-                            visible
-                        });
-                        if !visible {
-                            s.focus_editor(w, cx)
+                        } else {
+                            s.command(key, w, cx)
                         }
-                    } else {
-                        s.command(key, w, cx)
-                    }
-                })
+                    },
+                )
                 .debug_selector(move || format!("left-tool-{glyph}"))
+                .when(selected, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(2.))
+                            .top(px((typeditor_theme::tokens::RAIL_BUTTON_SIZE - 14.) / 2.))
+                            .w(px(2.))
+                            .h(px(14.))
+                            .rounded(px(1.))
+                            .bg(rgb(palette.blue)),
+                    )
+                })
                 .aria_label(self.t(key))
                 .size(px(typeditor_theme::tokens::RAIL_BUTTON_SIZE))
                 .rounded(px(TAB_RADIUS))
@@ -347,9 +387,9 @@ impl Workbench {
                 .relative()
                 .child(icon(
                     glyph,
-                    20.,
+                    18.,
                     if selected {
-                        ui.text_primary
+                        palette.blue
                     } else {
                         ui.text_secondary
                     },

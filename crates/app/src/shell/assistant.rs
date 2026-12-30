@@ -13,6 +13,19 @@ const PANEL_INSET: f32 = typeditor_theme::contracts::PANE_PADDING_X;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ICON_BUTTON: f32 = 24.;
 const CARD_PADDING: f32 = 6.;
+/// Resolve advances during layout, using the window's actual font and scale.
+#[derive(IntoElement)]
+struct ComposerControls {
+    owner: WeakEntity<Workbench>,
+    width: f32,
+}
+impl RenderOnce for ComposerControls {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.owner
+            .update(cx, |s, cx| s.assistant_controls(self.width, w, cx))
+            .unwrap_or_else(|_| div())
+    }
+}
 pub(super) struct TokenPaint {
     pub track: motion::Track,
     kind: Option<ReferenceKind>,
@@ -591,7 +604,7 @@ impl Workbench {
             .text_size(px(13.))
             .line_height(px(21.))
             .w_full()
-            .min_h(px(24.))
+            .min_h(px(36.))
             .max_h(px(if review_height > 0. {
                 148. - review_height
             } else {
@@ -727,11 +740,9 @@ impl Workbench {
     }
 
     fn composer_actions(&self, width: f32, cx: &mut Cx) -> Div {
-        let compact = width <= 300.;
         let usage = self.live.snapshot.usage;
         let controls = width
-            - ICON_BUTTON
-            - if compact { 32. } else { 80. }
+            - 2. * ICON_BUTTON
             - 3. * GAP
             - if usage.is_some() {
                 settings::USAGE_WIDTH + GAP
@@ -781,24 +792,28 @@ impl Workbench {
                     .aria_label(attach.clone())
                     .tooltip(move |w, cx| Tooltip::new(attach.clone()).build(w, cx)),
             )
-            .child(self.assistant_controls(controls, cx))
+            .child(ComposerControls {
+                owner: cx.weak_entity(),
+                width: controls,
+            })
             .child(spacer())
             .when_some(usage, |d, u| d.child(self.usage_pill(u)))
             .child(if fallback {
-                self.action("copy-fallback", self.t(K::Copy), false, cx, |s, _, cx| {
-                    s.copy_with_context(cx)
-                })
+                self.icon_button(
+                    "copy-fallback",
+                    "copy",
+                    self.t(K::Copy),
+                    false,
+                    cx,
+                    |s, _, cx| s.copy_with_context(cx),
+                )
                 .debug_selector(|| "copy-fallback".into())
                 .bg(rgb(self.ui().bg_editor))
             } else {
                 let enabled = self.can_send_or_stop(cx);
                 self.primary_action_if(
                     "send-chat",
-                    if !compact {
-                        send.clone()
-                    } else {
-                        String::new()
-                    },
+                    String::new(),
                     if running { "stop" } else { "send" },
                     cx,
                     // Bind the rendered intent. A stale Stop click after
@@ -812,8 +827,8 @@ impl Workbench {
                     }),
                 )
                 .debug_selector(|| "send-chat".into())
-                .h(px(28.))
-                .px(px(8.))
+                .size(px(ICON_BUTTON))
+                .p_0()
                 .rounded(px(TAB_RADIUS))
                 .aria_label(send.clone())
                 .tooltip(move |w, cx| Tooltip::new(send.clone()).build(w, cx))
@@ -941,10 +956,12 @@ impl Workbench {
             .relative()
             .h(px(METRICS.toolbar_height))
             .flex_shrink_0()
-            .child(icon("assistant", 16., ui.text_primary))
+            .child(icon("assistant", 16., self.theme.mode().surfaces().violet))
             .child(
                 div()
-                    .ml(px(4.))
+                    .ml(px(6.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(13.))
                     .min_w_0()
                     .truncate()
                     .child(self.settings.label(L::Assistant)),
@@ -1044,7 +1061,7 @@ impl Workbench {
             .pb(px(PANEL_INSET))
             .child(
                 self.assistant_header(width, cx)
-                    .pl(px(typeditor_theme::tokens::PANE_TITLE_X))
+                    .pl(px(PANEL_INSET))
                     .pr(px(PANEL_INSET))
                     .border_b_1()
                     .border_color(rgb(self.ui().border_subtle))

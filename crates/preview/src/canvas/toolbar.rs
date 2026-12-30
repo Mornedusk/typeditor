@@ -14,9 +14,16 @@ use gpui_component::{
 };
 use smallvec::SmallVec;
 use typeditor_theme::{
-    contracts::{MotionKind, PANE_PADDING_X, ROW_RADIUS},
+    contracts::{IconRole, MotionKind, PANE_PADDING_X, ROW_RADIUS},
     tokens::{popup_frame, popup_frame_compact},
 };
+fn control_role(key: K, active: bool) -> IconRole {
+    match key {
+        K::Export => IconRole::Azure,
+        _ if active => IconRole::Blue,
+        _ => IconRole::Neutral,
+    }
+}
 const HEIGHT: f32 = 40.;
 const ZOOM_WIDTH: f32 = 52.;
 
@@ -345,12 +352,9 @@ impl PreviewCanvas {
             || key == K::FollowCursor
             || key == K::Thumbnails && self.strip.open
             || key == K::DarkPaper && self.paper == PaperColorMode::DarkPaper;
-        let selected = rgb(self.surfaces.toolbar_selected);
-        let hover = if active {
-            rgb(self.surfaces.toolbar_selected_hover)
-        } else {
-            gpui::rgba(self.surfaces.toolbar_hover_rgba)
-        };
+        let selected = rgb(self.surfaces.active_bg(ui.bg_editor));
+        let tint = self.surfaces.icon(control_role(key, active));
+        let hover = gpui::rgba(self.surfaces.toolbar_hover_rgba);
         let page = self.captions.current;
         let disabled =
             key == K::PreviousPage && page <= 1 || key == K::NextPage && page >= self.total_pages();
@@ -412,11 +416,22 @@ impl PreviewCanvas {
             .items_center()
             .when(key != K::Zoom, |d| d.justify_center())
             .whitespace_nowrap()
-            .when(active, |d| d.bg(selected).text_color(rgb(ui.text_primary)))
+            .when(active, |d| {
+                d.relative().bg(selected).aria_toggled(true.into()).child(
+                    div()
+                        .absolute()
+                        .left(px(5.))
+                        .bottom(px(1.))
+                        .w(px(14.))
+                        .h(px(2.))
+                        .rounded(px(1.))
+                        .bg(rgb(tint)),
+                )
+            })
             .when(disabled, |d| d.opacity(0.45))
             .when(!disabled, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
+                    .when(!active, |d| d.hover(move |s| s.bg(hover)))
                     .on_click(cx.listener(move |this, _, window, cx| this.action(key, window, cx)))
             })
             .tooltip(move |window, cx| {
@@ -431,8 +446,8 @@ impl PreviewCanvas {
             .child(match icon {
                 Some(path) => gpui::svg()
                     .path(path)
-                    .size(px(16.))
-                    .text_color(rgb(ui.text_primary))
+                    .size(px(14.))
+                    .text_color(rgb(tint))
                     .into_any_element(),
                 None => caption.unwrap_or(label).into_any_element(),
             })
@@ -968,6 +983,13 @@ mod tests {
         visual.run_until_parked();
         app.read(|cx| assert_eq!(canvas.read(cx).bar.zoom.value(), 0.));
         assert_eq!(frame(&mut visual), 0);
+    }
+
+    #[test]
+    fn semantic_toolbar_roles() {
+        assert_eq!(control_role(K::Export, false), IconRole::Azure);
+        assert_eq!(control_role(K::FollowCursor, true), IconRole::Blue);
+        assert_eq!(control_role(K::ResumeFollowing, false), IconRole::Neutral);
     }
 
     #[test]

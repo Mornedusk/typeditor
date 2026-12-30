@@ -10,7 +10,6 @@ struct TabMeta {
     path: PathBuf,
     label: SharedString,
     hint: SharedString,
-    ext: String,
     dirty: bool,
     active: bool,
     width: Pixels,
@@ -76,8 +75,6 @@ impl Workbench {
             self.layout.tab_strip.activate(self.session.active);
             return;
         }
-        let system = w.text_system();
-        let font = system.resolve_font(&w.text_style().font());
         let mut counts = HashMap::new();
         for (_, path) in self.tab_paths() {
             *counts.entry(path.file_name()).or_insert(0usize) += 1;
@@ -100,23 +97,13 @@ impl Workbench {
                 } else {
                     filename
                 };
-                let width = label
-                    .chars()
-                    .map(|c| system.layout_width(font, px(13.), c))
-                    .sum::<Pixels>()
-                    .ceil()
-                    .min(px(260.))
-                    + px(58.);
+                // Two 8px insets, two 16px slots and two 6px gaps.
+                let width = (surface::advance(w, &label, 13.) + px(60.)).min(px(260.));
                 TabMeta {
                     id,
                     path: path.to_owned(),
                     label: label.into(),
                     hint: path.display().to_string().into(),
-                    ext: path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase(),
                     active: false,
                     dirty: self.session.tabs.get(i).is_some_and(|t| t.dirty(cx)),
                     width,
@@ -260,28 +247,29 @@ impl Workbench {
         };
         let hint = meta.hint.clone();
         let typ = project::is_typ(path);
-        let (glyph, color) = match meta.ext.as_str() {
-            "typ" => ("file-typst", ui.accent_fg),
-            "bib" | "yaml" | "yml" => ("file-bib", th.link()),
-            "pdf" => ("file-pdf", th.pdf_fg()),
-            "svg" => ("file-svg", th.image_fg()),
-            "md" => ("file-md", th.icon_fg()),
-            "json" => ("file-json", th.icon_fg()),
-            "toml" => ("file-toml", th.icon_fg()),
-            _ if media::Kind::of(path) == Some(media::Kind::Image) => ("file-png", th.image_fg()),
-            _ => ("file-generic", th.icon_fg()),
-        };
+        let main = self
+            .session
+            .project
+            .as_ref()
+            .is_some_and(|p| path.strip_prefix(p.root()).unwrap_or(path) == p.main());
+        let palette = th.mode().surfaces();
         self.pill(("file", i), active)
             .w(meta.width)
             .debug_selector(move || format!("file-tab-{i}"))
             .group("file-tab")
             .aria_label(label)
             .py_0()
-            .pr(px(2.))
+            .px(px(8.))
+            .border_0()
+            .relative()
+            .h(px(28.))
+            .rounded(px(TAB_RADIUS))
+            .text_size(px(13.))
+            .font_weight(FontWeight::NORMAL)
             .gap(px(6.))
-            .when(active && !self.layout.window_active, |d| {
-                d.bg(rgb(th.tab_inactive_bg()))
-                    .border_color(rgb(ui.border_strong))
+            .when(active, |d| {
+                d.bg(rgb(palette.active_bg(ui.bg_sidebar)))
+                    .child(title::bottom_indicator(palette.blue))
             })
             .on_click(cx.listener(move |s, _, w, cx| s.select_tab(id, w, cx)))
             .on_mouse_down(
@@ -289,7 +277,11 @@ impl Workbench {
                 cx.listener(move |s, _, w, cx| s.close_selected(id, w, cx)),
             )
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-            .child(icon(glyph, 14., color))
+            .child(typeditor_sidebar::panels::FileKind::document_icon(
+                path,
+                main,
+                th.mode(),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -303,11 +295,11 @@ impl Workbench {
                     s.close_selected(id, w, cx)
                 })
                 .relative()
-                .size(px(18.))
+                .size(px(16.))
                 .rounded(px(ROW_RADIUS))
                 .px_0()
                 .icon_hint(self.t(K::CloseTab))
-                .when(dirty && !active, |d| {
+                .when(dirty, |d| {
                     d.child(
                         div()
                             .absolute()
@@ -318,7 +310,7 @@ impl Workbench {
                 .child(
                     div()
                         .flex()
-                        .when(!active, |d| {
+                        .when(!active || dirty, |d| {
                             d.invisible().group_hover("file-tab", |d| d.visible())
                         })
                         .child(icon("x", 11., ui.text_secondary)),

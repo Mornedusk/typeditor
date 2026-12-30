@@ -626,7 +626,7 @@ impl Workbench {
             .gap(px(GAP))
             .rounded(px(ISLAND_RADIUS))
             .border_1()
-            .border_color(rgb(self.theme.mode().surfaces().popup_border))
+            .border_color(rgb(self.theme.control_border()))
             .bg(rgb(self.ui().bg_elevated))
             .child(editor)
             .child(

@@ -906,13 +906,14 @@ pub fn search_field(
                 .text_color(rgb(palette.input_muted())),
         )
         .focus_bordered(false)
+        .bg(rgb(palette.ui().bg_elevated))
         .border_2()
         .px(px(6.))
         .gap(px(6.))
         .border_color(rgb(if focused {
             palette.ui().accent_brand
         } else {
-            palette.ui().border_subtle
+            palette.control_border()
         }))
         .context_menu(move |menu, _, _| {
             menu.menu(bundle.text(Key::Undo).to_owned(), Box::new(input::Undo))

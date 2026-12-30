@@ -647,6 +647,7 @@ impl Workbench {
         col()
             .debug_selector(|| "bottom-drawer".into())
             .size_full()
+            .bg(rgb(self.ui().bg_sidebar))
             .pb(px(6.))
             .child(self.drawer_header(cx))
             .when(n == 0 || stale, |v| {

@@ -87,7 +87,7 @@ pub const METRICS: LayoutMetrics = LayoutMetrics {
     page_gap: 16.,
     drawer_height: 180.,
     drawer_min_height: 120.,
-    status_bar_height: 32.0,
+    status_bar_height: 26.0,
     spread_min_width: 864.,
     editor_font_size: 13.0,
     editor_line_height: 22.,
@@ -103,23 +103,15 @@ pub const LIGHT_UI: UiColorTokens = palette(ThemeMode::Light);
 
 const fn palette(mode: ThemeMode) -> UiColorTokens {
     let s = mode.surfaces();
-    let (
-        bg_window,
-        bg_sidebar,
-        bg_editor,
-        bg_elevated,
-        bg_canvas,
-        text_primary,
-        text_muted,
-        hairline,
-    ) = match mode {
-        ThemeMode::Dark => (
-            0x1E2024, 0x23252A, 0x27292E, 0x2D3036, 0x17191E, 0xDFE3EB, 0xADB7C7, 0x41454E,
-        ),
-        ThemeMode::Light => (
-            0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xE6E9EF, 0x222630, 0x495460, 0xD1D6DF,
-        ),
-    };
+    let (bg_window, bg_sidebar, bg_editor, bg_elevated, bg_canvas, text_primary, hairline) =
+        match mode {
+            ThemeMode::Dark => (
+                0x1E2024, 0x23252A, 0x27292E, 0x2D3036, 0x17191E, 0xDFE3EB, 0x41454E,
+            ),
+            ThemeMode::Light => (
+                0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xE6E9EF, 0x222630, 0xD1D6DF,
+            ),
+        };
     UiColorTokens {
         bg_window,
         bg_sidebar,
@@ -131,7 +123,7 @@ const fn palette(mode: ThemeMode) -> UiColorTokens {
         border_strong: s.control_border,
         text_primary,
         text_secondary: s.neutral,
-        text_muted,
+        text_muted: mode.text_muted(),
         accent_brand: s.blue,
         accent_fg: s.teal,
         accent_selected: s.active_bg(bg_editor),

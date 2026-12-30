@@ -30,6 +30,15 @@ struct Columns {
     checks: bool,
 }
 
+// Keep the measured and rendered menu columns in logical pixels.
+const ROW_PADDING: f32 = 8.;
+const COLUMN_GAP: f32 = 8.;
+const SHORTCUT_GAP: f32 = 16.;
+const ICON_SIZE: f32 = 16.;
+const CHECK_SIZE: f32 = 14.;
+const LABEL_SIZE: f32 = 13.;
+const DETAIL_SIZE: f32 = 12.;
+
 #[derive(Clone)]
 pub(super) struct MenuRow {
     label: String,
@@ -77,22 +86,38 @@ impl MenuRow {
         self
     }
 
+    fn is_heading(&self) -> bool {
+        matches!(
+            self.command,
+            Command::Harness(settings::HarnessChoice::Heading)
+        )
+    }
+
     fn measured_width(&self, w: &Window, columns: Columns) -> Pixels {
-        let mut text = surface::advance(w, &self.label, 13.);
-        if let Some(desc) = &self.description {
-            text = text.max(surface::advance(w, desc, 11.5));
+        let inset = px(2. * (ROW_INSET + ROW_PADDING));
+        if self.is_heading() {
+            let mut run = w.text_style().to_run(self.label.len());
+            run.font.weight = FontWeight::SEMIBOLD;
+            return inset
+                + w.text_system()
+                    .shape_line(self.label.clone().into(), px(DETAIL_SIZE), &[run], None)
+                    .width
+                    .ceil();
         }
-        // Four outside and eight inside on each edge. The two optional
-        // gutters include their gap to the adjacent text.
-        let mut width = text + px(24.);
+        // advance shapes the full run with the window font and rounds up.
+        let mut text = surface::advance(w, &self.label, LABEL_SIZE);
+        if let Some(desc) = &self.description {
+            text = text.max(surface::advance(w, desc, DETAIL_SIZE));
+        }
+        let mut width = text + inset;
         if columns.icons {
-            width += px(24.);
+            width += px(ICON_SIZE + COLUMN_GAP);
         }
         if columns.checks {
-            width += px(22.);
+            width += px(CHECK_SIZE + COLUMN_GAP);
         }
         if let Some(keys) = &self.shortcut {
-            width += px(16.) + surface::advance(w, keys, 12.);
+            width += px(SHORTCUT_GAP) + surface::advance(w, keys, DETAIL_SIZE);
         }
         width
     }
@@ -120,19 +145,16 @@ impl MenuRow {
         theme: Theme,
         cx: &mut Cx,
     ) -> Stateful<Div> {
-        if matches!(
-            self.command,
-            Command::Harness(settings::HarnessChoice::Heading)
-        ) {
+        if self.is_heading() {
             return row()
                 .id(("group", i))
                 .debug_selector(move || format!("menu-heading-{i}"))
-                .px(px(8.))
+                .px(px(ROW_PADDING))
                 .pt(px(6.))
                 .pb(px(4.))
                 .line_height(px(16.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(12.))
+                .text_size(px(DETAIL_SIZE))
                 .text_color(rgb(theme.ui().text_secondary))
                 .child(
                     div()
@@ -142,9 +164,9 @@ impl MenuRow {
         }
         Self::frame(("menu-row", i), theme, active)
             .h(px(26.))
-            .px(px(8.))
-            .gap(px(8.))
-            .text_size(px(13.))
+            .px(px(ROW_PADDING))
+            .gap(px(COLUMN_GAP))
+            .text_size(px(LABEL_SIZE))
             .debug_selector(move || format!("menu-row-{i}"))
             .role(Role::MenuItem)
             .aria_label(self.label.clone())
@@ -163,7 +185,7 @@ impl MenuRow {
             .when(columns.icons, |d| {
                 d.child(
                     div()
-                        .size(px(16.))
+                        .size(px(ICON_SIZE))
                         .flex_shrink_0()
                         .when_some(self.glyph, |d, g| {
                             let tint = match self.command {
@@ -171,7 +193,7 @@ impl MenuRow {
                                 _ => theme.icon_fg(),
                             };
                             d.debug_selector(move || format!("menu-icon-{i}"))
-                                .child(chrome::icon(g, 16., tint))
+                                .child(chrome::icon(g, ICON_SIZE, tint))
                         }),
                 )
             })
@@ -190,7 +212,7 @@ impl MenuRow {
                             div()
                                 .debug_selector(move || format!("menu-description-{i}"))
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(DETAIL_SIZE))
                                 .line_height(px(16.))
                                 .text_color(rgb(theme.ui().text_secondary))
                                 .child(text),
@@ -200,24 +222,31 @@ impl MenuRow {
             .when_some(self.shortcut.clone(), |d, keys| {
                 d.child(
                     div()
-                        .ml(px(8.))
+                        .debug_selector(move || format!("menu-shortcut-{i}"))
+                        .ml(px(SHORTCUT_GAP - COLUMN_GAP))
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.))
+                        .text_size(px(DETAIL_SIZE))
                         .text_color(rgb(theme.ui().text_secondary))
                         .child(keys),
                 )
             })
             .when(columns.checks, |d| {
                 let radio = matches!(self.command, Command::Title(op) if op.radio());
-                d.child(div().size(px(14.)).flex_shrink_0().when(self.checked, |d| {
-                    d.debug_selector(move || format!("menu-checked-{i}"))
-                        .child(chrome::icon(
-                            if radio { "radio" } else { "check" },
-                            14.,
-                            theme.mode().surfaces().blue,
-                        ))
-                }))
+                d.child(
+                    div()
+                        .size(px(CHECK_SIZE))
+                        .flex_shrink_0()
+                        .when(self.checked, |d| {
+                            d.debug_selector(move || format!("menu-checked-{i}")).child(
+                                chrome::icon(
+                                    if radio { "radio" } else { "check" },
+                                    CHECK_SIZE,
+                                    theme.mode().surfaces().blue,
+                                ),
+                            )
+                        }),
+                )
             })
     }
 }
@@ -276,10 +305,16 @@ impl ContextMenu {
             icons: self.items.iter().any(|item| item.glyph.is_some()),
             checks: self.items.iter().any(|item| item.checked),
         };
+        // Fractional DPI snaps the card, gutters and text edges independently.
+        let rounding = if w.scale_factor().fract() != 0. {
+            px(8.)
+        } else {
+            px(0.)
+        };
         let width = self
             .items
             .iter()
-            .map(|item| item.measured_width(w, columns))
+            .map(|item| item.measured_width(w, columns) + rounding)
             .fold(px(176.), Pixels::max)
             .min((w.viewport_size().width - px(12.)).max(px(0.)));
         let body = col()
@@ -324,7 +359,7 @@ impl ContextMenu {
         .occlude()
         .w(width)
         .max_h(w.viewport_size().height - px(12.))
-        .p(px(3.))
+        .p(px(ROW_INSET - 1.)) // popup_frame already contributes a 1 px border.
         .when(focus.is_some(), |d| {
             d.on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss_menu(w, cx)))
         })

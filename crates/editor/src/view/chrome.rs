@@ -346,7 +346,10 @@ impl EditorView {
         cx.emit(EditorContextMenuRequested {
             position: e.position,
             has_selection: !self.selected_range().is_empty(),
-            has_cursor_jump: self.ide.service.is_some(),
+            has_cursor_jump: self
+                .analysis
+                .snapshot_for(self.build, self.id, self.rev)
+                .is_some(),
             can_paste,
             inline_math: self.concealment_config().math_mode != MathConcealMode::Off,
             minimap: !self.chrome.disabled,

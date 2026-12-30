@@ -24,7 +24,6 @@ use typeditor_theme::contracts::{MotionKind, MotionPhase, MotionTokens, MotionTr
 
 #[derive(Default)]
 pub(super) struct Queries {
-    pub service: Option<Arc<dyn IdeService>>,
     pub binding: Option<(LspClient, PathBuf)>,
     pub hints: inlay::Fetch,
     pub bounds: Option<Bounds<Pixels>>,

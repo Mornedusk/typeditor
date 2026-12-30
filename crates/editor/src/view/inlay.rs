@@ -1,34 +1,6 @@
 //! Viewport-scoped Tinymist projections. The parser has no hint state.
 use super::*;
-use crate::InlayHintsConfig as Config;
 use typeditor_core::lsp::{LspError, LspInlayKind};
-
-/// Existing Workbench settings literal. New callers use the crate-level config.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InlayHintsConfig {
-    pub enabled: bool,
-    pub parameter_names: bool,
-    pub inferred_types: bool,
-}
-impl Default for InlayHintsConfig {
-    fn default() -> Self {
-        let c = Config::default();
-        Self {
-            enabled: c.enabled,
-            parameter_names: c.parameter_names,
-            inferred_types: c.type_hints,
-        }
-    }
-}
-impl From<InlayHintsConfig> for Config {
-    fn from(c: InlayHintsConfig) -> Self {
-        Self {
-            enabled: c.enabled,
-            parameter_names: c.parameter_names,
-            type_hints: c.inferred_types,
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Hint {
@@ -37,7 +9,7 @@ pub(super) struct Hint {
     pub kind: LspInlayKind,
 }
 
-fn enabled(config: Config, kind: LspInlayKind) -> bool {
+fn enabled(config: InlayHintsConfig, kind: LspInlayKind) -> bool {
     config.enabled
         && match kind {
             LspInlayKind::Type => config.type_hints,
@@ -48,13 +20,12 @@ fn enabled(config: Config, kind: LspInlayKind) -> bool {
 
 #[derive(Default)]
 pub(super) struct Fetch {
-    key: Option<(FileRev, Range<usize>, Config)>,
+    key: Option<(FileRev, Range<usize>, InlayHintsConfig)>,
     task: Option<Task<()>>,
 }
 
 impl EditorView {
-    pub fn set_inlay_hints(&mut self, config: impl Into<Config>, cx: &mut Context<Self>) {
-        let config = config.into();
+    pub fn set_inlay_hints(&mut self, config: InlayHintsConfig, cx: &mut Context<Self>) {
         if self.hint_config != config {
             self.hint_config = config;
             self.ide.hints = Fetch::default();

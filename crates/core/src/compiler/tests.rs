@@ -53,7 +53,6 @@ impl Gate {
 struct TestWorld {
     released: Option<Sender<(BuildId, String)>>,
     id: BuildId,
-    chapter_rev: FileRev,
     chapter_read: Mutex<bool>,
     files: HashMap<FileId, Source>,
     gate: Mutex<Option<Gate>>,
@@ -70,7 +69,6 @@ impl TestWorld {
         Self {
             released: None,
             id,
-            chapter_rev: FileRev(id.r#gen),
             chapter_read: Mutex::new(false),
             files,
             gate: Mutex::new(gate),
@@ -141,11 +139,7 @@ impl FrozenWorld for TestWorld {
                         id,
                         SourceVersion {
                             path: self.path_for(id).unwrap(),
-                            rev: if id == file(CHAPTER) {
-                                self.chapter_rev
-                            } else {
-                                FileRev(self.id.r#gen)
-                            },
+                            rev: FileRev(self.id.r#gen),
                         },
                     )
                 })
@@ -157,7 +151,6 @@ impl FrozenWorld for TestWorld {
 struct Provider {
     released: Mutex<Option<Sender<(BuildId, String)>>>,
     provider_drop: Mutex<Option<Sender<String>>>,
-    chapter_rev: Mutex<Option<FileRev>>,
     text: Mutex<(String, String)>,
     gate: Mutex<Option<Gate>>,
     validation: Mutex<Option<Gate>>,
@@ -187,9 +180,6 @@ impl WorldProvider for Provider {
         let text = self.text.lock();
         let mut world = TestWorld::new(id, &text.0, &text.1, self.gate.lock().take());
         world.released = self.released.lock().clone();
-        if let Some(rev) = *self.chapter_rev.lock() {
-            world.chapter_rev = rev
-        }
         Ok(Arc::new(world))
     }
     fn validate_read_set(
@@ -551,11 +541,6 @@ fn docs_sample_renders_and_jumps_to_calculated_value() {
     let cursor = query(MAIN, sample.find("area(1)").unwrap() + 1);
     let positions = c.jump_from_cursor(cursor).unwrap();
     assert!(!positions.is_empty());
-    let hover = c
-        .hover(query(MAIN, sample.find("round(area").unwrap() + 2))
-        .unwrap()
-        .unwrap();
-    assert!(!hover.text.is_empty());
 }
 
 #[test]
@@ -601,18 +586,6 @@ fn repeated_chapter_exact_utf8_click_round_trip() {
     assert_eq!(headings.len(), 3, "{headings:?}");
     assert_ne!(headings[0].id, headings[1].id);
     assert_eq!(headings[2].page, Some(2));
-}
-
-#[test]
-fn real_autocomplete_on_incomplete_source() {
-    let (_, c, rx) = Provider::setup("#calc.sq", "");
-    let p = publish(&c, &rx, build(1));
-    assert_eq!(p.outcome, CompileOutcome::Failure);
-    let items = c.complete(query(MAIN, 8), true).unwrap();
-    let sqrt = items.iter().find(|item| item.label == "sqrt").unwrap();
-    assert!(sqrt.insert_text.starts_with("sqrt"));
-    assert_eq!(sqrt.replace_utf8, 6..8);
-    assert!(c.complete(query(MAIN, 99), true).is_err());
 }
 
 #[test]
@@ -1149,29 +1122,24 @@ fn late_world_drop_is_reaped_without_another_compiler_event() {
 }
 
 #[test]
-fn transient_query_world_and_last_project_release_off_caller() {
-    let (provider, c, rx) = Provider::setup("Main", "#calc.sq");
-    publish(&c, &rx, build(1));
+fn failed_world_and_last_project_release_off_caller() {
+    let (provider, c, rx) = Provider::setup("#unknown_variable", "");
     let (world_tx, world_rx) = bounded(1);
     *provider.released.lock() = Some(world_tx);
     let (project_tx, project_rx) = bounded(1);
     *provider.provider_drop.lock() = Some(project_tx);
     drop(provider);
-    // An unrelated file gets an independent freeze, then fails validation.
-    // Neither the early return nor dropping the compiler can destroy it here.
-    let resume = park(&c.entry.runtime);
-    let stale = CursorQuery {
-        rev: FileRev(42),
-        ..query(CHAPTER, 8)
-    };
-    assert!(matches!(c.complete(stale, true), Err(ServiceError::Stale)));
-    drop(c);
-    assert!(world_rx.is_empty() && project_rx.is_empty());
-    drop(resume);
+    let failure = publish(&c, &rx, build(1));
+    assert_eq!(failure.outcome, CompileOutcome::Failure);
     assert_eq!(
         world_rx.recv_timeout(WAIT).unwrap(),
         (build(1), "typst-maintenance".into())
     );
+    assert!(c.latest().is_some());
+    let resume = park(&c.entry.runtime);
+    drop(c);
+    assert!(project_rx.is_empty());
+    drop(resume);
     assert_eq!(project_rx.recv_timeout(WAIT).unwrap(), "typst-maintenance");
 }
 
@@ -1246,35 +1214,15 @@ fn same_generation_refresh_fences_lease_through_failure_and_recovery() {
 }
 
 #[test]
-fn unrelated_buffer_completes_and_hovers_at_new_revision_without_rebuilding() {
-    let (provider, c, rx) = Provider::setup("Main", "old");
+fn unrelated_buffer_cannot_jump_or_trigger_an_extra_freeze() {
+    let (provider, c, rx) = Provider::setup("Main", "unrelated");
     let publication = publish(&c, &rx, build(1));
     assert!(!publication.source_map.contains_key(&file(CHAPTER)));
-    provider.text.lock().1 = "#calc.sq".into();
-    *provider.chapter_rev.lock() = Some(FileRev(2));
-    let q = CursorQuery {
-        rev: FileRev(2),
-        ..query(CHAPTER, 8)
-    };
-    assert!(
-        c.complete(q, true)
-            .unwrap()
-            .iter()
-            .any(|item| item.label == "sqrt")
-    );
-    provider.text.lock().1 = "#calc.sqrt(4)".into();
-    *provider.chapter_rev.lock() = Some(FileRev(3));
-    assert!(matches!(c.complete(q, true), Err(ServiceError::Stale)));
-    assert!(
-        c.hover(CursorQuery {
-            rev: FileRev(3),
-            ..q
-        })
-        .unwrap()
-        .is_some()
-    );
-    assert_eq!(c.latest().unwrap().sequence, 1);
-    assert_eq!(provider.validations.lock().len(), 1);
+    assert!(matches!(
+        c.jump_from_cursor(query(CHAPTER, 0)),
+        Err(ServiceError::Stale)
+    ));
+    assert_eq!(*provider.requests.lock(), [build(1)]);
 }
 
 #[test]

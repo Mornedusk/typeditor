@@ -94,6 +94,16 @@ pub(super) struct State {
     pub images: Vec<(Range<usize>, String)>,
 }
 impl State {
+    pub(super) fn snapshot_for(
+        &self,
+        build: BuildId,
+        id: FileId,
+        rev: FileRev,
+    ) -> Option<&Arc<PreviewSnapshot>> {
+        self.snapshot
+            .as_ref()
+            .filter(|s| s.id == build && s.source_map.get(&id).is_some_and(|info| info.rev == rev))
+    }
     pub fn cancel(&self) {
         if let Some(active) = &self.active {
             active.store(true, Ordering::Release);
@@ -649,12 +659,7 @@ impl EditorView {
         let mut compiler = state.compiler.take();
         let build = self.build;
         let rev = self.rev;
-        let snapshot = state.snapshot.clone().filter(|s| {
-            s.id == build
-                && s.source_map
-                    .get(&self.id)
-                    .is_some_and(|info| info.rev == rev)
-        });
+        let snapshot = state.snapshot_for(build, self.id, rev).cloned();
         let provider = state.provider.clone();
         let current_provider = provider.clone();
         let scale = self.scale;

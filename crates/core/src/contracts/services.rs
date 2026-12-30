@@ -1,6 +1,6 @@
 use super::{
-    BuildId, ClickQuery, CompletionItem, CursorQuery, DiagnosticItem, FileId, HoverInfo,
-    JumpTarget, PagePosition, PreviewSnapshot, SourceMap,
+    BuildId, ClickQuery, CursorQuery, DiagnosticItem, FileId, JumpTarget, PagePosition,
+    PreviewSnapshot, SourceMap,
 };
 use crossbeam_channel::Receiver;
 use std::{path::PathBuf, sync::Arc};
@@ -101,12 +101,6 @@ pub trait CompilerService: Send + Sync {
 /// a result. A stale lease is an error, distinct from a valid empty answer.
 /// Preserve every matching position for repeated includes.
 pub trait IdeService: Send + Sync {
-    fn complete(
-        &self,
-        query: CursorQuery,
-        explicit: bool,
-    ) -> Result<Vec<CompletionItem>, ServiceError>;
-    fn hover(&self, query: CursorQuery) -> Result<Option<HoverInfo>, ServiceError>;
     fn jump_from_click(&self, query: ClickQuery) -> Result<JumpTarget, ServiceError>;
     fn jump_from_cursor(&self, query: CursorQuery) -> Result<Vec<PagePosition>, ServiceError>;
 }

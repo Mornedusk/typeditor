@@ -48,19 +48,11 @@ fn chapter_edits_keep_the_entry_and_export_bound_to_the_displayed_revision()
             rope_snapshot: Some(Rope::from_str(text)),
         })?)
     };
-    // An open, unrelated buffer gets IDE support without rebuilding the book.
-    assert_eq!(replace(notes, "#calc.sq")?, first.id);
-    let completions = compiler.complete(
-        CursorQuery {
-            build_id: first.id,
-            query_id: 1,
-            file_id: notes,
-            rev: FileRev(1),
-            byte_offset: 8,
-        },
-        true,
-    )?;
-    assert!(completions.iter().any(|item| item.label == "sqrt"));
+    // An unrelated edit must not replace the displayed navigation lease.
+    assert_eq!(replace(notes, "Updated notes")?, first.id);
+    let unchanged = compiler.ide_lease(first.id, first.sequence)?;
+    assert!(!unchanged.snapshot.source_map.contains_key(&notes));
+    assert_eq!(vfs.source(notes)?.1.text(), "Updated notes");
     assert!(wake.is_empty());
 
     let text = "First\n#pagebreak()\n= Second";

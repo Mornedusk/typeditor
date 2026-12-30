@@ -1,24 +1,7 @@
 use super::{BuildId, FileId, FileRev, SourceLocation, ViewEpoch};
-use std::{ops::Range, path::PathBuf};
+use std::path::PathBuf;
 use typst::introspection::PagedPosition;
 use typst::layout::{Abs, Point};
-pub use typst_ide::CompletionKind;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CompletionItem {
-    pub kind: CompletionKind,
-    pub label: String,
-    /// Snippet syntax is retained. Use the label when Typst omits apply.
-    pub insert_text: String,
-    pub detail: Option<String>,
-    pub replace_utf8: Range<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HoverInfo {
-    pub range_utf8: Range<usize>,
-    pub text: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PagePosition {

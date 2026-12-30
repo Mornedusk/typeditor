@@ -53,7 +53,7 @@ use std::{
 };
 use typeditor_core::contracts::{
     AppIntent, BuildId, BuildPublication, CursorQuery, EditTxn, EditorPulseTarget, FileId, FileRev,
-    IdeService, PreviewSnapshot, Rope, SourceLocation, WorldProvider,
+    PreviewSnapshot, Rope, SourceLocation, WorldProvider,
 };
 use typeditor_theme::contracts::{
     I18nBundle, LayoutMetrics, SyntaxColorTokens, SyntaxRole, TextKey, ThemeProvider, Translator,
@@ -61,11 +61,10 @@ use typeditor_theme::contracts::{
 };
 use typst_syntax::Source;
 
-pub use crate::LspEditorEvent;
+pub use crate::{InlayHintsConfig, LspEditorEvent};
 pub use diff::InlineDiffHunk;
 pub use find::{FindMatches, FindQuery, FindStatus, ReplaceOptions};
 pub use format::{FormatStatus, SaveReady};
-pub use inlay::InlayHintsConfig;
 pub use math_service::{MathDialect, MathSnippetCompiler, MathSnippetKey, RenderedMathSnippet};
 pub use text::{byte_to_utf16, utf16_to_byte};
 
@@ -286,7 +285,7 @@ pub struct EditorView {
     dirty: text::Unchanged,
     analysis: analysis::State,
     review: diff::Review,
-    hint_config: crate::InlayHintsConfig,
+    hint_config: InlayHintsConfig,
     ide: ide::Queries,
     follow: Option<Task<()>>,
     cursor_serial: u64,
@@ -558,19 +557,6 @@ impl EditorView {
             cx.notify();
         }
     }
-    pub fn set_ide(&mut self, service: Option<Arc<dyn IdeService>>, cx: &mut Context<Self>) {
-        self.set_ide_service(service, cx);
-    }
-    /// Compiler-backed preview jumps remain independent of language service requests.
-    pub fn set_ide_service(
-        &mut self,
-        service: Option<Arc<dyn IdeService>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.ide.service = service;
-        cx.notify();
-    }
-
     /// Invalidate earlier queries immediately. Revisions and builds are
     /// independent, for example when an included file changes on disk.
     pub fn set_build(&mut self, build: BuildId, cx: &mut Context<Self>) {

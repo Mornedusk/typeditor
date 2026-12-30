@@ -73,9 +73,6 @@ impl Retired {
         pin(&mut self.outlines, &p.search.outline);
         pin(&mut self.sources, &p.publication.source_map);
         pin(&mut self.diagnostics, &p.publication.diagnostics);
-        if let Some(world) = &p.world {
-            self.world(world);
-        }
         if let Some(lease) = &p.lease {
             self.world(&lease.world);
             let snapshot = &lease.snapshot;

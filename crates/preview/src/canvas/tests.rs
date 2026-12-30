@@ -12,19 +12,13 @@ use typst_library::{
 pub(super) mod compile_status {
     use super::*;
     use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
-    use typeditor_core::contracts::{CompletionItem, CursorQuery, HoverInfo, ServiceError};
+    use typeditor_core::contracts::{CursorQuery, ServiceError};
 
     #[derive(Default)]
     struct TestIde {
         click: Option<(BuildId, u64, SourceLocation)>,
     }
     impl IdeService for TestIde {
-        fn complete(&self, _: CursorQuery, _: bool) -> Result<Vec<CompletionItem>, ServiceError> {
-            Err(ServiceError::NotReady)
-        }
-        fn hover(&self, _: CursorQuery) -> Result<Option<HoverInfo>, ServiceError> {
-            Err(ServiceError::NotReady)
-        }
         fn jump_from_click(&self, query: ClickQuery) -> Result<JumpTarget, ServiceError> {
             self.click
                 .as_ref()

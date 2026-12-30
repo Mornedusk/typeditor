@@ -91,12 +91,11 @@ struct Project {
     syntax: Mutex<index::SyntaxCache>,
 }
 
-/// All fields belong to one atomic publication. On failure the IDE can still
-/// query the new broken source, while navigation uses the retained lease.
+/// A failed publication retains only the last successful navigation lease.
+/// Its own frozen world is retired as soon as compilation finishes.
 struct Published {
     publication: Arc<BuildPublication>,
     lease: Option<IdeLease>,
-    world: Option<Arc<dyn FrozenWorld>>,
     search: Arc<SearchIndex>,
     graph: Arc<DependencyGraph>,
 }
@@ -532,7 +531,7 @@ impl Entry {
             s.timing.pages = snapshot.pages.len();
             Some(IdeLease {
                 snapshot,
-                world: world.clone(),
+                world: transient.world.take().expect("compiled world"),
             })
         } else {
             self.previous()
@@ -551,7 +550,6 @@ impl Entry {
             Published {
                 publication: Arc::new(publication),
                 lease,
-                world: transient.world.take(),
                 search,
                 graph,
             },
@@ -581,7 +579,6 @@ impl Entry {
             Published {
                 publication: Arc::new(publication),
                 lease,
-                world: None,
                 search: Arc::default(),
                 graph: Arc::new(DependencyGraph {
                     build_id: id,

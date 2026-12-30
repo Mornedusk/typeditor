@@ -233,7 +233,6 @@ impl Workbench {
                 }
                 v.set_preview_snapshot(None, cx);
                 v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
-                v.set_ide(Some(p.compiler.clone()), cx);
                 v.set_build(p.wanted, cx);
                 p.bind_lsp(v, &t.path, self.settings.lsp_enabled, cx);
             })
@@ -271,7 +270,6 @@ impl Workbench {
         let view = cx.new(|cx| EditorView::new(doc.doc, &self.settings.editor_theme(), w, cx));
         view.update(cx, |v, cx| {
             v.set_build(p.wanted, cx);
-            v.set_ide(Some(p.compiler.clone()), cx);
             v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
             self.style_editor(v, w, cx);
             p.bind_lsp(v, &doc.path, self.settings.lsp_enabled, cx);

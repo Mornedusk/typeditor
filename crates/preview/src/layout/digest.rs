@@ -220,6 +220,8 @@ pub(super) struct Digests {
     pub cancel: AtomicBool,
     #[cfg(test)]
     pub gate: Option<super::tests::Gate>,
+    #[cfg(test)]
+    pub page_gate: Option<(u32, super::tests::Gate)>,
     progress: AtomicUsize,
     sender: Sender<RenderDemand>,
     priority: Receiver<RenderDemand>,
@@ -237,6 +239,8 @@ impl Default for Digests {
             cancel: AtomicBool::new(false),
             #[cfg(test)]
             gate: None,
+            #[cfg(test)]
+            page_gate: None,
             pages: OnceLock::new(),
             reverse: OnceLock::new(),
         }
@@ -368,6 +372,12 @@ impl Digests {
             if self.cancel.load(Ordering::Relaxed) {
                 return None;
             }
+            #[cfg(test)]
+            if let Some((number, gate)) = &self.page_gate
+                && i + 1 == *number as usize
+            {
+                gate.block();
+            }
             if pages[i].set(digest).is_ok() {
                 self.progress.fetch_add(1, Ordering::Release);
             }
@@ -378,10 +388,7 @@ impl Digests {
         let batch = lanes.len() * 4;
         for base in (0..n).step_by(batch) {
             if let Ok(demand) = self.priority.try_recv() {
-                let urgent = demand
-                    .target_page
-                    .into_iter()
-                    .chain(super::center_out(&demand.visible));
+                let urgent = super::demand_order(&demand);
                 for page in urgent.take(64).filter(|&p| p > 0 && p as usize <= n) {
                     if verify(&mut lanes[0], (page - 1) as usize).is_none() {
                         return;

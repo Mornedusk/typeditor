@@ -46,15 +46,20 @@ pub(crate) use raster::UPLOAD_LIMIT;
 #[cfg(test)]
 mod tests;
 
-// Priority order is shared by the digest worker and the foreground heap.
-fn center_out(visible: &[crate::contracts::VisiblePage]) -> impl Iterator<Item = u32> + '_ {
+// Index, dispatch and promote the target once before the center-out walk.
+fn demand_order(demand: &crate::contracts::RenderDemand) -> impl Iterator<Item = u32> + '_ {
+    let visible = &demand.visible;
     let middle = visible.len() / 2;
-    (0..visible.len()).map(move |step| {
+    let center_out = (0..visible.len()).map(move |step| {
         let idx = if step.is_multiple_of(2) {
             middle + step / 2
         } else {
             middle - step.div_ceil(2)
         };
         visible[idx].page_1based
-    })
+    });
+    let target = demand.target_page;
+    target
+        .into_iter()
+        .chain(center_out.filter(move |&p| Some(p) != target))
 }

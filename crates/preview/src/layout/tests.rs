@@ -2050,6 +2050,118 @@ impl Gate {
 }
 
 #[test]
+fn late_second_digest_and_reverse_completion_preserve_target_upload_order() {
+    let doc = snapshot(
+        1,
+        vec![
+            page(4096., 2048., Color::WHITE),
+            page(40., 40., Color::WHITE),
+        ],
+    );
+    let mut engine = RenderEngine::try_default().unwrap();
+    engine.set_worker_count(2);
+    let (digest, indexing, release_digest) = Gate::new();
+    let (raster, rendering, release_raster) = Gate::new();
+    engine.digest_gate = Some((2, digest));
+    engine.next_raster_gate = Some(raster);
+    engine.publish(Some(doc.clone()));
+    let mut d = demand(&doc, 1, [1, 2]);
+    d.target_page = Some(1);
+    engine.demand_native(d, &[], 1.);
+
+    // Synchronize on worker state. Time only bounds a broken test.
+    fn pump_until(engine: &mut RenderEngine, done: impl Fn(&RenderEngine) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done(engine) {
+            engine.pump();
+            assert!(Instant::now() < deadline, "{:?}", engine.stats());
+            std::thread::yield_now();
+        }
+    }
+    pump_until(&mut engine, |_| {
+        !indexing.is_empty() && !rendering.is_empty()
+    });
+    assert!(engine.digest(1).is_some());
+    assert!(engine.digest(2).is_none());
+    assert_eq!(engine.stats().active_workers, 1);
+
+    // Rebuild while page 1 is in flight. Only page 2 can complete first.
+    drop(release_digest);
+    pump_until(&mut engine, |e| e.stats().ready_items == 1);
+    assert_eq!(engine.stats().active_workers, 1);
+    drop(release_raster);
+    pump_until(&mut engine, |e| e.stats().ready_items == 2);
+
+    engine.begin_frame();
+    let first = engine.take_ready(raster::UPLOAD_LIMIT).unwrap();
+    assert_eq!(first.page_1based, 1);
+    assert_eq!(first.buffer.pixels().len(), raster::UPLOAD_LIMIT);
+    assert!(engine.take_ready(0).is_none());
+    assert_eq!(engine.stats().ready_items, 1);
+    engine.begin_frame();
+    let second = engine.take_ready(raster::UPLOAD_LIMIT).unwrap();
+    assert_eq!(second.page_1based, 2);
+    assert_eq!(second.buffer.pixels().len(), 6400);
+    assert_eq!(engine.stats().ready_items, 0);
+}
+
+#[test]
+fn changing_target_reorders_ready_pages_without_rerasterizing() {
+    let doc = snapshot(
+        1,
+        vec![page(40., 40., Color::WHITE), page(50., 50., Color::WHITE)],
+    );
+    let mut engine = RenderEngine::try_default().unwrap();
+    engine.publish(Some(doc.clone()));
+    until(&mut engine, |e| e.indexed());
+    let mut d = demand(&doc, 1, [1, 2]);
+    d.target_page = Some(2);
+    engine.demand_native(d.clone(), &[], 1.);
+    until(&mut engine, |e| e.stats().ready_items == 2);
+    d.view_epoch = ViewEpoch(2);
+    d.target_page = Some(1);
+    engine.demand_native(d, &[], 1.);
+    engine.pump();
+    for page in [1, 2] {
+        let out = engine.take_ready(raster::UPLOAD_LIMIT).unwrap();
+        assert_eq!(out.page_1based, page);
+        assert_eq!(out.view_epoch, ViewEpoch(2));
+    }
+    assert_eq!(engine.stats().raster_count, 2);
+}
+
+#[test]
+fn full_dispatch_heap_still_reorders_retained_visible_tail() {
+    let doc = snapshot(
+        1,
+        (1..=68)
+            .map(|i| page(f64::from(i), 10., Color::WHITE))
+            .collect(),
+    );
+    let mut engine = RenderEngine::try_default().unwrap();
+    engine.set_worker_count(1);
+    engine.publish(Some(doc.clone()));
+    until(&mut engine, |e| e.indexed());
+    let mut d = demand(&doc, 1, [1, 2, 3]);
+    d.target_page = Some(1);
+    engine.demand_native(d, &[], 1.);
+    until(&mut engine, |e| e.stats().ready_items == 3);
+
+    // New pages fill the heap before the center-out walk reaches 2 and 1.
+    let mut expanded = demand(&doc, 2, 1..=68);
+    expanded.target_page = Some(3);
+    engine.demand_native(expanded, &[], 1.);
+    engine.pump();
+    assert_eq!(engine.stats().queued, 63);
+    for page in [3, 2, 1] {
+        assert_eq!(
+            engine.take_ready(raster::UPLOAD_LIMIT).unwrap().page_1based,
+            page
+        );
+    }
+}
+
+#[test]
 fn visible_raster_completes_with_index_and_speculation_parked_at_every_limit() {
     let book = |generation, color: Color| {
         snapshot(

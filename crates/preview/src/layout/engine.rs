@@ -234,6 +234,10 @@ pub struct RenderEngine {
     pub(super) prewarm_gate: Option<super::tests::Gate>,
     #[cfg(test)]
     pub(super) index_gate: Option<super::tests::Gate>,
+    #[cfg(test)]
+    pub(super) digest_gate: Option<(u32, super::tests::Gate)>,
+    #[cfg(test)]
+    pub(super) next_raster_gate: Option<super::tests::Gate>,
     worker_limit: usize,
     doc: Option<Arc<PreviewSnapshot>>,
     digests: Arc<Digests>,
@@ -316,6 +320,10 @@ impl RenderEngine {
             prewarm_gate: None,
             #[cfg(test)]
             index_gate: None,
+            #[cfg(test)]
+            digest_gate: None,
+            #[cfg(test)]
+            next_raster_gate: None,
             worker_limit,
             doc: None,
             digests: Arc::default(),
@@ -333,7 +341,7 @@ impl RenderEngine {
             queue: BinaryHeap::with_capacity(HEAP_LIMIT),
             running: HashMap::new(),
             ready: Vec::with_capacity(READY_LIMIT),
-            seen: HashSet::with_capacity(HEAP_LIMIT),
+            seen: HashSet::with_capacity(HEAP_LIMIT + READY_LIMIT),
             failed: LruCache::new(
                 std::num::NonZeroUsize::new(FAILURE_LIMIT).expect("positive failure bound"),
             ),
@@ -375,8 +383,10 @@ impl RenderEngine {
         self.doc = next.clone();
         if let Some(doc) = next {
             #[cfg(test)]
-            if let Some(gate) = self.index_gate.take() {
-                Arc::get_mut(&mut self.digests).expect("fresh index").gate = Some(gate);
+            {
+                let index = Arc::get_mut(&mut self.digests).expect("fresh index");
+                index.gate = self.index_gate.take();
+                index.page_gate = self.digest_gate.take();
             }
             let digests = self.digests.clone();
             self.index_pool.spawn(move || digests.index(&doc, previous));
@@ -716,26 +726,47 @@ impl RenderEngine {
 
     fn build_queue(&mut self, d: &RenderDemand) {
         self.seen.clear();
-        let mut rank = 0;
+        // A refined grid or a shorter speculative window can leave a retained
+        // buffer outside this walk. Never let it keep an old target's rank.
+        for out in &mut self.ready {
+            if out.job.tier != Tier::Prewarm {
+                out.job.rank = usize::MAX;
+            }
+        }
+        let mut next_rank = 0;
         let mut enqueue =
             |this: &mut Self, page: u32, tier: Tier, key: RasterKey, native: Option<NativeView>| {
-                if this.queue.len() >= HEAP_LIMIT {
+                // Every demanded key consumes a position, including jobs that
+                // are still running when a later digest triggers this rebuild.
+                let rank = next_rank;
+                next_rank += 1;
+                let resident = match tier {
+                    Tier::Visible => this.cache.pin(key),
+                    _ => this.cache.resident(key),
+                };
+                if resident {
                     return;
                 }
-                let thumb = tier == Tier::Thumbnail;
-                if this.cache.resident(key) {
+                if let Some(out) = this.ready.iter_mut().find(|out| out.job.key() == key) {
+                    // Identical pixels may appear on multiple pages or tiers.
+                    // The first occurrence owns the highest demand priority.
+                    if this.seen.insert(key) {
+                        out.job.tier = tier;
+                        out.job.rank = rank;
+                    }
                     return;
                 }
-                if this.running.contains_key(&key)
+                if this.queue.len() >= HEAP_LIMIT
+                    || (this.resume.is_some() && d.target_page != Some(page))
+                    || this.running.contains_key(&key)
                     || this.blocked(key, d.view_epoch)
                     || (tier != Tier::Visible && this.prefetched.contains(&key))
                     || this.cache.retiring(key)
-                    || this.ready.iter().any(|out| out.job.key() == key)
                     || !this.seen.insert(key)
                 {
                     return;
                 }
-                let Some(mut charge) = Charge::new(key, thumb) else {
+                let Some(mut charge) = Charge::new(key, tier == Tier::Thumbnail) else {
                     return;
                 };
                 if let Some(v) = native {
@@ -751,34 +782,15 @@ impl RenderEngine {
                     tier,
                     rank,
                 });
-                rank += 1;
             };
-        // Pin the whole visible set independently of the dispatch window.
-        // A warm tail must not be evicted while the first 64 cells render.
-        for view in self.native.values() {
-            for key in view.keys() {
-                self.cache.pin(key);
-            }
-        }
-        // A fling can cross several costly figure pages per render. Keep
-        // the last resident cells visible, but wait for the actual landing
-        // before launching irreversible work unless there is an explicit target.
+        // Walk the entire visible set even during a fling or with a full heap.
+        // The tail still needs pinning and retained buffers need their new rank.
         let mut waiting = false;
-        for page in d
-            .target_page
-            .into_iter()
-            .chain(super::center_out(&d.visible))
-        {
-            if self.resume.is_some() && d.target_page != Some(page) {
-                continue;
-            }
+        for page in super::demand_order(d) {
             waiting |= self.digest(page).is_none();
             if let Some(view) = self.native.get(&page).copied() {
                 for key in view.keys() {
                     enqueue(self, page, Tier::Visible, key, Some(view));
-                    if self.queue.len() == HEAP_LIMIT {
-                        return;
-                    }
                 }
             } else if d.target_page == Some(page) {
                 // Before navigation lands, warm the target's first native cell.
@@ -986,12 +998,14 @@ impl RenderEngine {
         );
         self.cache.stats.raster_count += 1;
         #[cfg(test)]
-        let gate = self.prewarm_gate.clone();
+        let gate = if job.tier == Tier::Prewarm {
+            self.prewarm_gate.clone()
+        } else {
+            self.next_raster_gate.take()
+        };
         self.raster_pool.spawn(move || {
             #[cfg(test)]
-            if job.tier == Tier::Prewarm
-                && let Some(gate) = gate
-            {
+            if let Some(gate) = gate {
                 gate.block();
             }
             let start = Instant::now();

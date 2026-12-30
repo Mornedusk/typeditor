@@ -77,13 +77,12 @@ impl Workbench {
         default: String,
         cx: &mut Cx,
     ) -> Div {
-        let editing = self.settings.dialog.editing == field;
         let enabled = field != EditField::Tinymist || self.settings.lsp_enabled;
+        let editing = enabled && self.settings.dialog.editing == field;
         let label = path.map_or(default, |p| p.display().to_string());
         let tip = label.clone();
         let ui = self.ui();
         col()
-            .when(!enabled, |d| d.opacity(0.65))
             .child(
                 row()
                     .map(|row| {
@@ -95,28 +94,40 @@ impl Workbench {
                                 ),
                             )
                         } else {
-                            row.child(
+                            let id = SharedString::from(format!("path-{field:?}"));
+                            let value = if enabled {
                                 super::row()
-                                    .id(SharedString::from(format!("path-{field:?}")))
+                                    .id(id)
+                                    .tab_index(0)
+                                    .cursor_text()
+                                    .focus_visible(move |d| {
+                                        d.shadow(controls::focus_ring(ui.accent_brand))
+                                    })
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    .on_click(
+                                        cx.listener(move |s, _, w, cx| s.start_edit(field, w, cx)),
+                                    )
+                            } else {
+                                self.disabled_control(
+                                    id,
+                                    Role::TextInput,
+                                    label.clone(),
+                                    L::EnableService,
+                                )
+                                .rounded_r_none()
+                            };
+                            row.child(
+                                value
                                     .debug_selector(move || format!("path-{field:?}"))
                                     .h(px(26.))
                                     .flex_1()
                                     .min_w_0()
                                     .px(px(8.))
                                     .border_1()
-                                    .border_color(rgb(ui.border_strong))
+                                    .border_color(rgb(self.theme.control_border()))
                                     .rounded_l(px(ROW_RADIUS))
                                     .bg(rgb(self.well()))
                                     .text_size(px(12.))
-                                    .focus_visible(move |d| {
-                                        d.shadow(controls::focus_ring(ui.accent_brand))
-                                    })
-                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                    .when(enabled, |d| {
-                                        d.tab_index(0).cursor_text().on_click(cx.listener(
-                                            move |s, _, w, cx| s.start_edit(field, w, cx),
-                                        ))
-                                    })
                                     .child(
                                         div()
                                             .min_w_0()
@@ -129,7 +140,7 @@ impl Workbench {
                     })
                     .child(self.path_suffix(
                         field,
-                        enabled && path.is_some() && !matches!(field, EditField::FontPath(_)),
+                        path.is_some() && !matches!(field, EditField::FontPath(_)),
                         cx,
                         move |s, w, cx| s.browse_path(field, w, cx),
                     )),
@@ -168,11 +179,14 @@ impl Workbench {
                         }),
                 )
             })
-            .child(self.source_choices(field, cx))
+            .when(enabled && path.is_some(), |d| {
+                d.child(self.source_choices(field, cx))
+            })
     }
     pub(super) fn font_directories(&self, layout: ui::SheetLayout, w: &Window, cx: &mut Cx) -> Div {
         let c = &self.settings;
         let i = c.dialog.font_index;
+        let no_dir = (i >= c.font_paths.len()).then_some(L::NoFontDirectory);
         let actions = row()
             .gap(px(2.))
             .child(self.form_button(
@@ -183,11 +197,11 @@ impl Workbench {
                 cx,
                 |s, w, cx| s.browse_path(EditField::None, w, cx),
             ))
-            .child(self.form_button(
+            .child(self.form_button_if(
                 "remove-dir",
-                "minus",
-                c.label(L::RemoveFolder),
+                ("minus", c.label(L::RemoveFolder)),
                 false,
+                no_dir,
                 cx,
                 move |s, w, cx| {
                     if i < s.settings.font_paths.len() {
@@ -198,11 +212,11 @@ impl Workbench {
                     }
                 },
             ))
-            .child(self.form_button(
+            .child(self.form_button_if(
                 "scan-dir",
-                "retry",
-                c.label(L::Scan),
+                ("retry", c.label(L::Scan)),
                 false,
+                no_dir,
                 cx,
                 |s, w, cx| s.scan_fonts(w, cx),
             ));

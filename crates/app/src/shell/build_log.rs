@@ -3,23 +3,63 @@
 use super::*;
 use settings::Label as L;
 use std::fmt::Write as _;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 const LOG_LIMIT: usize = 4000;
 const DIAGNOSTIC_LIMIT: usize = 50;
 
-fn now() -> OffsetDateTime {
-    OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc())
+/// Resolve the event's offset at ingestion (including DST), never during paint.
+/// A real zero offset and a failed local-zone lookup have distinct provenance.
+#[derive(Clone, Copy)]
+pub(super) struct EventTime {
+    local: OffsetDateTime,
+    fallback: bool,
 }
 
-fn timestamp(at: OffsetDateTime) -> String {
-    format!(
-        "[{:02}:{:02}:{:02}.{:03}]",
-        at.hour(),
-        at.minute(),
-        at.second(),
-        at.millisecond()
-    )
+impl EventTime {
+    pub(super) fn now() -> Self {
+        Self::localize(OffsetDateTime::now_utc())
+    }
+
+    pub(super) fn from_epoch_ms(ms: u64) -> Option<Self> {
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+            .ok()
+            .map(Self::localize)
+    }
+
+    fn localize(utc: OffsetDateTime) -> Self {
+        Self::at_offset(utc, UtcOffset::local_offset_at(utc).ok())
+    }
+
+    pub(super) fn at_offset(utc: OffsetDateTime, offset: Option<UtcOffset>) -> Self {
+        let local = offset.and_then(|zone| utc.checked_to_offset(zone));
+        Self {
+            local: local.unwrap_or(utc),
+            fallback: local.is_none(),
+        }
+    }
+
+    pub(super) fn clock(self) -> String {
+        let at = self.local;
+        format!(
+            "[{:02}:{:02}:{:02}.{:03}]{}",
+            at.hour(),
+            at.minute(),
+            at.second(),
+            at.millisecond(),
+            if self.fallback { " UTC" } else { "" }
+        )
+    }
+
+    pub(super) fn full(self) -> String {
+        format!(
+            "{} {} {}{}",
+            self.local.date(),
+            self.clock(),
+            self.local.offset(),
+            if self.fallback { " (UTC fallback)" } else { "" }
+        )
+    }
 }
 
 fn relative(root: &Path, file: &Path) -> String {
@@ -153,7 +193,7 @@ fn format_name(format: ExportFormat) -> String {
 #[derive(Clone, Copy)]
 pub(super) struct Stamp {
     order: u64,
-    at: OffsetDateTime,
+    at: EventTime,
     build: BuildId,
 }
 
@@ -244,11 +284,22 @@ impl Record {
         }
     }
 
+    fn message_ink(&self, ui: UiColorTokens) -> u32 {
+        match self.line {
+            Line::Build(_) | Line::Omitted(_) | Line::Detail { hint: true, .. } => {
+                ui.text_secondary
+            }
+            Line::Detail { .. } if self.level == Level::Error => ui.diagnostic_error,
+            _ if self.level == Level::Error => ui.text_secondary,
+            _ => ui.text_primary,
+        }
+    }
+
     fn plain(&self, settings: &Settings) -> String {
         let message = self.message(settings);
         let label = self.label(settings);
         if self.header() {
-            format!("{} {label}  {message}", timestamp(self.stamp.at))
+            format!("{} {label}  {message}", self.stamp.at.clock())
         } else if label.is_empty() {
             format!("    {message}")
         } else {
@@ -343,7 +394,7 @@ impl BuildLog {
         self.next += 1;
         Stamp {
             order: self.next,
-            at: now(),
+            at: EventTime::now(),
             build,
         }
     }
@@ -451,15 +502,13 @@ fn support_log(
     rows: &VecDeque<Arc<Record>>,
     settings: &Settings,
 ) -> String {
-    let at = now();
+    let at = EventTime::now();
     let mut text = format!(
-        "Typeditor Build Log\nProject: {}\nRoot: {}\nMain: {}\nExported: {} {} {}\nHistory: all retained rows\n\n",
+        "Typeditor Build Log\nProject: {}\nRoot: {}\nMain: {}\nExported: {}\nHistory: all retained rows\n\n",
         name(root),
         root.display(),
         relative(root, main),
-        at.date(),
-        timestamp(at),
-        at.offset()
+        at.full()
     );
     for row in rows {
         let _ = writeln!(text, "{}", row.plain(settings));
@@ -481,14 +530,14 @@ impl Workbench {
         let message = record.message(&self.settings);
         let build = record.stamp.build;
         let tooltip = if record.header() {
-            format!("{} {label}  {message}", timestamp(record.stamp.at))
+            format!("{} {label}  {message}", record.stamp.at.full())
         } else {
             format!(
                 "{label} {message}\n{} #{}.{}  {}",
                 self.t(K::BuildVersion),
                 build.project_epoch,
                 build.r#gen,
-                timestamp(record.stamp.at)
+                record.stamp.at.full()
             )
         };
         base = base
@@ -502,7 +551,7 @@ impl Workbench {
                     .build(w, cx)
             });
         if record.header() {
-            base = base.child(timestamp(record.stamp.at));
+            base = base.child(record.stamp.at.clock());
         } else {
             base = base.pl(px(if label.is_empty() { 48. } else { 24. }));
         }
@@ -528,13 +577,25 @@ impl Workbench {
                     }
                 }));
         }
-        let ink = if label.is_empty() {
-            ui.text_secondary
-        } else if record.level == Level::Error {
-            color
-        } else {
-            ui.text_primary
+        let ink = record.message_ink(ui);
+        let error = match &record.line {
+            Line::Compiler(error)
+            | Line::Export {
+                phase: ExportPhase::Failed(error),
+                ..
+            } => Some(error),
+            _ => None,
         };
+        let accent = error.filter(|e| !e.is_empty()).map(|e| {
+            (
+                message.len() - e.len()..message.len(),
+                HighlightStyle {
+                    color: Some(rgb(ui.diagnostic_error).into()),
+                    ..Default::default()
+                },
+            )
+        });
+        let message = StyledText::new(message.replace(['\n', '\r'], " ")).with_highlights(accent);
         Some(
             base.when(!label.is_empty(), |row| {
                 row.child(chrome::icon(glyph, 14., color)).child(
@@ -551,7 +612,7 @@ impl Workbench {
                     .min_w_0()
                     .truncate()
                     .text_color(rgb(ink))
-                    .child(message.replace(['\n', '\r'], " ")),
+                    .child(message),
             )
             .into_any_element(),
         )
@@ -763,7 +824,7 @@ impl Workbench {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::shell::tests::{Temp, WORKFLOW, wait};
     use drawer::Problems;
@@ -778,6 +839,35 @@ mod tests {
             assert_eq!(Level::Error.style(ui), ("error", ui.diagnostic_error));
             assert_eq!(Level::Warning.style(ui), ("warning", ui.diagnostic_warning));
         }
+    }
+
+    #[test]
+    fn failed_summary_is_neutral_but_error_and_tag_are_crimson() {
+        let mut log = BuildLog::default();
+        record(
+            &mut log,
+            &publication(CompileOutcome::Failure, vec![item(Severity::Error, 2)]),
+        );
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let ui = *Theme::new(mode).ui();
+            assert_eq!(log.all[0].level.style(ui).1, ui.diagnostic_error);
+            assert_eq!(log.all[0].message_ink(ui), ui.text_secondary);
+            assert_eq!(log.all[1].message_ink(ui), ui.diagnostic_error);
+        }
+    }
+
+    pub(in crate::shell) fn build_clock(at: EventTime) -> String {
+        let mut log = BuildLog::default();
+        let p = publication(CompileOutcome::Failure, vec![]);
+        let mut stamp = log.reserve(p.id);
+        stamp.at = at;
+        log.insert(stamp.publication(
+            Path::new("project"),
+            Path::new("main.typ"),
+            &p,
+            &Problems::new(&p.diagnostics),
+        ));
+        log.all[0].plain(&english())
     }
 
     fn english() -> Settings {
@@ -938,7 +1028,15 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{text}");
         }
-        assert_eq!(timestamp(d.logs.all[0].stamp.at).len(), 14);
+        assert_eq!(
+            d.logs.all[0]
+                .stamp
+                .at
+                .clock()
+                .trim_end_matches(" UTC")
+                .len(),
+            14
+        );
         d.logs.filtered = false;
         assert_eq!(d.logs.len(), 8);
     }
@@ -998,7 +1096,7 @@ mod tests {
         let text = support_log(project.root(), project.main(), &d.logs.all, &settings);
         let build_id = format!("#{}.{}", build.project_epoch, build.r#gen);
         for expected in [
-            &format!("{} FAIL  {build_id}", timestamp(stamp.at)),
+            &format!("{} FAIL  {build_id}", stamp.at.clock()),
             "kept 1p  ·  Files 1 · Errors 1 · Warnings 1",
             "[ERROR] main.typ:4:2",
             "↳ hint: main.typ:1:1  define the variable",

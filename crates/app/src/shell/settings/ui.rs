@@ -655,23 +655,24 @@ impl Workbench {
             "settings-back"
         };
         let state = filter.clone();
-        self.action(id, "", false, cx, move |s, w, cx| {
-            if enabled && s.commit_pending(w, cx) {
-                state.update(cx, |f, cx| {
-                    f.history(s, forward, w, cx);
+        self.form_action(
+            id,
+            label,
+            (!enabled).then_some(L::NoHistory),
+            cx,
+            move |s, w, cx| {
+                if s.commit_pending(w, cx) {
+                    state.update(cx, |f, cx| {
+                        f.history(s, forward, w, cx);
+                        cx.notify()
+                    });
                     cx.notify()
-                });
-                cx.notify()
-            }
-        })
+                }
+            },
+        )
         .debug_selector(move || id.into())
-        .icon_hint(label)
         .size(px(24.))
         .p_0()
-        .when(enabled, |d| d.tab_index(0))
-        .when(!enabled, |d| {
-            d.cursor_default().text_color(rgb(self.ui().text_muted))
-        })
         .text_size(px(16.))
         .child(if forward { "→" } else { "←" })
     }
@@ -680,6 +681,8 @@ impl Workbench {
         let s = self.theme.mode().surfaces();
         row()
             .debug_selector(|| "settings-footer".into())
+            .rounded_bl(px(DIALOG_RADIUS - 1.))
+            .rounded_br(px(DIALOG_RADIUS - 1.))
             .h(px(50.))
             .flex_shrink_0()
             .bg(rgb(ui.bg_sidebar))

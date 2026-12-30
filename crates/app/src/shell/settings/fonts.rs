@@ -226,26 +226,26 @@ impl Workbench {
             FallbackAction::Remove,
         ] {
             let (glyph, label) = op.caption();
-            if op.available(i, cfg.fallback_fonts.len()) {
-                line = line.child(self.form_button(
+            let reason = (!op.available(i, cfg.fallback_fonts.len())).then_some(
+                if i == 0 && matches!(op, FallbackAction::Earlier) {
+                    L::FirstFont
+                } else {
+                    L::LastFont
+                },
+            );
+            line = line.child(
+                self.form_button_if(
                     (glyph, i),
-                    glyph,
-                    cfg.label(label),
+                    (glyph, cfg.label(label)),
                     false,
+                    reason,
                     cx,
                     move |s, w, cx| {
                         s.change_settings(w, cx, |c| op.apply(i, &mut c.fallback_fonts))
                     },
-                ));
-            } else {
-                line = line.child(
-                    row()
-                        .size(px(24.))
-                        .justify_center()
-                        .opacity(0.45)
-                        .child(chrome::icon(glyph, 14., self.ui().text_muted)),
-                );
-            }
+                )
+                .debug_selector(move || format!("fallback-{glyph}-{i}")),
+            );
         }
         line
     }

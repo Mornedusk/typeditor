@@ -153,7 +153,6 @@ struct Picker {
     search: String,
     empty: String,
     apply: ApplyChoice,
-    disabled: bool,
     background: u32,
 }
 
@@ -201,12 +200,10 @@ impl RenderOnce for Picker {
         let divider = cx.theme().input;
         let select = Select::new(&state)
             .focus_ring(false)
-            .when(
-                !self.disabled && state.focus_handle(cx).contains_focused(w, cx),
-                |d| d.shadow(focus_ring_color(cx.theme().ring)),
-            )
+            .when(state.focus_handle(cx).contains_focused(w, cx), |d| {
+                d.shadow(focus_ring_color(cx.theme().ring))
+            })
             .small()
-            .disabled(self.disabled)
             .h(px(26.))
             .rounded(px(ROW_RADIUS))
             .pl(px(8.))
@@ -326,24 +323,41 @@ impl Workbench {
             "font-size" | "line-height" | "tab-width" | "minimap-width" | "raster-workers" => 76.,
             _ => 216.,
         };
-        col()
+        let frame = col()
             .w(px(width))
             .max_w_full()
             .h(px(26.))
-            .debug_selector(|| id.into())
-            .child(Picker {
-                disabled: id == "minimap-width" && !self.settings.minimap_enabled,
-                background: self.well(),
-                id,
-                options,
-                selected,
-                placeholder: self.settings.label(L::SystemDefault),
-                search: self.t(K::Search),
-                empty: self.t(K::NoResults),
-                apply: Box::new(move |i, w, cx| {
-                    let _ = view.update(cx, |s, cx| change(s, i, w, cx));
-                }),
-            })
+            .debug_selector(|| id.into());
+        if id == "minimap-width" && !self.settings.minimap_enabled {
+            let value = selected
+                .and_then(|i| options.labels.get(i))
+                .map(|r| r.title())
+                .unwrap_or_default();
+            return frame.child(
+                self.disabled_control(id, Role::ComboBox, value.to_string(), L::DisabledOption)
+                    .size_full()
+                    .px(px(6.))
+                    .border_1()
+                    .border_color(rgb(self.theme.control_border()))
+                    .bg(rgb(self.well()))
+                    .text_size(px(12.))
+                    .child(value)
+                    .child(spacer())
+                    .child(chrome::icon("chevron-down", 12., self.ui().text_muted)),
+            );
+        }
+        frame.child(Picker {
+            background: self.well(),
+            id,
+            options,
+            selected,
+            placeholder: self.settings.label(L::SystemDefault),
+            search: self.t(K::Search),
+            empty: self.t(K::NoResults),
+            apply: Box::new(move |i, w, cx| {
+                let _ = view.update(cx, |s, cx| change(s, i, w, cx));
+            }),
+        })
     }
 
     pub(super) fn select<T: Clone + Eq + 'static>(
@@ -541,6 +555,69 @@ impl Check {
 }
 
 impl Workbench {
+    // A disabled control never acquires the live action's hover, click or focus
+    // listeners. GPUI exposes AccessKit's disabled flag through synthetic nodes.
+    pub(super) fn disabled_control(
+        &self,
+        id: impl Into<ElementId>,
+        role: Role,
+        title: String,
+        reason: L,
+    ) -> Stateful<Div> {
+        self.disabled_field(id, role, title, reason, None)
+    }
+
+    fn disabled_field(
+        &self,
+        id: impl Into<ElementId>,
+        role: Role,
+        title: String,
+        reason: L,
+        toggled: Option<Toggled>,
+    ) -> Stateful<Div> {
+        let hint = format!("{} · {}", self.t(K::Disabled), self.settings.label(reason));
+        let description = hint.clone();
+        row()
+            .id(id)
+            .role(Role::Group)
+            .a11y_synthetic_children(move |tree| {
+                let mut node = accesskit::Node::new(role);
+                node.set_label(title);
+                node.set_description(description);
+                node.set_disabled();
+                if let Some(value) = toggled {
+                    node.set_toggled(value);
+                }
+                tree.push_child(tree.synthetic_node_id("disabled"), node);
+            })
+            .cursor_default()
+            .text_color(rgb(self.ui().text_muted))
+            .rounded(px(BUTTON_RADIUS))
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+    }
+
+    pub(super) fn form_action(
+        &self,
+        id: impl Into<ElementId>,
+        title: String,
+        reason: Option<L>,
+        cx: &mut Cx,
+        run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        if let Some(reason) = reason {
+            return self
+                .disabled_control(id, Role::Button, title, reason)
+                .flex_shrink_0()
+                .justify_center()
+                .whitespace_nowrap();
+        }
+        let accent = self.ui().accent_brand;
+        self.action(id, "", false, cx, run)
+            .tab_index(0)
+            .icon_hint(title)
+            .focus_visible(move |d| d.shadow(focus_ring(accent)))
+    }
+
     pub(super) fn form_button(
         &self,
         id: impl Into<ElementId>,
@@ -550,24 +627,35 @@ impl Workbench {
         cx: &mut Cx,
         run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
+        self.form_button_if(id, (glyph, title), labelled, None, cx, run)
+    }
+
+    pub(super) fn form_button_if(
+        &self,
+        id: impl Into<ElementId>,
+        (glyph, title): (&'static str, String),
+        labelled: bool,
+        reason: Option<L>,
+        cx: &mut Cx,
+        run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
         let ui = self.ui();
-        let icon = if glyph == "restore" {
-            svg()
-                .data(RESTORE)
-                .size(px(14.))
-                .text_color(rgb(ui.text_secondary))
+        let ink = if reason.is_some() {
+            ui.text_muted
         } else {
-            chrome::icon(glyph, 14., ui.text_secondary)
+            ui.text_secondary
         };
-        self.action(id, "", false, cx, run)
-            .tab_index(0)
-            .icon_hint(title.clone())
+        let icon = if glyph == "restore" {
+            svg().data(RESTORE).size(px(14.)).text_color(rgb(ink))
+        } else {
+            chrome::icon(glyph, 14., ink)
+        };
+        self.form_action(id, title.clone(), reason, cx, run)
             .h(px(26.))
             .px(px(8.))
             .gap(px(5.))
             .text_size(px(12.))
             .line_height(px(18.))
-            .focus_visible(move |d| d.shadow(focus_ring(ui.accent_brand)))
             .child(icon.flex_shrink_0())
             .map(|d| {
                 if labelled {
@@ -634,10 +722,42 @@ impl Workbench {
         let s = self.theme.mode().surfaces();
         let enabled = check.enabled(&self.settings);
         let checked = check.value(&self.settings);
-        let hint = if enabled {
-            entry.hint.clone()
+        let id = ("settings-check", check as usize);
+        let toggled = if checked {
+            Toggled::True
         } else {
-            self.settings.label(L::DisabledOption)
+            Toggled::False
+        };
+        let control = if enabled {
+            let hint = entry.hint.clone();
+            row()
+                .id(id)
+                .role(Role::CheckBox)
+                .aria_label(entry.title.clone())
+                .aria_description(hint.clone())
+                .aria_toggled(toggled)
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                .tab_index(0)
+                .cursor_pointer()
+                .text_color(rgb(ui.text_primary))
+                .hover(move |d| d.bg(rgb(ui.bg_elevated)))
+                .focus_visible(move |d| d.shadow(focus_ring(s.blue)))
+                .on_click(cx.listener(move |s, _, w, cx| check.change(s, w, cx)))
+        } else {
+            let reason = if !self.settings.lsp_enabled
+                && matches!(check, Check::Inlay | Check::Types | Check::Parameters)
+            {
+                L::EnableService
+            } else {
+                L::DisabledOption
+            };
+            self.disabled_field(
+                id,
+                Role::CheckBox,
+                entry.title.clone(),
+                reason,
+                Some(toggled),
+            )
         };
         let square = row()
             .debug_selector(move || format!("square-{check:?}"))
@@ -671,34 +791,12 @@ impl Workbench {
         div()
             .when(entry.field.parent().is_some(), |d| d.pl(px(INDENT)))
             .child(
-                row()
-                    .id(("settings-check", check as usize))
+                control
                     .debug_selector(move || format!("check-{check:?}"))
-                    .role(Role::CheckBox)
-                    .aria_label(entry.title.clone())
-                    .aria_description(hint.clone())
-                    .aria_toggled(if checked {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
-                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                     .min_h(px(26.))
                     .w_full()
                     .gap(px(7.))
                     .rounded(px(ROW_RADIUS))
-                    .text_color(rgb(if enabled {
-                        ui.text_primary
-                    } else {
-                        ui.text_muted
-                    }))
-                    .when(enabled, |d| {
-                        d.tab_index(0)
-                            .cursor_pointer()
-                            .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                            .focus_visible(move |d| d.shadow(focus_ring(s.blue)))
-                            .on_click(cx.listener(move |s, _, w, cx| check.change(s, w, cx)))
-                    })
                     .child(square)
                     .child(div().min_w_0().flex_1().child(entry.title.clone())),
             )
@@ -765,8 +863,8 @@ impl Workbench {
         title: String,
         active: bool,
     ) -> Stateful<Div> {
-        let ui = self.ui();
         let colors = self.theme.mode().surfaces();
+        let hover = self.theme.hover_surface(self.well());
         let hint = title.clone();
         row()
             .id((prefix, i))
@@ -783,10 +881,10 @@ impl Workbench {
             .rounded(px(ROW_RADIUS))
             .text_size(px(12.))
             .when(active, |d| {
-                d.bg(rgb(colors.active_bg(ui.bg_editor)))
+                d.bg(rgb(colors.active_bg(self.well())))
                     .font_weight(FontWeight::SEMIBOLD)
             })
-            .when(!active, |d| d.hover(move |d| d.bg(rgb(ui.bg_elevated))))
+            .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
             .focus_visible(move |d| d.border_2().border_color(rgb(colors.blue)).px(px(4.)))
             .child(div().min_w_0().truncate().child(title))
     }
@@ -873,47 +971,57 @@ impl Workbench {
     ) -> Div {
         let ui = self.ui();
         let button = |id: &str| SharedString::from(format!("{id}-{field:?}"));
-        let hint = self.settings.label(if available {
-            L::SourceList
-        } else {
-            L::NoSources
-        });
+        let disabled = (field == EditField::Tinymist && !self.settings.lsp_enabled)
+            .then_some(L::EnableService);
+        let sources = disabled.or_else(|| (!available).then_some(L::NoSources));
+        let border = self.theme.control_border();
         row()
             .flex_shrink_0()
             .h(px(26.))
             .border_y_1()
             .border_r_1()
-            .border_color(rgb(ui.border_strong))
+            .border_color(rgb(border))
             .rounded_r(px(ROW_RADIUS))
             .bg(rgb(self.well()))
             .child(
-                self.form_button(
+                self.form_button_if(
                     button("browse"),
-                    "folder",
-                    self.t(K::Browse),
+                    ("folder", self.t(K::Browse)),
                     false,
+                    disabled,
                     cx,
                     browse,
                 )
+                .debug_selector(move || format!("browse-{field:?}"))
                 .rounded_none(),
             )
             .child(
-                self.action(button("sources"), "", false, cx, move |s, _, cx| {
-                    if available {
+                self.form_action(
+                    button("sources"),
+                    self.settings.label(L::SourceList),
+                    sources,
+                    cx,
+                    move |s, _, cx| {
                         let menu = &mut s.settings.dialog.source_menu;
                         *menu = (*menu != Some(field)).then_some(field);
                         cx.notify()
-                    }
-                })
-                .icon_hint(hint)
+                    },
+                )
+                .debug_selector(move || format!("sources-{field:?}"))
                 .size(px(24.))
                 .p_0()
                 .rounded_l_none()
                 .border_l_1()
-                .border_color(rgb(ui.border_strong))
-                .when(available, |d| d.tab_index(0))
-                .when(!available, |d| d.cursor_default().opacity(0.55))
-                .child(chrome::icon("chevron-down", 12., ui.text_secondary)),
+                .border_color(rgb(border))
+                .child(chrome::icon(
+                    "chevron-down",
+                    12.,
+                    if sources.is_some() {
+                        ui.text_muted
+                    } else {
+                        ui.text_secondary
+                    },
+                )),
             )
     }
     pub(super) fn source_choices(&self, field: EditField, cx: &mut Cx) -> Div {

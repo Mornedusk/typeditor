@@ -12,6 +12,36 @@ use typeditor_preview::contracts::PreviewCommand;
 use typeditor_theme::contracts::{TextKey as K, ThemeProvider, Translator};
 
 #[test]
+fn opaque_disabled_ink_and_borders_clear_three_to_one() {
+    fn luminance(color: u32) -> f64 {
+        let linear = |shift: u32| {
+            let c = f64::from((color >> shift) & 255) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    }
+    for light in [false, true] {
+        let theme = AppSettings {
+            light,
+            ..Default::default()
+        }
+        .theme();
+        let ui = theme.ui();
+        for bg in [ui.bg_sidebar, ui.bg_window, ui.bg_editor, theme.dialog_bg()] {
+            for ink in [ui.text_muted, theme.control_border()] {
+                let (a, b) = (luminance(bg), luminance(ink));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 3., "{ink:x} on {bg:x} = {contrast}");
+            }
+        }
+    }
+}
+
+#[test]
 fn inline_preferences_upgrade_existing_settings_and_round_trip() {
     let mut cfg: AppSettings = serde_json::from_str(r#"{"font_size_px":18}"#).unwrap();
     assert_eq!(cfg.font_size_px, 18);
@@ -584,6 +614,132 @@ mod sheet {
             );
         });
         v.run_until_parked();
+    }
+
+    #[test]
+    fn settings_paint_inset_corners_and_well_selection_in_both_themes() {
+        use gpui::rgb;
+        use typeditor_theme::contracts::DIALOG_RADIUS;
+        let _lane = WORKFLOW.lock();
+        let (tmp, app, mut v, shell) = project_window("Hello");
+        for (light, wash) in [(false, 0x262b34), (true, 0xcfd7e3)] {
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.settings.light = light;
+                    s.settings.english = light;
+                    s.apply_settings(w, cx);
+                    s.settings.font_paths = vec![tmp.0.clone()];
+                    s.show(Modal::Settings, w, cx);
+                })
+            });
+            v.run_until_parked();
+            let footer = bounds(&mut v, "settings-footer");
+            v.update(|w, cx| {
+                let scale = w.scale_factor();
+                let ui = shell.read(cx).ui();
+                let radius = px(DIALOG_RADIUS - 1.).scale(scale);
+                assert!(
+                    w.painted_quads()
+                        .iter()
+                        .any(|q| q.bounds == footer.scale(scale)
+                            && q.background == rgb(ui.bg_sidebar).into()
+                            && q.corner_radii.bottom_left == radius
+                            && q.corner_radii.bottom_right == radius)
+                );
+            });
+            for (tab, id) in [
+                ("settings-tab-6", "font-dir-0"),
+                ("settings-tab-8", "harness-profile-0"),
+            ] {
+                click(&mut v, tab);
+                let item = bounds(&mut v, id);
+                v.update(|w, _| {
+                    assert!(
+                        w.painted_quads()
+                            .iter()
+                            .any(|q| q.bounds == item.scale(w.scale_factor())
+                                && q.background == rgb(wash).into()),
+                        "incorrect selection wash for {id}, light={light}"
+                    );
+                });
+            }
+            click(&mut v, "settings-done");
+        }
+        app.quit();
+    }
+
+    #[test]
+    fn unavailable_controls_explain_their_state_and_ignore_clicks() {
+        use super::{EditField, Label};
+        let _lane = WORKFLOW.lock();
+        let (tmp, app, mut v, shell) = project_window("Hello");
+        v.simulate_accessibility_activation();
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.settings.fallback_fonts = vec!["Example".into()];
+                s.show(Modal::Settings, w, cx);
+            })
+        });
+        v.run_until_parked();
+        let explains = |v: &mut VisualTestContext, reason| {
+            v.update(|w, cx| {
+                let reason = shell.read(cx).settings.label(reason);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+                assert!(
+                    tree["nodes"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .any(|n| n["aria"]["role"] == "Button"
+                            && n["aria"]["description"]
+                                .as_str()
+                                .is_some_and(|s| s.contains(&reason))),
+                    "missing disabled reason {reason}"
+                );
+            });
+        };
+        click(&mut v, "settings-tab-3");
+        explains(&mut v, Label::FirstFont);
+        explains(&mut v, Label::LastFont);
+        click(&mut v, "fallback-chevron-up-0");
+        click(&mut v, "fallback-chevron-down-0");
+        click(&mut v, "settings-tab-8");
+        explains(&mut v, Label::FixedHarness);
+        click(&mut v, "harness-remove");
+        v.update(|_, cx| assert_eq!(shell.read(cx).settings.profiles().len(), 4));
+        click(&mut v, "settings-tab-5");
+        explains(&mut v, Label::NoSources);
+        click(&mut v, "sources-Tinymist");
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(s.settings.dialog.source_menu.is_none());
+                s.settings.lsp_override_path = Some(tmp.0.join("custom-server"));
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        click(&mut v, "sources-Tinymist");
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(s.settings.dialog.source_menu, Some(EditField::Tinymist));
+                s.settings.dialog.source_menu = None;
+                s.settings.lsp_enabled = false;
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        explains(&mut v, Label::EnableService);
+        for id in ["path-Tinymist", "sources-Tinymist", "settings-restart-lsp"] {
+            click(&mut v, id);
+        }
+        v.update(|_, cx| {
+            let settings = &shell.read(cx).settings;
+            assert_eq!(settings.dialog.editing, EditField::None);
+            assert_eq!(settings.dialog.source_menu, None);
+            assert_eq!(settings.fallback_fonts, ["Example"]);
+        });
+        app.quit();
     }
 
     #[test]

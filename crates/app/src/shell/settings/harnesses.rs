@@ -518,22 +518,19 @@ impl Workbench {
                 .debug_selector(|| "harness-add".into()),
             )
             .child(
-                self.form_button(
+                self.form_button_if(
                     "remove",
-                    "minus",
-                    self.t(K::HarnessDelete),
+                    ("minus", self.t(K::HarnessDelete)),
                     false,
+                    (!removable).then_some(L::FixedHarness),
                     cx,
-                    move |s, w, cx| {
-                        if removable {
-                            s.change_settings(w, cx, |c| {
-                                c.reset_input();
-                                c.agent.remove_detail()
-                            })
-                        }
+                    |s, w, cx| {
+                        s.change_settings(w, cx, |c| {
+                            c.reset_input();
+                            c.agent.remove_detail()
+                        })
                     },
                 )
-                .when(!removable, |d| d.opacity(0.5).cursor_default())
                 .debug_selector(|| "harness-remove".into()),
             )
             .child(

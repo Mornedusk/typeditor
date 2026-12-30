@@ -1,5 +1,5 @@
 use super::*;
-use typeditor_theme::tokens::ISLAND_GAP;
+use typeditor_theme::tokens::{ISLAND_GAP, RAIL_BUTTON_SIZE};
 
 use typeditor_theme::contracts::PANE_PADDING_X;
 
@@ -309,7 +309,7 @@ impl Workbench {
             .w(px(METRICS.activity_rail_width))
             .h_full()
             .flex_shrink_0()
-            .px(px(5.))
+            .items_center()
             .py(px(6.))
             .gap(px(6.));
         for (tab, key, glyph) in [
@@ -323,13 +323,9 @@ impl Workbench {
             (None, K::Settings, "settings"),
         ] {
             if key == K::DrawerProblems {
-                rail = rail.child(spacer()).child(
-                    div()
-                        .mx(px(3.))
-                        .w(px(24.))
-                        .h(px(1.))
-                        .bg(rgb(ui.border_strong)),
-                );
+                rail = rail
+                    .child(spacer())
+                    .child(div().w(px(24.)).h(px(1.)).bg(rgb(ui.border_strong)));
             }
             let drawer = matches!(key, K::DrawerProblems | K::DrawerBuildLog);
             if drawer && self.session.project.is_none() {
@@ -371,17 +367,19 @@ impl Workbench {
                 .when(selected, |d| {
                     d.child(
                         div()
+                            .debug_selector(move || format!("rail-indicator-{glyph}"))
                             .absolute()
                             .left(px(2.))
-                            .top(px((typeditor_theme::tokens::RAIL_BUTTON_SIZE - 14.) / 2.))
+                            .top(px((RAIL_BUTTON_SIZE - 14.) / 2.))
                             .w(px(2.))
                             .h(px(14.))
                             .rounded(px(1.))
                             .bg(rgb(palette.blue)),
                     )
                 })
+                .icon_hint(hint)
                 .aria_label(self.t(key))
-                .size(px(typeditor_theme::tokens::RAIL_BUTTON_SIZE))
+                .size(px(RAIL_BUTTON_SIZE))
                 .rounded(px(TAB_RADIUS))
                 .px_0()
                 .relative()
@@ -393,8 +391,7 @@ impl Workbench {
                     } else {
                         ui.text_secondary
                     },
-                ))
-                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+                )),
             )
         }
         rail

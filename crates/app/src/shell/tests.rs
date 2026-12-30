@@ -679,15 +679,42 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
     use gpui::{px, size};
     let _lane = WORKFLOW.lock();
     let (_temp, app, mut v, shell) = project_window("= Heading");
+    let rail = v.debug_bounds("activity-rail").unwrap();
     for selector in [
+        "left-tool-files",
+        "left-tool-search",
+        "left-tool-outline",
+        "left-tool-packages",
+        "left-tool-symbols",
         "left-tool-problems",
         "left-tool-build-log",
         "left-tool-settings",
     ] {
-        assert_eq!(
-            v.debug_bounds(selector).unwrap().size,
-            size(px(30.), px(30.))
-        );
+        let button = v.debug_bounds(selector).unwrap();
+        assert_eq!(button.size, size(px(28.), px(28.)), "{selector}");
+        assert_eq!(button.left() - rail.left(), px(6.), "{selector}");
+        assert_eq!(rail.right() - button.right(), px(6.), "{selector}");
+    }
+    let files = v.debug_bounds("left-tool-files").unwrap();
+    let indicator = v.debug_bounds("rail-indicator-files").unwrap();
+    assert_eq!(indicator.size, size(px(2.), px(14.)));
+    assert_eq!(indicator.left() - files.left(), px(2.));
+    assert_eq!(indicator.center().y, files.center().y);
+    let search = v.debug_bounds("left-tool-search").unwrap();
+    let hint = if cfg!(target_os = "macos") {
+        "icon-hint-在文件中搜索  ⌘+Shift+F"
+    } else {
+        "icon-hint-在文件中搜索  Ctrl+Shift+F"
+    };
+    for (x, visible) in [
+        (search.left() + px(1.), true),
+        (rail.left() + px(1.), false),
+    ] {
+        v.simulate_mouse_move(gpui::point(x, search.center().y), None, Default::default());
+        v.run_until_parked();
+        v.executor().advance_clock(Duration::from_millis(500));
+        v.run_until_parked();
+        assert_eq!(v.debug_bounds(hint).is_some(), visible);
     }
     assert!(
         v.debug_bounds("right-tool-timing").is_none()

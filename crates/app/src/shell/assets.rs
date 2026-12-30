@@ -252,6 +252,22 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ),
     ("collapse-all", "M2 5h9v9H2zM5 2h9v9M4.5 9.5h4"),
     ("expand-selected", "M2 5h9v9H2zM5 2h9v9M4.5 9.5h4m-2-2v4"),
+    ("clear-search", "M2 2l4 4M6 2 2 6M9 4h5M2 9h12M2 13h12"),
+    ("tree", "M2 2h5v4H2zM9 10h5v4H9zM4 6v6h5"),
+    ("list", "M2 3h1m3 0h8M2 8h1m3 0h8M2 13h1m3 0h8"),
+    ("up", "M8 14V2M3 7l5-5 5 5"),
+    ("down", "M8 2v12M3 9l5 5 5-5"),
+    ("selection", "M2 3h9M2 8h12M2 13h9"),
+    ("replace", "M2 2h6v4H2zM8 10h6v4H8zM2 8v4h3m-2-2 2 2-2 2"),
+    (
+        "replace-all",
+        "M1 2h5v4H1zM9 2h5v4H9zM8 10h6v4H8zM2 8v4h3m-2-2 2 2-2 2",
+    ),
+    ("ignore", "M2 3h12L9 8v5l-2 1V8zM2 14 14 2"),
+    (
+        "open-editors",
+        "M1.5 2.5H6L8 4l2-1.5h4.5v11H10L8 15l-2-1.5H1.5zM8 4v11",
+    ),
     ("filter", "M2 3h12l-5 6v4l-2 1V9z"),
     ("unpin", "M2 2l12 12M6 2h5m-1 0v4l2 3M4 6l-2 3h7M7 9v5"),
     ("new-file", "M9 14H3V2h6l4 4v2M9 2v4h4M10 12h5m-2.5-2.5v5"),
@@ -378,6 +394,7 @@ fn mask_svg(id: &str, path: &str) -> Vec<u8> {
     );
     let (fill, stroke) = match id {
         "dirty" | "play" | "stop" | "radio" | "pdf-corner" => ("black", 0.),
+        "more-horizontal" => ("none", 2.),
         _ if rail_icon || id.starts_with("chevron-") || id == "x" => ("none", 1.5),
         _ => ("none", 1.25),
     };
@@ -417,6 +434,14 @@ impl AssetSource for Assets {
             .map(Into::into)
             .collect())
     }
+}
+
+#[test]
+fn search_and_find_icons_resolve_through_the_shell() -> gpui::Result<()> {
+    for &path in typeditor_sidebar::panels::search::Glyph::SVG_PATHS {
+        assert!(Assets.load(path)?.is_some(), "missing search icon {path}");
+    }
+    Ok(())
 }
 
 #[test]

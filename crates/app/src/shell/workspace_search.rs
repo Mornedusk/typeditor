@@ -498,6 +498,15 @@ mod tests {
             click(&mut v, "search-fold");
             click(&mut v, "search-layout");
             click(&mut v, "search-details");
+            for (button, field) in [
+                ("search-open", "search-include"),
+                ("search-ignore", "search-exclude"),
+            ] {
+                let control = v.debug_bounds(button).unwrap();
+                let input = v.debug_bounds(field).unwrap();
+                assert_eq!(control.center().y, input.center().y);
+                assert!(control.right() < input.right() && control.left() > input.left());
+            }
             click(&mut v, "search-ignore");
             assert!(v.debug_bounds("workspace-result-5").is_some());
             click(&mut v, "search-open");
@@ -541,6 +550,14 @@ mod tests {
             });
             v.run_until_parked();
             v.simulate_keystrokes(REPLACE);
+            v.run_until_parked();
+            let expand = v.debug_bounds("search-expand").unwrap();
+            let query = v.debug_bounds("search-query").unwrap();
+            let replacement = v.debug_bounds("search-replacement").unwrap();
+            assert_eq!(expand.top(), query.top());
+            assert_eq!(expand.bottom(), replacement.bottom());
+            assert_eq!(query.left(), replacement.left());
+            assert!(expand.right() <= query.left());
             v.simulate_input("match");
             v.simulate_keystrokes("enter");
             v.run_until_parked();

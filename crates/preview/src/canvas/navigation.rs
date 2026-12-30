@@ -3,6 +3,8 @@ use crate::layout::Anchor;
 use typeditor_core::contracts::{OutlineEntry, OutlineKind, PageIndex};
 use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
 
+const BEACON_MS: u64 = 750;
+
 /// Built once on the background executor. Keep only heading indices so a
 /// scrub does not allocate copies of the outline or scan labels and figures.
 pub(super) struct Book {
@@ -89,6 +91,7 @@ pub(super) struct Navigation {
     pub epoch: ViewEpoch,
     pub target: Option<u32>,
     pub beacon: Option<BeaconTarget>,
+    pub probe: beacon::Probe,
     beacon_started: bool,
     automatic: bool,
     pending: Option<(BuildId, Destination)>,
@@ -116,6 +119,7 @@ impl Default for Navigation {
             epoch: ViewEpoch::default(),
             target: None,
             beacon: None,
+            probe: Default::default(),
             beacon_started: false,
             automatic: false,
             pending: None,
@@ -133,11 +137,17 @@ impl Default for Navigation {
 }
 
 impl Navigation {
+    fn set_beacon(&mut self, mark: Option<BeaconTarget>) {
+        self.beacon = mark;
+        self.probe = Default::default();
+        self.beacon_started = false;
+    }
+
     pub fn cancel_navigation(&mut self) {
         self.pending = None;
         self.automatic = false;
         self.motion = None;
-        self.beacon = None;
+        self.set_beacon(None);
         self.target = None;
     }
 
@@ -147,7 +157,7 @@ impl Navigation {
         }
         if self.automatic {
             self.motion = None;
-            self.beacon = None;
+            self.set_beacon(None);
             self.target = None;
             self.automatic = false;
         }
@@ -413,8 +423,7 @@ impl Navigation {
         };
         self.focus = Some(pos.page_1based);
         self.target = self.focus;
-        self.beacon = mark;
-        self.beacon_started = false;
+        self.set_beacon(mark);
         self.automatic = automatic;
         self.motion = None;
         self.velocity = 0.;
@@ -493,10 +502,13 @@ impl Navigation {
             return 0.;
         };
         let age = now.saturating_sub(b.started_at_ms);
-        if self.reduced {
-            return if age < 900 { 1. } else { 0. };
+        if age >= BEACON_MS {
+            return 0.;
         }
-        1. - (age as f32 / 900.).min(1.)
+        if self.reduced {
+            return 1.;
+        }
+        (1. - age as f32 / BEACON_MS as f32).powi(2)
     }
 
     pub fn tick(&mut self, now: u64) -> bool {
@@ -511,7 +523,7 @@ impl Navigation {
             self.invalidate();
         }
         if self.beacon_started && self.beacon_alpha(now) <= 0. {
-            self.beacon = None;
+            self.set_beacon(None);
             self.automatic = false;
         }
         if self.velocity != 0. && self.scrolled.is_some_and(|t| now.saturating_sub(t) >= 100) {
@@ -532,7 +544,7 @@ impl Navigation {
         let pulse = self
             .beacon
             .filter(|_| self.beacon_started && self.reduced)
-            .map(|mark| mark.started_at_ms + 900);
+            .map(|mark| mark.started_at_ms.saturating_add(BEACON_MS));
         [Some(self.zoom_until), velocity, pulse]
             .into_iter()
             .flatten()
@@ -563,7 +575,7 @@ impl Navigation {
         };
         self.center_fit();
         self.motion = None;
-        self.beacon = None;
+        self.set_beacon(None);
         self.automatic = false;
         self.focus = None;
         self.invalidate();

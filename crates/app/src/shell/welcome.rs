@@ -19,7 +19,7 @@ impl Workbench {
         }
         cx.notify()
     }
-    pub(super) fn welcome(&self, width: f32, cx: &mut Cx) -> Div {
+    pub(super) fn welcome(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let nav_width = if width <= 560. { 160. } else { 240. };
         let language = if self.settings.english {
@@ -125,7 +125,7 @@ impl Workbench {
                     }),
                 ),
                 _ if self.settings.recent.is_empty() => self.first_launch(cx),
-                _ => self.recents(width - nav_width, cx),
+                _ => self.recents(width - nav_width, w, cx),
             };
         hbox()
             .debug_selector(|| "welcome-body".into())
@@ -235,7 +235,7 @@ impl Workbench {
                 }),
             )
     }
-    fn recents(&self, width: f32, cx: &mut Cx) -> Div {
+    fn recents(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let query = self.home.search.read(cx).value().trim().to_lowercase();
         let matches = self
@@ -263,6 +263,7 @@ impl Workbench {
                         &self.home.search,
                         self.tr.clone(),
                         self.theme.mode(),
+                        self.home.search.focus_handle(cx).is_focused(w),
                     )),
             )
             .children(ACTIONS.map(|(key, g)| {

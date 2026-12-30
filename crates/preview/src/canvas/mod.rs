@@ -28,6 +28,7 @@
 //! and performance targets. GPUI 0.3 does not expose physical texture
 //! residency, device loss, or presentation timing here.
 
+mod beacon;
 mod images;
 mod navigation;
 #[cfg(test)]
@@ -184,6 +185,7 @@ pub struct PreviewCanvas {
     ide: Arc<dyn IdeService>,
     start: Instant,
     ui: UiColorTokens,
+    mode: typeditor_theme::contracts::ThemeMode,
     surfaces: typeditor_theme::contracts::SurfaceTokens,
     tr: Arc<dyn Translator>,
     nav: Navigation,
@@ -234,6 +236,7 @@ impl PreviewCanvas {
             ide,
             start: session_start,
             ui: *Theme::default().ui(),
+            mode: Theme::default().mode(),
             surfaces: Theme::default().mode().surfaces(),
             tr: Arc::new(I18nBundle::default()),
             nav: Navigation::default(),
@@ -265,7 +268,8 @@ impl PreviewCanvas {
         reduce_motion: bool,
     ) {
         self.ui = *theme.ui();
-        self.surfaces = theme.mode().surfaces();
+        self.mode = theme.mode();
+        self.surfaces = self.mode.surfaces();
         self.captions = toolbar::Captions::default();
         self.tr = tr;
         self.nav.reduced = reduce_motion;
@@ -583,8 +587,8 @@ impl PreviewCanvas {
                                 page_1based,
                                 x_pt,
                                 y_pt,
-                                width_pt: 8.,
-                                height_pt: 12.,
+                                width_pt: 0.,
+                                height_pt: 0.,
                                 started_at_ms: now,
                             },
                             now,

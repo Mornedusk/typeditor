@@ -3,13 +3,17 @@
 use super::*;
 use typeditor_sidebar::{
     contracts::RowId,
-    panels::{Command as FileCommand, FileKind},
+    panels::{Command as FileCommand, FileKind, FileScope},
 };
 
 #[derive(Clone)]
 pub(super) enum Command {
     Editor(EntityId, K),
     File(RowId, FileCommand),
+    Recent(PathBuf),
+    Scope(FileScope),
+    LocateCurrent,
+    CollapseFiles,
     Create(PathBuf, bool),
     CopyPath(PathBuf),
     Title(title::MenuCommand),
@@ -212,7 +216,44 @@ impl ActiveMenu {
 }
 
 impl Workbench {
+    pub(super) fn scope_menu(
+        &mut self,
+        at: Point<Pixels>,
+        scope: FileScope,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let items = [
+            (FileScope::MainDag, K::ScopeMainDag),
+            (FileScope::ProjectFiles, K::ScopeProjectFiles),
+        ]
+        .map(|(next, key)| {
+            MenuRow::new(self.t(key), None, Command::Scope(next)).checked(scope == next)
+        });
+        let mut actions = Vec::from(items);
+        actions.push(
+            MenuRow::new(
+                self.t(K::LocateCurrentFile),
+                Some("locate-current"),
+                Command::LocateCurrent,
+            )
+            .divider(true),
+        );
+        actions.push(MenuRow::new(
+            self.t(K::CollapseAll),
+            Some("collapse-all"),
+            Command::CollapseFiles,
+        ));
+        self.open_menu(ContextMenu::new(at, actions), w, cx);
+    }
     pub(super) fn open_menu(&mut self, menu: ContextMenu, w: &mut Window, cx: &mut Cx) {
+        let scope = menu
+            .items
+            .first()
+            .is_some_and(|item| matches!(item.command, Command::Scope(_)));
+        self.session
+            .sidebar
+            .update(cx, |side, cx| side.show_scope_menu(scope, cx));
         let restore = match self.overlay.menu.take() {
             Some(previous) if previous.focus.is_focused(w) => previous.restore,
             _ => w.focused(cx).map(|f| f.downgrade()),
@@ -231,6 +272,9 @@ impl Workbench {
         let Some(active) = self.overlay.menu.take() else {
             return;
         };
+        self.session
+            .sidebar
+            .update(cx, |side, cx| side.show_scope_menu(false, cx));
         self.motion.exiting_menu = Some(active.menu);
         // Outside clicks can already have focused another control. Never
         // steal focus back or revive a detached editor from an inactive tab.
@@ -253,6 +297,13 @@ impl Workbench {
             Some(Command::CopyPath(path)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()))
             }
+            Some(Command::Recent(path)) => self.open(path, w, cx),
+            Some(Command::Scope(scope)) => self.change_scope(scope, cx),
+            Some(Command::LocateCurrent) => self.locate_current(w, cx),
+            Some(Command::CollapseFiles) => self
+                .session
+                .sidebar
+                .update(cx, |s, cx| s.update_model(cx, |m| m.collapse_files())),
             Some(Command::Create(dir, folder)) => self.new_item(dir, folder, w, cx),
             Some(Command::Editor(id, key)) => self.editor_action(id, key, w, cx),
             Some(Command::Title(op)) => self.menu_command(&op, w, cx),

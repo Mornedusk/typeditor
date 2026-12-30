@@ -42,4 +42,4 @@ cargo test --locked -p typeditor-preview --lib contracts::
 
 ## 许可
 
-[Apache License 2.0](LICENSE)
+[MIT + No Capture License (MITNC-1.1)](LICENSE) (`LicenseRef-MITNC-1.1`)

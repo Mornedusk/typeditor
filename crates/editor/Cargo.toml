@@ -2,7 +2,7 @@
 name = "typeditor-editor"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [features]
@@ -23,6 +23,7 @@ blake3.workspace = true
 ttf-parser.workspace = true
 image.workspace = true
 unicode-segmentation.workspace = true
+unicode-width.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true

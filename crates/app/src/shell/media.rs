@@ -161,6 +161,12 @@ impl Workbench {
         let TabId::Media(id) = self.session.active? else {
             return None;
         };
+        if let Some(i) = self.layout.tab_strip.index(TabId::Media(id)) {
+            return self
+                .session
+                .media
+                .get(i.checked_sub(self.session.tabs.len())?);
+        }
         self.session.media.iter().find(|tab| tab.id == id)
     }
 
@@ -200,6 +206,7 @@ impl Workbench {
                 Content::Loading
             }
         };
+        self.layout.tab_strip.invalidate();
         self.session.media.push(MediaTab {
             id,
             file,
@@ -231,6 +238,7 @@ impl Workbench {
             TabId::Text(id) => self.close_tab(id, false, w, cx),
             TabId::Media(id) => {
                 if let Some(i) = self.session.media.iter().position(|t| t.id == id) {
+                    self.layout.tab_strip.invalidate();
                     self.session.media.remove(i).release(w, cx);
                     self.nav.history.remove(selected);
                     if self.session.active == Some(selected) {
@@ -242,6 +250,7 @@ impl Workbench {
         }
     }
     pub(super) fn clear_media(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.layout.tab_strip.invalidate();
         for tab in self.session.media.drain(..) {
             tab.release(w, cx)
         }

@@ -15,7 +15,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
@@ -70,6 +70,8 @@ tracing = "=0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ttf-parser = "=0.25.1"
 unicode-segmentation = "1"
+unicode-width = "0.2"
+url = "2"
 
 # Full dependency PDBs dominate Windows link time and disk use for GPUI + Typst.
 [profile.dev]

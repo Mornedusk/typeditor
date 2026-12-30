@@ -22,8 +22,8 @@ fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
         page_1based: pos.page_1based,
         x_pt: pos.x_pt,
         y_pt: pos.y_pt,
-        width_pt: 140.,
-        height_pt: 18.,
+        width_pt: 0.,
+        height_pt: 0.,
         started_at_ms,
     }
 }
@@ -149,6 +149,11 @@ impl Workbench {
         self.select_tab(TabId::Text(id), w, cx);
     }
     pub(super) fn select_tab(&mut self, id: TabId, w: &mut Window, cx: &mut Cx) {
+        if let Some(TabId::Text(old)) = self.session.active
+            && TabId::Text(old) != id
+        {
+            self.flush_auto_save(old, w, cx)
+        }
         self.nav.history.visit(id);
         self.nav.nav_serial += 1;
         self.stop_follow(cx);
@@ -174,6 +179,27 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        self.navigate_target(path, jump, None, w, cx)
+    }
+    fn reveal_lines(&mut self, lines: (usize, usize), w: &mut Window, cx: &mut Cx) {
+        let Some(view) = self.editor() else { return };
+        let rope = view.read(cx).snapshot();
+        if lines.1 >= rope.lines_len() {
+            self.notify_error(K::OpenFailed, "Invalid line range", cx);
+            return;
+        }
+        let range = rope.line_start_offset(lines.0)..rope.line_end_offset(lines.1);
+        self.jump(range.start, self.now(), w, cx);
+        view.update(cx, |e, cx| e.select_range(range, w, cx));
+    }
+    pub(super) fn navigate_target(
+        &mut self,
+        path: PathBuf,
+        jump: Option<(usize, u64)>,
+        lines: Option<(usize, usize)>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         let Some(p) = &mut self.session.project else {
             self.open(path, w, cx);
             return;
@@ -196,6 +222,9 @@ impl Workbench {
                 return;
             }
             self.activate(tab.id, w, cx);
+            if let Some(lines) = lines {
+                self.reveal_lines(lines, w, cx);
+            }
             if let Some((byte, at)) = jump {
                 self.jump(byte, at, w, cx)
             }
@@ -235,6 +264,9 @@ impl Workbench {
                 s.add_tab(doc, w, cx)
             }
             s.activate(id, w, cx);
+            if let Some(lines) = lines {
+                s.reveal_lines(lines, w, cx);
+            }
             if let Some((byte, at)) = jump {
                 s.jump(byte, at, w, cx)
             }

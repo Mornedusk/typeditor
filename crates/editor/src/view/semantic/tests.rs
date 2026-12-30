@@ -234,3 +234,108 @@ fn numeric_cite_groups_preserve_rendered_text_and_expand_at_every_caret() {
         }
     }
 }
+
+#[test]
+fn publication_and_unclosed_equation_preserve_live_math_and_citation_leases() {
+    use crate::view::{EditorDocument, tests::mounted};
+    let text =
+        "Text $x$ and $E -> H$ see @cool.\n\n#bibliography(\"works.bib\",style:\"ieee\")\nBody.";
+    let project = Project::new(text);
+    fs::write(
+        project.root.join("works.bib"),
+        "@book{cool, title={Example title}, author={Doe, Jane}, year={2021}}",
+    )
+    .unwrap();
+    let (source, snap) = snapshot(&project);
+    let doc = EditorDocument::from_source(
+        project.root.join("main.typ"),
+        snap.source_map[&source.id()].rev,
+        snap.id,
+        source,
+    );
+    let (app, mut visual, editor) = mounted("");
+    visual.update(|_, cx| {
+        editor.update(cx, |v, cx| {
+            v.reload_document(doc, cx);
+            v.set_world_provider(Some(Arc::new(project.vfs.clone())), cx);
+            v.set_preview_snapshot(Some(Arc::new(snap)), cx);
+        })
+    });
+    visual.run_until_parked();
+    let check = |v: &crate::view::EditorView| {
+        let mut lists = Vec::new();
+        let mut citations = 0;
+        for atom in v.analysis.atoms.iter() {
+            match &atom.visual {
+                AtomVisual::Math(list) => lists.push(Arc::as_ptr(list)),
+                AtomVisual::RefOrCitation { label, .. } => {
+                    assert_eq!(label.as_ref(), "[1]");
+                    citations += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((lists.len(), citations), (2, 1));
+        lists
+    };
+    let original = app.read(|cx| check(editor.read(cx)));
+    let (_, mut snap) = snapshot(&project);
+    snap.sequence += 1;
+    visual.update(|_, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_preview_snapshot(Some(Arc::new(snap)), cx);
+            assert_eq!(check(v), original);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            assert_eq!(check(v), original);
+            assert!(v.insert_text(Some(text.len()..text.len()), "$", w, cx));
+            assert_eq!(check(v), original);
+            v.set_preview_snapshot(None, cx);
+            assert_eq!(check(v), original);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            assert_eq!(check(v), original);
+            let offsets = v
+                .analysis
+                .atoms
+                .iter()
+                .map(|a| a.source.clone())
+                .collect::<Vec<_>>();
+            assert!(v.insert_text(Some(0..0), "abc", w, cx));
+            assert_eq!(check(v), original);
+            for (before, atom) in offsets.iter().zip(v.analysis.atoms.iter()) {
+                assert_eq!(atom.source, before.start + 3..before.end + 3);
+            }
+        })
+    });
+    visual.run_until_parked();
+    app.read(|cx| assert_eq!(check(editor.read(cx)), original));
+}
+
+#[test]
+fn label_table_restores_shifted_groups_and_ignores_late_publications() {
+    let project = Project::new("#set heading(numbering: \"1.\")\n= Hello <sec>\n\nSee @sec.");
+    let (source, mut snap) = snapshot(&project);
+    let refs = atoms(&project, &source, &snap, &["@sec"]);
+    let mut table = SemanticLabelTable::default();
+    snap.sequence = 9;
+    table.update(source.text(), &snap, &refs);
+    let mut old = refs.clone();
+    if let AtomVisual::RefOrCitation { label, .. } = &mut old[0].visual {
+        *label = "obsolete".into();
+    }
+    snap.sequence = 8;
+    table.update(source.text(), &snap, &old);
+    let mut restored = vec![];
+    table.restore("new @sec.", std::slice::from_ref(&(4..8)), &mut restored);
+    assert_eq!(restored.len(), 1);
+    assert!(
+        matches!(&restored[0].visual,AtomVisual::RefOrCitation{label,..} if label.ends_with('1'))
+    );
+}

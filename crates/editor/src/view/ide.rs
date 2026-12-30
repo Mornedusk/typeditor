@@ -477,16 +477,11 @@ impl EditorView {
         }
         let room = self.ide.bounds?;
         let ui = self.palette.ui;
-        let card = div()
+        let card = typeditor_theme::tokens::popup_frame(self.palette.mode)
             .absolute()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(ui.bg_elevated))
-            .border_1()
-            .border_color(rgb(ui.border_strong))
-            .rounded_md()
-            .shadow_md()
             .text_color(rgb(ui.text_primary))
             .text_size(px(13.))
             .line_height(px(19.))

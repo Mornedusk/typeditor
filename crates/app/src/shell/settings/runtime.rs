@@ -169,6 +169,7 @@ impl Workbench {
         let cfg = &mut self.settings;
         edit(cfg);
         cfg.normalize();
+        cfg.agent.refresh_changed_profile(&old.agent);
         let cache_changed = old.package_cache_path != cfg.package_cache_path;
         let reload = cache_changed
             || old.font_paths != cfg.font_paths
@@ -224,6 +225,18 @@ impl Workbench {
                 }
                 cx.notify()
             });
+        }
+        if old.auto_save != self.settings.auto_save {
+            let dirty = self
+                .session
+                .tabs
+                .iter()
+                .filter(|t| t.dirty(cx))
+                .map(|t| t.id)
+                .collect::<Vec<_>>();
+            for id in dirty {
+                self.schedule_auto_save(id, w, cx)
+            }
         }
         if update_editor {
             for tab in &self.session.tabs {

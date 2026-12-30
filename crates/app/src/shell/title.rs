@@ -103,6 +103,7 @@ const GROUPS: &[(L, &[MenuCommand])] = &[
         L::MenuBuild,
         &[
             Run(K::Compile),
+            Run(K::StopCompile),
             Run(K::SwitchMainEntry),
             Run(K::DrawerProblems),
             Run(K::DrawerBuildLog),
@@ -146,6 +147,7 @@ impl Workbench {
     }
     fn available(&self, command: MenuCommand) -> bool {
         match command {
+            Run(K::StopCompile) => self.compiling(),
             Assistant
             | Run(
                 K::OpenFolder
@@ -169,6 +171,9 @@ impl Workbench {
         match *command {
             Assistant => {
                 self.assistant.open = !self.assistant.open;
+                if self.assistant.open {
+                    self.sync_implicit(w, cx)
+                }
                 if self.assistant.open && self.settings.needs_harness_detection() {
                     self.detect_harnesses(false, w, cx);
                 }
@@ -199,6 +204,9 @@ impl Workbench {
                 )
             },
         )
+        .h(px(26.))
+        .px(px(5.))
+        .text_size(px(13.))
         .debug_selector(move || format!("title-menu-{}", label as usize))
     }
     fn command_row(&self, op: MenuCommand, label: String) -> MenuRow {
@@ -208,7 +216,8 @@ impl Workbench {
             Run(K::NewFile) => Some("new-file"),
             Run(K::Settings) => Some("settings"),
             Run(K::Export) => Some("export"),
-            Run(K::Compile) => Some("compiler"),
+            Run(K::Compile) => Some("play"),
+            Run(K::StopCompile) => Some("stop"),
             Run(K::DrawerProblems) => Some("problems"),
             Run(K::DrawerBuildLog) => Some("build-log"),
             Run(K::TogglePreview) => Some("preview-panel"),
@@ -260,12 +269,14 @@ impl Workbench {
             .pr(px(6.))
             .child(assets::BrandMark(22.));
         if !cfg!(target_os = "macos") {
-            if width >= 850. {
+            if width >= 1100. {
                 for &(label, items) in GROUPS {
                     bar = bar.child(self.menu_button(label, items, cx))
                 }
             } else {
-                bar = bar.child(self.menu_button(L::MenuFile, GROUPS[0].1, cx));
+                if width > 720. {
+                    bar = bar.child(self.menu_button(L::MenuFile, GROUPS[0].1, cx));
+                }
                 bar = bar.child(
                     self.action("more-menus", "", false, cx, Self::more_menus)
                         .child(icon("more-horizontal", 16., ui.text_secondary)),
@@ -285,50 +296,210 @@ impl Workbench {
             .child(bar)
     }
 
+    fn compiling(&self) -> bool {
+        self.session.project.as_ref().is_some_and(|p| {
+            let status = p.compiler.status();
+            status.running.is_some() || status.pending.is_some()
+        })
+    }
+    pub(super) fn stop_compile(&mut self, cx: &mut Cx) {
+        if !self.compiling() {
+            return;
+        }
+        let Some(p) = self.session.project.as_mut() else {
+            return;
+        };
+        if let Err(e) = p.compiler.cancel() {
+            self.notify_error(K::CompileFailed, e, cx);
+            return;
+        }
+        p.deferred = true;
+        #[cfg(feature = "desktop")]
+        if let Some(canvas) = &self.session.canvas {
+            canvas.update(cx, |v, cx| v.set_compile_deferred(true, cx));
+        }
+        cx.notify()
+    }
+    fn build_button(&self, compact: bool, cx: &mut Cx) -> Stateful<Div> {
+        let ui = self.ui();
+        let (key, glyph, color, shortcut) = if self.compiling() {
+            (K::StopCompile, "stop", ui.diagnostic_error, "Shift+F5")
+        } else {
+            (
+                K::Compile,
+                "play",
+                ui.diagnostic_success,
+                "F5 / Ctrl+Shift+B / Ctrl+Enter",
+            )
+        };
+        let duration = self
+            .session
+            .project
+            .as_ref()
+            .and_then(|p| p.latest.as_ref())
+            .map_or_else(|| "—".into(), |b| format!("{:.0} ms", b.compile_ms));
+        let tip = format!(
+            "{} · {} · {}",
+            self.settings.mode_label(),
+            duration,
+            dialogs::keys(shortcut)
+        );
+        let label = self.t(key);
+        self.action("build-action", "", false, cx, move |s, w, cx| {
+            s.command(key, w, cx)
+        })
+        .debug_selector(|| "build-action".into())
+        .aria_label(label.clone())
+        .w(px(if compact { 26. } else { 68. }))
+        .h(px(26.))
+        .px_0()
+        .rounded(px(typeditor_theme::contracts::TAB_RADIUS))
+        .gap(px(4.))
+        .child(icon(glyph, 14., color))
+        .when(!compact, |d| d.child(label))
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+    }
+    fn switch_project(&mut self, w: &mut Window, cx: &mut Cx) {
+        let items = self
+            .settings
+            .recent
+            .iter()
+            .map(|p| {
+                MenuRow::new(
+                    p.display().to_string(),
+                    Some("folder"),
+                    Command::Recent(p.clone()),
+                )
+            })
+            .chain([
+                self.command_row(Run(K::OpenFolder), self.t(K::OpenFolder))
+                    .divider(true),
+                self.command_row(Run(K::OpenFile), self.t(K::OpenFile)),
+            ]);
+        self.open_menu(
+            ContextMenu::new(point(w.mouse_position().x, px(40.)), items),
+            w,
+            cx,
+        )
+    }
     fn workspace_title(&self, mut bar: Div, project: String, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let mut center = row().flex_1().min_w_0().justify_center().gap(px(2.));
-        if width > 660. {
+        if width >= 1250. {
+            let path = self
+                .session
+                .project
+                .as_ref()
+                .map(|p| p.root().display().to_string())
+                .unwrap_or_default();
+            bar = bar.child(
+                self.action("switch-project", "", false, cx, Self::switch_project)
+                    .debug_selector(|| "switch-project".into())
+                    .ml(px(6.))
+                    .h(px(26.))
+                    .max_w(px(144.))
+                    .gap(px(4.))
+                    .aria_label(path.clone())
+                    .rounded(px(6.))
+                    .child(div().min_w_0().truncate().child(project))
+                    .child(icon("chevron-down", 12., ui.text_muted).flex_shrink_0())
+                    .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx)),
+            );
+        }
+        let mut center = row().gap(px(2.)).mx(px(8.)).flex_shrink_0();
+        if width >= 840. {
             for (delta, glyph, key) in [
                 (-1, "back", L::HistoryBack),
                 (1, "forward", L::HistoryForward),
             ] {
                 let tip = self.settings.label(key);
-                let enabled = self.nav.history.adjacent(delta).is_some();
-                center = center.child(
-                    self.action(glyph, "", false, cx, move |s, w, cx| {
-                        if let Some(i) = s.nav.history.adjacent(delta) {
-                            s.nav.history.cursor = i;
-                            s.select_tab(s.nav.history.entries[i], w, cx)
-                        }
-                    })
-                    .size(px(25.))
-                    .px_0()
+                let index = self.nav.history.adjacent(delta);
+                let button = row()
+                    .id(glyph)
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(px(4.))
                     .aria_label(tip.clone())
-                    .when(!enabled, |d| d.opacity(0.45).cursor_default())
-                    .child(icon(glyph, 16., ui.text_secondary))
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
-                );
+                    .child(icon(glyph, 16., ui.text_secondary));
+                center = center.child(if let Some(i) = index {
+                    button
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .hover(move |d| d.bg(rgb(ui.bg_elevated)))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if let Some(id) = s.nav.history.entries.get(i).copied() {
+                                s.nav.history.cursor = i;
+                                s.select_tab(id, w, cx)
+                            }
+                        }))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                } else {
+                    button.opacity(0.45)
+                });
             }
         }
-        let tip = format!("{}  {}", self.t(K::CommandPalette), dialogs::keys("Ctrl+K"));
+        let full = width >= 740.;
+        let hint = self.t(K::SearchWorkspaceHint);
         center = center.child(
-            self.action("title-search", "", false, cx, |s, w, cx| {
-                s.command(K::CommandPalette, w, cx)
-            })
-            .aria_label(tip.clone())
-            .debug_selector(|| "title-search".into())
-            .w(px(240.))
-            .max_w(px(280.))
-            .flex_shrink(1.)
-            .min_w_0()
-            .h(px(26.))
-            .gap_2()
-            .child(icon("search", 14., ui.text_muted))
-            .child(div().truncate().child(project))
-            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
+            row()
+                .id("title-search")
+                .role(Role::Button)
+                .tab_index(0)
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|s, _, w, cx| s.command(K::CommandPalette, w, cx)))
+                .aria_label(hint.clone())
+                .debug_selector(|| "title-search".into())
+                .when(width >= 840., |d| d.ml(px(6.)))
+                .w(px(if full {
+                    (width - 1050.).clamp(240., 340.)
+                } else {
+                    26.
+                }))
+                .h(px(26.))
+                .px(px(if full { 8. } else { 0. }))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(rgb(ui.bg_elevated))
+                .border_1()
+                .border_color(rgb(ui.border_strong))
+                .hover(move |d| d.border_color(rgb(ui.text_muted)))
+                .child(icon("search", 13., ui.text_muted))
+                .when(full, |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(hint.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .bg(rgb(ui.bg_window))
+                            .child(dialogs::keys("Ctrl+K")),
+                    )
+                })
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
         );
-        bar = bar.child(center);
+        let left = bar.w_auto().flex_1().min_w_auto();
+        let mut bar = row()
+            .flex_1()
+            .min_w_auto()
+            .justify_end()
+            .gap(px(2.))
+            .pr(px(6.))
+            .child(self.build_button(width < 900., cx))
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .mx(px(6.))
+                    .bg(rgb(ui.border_strong)),
+            );
         let side = self.session.sidebar.read(cx).model().placement();
         for (op, glyph, active) in [
             (
@@ -353,12 +524,12 @@ impl Workbench {
                 })
                 .aria_label(tip.clone())
                 .aria_toggled(active.into())
-                .size(px(27.))
+                .size(px(26.))
                 .px_0()
                 .when(!enabled, |d| d.opacity(0.45).cursor_default())
                 .child(icon(
                     glyph,
-                    17.,
+                    16.,
                     if active {
                         ui.text_primary
                     } else {
@@ -368,7 +539,13 @@ impl Workbench {
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
             );
         }
-        bar
+        row()
+            .w_full()
+            .min_w_0()
+            .text_size(px(13.))
+            .child(left)
+            .child(center)
+            .child(bar)
     }
 }
 

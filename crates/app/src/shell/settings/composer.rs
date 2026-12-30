@@ -45,8 +45,7 @@ impl Workbench {
                 if c.agent.active == id
                     && c.agent
                         .current()
-                        .and_then(capabilities)
-                        .is_some_and(|caps| caps.supported_efforts.contains(&effort)) =>
+                        .is_some_and(|p| c.agent.efforts(p).contains(&effort)) =>
             {
                 if let Some(p) = c.agent.current_mut() {
                     p.effort = effort
@@ -73,25 +72,9 @@ impl Workbench {
         if !capabilities(current).is_some_and(|caps| caps.supports_model_selection) {
             return profiles.collect();
         }
-        let offered = capabilities(current)
-            .into_iter()
-            .flat_map(|caps| caps.default_models.iter().cloned());
-        let models = self
-            .settings
-            .profiles()
-            .iter()
-            .filter(|v| v.enabled && v.adapter_id == current.adapter_id)
-            .map(|v| v.default_model.clone())
-            .chain(offered)
-            .chain([String::new()])
-            .collect::<std::collections::BTreeSet<_>>();
+        let models = a.models(current, self.settings.label(L::SystemDefault));
         profiles
-            .chain(models.into_iter().enumerate().map(|(i, model)| {
-                let label = if model.is_empty() {
-                    self.settings.label(L::SystemDefault)
-                } else {
-                    model.clone()
-                };
+            .chain(models.into_iter().enumerate().map(|(i, (model, label))| {
                 let checked = model == current.default_model;
                 MenuRow::new(
                     label,
@@ -107,9 +90,10 @@ impl Workbench {
         let Some(current) = self.settings.agent.current() else {
             return Vec::new();
         };
-        capabilities(current)
-            .into_iter()
-            .flat_map(|c| c.supported_efforts.iter())
+        self.settings
+            .agent
+            .efforts(current)
+            .iter()
             .map(|&effort| {
                 MenuRow::new(
                     self.settings.label(effort_label(effort)),
@@ -160,9 +144,8 @@ impl Workbench {
             return div();
         };
         let caps = capabilities(p);
-        let effort_enabled =
-            caps.is_some_and(|a| a.supports_thinking_effort && !a.supported_efforts.is_empty());
-        let fast_enabled = caps.is_some_and(|a| a.supports_fast_mode);
+        let effort_enabled = layout.effort > 0.;
+        let fast_enabled = layout.fast > 0.;
         let picker = caps.is_some_and(|caps| caps.supports_model_selection);
         let trigger = if picker {
             "assistant-model"
@@ -170,6 +153,12 @@ impl Workbench {
             "assistant-profile"
         };
         let model = if !picker {
+            p.display_name.clone()
+        } else if c.detecting() {
+            self.t(K::DiscoveringModels)
+        } else if let Some(m) = c.agent.model(p) {
+            m.display_name.clone()
+        } else if !c.agent.has_models(p) {
             p.display_name.clone()
         } else if p.default_model.is_empty() {
             c.label(L::SystemDefault)
@@ -230,6 +219,16 @@ impl Workbench {
             })
             .when(fast_enabled, |d| {
                 d.child(self.fast_button(layout.fast, p.fast_mode, cx))
+            })
+            .when(layout.managed > 0., |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(self.ui().text_muted))
+                        .max_w(px(layout.managed))
+                        .truncate()
+                        .child(self.t(K::ManagedByHarness)),
+                )
             })
     }
 

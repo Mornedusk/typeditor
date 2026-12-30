@@ -3,9 +3,62 @@
 use super::{LayoutPreset, METRICS, resize::Dock};
 use typeditor_sidebar::panels::{Placement, SidebarModel};
 use typeditor_theme::contracts::{ISLAND_GAP as GAP, ThemeProvider};
+use typeditor_theme::contracts::{PANE_PADDING_X, WORKSPACE_MIN_HEIGHT};
 
+fn snap(x: f32, scale: f32) -> f32 {
+    (x * scale).round() / scale
+}
+
+pub(super) const SWITCHER_HEIGHT: f32 = 36.;
+pub(super) const WRITE_HEADER_HEIGHT: f32 = 48.;
 pub(super) const DEFAULT_ASSISTANT: f32 = 340.;
 pub(super) const MIN_ASSISTANT: f32 = 260.;
+#[derive(Clone, Copy)]
+pub(super) enum Axis {
+    Vertical,
+    Horizontal,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Channel {
+    pub axis: Axis,
+    pub hit: f32,
+    pub ink_offset: f32,
+    pub thickness: f32,
+    pub span_start: f32,
+    pub span_len: f32,
+    pub dock: Option<Dock>,
+    pub grip: Grip,
+}
+impl Channel {
+    fn between(
+        scale: f32,
+        a: f32,
+        b: f32,
+        start: f32,
+        end: f32,
+        dock: Option<Dock>,
+        grip: Grip,
+    ) -> Self {
+        let midpoint = (a + b) * 0.5;
+        let thickness = snap(2., scale);
+        let hit = snap(midpoint - GRIP * 0.5, scale);
+        let inset = snap(PANE_PADDING_X, scale);
+        Self {
+            axis: if dock == Some(Dock::Drawer) {
+                Axis::Horizontal
+            } else {
+                Axis::Vertical
+            },
+            hit,
+            ink_offset: snap(midpoint - thickness * 0.5, scale) - hit,
+            thickness,
+            span_start: start + inset,
+            span_len: (end - start - 2. * inset).max(0.),
+            dock,
+            grip,
+        }
+    }
+}
 pub(super) const GRIP: f32 = 8.;
 const PAIR_MIN: f32 = METRICS.editor_min_width + METRICS.preview_min_width + 3. * GAP;
 #[derive(Clone, Copy, Default)]
@@ -23,7 +76,6 @@ pub(super) struct Grip {
     pub min: f32,
     pub max: f32,
     pub reset: Option<f32>,
-    pub offset: f32,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Split {
@@ -50,6 +102,12 @@ pub(super) struct PaneGrid {
     pub overlay: bool,
     pub assistant_slot: f32,
     pub panes: Center,
+    height: f32,
+    scale: f32,
+    pub inset: f32,
+    pub gap: f32,
+    rail: f32,
+    pub drawer_overlay: bool,
     drawer_max: f32,
     pub drawer_slot: f32,
     pub drawer_height: f32,
@@ -113,6 +171,7 @@ impl PaneGrid {
         }
         let center = available - if left { b + GAP } else { 0. } - if right { a + GAP } else { 0. };
         Self {
+            rail: width - available,
             sidebar_max,
             sidebar_width: b,
             assistant_max,
@@ -134,27 +193,136 @@ impl PaneGrid {
     pub fn grip(self, dock: Dock) -> Grip {
         match dock {
             Dock::Sidebar => Grip {
-                initial: self.dock - GAP,
+                initial: self.dock - self.gap,
                 min: SidebarModel::MIN_WIDTH,
                 max: self.sidebar_max,
                 reset: Some(METRICS.sidebar_width),
-                offset: 0.,
             },
             Dock::Assistant => Grip {
-                initial: self.assistant_slot - GAP,
+                initial: self.assistant_slot - self.gap,
                 min: MIN_ASSISTANT,
                 max: self.assistant_max,
                 reset: Some(DEFAULT_ASSISTANT),
-                offset: -GRIP * 0.5,
             },
             Dock::Drawer => Grip {
-                initial: self.drawer_slot - GAP,
+                initial: self.drawer_slot - self.gap,
                 min: METRICS.drawer_min_height,
                 max: self.drawer_max,
                 reset: None,
-                offset: self.drawer_slot - GRIP * 0.5,
             },
         }
+    }
+    pub fn channels(self, m: &super::motion::WorkbenchMotion) -> Vec<Channel> {
+        let mut channels = Vec::with_capacity(4);
+        let start = self.rail + self.dock;
+        let end = start + self.center;
+        let inset = self.inset;
+        let top = inset
+            + match self.panes {
+                Center::Switcher => SWITCHER_HEIGHT,
+                Center::Write(None) => WRITE_HEADER_HEIGHT,
+                _ => 0.,
+            };
+        let bottom = self.height - inset;
+        let top_bottom = bottom
+            - if self.drawer_overlay {
+                0.
+            } else {
+                self.drawer_slot
+            };
+        if !self.overlay
+            && m.sidebar_dock.effectively_open()
+            && self.dock >= snap(SidebarModel::MIN_WIDTH + GAP, self.scale)
+        {
+            channels.push(Channel::between(
+                self.scale,
+                start,
+                start + self.gap,
+                top,
+                top_bottom,
+                Some(Dock::Sidebar),
+                self.grip(Dock::Sidebar),
+            ));
+        }
+        if !self.overlay
+            && let Center::Pair(split) = self.panes
+        {
+            let edge = start + self.gap + split.editor;
+            channels.push(Channel::between(
+                self.scale,
+                edge,
+                edge + self.gap,
+                top,
+                top_bottom,
+                None,
+                split.grip,
+            ));
+        }
+        if self.assistant_docked
+            && m.assistant_dock.effectively_open()
+            && self.assistant_slot >= snap(MIN_ASSISTANT + GAP, self.scale)
+        {
+            channels.push(Channel::between(
+                self.scale,
+                end - self.gap,
+                end,
+                top,
+                top_bottom,
+                Some(Dock::Assistant),
+                self.grip(Dock::Assistant),
+            ));
+        }
+        if !self.drawer_overlay
+            && !self.overlay
+            && m.drawer_dock.effectively_open()
+            && self.drawer_slot >= snap(METRICS.drawer_min_height + GAP, self.scale)
+        {
+            channels.push(Channel::between(
+                self.scale,
+                top_bottom,
+                top_bottom + self.gap,
+                start + self.gap,
+                end - self.gap,
+                Some(Dock::Drawer),
+                self.grip(Dock::Drawer),
+            ));
+        }
+        channels
+    }
+    /// Resolve outer edges once in device pixels. All lengths used by flex layout
+    /// and all channel midpoints are differences of those same boundaries.
+    fn snap_edges(&mut self, scale: f32) {
+        self.scale = scale;
+        let snap = |value| snap(value, scale);
+        self.gap = snap(GAP);
+        self.inset = snap(typeditor_theme::tokens::FRAME_INSET_Y);
+        self.height = snap(self.height);
+        let left = snap(self.rail + self.dock);
+        let right = snap(self.rail + self.available)
+            - if self.assistant_docked {
+                snap(self.assistant_slot)
+            } else {
+                0.
+            };
+        self.dock = left - self.rail;
+        self.center = right - left;
+        self.assistant_slot = snap(self.assistant_slot);
+        self.sidebar_width = (snap(self.sidebar_width + GAP) - self.gap).max(0.);
+        self.assistant_width = (snap(self.assistant_width + GAP) - self.gap).max(0.);
+        self.drawer_slot = snap(self.drawer_slot);
+        self.drawer_height = snap(self.drawer_height + GAP) - self.gap;
+        match &mut self.panes {
+            Center::Pair(split) => {
+                split.editor = snap(split.editor);
+                split.usable = self.center - 3. * self.gap;
+                split.grip.initial = split.editor;
+            }
+            Center::Write(Some(width)) => *width = snap(*width),
+            _ => {}
+        }
+    }
+    pub fn workspace_size(self) -> (f32, f32) {
+        (self.rail + self.dock + self.center, self.height)
     }
     pub fn fits_pair(self) -> bool {
         self.center >= PAIR_MIN
@@ -206,7 +374,6 @@ impl PaneGrid {
                         min: METRICS.editor_min_width,
                         max: usable - METRICS.preview_min_width,
                         reset: Some(usable * METRICS.editor_fraction),
-                        offset: editor + 1.5 * GAP - GRIP * 0.5,
                     },
                 })
             }
@@ -247,10 +414,27 @@ impl super::Workbench {
         if !self.assistant.open {
             grid.assistant_width = old.assistant_width;
         }
-        grid.drawer_max =
-            (f32::from(size.height) - METRICS.title_bar_height - METRICS.status_bar_height).max(0.)
-                * METRICS.drawer_max_fraction;
-        grid.drawer_height = self.session.drawer.height.min(grid.drawer_max);
+        grid.height = (f32::from(size.height)
+            - METRICS.title_bar_height
+            - if project && layout.preset == LayoutPreset::Write {
+                0.
+            } else {
+                METRICS.status_bar_height
+            }
+            - if self.session.project.as_ref().is_some_and(|p| p.missing) {
+                28.
+            } else {
+                0.
+            })
+        .max(0.);
+        let space = grid.height - WORKSPACE_MIN_HEIGHT - GAP;
+        grid.drawer_overlay = space < METRICS.drawer_min_height;
+        grid.drawer_max = space.max(METRICS.drawer_min_height);
+        grid.drawer_height = self
+            .session
+            .drawer
+            .height
+            .clamp(METRICS.drawer_min_height, grid.drawer_max);
         self.layout.grid = grid;
         self.sync_motion(w, cx);
         grid.allocate(
@@ -258,6 +442,7 @@ impl super::Workbench {
             &self.motion,
             self.settings.editor_theme().metrics().editor_font_size,
         );
+        grid.snap_edges(w.scale_factor());
         self.layout.grid = grid;
     }
 }

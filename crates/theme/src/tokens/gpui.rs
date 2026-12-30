@@ -1,3 +1,27 @@
+#[cfg(feature = "gpui")]
+pub fn popup_frame(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
+    use ::gpui::{BoxShadow, Styled, black, div, px, rgb};
+    let colors = mode.surfaces();
+    let alpha = match mode {
+        crate::contracts::ThemeMode::Dark => 0.45,
+        crate::contracts::ThemeMode::Light => 0.14,
+    };
+    div()
+        .rounded(px(crate::contracts::POPOVER_RADIUS))
+        .bg(rgb(colors.popup_bg))
+        .border_1()
+        .border_color(rgb(colors.popup_border))
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(8.), black().opacity(alpha)).blur_radius(px(24.)),
+        ])
+}
+
+#[cfg(feature = "gpui")]
+pub fn popup_frame_compact(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
+    use ::gpui::Styled;
+    popup_frame(mode).rounded(::gpui::px(crate::contracts::TAB_RADIUS))
+}
+
 /// Style the actual frame. Input's inherent h() only configures multiline editors.
 #[cfg(feature = "gpui")]
 pub fn input_frame<T: ::gpui::Styled>(input: T) -> T {

@@ -323,8 +323,8 @@ impl Workbench {
                 let base = row()
                     .id(("drawer-row", i))
                     .h(px(26.))
-                    .mx(px(6.))
-                    .px_2()
+                    .mx(px(ROW_INSET))
+                    .px(px(ROW_INSET))
                     .gap_2()
                     .rounded(px(ROW_RADIUS))
                     .hover(move |d| d.bg(rgb(ui.bg_elevated)));
@@ -466,7 +466,7 @@ impl Workbench {
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(self.ui().border_subtle))
-            .px(px(8.))
+            .px(px(typeditor_theme::contracts::PANE_PADDING_X))
             .gap_1()
             .child(
                 self.track().h(px(28.)).gap(px(2.)).children(
@@ -481,7 +481,8 @@ impl Workbench {
                                         "drawer-log".into()
                                     }
                                 })
-                                .h(px(22.))
+                                .h(px(24.))
+                                .rounded(px(typeditor_theme::contracts::TAB_RADIUS))
                                 .px(px(10.))
                                 .py_0()
                                 .aria_label(self.t(key))

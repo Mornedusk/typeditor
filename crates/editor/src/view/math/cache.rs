@@ -16,6 +16,7 @@ pub(super) fn key(
     size_q: u32,
     color: u32,
     display: bool,
+    scale: f32,
 ) -> blake3::Hash {
     let mut hash = blake3::Hasher::new_derive_key("typeditor.math.probes.v1");
     for field in [
@@ -25,6 +26,7 @@ pub(super) fn key(
         &size_q.to_le_bytes(),
         &color.to_le_bytes(),
         &[display as u8],
+        &scale.to_bits().to_le_bytes(),
     ] {
         hash.update(&(field.len() as u64).to_le_bytes());
         hash.update(field);
@@ -34,7 +36,6 @@ pub(super) fn key(
 
 struct Entry {
     key: blake3::Hash,
-    scale: Option<f32>,
     reads: Dependencies,
     list: Arc<VectorMathDisplayList>,
     weight: usize,
@@ -59,12 +60,12 @@ impl Cache {
     pub(super) fn get(
         &mut self,
         key: blake3::Hash,
-        scale: f32,
         env: &Environment,
     ) -> Option<Arc<VectorMathDisplayList>> {
-        let i = self.entries.iter().rposition(|entry| {
-            entry.key == key && entry.scale.is_none_or(|dpi| dpi == scale) && entry.reads.valid(env)
-        })?;
+        let i = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.key == key && entry.reads.valid(env))?;
         let entry = self.entries.remove(i)?;
         let list = entry.list.clone();
         self.entries.push_back(entry);
@@ -99,11 +100,9 @@ impl Cache {
     pub(super) fn insert(
         &mut self,
         key: blake3::Hash,
-        scale: f32,
         reads: Dependencies,
         list: VectorMathDisplayList,
     ) -> Option<Arc<VectorMathDisplayList>> {
-        let scale = list.images().next().map(|_| scale);
         let weight = list
             .bytes()
             .checked_add(reads.bytes() + 2 * size_of::<usize>())?;
@@ -111,7 +110,6 @@ impl Cache {
         let list = Arc::new(list);
         self.entries.push_back(Entry {
             key,
-            scale,
             reads,
             list: list.clone(),
             weight,

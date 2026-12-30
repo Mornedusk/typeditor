@@ -87,6 +87,12 @@ pub struct BuildPublication {
 /// Read latest after subscribing and compare sequence numbers on every wake.
 pub trait CompilerService: Send + Sync {
     fn request(&self, id: BuildId, trigger: BuildTrigger) -> Result<(), ServiceError>;
+    /// Cancel any pending debounced build and mark an in-flight build as
+    /// cancelled so its stale result is discarded silently.
+    fn cancel(&self) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
     fn latest(&self) -> Option<Arc<BuildPublication>>;
     fn subscribe(&self) -> Receiver<()>;
 }

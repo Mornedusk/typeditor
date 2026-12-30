@@ -1,6 +1,6 @@
 //! A raw byte stream and a line-delimited protocol have different framing.
 //! The caller selects one before the child starts.
-use super::{ChatEvent, EventSink, OutputCodec, io, rpc};
+use super::{ChatEvent, EventSink, OutputCodec, TurnError, TurnResult, io, rpc};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ impl<'a> Stream<'a> {
         self.sink.stopped()
     }
 
-    pub(super) fn push(&mut self, bytes: &[u8], rpc: &mut Option<rpc::Session>) -> io::Result<()> {
+    pub(super) fn push(&mut self, bytes: &[u8], rpc: &mut Option<rpc::Session>) -> TurnResult<()> {
         if self.codec == OutputCodec::RawText {
             self.pending.extend_from_slice(bytes);
             let text = match String::from_utf8(std::mem::take(&mut self.pending)) {
@@ -55,7 +55,7 @@ impl<'a> Stream<'a> {
         } else {
             for part in bytes.split_inclusive(|&b| b == b'\n') {
                 if self.pending.len() + part.len() > MAX_LINE {
-                    return Err(io::Error::other("助手返回的单行消息过长。"));
+                    return Err(TurnError("助手返回的单行消息过长。"));
                 }
                 self.pending.extend_from_slice(part);
                 if part.ends_with(b"\n") {
@@ -71,7 +71,7 @@ impl<'a> Stream<'a> {
 
     // Only adjacent text can share an event. Reasoning, tools and edit
     // proposals are ordering barriers, as are idle pipes and the final frame.
-    fn append(&mut self, chunk: String) -> io::Result<()> {
+    fn append(&mut self, chunk: String) -> TurnResult<()> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -104,7 +104,7 @@ impl<'a> Stream<'a> {
         Ok(())
     }
 
-    pub(super) fn flush_text(&mut self) -> io::Result<()> {
+    pub(super) fn flush_text(&mut self) -> TurnResult<()> {
         if !self.text.is_empty() {
             self.sink
                 .send(ChatEvent::TextDelta(std::mem::take(&mut self.text)))?;
@@ -113,7 +113,7 @@ impl<'a> Stream<'a> {
         Ok(())
     }
 
-    pub(super) fn flush(&mut self, rpc: &mut Option<rpc::Session>) -> io::Result<()> {
+    pub(super) fn flush(&mut self, rpc: &mut Option<rpc::Session>) -> TurnResult<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -125,7 +125,7 @@ impl<'a> Stream<'a> {
             return Ok(());
         }
         let v: Value = serde_json::from_slice(&self.pending)
-            .map_err(|_| io::Error::other("助手返回的 JSON 消息格式不正确。"))?;
+            .map_err(|_| TurnError("助手返回的 JSON 消息格式不正确。"))?;
         self.pending.clear();
         if let Some(server) = rpc
             && !server.receive(&v, &mut self.session)?
@@ -138,7 +138,8 @@ impl<'a> Stream<'a> {
             Ok(Some(event)) => {
                 self.flush_text()?;
                 self.has_output |= matches!(event, ChatEvent::ProposedEdit { .. });
-                self.sink.send(event)
+                self.sink.send(event)?;
+                Ok(())
             }
             Ok(None) => Ok(()),
             Err(e) => {
@@ -148,7 +149,7 @@ impl<'a> Stream<'a> {
         }
     }
 
-    fn frame(&mut self, v: &Value) -> io::Result<Option<ChatEvent>> {
+    fn frame(&mut self, v: &Value) -> TurnResult<Option<ChatEvent>> {
         use OutputCodec::*;
         let id = match self.codec {
             CodexJsonl => v["thread_id"].as_str(),
@@ -177,10 +178,10 @@ impl<'a> Stream<'a> {
         }
     }
 
-    pub(super) fn finish(&mut self) -> io::Result<ChatEvent> {
+    pub(super) fn finish(&mut self) -> TurnResult<ChatEvent> {
         self.flush_text()?;
         if !self.has_output {
-            return Err(io::Error::other("助手未返回有效回复。"));
+            return Err(TurnError("助手未返回有效回复。"));
         }
         Ok(ChatEvent::Completed {
             session_id: self.session.take(),
@@ -188,8 +189,8 @@ impl<'a> Stream<'a> {
     }
 }
 
-fn invalid_utf8() -> io::Error {
-    io::Error::other("助手输出不是有效的 UTF-8 文本。")
+fn invalid_utf8() -> TurnError {
+    TurnError("助手输出不是有效的 UTF-8 文本。")
 }
 
 fn conversation(v: &Value) -> Option<&str> {
@@ -206,30 +207,45 @@ fn kind(v: &Value) -> &str {
     v["type"].as_str().unwrap_or_default()
 }
 
-fn tool(v: &Value) -> ChatEvent {
+// A tool name is not an invocation identity. Do not synthesize IDs for
+// anonymous events, or use the enclosing JSON-RPC request ID.
+fn tool(v: &Value, id_keys: &[&str], completed: bool) -> ChatEvent {
+    let call_id = id_keys.iter().find_map(|key| match &v[*key] {
+        Value::String(id) if !id.trim().is_empty() => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    });
+    let done = completed
+        || v["done"] == true
+        || field(v, &["status", "state"]).is_some_and(|status| {
+            [
+                "completed",
+                "done",
+                "success",
+                "succeeded",
+                "failed",
+                "error",
+                "cancelled",
+                "canceled",
+                "declined",
+            ]
+            .iter()
+            .any(|terminal| status.eq_ignore_ascii_case(terminal))
+        });
     ChatEvent::ToolActivity {
-        name: field(
-            v,
-            &[
-                "tool_name",
-                "tool",
-                "name",
-                "title",
-                "type",
-                "toolCallId",
-                "callId",
-            ],
-        )
-        .unwrap_or("工具")
-        .into(),
-        detail: field(v, &["detail", "status", "state", "command", "callId"])
+        call_id,
+        done,
+        name: field(v, &["tool_name", "tool", "name", "title", "type"])
+            .unwrap_or("工具")
+            .into(),
+        detail: field(v, &["detail", "status", "state", "command"])
             .unwrap_or_default()
             .into(),
     }
 }
 
-fn edit(v: &Value) -> io::Result<ChatEvent> {
-    let invalid = || io::Error::other("助手返回的修改提案不完整。");
+fn edit(v: &Value) -> TurnResult<ChatEvent> {
+    let invalid = || TurnError("助手返回的修改提案不完整。");
     let file = field(v, &["file", "path"])
         .filter(|s| !s.is_empty())
         .ok_or_else(invalid)?;
@@ -257,18 +273,8 @@ fn edit(v: &Value) -> io::Result<ChatEvent> {
     })
 }
 
-fn fail(message: Option<&str>) -> io::Error {
-    io::Error::other(
-        message
-            .unwrap_or("助手报告请求失败。")
-            .chars()
-            .take(512)
-            .collect::<String>(),
-    )
-}
-fn failure(v: &Value) -> io::Error {
-    fail(field(v, &["message", "error"]).or_else(|| v["error"]["message"].as_str()))
-}
+const REQUEST_FAILED: TurnError = TurnError("助手报告请求失败。");
+
 fn text(s: &str) -> ChatEvent {
     ChatEvent::TextDelta(s.to_owned())
 }
@@ -276,10 +282,10 @@ fn summary(s: &str) -> ChatEvent {
     ChatEvent::ThinkingDelta(s.to_owned())
 }
 
-fn codex(v: &Value) -> io::Result<Option<ChatEvent>> {
+fn codex(v: &Value) -> TurnResult<Option<ChatEvent>> {
     let item = &v["item"];
     Ok(match kind(v) {
-        "error" | "turn.failed" => return Err(failure(v)),
+        "error" | "turn.failed" => return Err(REQUEST_FAILED),
         "item.completed" if item["type"] == "agent_message" => item["text"].as_str().map(text),
         "item.completed" if item["type"] == "reasoning" => {
             field(item, &["summary", "text"]).map(summary)
@@ -290,50 +296,73 @@ fn codex(v: &Value) -> io::Result<Option<ChatEvent>> {
                 "command_execution" | "mcp_tool_call" | "file_change" | "web_search"
             ) =>
         {
-            Some(tool(item))
+            Some(tool(item, &["id"], kind(v) == "item.completed"))
         }
         _ => None,
     })
 }
 
-fn dsh(v: &Value, has_text: bool) -> io::Result<Option<ChatEvent>> {
+fn dsh(v: &Value, has_text: bool) -> TurnResult<Option<ChatEvent>> {
     Ok(match kind(v) {
-        "error" | "failed" => return Err(failure(v)),
+        "error" | "failed" => return Err(REQUEST_FAILED),
         "final"
             if matches!(
                 v["reason"].as_str(),
                 Some("error" | "failed" | "cancelled" | "aborted")
             ) =>
         {
-            return Err(fail(v["reason"].as_str()));
+            return Err(REQUEST_FAILED);
         }
         "final" if !has_text => v["text"].as_str().map(text),
         // The DSH final frame supplies the full answer after truncated previews.
         "text" if v["truncated"] != true => v["text"].as_str().map(text),
         "thinking" => field(v, &["summary", "text"]).map(summary),
-        "tool_call" | "tool_result" => Some(tool(v)),
+        "tool_call" | "tool_result" => Some(tool(
+            v,
+            &["id", "call_id", "callId", "toolCallId"],
+            kind(v) == "tool_result",
+        )),
         _ => None,
     })
 }
 
-fn agy(v: &Value, has_text: bool) -> io::Result<Option<ChatEvent>> {
+fn agy(v: &Value, has_text: bool) -> TurnResult<Option<ChatEvent>> {
     let step = &v["step_update"];
     let result = &v["result"];
     Ok(match v["event"].as_str() {
         Some("step_update") if step["step_type"] == "agent_response" => {
             step["text_delta"].as_str().map(text)
         }
-        Some("step_update") if step["step_type"] == "tool" => Some(tool(step)),
+        Some("step_update")
+            if matches!(
+                step["step_type"].as_str(),
+                Some("tool" | "tool_call" | "tool_result")
+            ) =>
+        {
+            Some(tool(
+                step,
+                &["call_id", "id", "callId"],
+                step["step_type"] == "tool_result",
+            ))
+        }
+        Some(event @ ("tool_call" | "tool_result")) => {
+            let data = v.get(event).filter(|data| data.is_object()).unwrap_or(v);
+            Some(tool(
+                data,
+                &["call_id", "id", "callId"],
+                event == "tool_result",
+            ))
+        }
         Some("result") if result["status"] != "SUCCESS" => {
-            return Err(fail(result["error"].as_str()));
+            return Err(REQUEST_FAILED);
         }
         Some("result") if !has_text => result["response"].as_str().map(text),
-        Some("error") => return Err(failure(v)),
+        Some("error") => return Err(REQUEST_FAILED),
         _ => None,
     })
 }
 
-fn custom(v: &Value, has_text: bool) -> io::Result<Option<ChatEvent>> {
+fn custom(v: &Value, has_text: bool) -> TurnResult<Option<ChatEvent>> {
     if v["event"].is_string() {
         return agy(v, has_text);
     }
@@ -344,12 +373,16 @@ fn custom(v: &Value, has_text: bool) -> io::Result<Option<ChatEvent>> {
         "thinking" | "thinking_delta" | "reasoning_summary" => {
             field(v, &["summary", "text", "delta"]).map(summary)
         }
-        "tool" | "tool_activity" | "tool_call" | "tool_result" => Some(tool(v)),
+        "tool" | "tool_activity" | "tool_call" | "tool_result" => Some(tool(
+            v,
+            &["call_id", "callId", "toolCallId", "id"],
+            kind(v) == "tool_result",
+        )),
         "proposed_edit" => Some(edit(v)?),
         "stream_event" if v["event"]["delta"]["type"] == "text_delta" => {
             v["event"]["delta"]["text"].as_str().map(text)
         }
-        "result" if v["is_error"] == true => return Err(fail(v["result"].as_str())),
+        "result" if v["is_error"] == true => return Err(REQUEST_FAILED),
         "result" if !has_text => v["result"].as_str().map(text),
         "error" | "failed" | "final" => return dsh(v, has_text),
         _ => None,
@@ -363,7 +396,7 @@ fn acp(v: &Value) -> Option<ChatEvent> {
     let update = &v["params"]["update"];
     match update["sessionUpdate"].as_str() {
         Some("agent_message_chunk") => update["content"]["text"].as_str().map(text),
-        Some("tool_call" | "tool_call_update") => Some(tool(update)),
+        Some("tool_call" | "tool_call_update") => Some(tool(update, &["toolCallId"], false)),
         _ => None,
     }
 }
@@ -376,11 +409,56 @@ fn app_server(v: &Value) -> Option<ChatEvent> {
         Some("item/started" | "item/completed")
             if matches!(
                 kind(&params["item"]),
-                "commandExecution" | "mcpToolCall" | "fileChange"
+                "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
             ) =>
         {
-            Some(tool(&params["item"]))
+            Some(tool(
+                &params["item"],
+                &["id"],
+                v["method"] == "item/completed",
+            ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rpc_tools_use_only_call_identifiers_from_the_notification_payload() {
+        for (method, update, done) in [
+            ("item/started", "tool_call", false),
+            ("item/completed", "tool_call_update", true),
+        ] {
+            let acp_event = acp(&json!({"method":"session/update","params":{
+                "sessionId":"session", "update":{
+                    "sessionUpdate":update, "toolCallId":"a",
+                    "status":if done {"completed"} else {"in_progress"}
+                }
+            }}));
+            let app_event = app_server(&json!({"method":method,"params":{
+                "threadId":"thread", "turnId":"turn",
+                "item":{"type":"commandExecution","id":"b"}
+            }}));
+            for (event, expected) in [(acp_event, "a"), (app_event, "b")] {
+                assert!(matches!(event, Some(ChatEvent::ToolActivity {
+                    call_id: Some(id), done: actual, ..
+                }) if id == expected && actual == done));
+            }
+        }
+        let anonymous = app_server(&json!({"id":37, "method":"item/completed","params":{
+            "turnId":"turn","item":{"type":"commandExecution"}
+        }}));
+        assert!(matches!(
+            anonymous,
+            Some(ChatEvent::ToolActivity {
+                call_id: None,
+                done: true,
+                ..
+            })
+        ));
     }
 }

@@ -1,7 +1,7 @@
 use super::{probe, profile_for, runner};
 use crate::{
-    ChatTurnRequest, DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile,
-    ProbeReport, ProtocolKind, RunningTurn, ThinkingEffort,
+    ChatTurnRequest, DetectedInstallation, DiscoveredCatalog, HarnessAdapter, HarnessCapabilities,
+    HarnessProfile, ProbeReport, ProtocolKind, RunningTurn,
 };
 use std::process::Command;
 
@@ -30,19 +30,9 @@ impl HarnessAdapter for AgyHarness {
             supported_protocols: vec![self.protocol()],
             supports_acp: false,
             supports_thinking_effort: true,
-            supported_efforts: vec![
-                ThinkingEffort::Low,
-                ThinkingEffort::Medium,
-                ThinkingEffort::High,
-                ThinkingEffort::XHigh,
-            ],
+            supported_efforts: super::EFFORTS.to_vec(),
             supports_model_selection: true,
             supports_fast_mode: false,
-            default_models: vec![
-                "gemini-4-neon".into(),
-                "gemini-3.5-pro".into(),
-                "gemini-3.5-flash".into(),
-            ],
         }
     }
 
@@ -76,6 +66,12 @@ impl HarnessAdapter for AgyHarness {
         probe::check(self, profile, probe::Check::Version)
     }
 
+    fn discover_catalog(&self, profile: &HarnessProfile) -> DiscoveredCatalog {
+        probe::catalog_stdout(self, profile, &["models"])
+            .map(|stdout| catalog(&stdout))
+            .unwrap_or_default()
+    }
+
     fn start_turn(
         &self,
         profile: &HarnessProfile,
@@ -91,7 +87,11 @@ impl HarnessAdapter for AgyHarness {
     }
 }
 
-pub(super) fn configure(cmd: &mut Command, profile: &HarnessProfile, request: &ChatTurnRequest) {
+pub(super) fn configure(
+    cmd: &mut Command,
+    profile: &HarnessProfile,
+    request: &ChatTurnRequest,
+) -> Result<(), String> {
     cmd.args([
         "--input-format",
         "stream-json",
@@ -107,4 +107,40 @@ pub(super) fn configure(cmd: &mut Command, profile: &HarnessProfile, request: &C
         cmd.arg("--conversation").arg(session);
     }
     cmd.args(&profile.extra_args);
+    Ok(())
+}
+
+pub(super) fn catalog(stdout: &str) -> DiscoveredCatalog {
+    let mut seen = std::collections::HashSet::new();
+    let models = stdout
+        .lines()
+        .filter_map(|line| {
+            let (id, label) = line.split_once('\t')?;
+            let (id, label) = (id.trim(), label.trim());
+            if !id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+                || label.is_empty()
+                || label.chars().any(char::is_control)
+                || !seen.insert(id)
+            {
+                return None;
+            }
+            let default_effort = id
+                .rsplit_once('-')
+                .and_then(|(_, e)| super::parse_effort(e));
+            Some(crate::DiscoveredModel {
+                id: id.into(),
+                display_name: label.into(),
+                supported_efforts: super::EFFORTS.to_vec(),
+                default_effort,
+                supports_fast_mode: false,
+            })
+        })
+        .collect();
+    DiscoveredCatalog {
+        models,
+        ..Default::default()
+    }
 }

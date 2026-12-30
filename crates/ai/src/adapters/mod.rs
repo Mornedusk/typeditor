@@ -15,12 +15,23 @@ pub use custom::CustomHarness;
 pub use dsh::DshHarness;
 
 use crate::{
-    ChatTurnRequest, HarnessAdapter, HarnessProfile, ProbeReport, RunningTurn, ThinkingEffort,
+    ChatTurnRequest, DiscoveredCatalog, HarnessAdapter, HarnessProfile, ProbeReport, RunningTurn,
+    ThinkingEffort,
 };
 use std::{collections::HashSet, sync::Arc};
 
+const EFFORTS: [ThinkingEffort; 4] = [
+    ThinkingEffort::Low,
+    ThinkingEffort::Medium,
+    ThinkingEffort::High,
+    ThinkingEffort::XHigh,
+];
+
+fn parse_effort(value: &str) -> Option<ThinkingEffort> {
+    EFFORTS.into_iter().find(|&e| runner::effort(e) == value)
+}
+
 fn profile_for(adapter: &dyn HarnessAdapter, builtin: bool) -> HarnessProfile {
-    let caps = adapter.capabilities();
     HarnessProfile {
         id: adapter.id().into(),
         adapter_id: adapter.id().into(),
@@ -30,7 +41,7 @@ fn profile_for(adapter: &dyn HarnessAdapter, builtin: bool) -> HarnessProfile {
         executable_path: None,
         working_dir: None,
         extra_args: Vec::new(),
-        default_model: caps.default_models.into_iter().next().unwrap_or_default(),
+        default_model: String::new(),
         effort: ThinkingEffort::High,
         fast_mode: false,
         enabled: true,
@@ -92,6 +103,16 @@ impl HarnessRegistry {
             Some(adapter) => adapter.probe(profile),
             None => probe::unavailable("未注册此助手，请检查配置。"),
         }
+    }
+
+    /// Reads local metadata or invokes the adapter's read-only discovery command.
+    pub fn discover_catalog(&self, profile: &HarnessProfile) -> DiscoveredCatalog {
+        if !profile.enabled {
+            return DiscoveredCatalog::default();
+        }
+        self.get(&profile.adapter_id)
+            .map(|adapter| adapter.discover_catalog(profile))
+            .unwrap_or_default()
     }
 
     pub fn start_turn(

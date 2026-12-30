@@ -94,6 +94,7 @@ pub(super) fn project_window(
     fs::write(temp.0.join("src/deeper/part.typ"), "= Later").unwrap();
     let mut settings = Settings::load_from(temp.0.join(".cache/test-config/settings.json"));
     settings.reduce = true;
+    settings.set_probe_state(false, true);
     let (project, doc) = Project::open(
         ProjectConfig::new(&temp.0, "main.typ"),
         vec![],
@@ -130,7 +131,7 @@ pub(super) fn project_window(
     visual.run_until_parked();
     assert_eq!(
         visual.debug_bounds("search-field").unwrap().size.height,
-        px(34.)
+        px(30.)
     );
     let new = visual.debug_bounds("welcome-new").unwrap();
     let open = visual.debug_bounds("welcome-open").unwrap();
@@ -219,11 +220,11 @@ fn open_project_stretches_workspace_to_window_height() {
     let workspace = bounds(&mut visual, "workspace");
     assert_eq!(
         visual.debug_bounds("title-search").unwrap().size.width,
-        px(240.)
+        px(340.)
     );
     let tabs = visual.debug_bounds("file-tabs").unwrap();
     let toolbar = visual.debug_bounds("preview-toolbar").unwrap();
-    assert_eq!(tabs.size.height, px(41.));
+    assert_eq!(tabs.size.height, px(40.));
     assert_eq!(tabs.bottom(), toolbar.bottom(), "misaligned pane dividers");
     assert_eq!(
         visual.debug_bounds("file-tab-0").unwrap().size.height,
@@ -237,12 +238,12 @@ fn open_project_stretches_workspace_to_window_height() {
     let rail = bounds(&mut visual, "activity-rail");
     let sidebar = bounds(&mut visual, "sidebar-island");
     let header = visual.debug_bounds("sidebar-header").unwrap();
-    assert_eq!(header.size.height, px(41.));
+    assert_eq!(header.size.height, px(40.));
     assert_eq!(
         header.bottom(),
         visual.debug_bounds("file-tabs").unwrap().bottom()
     );
-    let scope = visual.debug_bounds("scope-label").unwrap();
+    let scope = visual.debug_bounds("scope-trigger").unwrap();
     assert_eq!(scope.left() - sidebar.left(), px(8.));
     bounds(&mut visual, "workspace-body");
     bounds(&mut visual, "workspace-panes");
@@ -278,6 +279,7 @@ fn open_project_stretches_workspace_to_window_height() {
         shell.update(cx, |s, cx| {
             s.assistant.open = true;
             s.session.drawer.show(K::DrawerProblems);
+            s.settings.clear_probe_results();
             assert!(s.settings.needs_harness_detection());
             s.show(super::Modal::Settings, w, cx);
             assert!(!s.settings.needs_harness_detection());
@@ -402,7 +404,7 @@ fn file_header_opens_only_the_two_creation_commands() {
     let _lane = WORKFLOW.lock();
     let (_temp, app, mut v, _) = project_window("= Main");
     let add = v.debug_bounds("sidebar-create").unwrap();
-    assert_eq!(add.size, gpui::size(gpui::px(20.), gpui::px(20.)));
+    assert_eq!(add.size, gpui::size(gpui::px(24.), gpui::px(24.)));
     v.simulate_click(add.center(), Default::default());
     v.run_until_parked();
     assert!(v.debug_bounds("menu-row-0").is_some());
@@ -442,9 +444,18 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
         })
     });
     v.run_until_parked();
-    assert_eq!(v.debug_bounds("search-field").unwrap().size.height, px(34.));
+    assert_eq!(v.debug_bounds("search-field").unwrap().size.height, px(30.));
     let filters = v.debug_bounds("outline-filters").unwrap();
-    assert_eq!(filters.size.height, px(32.));
+    assert_eq!(filters.size.height, px(26.));
+    let edge = v.debug_bounds("sidebar-island").unwrap().left() + px(8.);
+    for id in [
+        "sidebar-title",
+        "search-field",
+        "outline-filter-heading",
+        "outline-level-1",
+    ] {
+        assert_eq!(v.debug_bounds(id).unwrap().left(), edge, "{id}")
+    }
     let mut x = filters.left() + px(8.);
     for id in [
         "outline-filter-heading",
@@ -454,9 +465,9 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
         "outline-filter-tag",
     ] {
         let b = v.debug_bounds(id).unwrap();
-        assert_eq!(b.size, size(px(24.), px(24.)));
+        assert_eq!(b.size, size(px(26.), px(26.)));
         assert_eq!(b.left(), x);
-        x = b.right() + px(2.);
+        x = b.right() + px(4.);
     }
     // GPUI debug selectors are static, while outline row IDs are content-derived.
     static BADGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1372,7 +1383,7 @@ fn assistant_reviews_proposed_changes_to_the_real_editor_buffer() {
     let (_tmp, app, mut visual, shell) = project_window("Original");
     visual.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.attach_reference(cx);
+            s.attach_reference(w, cx);
             s.assistant
                 .draft
                 .update(cx, |draft, cx| draft.set_value("Proposed", w, cx));
@@ -1530,7 +1541,7 @@ fn assistant_draft_and_references_rotate_on_folder_change() {
     let tree = super::explorer::Explorer::open(&other.0, None).unwrap();
     visual.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.attach_reference(cx);
+            s.attach_reference(w, cx);
             assert_eq!(s.assistant.references.len(), 1);
             let first = s.assistant.draft.clone();
             first.update(cx, |draft, cx| draft.set_value("private", w, cx));
@@ -2048,7 +2059,7 @@ mod motion_tests {
         change(&mut v, &shell, |s, w, cx| s.focus_editor(w, cx));
         for _ in 0..24 {
             v.simulate_keystrokes("shift-right");
-            change(&mut v, &shell, |s, _, cx| s.attach_reference(cx));
+            change(&mut v, &shell, |s, w, cx| s.attach_reference(w, cx));
         }
         v.simulate_resize(size(px(510.), px(400.)));
         change(&mut v, &shell, |s, w, cx| {
@@ -2258,10 +2269,10 @@ mod motion_tests {
         change(&mut v, &shell, |s, w, cx| {
             s.settings.reduce = false;
             s.settings.set_probe_state(false, false);
-            s.attach_reference(cx);
+            s.attach_reference(w, cx);
             s.assistant
                 .draft
-                .update(cx, |draft, cx| draft.set_value("Proposal", w, cx));
+                .update(cx, |draft, cx| draft.insert("Proposal", w, cx));
         });
         settle(&mut v, &shell);
         let click = |v: &mut VisualTestContext, id: &'static str| {
@@ -2269,13 +2280,6 @@ mod motion_tests {
             v.simulate_click(center, Default::default());
             v.run_until_parked();
         };
-        click(&mut v, "context-pin-0");
-        frame(&mut v, 16);
-        assert!(v.debug_bounds("context-pin-0").is_none());
-        assert!(v.debug_bounds("context-exit").is_some());
-        assert!(v.update(|_, cx| shell.read(cx).assistant.references.is_empty()));
-        settle(&mut v, &shell);
-        assert!(v.debug_bounds("context-exit").is_none());
         click(&mut v, "copy-fallback");
         frame(&mut v, 16);
         intermediate(v.update(|_, cx| shell.read(cx).motion.ai_copy_badge.value()));
@@ -2309,9 +2313,9 @@ mod motion_tests {
     fn ambient_stops_with_detection_and_reduced_motion_disarms_all_tracks() {
         let _lane = WORKFLOW.lock();
         let (_temp, app, mut v, shell) = project_window("Hello");
-        change(&mut v, &shell, |s, _, cx| {
+        change(&mut v, &shell, |s, w, cx| {
             s.settings.reduce = false;
-            s.attach_reference(cx);
+            s.attach_reference(w, cx);
             s.settings.set_probe_state(true, false);
             s.assistant.trace_open = true;
         });
@@ -2394,13 +2398,13 @@ fn selection_pill_freezes_lines_and_focuses_a_deduplicated_composer() {
         shell.update(cx, |s, cx| {
             assert!(s.assistant.open);
             assert!(s.assistant.draft.focus_handle(cx).is_focused(w));
-            s.attach_reference(cx);
+            s.attach_reference(w, cx);
             assert_eq!(s.assistant.references.len(), 1);
             s.assistant
                 .draft
-                .update(cx, |input, cx| input.set_value("Explain", w, cx));
+                .update(cx, |input, cx| input.insert("Explain", w, cx));
             let profile = s.settings.current_profile().unwrap().clone();
-            let request = s.chat_request(&profile, cx).unwrap();
+            let (_, request) = s.chat_request(&profile, cx).unwrap();
             assert_eq!(request.contexts.len(), 1);
             assert_eq!(request.contexts[0].line_range, Some((1, 2)));
             assert_eq!(request.contexts[0].content, "Hello\n世界");
@@ -2408,7 +2412,7 @@ fn selection_pill_freezes_lines_and_focuses_a_deduplicated_composer() {
     });
     v.run_until_parked();
     let card = v.debug_bounds("assistant-composer").unwrap();
-    let chips = v.debug_bounds("composer-chips").unwrap();
+    let chips = v.debug_bounds("inline-reference-0").unwrap();
     assert!(chips.top() > card.top() && chips.bottom() < card.bottom());
     v.simulate_keystrokes("shift-enter");
     v.run_until_parked();
@@ -2543,11 +2547,9 @@ fn attach_picker_emits_a_deduplicated_path_without_copying_text() {
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             assert!(s.assistant.draft.focus_handle(cx).is_focused(w));
-            s.assistant
-                .draft
-                .update(cx, |d, cx| d.set_value("Ask", w, cx));
+            s.assistant.draft.update(cx, |d, cx| d.insert("Ask", w, cx));
             let p = s.settings.current_profile().unwrap().clone();
-            let req = s.chat_request(&p, cx).unwrap();
+            let (_, req) = s.chat_request(&p, cx).unwrap();
             assert_eq!(req.contexts.len(), 1);
             assert_eq!(
                 req.contexts[0].path.as_deref(),
@@ -2581,5 +2583,444 @@ fn compiled_document_keeps_source_outline_identity() {
                 .any(|e| e.id == entry.id && e.kind == entry.kind && e.file_id == entry.file_id),
             "{entry:?} {published:?}"
         );
+    }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+mod wave6 {
+    use super::*;
+    use crate::shell::{LayoutPreset, SidebarTab};
+    use gpui::{Focusable, MouseButton, point, px};
+
+    #[test]
+    fn wave6_physical_centers_follow_painted_islands_after_scale_changes() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("= Test");
+        let mut failures = Vec::new();
+        for mode in [LayoutPreset::Split, LayoutPreset::Write] {
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.settings.reduce = true;
+                    s.layout(mode, w, cx);
+                    s.assistant.open = true;
+                    if mode == LayoutPreset::Split {
+                        s.session.drawer.show(K::DrawerProblems);
+                        s.session.sidebar.update(cx, |side, cx| {
+                            side.update_model(cx, |m| m.show(SidebarTab::Outline))
+                        });
+                    }
+                    cx.notify()
+                })
+            });
+            for scale in [1., 1.25, 1.5, 2., 1.] {
+                v.simulate_scale_factor_change(scale);
+                for width in [1440., 1234., 1235., 1367., 1599., 1600.] {
+                    v.simulate_resize(gpui::size(px(width), px(900.)));
+                    v.run_until_parked();
+                    let mut get = |id: &'static str| {
+                        v.debug_bounds(id)
+                            .unwrap_or_else(|| panic!("missing {id} {width} {scale}"))
+                    };
+                    let assistant = get("assistant-panel");
+                    let mut check = |id: &str,
+                                     ink: gpui::Bounds<gpui::Pixels>,
+                                     a: gpui::Pixels,
+                                     b: gpui::Pixels| {
+                        let pos = if id == "drawer-resize-ink" {
+                            ink.center().y
+                        } else {
+                            ink.center().x
+                        };
+                        let err = f32::from(pos - (a + b) * 0.5) * scale;
+                        if err.abs() > 0.501 {
+                            failures.push(format!(
+                                "{width}@{scale} {id} {pos:?} {a:?} {b:?} err {err}"
+                            ));
+                        }
+                    };
+                    if mode == LayoutPreset::Write {
+                        let island = get("writing-island");
+                        check(
+                            "assistant-resize-ink",
+                            get("assistant-resize-ink"),
+                            island.right(),
+                            assistant.left(),
+                        );
+                        let ink = get("assistant-resize-ink");
+                        assert!(
+                            (ink.top() - island.top().max(assistant.top()) - px(8.)).abs()
+                                <= px(0.001)
+                        );
+                        assert!(
+                            (ink.bottom() - island.bottom().min(assistant.bottom()) + px(8.)).abs()
+                                <= px(0.001)
+                        );
+                    } else {
+                        let sidebar = get("sidebar-island");
+                        let editor = get("file-tabs");
+                        let preview = get("preview-pane");
+                        for id in [
+                            "sidebar-width-ink",
+                            "assistant-resize-ink",
+                            "split-resize-ink",
+                        ] {
+                            let ink = get(id);
+                            assert!((ink.top() - preview.top() - px(8.)).abs() <= px(0.001));
+                            assert!((ink.bottom() - preview.bottom() + px(8.)).abs() <= px(0.001));
+                        }
+                        check(
+                            "sidebar-width-ink",
+                            get("sidebar-width-ink"),
+                            sidebar.right(),
+                            editor.left(),
+                        );
+                        check(
+                            "split-resize-ink",
+                            get("split-resize-ink"),
+                            editor.right(),
+                            preview.left(),
+                        );
+                        check(
+                            "assistant-resize-ink",
+                            get("assistant-resize-ink"),
+                            preview.right(),
+                            assistant.left(),
+                        );
+                        check(
+                            "drawer-resize-ink",
+                            get("drawer-resize-ink"),
+                            preview.bottom(),
+                            get("bottom-drawer").top(),
+                        );
+                        for ids in [
+                            &[
+                                "outline-filter-heading",
+                                "outline-filter-figure",
+                                "outline-filter-table",
+                                "outline-filter-equation",
+                                "outline-filter-tag",
+                            ][..],
+                            &[
+                                "outline-level-1",
+                                "outline-level-2",
+                                "outline-level-3",
+                                "outline-expand",
+                            ][..],
+                        ] {
+                            for (i, id) in ids.iter().enumerate() {
+                                let expected = 8. + i as f32 * 30.;
+                                let x = get(id).left() - sidebar.left();
+                                if ((f32::from(x) - expected) * scale).abs() > 0.501 {
+                                    failures.push(format!("{width}@{scale} {id} {x:?}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        app.quit();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+    #[test]
+    fn channels_are_centered_and_drawer_reaches_dynamic_limit() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Test");
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant.open = true;
+                s.session.drawer.show(K::DrawerProblems);
+                cx.notify()
+            })
+        });
+        v.run_until_parked();
+        let sidebar = v.debug_bounds("sidebar-island").unwrap();
+        let editor = v.debug_bounds("file-tabs").unwrap();
+        let preview = v.debug_bounds("preview-pane").unwrap();
+        let assistant = v.debug_bounds("assistant-panel").unwrap();
+        let drawer = v.debug_bounds("bottom-drawer").unwrap();
+        for (id, a, b) in [
+            ("sidebar-width-ink", sidebar.right(), editor.left()),
+            ("split-resize-ink", editor.right(), preview.left()),
+            ("assistant-resize-ink", preview.right(), assistant.left()),
+            ("drawer-resize-ink", preview.bottom(), drawer.top()),
+        ] {
+            let bar = v.debug_bounds(id).unwrap();
+            let ink = if id == "drawer-resize-ink" {
+                assert_eq!(bar.size.height, px(2.));
+                bar.center().y
+            } else {
+                assert_eq!(bar.size.width, px(2.));
+                bar.center().x
+            };
+            assert!(
+                (ink - (a + b) * 0.5).abs() <= px(0.5),
+                "{id} {ink:?} outside {a:?} {b:?}"
+            );
+        }
+        let p = v.debug_bounds("drawer-resize").unwrap().center();
+        v.simulate_mouse_down(p, MouseButton::Left, Default::default());
+        for y in [400., 120.] {
+            v.simulate_mouse_move(point(p.x, px(y)), MouseButton::Left, Default::default());
+        }
+        v.simulate_mouse_up(point(p.x, px(120.)), MouseButton::Left, Default::default());
+        v.run_until_parked();
+        assert_eq!(
+            v.debug_bounds("bottom-drawer").unwrap().size.height,
+            px(662.)
+        );
+        v.simulate_resize(gpui::size(px(1440.), px(350.)));
+        v.run_until_parked();
+        assert!(v.debug_bounds("drawer-resize").is_none());
+        assert!(v.debug_bounds("editor-viewport").unwrap().size.height > px(0.));
+        v.simulate_resize(gpui::size(px(1440.), px(900.)));
+        v.run_until_parked();
+        assert_eq!(
+            v.debug_bounds("bottom-drawer").unwrap().size.height,
+            px(662.)
+        );
+        app.quit();
+    }
+
+    #[test]
+    fn tab_strip_reveals_the_last_of_three_hundred_without_mounting_the_middle() {
+        let _lane = WORKFLOW.lock();
+        let (dir, app, mut v, shell) = project_window("Test");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                for i in 1..300 {
+                    s.open_attachment(
+                        crate::shell::media::Attachment {
+                            path: dir.0.join(format!("report-{i}.pdf")),
+                            bytes: 1,
+                            kind: crate::shell::media::Kind::Pdf,
+                        },
+                        w,
+                        cx,
+                    );
+                }
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("file-tab-299").is_some());
+        let builds = v.update(|_, cx| shell.read(cx).layout.tab_strip.rebuilds);
+        for _ in 0..5 {
+            v.update(|_, cx| shell.update(cx, |_, cx| cx.notify()));
+            v.run_until_parked();
+        }
+        assert!(v.debug_bounds("file-tab-150").is_none());
+        assert!(v.debug_bounds("file-tab-20").is_none());
+        v.update(|w, cx| shell.update(cx, |s, cx| s.activate(s.session.tabs[0].id, w, cx)));
+        v.run_until_parked();
+        assert!(v.debug_bounds("file-tab-0").is_some());
+        assert!(v.debug_bounds("file-tab-299").is_none());
+        assert_eq!(
+            builds,
+            v.update(|_, cx| shell.read(cx).layout.tab_strip.rebuilds)
+        );
+        app.quit();
+    }
+
+    #[test]
+    fn auto_save_coalesces_does_not_format_and_preserves_ctrl_s() {
+        let _lane = WORKFLOW.lock();
+        let (dir, app, mut v, shell) = project_window("Before");
+        let file = dir.0.join("main.typ");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(s.settings.auto_save);
+                s.focus_editor(w, cx);
+                s.editor().unwrap().update(cx, |e, cx| {
+                    e.set_format_on_save(true, cx);
+                    assert!(e.insert_text(Some(0..6), "#let a=1", w, cx))
+                });
+            })
+        });
+        v.run_until_parked();
+        v.executor().advance_clock(Duration::from_millis(800));
+        v.run_until_parked();
+        v.update(|w, cx| {
+            shell
+                .read(cx)
+                .editor()
+                .unwrap()
+                .update(cx, |e, cx| assert!(e.insert_text(Some(8..8), "2", w, cx)))
+        });
+        v.run_until_parked();
+        v.executor().advance_clock(Duration::from_millis(400));
+        v.run_until_parked();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Before");
+        v.executor().advance_clock(Duration::from_millis(650));
+        v.run_until_parked();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "#let a=12");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(!s.active().unwrap().dirty(cx));
+                s.settings.auto_save = false;
+                s.editor().unwrap().update(cx, |e, cx| {
+                    e.set_format_on_save(false, cx);
+                    assert!(e.insert_text(Some(0..9), "Manual", w, cx))
+                });
+            })
+        });
+        v.run_until_parked();
+        v.executor().advance_clock(Duration::from_millis(1500));
+        v.run_until_parked();
+        assert!(v.update(|_, cx| shell.read(cx).active().unwrap().dirty(cx)));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "#let a=12");
+        v.simulate_keystrokes("ctrl-s");
+        v.run_until_parked();
+        assert_eq!(fs::read_to_string(file).unwrap(), "Manual");
+        app.quit();
+    }
+
+    #[test]
+    fn auto_save_waits_for_review_then_flushes_when_leaving_the_tab() {
+        let _lane = WORKFLOW.lock();
+        let (dir, app, mut v, shell) = project_window("Original");
+        let path = dir.0.join("main.typ");
+        v.update(|w, cx| {
+            shell.read(cx).editor().unwrap().update(cx, |e, cx| {
+                assert!(e.insert_text(Some(8..8), " edit", w, cx))
+            })
+        });
+        v.run_until_parked();
+        propose_edit(&mut v, &shell);
+        v.executor().advance_clock(Duration::from_millis(1200));
+        v.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Original");
+        v.update(|_, cx| {
+            shell
+                .read(cx)
+                .editor()
+                .unwrap()
+                .update(cx, |e, cx| e.reject_all_diff_hunks(cx))
+        });
+        v.run_until_parked();
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_attachment(
+                    crate::shell::media::Attachment {
+                        path: dir.0.join("attachment.pdf"),
+                        kind: crate::shell::media::Kind::Pdf,
+                        bytes: 1,
+                    },
+                    w,
+                    cx,
+                )
+            })
+        });
+        v.run_until_parked();
+        assert_eq!(fs::read_to_string(path).unwrap(), "Original edit");
+        v.update(|_, cx| assert!(!shell.read(cx).session.tabs[0].dirty(cx)));
+        app.quit();
+    }
+    #[test]
+    fn inline_tree_drop_is_atomic_and_keeps_prompt_order() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Test");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant.open = true;
+                s.assistant.draft.update(cx, |d, cx| {
+                    d.set_value("A B", w, cx);
+                    d.set_selected_range(2..2, cx);
+                });
+                cx.notify()
+            })
+        });
+        v.run_until_parked();
+        let file = v.debug_bounds("tree-file-main.typ").unwrap().center();
+        let card = v.debug_bounds("assistant-composer").unwrap().center();
+        v.simulate_mouse_down(file, MouseButton::Left, Default::default());
+        for pos in [file + point(px(30.), px(0.)), card] {
+            v.simulate_mouse_move(pos, MouseButton::Left, Default::default());
+        }
+        v.simulate_mouse_up(card, MouseButton::Left, Default::default());
+        v.run_until_parked();
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let p = s.settings.current_profile().unwrap().clone();
+                let (_, req) = s.chat_request(&p, cx).unwrap();
+                assert_eq!(req.prompt, "A @main.typB");
+                assert_eq!(req.contexts.len(), 1);
+                w.focus(&s.assistant.draft.focus_handle(cx), cx);
+            })
+        });
+        v.simulate_keystrokes("backspace");
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let d = shell.read(cx).assistant.draft.read(cx);
+            assert_eq!(d.value().as_ref(), "A B");
+            assert!(d.tokens().is_empty())
+        });
+        app.quit();
+    }
+
+    #[test]
+    fn inline_completion_is_keyboard_accessible_and_undoable() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("A");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant.open = true;
+                w.focus(&s.assistant.draft.focus_handle(cx), cx);
+                cx.notify()
+            })
+        });
+        v.run_until_parked();
+        v.simulate_input("Compare @mai");
+        v.run_until_parked();
+        assert!(v.debug_bounds("attach-choice-0").is_some());
+        v.simulate_keystrokes("enter");
+        v.run_until_parked();
+        v.simulate_input(" with this");
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let d = shell.read(cx).assistant.draft.read(cx);
+            assert_eq!(d.value().as_ref(), "Compare @main.typ with this");
+            assert_eq!(d.tokens().len(), 1)
+        });
+        v.simulate_keystrokes("ctrl-z");
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let d = shell.read(cx).assistant.draft.read(cx);
+            assert_eq!(d.tokens().len(), 1)
+        });
+        app.quit();
+    }
+    #[test]
+    fn title_build_stops_pending_work_and_restarts_immediately() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("A");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.session
+                    .project
+                    .as_ref()
+                    .unwrap()
+                    .compiler
+                    .set_debounce(Some(Duration::from_millis(400)));
+                s.editor()
+                    .unwrap()
+                    .update(cx, |e, cx| assert!(e.insert_text(Some(0..1), "B", w, cx)));
+            })
+        });
+        v.run_until_parked();
+        let button = v.debug_bounds("build-action").unwrap();
+        assert_eq!(button.size, gpui::size(px(68.), px(26.)));
+        for expected in [true, false] {
+            v.simulate_click(button.center(), Default::default());
+            v.run_until_parked();
+            v.update(|_, cx| {
+                let p = shell.read(cx).session.project.as_ref().unwrap();
+                assert_eq!(p.deferred, expected);
+                if expected {
+                    let status = p.compiler.status();
+                    assert!(status.pending.is_none() && status.running.is_none())
+                }
+            });
+        }
+        app.quit();
     }
 }

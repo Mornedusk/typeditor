@@ -25,7 +25,8 @@ pub(super) const SHORTCUTS: &[(K, &str)] = &[
     (K::GoToLine, "Ctrl+G"),
     (K::JumpToPreview, "F4 / Ctrl+Alt+J"),
     (K::Save, "Ctrl+S"),
-    (K::Compile, "Ctrl+Enter"),
+    (K::Compile, "F5 / Ctrl+Shift+B / Ctrl+Enter"),
+    (K::StopCompile, "Shift+F5"),
     (K::FormatDocument, "Alt+Shift+F"),
     (K::ExportPdf, "Ctrl+Shift+P"),
     (K::Close, "Esc"),
@@ -77,6 +78,7 @@ fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, q: &str) {
         K::OpenFolder,
         K::Save,
         K::Compile,
+        K::StopCompile,
         K::ExportPdf,
         K::ExportPng,
         K::ExportSvg,
@@ -205,6 +207,15 @@ impl Workbench {
                 return;
             }
             let m = k.modifiers;
+            if self.assistant.open
+                && m == Modifiers::default()
+                && self.assistant.draft.focus_handle(cx).is_focused(w)
+                && self.completion_key(key, w, cx)
+            {
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             if key == "enter"
                 && m == Modifiers::default()
                 && self.assistant.open
@@ -242,7 +253,7 @@ impl Workbench {
                         }
                         K::GoToLine
                     }
-                    (false, "enter") => K::Compile,
+                    (false, "enter") | (true, "b") => K::Compile,
                     (false, "o") => K::OpenFile,
                     (false, "n") => K::NewFile,
                     (false, ",") => K::Settings,
@@ -254,6 +265,8 @@ impl Workbench {
                     (true, "d") => K::DrawerProblems,
                     _ => return,
                 }
+            } else if key == "f5" && !m.alt && !m.control && !m.platform {
+                if m.shift { K::StopCompile } else { K::Compile }
             } else if (key == "f4" && m == Modifiers::default())
                 || (m.alt && m.secondary(cx) && !m.shift && key == "j")
             {
@@ -391,6 +404,7 @@ impl Workbench {
                 }
             }
             K::Compile => self.compile_now(w, cx),
+            K::StopCompile => self.stop_compile(cx),
             K::FormatDocument | K::Save => {
                 if self.session.closing.is_some() {
                     return;

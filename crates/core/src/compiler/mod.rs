@@ -8,8 +8,8 @@
 //!     let compiler=Arc::new(Compiler::new(provider)?);
 //!     let wake=compiler.subscribe();
 //!     compiler.request(id,BuildTrigger::Initial)?;
-//!     // Wakes coalesce publications and pressure or pause changes.
-//!     // Read both states once on subscribe and after every wake.
+//!     // Wakes coalesce publications, cancellation and memory transitions.
+//!     // Read status and latest once on subscribe and after every wake.
 //!     let mut seq=0;
 //!     loop {
 //!         let memory = compiler.memory_status();
@@ -101,11 +101,34 @@ struct Published {
     graph: Arc<DependencyGraph>,
 }
 
+// Until publication, early returns (including validation errors) and unwinds
+// transfer heavy allocations to maintenance instead of holding up the next job.
+struct Unpublished<'a> {
+    runtime: &'a Runtime,
+    world: Option<Arc<dyn FrozenWorld>>,
+    document: Option<PagedDocument>,
+}
+
+impl Drop for Unpublished<'_> {
+    fn drop(&mut self) {
+        if let Some(world) = self.world.take() {
+            self.runtime.send(Event::World(world));
+        }
+        if let Some(document) = self.document.take() {
+            self.runtime.send(Event::Release(Box::new(document)));
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     project: Option<Arc<Project>>,
+    // Admission stays monotonic even when Stop clears the requested target.
+    newest: Option<BuildId>,
     wanted: Option<BuildId>,
     running: Option<BuildId>,
+    // Applies only to the occupied slot, never to a queued same-ID refresh.
+    cancelled: Option<BuildId>,
     pending: Option<Pending>,
     timing: Timing,
     override_debounce: Option<Duration>,
@@ -146,10 +169,14 @@ impl Timing {
 
 impl State {
     fn current(&self, id: BuildId) -> bool {
-        !self.stopped && self.wanted == Some(id)
+        !self.stopped && self.wanted == Some(id) && self.cancelled != Some(id)
+    }
+    fn active(&self) -> Option<BuildId> {
+        self.running.filter(|id| self.cancelled != Some(*id))
     }
     fn enqueue(&mut self, id: BuildId, trigger: BuildTrigger, now: Instant) {
         let first = self.pending.map_or(now, |p| p.first);
+        self.newest = Some(id);
         self.wanted = Some(id);
         self.pending = Some(Pending {
             id,
@@ -208,7 +235,7 @@ impl Compiler {
     pub fn status(&self) -> CompilerStatus {
         let state = self.entry.state.lock();
         CompilerStatus {
-            running: state.running,
+            running: state.active(),
             pending: state.pending.map(|p| p.id),
             compile_threads: self.entry.runtime.threads,
         }
@@ -317,6 +344,19 @@ impl CompilerService for Compiler {
     fn request(&self, id: BuildId, trigger: BuildTrigger) -> Result<(), ServiceError> {
         self.entry.request(id, trigger)
     }
+    fn cancel(&self) -> Result<(), ServiceError> {
+        let mut state = self.entry.state.lock();
+        if state.stopped {
+            return Err(ServiceError::Stopped);
+        }
+        let pending = state.pending.take();
+        if state.running.is_some() || pending.is_some() {
+            state.cancelled = state.running;
+            state.wanted = None;
+        }
+        state.notify();
+        Ok(())
+    }
     fn latest(&self) -> Option<Arc<BuildPublication>> {
         self.entry
             .latest
@@ -340,16 +380,16 @@ impl Entry {
         if s.stopped {
             return Err(ServiceError::Stopped);
         }
-        if let Some(wanted) = s.wanted {
-            if id < wanted {
+        if let Some(newest) = s.newest {
+            if id < newest {
                 return Err(ServiceError::Stale);
             }
-            if wanted.project_epoch != id.project_epoch {
+            if newest.project_epoch != id.project_epoch {
                 self.clear();
                 s.pending = None;
                 s.timing = Timing::default();
-            } else if wanted == id
-                && (s.running == Some(id)
+            } else if newest == id
+                && (s.active() == Some(id)
                     || (s.pending.is_some() && trigger != BuildTrigger::Refresh))
             {
                 return Ok(());
@@ -374,7 +414,12 @@ impl Entry {
         pool: &ThreadPool,
         attempted: &mut bool,
     ) -> Result<(), ServiceError> {
-        let world = project.provider.freeze(id)?;
+        let mut transient = Unpublished {
+            runtime: &self.runtime,
+            world: Some(project.provider.freeze(id)?),
+            document: None,
+        };
+        let world = transient.world.as_ref().expect("just frozen");
         if world.build_id() != id || !self.state.lock().current(id) {
             return Err(ServiceError::Stale);
         }
@@ -386,43 +431,35 @@ impl Entry {
             (result, start.elapsed().as_secs_f64() * 1000.)
         });
         tracing::debug!(?id, compile_ms = ms, "Typst compile finished");
-        let incremental = {
-            let mut s = self.state.lock();
-            if !s
-                .wanted
-                .is_some_and(|w| w.project_epoch == id.project_epoch)
-            {
-                return Err(ServiceError::Stale);
+        let errors = match result.output {
+            Ok(doc) => {
+                transient.document = Some(doc);
+                Default::default()
             }
-            let warm = s.timing.ewma.is_some();
-            s.timing.sample(ms);
-            if !s.current(id) {
-                return Err(ServiceError::Stale);
-            }
-            warm
+            Err(errors) => errors,
         };
+        if !self.state.lock().current(id) {
+            return Err(ServiceError::Stale);
+        }
         let mut messages = Vec::new();
-        let document = match result.output {
-            Ok(doc) => match index::pages(&doc) {
-                Ok(pages) => Some((doc, pages)),
+        let pages = transient
+            .document
+            .as_ref()
+            .and_then(|doc| match index::pages(doc) {
+                Ok(pages) => Some(pages),
                 Err(error) => {
                     messages.push(index::project_error(error.to_string()));
                     None
                 }
-            },
-            Err(errors) => {
-                messages.extend(errors.iter().map(|d| index::diagnostic(&*world, d)));
-                None
-            }
-        };
+            });
         messages.extend(
-            result
-                .warnings
+            errors
                 .iter()
-                .map(|d| index::diagnostic(&*world, d)),
+                .chain(&result.warnings)
+                .map(|d| index::diagnostic(world.as_ref(), d)),
         );
         let diagnostics: Arc<[DiagnosticItem]> = messages.into();
-        let outcome = if document.is_some() {
+        let outcome = if pages.is_some() {
             CompileOutcome::Success
         } else {
             CompileOutcome::Failure
@@ -433,14 +470,18 @@ impl Entry {
         let sources = world.source_map();
         let (search, graph) = {
             let mut syntax = project.syntax.lock();
-            let search = syntax.build(&*world, &sources, document.as_ref().map(|(d, _)| d));
-            let graph = dag::build(&*world, &sources, |id| syntax.dependencies(id));
+            let document = pages.as_ref().and(transient.document.as_ref());
+            let search = syntax.build(world.as_ref(), &sources, document);
+            let graph = dag::build(world.as_ref(), &sources, |id| syntax.dependencies(id));
             (Arc::new(search), Arc::new(graph))
         };
         if !self.state.lock().current(id) {
             return Err(ServiceError::Stale);
         }
-        match project.provider.validate_read_set(&*world, outcome)? {
+        match project
+            .provider
+            .validate_read_set(world.as_ref(), outcome)?
+        {
             ReadSetStatus::Valid => {}
             ReadSetStatus::Conflict(next) => {
                 if next <= id {
@@ -448,7 +489,7 @@ impl Entry {
                 }
                 // Do not overwrite a more recent external request.
                 let mut s = self.state.lock();
-                if !s.stopped && s.wanted.is_some_and(|w| w < next) {
+                if s.current(id) {
                     if next.project_epoch != id.project_epoch {
                         self.clear();
                         s.timing = Timing::default();
@@ -464,7 +505,11 @@ impl Entry {
             return Err(ServiceError::Stale);
         }
         let sequence = s.sequence + 1;
-        let lease = if let Some((doc, pages)) = document {
+        let incremental = s.timing.ewma.is_some();
+        s.timing.sample(ms);
+        let lease = if let Some(pages) = pages
+            && let Some(doc) = transient.document.take()
+        {
             let snapshot = Arc::new(PreviewSnapshot {
                 id,
                 sequence,
@@ -502,7 +547,7 @@ impl Entry {
             Published {
                 publication: Arc::new(publication),
                 lease,
-                world: Some(world),
+                world: transient.world.take(),
                 search,
                 graph,
             },

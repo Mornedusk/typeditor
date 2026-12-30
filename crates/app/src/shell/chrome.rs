@@ -1,9 +1,9 @@
 use super::*;
 use typeditor_theme::tokens::ISLAND_GAP;
 
-use resize::Dock;
+use typeditor_theme::contracts::PANE_PADDING_X;
 
-use pane_grid::{Center, PaneGrid};
+use pane_grid::{Center, PaneGrid, SWITCHER_HEIGHT, WRITE_HEADER_HEIGHT};
 pub(super) fn icon(id: &'static str, size: f32, color: u32) -> Svg {
     svg()
         .path(format!("icons/{id}.svg"))
@@ -326,7 +326,7 @@ impl Workbench {
         }
         row()
             .h(px(METRICS.breadcrumb_height))
-            .px_3()
+            .px(px(PANE_PADDING_X))
             .flex_shrink_0()
             .text_size(px(12.))
             .text_color(rgb(self.ui().text_muted))
@@ -431,9 +431,8 @@ impl Workbench {
             .relative()
             .flex_1()
             .size_full()
-            .py(px(typeditor_theme::tokens::FRAME_INSET_Y))
-            .px(px(ISLAND_GAP))
-            .gap(px(ISLAND_GAP))
+            .px(px(self.layout.grid.gap))
+            .gap(px(self.layout.grid.gap))
             .overflow_hidden();
         let editor = |width: f32| {
             col()
@@ -446,17 +445,9 @@ impl Workbench {
             Center::Preview => panes.child(self.preview_pane()),
             Center::Editor => panes.child(self.source(cx)),
             Center::Switcher => panes.child(self.narrow_pane(cx)),
-            Center::Write(width) => panes
-                .justify_center()
-                .pt(px(48.))
-                .when_some(width, |d, width| {
-                    d.child(editor(width).child(self.source(cx)))
-                })
-                .when(self.layout.temporary, |d| {
-                    d.child(col().flex_1().min_w_0().h_full().child(self.preview_pane()))
-                })
-                .child(
-                    self.button(
+            Center::Write(width) => {
+                let toggle = self
+                    .button(
                         K::TogglePreview,
                         self.t(K::TogglePreview),
                         self.layout.temporary,
@@ -464,19 +455,43 @@ impl Workbench {
                     )
                     .absolute()
                     .top(px(12.))
-                    .right(px(12.)),
-                ),
+                    .right(px(12.));
+                let panes = if let Some(width) = width {
+                    let slot = if self.layout.temporary {
+                        editor(width)
+                    } else {
+                        col().flex_1().h_full()
+                    };
+                    panes.child(
+                        slot.debug_selector(|| "writing-island".into())
+                            .child(surface::island(
+                                self.theme,
+                                col()
+                                    .size_full()
+                                    .relative()
+                                    .items_center()
+                                    .pt(px(WRITE_HEADER_HEIGHT))
+                                    .child(editor(width).child(self.source_content(cx)))
+                                    .child(toggle),
+                            )),
+                    )
+                } else {
+                    panes.pt(px(WRITE_HEADER_HEIGHT)).child(toggle)
+                };
+                panes.when(self.layout.temporary, |d| {
+                    d.child(col().flex_1().min_w_0().h_full().child(self.preview_pane()))
+                })
+            }
             Center::Pair(split) => panes
                 .child(editor(split.editor).child(self.source(cx)))
-                .child(col().flex_1().min_w_0().h_full().child(self.preview_pane()))
-                .child(self.split_handle(split, cx)),
+                .child(col().flex_1().min_w_0().h_full().child(self.preview_pane())),
         }
     }
     fn narrow_pane(&self, cx: &mut Cx) -> Div {
         col()
             .size_full()
             .child(
-                row().h(px(36.)).justify_center().child(
+                row().h(px(SWITCHER_HEIGHT)).justify_center().child(
                     self.track()
                         .child(self.action(
                             "narrow-editor",
@@ -504,7 +519,7 @@ impl Workbench {
                 self.source(cx)
             }))
     }
-    fn sidebar_split(&self, content: Div, layout: &PaneGrid, cx: &mut Cx) -> Div {
+    fn sidebar_split(&self, content: Div, layout: &PaneGrid) -> Div {
         let side_width = self.layout.grid.sidebar_width;
         let sidebar = self.session.sidebar.clone();
         let slide = self.motion.sidebar_float;
@@ -529,12 +544,10 @@ impl Workbench {
                                     .h_full()
                                     .flex_shrink_0()
                                     .w(px(side_width))
+                                    .py(px(layout.inset))
                                     .child(sidebar.clone()),
                                 self.motion.sidebar_dock.effectively_open(),
                             ))
-                            .when(self.motion.sidebar_dock.effectively_open(), |slot| {
-                                slot.child(self.dock_handle(Dock::Sidebar, cx))
-                            })
                         }),
                 )
             })
@@ -546,7 +559,7 @@ impl Workbench {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left(px(ISLAND_GAP))
+                        .left(px(self.layout.grid.gap))
                         .w(px(side_width))
                         .overflow_hidden()
                         .child(surface::interactive(
@@ -557,6 +570,7 @@ impl Workbench {
                                 .left(px(-dx))
                                 .w(px(side_width))
                                 .opacity(slide.value())
+                                .py(px(layout.inset))
                                 .child(sidebar),
                             slide.effectively_open(),
                         )),
@@ -574,15 +588,20 @@ impl Workbench {
             .min_w_0()
             .relative()
             .h_full()
+            .py(px(layout.inset))
             .child(self.panes(cx))
             .when(dock.mounted(), |d| {
                 d.child(
                     col()
                         .flex_shrink_0()
-                        .pl(px(ISLAND_GAP))
-                        .pr(px(ISLAND_GAP))
+                        .pl(px(self.layout.grid.gap))
+                        .pr(px(self.layout.grid.gap))
                         .overflow_hidden()
                         .h(px(layout.drawer_slot))
+                        .pt(px(self.layout.grid.gap))
+                        .when(layout.drawer_overlay, |d| {
+                            d.absolute().bottom_0().left_0().occlude()
+                        })
                         .debug_selector(|| "drawer-dock".into())
                         .w_full()
                         .child(surface::interactive(
@@ -594,15 +613,14 @@ impl Workbench {
                             dock.effectively_open(),
                         )),
                 )
-                .when(dock.effectively_open(), |d| {
-                    d.child(self.dock_handle(Dock::Drawer, cx))
-                })
             });
-        let body = self.sidebar_split(center, &layout, cx);
+        let body = self.sidebar_split(center, &layout);
+        let (width, height) = layout.workspace_size();
         hbox()
             .debug_selector(|| "workspace".into())
-            .flex_1()
-            .h_full()
+            .flex_shrink_0()
+            .w(px(width))
+            .h(px(height))
             .when(split, |d| d.child(self.rail(cx)))
             .child(body)
     }
@@ -636,7 +654,13 @@ impl Workbench {
             .bg(rgb(ui.bg_window))
             .child(self.title(width, cx))
     }
-    fn browse_body(&self, root: Stateful<Div>, width: f32, cx: &mut Cx) -> Stateful<Div> {
+    fn browse_body(
+        &self,
+        root: Stateful<Div>,
+        width: f32,
+        w: &Window,
+        cx: &mut Cx,
+    ) -> Stateful<Div> {
         if let Some(folder) = &self.session.folder {
             let layout = self.layout.grid;
             let dir = folder.root.clone();
@@ -659,12 +683,12 @@ impl Workbench {
                 hbox()
                     .flex_1()
                     .child(self.rail(cx))
-                    .child(self.sidebar_split(content, &layout, cx)),
+                    .child(self.sidebar_split(content, &layout)),
             )
         } else if self.active_media().is_some() {
             root.child(col().flex_1().p(px(ISLAND_GAP)).child(self.source(cx)))
         } else {
-            root.child(self.welcome(width, cx))
+            root.child(self.welcome(width, w, cx))
         }
     }
     fn selection_pill(
@@ -842,13 +866,16 @@ impl Render for Workbench {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.layout.window_active = w.is_window_active();
         self.schedule_activity(w, cx);
-        if self.assistant.open && self.settings.needs_harness_detection() {
+        if (self.assistant.open || matches!(self.overlay.modal, Some(Modal::Settings)))
+            && self.settings.needs_harness_detection()
+        {
             self.detect_harnesses(false, w, cx);
         }
         let size = w.viewport_size();
         self.layout.scale_factor = w.scale_factor();
         let width = f32::from(size.width);
         self.solve_grid(w, cx);
+        self.refresh_tabs(w, cx);
         let pane_grid::PaneGrid {
             assistant_docked: dock_assistant,
             assistant_slot,
@@ -862,8 +889,10 @@ impl Render for Workbench {
             if p.missing {
                 root = root.child(
                     row()
-                        .px_3()
+                        .px(px(PANE_PADDING_X))
                         .gap_2()
+                        .h(px(28.))
+                        .flex_shrink_0()
                         .child(self.t(K::MissingEntry))
                         .child(self.button(K::SwitchMainEntry, self.t(K::ReselectEntry), true, cx)),
                 )
@@ -872,16 +901,18 @@ impl Render for Workbench {
                 hbox()
                     .w_full()
                     .flex_1()
+                    .relative()
                     .child(self.workspace(cx))
                     .when(dock_assistant && mounted, |d| {
                         d.child(self.assistant_slot(assistant_width, assistant_slot, cx))
-                    }),
+                    })
+                    .children(self.handles(cx)),
             );
             if self.layout.preset != LayoutPreset::Write {
                 root = root.child(self.status(width, cx))
             }
         } else {
-            root = self.browse_body(root, width, cx);
+            root = self.browse_body(root, width, w, cx);
         }
         if mounted && !dock_assistant {
             root = root.child(

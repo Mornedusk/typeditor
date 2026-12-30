@@ -5,6 +5,7 @@ mod tree;
 
 use super::{AtomVisual, EditorView, Rope, RopeExt, SyntaxSpan, vector::VectorMathDisplayList};
 use gpui::{Bounds, Pixels, Point, ShapedLine, Window, point, px, size};
+pub(in crate::view) use shape::ClusterIndex;
 use shape::Shaper;
 use std::{
     cell::{Cell, OnceCell},
@@ -18,19 +19,27 @@ use tree::{Metrics, RowTree};
 #[derive(Clone)]
 struct Replacement {
     source: Range<usize>,
-    visual: Option<AtomVisual>, // None is a user fold.
+    visual: ReplacementKind,
+}
+
+#[derive(Clone)]
+enum ReplacementKind {
+    Fold,
+    Cluster,
+    Atom(AtomVisual),
 }
 
 impl PartialEq for Replacement {
     fn eq(&self, other: &Self) -> bool {
         use AtomVisual::*;
+        use ReplacementKind::*;
         self.source == other.source
             && match (&self.visual, &other.visual) {
-                (None, None) => true,
-                (Some(Hint(a)), Some(Hint(b))) => a == b,
-                (Some(Math(a)), Some(Math(b))) => Arc::ptr_eq(a, b),
-                (Some(RefOrCitation { label: a, .. }), Some(RefOrCitation { label: b, .. }))
-                | (Some(Footnote { label: a, .. }), Some(Footnote { label: b, .. })) => a == b,
+                (Fold, Fold) | (Cluster, Cluster) => true,
+                (Atom(Hint(a)), Atom(Hint(b))) => a == b,
+                (Atom(Math(a)), Atom(Math(b))) => Arc::ptr_eq(a, b),
+                (Atom(RefOrCitation { label: a, .. }), Atom(RefOrCitation { label: b, .. }))
+                | (Atom(Footnote { label: a, .. }), Atom(Footnote { label: b, .. })) => a == b,
                 _ => false,
             }
     }
@@ -52,7 +61,7 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
     result.clear();
     result.extend(view.visible_folds().map(|source| Replacement {
         source,
-        visual: None,
+        visual: ReplacementKind::Fold,
     }));
     outermost(result);
     let folds = result.len();
@@ -63,7 +72,7 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
         }
         result.push(Replacement {
             source: atom.source.clone(),
-            visual: Some(atom.visual.clone()),
+            visual: ReplacementKind::Atom(atom.visual.clone()),
         });
     }
     let text = view.text();
@@ -76,6 +85,21 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
     outermost(result);
     if !view.composing {
         result.retain(|r| view.review.touching(r.source.clone()).is_empty());
+    }
+    if !view.clusters.ranges.is_empty() {
+        result.extend(view.clusters.ranges.iter().filter_map(|range| {
+            let source = match &view.preedit {
+                Some(p) => p.projected_range(view.committed.len(), range)?,
+                None => range.clone(),
+            };
+            Some(Replacement {
+                source,
+                visual: ReplacementKind::Cluster,
+            })
+        }));
+        outermost(result);
+    }
+    if !view.composing {
         let count = result.len();
         for hint in &view.analysis.hints {
             let at = hint.at;
@@ -87,7 +111,7 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
             }
             result.push(Replacement {
                 source: at..at,
-                visual: Some(AtomVisual::Hint(hint.label.clone())),
+                visual: ReplacementKind::Atom(AtomVisual::Hint(hint.label.clone())),
             });
         }
         if result.len() > count {
@@ -215,7 +239,7 @@ impl Row {
         let Some(piece) = self.pieces.get(i).or_else(|| self.pieces.last()) else {
             return self.source.start;
         };
-        if x < piece.x {
+        if x < piece.x && !matches!(piece.ink, Ink::Text(..)) {
             return piece.source.start;
         }
         if x >= piece.x + piece.width && !matches!(piece.ink, Ink::Text(..)) {
@@ -236,6 +260,9 @@ impl Row {
 struct Group {
     first: usize,
     metrics: Metrics,
+    band: Range<usize>,
+    skipped: usize,
+    reversed: bool,
     rows: Vec<Row>,
     spans: Vec<SyntaxSpan>,
     items: Vec<Replacement>,
@@ -272,9 +299,40 @@ pub(super) struct SourceProjection {
     pub viewport: Bounds<Pixels>,
     pub gutter: f32,
     scale: f32,
+    font: Option<gpui::Font>,
+    revision: u64,
 }
 
 impl SourceProjection {
+    pub(super) fn minimap_font(&self) -> Option<&gpui::Font> {
+        self.font.as_ref()
+    }
+
+    pub(super) fn minimap_rows(&self) -> usize {
+        self.tree.total().rows
+    }
+
+    pub(super) fn minimap_first(&self, text: &Rope) -> usize {
+        for (group, &top) in self.frame.iter().zip(&self.tops) {
+            let before = group
+                .rows
+                .partition_point(|row| top + row.top + f64::from(row.height) <= self.scroll_y);
+            if before < group.rows.len() {
+                return self.minimap_prefix(text, group.first) + group.skipped + before;
+            }
+        }
+        0
+    }
+
+    pub(super) fn minimap_prefix(&self, text: &Rope, line: usize) -> usize {
+        self.tree.line(text, line).rows
+    }
+
+    pub(super) fn minimap_line(&self, text: &Rope, row: usize) -> (usize, usize) {
+        let p = self.tree.row(text, row);
+        (p.lines, p.rows)
+    }
+
     pub fn reveal(&mut self, byte: usize, center: bool) {
         self.upstream = self.last_hit.take().filter(|b| *b == byte && !center);
         self.pending = Some((byte, center));
@@ -475,22 +533,27 @@ impl SourceProjection {
         }
     }
 
-    fn measure(&mut self, line: usize, shape: &Shaper) -> Rc<Group> {
+    fn measure(
+        &mut self,
+        line: usize,
+        shape: &Shaper,
+        y: f64,
+        target: Option<(usize, Option<f64>)>,
+    ) -> Rc<Group> {
         let lines = self
             .joined
             .binary_search_by_key(&line, |r| r.start)
             .map_or(line..line + 1, |i| self.joined[i].clone());
-        let (spans, items) = shape.parts(&lines);
-        if let Ok(i) = self.frame.binary_search_by_key(&line, |g| g.first) {
-            let g = &self.frame[i];
-            if g.metrics.lines == lines.len()
-                && g.items == items
-                && g.spans.iter().eq(shape::exposed(spans, items))
-            {
-                return g.clone();
-            }
+        let previous = self
+            .frame
+            .binary_search_by_key(&line, |g| g.first)
+            .ok()
+            .map(|i| &self.frame[i])
+            .filter(|g| g.metrics.lines == lines.len());
+        let group = shape.group(lines, previous, self.scroll_x, y, target);
+        if previous.is_some_and(|g| Rc::ptr_eq(g, &group)) {
+            return group;
         }
-        let group = Rc::new(shape.group(lines, spans, items));
         self.tree.measure(shape.text, line, group.metrics);
         group
     }
@@ -507,18 +570,24 @@ impl SourceProjection {
         let lock = self.anchor.take().or_else(|| self.lock(head));
         let mut items = std::mem::take(&mut self.replacements);
         replacements(view, &mut items);
-        let shape = Shaper::new(view, window, bounds, font, &items);
+        let shape = Shaper::new(view, window, bounds, font.clone(), &items);
         let total = self.tree.total();
         if self.dirty
             || total.lines != text.lines_len()
             || total.bytes != text.len()
             || self.viewport.size.width != shape.viewport.size.width
+            || self.font.as_ref() != Some(&font)
             || self.scale != window.scale_factor()
         {
             self.frame.clear();
             self.joined.clear();
             self.tree.reset(text, f64::from(shape.step));
         }
+        if self.revision != view.revision().0 {
+            self.frame.clear();
+            self.revision = view.revision().0;
+        }
+        self.font = Some(font);
         self.scale = window.scale_factor();
         self.viewport = shape.viewport;
         self.gutter = f32::from(shape.viewport.left() - bounds.left());
@@ -535,7 +604,18 @@ impl SourceProjection {
         } else {
             self.tree.y(text, self.scroll_y.min(self.max_scroll()))
         };
-        let group = self.measure(prefix.lines, &shape);
+        let focus = target
+            .filter(|_| view.soft_wrap || reveal.is_some())
+            .map(|byte| {
+                let align = if reveal.is_some_and(|(_, center)| center) {
+                    Some(height * 0.4)
+                } else {
+                    lock.filter(|&(b, _)| b == byte)
+                        .map(|(_, baseline)| baseline - shape.baseline())
+                };
+                (byte, align)
+            });
+        let group = self.measure(prefix.lines, &shape, self.scroll_y - prefix.height, focus);
         if let Some(byte) = target {
             let row = group.row(byte, self.upstream == Some(byte));
             let top = prefix.height + row.top;
@@ -573,7 +653,7 @@ impl SourceProjection {
         let mut frame = std::mem::take(&mut self.next_frame);
         frame.push_back(group);
         while next < text.lines_len() && bottom < self.scroll_y + height + margin {
-            let g = self.measure(next, &shape);
+            let g = self.measure(next, &shape, self.scroll_y - bottom, None);
             next += g.metrics.lines;
             bottom += g.metrics.height;
             frame.push_back(g);
@@ -581,7 +661,7 @@ impl SourceProjection {
         self.scroll_y = self.scroll_y.min(self.max_scroll());
         while first > 0 && y > self.scroll_y - margin {
             let before = self.tree.line(text, first - 1);
-            let g = self.measure(before.lines, &shape);
+            let g = self.measure(before.lines, &shape, f64::INFINITY, None);
             // Preserve every on-screen baseline as estimates above resolve.
             self.scroll_y += before.height + g.metrics.height - y;
             y = before.height;
@@ -658,7 +738,7 @@ mod tests {
         let text = Rope::from("a\nb\nc\nd\ne\nf\ng\nh\ni\nj");
         let fold = |source| Replacement {
             source,
-            visual: None,
+            visual: ReplacementKind::Fold,
         };
         let mut items = vec![fold(1..5), fold(1..3), fold(7..11), fold(11..15)];
         outermost(&mut items);
@@ -686,7 +766,7 @@ mod tests {
         p.tree.reset(&old, 20.);
         let fold = Replacement {
             source: 9..15,
-            visual: None,
+            visual: ReplacementKind::Fold,
         };
         let spans: Vec<_> = (8..17)
             .map(|i| SyntaxSpan {
@@ -813,6 +893,9 @@ mod tests {
         };
         projection.frame.push_back(Rc::new(Group {
             first: 0,
+            band: range.clone(),
+            skipped: 0,
+            reversed: false,
             metrics: Metrics {
                 height: height.into(),
                 lines: 1,

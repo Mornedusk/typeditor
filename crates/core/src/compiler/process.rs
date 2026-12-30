@@ -171,8 +171,12 @@ impl Runtime {
             }));
             self.running.store(false, Ordering::Release);
             let mut state = entry.state.lock();
+            // A new request may reuse this BuildId. Fence the old attempt's
+            // errors and retries before releasing its cancellation marker.
+            let current = state.current(id);
             state.running = None;
-            if state.current(id) {
+            state.cancelled = None;
+            if current {
                 match result {
                     Ok(Ok(())) | Ok(Err(ServiceError::Stale)) => {}
                     Ok(Err(ServiceError::NotReady)) => {

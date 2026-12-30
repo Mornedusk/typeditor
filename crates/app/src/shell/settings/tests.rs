@@ -365,9 +365,9 @@ fn capabilities_remove_controls_and_argument_rows_are_editable() {
         v.debug_bounds("assistant-effort").is_none() && v.debug_bounds("assistant-fast").is_none()
     );
     assert!(v.debug_bounds("agent-effort").is_none());
-    assert!(v.debug_bounds("assistant-model").is_none());
-    assert!(v.debug_bounds("agent-model").is_none());
-    assert!(v.debug_bounds("assistant-profile").is_some());
+    assert!(v.debug_bounds("assistant-model").is_some());
+    assert!(v.debug_bounds("agent-model").is_some());
+    assert!(v.debug_bounds("assistant-profile").is_none());
     assert!(v.debug_bounds("protocol").is_some());
     let name = v.debug_bounds("harness-input-AgentName").unwrap();
     let add_button = v.debug_bounds("add-arg").unwrap();
@@ -435,7 +435,22 @@ fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
             shell.update(cx, |s, cx| {
                 s.settings.assistant_width = 700.;
                 s.assistant.open = true;
-                s.settings.agent.current_mut().unwrap().default_model = label.into();
+                let profile = s.settings.agent.current().unwrap().id.clone();
+                s.settings.agent.catalogs.insert(
+                    profile,
+                    std::sync::Arc::new(typeditor_ai::DiscoveredCatalog {
+                        models: vec![typeditor_ai::DiscoveredModel {
+                            id: "selected".into(),
+                            display_name: label.to_owned(),
+                            supported_efforts: vec![],
+                            default_effort: None,
+                            supports_fast_mode: false,
+                        }],
+                        default_model: Some("selected".into()),
+                        note: None,
+                    }),
+                );
+
                 cx.notify();
             })
         });

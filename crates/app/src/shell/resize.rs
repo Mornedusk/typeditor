@@ -1,12 +1,7 @@
 //! Shared hit area and press-relative geometry for resizable pane edges.
 use super::*;
 
-#[derive(Clone, Copy)]
-enum Axis {
-    X,
-    Y,
-}
-
+use pane_grid::Axis;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Dock {
     Sidebar,
@@ -31,7 +26,7 @@ impl Resize {
 
 #[derive(Clone, Copy)]
 pub(super) struct Resize {
-    edge: ResizableEdge,
+    edge: ChannelGrip,
     point: Point<Pixels>,
     initial: f32,
     dirty: bool,
@@ -39,40 +34,44 @@ pub(super) struct Resize {
 }
 
 impl Workbench {
-    pub(super) fn split_handle(&self, split: pane_grid::Split, cx: &mut Cx) -> Stateful<Div> {
-        let grip = split.grip;
-        ResizableEdge::for_grip("split-resize", Axis::X, grip, None)
-            .handle(self.theme, grip.initial, cx, move |s, x, _| {
-                s.layout.fraction = x / split.usable
+    pub(super) fn handles(&self, cx: &mut Cx) -> Vec<Stateful<Div>> {
+        self.layout
+            .grid
+            .channels(&self.motion)
+            .into_iter()
+            .map(|ch| {
+                let id = match ch.dock {
+                    None => "split-resize",
+                    Some(Dock::Sidebar) => "sidebar-width",
+                    Some(Dock::Assistant) => "assistant-resize",
+                    Some(Dock::Drawer) => "drawer-resize",
+                };
+                let axis = ch.axis;
+                let edge = ChannelGrip::for_grip(id, axis, ch.grip, ch.dock);
+                let dragging = self.layout.resize.is_some_and(|r| r.edge.id == id);
+                let handle =
+                    edge.handle(self.theme, ch, dragging, cx, move |s, value, cx| {
+                        match ch.dock {
+                            None => {
+                                if let pane_grid::Center::Pair(split) = s.layout.grid.panes {
+                                    s.layout.fraction = value / split.usable
+                                }
+                            }
+                            Some(Dock::Sidebar) => s
+                                .session
+                                .sidebar
+                                .update(cx, |side, cx| side.update_model(cx, |m| m.resize(value))),
+                            Some(Dock::Assistant) => s.settings.assistant_width = value,
+                            Some(Dock::Drawer) => s.session.drawer.height = value,
+                        }
+                    });
+                let hit = px(ch.hit);
+                match axis {
+                    Axis::Vertical => handle.left(hit).top(px(ch.span_start)).h(px(ch.span_len)),
+                    Axis::Horizontal => handle.top(hit).left(px(ch.span_start)).w(px(ch.span_len)),
+                }
             })
-            .left(px(grip.offset))
-            .top_0()
-    }
-    pub(super) fn dock_handle(&self, dock: Dock, cx: &mut Cx) -> Stateful<Div> {
-        let grip = self.layout.grid.grip(dock);
-        let (id, axis) = match dock {
-            Dock::Sidebar => ("sidebar-width", Axis::X),
-            Dock::Assistant => ("assistant-resize", Axis::X),
-            Dock::Drawer => ("drawer-resize", Axis::Y),
-        };
-        let handle = ResizableEdge::for_grip(id, axis, grip, Some(dock)).handle(
-            self.theme,
-            grip.initial,
-            cx,
-            move |s, value, cx| match dock {
-                Dock::Sidebar => s
-                    .session
-                    .sidebar
-                    .update(cx, |side, cx| side.update_model(cx, |m| m.resize(value))),
-                Dock::Assistant => s.settings.assistant_width = value,
-                Dock::Drawer => s.session.drawer.height = value,
-            },
-        );
-        match dock {
-            Dock::Sidebar => handle.right(px(grip.offset)).top_0(),
-            Dock::Assistant => handle.left(px(grip.offset)).top_0(),
-            Dock::Drawer => handle.bottom(px(grip.offset)),
-        }
+            .collect()
     }
     pub(super) fn finish_resize(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(resize) = self.layout.resize.take() {
@@ -99,7 +98,7 @@ impl Workbench {
 }
 
 #[derive(Clone, Copy)]
-struct ResizableEdge {
+struct ChannelGrip {
     id: &'static str,
     axis: Axis,
     min: f32,
@@ -109,7 +108,7 @@ struct ResizableEdge {
     dock: Option<Dock>,
 }
 
-impl ResizableEdge {
+impl ChannelGrip {
     pub fn new(id: &'static str, axis: Axis, min: f32, max: f32) -> Self {
         Self {
             id,
@@ -136,32 +135,48 @@ impl ResizableEdge {
     }
     fn size(self, start: f32, delta: Point<Pixels>) -> f32 {
         let distance = match self.axis {
-            Axis::X => delta.x,
-            Axis::Y => delta.y,
+            Axis::Vertical => delta.x,
+            Axis::Horizontal => delta.y,
         };
         (start + self.sign * f32::from(distance)).clamp(self.min, self.max)
     }
     pub fn handle(
         self,
         theme: Theme,
-        initial: f32,
+        channel: pane_grid::Channel,
+        dragging: bool,
         cx: &mut Cx,
         apply: impl Fn(&mut Workbench, f32, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        if self.dock.is_some() && initial < self.min {
-            // Before the legal drag range there is no grab point that can
-            // stay under the pointer without snapping to a larger size.
-            return div().id(self.id).absolute().invisible();
-        }
+        let initial = channel.grip.initial;
+        let ink = rgb(theme.ui().accent_brand);
+        let line = div()
+            .debug_selector(move || format!("{}-ink", self.id))
+            .rounded(px(1.))
+            .when(dragging, |d| d.bg(ink))
+            .when(!dragging, |d| {
+                d.group_hover(self.id, move |d| d.bg(ink.opacity(0.65)))
+            });
         let handle = div()
             .id(self.id)
             .debug_selector(|| self.id.into())
             .absolute()
-            .rounded(px(ROW_RADIUS))
-            .hover(move |s| s.bg(rgba(theme.mode().surfaces().resize_hover_rgba)));
+            .group(self.id);
         let handle = match self.axis {
-            Axis::X => handle.w(px(pane_grid::GRIP)).h_full().cursor_col_resize(),
-            Axis::Y => handle.h(px(pane_grid::GRIP)).w_full().cursor_row_resize(),
+            Axis::Vertical => handle.w(px(pane_grid::GRIP)).cursor_col_resize().child(
+                line.absolute()
+                    .top_0()
+                    .left(px(channel.ink_offset))
+                    .w(px(channel.thickness))
+                    .h_full(),
+            ),
+            Axis::Horizontal => handle.h(px(pane_grid::GRIP)).cursor_row_resize().child(
+                line.absolute()
+                    .left_0()
+                    .top(px(channel.ink_offset))
+                    .h(px(channel.thickness))
+                    .w_full(),
+            ),
         };
         let apply = move |s: &mut Workbench, value: f32, cx: &mut Cx| {
             apply(s, value, cx);
@@ -229,17 +244,17 @@ impl ResizableEdge {
 
 #[cfg(test)]
 mod tests {
-    use super::{Axis, ResizableEdge, point, px};
+    use super::{Axis, ChannelGrip, point, px};
     #[test]
     fn drag_respects_axis_direction_and_limits() {
         let delta = point(px(30.), px(-50.));
-        let x = ResizableEdge::new("x", Axis::X, 260., 620.);
+        let x = ChannelGrip::new("x", Axis::Vertical, 260., 620.);
         assert_eq!(x.size(340., delta), 370.);
         assert_eq!(x.reversed().size(340., delta), 310.);
         assert_eq!(x.reversed().size(270., delta), 260.);
         assert_eq!(x.size(610., delta), 620.);
         assert_eq!(
-            ResizableEdge::new("y", Axis::Y, 120., 400.)
+            ChannelGrip::new("y", Axis::Horizontal, 120., 400.)
                 .reversed()
                 .size(160., delta),
             210.

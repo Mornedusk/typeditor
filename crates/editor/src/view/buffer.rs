@@ -85,11 +85,19 @@ impl Preedit {
             unchanged: Default::default(),
         }
     }
-    pub fn base_start(&self) -> usize {
-        self.unchanged
-            .ranges(self.text.len(), self.text.len())
-            .0
-            .start
+    pub fn projected_range(
+        &self,
+        committed_len: usize,
+        range: &Range<usize>,
+    ) -> Option<Range<usize>> {
+        let (old, new) = self.unchanged.ranges(committed_len, self.text.len());
+        if range.end <= old.start {
+            return Some(range.clone());
+        }
+        if range.start < old.end {
+            return None;
+        }
+        Some(range.start - old.len() + new.len()..range.end - old.len() + new.len())
     }
     fn update(&mut self, range: Range<usize>, value: &str) -> Option<Range<usize>> {
         let suffix = self.text.len().checked_sub(range.end)?;
@@ -213,6 +221,7 @@ impl EditorView {
         self.chrome
             .map
             .edit(&self.committed, range.clone(), &next, cx);
+        self.clusters.edit(range.clone(), inserted.len(), &next);
         self.projection.edit(&self.committed, range.clone(), &next);
         self.folded.retain_mut(|r| {
             if r.end < range.start {
@@ -232,7 +241,7 @@ impl EditorView {
         self.clear_diagnostics();
         self.spans.clear();
         self.pair = None;
-        self.analysis.reset(cx);
+        self.analysis.edit(range, inserted.len(), cx);
         self.ide.lease = Default::default();
         self.pulse = None;
         self.goal_x = None;
@@ -267,7 +276,7 @@ impl EditorView {
             let count = self.folded.len();
             self.folded.retain(|r| !intersects(&self.selection, r));
             if self.folded.len() != count {
-                self.analysis.reset(cx);
+                self.analysis.refresh();
             }
             if changed {
                 cx.emit(EditorEvent::SelectionChanged(self.selection));

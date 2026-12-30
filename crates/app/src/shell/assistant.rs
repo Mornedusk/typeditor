@@ -1,14 +1,15 @@
 use super::*;
+use chat::prompt::{self, MessageNode, Prompt, ReferenceKind, reference_label};
 use chrome::icon;
-use resize::Dock;
+use gpui_component::input::InlineToken;
 use settings::Label as L;
 use title::MenuCommand::Assistant;
-use typeditor_theme::contracts::{ISLAND_GAP, ISLAND_RADIUS, TAB_RADIUS};
-use typeditor_theme::tokens::FRAME_INSET_Y;
+use typeditor_sidebar::panels::DraggedWorkspacePath;
+use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
 
 use motion::SelectionKey;
 use typeditor_ai::ChatContextItem;
-const PANEL_INSET: f32 = 8.;
+const PANEL_INSET: f32 = typeditor_theme::contracts::PANE_PADDING_X;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ICON_BUTTON: f32 = 24.;
 pub(super) const MENU_BUTTON: f32 = 36.;
@@ -21,13 +22,19 @@ pub(super) struct ComposerLayout {
     pub model: f32,
     pub effort: f32,
     pub fast: f32,
+    pub managed: f32,
     send: f32,
 }
 impl ComposerLayout {
     const MIN_WIDTH: f32 =
         ICON_BUTTON * 2. + MENU_BUTTON * 2. + PRIMARY + GAP * 5. + 2. * (CARD_PADDING + 1.);
-    fn new(width: f32) -> Self {
-        let mut spare = (width - Self::MIN_WIDTH).max(0.);
+    fn new(width: f32, controls: (bool, bool)) -> Self {
+        let (efforts, fast_mode) = controls;
+        let mut spare = (width - Self::MIN_WIDTH
+            + if efforts { 0. } else { MENU_BUTTON + GAP }
+            + if fast_mode { 0. } else { ICON_BUTTON + GAP })
+        .max(0.);
+
         let mut reserve = |amount| {
             spare -= amount;
             if spare >= 0. { amount } else { 0. }
@@ -35,17 +42,30 @@ impl ComposerLayout {
         let mut model = MENU_BUTTON + reserve(48.);
         let send = PRIMARY + reserve(22.);
 
-        let effort = MENU_BUTTON + reserve(58.);
-        let fast = ICON_BUTTON + reserve(76.);
+        let effort = if efforts {
+            MENU_BUTTON + reserve(58.)
+        } else {
+            0.
+        };
+        let fast = if fast_mode {
+            ICON_BUTTON + reserve(76.)
+        } else {
+            0.
+        };
+        let managed = if !efforts && !fast_mode && spare >= 156. {
+            spare -= 156.;
+            152.
+        } else {
+            0.
+        };
         if model > MENU_BUTTON {
-            let used =
-                model + send + effort + fast + ICON_BUTTON + GAP * 5. + 2. * (CARD_PADDING + 1.);
-            model += (width - used).clamp(0., 88.);
+            model += spare.clamp(0., 88.);
         }
         Self {
             model,
             effort,
             fast,
+            managed,
             send,
         }
     }
@@ -54,21 +74,26 @@ impl ComposerLayout {
 impl AssistantState {
     pub(super) fn new(origin: Option<PathBuf>, w: &mut Window, cx: &mut Cx) -> Self {
         let draft = cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).auto_grow(1, 8));
-        let events = cx.subscribe(&draft, |s, entity, event: &InputEvent, cx| {
-            if entity != s.assistant.draft {
+        let events = cx.subscribe_in(&draft, w, |s, entity, event: &InputEvent, w, cx| {
+            if *entity != s.assistant.draft {
                 return;
             }
             match event {
                 InputEvent::Change => {
+                    s.assistant.completion = s.reference_completion(cx);
                     s.assistant.refused = false;
                     s.assistant.copied = false;
                     cx.notify();
                 }
-                InputEvent::Blur if s.assistant.copied => {
+                InputEvent::Blur => {
+                    s.assistant.completion = None;
                     s.assistant.copied = false;
                     cx.notify();
                 }
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                InputEvent::Focus => {
+                    s.sync_implicit(w, cx);
+                    cx.notify()
+                }
                 _ => {}
             }
         });
@@ -81,6 +106,8 @@ impl AssistantState {
             copied: false,
             _draft_events: events,
             references: Vec::new(),
+            completion: None,
+            auto_reference: None,
             draft,
         }
     }
@@ -88,13 +115,20 @@ impl AssistantState {
 
 /// File references deliberately carry no file contents. A selection is frozen
 /// once, with the same path and one-based line range used on the wire.
+pub(super) struct Completion {
+    range: std::ops::Range<usize>,
+    choices: Vec<PathBuf>,
+    selected: usize,
+}
 pub(super) struct Reference {
+    kind: ReferenceKind,
     selection: Option<SelectionKey>,
     item: ChatContextItem,
 }
 impl Reference {
     fn path(file: PathBuf) -> Self {
         Self {
+            kind: ReferenceKind::File,
             selection: None,
             item: ChatContextItem {
                 label: name(&file),
@@ -115,15 +149,45 @@ impl Workbench {
             self.motion.reset_assistant();
         }
     }
-    fn implicit(&self, cx: &App) -> Option<SelectionKey> {
-        let key = self.selection_key(cx)?;
-        (self.settings.implicit_selection()
-            && !self
+    // The live input is the sole source of outgoing references. Once the
+    // user removes an automatic token, refocusing must not resurrect it.
+    pub(super) fn sync_implicit(&mut self, w: &mut Window, cx: &mut Cx) {
+        if !self.assistant.open || self.assistant.draft.read(cx).is_composing() {
+            return;
+        }
+        let key = self
+            .selection_key(cx)
+            .filter(|_| self.settings.implicit_selection());
+        if key == self.assistant.auto_reference {
+            return;
+        }
+        let old = self.assistant.auto_reference.take();
+        if let Some(old) = old
+            && let Some(i) = self
                 .assistant
                 .references
                 .iter()
-                .any(|r| r.selection == Some(key)))
-        .then_some(key)
+                .position(|r| r.selection == Some(old))
+        {
+            self.assistant.draft.update(cx, |d, cx| {
+                if let Some(t) = d
+                    .tokens()
+                    .iter()
+                    .find(|t| t.token().id().parse::<usize>() == Ok(i))
+                {
+                    let range = t.range();
+                    d.set_selected_range(range, cx);
+                    d.replace("", w, cx);
+                }
+            });
+        }
+        if let Some(k) = key
+            && !self.live_references(cx).any(|r| r.selection == Some(k))
+            && let Some(r) = self.capture(k, cx)
+        {
+            self.pin(r, w, cx);
+            self.assistant.auto_reference = Some(k);
+        }
     }
     fn capture(&self, key: SelectionKey, cx: &App) -> Option<Reference> {
         let tab = self.active()?;
@@ -137,6 +201,7 @@ impl Workbench {
             .to_owned();
         let (content, lines) = tab.view.read(cx).selected_text()?;
         Some(Reference {
+            kind: ReferenceKind::Selection,
             selection: Some(key),
             item: ChatContextItem {
                 label: name(&path),
@@ -146,18 +211,168 @@ impl Workbench {
             },
         })
     }
-    fn pin(&mut self, reference: Reference, cx: &mut Cx) {
-        self.assistant.open = true;
-        let pins = &mut self.assistant.references;
-        if !pins
+    // Payloads live as long as the input's undo stack. Only live token spans are sent.
+    fn live_references<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Reference> + Clone {
+        let mut seen = std::collections::HashSet::new();
+        self.assistant
+            .draft
+            .read(cx)
+            .tokens()
             .iter()
-            .any(|r| r.item.path == reference.item.path && r.selection == reference.selection)
-        {
-            pins.push(reference);
+            .filter_map(move |span| {
+                let i = span.token().id().parse::<usize>().ok()?;
+                if !seen.insert(i) {
+                    return None;
+                }
+                self.assistant.references.get(i)
+            })
+    }
+    fn pin(&mut self, reference: Reference, w: &mut Window, cx: &mut Cx) {
+        if reference.selection.is_some() && reference.selection == self.assistant.auto_reference {
+            self.assistant.auto_reference = None;
+            if self
+                .live_references(cx)
+                .any(|r| r.selection == reference.selection)
+            {
+                return;
+            }
+        }
+        self.insert_reference(reference, None, w, cx)
+    }
+    fn insert_reference(
+        &mut self,
+        reference: Reference,
+        range: Option<std::ops::Range<usize>>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(path) = &reference.item.path else {
+            return;
+        };
+        let label = reference_label(&reference.item.label, reference.item.line_range);
+        let text = reference_label(&path.to_string_lossy(), reference.item.line_range);
+        let pins = &mut self.assistant.references;
+        let id = pins
+            .iter()
+            .position(|r| {
+                r.kind == reference.kind
+                    && r.item.path == reference.item.path
+                    && r.selection == reference.selection
+            })
+            .unwrap_or(pins.len());
+        let token = InlineToken::new(id.to_string(), text).with_label(label);
+        let result = self.assistant.draft.update(cx, |d, cx| match range {
+            Some(r) => d.replace_range_with_token(r, token, w, cx),
+            None => d.replace_with_token(token, w, cx),
+        });
+        if result.is_ok() {
+            if id == pins.len() {
+                pins.push(reference)
+            }
+            self.assistant.open = true;
+            self.assistant.completion = None;
             self.assistant.copied = false;
             self.motion.ai_chip.snap(0.);
+            cx.notify();
+        }
+    }
+    fn relative_reference(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.assistant.origin.as_ref()?;
+        let rel = if path.is_absolute() {
+            path.strip_prefix(root).ok()?
+        } else {
+            path
+        };
+        (!rel.as_os_str().is_empty()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))))
+        .then(|| rel.to_owned())
+    }
+    fn drop_index(draft: &gpui_component::input::TextareaState, position: Point<Pixels>) -> usize {
+        if draft.input_bounds().contains(&position) {
+            draft.index_for_mouse_position(position).0
+        } else {
+            draft.cursor()
+        }
+    }
+    pub(super) fn drop_reference(
+        &mut self,
+        item: &DraggedWorkspacePath,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if let Some(path) = self.relative_reference(&item.path) {
+            let draft = self.assistant.draft.read(cx);
+            if draft.is_composing() {
+                return;
+            }
+            let at = Self::drop_index(draft, w.mouse_position());
+            let mut reference = Reference::path(path);
+            if item.is_dir {
+                reference.kind = ReferenceKind::Directory;
+            }
+            self.insert_reference(reference, Some(at..at), w, cx);
+            w.focus(&self.assistant.draft.focus_handle(cx), cx)
+        }
+    }
+    fn reference_completion(&self, cx: &App) -> Option<Completion> {
+        let draft = self.assistant.draft.read(cx);
+        let cursor = draft.cursor();
+        let text = draft.value();
+        let prefix = text.get(..cursor)?;
+        let start = prefix.rfind('@')?;
+        let query = &prefix[start + 1..];
+        if query.chars().any(char::is_whitespace)
+            || draft.tokens().iter().any(|t| t.range().contains(&start))
+        {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let choices = self
+            .session
+            .tabs
+            .iter()
+            .map(|t| &t.path)
+            .chain(self.explorer()?.files())
+            .filter_map(|path| self.relative_reference(path))
+            .filter(|path| {
+                dialogs::fuzzy(&path.to_string_lossy(), query) && seen.insert(path.clone())
+            })
+            .take(7)
+            .collect::<Vec<_>>();
+        (!choices.is_empty()).then_some(Completion {
+            range: start..cursor,
+            choices,
+            selected: 0,
+        })
+    }
+    pub(super) fn completion_key(&mut self, key: &str, w: &mut Window, cx: &mut Cx) -> bool {
+        let Some(list) = &mut self.assistant.completion else {
+            return false;
+        };
+        match key {
+            "up" => list.selected = (list.selected + list.choices.len() - 1) % list.choices.len(),
+            "down" => list.selected = (list.selected + 1) % list.choices.len(),
+            "escape" => self.assistant.completion = None,
+            "enter" => {
+                let i = list.selected;
+                self.complete_reference(i, w, cx)
+            }
+            _ => return false,
         }
         cx.notify();
+        true
+    }
+    fn complete_reference(&mut self, i: usize, w: &mut Window, cx: &mut Cx) {
+        if let Some(list) = self.assistant.completion.take()
+            && let Some(path) = list.choices.get(i)
+            && self
+                .reference_completion(cx)
+                .is_some_and(|c| c.range == list.range)
+        {
+            self.insert_reference(Reference::path(path.clone()), Some(list.range), w, cx);
+        }
     }
     fn attachment_menu(&mut self, at: Point<Pixels>, w: &mut Window, cx: &mut Cx) {
         use menus::{Command, ContextMenu, MenuRow};
@@ -180,9 +395,7 @@ impl Workbench {
                     Command::Attach(tab.id, tab.path.clone()),
                 )
                 .checked(
-                    self.assistant
-                        .references
-                        .iter()
+                    self.live_references(cx)
                         .any(|r| r.selection.is_none() && r.item.path.as_deref() == Some(file)),
                 ),
             )
@@ -199,17 +412,14 @@ impl Workbench {
             && let Some(root) = &self.assistant.origin
             && let Ok(file) = path.strip_prefix(root)
         {
-            self.pin(Reference::path(file.to_owned()), cx);
+            self.pin(Reference::path(file.to_owned()), w, cx);
             w.focus(&self.assistant.draft.focus_handle(cx), cx);
         }
     }
     fn contexts(&mut self, prompt: &str, cx: &mut Cx) -> Option<Vec<ChatContextItem>> {
-        let extra = match self.implicit(cx) {
-            Some(key) => Some(self.capture(key, cx)?),
-            None => None,
-        };
-        let pins = self.assistant.references.iter().chain(extra.iter());
+        let pins = self.live_references(cx);
         if prompt.contains('\0') || pins.clone().any(|r| r.item.content.contains('\0')) {
+            drop(pins);
             self.assistant.refused = true;
             cx.notify();
             return None;
@@ -217,165 +427,146 @@ impl Workbench {
         Some(pins.map(|r| r.item.clone()).collect())
     }
     pub(super) fn add_to_chat(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.attach_reference(cx);
+        self.attach_reference(w, cx);
         if self.settings.needs_harness_detection() {
             self.detect_harnesses(false, w, cx);
         }
         w.focus(&self.assistant.draft.focus_handle(cx), cx);
     }
+    fn freeze_prompt(&self, cx: &App) -> Option<Prompt> {
+        let draft = self.assistant.draft.read(cx);
+        let value = draft.value();
+        let mut nodes = Vec::new();
+        let mut offset = 0;
+        for span in draft.tokens() {
+            let range = span.range();
+            let text = value.get(offset..range.start)?;
+            if !text.is_empty() {
+                nodes.push(MessageNode::Text(text.to_owned()));
+            }
+            let reference = self
+                .assistant
+                .references
+                .get(span.token().id().parse::<usize>().ok()?)?;
+            let item = &reference.item;
+            nodes.push(MessageNode::Reference {
+                kind: reference.kind,
+                path: item.path.clone()?,
+                label: item.label.clone(),
+                line_range: item.line_range,
+            });
+            offset = range.end;
+        }
+        if let Some(tail) = value.get(offset..).filter(|s| !s.is_empty()) {
+            nodes.push(MessageNode::Text(tail.to_owned()));
+        }
+        Some(Prompt::new(nodes))
+    }
     pub(super) fn chat_request(
         &mut self,
         profile: &typeditor_ai::HarnessProfile,
         cx: &mut Cx,
-    ) -> Option<typeditor_ai::ChatTurnRequest> {
-        let prompt = self.assistant.draft.read(cx).value();
-        if prompt.trim().is_empty() {
+    ) -> Option<(Prompt, typeditor_ai::ChatTurnRequest)> {
+        let prompt = self.freeze_prompt(cx)?;
+        if prompt.plain.trim().is_empty() {
             return None;
         }
-        let contexts = self.contexts(&prompt, cx)?;
-        Some(typeditor_ai::ChatTurnRequest {
-            prompt: prompt.to_string(),
+        let contexts = self.contexts(&prompt.plain, cx)?;
+        let request = typeditor_ai::ChatTurnRequest {
+            prompt: prompt.plain.to_string(),
             contexts,
             project_root: self.assistant.origin.clone()?,
             model: profile.default_model.clone(),
             effort: profile.effort,
             fast_mode: profile.fast_mode,
             session_id: self.assistant.chat.session_id(profile),
-        })
+        };
+        Some((prompt, request))
     }
-    pub(super) fn attach_reference(&mut self, cx: &mut Cx) {
+    pub(super) fn attach_reference(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(key) = self.selection_key(cx) {
             if let Some(reference) = self.capture(key, cx) {
-                self.pin(reference, cx);
+                self.pin(reference, w, cx);
             }
         } else if let Some(path) = self
             .active()
             .and_then(|tab| tab.path.strip_prefix(self.assistant.origin.as_ref()?).ok())
         {
-            self.pin(Reference::path(path.to_owned()), cx);
+            self.pin(Reference::path(path.to_owned()), w, cx);
         }
     }
     pub(super) fn has_context(&self, cx: &App) -> bool {
-        !self.assistant.references.is_empty()
-            || self.implicit(cx).is_some()
-            || self.assistant.refused
+        !self.assistant.draft.read(cx).tokens().is_empty() || self.assistant.refused
     }
-    fn context_chips(&self, cx: &mut Cx) -> Div {
-        let ui = self.ui();
-        let pinned = &self.assistant.references;
-        let implicit = self
-            .implicit(cx)
-            .and_then(|_| self.active())
-            .map(|t| name(&t.path));
-        let warning = self.assistant.refused.then_some(L::BinaryContext);
-        let opacity = self.motion.ai_chip.value();
-        let dy = px(motion::offset(
-            typeditor_theme::contracts::MotionKind::Popover,
-            self.motion.ai_chip,
-        ));
-        let removed = self.motion.removed_chip.as_ref();
-        let count = pinned.len() + usize::from(removed.is_some());
-        row()
-            .h(px(24.))
-            .gap_1()
-            .children((0..count).map(|slot| {
-                let (frame, label) = if let Some((index, label)) = removed
-                    && *index == slot
-                {
-                    let exit = self.motion.chip_exit;
-                    let frame = row()
-                        .id("removed-context")
-                        .debug_selector(|| "context-exit".into())
-                        .relative()
-                        .opacity(exit.value())
-                        .top(px(motion::offset(
-                            typeditor_theme::contracts::MotionKind::Popover,
-                            exit,
-                        )));
-                    (frame, label.clone())
-                } else {
-                    let i = slot - usize::from(removed.is_some_and(|(index, _)| slot > *index));
-                    let frame = self
-                        .action(("context", i), "", false, cx, move |s, _, cx| {
-                            if i < s.assistant.references.len() {
-                                // Keep at most one label for paint. The captured selection
-                                // leaves the clipboard plan in this same input event.
-                                let old = s.assistant.references.remove(i);
-                                s.motion.removed_chip = Some((i, old.item.label));
-                                s.motion.chip_exit.snap(1.);
-                                s.assistant.copied = false;
-                                s.assistant.refused = false;
-                                cx.notify()
-                            }
-                        })
-                        .when(i + 1 == pinned.len(), |d| {
-                            d.relative().opacity(opacity).top(dy)
-                        })
-                        .debug_selector(move || format!("context-pin-{i}"))
-                        .aria_label(self.settings.label(L::RemoveContext));
-                    (frame, pinned[i].item.label.clone())
-                };
-                frame
-                    .flex_shrink_0()
-                    .h(px(20.))
-                    .rounded(px(ROW_RADIUS))
-                    .px(px(5.))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .gap_1()
-                    .text_color(rgb(ui.text_secondary))
-                    .bg(rgb(ui.bg_elevated))
-                    .child(div().max_w(px(140.)).truncate().child(format!("@{label}")))
-                    .child(icon("x", 11., ui.text_secondary))
-            }))
-            .when_some(warning, |d, label| {
-                d.child(
-                    div()
-                        .text_color(rgb(ui.diagnostic_warning))
-                        .debug_selector(|| "context-warning".into())
-                        .child(self.settings.label(label)),
-                )
-            })
-            .when_some(implicit, |d, label| {
-                d.child(
-                    div()
-                        .relative()
-                        .opacity(opacity)
-                        .top(dy)
-                        .max_w(px(150.))
-                        .truncate()
-                        .rounded(px(ROW_RADIUS))
-                        .h(px(20.))
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .bg(rgb(self.theme.selected_bg()))
-                        .text_color(rgb(self.theme.selected_fg()))
-                        .px_1()
-                        .child(format!("@{label}")),
-                )
-            })
-    }
-
-    fn composer(&self, width: f32, cx: &mut Cx) -> Div {
-        let layout = ComposerLayout::new(width);
+    fn composer(&self, width: f32, cx: &mut Cx) -> Stateful<Div> {
+        let layout = ComposerLayout::new(width, self.settings.model_controls());
         let focus = self.motion.ai_focus.value();
         let ring = self.theme.link();
+        let accent = self.ui().accent_brand;
+        let ui = self.ui();
+        let draft = self.assistant.draft.clone();
+        let alpha = self.motion.ai_chip.value();
+        let caret = draft.clone();
+        let shell = cx.weak_entity();
         let editor = gpui_component::input::Textarea::new(&self.assistant.draft)
+            .token(move |token, _, cx| {
+                let range = token.range();
+                let pos = range.start;
+                let id = token.token().id().clone();
+                let tip = token.token().text().clone();
+                let draft = draft.clone();
+                let kind = shell
+                    .upgrade()
+                    .and_then(|shell| {
+                        shell
+                            .read(cx)
+                            .assistant
+                            .references
+                            .get(id.parse::<usize>().ok()?)
+                            .map(|r| r.kind)
+                    })
+                    .unwrap_or(ReferenceKind::File);
+
+                prompt::pill(ui, kind, token.token().label().clone())
+                    .id(("reference", pos))
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .debug_selector(move || format!("inline-reference-{pos}"))
+                    .max_w(token.available_width().min(px(220.)))
+                    .opacity(alpha)
+                    .child(
+                        div()
+                            .id(("remove-reference", pos))
+                            .cursor_pointer()
+                            .child(icon("x", 12., ui.text_secondary))
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                draft.update(cx, |d, cx| {
+                                    if d.tokens()
+                                        .iter()
+                                        .any(|t| t.range() == range && *t.token().id() == id)
+                                    {
+                                        d.set_selected_range(range.clone(), cx);
+                                        d.replace("", w, cx)
+                                    }
+                                });
+                            }),
+                    )
+            })
             .appearance(false)
             .bordered(false)
             .aria_label(self.settings.label(L::Assistant))
             .text_size(px(13.))
-            .line_height(px(20.))
+            .line_height(px(21.))
             .w_full()
             .min_h(px(24.))
-            .max_h(px(
-                if self.has_context(cx) || self.motion.removed_chip.is_some() {
-                    124.
-                } else {
-                    152.
-                },
-            ));
+            .max_h(px(152.));
         col()
+            .id("composer-drop")
+            .group("composer-drop")
+            .drag_over::<DraggedWorkspacePath>(move |d, _, _, _| {
+                d.border(px(1.5)).border_color(rgb(accent))
+            })
+            .on_drop(cx.listener(Self::drop_reference))
             .debug_selector(|| "assistant-composer".into())
             .relative()
             .flex_shrink_0()
@@ -387,21 +578,62 @@ impl Workbench {
             .border_1()
             .border_color(rgb(self.theme.mode().surfaces().popup_border))
             .bg(rgb(self.ui().bg_elevated))
-            .when(
-                self.has_context(cx) || self.motion.removed_chip.is_some(),
-                |d| {
-                    d.child(
-                        div()
-                            .id("composer-chips")
-                            .debug_selector(|| "composer-chips".into())
-                            .h(px(24.))
-                            .flex_shrink_0()
-                            .overflow_x_scroll()
-                            .child(self.context_chips(cx)),
-                    )
-                },
-            )
             .child(editor)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .invisible()
+                    .group_drag_over::<DraggedWorkspacePath>("composer-drop", |d| d.visible())
+                    .bg(rgb(ui.bg_editor).opacity(0.9))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .child(self.t(K::DropFilesToReference))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, w, cx| {
+                                let d = caret.read(cx);
+                                let at = Self::drop_index(d, w.mouse_position());
+                                if let Some(mut bounds) = d.range_to_bounds(&(at..at)) {
+                                    bounds.size.width = px(1.5);
+                                    w.paint_quad(fill(bounds, rgb(accent)))
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+            .when_some(self.assistant.completion.as_ref(), |d, list| {
+                d.child(
+                    deferred(
+                        typeditor_theme::tokens::popup_frame(self.theme.mode())
+                            .absolute()
+                            .left_0()
+                            .bottom_full()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .children(list.choices.iter().enumerate().map(|(i, p)| {
+                                self.action(
+                                    ("attach-choice", i),
+                                    p.display().to_string(),
+                                    i == list.selected,
+                                    cx,
+                                    move |s, w, cx| s.complete_reference(i, w, cx),
+                                )
+                                .debug_selector(move || format!("attach-choice-{i}"))
+                                .justify_start()
+                                .truncate()
+                                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                            })),
+                    )
+                    .with_priority(2),
+                )
+            })
             .child(self.composer_actions(&layout, cx))
             // Paint inside the card without changing the text's available width.
             .child(
@@ -514,7 +746,10 @@ impl Workbench {
     }
 
     fn copy_with_context(&mut self, cx: &mut Cx) {
-        let mut text = self.assistant.draft.read(cx).value().to_string();
+        let Some(prompt) = self.freeze_prompt(cx) else {
+            return;
+        };
+        let mut text = prompt.plain.to_string();
         let Some(items) = self.contexts(&text, cx) else {
             return;
         };
@@ -524,8 +759,7 @@ impl Workbench {
             }
             text.push_str(&item.content);
         }
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if chat::copy_verified(&text, cx) {
             self.assistant.copied = true;
             cx.notify();
         }
@@ -614,8 +848,8 @@ impl Workbench {
         let ui = self.ui();
         let new_chat = self.t(K::NewChat);
         row()
-            .gap(px(3.))
-            .h(px(30.))
+            .gap(px(4.))
+            .h(px(METRICS.toolbar_height))
             .flex_shrink_0()
             .child(icon("assistant", 16., ui.text_primary))
             .child(
@@ -700,7 +934,7 @@ impl Workbench {
             .w(px(slot))
             .h_full()
             .flex_shrink_0()
-            .when(slot < width + ISLAND_GAP, |d| d.overflow_hidden())
+            .when(slot < width + self.layout.grid.gap, |d| d.overflow_hidden())
             .child(surface::interactive(
                 self.assistant(width, cx),
                 self.motion.assistant_dock.effectively_open(),
@@ -716,7 +950,6 @@ impl Workbench {
             .child(
                 self.assistant_header(width, cx)
                     .px(px(PANEL_INSET))
-                    .h(px(41.))
                     .border_b_1()
                     .border_color(rgb(self.ui().border_subtle))
                     .debug_selector(|| "assistant-header".into()),
@@ -779,15 +1012,12 @@ impl Workbench {
             );
         col()
             .relative()
-            .w(px(width + ISLAND_GAP))
+            .w(px(width + self.layout.grid.gap))
             .h_full()
             .flex_shrink_0()
-            .py(px(FRAME_INSET_Y))
-            .pr(px(ISLAND_GAP))
+            .py(px(self.layout.grid.inset))
+            .pr(px(self.layout.grid.gap))
             .child(super::surface::island(self.theme, panel))
-            .when(self.motion.assistant_dock.effectively_open(), |d| {
-                d.child(self.dock_handle(Dock::Assistant, cx))
-            })
     }
 }
 
@@ -796,7 +1026,7 @@ impl Workbench {
 fn actions_fit_all_composer_widths() {
     assert_eq!(ComposerLayout::MIN_WIDTH, 206.);
     for w in 206..=1600 {
-        let a = ComposerLayout::new(w as f32);
+        let a = ComposerLayout::new(w as f32, (true, true));
         let used = a.model
             + a.effort
             + a.fast

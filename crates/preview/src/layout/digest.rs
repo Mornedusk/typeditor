@@ -17,6 +17,10 @@ use typst_library::{
     visualize::{FixedStroke, ImageKind, Paint},
 };
 
+// Keep document scanning and old snapshot destruction off the raster
+// executor, including when the renderer is configured for a single worker.
+pub(super) const INDEX_THREADS: usize = 2;
+
 pub(super) type Digest = [u8; 32];
 const VERSION: &[u8] = b"typst-render/0.15.1;bleed=off;colors=2;commands=1";
 
@@ -214,6 +218,8 @@ impl Identity {
 
 pub(super) struct Digests {
     pub cancel: AtomicBool,
+    #[cfg(test)]
+    pub gate: Option<super::tests::Gate>,
     progress: AtomicUsize,
     sender: Sender<RenderDemand>,
     priority: Receiver<RenderDemand>,
@@ -229,6 +235,8 @@ impl Default for Digests {
             priority,
             progress: AtomicUsize::new(0),
             cancel: AtomicBool::new(false),
+            #[cfg(test)]
+            gate: None,
             pages: OnceLock::new(),
             reverse: OnceLock::new(),
         }
@@ -322,7 +330,9 @@ impl Digests {
             .pages
             .get_or_init(|| (0..n).map(|_| OnceLock::new()).collect());
         let shared = BlobIndex::default();
-        let mut lanes: Vec<_> = (0..rayon::current_num_threads().min(n.max(1)))
+        let mut lanes: Vec<_> = (0..rayon::current_num_threads()
+            .min(INDEX_THREADS)
+            .min(n.max(1)))
             .map(|_| Resources {
                 shared: shared.clone(),
                 ..Default::default()
@@ -364,7 +374,7 @@ impl Digests {
             Some(())
         };
         // Bound the latency of new priority requests to a single small
-        // batch. The caller runs inside the dedicated preview pool.
+        // batch. The caller runs inside the dedicated index pool.
         let batch = lanes.len() * 4;
         for base in (0..n).step_by(batch) {
             if let Ok(demand) = self.priority.try_recv() {
@@ -384,6 +394,12 @@ impl Digests {
                 .par_iter_mut()
                 .enumerate()
                 .try_for_each(|(lane, resources)| {
+                    #[cfg(test)]
+                    if base == batch
+                        && let Some(gate) = &self.gate
+                    {
+                        gate.block();
+                    }
                     (base + lane..end)
                         .step_by(stride)
                         .try_for_each(|i| verify(resources, i))

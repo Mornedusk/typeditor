@@ -5,6 +5,9 @@ use super::{
 };
 use gpui::{Font, FontStyle, FontWeight, SharedString, TextRun, rgb};
 use unicode_segmentation::UnicodeSegmentation;
+mod band;
+use super::ReplacementKind;
+pub(in crate::view) use band::{ClusterIndex, MAX_CLUSTER};
 
 struct Cluster {
     bytes: Range<usize>,
@@ -214,6 +217,7 @@ pub(super) struct Shaper<'a> {
     window: &'a Window,
     font: Font,
     size: f32,
+    advance: f32,
     tab: f32,
     limit: f32,
     colors: SyntaxColorTokens,
@@ -224,6 +228,10 @@ pub(super) struct Shaper<'a> {
 }
 
 impl<'a> Shaper<'a> {
+    pub fn baseline(&self) -> f64 {
+        f64::from(geometry(self.ascent, self.descent, self.step).1)
+    }
+
     pub fn new(
         view: &'a EditorView,
         window: &'a Window,
@@ -256,6 +264,7 @@ impl<'a> Shaper<'a> {
             window,
             font,
             size: size_px,
+            advance: digit,
             tab: advance(' ').max(1.) * view.typography.as_ref().map_or(2, |t| t.tab_width) as f32,
             limit: if view.soft_wrap {
                 (f32::from(width) - 8.).max(1.)
@@ -270,9 +279,7 @@ impl<'a> Shaper<'a> {
         }
     }
 
-    pub fn parts(&self, lines: &Range<usize>) -> (&[SyntaxSpan], &[Replacement]) {
-        let start = self.text.line_start_offset(lines.start);
-        let end = self.text.line_start_offset(lines.end);
+    fn parts(&self, Range { start, end }: Range<usize>) -> (&[SyntaxSpan], &[Replacement]) {
         let a = self.spans.partition_point(|s| s.range_utf8.end <= start);
         let b = self.spans.partition_point(|s| s.range_utf8.start < end);
         let i = self.items.partition_point(|s| {
@@ -301,6 +308,8 @@ impl<'a> Shaper<'a> {
     }
 
     fn shape(&self, s: &str, base: usize) -> ShapedLine {
+        #[cfg(test)]
+        band::SHAPED_BYTES.with(|count| count.set(count.get() + s.len()));
         let mut runs = Vec::new();
         let mut pos = base;
         let end = base + s.len();
@@ -331,20 +340,27 @@ impl<'a> Shaper<'a> {
             .shape_line(s.to_owned().into(), px(self.size), &runs, None)
     }
 
-    pub fn group(&self, lines: Range<usize>, spans: &[SyntaxSpan], items: &[Replacement]) -> Group {
-        let start = self.text.line_start_offset(lines.start);
-        let end = crate::view::text::line_end(self.text, lines.end - 1);
+    fn build(&self, lines: &Range<usize>, band: Range<usize>, origin: f64, tail: usize) -> Group {
+        let (spans, items) = self.parts(band.clone());
+        let start = band.start;
+        let end = band.end;
+        let first_line = if start == self.text.line_start_offset(lines.start) {
+            lines.start
+        } else {
+            self.text.offset_to_point(start).row
+        };
+        let wrapped = self.limit.is_finite();
         let mut layout = Builder {
             shape: self,
             rows: vec![],
             pieces: vec![],
             start,
-            line: lines.start,
-            first_line: lines.start,
+            line: first_line,
+            first_line,
             ascent: 0.,
             descent: 0.,
-            pen: 0.,
-            height: 0.,
+            pen: if wrapped { 0. } else { origin as f32 },
+            height: if wrapped { origin } else { 0. },
             width: 0.,
         };
         let mut at = start;
@@ -358,27 +374,47 @@ impl<'a> Shaper<'a> {
             layout.finish();
         }
         if let Some(row) = layout.rows.last_mut() {
-            row.end_of_line = true;
+            row.end_of_line = end == crate::view::text::line_end(self.text, lines.end - 1);
         }
-        if let Some(review) = self.review {
+        let group_start = self.text.line_start_offset(lines.start);
+        if let Some(review) = self.review
+            && (tail == 0 || !wrapped)
+        {
             let next = self.text.line_start_offset(lines.end);
-            for h in review.touching(start..next) {
+            for h in review.touching(group_start..next) {
                 let range = &h.replace_utf8;
                 let last = range.end.saturating_sub(usize::from(!range.is_empty()));
-                if last >= start && (last < next || lines.end == self.text.lines_len()) {
-                    layout.proposal(h, end);
+                if last >= group_start && (last < next || lines.end == self.text.lines_len()) {
+                    layout.proposal(h, crate::view::text::line_end(self.text, lines.end - 1));
                 }
             }
         }
+        let skipped = if wrapped {
+            (origin / f64::from(self.step)).round() as usize
+        } else {
+            0
+        };
         let metrics = Metrics {
-            bytes: self.text.line_start_offset(lines.end) - start,
+            bytes: self.text.line_start_offset(lines.end) - group_start,
             lines: lines.len(),
-            rows: layout.rows.len(),
-            height: layout.height,
-            width: layout.width,
+            rows: layout.rows.len() + skipped + if wrapped { tail } else { 0 },
+            height: layout.height
+                + if wrapped {
+                    tail as f64 * f64::from(self.step)
+                } else {
+                    0.
+                },
+            width: if wrapped {
+                layout.width
+            } else {
+                layout.width + tail as f32 * self.advance
+            },
         };
         Group {
             first: lines.start,
+            band,
+            skipped,
+            reversed: false,
             metrics,
             rows: layout.rows,
             spans: exposed(spans, items).cloned().collect(),
@@ -490,7 +526,11 @@ impl Builder<'_> {
     fn atom(&mut self, item: &Replacement) {
         let range = item.source.clone();
         let mut display = false;
-        if let Some(AtomVisual::Hint(label)) = &item.visual {
+        if matches!(item.visual, ReplacementKind::Cluster) {
+            self.cluster(range);
+            return;
+        }
+        if let ReplacementKind::Atom(AtomVisual::Hint(label)) = &item.visual {
             let mut run = self.shape.window.text_style().to_run(label.len());
             run.color = rgb(self.shape.inlay_fg).into();
             let line = self.shape.window.text_system().shape_line(
@@ -504,7 +544,7 @@ impl Builder<'_> {
             let a = f32::from(line.ascent) + 1.;
             let d = f32::from(line.descent) + 1.;
             self.push(range, Ink::Hint(Box::new(line)), width, a, d);
-        } else if let Some(AtomVisual::Math(list)) = &item.visual {
+        } else if let ReplacementKind::Atom(AtomVisual::Math(list)) = &item.visual {
             display = list.display;
             if display {
                 if !self.pieces.is_empty() {
@@ -524,8 +564,10 @@ impl Builder<'_> {
             );
         } else {
             let (label, footnote) = match &item.visual {
-                Some(AtomVisual::RefOrCitation { label, .. }) => (label.clone(), false),
-                Some(AtomVisual::Footnote { label, .. }) => (label.clone(), true),
+                ReplacementKind::Atom(AtomVisual::RefOrCitation { label, .. }) => {
+                    (label.clone(), false)
+                }
+                ReplacementKind::Atom(AtomVisual::Footnote { label, .. }) => (label.clone(), true),
                 _ => (SharedString::from("…"), false),
             };
             let label: SharedString = if label.contains(['\r', '\n']) {
@@ -564,7 +606,7 @@ impl Builder<'_> {
         }
     }
 
-    fn text(&mut self, range: Range<usize>) {
+    fn run_text(&mut self, range: Range<usize>) {
         if range.is_empty() {
             return;
         }

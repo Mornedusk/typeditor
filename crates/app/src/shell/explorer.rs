@@ -171,6 +171,7 @@ impl Workbench {
     pub(super) fn browse(&mut self, tree: Explorer, w: &mut Window, cx: &mut Cx) {
         self.nav.nav_serial += 1;
         self.close_canvas(w, cx);
+        self.layout.tab_strip.invalidate();
         self.session.tabs.clear();
         self.clear_media(w, cx);
         self.session.active = None;

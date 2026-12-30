@@ -158,6 +158,7 @@ pub(super) struct AppSettings {
     tab_width: usize,
     #[serde(rename = "format_on_save")]
     pub format: bool,
+    pub auto_save: bool,
     compile_mode: CompileMode,
     debounce_ms: Option<u64>,
     font_paths: Vec<PathBuf>,
@@ -219,6 +220,7 @@ impl Default for AppSettings {
             image_hover_preview: true,
             tab_width: 4,
             format: false,
+            auto_save: true,
             compile_mode: CompileMode::Live,
             debounce_ms: None,
             font_paths: vec![],
@@ -269,6 +271,13 @@ impl AppSettings {
             self.workspace_mains
                 .insert(key.to_owned(), entry.to_owned());
         }
+    }
+    pub fn mode_label(&self) -> String {
+        self.label(match self.compile_mode {
+            CompileMode::Live => Label::LiveBuild,
+            CompileMode::OnSave => Label::SaveBuild,
+            CompileMode::Manual => Label::ManualBuild,
+        })
     }
     pub fn category_index(&self) -> f32 {
         self.dialog.category as usize as f32

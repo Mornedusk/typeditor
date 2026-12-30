@@ -23,7 +23,7 @@ mod chrome;
 mod english;
 mod gpui;
 #[cfg(feature = "gpui")]
-pub use gpui::input_frame;
+pub use gpui::{input_frame, popup_frame, popup_frame_compact};
 mod locale;
 #[cfg(feature = "gpui")]
 pub mod scrollbar;
@@ -82,12 +82,11 @@ pub const METRICS: LayoutMetrics = LayoutMetrics {
     editor_fraction: 0.55,
     editor_min_width: 400.,
     preview_min_width: 320.,
-    toolbar_height: 41.0,
+    toolbar_height: 40.0,
     page_margin: 24.,
     page_gap: 16.,
     drawer_height: 200.,
     drawer_min_height: 120.,
-    drawer_max_fraction: 0.45,
     status_bar_height: 32.0,
     spread_min_width: 864.,
     editor_font_size: 13.0,

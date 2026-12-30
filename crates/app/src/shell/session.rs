@@ -216,6 +216,7 @@ impl Workbench {
         self.activity.memory = MemoryStatus::default();
         self.session.drawer = Drawer::default();
         self.session.export = Export::default();
+        self.layout.tab_strip.invalidate();
         self.rotate_assistant(p.root(), w, cx);
         if !retain {
             self.nav.history = title::History::default();
@@ -276,7 +277,8 @@ impl Workbench {
             }
         });
         let subs = vec![
-            cx.observe(&view, |s, view, cx| {
+            cx.observe_in(&view, w, |s, view, w, cx| {
+                s.resume_auto_save(&view, w, cx);
                 if s.editor().as_ref() == Some(&view) {
                     let sel = view.read(cx).selection();
                     if sel.anchor_utf8 != sel.head_utf8 || s.motion.selection_anchor.is_some() {
@@ -344,10 +346,12 @@ impl Workbench {
         self.session.sidebar.update(cx, |s, cx| {
             s.queue_source(p.wanted, doc.source, doc.path.clone(), cx)
         });
+        self.layout.tab_strip.invalidate();
         self.session.tabs.push(Tab {
             id: doc.id,
             path: doc.path,
             disk: view.read(cx).snapshot(),
+            auto_save: Default::default(),
             saved: doc.rev,
             view,
             conflict: false,
@@ -361,12 +365,16 @@ impl Workbench {
         };
         let id = edit.id;
         let rev = edit.new_rev;
+        if let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id) {
+            self.layout.tab_strip.dirty(id, tab.saved != rev);
+        }
         match p.vfs.apply_edit(edit) {
             Ok(build) => {
                 self.activity.replay.committed(build, rev);
                 if build != p.wanted {
                     self.expect(build, BuildTrigger::Edit, w, cx)
                 }
+                self.schedule_auto_save(id, w, cx);
             }
             Err(e) => {
                 if let Some(tab) = self.session.tabs.iter_mut().find(|t| t.id == id) {
@@ -714,6 +722,7 @@ impl Workbench {
                     return;
                 }
                 t.saved = doc.rev;
+                s.layout.tab_strip.dirty(id, false);
                 view.update(cx, |v, cx| {
                     v.reload_document(doc.doc, cx);
                     v.set_build(p.wanted, cx);
@@ -769,6 +778,7 @@ impl Workbench {
             p.tab_task(cx, move |vfs| vfs.release_clean(id)).detach();
         }
         self.nav.history.remove(TabId::Text(id));
+        self.layout.tab_strip.invalidate();
         self.session.tabs.retain(|t| t.id != id);
         if self.session.active == Some(TabId::Text(id)) {
             self.select_remaining(w, cx);

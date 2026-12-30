@@ -46,7 +46,10 @@ pub(super) fn dimensions_at(size: Size, p: f32) -> Option<TileRect> {
     })
 }
 
-const TILE_EDGE: u32 = 1536;
+/// Two square cells fit one frame, including the first upload.
+pub(super) const TILE_EDGE: u32 = 512;
+pub(crate) const UPLOAD_LIMIT: usize = 2 << 20;
+const _: () = assert!(TILE_EDGE as usize * TILE_EDGE as usize * 4 <= UPLOAD_LIMIT);
 const MIN_EDGE: u32 = 128;
 const PATCH_BUDGET: usize = SCRATCH_PER_WORKER / 4;
 
@@ -171,7 +174,7 @@ impl OutputPlan {
     pub fn native(&self, digest: [u8; 32], dpi_bucket: i16, p: f32) -> Option<NativePage> {
         let tile_rect = dimensions_at(self.size, p)?;
         let tiled = tile_rect.width.max(tile_rect.height) > MAX_EDGE
-            || tile_rect.byte_len()? > MAX_BYTES
+            || tile_rect.byte_len()? > UPLOAD_LIMIT
             || tile_rect.width.max(tile_rect.height) > TILE_EDGE
                 && self.images.largest * f64::from(p).powi(2) * 12. > SCRATCH_PER_WORKER as f64;
         // Bind the exact IEEE density to the visual digest. Tiles (including
@@ -265,7 +268,7 @@ impl ImageProfile {
     }
 
     fn patch_edge(self) -> u32 {
-        let mut edge = 512;
+        let mut edge = TILE_EDGE;
         // Two texels of filter support on either side, and both the raw
         // bytes and the decoded RGBA pixels for each overlapping layer.
         while edge > MIN_EDGE

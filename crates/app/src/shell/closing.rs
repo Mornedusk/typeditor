@@ -44,7 +44,95 @@ impl CloseTransaction {
         self.pending.is_empty().then_some(self.target)
     }
 }
+#[derive(Default)]
+pub(super) struct AutoSave {
+    timer: Option<Task<()>>,
+    blocked: bool,
+    writing: Option<FileRev>,
+}
+fn editing(view: &EditorView, cx: &App) -> bool {
+    view.is_composing(cx)
+        || view.inline_diff_count() != 0
+        || view.format_status() == typeditor_editor::view::FormatStatus::Running
+}
 impl Workbench {
+    pub(super) fn schedule_auto_save(&mut self, id: FileId, w: &Window, cx: &mut Cx) {
+        let Some(tab) = self.session.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        tab.auto_save.blocked = false;
+        tab.auto_save.timer = None;
+        if !self.settings.auto_save || tab.conflict || !tab.dirty(cx) || !tab.path.is_absolute() {
+            return;
+        }
+        let rev = tab.view.read(cx).revision();
+        let timer = cx.background_executor().timer(Duration::from_secs(1));
+        tab.auto_save.timer = Some(cx.spawn_in(w, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |s, w, cx| {
+                if s.session
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == id && t.view.read(cx).revision() == rev)
+                {
+                    s.flush_auto_save(id, w, cx)
+                }
+            });
+        }));
+    }
+    pub(super) fn resume_auto_save(&mut self, view: &Editor, w: &Window, cx: &mut Cx) {
+        if let Some(t) = self
+            .session
+            .tabs
+            .iter()
+            .find(|t| t.auto_save.blocked && t.view == *view)
+            && !editing(view.read(cx), cx)
+        {
+            self.schedule_auto_save(t.id, w, cx)
+        }
+    }
+    pub(super) fn flush_dirty_tabs(&mut self, w: &mut Window, cx: &mut Cx) {
+        let ids = self
+            .session
+            .tabs
+            .iter()
+            .filter(|t| t.dirty(cx))
+            .map(|t| t.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.flush_auto_save(id, w, cx)
+        }
+    }
+    pub(super) fn flush_auto_save(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
+        if !self.settings.auto_save || self.session.closing.is_some() {
+            return;
+        }
+        let Some(t) = self.session.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        t.auto_save.timer = None;
+        let editor = t.view.clone();
+        let v = editor.read(cx);
+        if t.conflict
+            || !t.path.is_absolute()
+            || !t.dirty(cx)
+            || t.auto_save.writing == Some(v.revision())
+        {
+            return;
+        }
+        t.auto_save.blocked = editing(v, cx);
+        if t.auto_save.blocked {
+            return;
+        }
+        // A snapshot goes straight to disk admission, bypassing manual-save formatting.
+        let ready = SaveReady {
+            file_id: id,
+            rev: v.revision(),
+            text: v.snapshot(),
+        };
+        self.save_ready(&editor, &ready, w, cx)
+    }
+
     pub(super) fn abort_close(&mut self, cx: &mut Cx) {
         if self.session.closing.take().is_some() {
             self.session.close_queue.clear();
@@ -149,6 +237,11 @@ impl Workbench {
                 return;
             }
         };
+        if let Some(tab) = self.session.tabs.iter_mut().find(|t| t.id == id) {
+            tab.auto_save.timer = None;
+            tab.auto_save.blocked = false;
+            tab.auto_save.writing = Some(rev);
+        }
         let disk = ready.text.clone();
         let editor = view.clone();
         work(
@@ -175,6 +268,9 @@ impl Workbench {
                     }
                     return;
                 };
+                if tab.auto_save.writing == Some(rev) {
+                    tab.auto_save.writing = None
+                }
                 if result.as_ref() != Ok(&rev) || rev < tab.saved {
                     if closing {
                         s.abort_close(cx);
@@ -187,6 +283,7 @@ impl Workbench {
                     return;
                 }
                 tab.saved = rev;
+                s.layout.tab_strip.dirty(id, tab.dirty(cx));
                 retire(std::mem::replace(&mut tab.disk, disk), cx);
                 let stale = editor.read(cx).revision() != rev
                     || editor.read(cx).is_composing(cx)

@@ -5,35 +5,27 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, ScrollEvent, UTF16Selection, point, px,
 };
 use gpui_component::input as actions;
-use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
+use unicode_segmentation::GraphemeCursor;
 
 fn boundary(text: &Rope, at: usize, forward: bool) -> usize {
     if (!forward && at == 0) || (forward && at == text.len()) {
         return at;
     }
+    // Oversized clusters are looked up by horizontal() before entering
+    // this bounded Unicode cursor. Never scan a paste still being indexed.
+    let radius = projection::shape::MAX_CLUSTER + 4;
+    let start = text.floor_char_boundary(at.saturating_sub(radius));
+    let end = text.floor_char_boundary((at + radius).min(text.len()));
+    let chunk = std::borrow::Cow::<str>::from(text.slice(start..end));
     let mut cursor = GraphemeCursor::new(at, text.len(), true);
-    let mut idx = if forward { at } else { at - 1 };
-    loop {
-        let (chunk, start) = text.chunk(idx);
-        let result = if forward {
-            cursor.next_boundary(chunk, start)
-        } else {
-            cursor.prev_boundary(chunk, start)
-        };
-        match result {
-            Ok(Some(i)) => return i,
-            Err(GraphemeIncomplete::NextChunk) if start + chunk.len() < text.len() => {
-                idx = start + chunk.len()
-            }
-            Err(GraphemeIncomplete::PrevChunk) if start > 0 => idx = start - 1,
-            Err(GraphemeIncomplete::PreContext(n)) if n > 0 => {
-                let (s, p) = text.chunk(n - 1);
-                cursor.provide_context(&s[..n - p], p);
-            }
-            _ => return if forward { text.len() } else { 0 },
-        }
-    }
+    let step = if forward {
+        cursor.next_boundary(&chunk, start)
+    } else {
+        cursor.prev_boundary(&chunk, start)
+    };
+    step.ok().flatten().unwrap_or(at)
 }
+
 fn byte_range(text: &Rope, units: Range<usize>) -> Option<Range<usize>> {
     if units.start > units.end {
         return None;
@@ -442,8 +434,11 @@ impl EditorView {
         w.prevent_default();
         cx.stop_propagation();
     }
-    fn horizontal(&self, h: usize, right: bool, word: bool) -> usize {
-        let edge = boundary(&self.committed, h, right);
+    pub(super) fn horizontal(&self, h: usize, right: bool, word: bool) -> usize {
+        let edge = self
+            .clusters
+            .edge(h, right)
+            .unwrap_or_else(|| boundary(&self.committed, h, right));
         if word
             && edge != h
             && let Some(r) = self.committed.word_range(if right { h } else { edge })

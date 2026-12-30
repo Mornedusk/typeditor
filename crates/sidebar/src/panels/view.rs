@@ -9,8 +9,8 @@ use gpui_component::{
 use std::{ops::Range, time::Duration};
 use typeditor_core::contracts::OutlineKind;
 use typeditor_theme::contracts::{
-    BUTTON_RADIUS, I18nBundle, ISLAND_RADIUS, ROW_INSET, ROW_RADIUS, TAB_RADIUS, TextKey as Key,
-    ThemeMode, ThemeProvider, Translator, UiColorTokens,
+    BUTTON_RADIUS, I18nBundle, ISLAND_RADIUS, PANE_PADDING_X, ROW_INSET, ROW_RADIUS, TAB_RADIUS,
+    TextKey as Key, ThemeMode, ThemeProvider, Translator, UiColorTokens,
 };
 
 const OUTLINE_FILTERS: [(OutlineKind, Key, &str); 5] = [
@@ -21,12 +21,33 @@ const OUTLINE_FILTERS: [(OutlineKind, Key, &str); 5] = [
     (OutlineKind::Label, Key::OutlineLabels, "tag"),
 ];
 
+#[derive(Clone)]
+pub struct DraggedWorkspacePath {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub label: String,
+}
+struct DragPill(String, ThemeMode);
+impl Render for DragPill {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        typeditor_theme::tokens::popup_frame_compact(self.1)
+            .px(px(8.))
+            .py(px(3.))
+            .max_w(px(280.))
+            .truncate()
+            .text_ellipsis_middle()
+            .text_color(rgb(typeditor_theme::tokens::Theme::new(self.1)
+                .ui()
+                .text_primary))
+            .child(self.0.clone())
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum SidebarEvent {
     Intent(AppIntent),
     FocusEditor,
     LayoutChanged,
-    Scope(FileScope),
+    ScopeMenu(Point<Pixels>, FileScope),
     Expand(PathBuf),
     Locate,
     CreateMenu(Point<Pixels>),
@@ -93,6 +114,7 @@ pub struct Sidebar {
     island_frame: fn(ThemeMode, Div) -> AnyElement,
     i18n: I18nBundle,
     focus: FocusHandle,
+    scope_open: bool,
     filter_focus: [FocusHandle; OUTLINE_FILTERS.len()],
     inputs: [Entity<InputState>; 4],
     scroll: [UniformListScrollHandle; 4],
@@ -131,6 +153,9 @@ impl Sidebar {
                     input,
                     window,
                     move |this, input, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                            cx.notify();
+                        }
                         if matches!(event, InputEvent::Change) {
                             let query = input.read(cx).value().to_string();
                             if this.model.state(TABS[i]).query != query {
@@ -155,6 +180,7 @@ impl Sidebar {
             island_frame: |_, content| content.into_any_element(),
             i18n,
             focus: cx.focus_handle(),
+            scope_open: false,
             filter_focus: OUTLINE_FILTERS.map(|_| cx.focus_handle()),
             inputs,
             scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
@@ -462,69 +488,67 @@ impl Sidebar {
             .child(label)
     }
 
+    pub fn show_scope_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.scope_open != open {
+            self.scope_open = open;
+            cx.notify();
+        }
+    }
     fn scope_switcher(&self, cx: &Context<Self>) -> impl IntoElement {
-        use gpui_component::{
-            button::{Button, ButtonVariants},
-            menu::{DropdownMenu, PopupMenuItem},
-        };
         let scope = self.scope;
-        let scope_label = self.text(if scope == FileScope::ProjectFiles {
+        let label = self.text(if scope == FileScope::ProjectFiles {
             Key::ScopeProjectFiles
         } else {
             Key::ScopeMainDag
         });
-        let items = [
-            (FileScope::ProjectFiles, Key::ScopeProjectFiles),
-            (FileScope::MainDag, Key::ScopeMainDag),
-        ];
-        let weak = cx.weak_entity();
-        div()
-            .flex()
-            .justify_start()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                Button::new("scope")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .justify_start()
-                    .px(px(6.))
-                    .accessibility_label(scope_label.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .min_w_0()
-                            .justify_start()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .debug_selector(|| "scope-label".into())
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(scope_label),
-                            )
-                            .child(rows::icon("chevron-down")),
-                    )
-                    .dropdown_menu(move |mut menu, _, cx| {
-                        let Some(v) = weak.upgrade() else { return menu };
-                        let s = v.read(cx);
-                        for (next, key) in items {
-                            let weak = weak.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(s.text(key))
-                                    .checked(scope == next)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak
-                                            .update(cx, |_, cx| cx.emit(SidebarEvent::Scope(next)));
-                                    }),
-                            );
-                        }
-                        menu
-                    }),
-            )
+        let ui = self.ui;
+        div().flex().flex_1().min_w_0().child(
+            div()
+                .id("scope")
+                .group("scope")
+                .relative()
+                .role(Role::Button)
+                .tab_index(0)
+                .aria_label(label.clone())
+                .aria_expanded(self.scope_open)
+                .debug_selector(|| "scope-trigger".into())
+                .h(px(26.))
+                .px(px(6.))
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-2.))
+                        .right_0()
+                        .top(px(-1.))
+                        .bottom(px(-1.))
+                        .rounded(px(BUTTON_RADIUS))
+                        .when(self.scope_open, |d| d.bg(rgb(ui.bg_elevated)))
+                        .group_hover("scope", move |d| d.bg(rgb(ui.bg_elevated))),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "scope-label".into())
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(
+                    svg()
+                        .path("icons/chevron-down.svg")
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(rgb(ui.text_muted)),
+                )
+                .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                    cx.emit(SidebarEvent::ScopeMenu(e.position(), scope))
+                })),
+        )
     }
 
     fn header(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -534,7 +558,8 @@ impl Sidebar {
             let hint = self.text(key);
             div()
                 .id(name)
-                .size(px(20.))
+                .size(px(24.))
+                .flex_shrink_0()
                 .rounded(px(BUTTON_RADIUS))
                 .flex()
                 .items_center()
@@ -544,20 +569,26 @@ impl Sidebar {
                 .hover(move |d| d.bg(rgb(ui.bg_elevated)))
                 .aria_label(hint.clone())
                 .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                .child(rows::icon(name))
+                .child(rows::icon(name).with_size(px(14.)))
         };
         let files = self.model.active == SidebarTab::Files;
         div()
             .debug_selector(|| "sidebar-header".into())
-            .h(px(41.))
-            .mx(px(-ROW_INSET))
-            .border_b_1()
-            .border_color(rgb(ui.border_subtle))
+            .h(px(typeditor_theme::tokens::METRICS.toolbar_height))
+            .relative()
             .flex()
             .items_center()
             .gap(px(2.))
-            .pl(px(if files { 2. } else { ROW_INSET + 2. }))
-            .pr(px(4.))
+            .px(px(PANE_PADDING_X))
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(rgb(ui.border_subtle)),
+            )
             .flex_shrink_0()
             .when(files, |d| {
                 d.child(self.scope_switcher(cx))
@@ -568,13 +599,19 @@ impl Sidebar {
                                 cx.emit(SidebarEvent::CreateMenu(e.position()))
                             })),
                     )
-                    .child(
-                        action("locate-current", Key::LocateCurrentFile)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Locate))),
-                    )
-                    .child(action("collapse-all", Key::CollapseAll).on_click(
-                        cx.listener(|s, _, _, cx| s.update_model(cx, SidebarModel::collapse_files)),
-                    ))
+                    .when(self.model.placement().width >= 240., |d| {
+                        d.child(
+                            action("locate-current", Key::LocateCurrentFile)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Locate))),
+                        )
+                    })
+                    .when(self.model.placement().width >= 214., |d| {
+                        d.child(
+                            action("collapse-all", Key::CollapseAll).on_click(cx.listener(
+                                |s, _, _, cx| s.update_model(cx, SidebarModel::collapse_files),
+                            )),
+                        )
+                    })
                     .child(action("filter", Key::FilterFiles).on_click(cx.listener(
                         |s, _, w, cx| {
                             s.filter = !s.filter;
@@ -593,6 +630,7 @@ impl Sidebar {
                         .flex_1()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .debug_selector(|| "sidebar-title".into())
                         .child(self.text(labels(self.model.active).0)),
                 )
             })
@@ -611,20 +649,19 @@ impl Sidebar {
                 ),
             )
     }
+    fn outline_left(index: usize, window: &Window) -> Pixels {
+        let scale = window.scale_factor();
+        px(((PANE_PADDING_X + 30. * index as f32) * scale).round() / scale)
+    }
     fn outline_filters(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let surface = self.mode.surfaces();
         let indicator = self.indicator;
         let mut bar = div()
             .debug_selector(|| "outline-filters".into())
-            .flex()
+            .relative()
             .tab_group()
-            .items_center()
             .flex_shrink_0()
-            .h(px(32.))
-            .gap(px(2.))
-            // The island already contributes ROW_INSET on each side.
-            .mx(px(-ROW_INSET))
-            .px(px(8.));
+            .h(px(26.));
         for (index, (kind, key, glyph)) in OUTLINE_FILTERS.into_iter().enumerate() {
             let active = self.model.chapters.applied.contains(kind);
             let state = if active { Key::Enabled } else { Key::Disabled };
@@ -638,6 +675,9 @@ impl Sidebar {
             let focus = &self.filter_focus[index];
             let mut button = div()
                 .id(("outline-filter", index))
+                .absolute()
+                .top_0()
+                .left(Self::outline_left(index, window))
                 .debug_selector(move || format!("outline-filter-{glyph}"))
                 .track_focus(focus)
                 .tab_index(index as isize)
@@ -648,8 +688,8 @@ impl Sidebar {
                 .flex_shrink_0()
                 .items_center()
                 .justify_center()
-                .size(px(24.))
-                .rounded(px(TAB_RADIUS))
+                .size(px(26.))
+                .rounded(px(BUTTON_RADIUS))
                 .cursor_pointer()
                 .border_2()
                 .border_color(transparent_black())
@@ -681,13 +721,14 @@ impl Sidebar {
         bar
     }
 
-    fn controls(&self, cx: &Context<Self>) -> Div {
+    fn controls(&self, window: &Window, cx: &Context<Self>) -> Div {
         let bar = div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(4.))
-            .h(px(36.))
+            .px(px(PANE_PADDING_X))
+            .h(px(28.))
             .text_size(px(12.));
         match self.model.active {
             SidebarTab::Outline => {
@@ -699,13 +740,19 @@ impl Sidebar {
                             })),
                     );
                 }
-                let mut bar = bar;
+                let mut bar = bar.relative().px_0();
                 for level in 1..=3u32 {
                     let hint = self
                         .text(Key::CollapseToLevel)
                         .replace("{level}", &level.to_string());
                     bar = bar.child(
                         self.pill(("depth", level as usize), format!("H{level}"), false)
+                            .px_0()
+                            .size(px(26.))
+                            .absolute()
+                            .top(px(1.))
+                            .left(Self::outline_left(level as usize - 1, window))
+                            .debug_selector(move || format!("outline-level-{level}"))
                             .aria_label(hint.clone())
                             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -716,6 +763,12 @@ impl Sidebar {
                 let hint = self.text(Key::ExpandAll);
                 bar.child(
                     self.pill("expand", String::new(), false)
+                        .px_0()
+                        .size(px(26.))
+                        .absolute()
+                        .top(px(1.))
+                        .left(Self::outline_left(3, window))
+                        .debug_selector(|| "outline-expand".into())
                         .child(rows::icon("expand-selected"))
                         .aria_label(hint.clone())
                         .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
@@ -798,8 +851,13 @@ impl Sidebar {
     }
 }
 
-/// Common input chrome, with room for the component's external focus ring.
-pub fn search_field(input: &Entity<InputState>, bundle: I18nBundle, mode: ThemeMode) -> Div {
+/// Inset focus ring keeps the input and text fixed while focus changes.
+pub fn search_field(
+    input: &Entity<InputState>,
+    bundle: I18nBundle,
+    mode: ThemeMode,
+    focused: bool,
+) -> Div {
     let palette = typeditor_theme::tokens::Theme::new(mode);
     let search = typeditor_theme::tokens::input_frame(Input::new(input))
         .cleanable(true)
@@ -809,8 +867,15 @@ pub fn search_field(input: &Entity<InputState>, bundle: I18nBundle, mode: ThemeM
                 .size(px(14.))
                 .text_color(rgb(palette.input_muted())),
         )
-        .border_1()
-        .border_color(rgb(palette.ui().border_subtle))
+        .focus_bordered(false)
+        .border_2()
+        .px(px(6.))
+        .gap(px(6.))
+        .border_color(rgb(if focused {
+            palette.ui().accent_brand
+        } else {
+            palette.ui().border_subtle
+        }))
         .context_menu(move |menu, _, _| {
             menu.menu(bundle.text(Key::Undo).to_owned(), Box::new(input::Undo))
                 .menu(bundle.text(Key::Redo).to_owned(), Box::new(input::Redo))
@@ -825,7 +890,6 @@ pub fn search_field(input: &Entity<InputState>, bundle: I18nBundle, mode: ThemeM
         });
     div()
         .debug_selector(|| "search-field".into())
-        .p(px(2.))
         .w_full()
         .flex_shrink_0()
         .child(search)
@@ -838,7 +902,12 @@ impl Sidebar {
         if !input.read(cx).is_composing() && input.read(cx).value().as_ref() != query {
             input.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
         }
-        search_field(input, self.i18n.clone(), self.mode)
+        search_field(
+            input,
+            self.i18n.clone(),
+            self.mode,
+            input.focus_handle(cx).is_focused(window),
+        )
     }
     fn panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let ui = self.ui;
@@ -852,8 +921,8 @@ impl Sidebar {
             .text_color(rgb(ui.text_primary))
             .text_size(px(13.))
             .line_height(px(20.))
-            .px(px(ROW_INSET))
-            .gap(px(4.))
+            .gap(px(6.))
+            .pb(px(PANE_PADDING_X))
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keyboard))
@@ -871,14 +940,24 @@ impl Sidebar {
             )
             .child(self.header(cx))
             .when(tab != SidebarTab::Files || self.filter, |d| {
-                d.child(self.search_input(window, cx))
+                d.child(
+                    div()
+                        .mx(px(PANE_PADDING_X))
+                        .flex_shrink_0()
+                        .child(self.search_input(window, cx)),
+                )
             })
             .when(tab == SidebarTab::Outline, |d| {
                 d.child(self.outline_filters(window, cx))
             })
-            .child(
-                self.controls(cx)
-                    .when(tab == SidebarTab::Outline, |d| d.h(px(28.))),
+            .when(
+                matches!(tab, SidebarTab::Outline | SidebarTab::Packages),
+                |d| {
+                    d.child(
+                        self.controls(window, cx)
+                            .when(tab == SidebarTab::Outline, |d| d.h(px(26.))),
+                    )
+                },
             );
         self.append_rows(content, window, cx)
     }
@@ -900,7 +979,7 @@ impl Sidebar {
         if let Some(key) = status {
             content = content.child(
                 div()
-                    .mx(px(4.))
+                    .mx(px(PANE_PADDING_X))
                     .text_size(px(12.))
                     .text_color(rgb(ui.text_muted))
                     .child(self.text(key)),
@@ -925,7 +1004,7 @@ impl Sidebar {
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .size_full()
+                .mx(px(ROW_INSET))
                 .child(
                     uniform_list(
                         ("sidebar-list", tab as usize),
@@ -952,7 +1031,7 @@ impl Render for Sidebar {
         let placement = self.model.placement();
         // The shell keeps the island mounted until its exit finishes.
         let content = self.panel(window, cx);
-        let content = div()
+        div()
             .id("sidebar-island")
             .debug_selector(|| "sidebar-island".into())
             .size_full()
@@ -960,15 +1039,7 @@ impl Render for Sidebar {
             .when(!placement.pinned, |d| {
                 d.rounded(px(ISLAND_RADIUS)).shadow_md()
             })
-            .child((self.island_frame)(self.mode, content));
-        div()
-            .flex_shrink_0()
-            .min_h_0()
-            .h_full()
-            .w_full()
-            .py(px(3.))
-            .child(content)
-            .into_any_element()
+            .child((self.island_frame)(self.mode, content))
     }
 }
 

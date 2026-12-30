@@ -39,6 +39,30 @@ pub(super) enum OutputCodec {
 const QUEUE_CAPACITY: usize = 128;
 const RETRY: Duration = Duration::from_millis(10);
 
+// Only static, local diagnostics reach the UI. Never format an I/O error
+// or a child-supplied message, even during the initial RPC handshake.
+#[derive(Debug)]
+struct TurnError(&'static str);
+
+type TurnResult<T> = Result<T, TurnError>;
+
+impl From<io::ErrorKind> for TurnError {
+    fn from(kind: io::ErrorKind) -> Self {
+        Self(match kind {
+            io::ErrorKind::TimedOut => "助手通信超时。",
+            io::ErrorKind::BrokenPipe => "助手通信已中断。",
+            io::ErrorKind::InvalidData => "助手协议数据无效。",
+            _ => "助手通信失败。",
+        })
+    }
+}
+
+impl From<io::Error> for TurnError {
+    fn from(error: io::Error) -> Self {
+        error.kind().into()
+    }
+}
+
 /// The single producer stops draining OS pipes when the UI falls behind.
 /// No sender clone may keep a turn alive after its owner goes away.
 struct EventSink {
@@ -72,8 +96,8 @@ impl EventSink {
         }
     }
 
-    fn finish(&self, result: io::Result<ChatEvent>) {
-        let terminal = result.unwrap_or_else(|e| ChatEvent::Failed(e.to_string()));
+    fn finish(&self, result: TurnResult<ChatEvent>) {
+        let terminal = result.unwrap_or_else(|e| ChatEvent::Failed(e.0.into()));
         if self.send(terminal).is_ok() || !self.cancel.load(Ordering::SeqCst) {
             return;
         }
@@ -98,12 +122,19 @@ pub(super) fn effort(level: ThinkingEffort) -> &'static str {
     }
 }
 
-pub(super) fn model(cmd: &mut Command, profile: &HarnessProfile, request: &ChatTurnRequest) {
-    let name = if request.model.is_empty() {
+pub(super) fn selected_model<'a>(
+    profile: &'a HarnessProfile,
+    request: &'a ChatTurnRequest,
+) -> &'a str {
+    if request.model.is_empty() {
         &profile.default_model
     } else {
         &request.model
-    };
+    }
+}
+
+pub(super) fn model(cmd: &mut Command, profile: &HarnessProfile, request: &ChatTurnRequest) {
+    let name = selected_model(profile, request);
     if !name.is_empty() {
         cmd.arg("--model").arg(name);
     }
@@ -126,12 +157,12 @@ pub(super) fn prompt(request: &ChatTurnRequest) -> String {
     text
 }
 
-pub(super) fn start(
+pub(super) fn start<G: Send + 'static>(
     adapter: &dyn HarnessAdapter,
     profile: &HarnessProfile,
     request: ChatTurnRequest,
     codec: OutputCodec,
-    configure: fn(&mut Command, &HarnessProfile, &ChatTurnRequest),
+    configure: impl FnOnce(&mut Command, &HarnessProfile, &ChatTurnRequest) -> Result<G, String>,
 ) -> Result<RunningTurn, String> {
     if !profile.enabled {
         return Err("助手已禁用，未启动程序。".into());
@@ -143,12 +174,8 @@ pub(super) fn start(
     {
         return Err("此助手不支持所选协议。".into());
     }
-    let path = profile
-        .executable_path
-        .clone()
-        .or_else(|| adapter.detect().map(|d| d.executable_path))
-        .filter(|p| probe::executable(p))
-        .ok_or("找不到可执行文件，或没有执行权限。")?;
+    let path =
+        probe::resolve_executable(adapter, profile).ok_or("找不到可执行文件，或没有执行权限。")?;
     let cwd = profile
         .working_dir
         .as_ref()
@@ -157,22 +184,25 @@ pub(super) fn start(
         return Err("工作目录不存在或不是目录。".into());
     }
     let cwd = std::path::absolute(cwd).map_err(|_| "无法解析工作目录。")?;
-    let mut cmd = Command::new(std::path::absolute(path).map_err(|_| "无法解析程序路径。")?);
-    configure(&mut cmd, profile, &request);
+    let mut cmd = Command::new(path);
+    // An adapter may own resources (e.g. a temporary configuration) until
+    // its entire process tree has exited. Launch errors also drop this guard.
+    let resources = configure(&mut cmd, profile, &request)?;
     cmd.current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     let process = process::spawn(&mut cmd, Instant::now() + Duration::from_secs(15))
-        .map_err(|e| format!("无法启动助手（{e}）。"))?;
+        .map_err(|_| "无法启动助手。")?;
     let (sink, turn) = EventSink::channel();
     thread::Builder::new()
         .name("harness-turn".into())
         .spawn(move || {
             let result = run(process, codec, request, &cwd, &sink);
+            drop(resources);
             sink.finish(result);
         })
-        .map_err(|e| format!("无法启动助手工作线程（{e}）。"))?;
+        .map_err(|_| "无法启动助手工作线程。")?;
     Ok(turn)
 }
 
@@ -182,7 +212,7 @@ fn run(
     request: ChatTurnRequest,
     cwd: &Path,
     sink: &EventSink,
-) -> io::Result<ChatEvent> {
+) -> TurnResult<ChatEvent> {
     let mut input = process
         .child
         .stdin
@@ -208,9 +238,7 @@ fn run(
                 io::Result::Ok(())
             })?;
         let result = pump(process, rpc, &mut output);
-        let written = writer
-            .join()
-            .map_err(|_| io::Error::other("助手输入线程异常。"))?;
+        let written = writer.join().map_err(|_| TurnError("助手输入线程异常。"))?;
         if matches!(result, Ok(ChatEvent::Completed { .. })) {
             written?;
         }
@@ -222,19 +250,13 @@ fn pump(
     mut process: Process,
     mut rpc: Option<rpc::Session>,
     output: &mut events::Stream<'_>,
-) -> io::Result<ChatEvent> {
+) -> TurnResult<ChatEvent> {
     let mut out = process
         .child
         .stdout
         .take()
         .ok_or(io::ErrorKind::BrokenPipe)?;
-    let mut err = process
-        .child
-        .stderr
-        .take()
-        .ok_or(io::ErrorKind::BrokenPipe)?;
     let mut buf = [0; 8192];
-    let mut errors = Vec::new();
     let mut status = None;
     let mut running = Some(process);
     loop {
@@ -247,8 +269,6 @@ fn pump(
                 running.take();
             }
         }
-        let n = platform::read_ready(&mut err, &mut buf)?;
-        errors.extend_from_slice(&buf[..n.min(buf.len() - errors.len())]);
         let m = platform::read_ready(&mut out, &mut buf)?;
         if m > 0 && status.is_none_or(|exit| exit.success()) {
             output.push(&buf[..m], &mut rpc)?;
@@ -256,20 +276,20 @@ fn pump(
                 return output.finish();
             }
         }
-        if m == 0 {
-            output.flush_text()?;
-        }
-        if m + n > 0 {
+        if m > 0 {
             continue;
         }
+        output.flush_text()?;
         if let Some(exit) = status {
             if !exit.success() {
-                let message = probe::first_line(&errors).unwrap_or_else(|| "未提供错误详情".into());
-                return Ok(ChatEvent::Failed(format!("助手退出（{exit}） · {message}")));
+                return Ok(ChatEvent::Failed(match exit.code() {
+                    Some(code) => format!("助手异常退出（退出码 {code}）。"),
+                    None => "助手进程异常终止。".into(),
+                }));
             }
             output.flush(&mut rpc)?;
             if rpc.is_some_and(|s| !s.done) {
-                return Err(io::Error::other("助手已退出，协议响应不完整。"));
+                return Err(TurnError("助手已退出，协议响应不完整。"));
             }
             return output.finish();
         }
@@ -325,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_deltas_merge_without_crossing_tool_events() -> io::Result<()> {
+    fn adjacent_deltas_merge_without_crossing_tool_events() -> TurnResult<()> {
         let (sink, turn) = EventSink::channel();
         let mut output = events::Stream::new(&sink, OutputCodec::CustomStreamJson, None);
         output.push(
@@ -344,6 +364,8 @@ mod tests {
             [
                 ChatEvent::TextDelta("ab".into()),
                 ChatEvent::ToolActivity {
+                    call_id: None,
+                    done: false,
                     name: "lookup".into(),
                     detail: String::new()
                 },
@@ -355,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_utf8_carries_only_the_unfinished_codepoint_and_rejects_incomplete_eof() -> io::Result<()>
+    fn raw_utf8_carries_only_the_unfinished_codepoint_and_rejects_incomplete_eof() -> TurnResult<()>
     {
         let (sink, turn) = EventSink::channel();
         let mut output = events::Stream::new(&sink, OutputCodec::RawText, None);

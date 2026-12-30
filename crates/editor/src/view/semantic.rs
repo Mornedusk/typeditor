@@ -23,6 +23,92 @@ use typst::{
 };
 use typst_syntax::{LinkedNode, RootedPath, Side, Source, Span, ast};
 
+/// Last successful spellings are worker-owned, with no document lease.
+/// Repeated, context-dependent labels (e.g. identical footnote bodies)
+/// are ambiguous and only reusable through an existing shifted atom.
+#[derive(Default)]
+pub(super) struct SemanticLabelTable {
+    version: Option<(BuildId, u64)>,
+    labels: FxHashMap<String, ((BuildId, u64), Option<AtomVisual>)>,
+}
+
+impl SemanticLabelTable {
+    pub fn update(&mut self, source: &str, snapshot: &PreviewSnapshot, atoms: &[ConcealmentAtom]) {
+        let version = (snapshot.id, snapshot.sequence);
+        if self.version.is_some_and(|v| v > version) {
+            return;
+        }
+        self.version = Some(version);
+        for atom in atoms {
+            let Some(spelling) = source.get(atom.source.clone()).filter(|s| s.len() <= 4096) else {
+                continue;
+            };
+            if self.labels.len() >= 4096 && !self.labels.contains_key(spelling) {
+                self.labels.retain(|_, (v, _)| *v == version);
+                if self.labels.len() >= 4096 {
+                    continue;
+                }
+            }
+            let entry = self
+                .labels
+                .entry(spelling.to_owned())
+                .or_insert_with(|| (version, Some(atom.visual.clone())));
+            if entry.0 < version {
+                *entry = (version, Some(atom.visual.clone()));
+            } else if let Some(old) = &entry.1 {
+                let same = match (old, &atom.visual) {
+                    (
+                        AtomVisual::RefOrCitation { label: a, .. },
+                        AtomVisual::RefOrCitation { label: b, .. },
+                    )
+                    | (
+                        AtomVisual::Footnote { label: a, .. },
+                        AtomVisual::Footnote { label: b, .. },
+                    ) => a == b,
+                    _ => false,
+                };
+                if !same {
+                    entry.1 = None;
+                }
+            }
+        }
+    }
+
+    pub fn restore(&self, source: &str, ranges: &[Range<usize>], atoms: &mut Vec<ConcealmentAtom>) {
+        if self.labels.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < ranges.len() {
+            let mut end = i + 1;
+            while end < ranges.len()
+                && ranges[end].end.saturating_sub(ranges[i].start) <= 4096
+                && source
+                    .get(ranges[end - 1].end..ranges[end].start)
+                    .is_some_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
+            {
+                end += 1;
+            }
+            let start = ranges[i].start;
+            let hit = (i..end).rev().find_map(|j| {
+                let range = start..ranges[j].end;
+                let visual = self.labels.get(source.get(range.clone())?)?.1.as_ref()?;
+                Some((j, ConcealmentAtom::new(source, range, visual.clone())?))
+            });
+            if let Some((j, atom)) = hit {
+                if !atoms
+                    .iter()
+                    .any(|a| a.source.start < atom.source.end && atom.source.start < a.source.end)
+                {
+                    atoms.push(atom);
+                }
+                i = j;
+            }
+            i += 1;
+        }
+    }
+}
+
 pub(super) fn resolve(
     source: &Source,
     ranges: &[Range<usize>],
@@ -92,7 +178,7 @@ pub(super) fn resolve(
     }
     order
         .into_iter()
-        .filter_map(|loc| selected.remove(&loc)?.finish(strings))
+        .filter_map(|loc| selected.remove(&loc)?.finish(strings, source.text()))
         .collect()
 }
 
@@ -330,7 +416,7 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn finish(self, strings: &dyn Translator) -> Option<ConcealmentAtom> {
+    fn finish(self, strings: &dyn Translator, source: &str) -> Option<ConcealmentAtom> {
         let label = self.text.trim();
         if self.invalid || !self.ended || label.is_empty() || label.contains(['\n', '\r']) {
             return None;
@@ -357,10 +443,7 @@ impl Candidate {
             }
             _ => return None,
         };
-        Some(ConcealmentAtom {
-            source: self.range,
-            visual,
-        })
+        ConcealmentAtom::new(source, self.range, visual)
     }
 }
 

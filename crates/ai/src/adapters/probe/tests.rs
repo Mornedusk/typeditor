@@ -134,7 +134,7 @@ fn version_is_one_printable_bounded_unicode_line() {
 fn excessive_output_is_drained_but_not_retained() -> io::Result<()> {
     use io::Write;
     let (reader, mut writer) = io::pipe()?;
-    let mut capture = Capture::new(Some(reader))?;
+    let mut capture = Capture::new(Some(reader), CAPTURE_LIMIT)?;
     let mut buf = [0; 256];
     for n in 0..64 {
         writer.write_all(&[n; 256])?;

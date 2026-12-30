@@ -153,7 +153,7 @@ fn frame_metrics() {
             m.breadcrumb_height,
             m.drawer_height
         ),
-        (40., 32., 40., 41., 24., 18., 24., 200.)
+        (40., 32., 40., 40., 24., 18., 24., 200.)
     );
 }
 #[test]

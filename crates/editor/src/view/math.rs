@@ -82,8 +82,8 @@ impl Compiler {
             };
             let env = self.verification.freeze(provider, build, source)?;
             let identity = env.identity(source.id());
-            let key = cache::key(identity, &text, formula, size_q, fg, display);
-            if let Some(list) = self.cache.get(key, scale, &env) {
+            let key = cache::key(identity, &text, formula, size_q, fg, display, scale);
+            if let Some(list) = self.cache.get(key, &env) {
                 return Some(list);
             }
 
@@ -122,7 +122,7 @@ impl Compiler {
             if identity != latest.identity(source.id()) || !reads.valid(&latest) {
                 return None;
             }
-            return self.cache.insert(key, scale, reads, list);
+            return self.cache.insert(key, reads, list);
         }
         None
     }

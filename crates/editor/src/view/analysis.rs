@@ -4,6 +4,76 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use typst_syntax::{LinkedNode, ast};
 
+/// Only the mounted projection owns live image leases. Copying its small
+/// immutable worker snapshot does not duplicate paths or image buffers.
+#[derive(Default)]
+pub(super) struct AtomStore(Vec<ConcealmentAtom>);
+
+impl AtomStore {
+    pub fn iter(&self) -> std::slice::Iter<'_, ConcealmentAtom> {
+        self.0.iter()
+    }
+
+    fn edit(&mut self, edit: Range<usize>, inserted: usize, cx: &mut App) {
+        let first = self.0.partition_point(|a| a.source.end <= edit.start);
+        let end = first + self.0[first..].partition_point(|a| a.source.start < edit.end);
+        if first < end {
+            retire_images(
+                &self.0[first..end],
+                self.0[..first].iter().chain(&self.0[end..]),
+                None,
+                cx,
+            );
+            self.0.drain(first..end);
+        }
+        if inserted != edit.len() {
+            for a in &mut self.0[first..] {
+                a.source =
+                    a.source.start - edit.len() + inserted..a.source.end - edit.len() + inserted;
+            }
+        }
+    }
+}
+
+/// Merge only after verification, before publication. A broken parser
+/// window can lose all later candidates to one unclosed delimiter.
+fn merge_verified(
+    atoms: &mut Vec<ConcealmentAtom>,
+    previous: Vec<ConcealmentAtom>,
+    source: &Source,
+    window: Range<usize>,
+    candidates: &Candidates,
+) {
+    atoms.sort_unstable_by_key(|a| a.source.start);
+    let broken = source.root().diagnosis().errors;
+    let mut retained = previous
+        .into_iter()
+        .filter(|a| {
+            let r = &a.source;
+            if r.end <= window.start || r.start >= window.end {
+                return false;
+            }
+            let i = atoms.partition_point(|new| new.source.end <= r.start);
+            if atoms.get(i).is_some_and(|new| new.source.start < r.end) {
+                return false;
+            }
+            if !broken
+                && !match a.visual {
+                    AtomVisual::Math(_) => candidates.math.iter().any(|(range, _)| range == r),
+                    _ => candidates.refs.iter().any(|range| range.start == r.start),
+                }
+            {
+                return false;
+            }
+            source
+                .text()
+                .get(r.clone())
+                .is_some_and(|text| ConcealmentAtom::hash(text) == a.content_hash)
+        })
+        .collect::<Vec<_>>();
+    atoms.append(&mut retained);
+}
+
 #[derive(Default)]
 pub(super) struct State {
     provider: Option<Arc<dyn WorldProvider>>,
@@ -16,7 +86,8 @@ pub(super) struct State {
     active: Option<Arc<AtomicBool>>,
     compiler: Option<math::Compiler>,
     pub uploads: vector::Uploads,
-    pub atoms: Vec<ConcealmentAtom>,
+    pub atoms: AtomStore,
+    labels: Arc<parking_lot::Mutex<semantic::SemanticLabelTable>>,
     pub hints: Vec<inlay::Hint>,
     pub images: Vec<(Range<usize>, String)>,
 }
@@ -31,25 +102,58 @@ impl State {
         }
     }
     pub fn retire(&mut self, w: &mut Window, cx: &mut App) {
-        drop_images(&self.atoms, Some(w), cx);
+        retire_images(&self.atoms.0, [], Some(w), cx);
     }
-    pub fn reset(&mut self, cx: &mut Context<EditorView>) {
+    pub fn refresh(&mut self) {
         self.cancel();
         self.ready = None;
+        self.parsed = None;
+    }
+    pub fn edit(&mut self, range: Range<usize>, inserted: usize, cx: &mut App) {
+        self.refresh();
+        self.hints.clear();
+        self.images.clear();
+        self.atoms.edit(range, inserted, cx);
+    }
+    pub fn reset(&mut self, cx: &mut Context<EditorView>) {
+        self.refresh();
+        let labels = std::mem::take(&mut self.labels);
+        cx.background_spawn(async move { drop(labels) }).detach();
         self.invalidate_hints();
         self.images.clear();
-        drop_images(&self.atoms, None, cx);
+        retire_images(&self.atoms.0, [], None, cx);
         self.uploads.clear();
-        self.atoms.clear();
+        self.atoms.0.clear();
     }
 }
-fn drop_images(atoms: &[ConcealmentAtom], mut w: Option<&mut Window>, cx: &mut App) {
-    for atom in atoms {
+/// Multiple formulas can reference one cached display list. Release a GPU
+/// image exactly once, and only when the final visible lease disappears.
+fn retire_images<'a>(
+    removed: &[ConcealmentAtom],
+    retained: impl IntoIterator<Item = &'a ConcealmentAtom>,
+    mut window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let mut images = rustc_hash::FxHashMap::default();
+    for atom in removed {
         if let AtomVisual::Math(list) = &atom.visual {
-            for data in list.images() {
-                cx.drop_image(data.clone(), w.as_deref_mut());
+            for image in list.images() {
+                images.insert(image.id, image);
             }
         }
+    }
+    if images.is_empty() {
+        return;
+    }
+    for atom in retained {
+        if let AtomVisual::Math(list) = &atom.visual {
+            for image in list.images() {
+                images.remove(&image.id);
+            }
+        }
+    }
+    for image in images.into_values() {
+        cx.drop_image(image.clone(), window.as_deref_mut());
     }
 }
 
@@ -182,9 +286,14 @@ impl EditorView {
         if same(&self.analysis.snapshot, &snapshot) {
             return;
         }
+        if let (Some(old), Some(new)) = (&self.analysis.snapshot, &snapshot)
+            && (new.id, new.sequence) <= (old.id, old.sequence)
+        {
+            return;
+        }
         let old = std::mem::replace(&mut self.analysis.snapshot, snapshot);
         cx.background_spawn(async move { drop(old) }).detach();
-        self.analysis.reset(cx);
+        self.analysis.refresh();
         self.ide.leave();
         cx.notify();
     }
@@ -223,6 +332,7 @@ impl EditorView {
         };
         let range = start..end;
         let request = (self.rev, range.clone(), self.selection.head_utf8);
+        self.chrome.set_projection(&self.projection, src);
         let mini = self.chrome.request(
             first..last + 1,
             src.lines_len(),
@@ -254,10 +364,18 @@ impl EditorView {
         let id = self.id;
         let text = self.snapshot();
         let dirty = std::mem::take(&mut self.dirty);
+        let changed = self.clusters.pending.clone();
         let hint_config = self.hint_config;
         let config = self.analysis.config;
         let work = cx.background_spawn(async move {
             let (a, f) = parser.analyze(id, text.clone(), q, dirty);
+            let clusters = changed.and_then(|range| {
+                let source = parser.source()?;
+                Some(projection::ClusterIndex::scan(
+                    source.text().get(range.clone())?,
+                    range.start,
+                ))
+            });
             let mut hints = vec![];
             if hint_config.enabled {
                 for r in &a.request.visible {
@@ -284,10 +402,10 @@ impl EditorView {
                 }
                 jobs
             });
-            (parser, a, f, visual, mini, hints)
+            (parser, a, f, visual, mini, hints, clusters)
         });
         cx.spawn(async move |view, cx| {
-            let (parser, result, folds, visual, mini, hints) = work.await;
+            let (parser, result, folds, visual, mini, hints, clusters) = work.await;
             let _ = view.update(cx, move |this, cx| {
                 if this.document_epoch != epoch {
                     cx.background_spawn(async move { drop(parser) }).detach();
@@ -298,6 +416,9 @@ impl EditorView {
                     this.chrome.map.invalidate(lines, cx);
                 }
                 if this.rev == result.request.rev {
+                    if let Some(clusters) = clusters {
+                        this.clusters.install(clusters);
+                    }
                     if let Some(mini) = mini {
                         this.chrome.map.install(mini, cx);
                     }
@@ -335,10 +456,8 @@ impl EditorView {
         if state.active.is_some() || state.ready.as_ref() == Some(&key) {
             return;
         }
-        if jobs.refs.is_empty() && jobs.math.is_empty() {
+        if jobs.refs.is_empty() && jobs.math.is_empty() && state.atoms.0.is_empty() {
             state.ready = Some(key);
-            drop_images(&state.atoms, None, cx);
-            state.atoms.clear();
             state.images = jobs.images;
             return;
         }
@@ -348,6 +467,8 @@ impl EditorView {
         let Some(source) = parser.source() else {
             return;
         };
+        let previous = state.atoms.0.clone();
+        let labels = state.labels.clone();
         let viewport = state.viewport.clone();
         let config = state.config;
         let strings = self.strings.clone();
@@ -380,6 +501,11 @@ impl EditorView {
                     strings.as_ref(),
                 );
             }
+            if let Some(snap) = snapshot.as_deref()
+                && !atoms.is_empty()
+            {
+                labels.lock().update(source.text(), snap, &atoms);
+            }
             jobs.math.sort_by_key(|(r, _)| {
                 r.start.saturating_sub(viewport.end) + viewport.start.saturating_sub(r.end)
             });
@@ -400,12 +526,15 @@ impl EditorView {
                         fg,
                         scale,
                     },
-                ) {
-                    atoms.push(ConcealmentAtom {
-                        source: r,
-                        visual: AtomVisual::Math(list),
-                    });
+                ) && let Some(atom) =
+                    ConcealmentAtom::new(source.text(), r, AtomVisual::Math(list))
+                {
+                    atoms.push(atom);
                 }
+            }
+            merge_verified(&mut atoms, previous, &source, range, &jobs);
+            if snapshot.is_none() && !jobs.refs.is_empty() {
+                labels.lock().restore(source.text(), &jobs.refs, &mut atoms);
             }
             atoms.sort_unstable_by_key(|a| a.source.start);
             (compiler, atoms, jobs.images, stop)
@@ -425,24 +554,8 @@ impl EditorView {
                         && this.scale.to_bits() == key.1
                     {
                         state.ready = Some(key);
-                        // Scrolling one row normally reuses almost all images.
-                        // Retire only those no longer owned by the new viewport.
-                        let keep: rustc_hash::FxHashSet<_> = atoms
-                            .iter()
-                            .filter_map(|a| match &a.visual {
-                                AtomVisual::Math(m) => Some(m.images().map(|image| image.id)),
-                                _ => None,
-                            })
-                            .flatten()
-                            .collect();
-                        for a in &state.atoms {
-                            if let AtomVisual::Math(m) = &a.visual {
-                                for image in m.images().filter(|i| !keep.contains(&i.id)) {
-                                    cx.drop_image(image.clone(), None);
-                                }
-                            }
-                        }
-                        state.atoms = atoms;
+                        retire_images(&state.atoms.0, &atoms, None, cx);
+                        state.atoms = AtomStore(atoms);
                         state.images = images;
                     }
                 } else {

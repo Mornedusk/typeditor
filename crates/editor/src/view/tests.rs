@@ -284,7 +284,7 @@ fn seeded_source_tracks_edits_before_first_paint_and_at_document_edges() {
     }
 }
 
-fn mounted(
+pub(super) fn mounted(
     text: &str,
 ) -> (
     gpui::TestAppContext,
@@ -600,4 +600,29 @@ fn selection_pill_tracks_active_visible_row_and_preserves_utf8_lines() {
     });
     visual.run_until_parked();
     app.read(|cx| assert!(editor.read(cx).selection_pill_anchor().is_none()));
+}
+
+#[test]
+fn source_link_selects_utf8_range_and_reveals_the_first_line() {
+    let prefix = "line\n".repeat(100);
+    let tail = format!("\u{7532}\u{4e59}\n{}", "end\n".repeat(200));
+    let start = prefix.len();
+    let (app, mut visual, editor) = mounted(&format!("{prefix}{tail}"));
+    visual.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            v.select_range(start + 1..start + 4, window, cx);
+            assert_eq!(v.selected_range(), start..start + 3);
+            v.select_range(start..usize::MAX, window, cx);
+            assert_eq!(v.selected_range(), start..start + tail.len());
+            assert_eq!(v.selection().head_utf8, start);
+            assert_eq!(v.pulse.map(|p| p.0), Some(start));
+            assert!(v.follow.is_none());
+        })
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        let view = editor.read(cx);
+        let first = view.projection.bounds(start).expect("first line revealed");
+        assert!(view.projection.viewport.contains(&first.origin));
+    });
 }

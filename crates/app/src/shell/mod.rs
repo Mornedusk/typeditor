@@ -155,7 +155,7 @@ fn run_desktop(path: Option<launch::Open>, ready: impl FnOnce(WindowReplay) + 's
         });
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TabId {
     Text(FileId),
     Media(u64),
@@ -166,6 +166,7 @@ struct Tab {
     path: PathBuf,
     view: Editor,
     disk: Rope,
+    auto_save: closing::AutoSave,
     saved: FileRev,
     conflict: bool,
     _subscriptions: Vec<Subscription>,
@@ -202,6 +203,7 @@ struct LayoutState {
     preset: LayoutPreset,
     fraction: f32,
     temporary: bool,
+    tab_strip: tabs::TabStrip,
     grid: pane_grid::PaneGrid,
     scale_factor: f32,
 }
@@ -234,6 +236,8 @@ struct AssistantState {
     copied: bool,
     _draft_events: Subscription,
     references: Vec<assistant::Reference>,
+    completion: Option<assistant::Completion>,
+    auto_reference: Option<motion::SelectionKey>,
     draft: Entity<gpui_component::input::TextareaState>,
 }
 
@@ -314,6 +318,7 @@ impl LayoutState {
             preset: LayoutPreset::Split,
             fraction: METRICS.editor_fraction,
             temporary: false,
+            tab_strip: Default::default(),
             grid: Default::default(),
             scale_factor: w.scale_factor(),
         }
@@ -386,6 +391,7 @@ impl Workbench {
             cx.observe_window_activation(w, |s, w, cx| {
                 if !w.is_window_active() {
                     s.finish_resize(w, cx);
+                    s.flush_dirty_tabs(w, cx);
                 }
             }),
             cx.observe_window_visibility(w, |s, visibility, w, cx| {
@@ -407,7 +413,7 @@ impl Workbench {
                     SidebarEvent::Intent(intent) => s.intent(intent.clone(), w, cx),
                     SidebarEvent::FocusEditor => s.focus_editor(w, cx),
                     SidebarEvent::LayoutChanged => cx.notify(),
-                    SidebarEvent::Scope(scope) => s.change_scope(*scope, cx),
+                    SidebarEvent::ScopeMenu(at, scope) => s.scope_menu(*at, *scope, w, cx),
                     SidebarEvent::CreateMenu(position) => s.create_menu(*position, w, cx),
                     SidebarEvent::Locate => s.locate_current(w, cx),
                     SidebarEvent::Expand(path) => s.expand(path.clone(), None, w, cx),
@@ -456,10 +462,12 @@ impl Workbench {
         *self.theme.ui()
     }
     fn active(&self) -> Option<&Tab> {
-        self.session
-            .tabs
-            .iter()
-            .find(|t| Some(TabId::Text(t.id)) == self.session.active)
+        let active = self.session.active?;
+        let TabId::Text(id) = active else { return None };
+        if let Some(i) = self.layout.tab_strip.index(active) {
+            return self.session.tabs.get(i);
+        }
+        self.session.tabs.iter().find(|t| t.id == id)
     }
     fn editor(&self) -> Option<Editor> {
         self.active().map(|t| t.view.clone())

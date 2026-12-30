@@ -38,7 +38,23 @@ pub struct HarnessCapabilities {
     pub supports_fast_mode: bool,
     /// Whether the adapter can pass the selected model to the harness.
     pub supports_model_selection: bool,
-    pub default_models: Vec<String>,
+}
+
+/// A model and its capabilities reported by the local harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub display_name: String,
+    pub supported_efforts: Vec<ThinkingEffort>,
+    pub default_effort: Option<ThinkingEffort>,
+    pub supports_fast_mode: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredCatalog {
+    pub models: Vec<DiscoveredModel>,
+    pub default_model: Option<String>,
+    pub note: Option<String>,
 }
 
 /// Multiple named profiles can share the same adapter implementation.
@@ -105,9 +121,12 @@ pub enum ChatEvent {
     /// Only the public progress summary exposed by the harness.
     ThinkingDelta(String),
     TextDelta(String),
+    /// Within a turn, updates with the same call ID describe one tool invocation.
     ToolActivity {
+        call_id: Option<String>,
         name: String,
         detail: String,
+        done: bool,
     },
     /// Proposed changes require review. Byte ranges are half-open UTF-8 offsets.
     ProposedEdit {
@@ -150,6 +169,12 @@ pub trait HarnessAdapter: Send + Sync {
     fn default_profile(&self) -> HarnessProfile;
     fn detect(&self) -> Option<DetectedInstallation>;
     fn probe(&self, profile: &HarnessProfile) -> ProbeReport;
+    /// Discover real available models and per-model capabilities from the
+    /// locally installed harness CLI or configuration files. Run on a worker.
+    fn discover_catalog(&self, _profile: &HarnessProfile) -> DiscoveredCatalog {
+        DiscoveredCatalog::default()
+    }
+
     /// Launch on a worker. Report launch errors here and stream subsequent events.
     fn start_turn(
         &self,
@@ -167,6 +192,37 @@ mod contracts {
         fn assert_shared<T: ?Sized + Send + Sync>() {}
         assert_shared::<dyn HarnessAdapter>();
         assert_shared::<HarnessRegistry>();
+    }
+
+    #[test]
+    fn discovered_catalog_round_trips_model_capabilities() -> serde_json::Result<()> {
+        let catalog = DiscoveredCatalog {
+            models: vec![DiscoveredModel {
+                id: "local".into(),
+                display_name: "本地模型".into(),
+                supported_efforts: vec![ThinkingEffort::Low, ThinkingEffort::High],
+                default_effort: Some(ThinkingEffort::High),
+                supports_fast_mode: true,
+            }],
+            default_model: Some("local".into()),
+            note: Some("来自本地配置".into()),
+        };
+        let encoded = serde_json::to_vec(&catalog)?;
+        assert_eq!(
+            serde_json::from_slice::<DiscoveredCatalog>(&encoded)?,
+            catalog
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn default_discovery_returns_no_invented_models() {
+        let adapter: &dyn HarnessAdapter = &adapters::CustomHarness;
+        let profile = adapter.default_profile();
+        assert_eq!(
+            adapter.discover_catalog(&profile),
+            DiscoveredCatalog::default()
+        );
     }
 
     #[test]

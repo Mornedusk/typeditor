@@ -172,11 +172,11 @@ fn invalid_dynamic_or_over_budget_inputs_keep_source_then_recover() {
 }
 
 #[test]
-fn cache_reuses_shifted_formula_and_quantized_size_across_vector_dpi() {
+fn cache_reuses_shifted_formula_and_quantized_size_at_matching_dpi() {
     let mut compiler = Compiler::default();
     let first = standalone(&mut compiler, "$x$", "$x$").expect("first");
     let source = Source::detached("中文 $x$");
-    let mut render = |size, color| {
+    let mut render = |size, color, scale| {
         compiler
             .compile(crate::view::math::FormulaRequest {
                 source: &source,
@@ -186,13 +186,14 @@ fn cache_reuses_shifted_formula_and_quantized_size_across_vector_dpi() {
                 build: BuildId::new(0, 3),
                 size,
                 fg: color,
-                scale: 2.0,
+                scale,
             })
             .expect("compiled")
     };
-    assert!(Arc::ptr_eq(&first, &render(16.001, 0xd8dee9)));
-    assert!(!Arc::ptr_eq(&first, &render(16.0, 0x123456)));
-    assert!(!Arc::ptr_eq(&first, &render(17.0, 0xd8dee9)));
+    assert!(Arc::ptr_eq(&first, &render(16.001, 0xd8dee9, 1.)));
+    assert!(!Arc::ptr_eq(&first, &render(16., 0xd8dee9, 2.)));
+    assert!(!Arc::ptr_eq(&first, &render(16.0, 0x123456, 1.)));
+    assert!(!Arc::ptr_eq(&first, &render(17.0, 0xd8dee9, 1.)));
 }
 
 // Real, unsaved VFS overlays in a private virtual folder. No test files

@@ -122,8 +122,7 @@ impl Sidebar {
         let focused = selected && self.focus.contains_focused(window, cx);
         let current = tab == SidebarTab::Outline && self.model.highlighted() == Some(id);
         let tree = matches!(tab, SidebarTab::Files | SidebarTab::Outline);
-        let inset = inset_padding(window.scale_factor());
-        let pad = ROW_INSET + inset;
+        let pad = inset_padding(window.scale_factor());
         let indent = (row.depth as f32 * 18.).min((self.model.placement().width - 160.).max(0.));
         let mut line = div()
             .id(("sidebar-row", id.0))
@@ -134,11 +133,7 @@ impl Sidebar {
             .h(px(Self::height(tab)))
             .when(!tree, |d| d.gap(px(4.)))
             .pl(px(indent + pad))
-            .pr(px(if tab == SidebarTab::Outline {
-                inset
-            } else {
-                pad
-            }))
+            .pr(px(pad))
             .rounded(px(ROW_RADIUS))
             .border_1()
             .border_color(transparent_black())
@@ -167,7 +162,7 @@ impl Sidebar {
                     (x < indent).then(|| {
                         div()
                             .absolute()
-                            .left(px(x + pad + 12.))
+                            .left(px(x + pad + 8.))
                             .top(px(-1.))
                             .w(px(1.))
                             .h(px(if continues { 24. } else { 12. }))
@@ -197,7 +192,8 @@ impl Sidebar {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(24.))
+                    .size(px(16.))
+                    .mr(px(4.))
                     .flex_shrink_0()
                     .text_color(rgb(ui.text_muted))
                     .child(icon(if open {
@@ -216,7 +212,7 @@ impl Sidebar {
                     })),
             );
         } else {
-            line = line.child(div().w(px(24.)).flex_shrink_0());
+            line = line.child(div().w(px(20.)).flex_shrink_0());
         }
 
         line
@@ -294,19 +290,30 @@ impl Sidebar {
         }
 
         let path = path.to_owned();
-        line.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                cx.emit(SidebarEvent::FileMenu {
-                    position: event.position,
-                    id,
-                    kind,
-                    path: path.clone(),
-                })
-            }),
-        )
-        .into_any_element()
+        let drag = DraggedWorkspacePath {
+            path: path.clone(),
+            is_dir: kind == FileKind::Folder,
+            label: row.title.to_string(),
+        };
+        let mode = self.mode;
+        let source = drag.label.clone();
+        line.debug_selector(move || format!("tree-file-{source}"))
+            .on_drag(drag, move |drag, _, _, cx| {
+                cx.new(|_| DragPill(drag.label.clone(), mode))
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(SidebarEvent::FileMenu {
+                        position: event.position,
+                        id,
+                        kind,
+                        path: path.clone(),
+                    })
+                }),
+            )
+            .into_any_element()
     }
 
     fn render_outline_row(

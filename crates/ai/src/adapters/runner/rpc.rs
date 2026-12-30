@@ -1,6 +1,6 @@
 //! Optional stdio transports for user-configured servers. Only negotiate,
 //! open one session and send the prompt. Never execute or approve tools.
-use super::{ChatTurnRequest, OutputCodec, Path, SyncSender, io, prompt};
+use super::{ChatTurnRequest, OutputCodec, Path, SyncSender, TurnError, TurnResult, io, prompt};
 use serde_json::{Value, json};
 
 pub(super) struct Session {
@@ -14,7 +14,7 @@ pub(super) struct Session {
     pub(super) done: bool,
 }
 
-fn send(feed: &SyncSender<String>, frame: Value) -> io::Result<()> {
+fn send(feed: &SyncSender<String>, frame: Value) -> TurnResult<()> {
     feed.try_send(format!("{frame}\n"))
         .map_err(|_| io::ErrorKind::BrokenPipe.into())
 }
@@ -25,7 +25,7 @@ impl Session {
         request: &ChatTurnRequest,
         cwd: &Path,
         feed: SyncSender<String>,
-    ) -> io::Result<Option<Self>> {
+    ) -> TurnResult<Option<Self>> {
         let text = prompt(request);
         match protocol {
             OutputCodec::RawText | OutputCodec::CodexJsonl | OutputCodec::DshJsonl => {
@@ -61,7 +61,7 @@ impl Session {
         Ok(Some(session))
     }
 
-    fn call(&mut self, method: &str, params: Value) -> io::Result<()> {
+    fn call(&mut self, method: &str, params: Value) -> TurnResult<()> {
         self.next += 1;
         let mut frame = json!({"method":method,"id":self.next,"params":params});
         if self.acp {
@@ -75,10 +75,10 @@ impl Session {
         &mut self,
         frame: &Value,
         session: &mut Option<String>,
-    ) -> io::Result<bool> {
+    ) -> TurnResult<bool> {
         if let Some(method) = frame["method"].as_str() {
             if frame.get("id").is_some() {
-                return Err(io::Error::other("助手请求客户端操作，未授权执行。"));
+                return Err(TurnError("助手请求客户端操作，未授权执行。"));
             }
             if self.next < 3 {
                 return Ok(false);
@@ -100,7 +100,7 @@ impl Session {
                     return Ok(false);
                 }
                 if turn["status"] != "completed" {
-                    return Err(io::Error::other("助手未能完成本轮请求。"));
+                    return Err(TurnError("助手未能完成本轮请求。"));
                 }
                 self.done = true;
             }
@@ -109,23 +109,18 @@ impl Session {
         if frame["id"].as_u64() != Some(self.next) {
             return Ok(false);
         }
-        if let Some(error) = frame.get("error") {
-            return Err(io::Error::other(
-                error["message"]
-                    .as_str()
-                    .unwrap_or("助手协议错误。")
-                    .to_owned(),
-            ));
+        if frame.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(TurnError("助手拒绝了协议请求。"));
         }
         let result = &frame["result"];
         match self.next {
             1 if self.acp => {
                 if result["protocolVersion"] != 1 {
-                    return Err(io::Error::other("ACP 协议版本不匹配。"));
+                    return Err(TurnError("ACP 协议版本不匹配。"));
                 }
                 if let Some(id) = &self.resume {
                     if result["agentCapabilities"]["loadSession"] != true {
-                        return Err(io::Error::other("助手不支持载入此会话。"));
+                        return Err(TurnError("助手不支持载入此会话。"));
                     }
                     self.call(
                         "session/load",
@@ -168,7 +163,7 @@ impl Session {
             }
             3 if self.acp => {
                 if result["stopReason"] != "end_turn" {
-                    return Err(io::Error::other("ACP 会话提前结束。"));
+                    return Err(TurnError("ACP 会话提前结束。"));
                 }
                 self.done = true;
             }
@@ -180,7 +175,7 @@ impl Session {
                         .to_owned(),
                 )
             }
-            _ => return Err(io::Error::other("助手协议响应顺序异常。")),
+            _ => return Err(TurnError("助手协议响应顺序异常。")),
         }
         Ok(false)
     }
@@ -193,7 +188,7 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn custom_rpc_negotiates_only_the_requested_session_and_turn() -> io::Result<()> {
+    fn custom_rpc_negotiates_only_the_requested_session_and_turn() -> TurnResult<()> {
         let dir = TempDir::new()?;
         let request = ChatTurnRequest {
             prompt: "保留文本\r\n甲".into(),

@@ -97,6 +97,37 @@ impl Track {
     }
 }
 
+/// TextView code blocks and message controls carry independent keyed state.
+/// A timer ends the hold. The window only requests frames during either fade.
+pub(super) struct CopyFeedback {
+    pub confirmed: Option<Instant>,
+    track: Track,
+    tick: Option<Instant>,
+}
+impl Default for CopyFeedback {
+    fn default() -> Self {
+        Self {
+            confirmed: None,
+            track: HIDDEN,
+            tick: None,
+        }
+    }
+}
+impl CopyFeedback {
+    pub fn sample(&mut self, now: Instant, reduced: bool) -> (f32, bool) {
+        target(&mut self.track, self.confirmed.is_some(), Micro, reduced);
+        if self.track.is_active() {
+            let dt = self.tick.map_or(0., |prev| {
+                now.saturating_duration_since(prev).as_secs_f32() * 1000.
+            });
+            self.track.advance(now, dt);
+        }
+        let active = self.track.is_active();
+        self.tick = active.then_some(now);
+        (self.track.value(), active)
+    }
+}
+
 pub(super) struct WorkbenchMotion {
     pub modal: Track,
     pub exiting_modal: Option<Modal>,
@@ -115,8 +146,6 @@ pub(super) struct WorkbenchMotion {
     pub drawer_dock: Track,
     pub settings_indicator: Track,
     pub ai_chip: Track,
-    pub removed_chip: Option<(usize, String)>,
-    pub chip_exit: Track,
     pub ai_copy_badge: Track,
     pub ai_focus: Track,
     pub ai_diff_review: Track,
@@ -166,8 +195,6 @@ impl WorkbenchMotion {
             drawer_dock: HIDDEN,
             settings_indicator: HIDDEN,
             ai_chip: HIDDEN,
-            removed_chip: None,
-            chip_exit: HIDDEN,
             ai_copy_badge: HIDDEN,
             ai_focus: HIDDEN,
             ai_diff_review: HIDDEN,
@@ -184,8 +211,6 @@ impl WorkbenchMotion {
 
     pub fn reset_assistant(&mut self) {
         self.ai_chip = HIDDEN;
-        self.chip_exit = HIDDEN;
-        self.removed_chip = None;
         self.ai_copy_badge = HIDDEN;
         self.ai_focus = HIDDEN;
         self.ai_diff_review = HIDDEN;
@@ -194,7 +219,7 @@ impl WorkbenchMotion {
         self.ai_ambient.stop();
     }
 
-    fn tracks(&mut self) -> [&mut Track; 17] {
+    fn tracks(&mut self) -> [&mut Track; 16] {
         [
             &mut self.modal,
             &mut self.hud,
@@ -208,7 +233,6 @@ impl WorkbenchMotion {
             &mut self.drawer_dock,
             &mut self.settings_indicator,
             &mut self.ai_chip,
-            &mut self.chip_exit,
             &mut self.ai_copy_badge,
             &mut self.ai_focus,
             &mut self.ai_diff_review,
@@ -245,9 +269,6 @@ impl WorkbenchMotion {
         }
         if !self.menu.effectively_open() && !self.menu.is_active() {
             self.exiting_menu = None;
-        }
-        if !self.chip_exit.is_active() {
-            self.removed_chip = None;
         }
         if self.modal.value() == 0. && !self.modal.is_active() {
             self.exiting_modal = None;
@@ -361,8 +382,6 @@ impl Workbench {
             m.settings_indicator.snap(index);
         }
         target(&mut m.ai_chip, chips, Popover, reduced);
-        m.chip_exit
-            .retarget(0., TOKENS.resolve(Popover, Enter, reduced));
         target(
             &mut m.ai_copy_badge,
             self.assistant.open && self.assistant.copied,

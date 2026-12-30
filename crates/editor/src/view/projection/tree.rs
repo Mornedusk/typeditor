@@ -195,6 +195,10 @@ impl RowTree {
         self.prefix(text, |p| line as f64 - p.lines as f64, 1.)
     }
 
+    pub fn row(&self, text: &Rope, row: usize) -> Metrics {
+        self.prefix(text, |p| row as f64 - p.rows as f64, 1.)
+    }
+
     pub fn y(&self, text: &Rope, y: f64) -> Metrics {
         self.prefix(text, |p| y.max(0.) - p.height, self.step)
     }

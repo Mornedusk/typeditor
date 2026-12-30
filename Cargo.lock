@@ -7628,6 +7628,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "time",
  "tracing",
  "tracing-subscriber",
  "typeditor-ai",
@@ -7639,6 +7640,7 @@ dependencies = [
  "typeditor-theme",
  "typst",
  "typst-syntax",
+ "url",
 ]
 
 [[package]]
@@ -7687,6 +7689,7 @@ dependencies = [
  "typst-syntax",
  "typstyle-core",
  "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

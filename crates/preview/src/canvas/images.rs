@@ -1,24 +1,13 @@
 use super::*;
 use crate::contracts::{BgraBuffer, RasterKey};
-use crate::layout::MAX_RASTER_BYTES;
+pub(super) use crate::layout::UPLOAD_LIMIT;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Duration;
 
-pub(super) const UPLOAD_LIMIT: usize = 2 * 1024 * 1024;
 const UPLOAD_CUTOFF: Duration = Duration::from_micros(600);
 pub(super) const RETIRE_BATCH: usize = 32;
-
-// Whole pages are indivisible. Admit one at the raster ceiling, then
-// admit only what still fits in the normal frame allowance.
-fn remaining_bytes(used: usize) -> usize {
-    if used == 0 {
-        MAX_RASTER_BYTES
-    } else {
-        UPLOAD_LIMIT.saturating_sub(used)
-    }
-}
 
 /// The image crate is a storage adapter. GPUI consumes *straight BGRA* from
 /// its Frame verbatim. The renderer already unpremultiplied and swizzled it.
@@ -83,7 +72,7 @@ impl Images {
     pub fn promote(&mut self, engine: &mut RenderEngine, id: BuildId, epoch: ViewEpoch) {
         let mut promoted = 0;
         for _ in 0..8 {
-            let Some(ready) = engine.take_ready(remaining_bytes(promoted)) else {
+            let Some(ready) = engine.take_ready(UPLOAD_LIMIT.saturating_sub(promoted)) else {
                 break;
             };
             let key = ready.key;
@@ -141,9 +130,7 @@ impl Images {
         let Some(bytes) = key.tile_rect.byte_len() else {
             return false;
         };
-        if bytes > remaining_bytes(self.uploaded)
-            || (self.uploaded != 0 && self.upload_time >= UPLOAD_CUTOFF)
-        {
+        if bytes > UPLOAD_LIMIT.saturating_sub(self.uploaded) || self.upload_time >= UPLOAD_CUTOFF {
             self.deferred = true;
             return false;
         }
@@ -281,6 +268,15 @@ mod tests {
                 height: 160,
             },
         };
+        assert!(!images.charge(RasterKey {
+            tile_rect: TileRect {
+                width: 1536,
+                height: 1536,
+                ..page.tile_rect
+            },
+            ..page
+        }));
+        assert_eq!(images.uploaded, 0);
         images.painted.insert(page);
         images.begin();
         images.upload_time = Duration::from_nanos(599_999);

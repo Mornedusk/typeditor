@@ -6,6 +6,169 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use typeditor_ai::{ChatEvent, ChatTurnRequest, HarnessProfile, HarnessRegistry};
 use typeditor_editor::view::InlineDiffHunk;
 
+use gpui_component::text::{
+    MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast::Node,
+};
+
+/// Preserve source in selection/copy while separating formulas typographically
+/// from code. Never evaluate model-provided Typst in the workspace.
+struct MathRun {
+    block: bool,
+    background: u32,
+}
+impl MarkdownPlugin for MathRun {
+    fn is_block(&self) -> bool {
+        self.block
+    }
+    fn name(&self) -> &str {
+        if self.block {
+            "display-formula"
+        } else {
+            "inline-formula"
+        }
+    }
+    fn parse(&self, node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let formula = match node {
+            Node::Math(m) if self.block => &m.value,
+            Node::InlineMath(m)
+                if !self.block
+                    && !m.value.starts_with(char::is_whitespace)
+                    && !m.value.ends_with(char::is_whitespace) =>
+            {
+                &m.value
+            }
+            _ => return None,
+        };
+        Some(
+            MarkdownNode::new(self.name().to_owned(), ())
+                .text(formula.clone())
+                .markdown(cx.node_source(node)?.to_owned()),
+        )
+    }
+    fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .font_family("Cambria Math")
+            .rounded(px(4.))
+            .bg(rgb(self.background))
+            .px(px(4.))
+            .text_size(px(14.))
+            .when(self.block, |d| d.w_full().py_2().text_center())
+            .child(node.as_text().to_owned())
+    }
+}
+
+pub(super) mod prompt;
+use prompt::Prompt;
+type FileLink = (PathBuf, Option<(usize, usize)>);
+fn local_link(href: &str) -> Option<FileLink> {
+    let url = url::Url::parse(href).ok()?;
+    if url.scheme() != "file" || url.host().is_some() || url.query().is_some() {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    let lines = if let Some(f) = url.fragment() {
+        let (a, b) = f.split_once('-').unwrap_or((f, f));
+        let start = a.strip_prefix('L')?.parse::<usize>().ok()?.checked_sub(1)?;
+        let end = b.strip_prefix('L')?.parse::<usize>().ok()?.checked_sub(1)?;
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    } else {
+        None
+    };
+    Some((path, lines))
+}
+
+pub(super) fn copy_verified(text: &str, cx: &mut App) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .as_deref()
+        == Some(text)
+}
+
+#[derive(IntoElement)]
+struct CopyText {
+    key: SharedString,
+    text: SharedString,
+    label: String,
+    copied: String,
+    color: u32,
+    caption: bool,
+    reduced: bool,
+}
+impl RenderOnce for CopyText {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        let latch = w.use_keyed_state(self.key.clone(), cx, |_, _| motion::CopyFeedback::default());
+        let done = latch.read(cx).confirmed.is_some();
+        let reduced = self.reduced || cx.reduce_motion() || !w.is_visible();
+        let (p, active) = latch.update(cx, |feedback, _| feedback.sample(Instant::now(), reduced));
+        if active {
+            w.request_animation_frame();
+        }
+        let label = if done { self.copied } else { self.label };
+        let selector = self.key.clone();
+        row()
+            .id(self.key)
+            .debug_selector(move || selector.to_string())
+            .tab_index(0)
+            .cursor_pointer()
+            .h(px(20.))
+            .min_w(px(20.))
+            .justify_center()
+            .gap_1()
+            .text_xs()
+            .aria_label(label.clone())
+            .child(
+                div()
+                    .relative()
+                    .size(px(14.))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(1. - p)
+                            .child(chrome::icon("copy", 14., self.color)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(p)
+                            .child(chrome::icon("check", 14., self.color)),
+                    ),
+            )
+            .when(self.caption, |d| d.child(label))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                if !copy_verified(&self.text, cx) {
+                    return;
+                }
+                latch.update(cx, |at, cx| {
+                    let now = Instant::now();
+                    at.confirmed = Some(now);
+                    cx.notify();
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1200))
+                            .await;
+                        let _ = weak.update(cx, |at, cx| {
+                            if at.confirmed == Some(now) {
+                                at.confirmed = None;
+                                cx.notify()
+                            }
+                        });
+                    })
+                    .detach()
+                });
+            })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Conversation {
     messages: Vec<Message>,
@@ -35,14 +198,87 @@ impl Drop for Flight {
 }
 #[derive(Default)]
 struct Message {
-    prompt: SharedString,
+    prompt: Prompt,
     summary: Block,
     expanded: bool,
-    activity: SharedString,
+    steps: Timeline,
+    tools_open: bool,
+    started: Option<Instant>,
+    completed: Option<(Duration, SharedString)>,
     text: Block,
     error: Option<SharedString>,
 }
 
+#[derive(Default)]
+struct Timeline {
+    rows: Vec<ToolStep>,
+    by_id: HashMap<String, usize>,
+}
+impl Timeline {
+    fn observe(&mut self, id: Option<String>, name: String, detail: String, done: bool) {
+        let step = ToolStep {
+            name: name.into(),
+            detail: detail.into(),
+            done,
+        };
+        let index = id.map(|key| *self.by_id.entry(key).or_insert(self.rows.len()));
+        if let Some(row) = index.and_then(|i| self.rows.get_mut(i)) {
+            *row = step;
+        } else {
+            self.rows.push(step);
+        }
+    }
+    fn label(&self, en: bool) -> String {
+        let calls = self.by_id.len();
+        let events = self.rows.len() - calls;
+        let mut parts = Vec::new();
+        if calls > 0 {
+            parts.push(if en {
+                format!("{calls} tool call{}", if calls == 1 { "" } else { "s" })
+            } else {
+                format!("已调用 {calls} 次工具")
+            });
+        }
+        if events > 0 {
+            parts.push(if en {
+                format!("{events} event{}", if events == 1 { "" } else { "s" })
+            } else {
+                format!("{events} 条事件")
+            });
+        }
+        parts.join(" · ")
+    }
+}
+
+struct ToolStep {
+    done: bool,
+    name: SharedString,
+    detail: SharedString,
+}
+impl Message {
+    fn duration_label(&self, en: bool) -> String {
+        let secs = self
+            .completed
+            .as_ref()
+            .map(|(t, _)| *t)
+            .or_else(|| self.started.map(|t| t.elapsed()))
+            .unwrap_or_default()
+            .as_secs();
+        let duration = match (en, secs >= 60) {
+            (true, true) => format!("{}m {}s", secs / 60, secs % 60),
+            (true, false) => format!("{secs}s"),
+            (false, true) => format!("{} 分 {} 秒", secs / 60, secs % 60),
+            (false, false) => format!("{secs} 秒"),
+        };
+        let action = match (en, self.summary.is_empty()) {
+            (true, true) => "Worked for",
+            (true, false) => "Thought for",
+            (false, true) => "工作了",
+            (false, false) => "思考了",
+        };
+        format!("{action} {duration}")
+    }
+}
 /// Only the active tail is mutable. Archived blocks clone an Arc at paint.
 #[derive(Default)]
 struct Block {
@@ -159,9 +395,12 @@ impl Conversation {
         match event {
             ChatEvent::ThinkingDelta(chunk) => message.summary.tail.push_str(&chunk),
             ChatEvent::TextDelta(chunk) => message.text.tail.push_str(&chunk),
-            ChatEvent::ToolActivity { name, detail } => {
-                message.activity = format!("{name} · {detail}").into()
-            }
+            ChatEvent::ToolActivity {
+                call_id,
+                name,
+                detail,
+                done,
+            } => message.steps.observe(call_id, name, detail, done),
             ChatEvent::ProposedEdit {
                 file,
                 start_utf8: Some(start),
@@ -206,10 +445,20 @@ impl Conversation {
                 message.error = Some(reason.into());
             }
             ChatEvent::Cancelled => {
-                message.activity = stopped.into();
+                message.error = Some(stopped.into());
             }
         }
         if finished {
+            let now = time::OffsetDateTime::now_local()
+                .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+            message.completed = Some((
+                message
+                    .started
+                    .take()
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default(),
+                format!("{:02}:{:02}", now.hour(), now.minute()).into(),
+            ));
             message.summary.finish();
             message.text.finish();
             self.active = None;
@@ -243,7 +492,7 @@ impl Workbench {
         let Some(profile) = self.settings.current_profile().cloned() else {
             return;
         };
-        let Some(request) = self.chat_request(&profile, cx) else {
+        let Some((prompt, request)) = self.chat_request(&profile, cx) else {
             return;
         };
         let target = self.active().map(|tab| {
@@ -259,7 +508,8 @@ impl Workbench {
             previous.expanded = self.assistant.trace_open;
         }
         chat.messages.push(Message {
-            prompt: request.prompt.clone().into(),
+            prompt,
+            started: Some(Instant::now()),
             ..Default::default()
         });
         if request.session_id.is_none() {
@@ -285,11 +535,14 @@ impl Workbench {
             return;
         }
         chat.scroll.scroll_to_bottom();
+        let original = self.assistant.draft.read(cx).content();
+        self.assistant.completion = None;
+        self.assistant.auto_reference = None;
         self.assistant
             .draft
             .update(cx, |input, cx| input.set_value("", w, cx));
         let pins = std::mem::take(&mut self.assistant.references);
-        self.motion.removed_chip = None;
+
         self.assistant.trace_open = false;
         self.assistant.refused = false;
         cx.notify();
@@ -317,13 +570,12 @@ impl Workbench {
                     {
                         if !chat.cancelling()
                             && matches!(&event, ChatEvent::Failed(_))
-                            && let Some(message) = chat.messages.last()
                             && s.assistant.draft.read(cx).value().is_empty()
                             && s.assistant.references.is_empty()
                         {
                             s.assistant
                                 .draft
-                                .update(cx, |d, cx| d.set_value(message.prompt.clone(), w, cx));
+                                .update(cx, |d, cx| d.set_value(original.clone(), w, cx));
                             s.assistant.references = pins.take().unwrap_or_default();
                         }
                         chat.receive(event, &stopped, &skipped, cx);
@@ -342,6 +594,128 @@ impl Workbench {
         .detach();
     }
 
+    fn markdown(
+        &self,
+        id: (&'static str, usize),
+        source: SharedString,
+        prompt: Option<&Prompt>,
+        cx: &Cx,
+    ) -> impl IntoElement + use<> {
+        use gpui_component::text::{TextView, TextViewStyle};
+        let ui = self.ui();
+        let weak = cx.weak_entity();
+        let reduced = self.settings.reduce;
+        let code_label = self.t(K::CopyCode);
+        let copied = self.t(K::Copied);
+        let style = TextViewStyle::default()
+            .paragraph_gap(rems(0.5))
+            .heading_font_size(|level, _| {
+                px(match level {
+                    1 => 16.,
+                    2 => 15.,
+                    _ => 14.,
+                })
+            })
+            .code_block(
+                StyleRefinement::default()
+                    .bg(rgb(ui.bg_canvas))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(ui.border_subtle))
+                    .pt(px(26.))
+                    .text_size(px(12.))
+                    .line_height(px(19.))
+                    .px(px(10.))
+                    .pb_2(),
+            );
+        let extensions = MarkdownExtensions::default().raw_html(false);
+        let extensions = if let Some(p) = prompt {
+            extensions.plugin(prompt::References {
+                nodes: p.nodes.clone(),
+                ui,
+            })
+        } else {
+            extensions
+                .plugin(MathRun {
+                    block: false,
+                    background: ui.bg_elevated,
+                })
+                .plugin(MathRun {
+                    block: true,
+                    background: ui.bg_canvas,
+                })
+        };
+        TextView::markdown(id, source)
+            .markdown_extensions(extensions)
+            .selectable(true)
+            .scrollable(false)
+            .stream_fade(!self.settings.reduce)
+            .style(style)
+            .inline_code_style(
+                StyleRefinement::default()
+                    .bg(rgb(ui.bg_elevated))
+                    .rounded(px(4.))
+                    .font_family("monospace")
+                    .text_size(px(12.)),
+            )
+            .code_block_actions(move |block, _, _| {
+                row()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(rgb(ui.text_secondary))
+                    .child(block.lang().unwrap_or_default())
+                    .child(CopyText {
+                        key: "copy-code".into(),
+                        text: block.code(),
+                        color: ui.text_secondary,
+                        label: code_label.clone(),
+                        copied: copied.clone(),
+                        caption: true,
+                        reduced,
+                    })
+            })
+            .on_link_click(move |href, _, w, cx| {
+                if let Some((path, lines)) = local_link(href) {
+                    let _ = weak.update(cx, |s, cx| {
+                        let Some(root) = s.assistant.origin.clone() else {
+                            return;
+                        };
+                        work(
+                            w,
+                            cx,
+                            move || {
+                                let path = typeditor_core::vfs::canonical_root(&path).ok()?;
+                                (path.is_file() && path.starts_with(&root)).then_some((path, root))
+                            },
+                            move |s, res, w, cx| {
+                                if let Some((path, root)) = res {
+                                    if s.assistant.origin.as_ref() == Some(&root) {
+                                        s.navigate_target(path, None, lines, w, cx)
+                                    }
+                                } else {
+                                    s.notify_error(K::OpenFailed, "Invalid workspace file link", cx)
+                                }
+                            },
+                        );
+                    });
+                } else if url::Url::parse(href)
+                    .is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
+                {
+                    cx.open_url(href)
+                }
+            })
+    }
+    fn chat_copy(&self, id: String, text: SharedString) -> CopyText {
+        CopyText {
+            key: id.into(),
+            text,
+            color: self.ui().text_muted,
+            label: self.t(K::Copy),
+            copied: self.t(K::Copied),
+            caption: false,
+            reduced: self.settings.reduce,
+        }
+    }
     pub(super) fn conversation(&self, cx: &mut Cx) -> Div {
         let chat = &self.assistant.chat;
         let ui = self.ui();
@@ -350,7 +724,7 @@ impl Workbench {
             .min_w_0()
             .w_full()
             .text_size(px(13.))
-            .line_height(px(20.));
+            .line_height(px(21.));
         if chat.messages.is_empty() {
             return list
                 .text_size(px(12.))
@@ -369,16 +743,53 @@ impl Workbench {
             } else {
                 f32::from(expanded)
             };
+            let duration = m.duration_label(self.settings.english);
             list = list
                 .child(
-                    div()
-                        .max_w(relative(0.88))
-                        .rounded(px(8.))
-                        .mt(px(8.))
-                        .bg(rgb(ui.bg_elevated))
-                        .p(px(10.))
-                        .child(m.prompt.clone()),
+                    row()
+                        .group("user-message")
+                        .w_full()
+                        .justify_end()
+                        .gap_1()
+                        .mt_2()
+                        .child(
+                            div()
+                                .invisible()
+                                .group_hover("user-message", |d| d.visible())
+                                .child(
+                                    self.chat_copy(
+                                        format!("copy-user-{i}"),
+                                        m.prompt.plain.clone(),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || format!("user-bubble-{i}"))
+                                .min_w_0()
+                                .max_w(relative(0.84))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(ui.border_subtle))
+                                .bg(rgb(ui.bg_elevated))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .child(self.markdown(
+                                    ("user", i),
+                                    m.prompt.markup.clone(),
+                                    Some(&m.prompt),
+                                    cx,
+                                )),
+                        ),
                 )
+                .when(m.summary.is_empty() && m.completed.is_some(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ui.text_muted))
+                            .child(duration.clone()),
+                    )
+                })
                 .when(!m.summary.is_empty(), |d| {
                     d.child(row().child(self.icon_action(
                         ("thinking", i),
@@ -387,7 +798,7 @@ impl Workbench {
                         } else {
                             "chevron-right"
                         },
-                        self.t(K::ThinkingProcess),
+                        duration,
                         expanded,
                         cx,
                         move |s, _, cx| {
@@ -411,17 +822,71 @@ impl Workbench {
                         )
                     })
                 })
-                .when(!m.activity.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(ui.text_secondary))
-                            .child(m.activity.clone()),
-                    )
+                .when(!m.steps.rows.is_empty(), |d| {
+                    let label = m.steps.label(self.settings.english);
+                    d.child(row().child(self.icon_action(
+                        ("tool-toggle", i),
+                        if m.tools_open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        label,
+                        m.tools_open,
+                        cx,
+                        move |s, _, cx| {
+                            if let Some(message) = s.assistant.chat.messages.get_mut(i) {
+                                message.tools_open = !message.tools_open;
+                                cx.notify()
+                            }
+                        },
+                    )))
+                    .when(m.tools_open, |d| {
+                        d.children(m.steps.rows.iter().map(|step| {
+                            row()
+                                .h(px(22.))
+                                .text_xs()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().truncate().child(step.name.clone()))
+                                .child(
+                                    div()
+                                        .max_w(relative(0.65))
+                                        .truncate()
+                                        .bg(rgb(ui.bg_elevated))
+                                        .px_1()
+                                        .rounded(px(4.))
+                                        .text_color(rgb(if step.done {
+                                            ui.text_muted
+                                        } else {
+                                            ui.text_secondary
+                                        }))
+                                        .child(step.detail.clone()),
+                                )
+                        }))
+                    })
                 })
                 .when(!m.text.is_empty(), |d| {
-                    d.child(div().child(m.text.display()))
+                    d.child(
+                        div()
+                            .debug_selector(move || format!("assistant-prose-{i}"))
+                            .w_full()
+                            .min_w_0()
+                            .line_height(px(21.))
+                            .child(self.markdown(("answer", i), m.text.display(), None, cx)),
+                    )
+                })
+                .when_some(m.completed.as_ref(), |d, (_, stamp)| {
+                    d.child(
+                        row()
+                            .h(px(22.))
+                            .gap_1()
+                            .text_xs()
+                            .text_color(rgb(ui.text_muted))
+                            .when(!m.text.is_empty(), |d| {
+                                d.child(self.chat_copy(format!("copy-reply-{i}"), m.text.display()))
+                            })
+                            .child(stamp.clone()),
+                    )
                 })
                 .when_some(m.error.as_ref(), |d, e| {
                     d.child(div().text_color(rgb(ui.diagnostic_error)).child(e.clone()))
@@ -526,4 +991,188 @@ fn cancellation_waits_for_transport_terminal_and_discards_late_events() {
     assert!(signalled.load(Ordering::Acquire));
     assert_eq!(rx.try_recv().unwrap(), ChatEvent::Cancelled);
     assert!(rx.is_closed() && rx.is_empty());
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn wave6_chat_renders_selectable_markdown_copies_and_opens_local_lines() {
+    use super::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("One\nSecond\nLast");
+    let body = "**Answer**\n\nA paragraph with $x+y$ and `code`.\n\n```rust\nlet x = 1;\n```";
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.assistant.chat.messages.push(Message {
+                prompt: Prompt::new(vec![prompt::MessageNode::Text("Ask".into())]),
+                text: Block {
+                    frozen: body.into(),
+                    ..Default::default()
+                },
+                completed: Some((Duration::from_secs(3), "12:34".into())),
+                ..Default::default()
+            });
+            cx.notify()
+        })
+    });
+    v.run_until_parked();
+    let user = v.debug_bounds("user-bubble-0").unwrap();
+    let answer = v.debug_bounds("assistant-prose-0").unwrap();
+    assert!(user.left() > answer.left() && user.right() <= answer.right() + px(1.));
+    let copy = v.debug_bounds("copy-reply-0").unwrap();
+    v.simulate_click(copy.center(), Default::default());
+    v.run_until_parked();
+    v.update(|w, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(body)
+        );
+        assert!(!copy_verified("", cx));
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(body)
+        );
+        let path = dir.0.join("main.typ");
+        let href = format!("{}#L2-L3", url::Url::from_file_path(&path).unwrap());
+        let (file, lines) = local_link(&href).unwrap();
+        assert_eq!(file, path);
+        assert_eq!(lines, Some((1, 2)));
+        shell.update(cx, |s, cx| s.navigate_target(file, None, lines, w, cx));
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert_eq!(
+            shell
+                .read(cx)
+                .editor()
+                .unwrap()
+                .read(cx)
+                .selected_text()
+                .unwrap()
+                .0,
+            "Second\nLast"
+        )
+    });
+    assert!(local_link("file://remote.example/project.typ#L1").is_none());
+    assert!(local_link("file:///C:/main.typ#L0").is_none());
+    app.quit();
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn wave6_tool_calls_keep_order_across_parallel_updates() {
+    let mut single = Timeline::default();
+    for done in [false, true] {
+        single.observe(Some("one".into()), "read".into(), String::new(), done);
+    }
+    assert_eq!(single.label(true), "1 tool call");
+    assert!(single.rows[0].done);
+    let mut steps = Timeline::default();
+    for (id, done) in [("a", false), ("b", false), ("a", true)] {
+        steps.observe(Some(id.into()), "read".into(), id.into(), done);
+    }
+    assert_eq!(steps.label(true), "2 tool calls");
+    assert_eq!(steps.rows.len(), 2);
+    assert!(steps.rows[0].done && !steps.rows[1].done);
+    assert_eq!(steps.rows[0].detail.as_ref(), "a");
+    let mut anon = Timeline::default();
+    for done in [false, true] {
+        anon.observe(None, "read".into(), String::new(), done);
+    }
+    assert_eq!(anon.label(true), "2 events");
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn wave6_copy_feedback_respects_reduced_motion_and_sleeps_during_hold() {
+    let mut state = motion::CopyFeedback::default();
+    let now = Instant::now();
+    state.confirmed = Some(now);
+    assert_eq!(state.sample(now, false), (0., true));
+    let at = |ms| now + Duration::from_millis(ms);
+    for ms in [30, 60] {
+        let (p, active) = state.sample(at(ms), false);
+        assert!(p > 0. && p < 1. && active);
+    }
+    assert_eq!(state.sample(at(90), false), (1., false));
+    assert_eq!(state.sample(at(1199), false), (1., false));
+    state.confirmed = None;
+    assert!(state.sample(at(1200), false).1);
+    assert_eq!(state.sample(at(1201), true), (0., false));
+    state.confirmed = Some(at(1202));
+    assert_eq!(state.sample(at(1202), true), (1., false));
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn wave6_frozen_references_distinguish_literals_folders_duplicate_names_and_selections() {
+    use super::tests::{WORKFLOW, project_window};
+    use typeditor_sidebar::panels::DraggedWorkspacePath;
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("First\nLast");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = 620.;
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("@main.typ ", w, cx));
+            for (path, is_dir) in [("a/main.typ", false), ("b/main.typ", false), ("docs", true)] {
+                s.drop_reference(
+                    &DraggedWorkspacePath {
+                        path: path.into(),
+                        is_dir,
+                        label: path.into(),
+                    },
+                    w,
+                    cx,
+                );
+            }
+            s.editor().unwrap().update(cx, |e, cx| e.select_all(w, cx));
+            s.attach_reference(w, cx);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("inline-reference-10").is_some());
+    let expected = "@main.typ @a/main.typ@b/main.typ@docs@main.typ:L1-2";
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let p = s.settings.current_profile().unwrap().clone();
+            let (prompt, request) = s.chat_request(&p, cx).unwrap();
+            assert_eq!(request.prompt, expected);
+            assert_eq!(request.contexts.len(), 4);
+            assert_eq!(request.contexts[3].content, "First\nLast");
+            s.assistant.chat.messages.push(Message {
+                prompt,
+                ..Default::default()
+            });
+            s.assistant.draft.update(cx, |d, cx| d.set_value("", w, cx));
+            s.assistant.references.clear();
+            s.editor()
+                .unwrap()
+                .update(cx, |e, cx| e.select_range(0..5, w, cx));
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("history-file-generic-0").is_none());
+    for id in [
+        "history-file-generic-1",
+        "history-file-generic-2",
+        "history-folder-3",
+        "history-file-typst-4",
+    ] {
+        assert!(v.debug_bounds(id).is_some(), "{id}");
+    }
+    v.update(|_, cx| {
+        assert_eq!(
+            shell.read(cx).assistant.chat.messages[0]
+                .prompt
+                .plain
+                .as_ref(),
+            expected
+        )
+    });
+    app.quit();
 }

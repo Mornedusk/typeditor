@@ -3,26 +3,10 @@
 use super::*;
 use typeditor_theme::contracts::ISLAND_RADIUS;
 
-pub(super) trait FloatingCard: Styled {
-    fn floating_card(self, theme: Theme) -> Self {
-        let colors = theme.mode().surfaces();
-        let alpha = match theme.mode() {
-            ThemeMode::Dark => 0.45,
-            ThemeMode::Light => 0.14,
-        };
-        self.rounded(px(POPOVER_RADIUS))
-            .bg(rgb(colors.popup_bg))
-            .border_1()
-            .border_color(rgb(colors.popup_border))
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(8.), black().opacity(alpha)).blur_radius(px(24.)),
-            ])
-    }
-}
-impl<T: Styled> FloatingCard for T {}
-
 fn floating_card(theme: Theme) -> Div {
-    col().floating_card(theme)
+    typeditor_theme::tokens::popup_frame(theme.mode())
+        .flex()
+        .flex_col()
 }
 
 /// A departing overlay still paints its normal layout. Its hitboxes are

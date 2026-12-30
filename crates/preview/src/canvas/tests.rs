@@ -67,9 +67,9 @@ mod compile_status {
         {
             assert_eq!(
                 visual.debug_bounds("preview-toolbar").unwrap().size.height,
-                px(41.)
+                px(40.)
             );
-            if width >= 342. {
+            if width >= 354. {
                 assert_eq!(
                     visual.debug_bounds("preview-next").unwrap().size,
                     size(px(24.), px(24.))
@@ -83,7 +83,7 @@ mod compile_status {
     #[test]
     fn compact_toolbar_keeps_primary_actions_without_duplicate_menus() {
         for width in [
-            212., 237., 238., 316., 320., 341., 342., 352., 393., 394., 400., 450., 600.,
+            224., 249., 250., 316., 320., 352., 353., 354., 400., 405., 406., 450., 600.,
         ] {
             let (_app, mut visual, canvas) = pending_at(width);
             let export = visual.debug_bounds("preview-export").unwrap();
@@ -91,6 +91,8 @@ mod compile_status {
             let paper = visual.debug_bounds("preview-dark").unwrap();
             let zoom = visual.debug_bounds("preview-zoom").unwrap();
             assert_eq!(zoom.size.width, px(52.));
+            assert_eq!(export.right(), px(width - 8.));
+            assert_eq!(export.top(), px(8.));
             assert!(zoom.right() <= sync.left() && sync.right() <= paper.left());
             assert!(
                 paper.right() <= export.left() && export.right() <= px(width),
@@ -98,11 +100,11 @@ mod compile_status {
             );
             assert_eq!(
                 visual.debug_bounds("preview-thumbnails").is_some(),
-                width >= 238.
+                width >= 250.
             );
-            assert_eq!(visual.debug_bounds("preview-next").is_some(), width >= 342.);
+            assert_eq!(visual.debug_bounds("preview-next").is_some(), width >= 354.);
             for id in ["preview-fit-width", "preview-fit-page"] {
-                assert_eq!(visual.debug_bounds(id).is_some(), width >= 394.);
+                assert_eq!(visual.debug_bounds(id).is_some(), width >= 406.);
             }
             assert!(visual.debug_bounds("preview-more").is_none());
             assert!(visual.debug_bounds("preview-export-format").is_none());
@@ -510,7 +512,7 @@ fn programmatic_jump_never_pauses_and_manual_scroll_cancels_motion() {
 }
 
 #[test]
-fn beacon_inside_band_stays_put_and_expires_at_900ms() {
+fn beacon_inside_band_stays_put_and_expires_at_750ms() {
     let mut nav = nav(2);
     let b = BeaconTarget {
         page_1based: 1,
@@ -524,10 +526,10 @@ fn beacon_inside_band_stays_put_and_expires_at_900ms() {
     let id = BuildId::new(1, 3);
     nav.follow(id, Some(b), &published(id), Some(id), 40);
     assert!(nav.begin_beacon(40));
-    nav.tick(490);
+    nav.tick(415);
     assert_eq!(nav.view, initial);
-    assert_eq!(nav.beacon_alpha(490), 0.5);
-    nav.tick(940);
+    assert_eq!(nav.beacon_alpha(415), 0.25);
+    nav.tick(790);
     assert!(nav.beacon.is_none());
     nav.show_beacon(
         BeaconTarget {
@@ -643,8 +645,8 @@ fn click_only_keeps_explicit_beacon_and_fade_waits_for_visible_raster() {
     nav.tick(3000);
     assert!(nav.begin_beacon(3000));
     assert!(!nav.begin_beacon(3450));
-    assert_eq!(nav.beacon_alpha(3450), 0.5);
-    nav.tick(3900);
+    assert_eq!(nav.beacon_alpha(3375), 0.25);
+    nav.tick(3750);
     assert!(nav.beacon.is_none());
 }
 
@@ -703,8 +705,8 @@ fn static_holds_request_one_deadline_instead_of_continuous_frames() {
     nav.show_beacon(mark(2), 1100);
     assert!(nav.begin_beacon(1120));
     assert!(!nav.tick(1121));
-    assert_eq!(nav.next_wake(1121), Some(2020));
-    assert!(!nav.tick(2020));
+    assert_eq!(nav.next_wake(1121), Some(1870));
+    assert!(!nav.tick(1870));
     assert!(nav.beacon.is_none());
 }
 
@@ -861,7 +863,7 @@ fn colored_snapshot(sizes: &[(f64, f64)], sequence: u64, red: u8) -> Arc<Preview
 }
 
 #[test]
-fn hidpi_pages_promote_and_charge_one_per_frame_without_starvation() {
+fn hidpi_pages_stage_every_upload_including_the_first_within_two_mib() {
     // At bucket 4, 768 x 1216 pt becomes 1536 x 2432 px (14.25 MiB).
     let s = sized_snapshot(&[(768., 1216.), (769., 1216.)]);
     let layout = LayoutIndex::new(s.pages.clone());
@@ -889,36 +891,37 @@ fn hidpi_pages_promote_and_charge_one_per_frame_without_starvation() {
         2.,
     );
     let start = Instant::now();
-    while engine.stats().ready_items < 2 {
+    let mut images = Images::default();
+    let mut uploaded = std::collections::HashSet::new();
+    loop {
+        engine.begin_frame();
         engine.pump();
+        images.begin();
+        images.promote(&mut engine, s.id, epoch);
+        let mut missing = false;
+        for page in 1..=2 {
+            for key in engine.visible_tiles(page) {
+                assert!(key.tile_rect.byte_len().unwrap() <= images::UPLOAD_LIMIT);
+                if uploaded.contains(&key) {
+                    continue;
+                }
+                if !engine.pin(key) || !images.charge(key) {
+                    missing = true;
+                    continue;
+                }
+                uploaded.insert(key);
+            }
+        }
+        assert!(images.uploaded <= images::UPLOAD_LIMIT);
+        assert!(engine.stats().used() <= 256 << 20);
+        if !engine.pending() && !missing {
+            break;
+        }
         assert!(start.elapsed() < Duration::from_secs(15));
         std::thread::sleep(Duration::from_millis(1));
     }
-    let mut images = Images::default();
-    images.begin();
-    images.promote(&mut engine, s.id, epoch);
-    assert_eq!(engine.stats().ready_items, 1);
-    let first = engine.lookup(1, bucket, false).unwrap();
-    assert!(!first.is_fallback);
-
-    // Prefetch completes on the next frame. Both cold pages become visible together.
-    images.begin();
-    images.promote(&mut engine, s.id, epoch);
-    assert_eq!(engine.stats().ready_items, 0);
-    let second = engine.lookup(2, bucket, false).unwrap();
-    assert!(!second.is_fallback);
-    assert!(images.charge(first.key));
-    assert_eq!(images.uploaded, 1536 * 2432 * 4);
-    assert!(!images.deferred);
-    assert!(!images.charge(second.key));
-    assert!(images.deferred);
-    assert_eq!(images.uploaded, 1536 * 2432 * 4);
-
-    images.begin();
-    assert!(images.charge(second.key));
-    assert_eq!(images.uploaded, 1538 * 2432 * 4);
-    assert!(!images.deferred);
-    assert!(engine.stats().used() <= 256 << 20);
+    assert!(uploaded.len() > 10);
+    assert!(engine.unresolved_native_pages().next().is_none());
 }
 
 #[test]

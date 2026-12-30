@@ -71,6 +71,7 @@ pub struct EditorDocument {
     build: BuildId,
     text: Rope,
     source: Source,
+    clusters: projection::ClusterIndex,
 }
 
 impl EditorDocument {
@@ -95,6 +96,7 @@ impl EditorDocument {
         rope: Rope,
     ) -> Self {
         Self {
+            clusters: projection::ClusterIndex::scan(source.text(), 0),
             id: source.id(),
             path: path.into(),
             rev,
@@ -116,6 +118,7 @@ pub struct JumpToPreview(pub CursorQuery);
 
 #[derive(Clone, Copy)]
 struct Palette {
+    mode: typeditor_theme::contracts::ThemeMode,
     surfaces: typeditor_theme::contracts::SurfaceTokens,
     ui: UiColorTokens,
     syntax: SyntaxColorTokens,
@@ -124,6 +127,7 @@ struct Palette {
 impl Palette {
     fn new(theme: &dyn ThemeProvider) -> Self {
         Self {
+            mode: theme.mode(),
             surfaces: theme.mode().surfaces(),
             ui: *theme.ui(),
             syntax: *theme.syntax(),
@@ -202,8 +206,27 @@ impl Default for ConcealmentConfig {
 
 #[derive(Clone)]
 struct ConcealmentAtom {
+    content_hash: u64,
     source: Range<usize>,
     visual: AtomVisual,
+}
+struct ProjectedAtom<'a> {
+    source: Range<usize>,
+    visual: &'a AtomVisual,
+}
+
+impl ConcealmentAtom {
+    fn hash(text: &str) -> u64 {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(text)
+    }
+    fn new(text: &str, source: Range<usize>, visual: AtomVisual) -> Option<Self> {
+        Some(Self {
+            content_hash: Self::hash(text.get(source.clone())?),
+            source,
+            visual,
+        })
+    }
 }
 #[derive(Clone)]
 enum AtomVisual {
@@ -228,6 +251,7 @@ pub struct EditorView {
     rev: FileRev,
     build: BuildId,
     committed: Rope,
+    clusters: projection::ClusterIndex,
     selection: EditorSelection,
     history: buffer::History,
     preedit: Option<buffer::Preedit>,
@@ -350,6 +374,7 @@ impl EditorView {
             rev: doc.rev,
             build: doc.build,
             committed,
+            clusters: doc.clusters,
             selection,
             palette,
             strings: Arc::new(I18nBundle::default()),
@@ -412,6 +437,7 @@ impl EditorView {
         self.build = doc.build;
         let retired = (
             std::mem::replace(&mut self.committed, doc.text),
+            std::mem::replace(&mut self.clusters, doc.clusters),
             self.parser.take(),
             std::mem::take(&mut self.history),
             self.preedit.take(),
@@ -507,10 +533,14 @@ impl EditorView {
     /// independent, for example when an included file changes on disk.
     pub fn set_build(&mut self, build: BuildId, cx: &mut Context<Self>) {
         if self.build != build {
+            if self.build.project_epoch != build.project_epoch {
+                self.analysis.reset(cx);
+            } else {
+                self.analysis.refresh();
+            }
             self.build = build;
             self.ide.new_build();
             self.clear_diagnostics();
-            self.analysis.reset(cx);
             cx.notify();
         }
     }
@@ -589,13 +619,35 @@ impl EditorView {
             return false;
         };
         self.last_pulse = Some(pulse.started_at_ms);
-        self.focus(window, cx);
-        self.select(byte, byte, false, window, cx);
-        self.projection.reveal(byte, true);
-        self.pulse = Some((byte, Instant::now()));
-        cx.notify();
+        self.select_range(byte..byte, window, cx);
         true
     }
+
+    /// Navigate to a source link without echoing a preview follow request.
+    /// Keep the active caret at the first line even for multi-screen ranges.
+    pub fn select_range(
+        &mut self,
+        range_utf8: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composing {
+            return;
+        }
+        let clamp = |byte: usize| {
+            self.committed
+                .floor_char_boundary(byte.min(self.committed.len()))
+        };
+        let start = clamp(range_utf8.start);
+        let end = clamp(range_utf8.end).max(start);
+        self.focus(window, cx);
+        self.goal_x = None;
+        self.select(end, start, false, window, cx);
+        self.projection.reveal(start, true);
+        self.pulse = Some((start, Instant::now()));
+        cx.notify();
+    }
+
     pub fn set_folded(&mut self, line: usize, folded: bool, cx: &mut Context<Self>) -> bool {
         if self.composing {
             return false;
@@ -617,7 +669,7 @@ impl EditorView {
             self.folded.sort_unstable_by_key(|r| r.start);
         }
         self.projection.invalidate();
-        self.analysis.reset(cx);
+        self.analysis.refresh();
         cx.notify();
         true
     }
@@ -638,24 +690,19 @@ impl EditorView {
             .filter(|r| !self.composing && !intersects(&self.selection, r))
             .cloned()
     }
-    fn visible_atoms(&self) -> impl Iterator<Item = &ConcealmentAtom> {
-        self.analysis.atoms.iter().filter(move |a| {
-            if intersects(&self.selection, &a.source) {
-                return false;
-            }
-            if let Some(pre) = &self.preedit
-                && a.source.end > pre.base_start()
-            {
-                return false;
-            }
-            let i = self
-                .diagnostics
-                .runs
-                .partition_point(|(r, _)| r.end <= a.source.start);
-            !self.diagnostics.runs[i..]
-                .iter()
-                .take_while(|(r, _)| r.start < a.source.end)
-                .any(|(_, s)| *s == typeditor_core::contracts::Severity::Error)
+    // A broad diagnostic on a broken parent should not uncover every
+    // verified child. Edits retire touched content in AtomStore instead.
+    fn visible_atoms(&self) -> impl Iterator<Item = ProjectedAtom<'_>> {
+        self.analysis.atoms.iter().filter_map(move |a| {
+            let source = if let Some(pre) = &self.preedit {
+                pre.projected_range(self.committed.len(), &a.source)?
+            } else {
+                a.source.clone()
+            };
+            (!intersects(&self.selection, &source)).then_some(ProjectedAtom {
+                source,
+                visual: &a.visual,
+            })
         })
     }
     fn query(&self, query_id: u64, byte_offset: usize) -> CursorQuery {

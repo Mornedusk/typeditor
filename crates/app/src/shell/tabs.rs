@@ -3,7 +3,143 @@ use super::*;
 use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
 
+use gpui_component::{VirtualListScrollHandle, h_virtual_list};
+use std::rc::Rc;
+struct TabMeta {
+    id: TabId,
+    path: PathBuf,
+    label: SharedString,
+    hint: SharedString,
+    ext: String,
+    dirty: bool,
+    active: bool,
+    width: Pixels,
+}
+impl Default for TabStrip {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            indices: HashMap::new(),
+            invalid: true,
+            #[cfg(test)]
+            rebuilds: 0,
+            sizes: Rc::default(),
+            scroll: VirtualListScrollHandle::new(),
+            active: None,
+        }
+    }
+}
+pub(super) struct TabStrip {
+    rows: Vec<TabMeta>,
+    indices: HashMap<TabId, usize>,
+    invalid: bool,
+    #[cfg(test)]
+    pub(super) rebuilds: usize,
+    sizes: Rc<Vec<Size<Pixels>>>,
+    scroll: VirtualListScrollHandle,
+    active: Option<TabId>,
+}
+impl TabStrip {
+    pub(super) fn index(&self, id: TabId) -> Option<usize> {
+        if self.invalid {
+            return None;
+        }
+        self.indices.get(&id).copied()
+    }
+    pub(super) fn invalidate(&mut self) {
+        self.invalid = true;
+    }
+    pub(super) fn dirty(&mut self, id: FileId, dirty: bool) {
+        if let Some(&i) = self.indices.get(&TabId::Text(id)) {
+            self.rows[i].dirty = dirty;
+        }
+    }
+    fn activate(&mut self, active: Option<TabId>) {
+        if self.active == active {
+            return;
+        }
+        if let Some(&i) = self.active.and_then(|id| self.indices.get(&id)) {
+            self.rows[i].active = false;
+        }
+        if let Some(&i) = active.and_then(|id| self.indices.get(&id)) {
+            self.rows[i].active = true;
+            self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        self.active = active;
+    }
+}
 impl Workbench {
+    pub(super) fn refresh_tabs(&mut self, w: &Window, cx: &App) {
+        // A dirty or active transition changes only chrome, never measured
+        // content. Keep the same item widths and virtual-list geometry.
+        if !self.layout.tab_strip.invalid {
+            self.layout.tab_strip.activate(self.session.active);
+            return;
+        }
+        let system = w.text_system();
+        let font = system.resolve_font(&w.text_style().font());
+        let mut counts = HashMap::new();
+        for (_, path) in self.tab_paths() {
+            *counts.entry(path.file_name()).or_insert(0usize) += 1;
+        }
+        let rows = self
+            .tab_paths()
+            .enumerate()
+            .map(|(i, (id, path))| {
+                let filename = name(path);
+                let label = if counts[&path.file_name()] > 1 {
+                    path.strip_prefix(
+                        self.session
+                            .project
+                            .as_ref()
+                            .map_or(Path::new(""), |p| p.root()),
+                    )
+                    .unwrap_or(path)
+                    .display()
+                    .to_string()
+                } else {
+                    filename
+                };
+                let width = label
+                    .chars()
+                    .map(|c| system.layout_width(font, px(13.), c))
+                    .sum::<Pixels>()
+                    .ceil()
+                    .min(px(260.))
+                    + px(58.);
+                TabMeta {
+                    id,
+                    path: path.to_owned(),
+                    label: label.into(),
+                    hint: path.display().to_string().into(),
+                    ext: path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase(),
+                    active: false,
+                    dirty: self.session.tabs.get(i).is_some_and(|t| t.dirty(cx)),
+                    width,
+                }
+            })
+            .collect::<Vec<_>>();
+        let strip = &mut self.layout.tab_strip;
+        strip.invalid = false;
+        #[cfg(test)]
+        {
+            strip.rebuilds += 1;
+        }
+        strip.indices = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.id, i))
+            .collect();
+        strip.active = None;
+        strip.sizes = Rc::new(rows.iter().map(|r| size(r.width, px(28.))).collect());
+        strip.rows = rows;
+        strip.activate(self.session.active);
+    }
+
     fn tab_paths(&self) -> impl Iterator<Item = (TabId, &Path)> {
         self.session
             .tabs
@@ -81,122 +217,138 @@ impl Workbench {
         }
     }
     pub(super) fn tabs(&self, cx: &mut Cx) -> Stateful<Div> {
-        let ui = self.ui();
-        let th = self.theme;
+        let strip = &self.layout.tab_strip;
+        let list = h_virtual_list(
+            cx.entity(),
+            "visible-tabs",
+            strip.sizes.clone(),
+            |s, range, _, cx| range.map(|i| s.tab_item(i, cx)).collect(),
+        )
+        .track_scroll(&strip.scroll)
+        .gap(px(4.))
+        .w_full()
+        .h(px(28.));
         row()
             .id("tabs")
             .debug_selector(|| "file-tabs".into())
             .w_full()
             .h(px(METRICS.toolbar_height))
-            .border_b_1()
-            .border_color(rgb(ui.border_subtle))
+            .relative()
             .flex_shrink_0()
-            .gap(px(4.))
-            .px(px(4.))
-            .bg(rgb(ui.bg_sidebar))
-            .overflow_x_scroll()
-            .children(self.tab_paths().enumerate().map(|(i, (id, path))| {
-                let active = self.session.active == Some(id);
-                let dirty = self.session.tabs.get(i).is_some_and(|t| t.dirty(cx));
-                let hint = path.display().to_string();
-                let label = if dirty {
-                    format!("{} · {}", name(path), self.t(K::Unsaved))
-                } else {
-                    name(path)
-                };
-                let typ = project::is_typ(path);
-                let (glyph, color) = match path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "typ" => ("file-typst", ui.accent_fg),
-                    "bib" | "yaml" | "yml" => ("file-bib", th.link()),
-                    "pdf" => ("file-pdf", th.pdf_fg()),
-                    "svg" => ("file-svg", th.image_fg()),
-                    "md" => ("file-md", th.icon_fg()),
-                    "json" => ("file-json", th.icon_fg()),
-                    "toml" => ("file-toml", th.icon_fg()),
-                    _ if media::Kind::of(path) == Some(media::Kind::Image) => {
-                        ("file-png", th.image_fg())
-                    }
-                    _ => ("file-generic", th.icon_fg()),
-                };
-                self.pill(("file", i), active)
-                    .debug_selector(move || format!("file-tab-{i}"))
-                    .group("file-tab")
-                    .aria_label(label)
-                    .py_0()
-                    .pr(px(2.))
-                    .gap(px(6.))
-                    .when(active && !self.layout.window_active, |d| {
-                        d.bg(rgb(th.tab_inactive_bg()))
-                            .border_color(rgb(ui.border_strong))
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| s.select_tab(id, w, cx)))
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |s, _, w, cx| s.close_selected(id, w, cx)),
+            .px(px(typeditor_theme::contracts::PANE_PADDING_X))
+            .bg(rgb(self.ui().bg_sidebar))
+            .child(list)
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(rgb(self.ui().border_subtle)),
+            )
+    }
+    fn tab_item(&self, i: usize, cx: &mut Cx) -> Stateful<Div> {
+        let ui = self.ui();
+        let th = self.theme;
+        let meta = &self.layout.tab_strip.rows[i];
+        let (id, active, dirty, path) = (meta.id, meta.active, meta.dirty, &meta.path);
+        let label = if dirty {
+            SharedString::from(format!("{} · {}", meta.label, self.t(K::Unsaved)))
+        } else {
+            meta.label.clone()
+        };
+        let hint = meta.hint.clone();
+        let typ = project::is_typ(path);
+        let (glyph, color) = match meta.ext.as_str() {
+            "typ" => ("file-typst", ui.accent_fg),
+            "bib" | "yaml" | "yml" => ("file-bib", th.link()),
+            "pdf" => ("file-pdf", th.pdf_fg()),
+            "svg" => ("file-svg", th.image_fg()),
+            "md" => ("file-md", th.icon_fg()),
+            "json" => ("file-json", th.icon_fg()),
+            "toml" => ("file-toml", th.icon_fg()),
+            _ if media::Kind::of(path) == Some(media::Kind::Image) => ("file-png", th.image_fg()),
+            _ => ("file-generic", th.icon_fg()),
+        };
+        self.pill(("file", i), active)
+            .w(meta.width)
+            .debug_selector(move || format!("file-tab-{i}"))
+            .group("file-tab")
+            .aria_label(label)
+            .py_0()
+            .pr(px(2.))
+            .gap(px(6.))
+            .when(active && !self.layout.window_active, |d| {
+                d.bg(rgb(th.tab_inactive_bg()))
+                    .border_color(rgb(ui.border_strong))
+            })
+            .on_click(cx.listener(move |s, _, w, cx| s.select_tab(id, w, cx)))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |s, _, w, cx| s.close_selected(id, w, cx)),
+            )
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .child(icon(glyph, 14., color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_ellipsis_middle()
+                    .child(meta.label.clone()),
+            )
+            .child(
+                self.action(("close-tab", i), "", false, cx, move |s, w, cx| {
+                    s.close_selected(id, w, cx)
+                })
+                .relative()
+                .size(px(18.))
+                .rounded(px(ROW_RADIUS))
+                .px_0()
+                .aria_label(self.t(K::CloseTab))
+                .when(dirty && !active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .group_hover("file-tab", |d| d.invisible())
+                            .child(icon("dirty", 16., ui.text_secondary)),
                     )
-                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                    .child(icon(glyph, 14., color))
-                    .child(div().truncate().max_w(px(260.)).child(name(path)))
-                    .child(
-                        self.action(("close-tab", i), "", false, cx, move |s, w, cx| {
-                            s.close_selected(id, w, cx)
+                })
+                .child(
+                    div()
+                        .flex()
+                        .when(!active, |d| {
+                            d.invisible().group_hover("file-tab", |d| d.visible())
                         })
-                        .relative()
-                        .w(px(16.))
-                        .h(px(20.))
-                        .mr(px(2.))
-                        .rounded(px(ROW_RADIUS))
-                        .px_0()
-                        .aria_label(self.t(K::CloseTab))
-                        .when(dirty && !active, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .group_hover("file-tab", |d| d.invisible())
-                                    .child(icon("dirty", 16., ui.text_secondary)),
+                        .child(icon("x", 11., ui.text_secondary)),
+                ),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    let items = [
+                        (K::CloseTab, "x"),
+                        (K::CloseOthers, "circle-x"),
+                        (K::CloseAll, "collapse-all"),
+                        (K::CopyPath, "copy"),
+                        (K::CopyRelativePath, "link"),
+                        (K::RevealInFileManager, "folder-open"),
+                        (K::SetAsMainEntry, "pin"),
+                        (K::JumpToPreview, "preview"),
+                    ]
+                    .map(|(key, glyph)| {
+                        MenuRow::new(s.t(key), Some(glyph), Command::Tab(id, key))
+                            .divider(matches!(key, K::CopyPath | K::SetAsMainEntry))
+                            .enabled(
+                                !matches!((key, id), (K::JumpToPreview, TabId::Media(_)))
+                                    && (key != K::SetAsMainEntry || typ),
                             )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .when(!active, |d| {
-                                    d.invisible().group_hover("file-tab", |d| d.visible())
-                                })
-                                .child(icon("x", 11., ui.text_secondary)),
-                        ),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                            cx.stop_propagation();
-                            w.prevent_default();
-                            let items = [
-                                (K::CloseTab, "x"),
-                                (K::CloseOthers, "circle-x"),
-                                (K::CloseAll, "collapse-all"),
-                                (K::CopyPath, "copy"),
-                                (K::CopyRelativePath, "link"),
-                                (K::RevealInFileManager, "folder-open"),
-                                (K::SetAsMainEntry, "pin"),
-                                (K::JumpToPreview, "preview"),
-                            ]
-                            .map(|(key, glyph)| {
-                                MenuRow::new(s.t(key), Some(glyph), Command::Tab(id, key))
-                                    .divider(matches!(key, K::CopyPath | K::SetAsMainEntry))
-                                    .enabled(
-                                        !matches!((key, id), (K::JumpToPreview, TabId::Media(_)))
-                                            && (key != K::SetAsMainEntry || typ),
-                                    )
-                            });
-                            s.open_menu(ContextMenu::new(e.position, items), w, cx);
-                        }),
-                    )
-            }))
+                    });
+                    s.open_menu(ContextMenu::new(e.position, items), w, cx);
+                }),
+            )
     }
 }

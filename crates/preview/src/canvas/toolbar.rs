@@ -13,8 +13,11 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use smallvec::SmallVec;
-use typeditor_theme::contracts::{POPOVER_RADIUS, ROW_RADIUS, TAB_RADIUS};
-const HEIGHT: f32 = 41.;
+use typeditor_theme::{
+    contracts::{PANE_PADDING_X, ROW_RADIUS},
+    tokens::{popup_frame, popup_frame_compact},
+};
+const HEIGHT: f32 = 40.;
 const ZOOM_WIDTH: f32 = 52.;
 
 fn zoom_presets(
@@ -109,7 +112,6 @@ struct ToolbarPlan {
     navigation: bool,
     thumbnails: bool,
     fits: bool,
-    inset: f32,
     divider: bool,
 }
 impl Captions {
@@ -118,15 +120,19 @@ impl Captions {
     }
     fn plan(&self, width: f64) -> ToolbarPlan {
         // Page slot, zoom, preset arrow, sync, dark paper, export, six
-        // gaps and two minimum insets. Only optional controls use spare space.
-        let base = f64::from(ZOOM_WIDTH) + 4. * 24. + 16. + 2. * f64::from(self.page_width());
+        // gaps and two fixed pane insets. Only optional controls use spare space.
+        let base = f64::from(ZOOM_WIDTH)
+            + 4. * 24.
+            + 12.
+            + 2. * f64::from(PANE_PADDING_X)
+            + 2. * f64::from(self.page_width());
         let spare = width - base;
         // Reserve the strip toggle before the navigation shortcuts. Page
         // and zoom are still directly editable when those shortcuts fold.
         let thumbs = 26.;
         let nav = thumbs + 4. * 26.;
         let fits = nav + 2. * 26.;
-        // Only spend leftover pixels on the wider desktop insets and divider.
+        // One divider adds a pixel, two margins and one gap.
         let used = [fits, nav, thumbs]
             .into_iter()
             .find(|&budget| spare >= budget)
@@ -136,8 +142,7 @@ impl Captions {
             navigation: spare >= nav,
             thumbnails: spare >= thumbs,
             fits: spare >= fits,
-            inset: 2. + (extra as f32 / 2.).min(6.),
-            divider: extra >= 12. + 15.,
+            divider: extra >= 15.,
         }
     }
 
@@ -332,7 +337,7 @@ impl PreviewCanvas {
             .role(Role::Button)
             .aria_label(label.clone())
             .h(px(24.))
-            .rounded(px(TAB_RADIUS))
+            .rounded(px(ROW_RADIUS))
             .when(icon.is_some(), |d| d.w(px(24.)).flex_none())
             .when(icon.is_some(), |d| match key {
                 K::NextPage => d.debug_selector(|| "preview-next".into()),
@@ -461,13 +466,7 @@ impl PreviewCanvas {
                 }
                 cx.notify();
             }))
-            .w(px(164.))
-            .rounded(px(POPOVER_RADIUS))
-            .p(px(4.))
-            .bg(rgb(self.surfaces.popup_bg))
-            .border_color(rgb(self.surfaces.popup_border))
-            .text_color(rgb(ui.text_primary))
-            .text_size(px(12.))
+            .appearance(false)
             .when(open, |menu| {
                 let rows = zoom_presets(self.tr.as_ref())
                     .enumerate()
@@ -506,11 +505,18 @@ impl PreviewCanvas {
                             .child(label)
                     });
                 menu.child(
-                    div()
-                        .id("preview-zoom-list")
-                        .max_h((self.area.paper.size.height - px(16.)).max(px(50.)))
-                        .overflow_y_scroll()
-                        .children(rows),
+                    popup_frame(self.mode)
+                        .w(px(164.))
+                        .p(px(4.))
+                        .text_color(rgb(ui.text_primary))
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .id("preview-zoom-list")
+                                .max_h((self.area.paper.size.height - px(16.)).max(px(50.)))
+                                .overflow_y_scroll()
+                                .children(rows),
+                        ),
                 )
             })
     }
@@ -534,11 +540,19 @@ impl PreviewCanvas {
             .h(px(HEIGHT))
             .bg(rgb(self.ui.bg_editor))
             .debug_selector(|| "preview-toolbar".into())
-            .px(px(plan.inset))
+            .px(px(PANE_PADDING_X))
             .gap(px(2.))
             .text_size(px(12.))
-            .border_b_1()
-            .border_color(rgb(self.ui.border_subtle))
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(1.))
+                    .bg(rgb(self.ui.border_subtle)),
+            )
             .when(plan.thumbnails, |d| {
                 d.child(icon(K::Thumbnails, "icons/thumbnails.svg"))
             })
@@ -577,14 +591,9 @@ impl PreviewCanvas {
         let width = f64::from(self.area.body.size.width);
         let text = |key| SharedString::new(self.tr.text(key));
         let panel = || {
-            div()
+            popup_frame_compact(self.mode)
                 .absolute()
-                .rounded(px(7.))
-                .bg(rgb(self.surfaces.popup_bg))
-                .border_1()
-                .border_color(rgb(self.surfaces.popup_border))
                 .text_size(px(12.))
-                .shadow_md()
                 .px(px(8.))
                 .py(px(4.))
         };
@@ -638,7 +647,7 @@ impl PreviewCanvas {
                     .flex()
                     .justify_center()
                     .child(
-                        div()
+                        popup_frame(self.mode)
                             .id("preview-compile-notice")
                             .occlude()
                             .flex()
@@ -647,12 +656,7 @@ impl PreviewCanvas {
                             .items_center()
                             .gap(px(6.))
                             .p(px(6.))
-                            .rounded(px(POPOVER_RADIUS))
-                            .bg(rgb(self.surfaces.popup_bg))
-                            .border_1()
-                            .border_color(rgb(self.surfaces.popup_border))
                             .text_size(px(12.))
-                            .shadow_md()
                             .child(div().px(px(4.)).child(message))
                             .child(self.button(K::RetryCompile, Some(retry.into()), cx)),
                     )
@@ -806,9 +810,9 @@ mod tests {
         let mut captions = Captions::default();
         let tr = I18nBundle::default();
         for (total, thumbs, nav, fits) in [
-            (9, 238., 342., 394.),
-            (22, 254., 358., 410.),
-            (3000, 286., 390., 442.),
+            (9, 250., 354., 406.),
+            (22, 266., 370., 422.),
+            (3000, 298., 402., 454.),
         ] {
             captions.update(1, total, 1., &tr);
             for width in [320., 352., 400.] {

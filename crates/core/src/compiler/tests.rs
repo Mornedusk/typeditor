@@ -163,7 +163,7 @@ struct Provider {
     validation: Mutex<Option<Gate>>,
     requests: Mutex<Vec<BuildId>>,
     validations: Mutex<Vec<(BuildId, CompileOutcome)>>,
-    conflict: Mutex<Option<BuildId>>,
+    validation_result: Mutex<Option<Result<ReadSetStatus, ServiceError>>>,
 }
 impl Drop for Provider {
     fn drop(&mut self) {
@@ -201,11 +201,10 @@ impl WorldProvider for Provider {
         if let Some(g) = self.validation.lock().take() {
             g.block()
         }
-        Ok(self
-            .conflict
+        self.validation_result
             .lock()
             .take()
-            .map_or(ReadSetStatus::Valid, ReadSetStatus::Conflict))
+            .unwrap_or(Ok(ReadSetStatus::Valid))
     }
 }
 fn publish(c: &Compiler, rx: &Receiver<()>, id: BuildId) -> Arc<BuildPublication> {
@@ -319,6 +318,127 @@ fn rendered(frame: &Frame, output: &mut String) {
 }
 
 #[test]
+fn cancel_clears_pending_debounced_build_and_wakes_subscribers() {
+    // Hold the shared scheduler until Stop wins admission, even if this test
+    // thread is descheduled for longer than the debounce window.
+    let (other, busy, done) = Provider::setup("Occupy scheduler", "");
+    let (gate, entered, resume) = Gate::new();
+    *other.gate.lock() = Some(gate);
+    busy.request(build(1), BuildTrigger::Refresh).unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+
+    let (provider, compiler, wake) = Provider::setup("Edit", "");
+    let second = compiler.subscribe();
+    compiler.request(build(2), BuildTrigger::Edit).unwrap();
+    let deadline = compiler.entry.state.lock().pending.unwrap().due;
+    assert_eq!(compiler.status().pending, Some(build(2)));
+    compiler.cancel().unwrap();
+    assert_eq!(compiler.status().pending, None);
+    assert_eq!(compiler.status().running, None);
+    wake.try_recv().unwrap();
+    second.try_recv().unwrap();
+    assert!(matches!(
+        compiler.request(build(1), BuildTrigger::Refresh),
+        Err(ServiceError::Stale)
+    ));
+    resume.send(()).unwrap();
+    done.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        wake.recv_deadline(deadline),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
+    assert!(compiler.latest().is_none());
+    assert!(provider.requests.lock().is_empty());
+    compiler.shutdown();
+    assert!(matches!(compiler.cancel(), Err(ServiceError::Stopped)));
+}
+
+#[test]
+fn cancel_discards_in_flight_build_and_allows_subsequent_compile() {
+    let (provider, compiler, wake) = Provider::setup("Before", "");
+    let first = publish(&compiler, &wake, build(1));
+    let timing = compiler.entry.state.lock().timing.ewma;
+    let (released, retired) = bounded(1);
+    *provider.released.lock() = Some(released);
+    provider.text.lock().0 = "#unknown_variable".into();
+    let (gate, entered, resume) = Gate::new();
+    *provider.gate.lock() = Some(gate);
+    compiler.request(build(2), BuildTrigger::Refresh).unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(compiler.status().running, Some(build(2)));
+    compiler.request(build(3), BuildTrigger::Edit).unwrap();
+    compiler.cancel().unwrap();
+    wake.try_recv().unwrap();
+    assert!(compiler.status().running.is_none());
+    assert!(compiler.status().pending.is_none());
+    assert_eq!(compiler.entry.state.lock().running, Some(build(2)));
+    resume.send(()).unwrap();
+
+    // A publication on another entry proves the single-flight slot was
+    // released. Cancellation itself must produce no second wake.
+    let (_, other, completed) = Provider::setup("Next entry", "");
+    publish(&other, &completed, build(1));
+    assert_eq!(
+        retired.recv_timeout(WAIT).unwrap(),
+        (build(2), "typst-maintenance".to_owned())
+    );
+    assert!(wake.is_empty());
+    assert!(Arc::ptr_eq(&first, &compiler.latest().unwrap()));
+    assert_eq!(compiler.entry.state.lock().timing.ewma, timing);
+    assert_eq!(compiler.entry.state.lock().cancelled, None);
+    provider.text.lock().0 = "After".into();
+    let next = publish(&compiler, &wake, build(3));
+    assert_eq!(next.sequence, first.sequence + 1);
+    assert_eq!(next.outcome, CompileOutcome::Success);
+    assert_eq!(*provider.requests.lock(), [build(1), build(2), build(3)]);
+}
+
+#[test]
+fn cancelled_validation_cannot_displace_same_id_refresh() {
+    for result in [
+        Ok(ReadSetStatus::Valid),
+        Ok(ReadSetStatus::Conflict(build(2))),
+        Err(ServiceError::Other("discarded failure".into())),
+        Err(ServiceError::NotReady),
+    ] {
+        refresh_during_cancelled_validation(result);
+    }
+}
+
+fn refresh_during_cancelled_validation(result: Result<ReadSetStatus, ServiceError>) {
+    let (provider, compiler, wake) = Provider::setup("First attempt", "");
+    let id = build(1);
+    let (gate, entered, resume) = Gate::new();
+    *provider.validation.lock() = Some(gate);
+    *provider.validation_result.lock() = Some(result);
+    compiler.request(id, BuildTrigger::Initial).unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    compiler.cancel().unwrap();
+    wake.try_recv().unwrap();
+    let (next_gate, next_entered, next_resume) = Gate::new();
+    *provider.gate.lock() = Some(next_gate);
+    provider.text.lock().0 = "Second attempt".into();
+    compiler.request(id, BuildTrigger::Refresh).unwrap();
+    assert_eq!(compiler.status().pending, Some(id));
+    assert_eq!(compiler.status().running, None);
+    assert_eq!(*provider.requests.lock(), [id]);
+    resume.send(()).unwrap();
+    next_entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(compiler.status().running, Some(id));
+    assert_eq!(compiler.status().pending, None);
+    assert!(compiler.entry.state.lock().timing.ewma.is_none());
+    assert!(compiler.latest().is_none());
+    assert!(wake.is_empty());
+    next_resume.send(()).unwrap();
+    wake.recv_timeout(WAIT).unwrap();
+    let published = compiler.latest().unwrap();
+    assert_eq!((published.id, published.sequence), (id, 1));
+    assert_eq!(published.outcome, CompileOutcome::Success);
+    assert!(!published.last_success.as_ref().unwrap().is_incremental);
+    assert_eq!(*provider.requests.lock(), [id, id]);
+}
+
+#[test]
 fn actual_single_flight_twenty_edits_only_latest_survives() {
     let (p, c, rx) = Provider::setup("Start", "");
     let (gate, entered, resume) = Gate::new();
@@ -367,7 +487,7 @@ fn rejected_after_index_and_read_set_conflict() {
         c.latest().unwrap().last_success.as_ref().unwrap().id,
         build(2)
     );
-    *p.conflict.lock() = Some(build(4));
+    *p.validation_result.lock() = Some(Ok(ReadSetStatus::Conflict(build(4))));
     c.request(build(3), BuildTrigger::Refresh).unwrap();
     rx.recv_timeout(WAIT).unwrap();
     assert_eq!(c.latest().unwrap().sequence, 2);

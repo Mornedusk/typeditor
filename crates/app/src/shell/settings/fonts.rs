@@ -300,6 +300,14 @@ impl Workbench {
                 narrow,
             ))
             .child(self.toggle(
+                cfg.label(L::AutoSave),
+                L::AutoSaveHint,
+                cfg.auto_save,
+                narrow,
+                cx,
+                |s, w, cx| s.change_settings(w, cx, |c| c.auto_save = !c.auto_save),
+            ))
+            .child(self.toggle(
                 self.t(K::FormatOnSave),
                 L::FormatHint,
                 cfg.format,

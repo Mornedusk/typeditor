@@ -86,7 +86,7 @@ pub(super) fn detect(
     })
 }
 
-pub(super) fn unavailable(message: &str) -> ProbeReport {
+pub(super) fn unavailable(message: &'static str) -> ProbeReport {
     ProbeReport {
         available: false,
         resolved_path: None,
@@ -103,6 +103,57 @@ pub(super) fn disabled() -> ProbeReport {
 pub(super) enum Check {
     Version,
     VersionOrHelp,
+}
+
+pub(super) fn harness_home(var: &str, fallback: &str) -> Option<PathBuf> {
+    env::var_os(var)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| under(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, fallback))
+}
+
+pub(super) fn resolve_executable(
+    adapter: &dyn HarnessAdapter,
+    profile: &HarnessProfile,
+) -> Option<PathBuf> {
+    if !profile.enabled {
+        return None;
+    }
+    let path = profile
+        .executable_path
+        .clone()
+        .or_else(|| adapter.detect().map(|d| d.executable_path))?;
+    path::absolute(path).ok().filter(|p| executable(p))
+}
+
+/// Catalogs use stdout only. Drain diagnostics without retaining their contents.
+/// Reject oversized or truncated structured data instead of parsing a prefix.
+pub(super) fn catalog_stdout(
+    adapter: &dyn HarnessAdapter,
+    profile: &HarnessProfile,
+    args: &[&str],
+) -> Option<String> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let mut command = Command::new(resolve_executable(adapter, profile)?);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = &profile.working_dir {
+        command.current_dir(cwd);
+    }
+    let (out, _) = collect(
+        &mut command,
+        Instant::now() + Duration::from_secs(8),
+        LIMIT + 1,
+        0,
+    )
+    .ok()?;
+    if out.len() > LIMIT {
+        return None;
+    }
+    String::from_utf8(out).ok()
 }
 
 pub(super) fn check(
@@ -183,11 +234,17 @@ fn run(
         },
         Err(failure) => ProbeReport {
             resolved_path: Some(path),
-            ..unavailable(&match failure {
+            available: false,
+            version: None,
+            message: match failure {
                 Failure::Timeout => "探测超时，已终止探测。".into(),
-                Failure::Io(kind) => format!("无法启动程序或读取探测结果（{kind}）。"),
-                Failure::Exit(status) => format!("程序探测失败（{status}）。"),
-            })
+                Failure::Io(io::ErrorKind::PermissionDenied) => "没有启动助手的权限。".into(),
+                Failure::Io(_) => "无法启动程序或读取探测结果。".into(),
+                Failure::Exit(status) => match status.code() {
+                    Some(code) => format!("程序探测失败（退出码 {code}）。"),
+                    None => "探测进程异常终止。".into(),
+                },
+            },
         },
     }
 }
@@ -237,10 +294,20 @@ fn execute(
 }
 
 fn run_command(command: &mut Command, deadline: Instant) -> Result<Option<String>, Failure> {
+    let (out, err) = collect(command, deadline, CAPTURE_LIMIT, CAPTURE_LIMIT)?;
+    Ok(version(&out).or_else(|| version(&err)))
+}
+
+fn collect(
+    command: &mut Command,
+    deadline: Instant,
+    out_limit: usize,
+    err_limit: usize,
+) -> Result<(Vec<u8>, Vec<u8>), Failure> {
     remaining(deadline)?;
     let mut process = process::spawn(command, deadline)?;
-    let mut out = Capture::new(process.child.stdout.take())?;
-    let mut err = Capture::new(process.child.stderr.take())?;
+    let mut out = Capture::new(process.child.stdout.take(), out_limit)?;
+    let mut err = Capture::new(process.child.stderr.take(), err_limit)?;
     // One bounded read per pipe per iteration. Even an endless stream on
     // stdout cannot starve stderr, the child status check or the deadline.
     let mut buf = [0; CAPTURE_LIMIT];
@@ -261,42 +328,69 @@ fn run_command(command: &mut Command, deadline: Instant) -> Result<Option<String
     drop(process);
     // All launcher output is already buffered. Don't wait for EOF: even a
     // process outside the group holding a duplicate cannot block this probe.
-    let version = out
-        .finish(&mut buf, deadline)?
-        .or(err.finish(&mut buf, deadline)?);
+    let out = out.finish(&mut buf, deadline)?;
+    let err = err.finish(&mut buf, deadline)?;
     remaining(deadline)?;
-    Ok(version)
+    Ok((out, err))
 }
 
 struct Capture<R> {
     reader: R,
     prefix: Vec<u8>,
+    limit: usize,
 }
 
 impl<R: Read + platform::Pipe> Capture<R> {
-    fn new(reader: Option<R>) -> io::Result<Self> {
+    fn new(reader: Option<R>, limit: usize) -> io::Result<Self> {
         Ok(Self {
             reader: reader.ok_or(io::ErrorKind::BrokenPipe)?,
             prefix: Vec::new(),
+            limit,
         })
     }
 
     fn pump(&mut self, buf: &mut [u8]) -> io::Result<bool> {
         let n = platform::read_ready(&mut self.reader, buf)?;
         self.prefix
-            .extend_from_slice(&buf[..n.min(CAPTURE_LIMIT - self.prefix.len())]);
+            .extend_from_slice(&buf[..n.min(self.limit - self.prefix.len())]);
         Ok(n != 0)
     }
 
-    fn finish(mut self, buf: &mut [u8], deadline: Instant) -> Result<Option<String>, Failure> {
-        while self.prefix.len() < CAPTURE_LIMIT && self.pump(buf)? {
+    fn finish(mut self, buf: &mut [u8], deadline: Instant) -> Result<Vec<u8>, Failure> {
+        while self.prefix.len() < self.limit && self.pump(buf)? {
             remaining(deadline)?;
         }
-        Ok(first_line(&self.prefix))
+        Ok(self.prefix)
     }
 }
 
-pub(super) fn first_line(bytes: &[u8]) -> Option<String> {
+// Some CLIs report their version on stderr even on success. Extract only
+// a short program label and a dotted numeric version, never a diagnostic line.
+fn version(bytes: &[u8]) -> Option<String> {
+    let line = first_line(bytes)?;
+    let mut tokens = line.split_whitespace();
+    let first = tokens.next()?;
+    let numeric = |s: &str| {
+        let s = s.strip_prefix('v').unwrap_or(s);
+        s.contains('.')
+            && s.split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if numeric(first) {
+        return Some(first.to_owned());
+    }
+    let (name, number, separator) = match first.rsplit_once('-') {
+        Some((name, number)) if numeric(number) => (name, number, "-"),
+        _ => (first, tokens.next()?, " "),
+    };
+    (name.len() <= 32
+        && !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+        && numeric(number))
+    .then(|| format!("{name}{separator}{number}"))
+}
+
+fn first_line(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let mut chars = text.chars().peekable();
     let mut line = String::new();

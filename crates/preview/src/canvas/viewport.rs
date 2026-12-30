@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     contracts::{RenderDemand, TileRect},
-    layout::{PaperRect, dpi_bucket},
+    layout::dpi_bucket,
 };
 use gpui::{
     BoxShadow, ClickEvent, ContentMask, Element, ElementId, GlobalElementId, Hsla,
@@ -174,11 +174,41 @@ impl Element for PaperViewport {
     }
 }
 
-fn bounds_at(origin: Point<Pixels>, r: PaperRect) -> Bounds<Pixels> {
-    Bounds::new(
-        origin + point(px(r.x as f32), px(r.y as f32)),
-        size(px(r.width as f32), px(r.height as f32)),
+fn beacon_bounds(
+    mark: BeaconTarget,
+    limits: &std::ops::Range<f64>,
+    paper: Bounds<Pixels>,
+    well: Bounds<Pixels>,
+    scale: f64,
+    device: f64,
+) -> Option<Bounds<Pixels>> {
+    let x = f64::from(paper.left());
+    let y = f64::from(paper.top());
+    let snap = |p: f64| px(((p * device).round() / device) as f32);
+    let left = x + mark.x_pt * scale;
+    let top = y + mark.y_pt * scale;
+    let right = left + mark.width_pt * scale;
+    let bottom = top + mark.height_pt * scale;
+    let clip = paper.intersect(&well);
+    if right <= f64::from(clip.left())
+        || left >= f64::from(clip.right())
+        || bottom <= f64::from(clip.top())
+        || top >= f64::from(clip.bottom())
+    {
+        return None;
+    }
+    let band = Bounds::from_corners(
+        point(
+            snap(left - 3.),
+            snap((top - 1.).max(y + limits.start * scale)),
+        ),
+        point(
+            snap(right + 3.),
+            snap((bottom + 1.).min(y + limits.end * scale)),
+        ),
     )
+    .intersect(&clip);
+    (!band.is_empty()).then_some(band)
 }
 
 fn tile_bounds(paper: Bounds<Pixels>, rect: TileRect, scale: f32) -> Bounds<Pixels> {
@@ -361,8 +391,10 @@ impl PreviewCanvas {
                             ),
                         );
                         self.paint_page(window, id, page, device.full, paper, previous);
+                        if self.nav.beacon.is_some_and(|mark| mark.page_1based == page) {
+                            self.paint_beacon(window, paper, now, cx);
+                        }
                     }
-                    self.paint_beacon(window, now);
                     if let Some(t) = self.nav.thumb() {
                         paint_vertical_scrollbar(
                             window,
@@ -442,7 +474,7 @@ impl PreviewCanvas {
         let scale = window.scale_factor();
         let density = (self.nav.view.scale() * self.nav.scale) as f32;
         // A whole page and a grid use the exact same admission path.
-        // Never stretch a cold tile, a thumbnail, or the previous zoom.
+        // Only a completely cold jump may borrow an existing whole image.
         let mut drawn = None;
         for key in self.engine.visible_tiles(page) {
             let target = tile_bounds(bounds, key.tile_rect, scale);
@@ -450,7 +482,7 @@ impl PreviewCanvas {
                 drawn = Some(Drawn {
                     id,
                     sequence,
-                    key: (key.tile_rect == full).then_some(key),
+                    key: Some(key),
                     density,
                     paper: self.paper,
                 });
@@ -471,6 +503,19 @@ impl PreviewCanvas {
             )
         {
             drawn = Some(old);
+        }
+        if drawn.is_none()
+            && let Some(key) = self.engine.cold_placeholder(page)
+            && self.images.paint(key, bounds, &mut self.engine, window)
+        {
+            // Never promote a borrowed image to retained native coverage.
+            drawn = Some(Drawn {
+                id,
+                sequence,
+                key: None,
+                density,
+                paper: self.paper,
+            });
         }
         let stale = self.builds.failure.is_some()
             || self.builds.success != Some(id)
@@ -532,6 +577,10 @@ impl PreviewCanvas {
             self.wake = None;
             return;
         };
+        self.schedule_wake(now, until, cx);
+    }
+
+    fn schedule_wake(&mut self, now: u64, until: u64, cx: &mut Context<Self>) {
         // Input events can extend a hold every frame. Reuse an already
         // scheduled earlier wake instead of replacing a task per event.
         if self
@@ -556,55 +605,51 @@ impl PreviewCanvas {
         ));
     }
 
-    fn paint_beacon(&mut self, window: &mut Window, now: u64) {
-        let Some(b) = self.nav.beacon else {
+    fn paint_beacon(
+        &mut self,
+        window: &mut Window,
+        paper: Bounds<Pixels>,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(b), Some(limits)) = (self.nav.beacon, &self.nav.probe.limits) else {
             return;
         };
-        if !self.displayed_build().is_some_and(|id| {
-            self.images
-                .matches(b.page_1based, id, self.builds.success_sequence)
+        if !self.active_build().is_some_and(|id| {
+            self.builds.current(id)
+                && self
+                    .images
+                    .matches(b.page_1based, id, self.builds.success_sequence)
         }) {
             return;
         }
-        let v = self.nav.view;
-        let Some((x, y)) = self.nav.layout.point(
-            v,
-            PagePosition {
-                page_1based: b.page_1based,
-                x_pt: b.x_pt,
-                y_pt: b.y_pt,
-            },
+        let Some(band) = beacon_bounds(
+            b,
+            limits,
+            paper,
+            self.area.paper,
+            self.nav.view.scale(),
+            self.nav.scale,
         ) else {
             return;
         };
-        let r = PaperRect {
-            x: x - 3.,
-            y: y - 3.,
-            width: (b.width_pt.max(0.) * v.scale() + 6.).max(24.),
-            height: (b.height_pt.max(0.) * v.scale() + 6.).max(16.),
-        };
-        if r.x >= v.width || r.y >= v.height || r.x + r.width <= 0. || r.y + r.height <= 0. {
-            return;
+        if self.nav.begin_beacon(now) {
+            if self.nav.reduced {
+                if let Some(until) = self.nav.next_wake(now) {
+                    self.schedule_wake(now, until, cx);
+                }
+            } else {
+                self.redraw = true;
+            }
         }
-        self.redraw |= self.nav.begin_beacon(now);
         let color: Hsla = rgb(self.ui.accent_fg).into();
         let alpha = self.nav.beacon_alpha(now);
-        let band = bounds_at(self.area.paper.origin, r);
-        let radius = px(3. + 13. * (1. - alpha));
-        window.paint_quad(quad(
-            band.dilate(radius),
-            px(4.) + radius,
-            color.opacity(alpha * 0.06),
-            px(1.5),
-            color.opacity(alpha * 0.65),
-            Default::default(),
-        ));
         window.paint_quad(quad(
             band,
-            px(4.),
-            color.opacity(alpha * 0.30),
-            px(2.),
-            color.opacity(alpha),
+            px(ROW_RADIUS),
+            color.opacity(alpha * 0.18),
+            px(1.),
+            color.opacity(alpha * 0.45),
             Default::default(),
         ));
     }
@@ -613,6 +658,7 @@ impl PreviewCanvas {
 impl Render for PreviewCanvas {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare(cx);
+        self.prepare_beacon(cx);
         self.finish_reflow();
         let now = self.now();
         if self.notice.is_some_and(|(_, until)| until <= now) {
@@ -702,6 +748,39 @@ impl Render for PreviewCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beacon_maps_once_then_clips_the_padding_to_the_page_well_and_line_gap() {
+        let paper = Bounds::new(point(px(120.), px(-20.)), size(px(300.), px(500.)));
+        let well = Bounds::new(point(px(10.), px(10.)), size(px(380.), px(300.)));
+        let mark = BeaconTarget {
+            page_1based: 2,
+            x_pt: 0.,
+            y_pt: 48. - 12.,
+            width_pt: 3.,
+            height_pt: 12. + 3.,
+            started_at_ms: 0,
+        };
+        for device in [1., 1.25, 2., 3.] {
+            let scale = 96. / 72.;
+            let band = beacon_bounds(mark, &(0.0..500.), paper, well, scale, device).unwrap();
+            let snap = |p: f64| px(((p * device).round() / device) as f32);
+            assert_eq!(band.left(), paper.left());
+            assert_eq!(band.right(), snap(127.));
+            assert_eq!(band.top(), snap(-20. + 47.));
+            assert_eq!(band.bottom(), snap(-20. + 69.));
+            let wide = BeaconTarget {
+                width_pt: 230.,
+                ..mark
+            };
+            let band = beacon_bounds(wide, &(36.0..51.), paper, well, scale, device).unwrap();
+            assert_eq!(band.right(), well.right());
+            assert_eq!(band.top(), snap(28.));
+            assert_eq!(band.bottom(), snap(48.));
+            let hidden = BeaconTarget { y_pt: 0., ..mark };
+            assert!(beacon_bounds(hidden, &(0.0..500.), paper, well, scale, device).is_none());
+        }
+    }
 
     #[test]
     fn snapped_inner_well_drives_fit_demand_and_pointer_geometry() {

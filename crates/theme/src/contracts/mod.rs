@@ -19,6 +19,10 @@ pub type Rgb = u32;
 /// Shared workbench dimensions in logical pixels.
 pub const ISLAND_RADIUS: f32 = 10.;
 pub const ISLAND_GAP: f32 = 6.;
+/// Horizontal inset shared by pane headers, controls and content.
+pub const PANE_PADDING_X: f32 = 8.;
+/// Center workspace height reserved when sizing the bottom drawer.
+pub const WORKSPACE_MIN_HEIGHT: f32 = 160.;
 pub const ROW_INSET: f32 = 4.;
 pub const ROW_RADIUS: f32 = 4.;
 pub const BUTTON_RADIUS: f32 = 4.;
@@ -209,7 +213,6 @@ pub struct LayoutMetrics {
     pub page_gap: f32,
     pub drawer_height: f32,
     pub drawer_min_height: f32,
-    pub drawer_max_fraction: f32,
     pub status_bar_height: f32,
     pub spread_min_width: f32,
     pub editor_font_size: f32,
@@ -286,6 +289,9 @@ mod tests {
     #[test]
     fn islands_and_inset_rows_have_concentric_corners() {
         assert_eq!(ISLAND_RADIUS - ISLAND_GAP, ROW_RADIUS);
+        assert_eq!(ISLAND_RADIUS - ROW_INSET, TAB_RADIUS);
+        assert_eq!(PANE_PADDING_X, 8.);
+        assert_eq!(WORKSPACE_MIN_HEIGHT, 160.);
         assert_eq!((ISLAND_RADIUS, ISLAND_GAP, ROW_INSET), (10., 6., 4.));
         assert_eq!((ROW_RADIUS, BUTTON_RADIUS, TAB_RADIUS), (4., 4., 6.));
         assert_eq!((POPOVER_RADIUS, DIALOG_RADIUS), (10., 10.));

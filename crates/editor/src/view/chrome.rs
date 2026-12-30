@@ -1,10 +1,10 @@
 //! The overview shares the projection's measured scroll extent. The parser
-//! builds a bounded strip of source lines off-thread, never a second document.
+//! builds a bounded set of projected textures off-thread.
 use super::*;
-use gpui::{Bounds, Hsla, MouseDownEvent, Pixels, Point, fill, point, px, quad, rgb, size};
+use gpui::{Bounds, Hsla, MouseDownEvent, Pixels, Point, black, fill, point, px, size, white};
 
 use typeditor_theme::{
-    contracts::SCROLLBAR_TRACK_WIDTH as TRACK,
+    contracts::{SCROLLBAR_TRACK_WIDTH as TRACK, ThemeMode},
     tokens::scrollbar::{ScrollbarThumb, paint_vertical_scrollbar},
 };
 
@@ -24,8 +24,6 @@ pub(super) struct Chrome {
     drag: Option<(Rail, f32)>,
     visible: bool,
     height: f32,
-    pitch: f32,
-    viewport: Range<usize>,
     pub map: minimap::Cache,
 }
 
@@ -42,6 +40,11 @@ impl Chrome {
         self.drag = None;
         self.hover = None;
     }
+    pub fn set_projection(&mut self, projection: &projection::SourceProjection, text: &Rope) {
+        if self.visible {
+            self.map.project(projection, text, self.height);
+        }
+    }
     pub fn request(
         &mut self,
         viewport: Range<usize>,
@@ -50,13 +53,10 @@ impl Chrome {
         colors: SyntaxColorTokens,
         tab: usize,
     ) -> Option<minimap::Request> {
-        if !self.visible {
+        if !self.visible || viewport.is_empty() || viewport.start >= total {
             return None;
         }
-        self.pitch = (minimap::PITCH as f32 * scale).round() / scale;
-        self.viewport = viewport.clone();
-        self.map
-            .request(viewport, total, self.height, scale, colors, tab)
+        self.map.request(scale, colors, tab)
     }
     pub fn over_rail(&self) -> bool {
         self.hover.is_some() || self.scrubbing()
@@ -67,17 +67,18 @@ impl Chrome {
     pub fn scrubbing(&self) -> bool {
         self.drag.is_some()
     }
-    fn map_slider(&self, height: f32) -> ScrollbarThumb {
-        let step = self.pitch;
-        let lines = self.map.lines();
-        let height = height.min(lines.len() as f32 * step);
-        let span = (self.viewport.len() as f32 * step).max(4.).min(height);
-        let travel = (height - span).max(0.);
-        ScrollbarThumb {
-            top: (self.viewport.start.saturating_sub(lines.start) as f32 * step).min(travel),
-            height: span,
-            travel,
-        }
+    fn map_fill(&self, mode: ThemeMode) -> Hsla {
+        let (color, [idle, hover, drag]) = match mode {
+            ThemeMode::Dark => (white(), [0.09, 0.14, 0.20]),
+            ThemeMode::Light => (black(), [0.07, 0.12, 0.18]),
+        };
+        color.opacity(if matches!(self.drag, Some((Rail::Minimap, _))) {
+            drag
+        } else if self.active(Rail::Minimap) {
+            hover
+        } else {
+            idle
+        })
     }
 }
 
@@ -99,12 +100,15 @@ impl EditorView {
         b
     }
     pub(super) fn update_rail(&mut self, b: Bounds<Pixels>) {
+        self.chrome
+            .map
+            .set_origin(point(b.right() - px(TRACK + MAP), b.top()));
         self.chrome.height = f32::from(b.size.height);
         self.chrome.visible = !self.chrome.disabled && b.size.width >= px(520.);
     }
     fn slider(&self, b: Bounds<Pixels>, rail: Rail) -> ScrollbarThumb {
         if rail == Rail::Minimap {
-            return self.chrome.map_slider(f32::from(b.size.height));
+            return self.chrome.map.slider();
         }
         let (y, h) = self.projection.scroll_metrics();
         ScrollbarThumb::layout(f32::from(b.size.height), y, h)
@@ -121,20 +125,16 @@ impl EditorView {
             self.chrome
                 .map
                 .paint(rect(left, 0., MAP, f32::from(b.size.height)), window);
-            let slider = self.chrome.map_slider(f32::from(b.size.height));
-            let accent = Hsla::from(rgb(ui.accent_fg));
-            window.paint_quad(quad(
-                rect(left, slider.top, MAP, slider.height),
-                px(4.),
-                accent.opacity(if self.chrome.active(Rail::Minimap) {
-                    0.20
-                } else {
-                    0.11
-                }),
-                px(1.),
-                accent.opacity(0.42),
-                Default::default(),
-            ));
+            let slider = self.chrome.map.slider();
+            if slider.height > 0. {
+                window.paint_quad(
+                    fill(
+                        rect(left, slider.top, MAP, slider.height),
+                        self.chrome.map_fill(self.palette.mode),
+                    )
+                    .corner_radii(px(2.)),
+                );
+            }
         }
         paint_vertical_scrollbar(
             window,
@@ -181,8 +181,12 @@ impl EditorView {
         if (slider.top..slider.top + slider.height).contains(&y) {
             self.chrome.drag = Some((rail, y - slider.top));
         } else if rail == Rail::Minimap {
-            if let Some(line) = self.chrome.map.line_at(b.top(), p.y, self.scale) {
-                self.projection.seek_line(&self.committed, line);
+            if let Some((line, byte)) = self.chrome.map.target(p.y, &self.committed) {
+                if byte == self.committed.line_start_offset(line) {
+                    self.projection.seek_line(&self.committed, line);
+                } else {
+                    self.projection.reveal(byte, true);
+                }
             }
         } else {
             let grab = slider.height * 0.5;
@@ -273,6 +277,24 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutral_overlay_distinguishes_hover_capture_and_the_other_track() {
+        for (mode, tint, opacity) in [
+            (ThemeMode::Dark, white(), [0.09, 0.14, 0.20]),
+            (ThemeMode::Light, black(), [0.07, 0.12, 0.18]),
+        ] {
+            let mut rail = Chrome::default();
+            assert_eq!(rail.map_fill(mode), tint.opacity(opacity[0]));
+            rail.hover = Some(Rail::Minimap);
+            assert_eq!(rail.map_fill(mode), tint.opacity(opacity[1]));
+            rail.drag = Some((Rail::Minimap, 3.));
+            rail.hover = Some(Rail::Scrollbar);
+            assert_eq!(rail.map_fill(mode), tint.opacity(opacity[2]));
+            rail.drag = Some((Rail::Scrollbar, 3.));
+            assert_eq!(rail.map_fill(mode), tint.opacity(opacity[0]));
+        }
+    }
 
     #[test]
     fn minimap_hover_does_not_highlight_the_scrollbar() {

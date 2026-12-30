@@ -1,5 +1,9 @@
 //! Codex v2 app-server stdio. Model and skill choices come from this process.
-use super::{Cmd, Event, Fault, INVALID, Result, compose, jsonrpc::*};
+use super::{
+    Cmd, Event, Fault, INVALID, Result, Thinking, compose,
+    jsonrpc::*,
+    tools::{self, ToolCalls},
+};
 use crate::{
     ApprovalKind, ApprovalOption, ApprovalRequest, CommandKind, ConfigCategory as Cat,
     ConfigOption, QuestionOption, QuestionRequest, SessionCapabilities, SlashCommand,
@@ -39,6 +43,8 @@ pub(super) struct Codex {
     commands: Option<Vec<SlashCommand>>,
     approvals: HashMap<String, (RpcId, Option<Value>)>,
     questions: HashMap<RpcId, Questions>,
+    tools: ToolCalls,
+    thinking: Thinking,
 }
 
 impl Codex {
@@ -290,6 +296,8 @@ impl Codex {
         self.cancelling = false;
         self.approvals.clear();
         self.questions.clear();
+        self.tools = ToolCalls::default();
+        self.thinking = Thinking::default();
     }
     fn approval(&mut self, r: &mut Wire, id: &RpcId, p: &Value, kind: ApprovalKind) -> Result<()> {
         let request_id = r.handle();
@@ -623,30 +631,48 @@ impl Client for Codex {
             }
             "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta"
-            | "item/reasoning/textDelta" => {
-                if !self.cancelling
-                    && let Some(text) = p["delta"].as_str()
-                {
-                    r.ui.delta(text, method != "item/agentMessage/delta")?;
+            | "item/reasoning/textDelta"
+                if live && !self.cancelling =>
+            {
+                if let Some(text) = p["delta"].as_str() {
+                    if method == "item/agentMessage/delta" {
+                        self.thinking.interrupted = true;
+                        return r.ui.delta(text, false);
+                    }
+                    let summary = method == "item/reasoning/summaryTextDelta";
+                    let index = p[if summary {
+                        "summaryIndex"
+                    } else {
+                        "contentIndex"
+                    }]
+                    .as_i64();
+                    self.thinking.push(
+                        r.ui,
+                        text,
+                        p["itemId"].as_str().unwrap_or_default(),
+                        index,
+                        summary,
+                    )?;
                 }
                 Ok(())
+            }
+            "item/commandExecution/outputDelta" if live && !self.cancelling => {
+                let (Some(id), Some(delta)) = (p["itemId"].as_str(), p["delta"].as_str()) else {
+                    return Ok(());
+                };
+                self.tools.command_delta(r.ui, id, delta)
             }
             "item/fileChange/patchUpdated"
                 if live && !self.cancelling && super::edits::unapplied(p) =>
             {
-                r.ui.emit(Event::ToolActivity {
-                    call_id: p["itemId"].as_str().map(str::to_owned),
-                    name: "fileChange".into(),
-                    detail: String::new(),
-                    done: false,
-                })?;
+                self.tool_item(r.ui, "fileChange", p["itemId"].as_str(), p, false)?;
                 file_changes(r, p)
             }
-            "item/started" | "item/completed" => {
+            "item/started" | "item/completed" if live && !self.cancelling => {
                 let item = &p["item"];
-                let kind = string(item, "type");
+                let kind = item["type"].as_str().unwrap_or_default();
                 if !matches!(
-                    kind.as_str(),
+                    kind,
                     "commandExecution"
                         | "fileChange"
                         | "mcpToolCall"
@@ -658,21 +684,14 @@ impl Client for Codex {
                 ) {
                     return Ok(());
                 }
-                r.ui.emit(Event::ToolActivity {
-                    call_id: item["id"].as_str().map(str::to_owned),
-                    name: item["tool"].as_str().unwrap_or(&kind).into(),
-                    detail: item["command"]
-                        .as_str()
-                        .or_else(|| item["status"].as_str())
-                        .unwrap_or_default()
-                        .into(),
-                    done: method == "item/completed",
-                })?;
-                if live
-                    && method == "item/started"
-                    && item["type"] == "fileChange"
-                    && !self.cancelling
-                {
+                self.tool_item(
+                    r.ui,
+                    kind,
+                    item["id"].as_str(),
+                    item,
+                    method == "item/completed",
+                )?;
+                if method == "item/started" && kind == "fileChange" {
                     file_changes(r, item)?;
                 }
                 Ok(())
@@ -698,6 +717,79 @@ impl Client for Codex {
             }
             _ => Ok(()),
         }
+    }
+}
+
+impl Codex {
+    fn tool_item(
+        &mut self,
+        ui: &mut super::Ui,
+        kind: &str,
+        id: Option<&str>,
+        item: &Value,
+        done: bool,
+    ) -> Result<()> {
+        self.thinking.interrupted = true;
+        self.tools.update(ui, id, done, |call| {
+            if let Some(tool) = item["tool"].as_str() {
+                call.name = tools::header(tool);
+            } else if call.name.is_empty() {
+                call.name = kind.into();
+            }
+            if done || item["status"].is_string() {
+                call.status = item["status"].as_str().map(tools::header);
+            }
+            let (detail, input, output) = match kind {
+                "commandExecution" => {
+                    let command = item["command"].as_str();
+                    let cwd = item["cwd"].as_str();
+                    if let Some(code) = tools::exit_code(&item["exitCode"]) {
+                        call.exit_code = Some(code);
+                    }
+                    (
+                        command,
+                        tools::lines(command.into_iter().chain(cwd)),
+                        tools::snippet(&item["aggregatedOutput"]),
+                    )
+                }
+                "mcpToolCall" => (
+                    item["server"].as_str(),
+                    tools::snippet(&item["arguments"]),
+                    tools::snippet(&item["error"]).or_else(|| tools::snippet(&item["result"])),
+                ),
+                "dynamicToolCall" => (
+                    item["namespace"].as_str(),
+                    tools::snippet(&item["arguments"]),
+                    tools::snippet(&item["contentItems"]),
+                ),
+                "webSearch" => (
+                    item["query"].as_str(),
+                    tools::snippet(&item["query"]),
+                    tools::snippet(&item["results"]),
+                ),
+                "fileChange" => {
+                    let changes = &item["changes"];
+                    let paths = items(changes).filter_map(|c| c["path"].as_str());
+                    (
+                        changes[0]["path"].as_str(),
+                        tools::lines(paths),
+                        tools::snippet(changes),
+                    )
+                }
+                "imageView" => (item["path"].as_str(), tools::snippet(&item["path"]), None),
+                _ => (None, None, None),
+            };
+            if let Some(detail) = detail {
+                call.detail = tools::header(detail);
+            }
+            if input.is_some() {
+                call.input = input;
+            }
+            if output.is_some() {
+                call.output = output;
+            }
+            true
+        })
     }
 }
 

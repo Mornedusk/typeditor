@@ -9,7 +9,7 @@ use typst_library::{
     visualize::Color,
 };
 
-mod compile_status {
+pub(super) mod compile_status {
     use super::*;
     use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
     use typeditor_core::contracts::{CompletionItem, CursorQuery, HoverInfo, ServiceError};
@@ -37,7 +37,8 @@ mod compile_status {
         }
     }
 
-    fn pending() -> (TestAppContext, VisualTestContext, Entity<PreviewCanvas>) {
+    pub(in crate::canvas) fn pending() -> (TestAppContext, VisualTestContext, Entity<PreviewCanvas>)
+    {
         pending_at(600.)
     }
 
@@ -119,7 +120,7 @@ mod compile_status {
         }
     }
 
-    fn frame(visual: &mut VisualTestContext) -> usize {
+    pub(in crate::canvas) fn frame(visual: &mut VisualTestContext) -> usize {
         let callbacks = visual.update(|window, cx| window.simulate_next_frame(cx));
         visual.run_until_parked();
         callbacks
@@ -136,6 +137,48 @@ mod compile_status {
         });
         for _ in 0..240 {
             assert_eq!(frame(visual), 0);
+        }
+    }
+
+    #[test]
+    fn motion_strip_resizes_hit_geometry_and_stops_on_the_terminal_frame() {
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |view, cx| view.set_compile_deferred(true, cx));
+        idle(&mut visual, &canvas);
+        for open in [true, false] {
+            canvas.update(&mut app, |view, cx| {
+                view.set_thumbnails(open);
+                cx.notify();
+            });
+            visual.run_until_parked();
+            app.executor().advance_clock(Duration::from_millis(16));
+            assert!(frame(&mut visual) > 0);
+            visual.update(|_, cx| {
+                let view = canvas.read(cx);
+                let w = view.strip.width();
+                assert!(w > 0. && w < thumbnails::WIDTH as f32, "{w}");
+                assert!((f32::from(view.area.strip.size.width) - w).abs() <= 0.5);
+                assert_eq!(view.area.paper.left(), view.area.strip.right() + px(6.));
+                assert_eq!(view.strip.hit(1., 3).is_some(), open);
+                assert!(!view.strip.rows(3, 320., false).is_empty());
+            });
+            for _ in 0..if open { 5 } else { 4 } {
+                app.executor().advance_clock(Duration::from_millis(30));
+                assert!(frame(&mut visual) > 0);
+            }
+            assert_eq!(frame(&mut visual), 0);
+            app.read(|cx| assert_eq!(canvas.read(cx).strip.width(), if open { 112. } else { 0. }));
+        }
+        for open in [true, false] {
+            canvas.update(&mut app, |view, cx| {
+                view.nav.reduced = open;
+                cx.set_reduce_motion(!open);
+                view.set_thumbnails(open);
+                cx.notify();
+            });
+            visual.run_until_parked();
+            app.read(|cx| assert_eq!(canvas.read(cx).strip.width(), if open { 112. } else { 0. }));
+            assert_eq!(frame(&mut visual), 0);
         }
     }
 

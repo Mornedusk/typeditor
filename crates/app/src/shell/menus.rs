@@ -23,6 +23,7 @@ pub(super) enum Command {
     PinSelection(motion::SelectionKey),
 }
 
+#[derive(Clone)]
 pub(super) struct MenuRow {
     label: String,
     glyph: Option<&'static str>,
@@ -78,6 +79,18 @@ impl MenuRow {
         theme: Theme,
         cx: &mut Cx,
     ) -> Stateful<Div> {
+        if matches!(
+            self.command,
+            Command::Harness(settings::HarnessChoice::Heading)
+        ) {
+            return row()
+                .id(("group", i))
+                .px_2()
+                .h(px(22.))
+                .text_xs()
+                .text_color(rgb(theme.ui().text_secondary))
+                .child(self.label.clone());
+        }
         Self::frame(("menu-row", i), theme, active)
             .debug_selector(move || format!("menu-row-{i}"))
             .role(Role::MenuItem)

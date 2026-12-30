@@ -14,7 +14,7 @@ use gpui_component::{
 };
 use smallvec::SmallVec;
 use typeditor_theme::{
-    contracts::{PANE_PADDING_X, ROW_RADIUS},
+    contracts::{MotionKind, PANE_PADDING_X, ROW_RADIUS},
     tokens::{popup_frame, popup_frame_compact},
 };
 const HEIGHT: f32 = 40.;
@@ -93,6 +93,52 @@ struct Editing {
 pub(super) struct Toolbar {
     zoom_open: bool,
     editing: Option<Editing>,
+    zoom: motion::Transition,
+    zoom_origin: std::rc::Rc<std::cell::Cell<Option<gpui::Point<Pixels>>>>,
+    jump: Hint,
+    scrub: Hint,
+}
+
+impl Toolbar {
+    pub(super) fn dismiss(&mut self) {
+        self.zoom_open = false;
+        self.editing = None;
+    }
+
+    pub(super) fn advance(&mut self, frame: motion::Frame) -> bool {
+        self.zoom.sample(frame, MotionKind::Popover, self.zoom_open)
+    }
+}
+
+/// Retain the final label and anchor until the exit finishes, independently
+/// of the input entity or pointer capture that owned the live hint.
+#[derive(Default)]
+struct Hint {
+    transition: motion::Transition,
+    content: Option<(SharedString, f32)>,
+}
+
+impl Hint {
+    fn sample(&mut self, frame: motion::Frame, content: Option<(SharedString, f32)>) -> bool {
+        let active = self
+            .transition
+            .sample(frame, MotionKind::Popover, content.is_some());
+        if content.is_some() || !active {
+            self.content = content;
+        }
+        active
+    }
+
+    fn draw(&self, panel: gpui::Div) -> Option<AnyElement> {
+        let (message, top) = self.content.as_ref()?;
+        Some(
+            panel
+                .opacity(self.transition.value())
+                .top(px(*top - self.transition.offset()))
+                .child(message.clone())
+                .into_any_element(),
+        )
+    }
 }
 
 /// Cache the physical page labels for the toolbar and scrubber.
@@ -204,20 +250,18 @@ impl PreviewCanvas {
             state.focus(window, cx);
             state.select_all(window, cx);
         });
-        self.bar = Toolbar {
-            editing: Some(Editing {
-                field,
-                input,
-                _events: events,
-            }),
-            zoom_open: false,
-        };
+        self.bar.zoom_open = false;
+        self.bar.editing = Some(Editing {
+            field,
+            input,
+            _events: events,
+        });
     }
 
     pub(super) fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         if key == "escape" && (self.bar.zoom_open || self.bar.editing.is_some()) {
-            self.bar = Toolbar::default();
+            self.bar.dismiss();
             window.focus(&self.focus, cx);
         } else if e.keystroke.modifiers.secondary(cx) && key == "g" {
             self.edit(Field::Page, window, cx);
@@ -468,33 +512,54 @@ impl PreviewCanvas {
             }))
             .appearance(false)
             .when(open, |menu| {
-                let rows = zoom_presets(self.tr.as_ref())
-                    .enumerate()
-                    .map(|(i, (label, cmd))| {
-                        let selected = match self.nav.zoom_mode {
-                            navigation::ZoomMode::FitWidth => cmd == PreviewCommand::FitWidth,
-                            navigation::ZoomMode::FitPage => cmd == PreviewCommand::FitPage,
-                            navigation::ZoomMode::Fixed => {
-                                i >= 3 && cmd == PreviewCommand::Zoom(self.nav.view.zoom)
-                            }
-                        };
-                        div()
-                            .id(("preview-zoom-option", i))
-                            .role(Role::Button)
+                let origin = self.bar.zoom_origin.clone();
+                menu.child(
+                    div()
+                        .relative()
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |bounds, _, _, _| origin.set(Some(bounds.origin)),
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(self.zoom_surface(cx)),
+                )
+            })
+    }
+
+    fn zoom_surface(&self, cx: &Context<Self>) -> gpui::Div {
+        let ui = self.ui;
+        let open = self.bar.zoom_open;
+        let rows = zoom_presets(self.tr.as_ref())
+            .enumerate()
+            .map(|(i, (label, cmd))| {
+                let selected = match self.nav.zoom_mode {
+                    navigation::ZoomMode::FitWidth => cmd == PreviewCommand::FitWidth,
+                    navigation::ZoomMode::FitPage => cmd == PreviewCommand::FitPage,
+                    navigation::ZoomMode::Fixed => {
+                        i >= 3 && cmd == PreviewCommand::Zoom(self.nav.view.zoom)
+                    }
+                };
+                div()
+                    .id(("preview-zoom-option", i))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w_full()
+                    .h(px(25.))
+                    .px(px(8.))
+                    .rounded(px(ROW_RADIUS))
+                    .when(i == 3, |d| d.mt(px(4.)))
+                    .when(selected, |d| {
+                        d.bg(rgb(ui.accent_selected))
+                            .text_color(rgb(ui.text_primary))
+                    })
+                    .when(open, |d| {
+                        d.role(Role::Button)
                             .aria_label(label.clone())
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .w_full()
-                            .h(px(25.))
-                            .px(px(8.))
-                            .rounded(px(ROW_RADIUS))
                             .cursor_pointer()
-                            .when(i == 3, |d| d.mt(px(4.)))
-                            .when(selected, |d| {
-                                d.bg(rgb(ui.accent_selected))
-                                    .text_color(rgb(ui.text_primary))
-                            })
                             .hover(move |s| s.bg(rgb(ui.border_subtle)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.bar.zoom_open = false;
@@ -502,23 +567,26 @@ impl PreviewCanvas {
                                 window.focus(&this.focus, cx);
                                 cx.notify();
                             }))
-                            .child(label)
-                    });
-                menu.child(
-                    popup_frame(self.mode)
-                        .w(px(164.))
-                        .p(px(4.))
-                        .text_color(rgb(ui.text_primary))
-                        .text_size(px(12.))
-                        .child(
-                            div()
-                                .id("preview-zoom-list")
-                                .max_h((self.area.paper.size.height - px(16.)).max(px(50.)))
-                                .overflow_y_scroll()
-                                .children(rows),
-                        ),
-                )
-            })
+                    })
+                    .child(label)
+            });
+        popup_frame(self.mode)
+            .debug_selector(|| "preview-zoom-surface".into())
+            .relative()
+            .top(px(-self.bar.zoom.offset()))
+            .opacity(self.bar.zoom.value())
+            .w(px(164.))
+            .p(px(4.))
+            .text_color(rgb(ui.text_primary))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .id("preview-zoom-list")
+                    .max_h((self.area.paper.size.height - px(16.)).max(px(50.)))
+                    .when(open, |d| d.overflow_y_scroll())
+                    .when(!open, |d| d.overflow_hidden())
+                    .children(rows),
+            )
     }
 
     pub(super) fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -583,7 +651,12 @@ impl PreviewCanvas {
             .child(icon(K::Export, "icons/export.svg"))
     }
 
-    pub(super) fn overlays(&self, now: u64, cx: &Context<Self>) -> SmallVec<[AnyElement; 5]> {
+    pub(super) fn overlays(
+        &mut self,
+        now: u64,
+        frame: motion::Frame,
+        cx: &Context<Self>,
+    ) -> SmallVec<[AnyElement; 5]> {
         let mut items = SmallVec::new();
         let ui = self.ui;
         let total = self.captions.total;
@@ -609,17 +682,35 @@ impl PreviewCanvas {
                 pages
             }
         };
-        if self.nav.scrubbing()
-            && let Some(thumb) = self.nav.thumb()
+        // Release the component popover and its focus immediately. Only a
+        // non-interactive copy at its last window anchor fades out.
+        if !self.bar.zoom_open
+            && self.bar.zoom.value() > 0.
+            && let Some(origin) = self.bar.zoom_origin.get()
         {
             items.push(
-                panel()
-                    .right(px(18.))
-                    .max_w(px((width - 30.).max(0.) as f32))
-                    .truncate()
-                    .top(px(HEIGHT + thumb.top + thumb.height / 2. - 14.))
-                    .child(hint(current))
-                    .into_any_element(),
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(origin)
+                        .child(self.zoom_surface(cx)),
+                )
+                .into_any_element(),
+            );
+        }
+        let scrub = self
+            .nav
+            .thumb()
+            .filter(|_| self.nav.scrubbing())
+            .map(|thumb| (hint(current), HEIGHT + thumb.top + thumb.height / 2. - 14.));
+        self.redraw |= self.bar.scrub.sample(frame, scrub);
+        if self.bar.scrub.content.is_some() {
+            items.extend(
+                self.bar.scrub.draw(
+                    panel()
+                        .right(px(18.))
+                        .max_w(px((width - 30.).max(0.) as f32))
+                        .truncate(),
+                ),
             );
         }
         let deferred_prompt = self.compile.deferred && total == 0 && self.builds.failure.is_none();
@@ -749,7 +840,7 @@ impl PreviewCanvas {
                     .into_any_element(),
             );
         }
-        if let Some(edit) = &self.bar.editing {
+        let jump = self.bar.editing.as_ref().and_then(|edit| {
             let value = edit.input.read(cx).value();
             let message = match edit.field.parse(&value, total) {
                 Some(PreviewCommand::Jump(pos)) => Some(hint(pos.page_1based)),
@@ -759,17 +850,19 @@ impl PreviewCanvas {
                 None => Some(format!("{} · 1–6400%", text(K::InvalidRange)).into()),
                 _ => None,
             };
-            if let Some(message) = message {
-                items.push(
+            message.map(|message| (message, HEIGHT + 4.))
+        });
+        self.redraw |= self.bar.jump.sample(frame, jump);
+        if self.bar.jump.content.is_some() {
+            items.extend(
+                self.bar.jump.draw(
                     panel()
-                        .top(px(HEIGHT + 4.))
+                        .debug_selector(|| "preview-page-hint".into())
                         .left(px(16.))
                         .max_w(px((width - 32.).max(0.) as f32))
-                        .truncate()
-                        .child(message)
-                        .into_any_element(),
-                );
-            }
+                        .truncate(),
+                ),
+            );
         }
         items
     }
@@ -779,6 +872,106 @@ impl PreviewCanvas {
 mod tests {
     use super::*;
     use typeditor_theme::contracts::Locale;
+
+    #[test]
+    fn motion_zoom_and_page_hint_keep_inert_exit_content_and_go_idle() {
+        use crate::canvas::tests::compile_status::{frame, pending};
+        use std::time::Duration;
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |view, cx| view.set_compile_deferred(true, cx));
+        visual.run_until_parked();
+        frame(&mut visual);
+        for zoom in [true, false] {
+            for open in [true, false] {
+                visual.update(|window, cx| {
+                    canvas.update(cx, |view, cx| {
+                        if !open {
+                            view.bar.dismiss();
+                            window.focus(&view.focus, cx);
+                        } else if zoom {
+                            view.bar.zoom_open = true;
+                        } else {
+                            view.edit(Field::Page, window, cx);
+                        }
+                        cx.notify();
+                    })
+                });
+                visual.run_until_parked();
+                app.executor().advance_clock(Duration::from_millis(16));
+                assert!(frame(&mut visual) > 0);
+                app.read(|cx| {
+                    let bar = &canvas.read(cx).bar;
+                    let motion = if zoom {
+                        &bar.zoom
+                    } else {
+                        &bar.jump.transition
+                    };
+                    assert!(motion.value() > 0. && motion.value() < 1.);
+                    assert!(motion.offset() > 0. && motion.offset() < 4.);
+                    if zoom {
+                        assert!(bar.zoom_origin.get().is_some());
+                    } else {
+                        assert!(bar.jump.content.is_some());
+                    }
+                });
+                #[cfg(debug_assertions)]
+                {
+                    let surface = if zoom {
+                        "preview-zoom-surface"
+                    } else {
+                        "preview-page-hint"
+                    };
+                    let actual = visual.debug_bounds(surface).unwrap().top();
+                    app.read(|cx| {
+                        let view = canvas.read(cx);
+                        let bar = &view.bar;
+                        let expected = if zoom {
+                            bar.zoom_origin.get().unwrap().y - px(bar.zoom.offset())
+                        } else {
+                            view.area.body.top() + px(4. - bar.jump.transition.offset())
+                        };
+                        assert!(
+                            (actual - expected).abs() <= px(1.),
+                            "{surface} open={open} {actual:?} vs {expected:?}"
+                        );
+                    });
+                }
+                // Emulate a stalled foreground frame. Wall time wins over
+                // the 32 ms integration clamp.
+                app.executor().advance_clock(Duration::from_millis(185));
+                frame(&mut visual);
+                app.read(|cx| {
+                    let bar = &canvas.read(cx).bar;
+                    assert_eq!(
+                        if zoom {
+                            bar.zoom.value()
+                        } else {
+                            bar.jump.transition.value()
+                        },
+                        f32::from(open)
+                    );
+                    assert_eq!(bar.jump.content.is_some(), !zoom && open);
+                });
+                assert_eq!(frame(&mut visual), 0);
+            }
+        }
+        canvas.update(&mut app, |view, cx| {
+            cx.set_reduce_motion(true);
+            view.bar.zoom_open = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        app.read(|cx| assert_eq!(canvas.read(cx).bar.zoom.value(), 1.));
+        frame(&mut visual);
+        assert_eq!(frame(&mut visual), 0);
+        canvas.update(&mut app, |view, cx| {
+            view.bar.dismiss();
+            cx.notify();
+        });
+        visual.run_until_parked();
+        app.read(|cx| assert_eq!(canvas.read(cx).bar.zoom.value(), 0.));
+        assert_eq!(frame(&mut visual), 0);
+    }
 
     #[test]
     fn zoom_menu_preserves_translations_and_dispatches_each_scale() {

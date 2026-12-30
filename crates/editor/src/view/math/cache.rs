@@ -1,5 +1,5 @@
-//! Single-worker LRU. The visible atoms and in-flight publications clone
-//! the same Arc. Their entries remain charged until those clones disappear.
+//! Single-worker LRU. Leased entries stay pinned. When the cache cannot
+//! retain a new result, its caller owns the only reference.
 use super::{
     VectorMathDisplayList,
     world::{Dependencies, Environment},
@@ -102,19 +102,28 @@ impl Cache {
         key: blake3::Hash,
         reads: Dependencies,
         list: VectorMathDisplayList,
-    ) -> Option<Arc<VectorMathDisplayList>> {
+    ) -> Arc<VectorMathDisplayList> {
+        let list = Arc::new(list);
         let weight = list
             .bytes()
-            .checked_add(reads.bytes() + 2 * size_of::<usize>())?;
-        self.reserve(weight)?;
-        let list = Arc::new(list);
-        self.entries.push_back(Entry {
-            key,
-            reads,
-            list: list.clone(),
-            weight,
-        });
-        Some(list)
+            .saturating_add(reads.bytes())
+            .saturating_add(2 * size_of::<usize>());
+        if self.reserve(weight).is_some() {
+            self.entries.push_back(Entry {
+                key,
+                reads,
+                list: list.clone(),
+                weight,
+            });
+        }
+        list
+    }
+}
+
+#[cfg(test)]
+impl super::Compiler {
+    pub(in crate::view) fn cache_usage(&self) -> (usize, usize) {
+        (self.cache.entries.len(), self.cache.bytes)
     }
 }
 
@@ -143,7 +152,10 @@ mod tests {
             .map(|color| render(&mut compiler, color as u32).expect("small formula"))
             .collect();
         assert!(compiler.cache.bytes <= MAX_BYTES);
-        assert!(render(&mut compiler, 999).is_none());
+        let full = compiler.cache_usage();
+        let uncached = render(&mut compiler, 999).expect("valid even when all entries are pinned");
+        assert_eq!(Arc::strong_count(&uncached), 1);
+        assert_eq!(compiler.cache_usage(), full);
         let last = pinned.pop().expect("last");
         let last_weak = Arc::downgrade(&last);
         drop(last);

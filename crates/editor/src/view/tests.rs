@@ -435,10 +435,10 @@ fn inline_diff_projection_click_rebase_and_undo() {
         editor.update(cx, |v, cx| {
             assert_eq!(v.snapshot(), "新的\n建议ab\ncd\n");
             assert_eq!(v.inline_diff_count(), 1);
-            assert_eq!(v.review.0[0].replace_utf8, 16..18);
+            assert_eq!(v.inline_diff_hunks()[0].replace_utf8, 16..18);
             v.history_step(true, window, cx);
             assert_eq!(v.snapshot(), text);
-            assert_eq!(v.review.0[0].replace_utf8, 6..8);
+            assert_eq!(v.inline_diff_hunks()[0].replace_utf8, 6..8);
             assert!(v.reject_diff_hunk(2, cx));
             assert!(!v.reject_diff_hunk(2, cx));
             assert_eq!(v.snapshot(), text);

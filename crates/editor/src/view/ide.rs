@@ -2,6 +2,7 @@ use super::*;
 use gpui::{Bounds, Div, MouseButton, MouseMoveEvent, Pixels, div, px, rgb};
 
 use typeditor_core::contracts::{CompletionItem, CompletionKind, ServiceError};
+use typeditor_theme::contracts::{MotionKind, MotionPhase, MotionTokens, MotionTrack};
 
 #[derive(Default)]
 pub(super) struct Queries {
@@ -9,13 +10,86 @@ pub(super) struct Queries {
     task: Option<Task<()>>,
     serial: u64,
     hover: Option<usize>,
-    menu: Option<Menu>,
-    thumb: Option<(usize, Arc<gpui::RenderImage>)>,
-    docs: Option<(usize, SharedString)>,
+    popup: Popup,
     // The application asset bundle is immutable. Probe each icon once.
     icons: std::cell::RefCell<rustc_hash::FxHashMap<&'static str, bool>>,
     pub lease: CompletionLease,
     pub bounds: Option<Bounds<Pixels>>,
+}
+
+enum Card {
+    Completion(Menu),
+    Documentation(usize, SharedString),
+    Thumbnail(usize, Arc<gpui::RenderImage>),
+}
+
+/// Logical dismissal immediately releases input. Only the painted card and
+/// its last caret rectangle outlive the query, until the exit frame.
+struct Popup {
+    card: Option<Card>,
+    open: bool,
+    anchor: Option<Bounds<Pixels>>,
+    track: MotionTrack,
+    times: Option<(Instant, Instant)>,
+}
+
+impl Default for Popup {
+    fn default() -> Self {
+        Self {
+            card: None,
+            open: false,
+            anchor: None,
+            track: MotionTrack::settled(0.),
+            times: None,
+        }
+    }
+}
+
+impl Popup {
+    fn retire(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(Card::Thumbnail(_, image)) = self.card.take() {
+            cx.drop_image(image, window);
+        }
+        self.anchor = None;
+    }
+
+    fn show(&mut self, card: Card, cx: &mut App) {
+        self.retire(None, cx);
+        self.card = Some(card);
+        self.open = true;
+    }
+
+    fn menu(&self) -> Option<&Menu> {
+        match &self.card {
+            Some(Card::Completion(menu)) if self.open => Some(menu),
+            _ => None,
+        }
+    }
+
+    fn sample(&mut self, now: Instant, reduced: bool) -> Pixels {
+        let phase = if self.open {
+            MotionPhase::Enter
+        } else {
+            MotionPhase::Exit
+        };
+        let spec = MotionTokens::standard().resolve(MotionKind::Popover, phase, reduced);
+        let target = f32::from(self.open);
+        if self.track.target() != target {
+            self.times = None;
+        }
+        self.track.retarget(target, spec);
+        if self.track.is_active() {
+            let (start, last) = self.times.get_or_insert((now, now));
+            let elapsed = |t| now.saturating_duration_since(t).as_secs_f32() * 1000.;
+            self.track
+                .advance_with_deadline(elapsed(*last), elapsed(*start));
+            *last = now;
+        }
+        if !self.track.is_active() {
+            self.times = None;
+        }
+        px((1. - self.track.value()) * spec.offset_px)
+    }
 }
 
 /// A publication resolves the wait once. An old last-success snapshot on a
@@ -95,27 +169,20 @@ impl Menu {
 }
 
 impl Queries {
-    pub fn retire(&mut self, w: &mut Window, cx: &mut App) {
-        if let Some((_, img)) = self.thumb.take() {
-            cx.drop_image(img, Some(w));
-        }
+    pub fn retire(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.popup.retire(window, cx);
     }
     pub fn intercepts(&self, k: &str) -> bool {
-        self.menu.is_some() && matches!(k, "up" | "down" | "tab" | "enter")
+        self.popup.menu().is_some() && matches!(k, "up" | "down" | "tab" | "enter")
             || k == "escape" && self.active()
     }
     pub fn active(&self) -> bool {
-        self.hover.is_some()
-            || self.docs.is_some()
-            || self.menu.is_some()
-            || self.task.is_some()
-            || self.lease.retry.is_some()
+        self.hover.is_some() || self.popup.open || self.task.is_some() || self.lease.retry.is_some()
     }
     pub fn dismiss(&mut self) {
         self.serial += 1;
         self.task = None;
-        self.menu = None;
-        self.docs = None;
+        self.popup.open = false;
         self.hover = None;
         self.lease.retry = None;
     }
@@ -135,7 +202,7 @@ impl Queries {
         retry
     }
     fn allows_hover(&self) -> bool {
-        self.menu.is_none()
+        self.popup.menu().is_none()
     }
     pub fn leave(&mut self) {
         if self.hover.is_some() {
@@ -273,7 +340,9 @@ impl EditorView {
                 if let Ok(items) = result
                     && !items.is_empty()
                 {
-                    this.ide.menu = Some(Menu::new(query, items));
+                    this.ide
+                        .popup
+                        .show(Card::Completion(Menu::new(query, items)), cx);
                     cx.notify();
                 }
             });
@@ -294,7 +363,6 @@ impl EditorView {
         if byte > self.committed.len() || self.ide.hover == Some(byte) {
             return;
         }
-        self.ide.retire(window, cx);
         let caret = self.selection.head_utf8;
         let line = self.committed.offset_to_point(byte).row;
         let diag = self.diagnostic_text(line).or_else(|| {
@@ -353,8 +421,13 @@ impl EditorView {
                         this.selection.head_utf8,
                     )
                 {
-                    this.ide.docs = result.0.map(|text| (byte, text.into()));
-                    this.ide.thumb = result.1.map(|img| (byte, img));
+                    if let Some(img) = result.1 {
+                        this.ide.popup.show(Card::Thumbnail(byte, img), cx);
+                    } else if let Some(text) = result.0 {
+                        this.ide
+                            .popup
+                            .show(Card::Documentation(byte, text.into()), cx);
+                    }
                     cx.notify();
                 }
             });
@@ -362,9 +435,6 @@ impl EditorView {
         cx.notify();
     }
     pub(super) fn leave_hover(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, img)) = self.ide.thumb.take() {
-            cx.drop_image(img, None)
-        }
         if self.ide.hover.is_some() {
             self.ide.leave();
             cx.notify();
@@ -395,7 +465,7 @@ impl EditorView {
     }
 
     fn accept(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.ide.menu.take() else {
+        let Some(menu) = self.ide.popup.menu() else {
             return;
         };
         let head = self.selection.head_utf8;
@@ -437,18 +507,16 @@ impl EditorView {
                     return;
                 };
                 self.ide.dismiss();
-                self.ide.docs = Some((head, text.into()));
+                self.ide
+                    .popup
+                    .show(Card::Documentation(head, text.into()), cx);
             }
-            "escape"
-                if self.ide.menu.is_some()
-                    || self.ide.docs.is_some()
-                    || self.ide.hover.is_some()
-                    || self.ide.lease.retry.is_some() =>
-            {
-                self.ide.dismiss()
-            }
+            "escape" if self.ide.active() => self.ide.dismiss(),
             _ => {
-                let Some(menu) = &mut self.ide.menu else {
+                if !self.ide.popup.open {
+                    return;
+                }
+                let Some(Card::Completion(menu)) = &mut self.ide.popup.card else {
                     return;
                 };
                 let n = menu.items.len();
@@ -466,13 +534,18 @@ impl EditorView {
         cx.notify();
     }
 
-    pub(super) fn popup(&self, cx: &Context<Self>) -> Option<Div> {
-        let thumb = self
-            .ide
-            .thumb
-            .as_ref()
-            .filter(|(byte, _)| Some(*byte) == self.ide.hover);
-        if self.ide.menu.is_none() && self.ide.docs.is_none() && thumb.is_none() {
+    pub(super) fn popup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let popup = &mut self.ide.popup;
+        popup.card.as_ref()?;
+        let open = popup.open;
+        let offset_y = popup.sample(
+            cx.background_executor().now(),
+            self.reduced || cx.reduce_motion(),
+        );
+        if popup.track.is_active() {
+            window.request_animation_frame();
+        } else if !open {
+            popup.retire(Some(window), cx);
             return None;
         }
         let room = self.ide.bounds?;
@@ -485,115 +558,123 @@ impl EditorView {
             .text_color(rgb(ui.text_primary))
             .text_size(px(13.))
             .line_height(px(19.))
-            .on_mouse_move(|_, _, cx| cx.stop_propagation());
-        let (offset, height, card) = if let Some(menu) = &self.ide.menu {
-            let count = menu.rows.len();
-            let first = menu.first();
-            let rows = menu.rows.iter().enumerate().map(|(index, label)| {
-                let i = first + index;
-                div()
-                    .id(("completion", i))
-                    .flex()
-                    .h(px(24.))
-                    .items_center()
-                    .px_2()
-                    .cursor_pointer()
-                    .when(i == menu.selected, |d| d.bg(rgb(ui.accent_selected)))
-                    .hover(move |d| d.bg(rgb(ui.accent_selected)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            this.accept(i, window, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(28.))
-                            .text_color(rgb(ui.accent_brand))
-                            .child(icon(&self.ide, &menu.items[i].kind, cx, ui.text_secondary)),
-                    )
-                    .child(div().truncate().child(label.clone()))
-            });
-            let (signature, focus) = menu.signature.clone();
-            let signature =
-                gpui::StyledText::new(signature).with_highlights((!focus.is_empty()).then_some((
-                    focus,
-                    gpui::HighlightStyle {
-                        color: Some(rgb(ui.accent_brand).into()),
-                        font_weight: Some(gpui::FontWeight::BOLD),
-                        ..Default::default()
-                    },
-                )));
-            let content = card.children(rows).child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .border_t_1()
-                    .border_color(rgb(ui.border_subtle))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(rgb(self.palette.syntax.function))
-                            .child(signature),
-                    )
-                    .when_some(menu.detail.clone(), |d, detail| {
-                        d.child(
+            .opacity(popup.track.value())
+            .debug_selector(|| "editor-ide-popup".into())
+            .when(open, |d| d.on_mouse_move(|_, _, cx| cx.stop_propagation()));
+        let (offset, height, card) =
+            match self.ide.popup.card.as_ref()? {
+                Card::Completion(menu) => {
+                    let count = menu.rows.len();
+                    let first = menu.first();
+                    let rows =
+                        menu.rows.iter().enumerate().map(|(index, label)| {
+                            let i = first + index;
                             div()
-                                .line_clamp(2)
-                                .text_color(rgb(ui.text_secondary))
-                                .child(detail),
-                        )
-                    }),
-            );
-            (
-                menu.query.byte_offset,
-                px(count as f32 * 24. + 70.),
-                content,
-            )
-        } else if let Some((byte, image)) = thumb {
-            let size = image.size(0);
-            let image = image.clone();
-            let owner = cx.weak_entity();
-            let w = px(size.width.0 as f32 / self.scale.max(1.));
-            let h = px(size.height.0 as f32 / self.scale.max(1.));
-            (
-                *byte,
-                h + px(16.),
-                card.items_center().p_2().child(
-                    gpui::canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, cx| {
-                            let _ = owner.update(cx, |editor, _| {
-                                editor.analysis.uploads.paint(bounds, &image, window)
-                            });
-                        },
+                                .id(("completion", i))
+                                .flex()
+                                .h(px(24.))
+                                .items_center()
+                                .px_2()
+                                .when(i == menu.selected, |d| d.bg(rgb(ui.accent_selected)))
+                                .when(open, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |d| d.bg(rgb(ui.accent_selected)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                                this.accept(i, window, cx);
+                                            }),
+                                        )
+                                })
+                                .child(div().w(px(28.)).text_color(rgb(ui.accent_brand)).child(
+                                    icon(&self.ide, &menu.items[i].kind, cx, ui.text_secondary),
+                                ))
+                                .child(div().truncate().child(label.clone()))
+                        });
+                    let (signature, focus) = menu.signature.clone();
+                    let signature = gpui::StyledText::new(signature).with_highlights(
+                        (!focus.is_empty()).then_some((
+                            focus,
+                            gpui::HighlightStyle {
+                                color: Some(rgb(ui.accent_brand).into()),
+                                font_weight: Some(gpui::FontWeight::BOLD),
+                                ..Default::default()
+                            },
+                        )),
+                    );
+                    let content = card.children(rows).child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(rgb(ui.border_subtle))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(rgb(self.palette.syntax.function))
+                                    .child(signature),
+                            )
+                            .when_some(menu.detail.clone(), |d, detail| {
+                                d.child(
+                                    div()
+                                        .line_clamp(2)
+                                        .text_color(rgb(ui.text_secondary))
+                                        .child(detail),
+                                )
+                            }),
+                    );
+                    (
+                        menu.query.byte_offset,
+                        px(count as f32 * 24. + 70.),
+                        content,
                     )
-                    .w(w)
-                    .h(h),
+                }
+                Card::Thumbnail(byte, image) => {
+                    let size = image.size(0);
+                    let image = image.clone();
+                    let owner = cx.weak_entity();
+                    let w = px(size.width.0 as f32 / self.scale.max(1.));
+                    let h = px(size.height.0 as f32 / self.scale.max(1.));
+                    (
+                        *byte,
+                        h + px(16.),
+                        card.items_center().p_2().child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, cx| {
+                                    let _ = owner.update(cx, |editor, _| {
+                                        editor.analysis.uploads.paint(bounds, &image, window)
+                                    });
+                                },
+                            )
+                            .w(w)
+                            .h(h),
+                        ),
+                    )
+                }
+                Card::Documentation(byte, docs) => (
+                    *byte,
+                    px(174.),
+                    card.child(
+                        div()
+                            .id("editor-documentation")
+                            .p_2()
+                            .max_h(px(170.))
+                            .when(open, |d| d.overflow_y_scroll())
+                            .child(docs.clone()),
+                    ),
                 ),
-            )
-        } else {
-            let (byte, docs) = self.ide.docs.as_ref()?;
-            (
-                *byte,
-                px(174.),
-                card.child(
-                    div()
-                        .id("editor-documentation")
-                        .p_2()
-                        .max_h(px(170.))
-                        .overflow_y_scroll()
-                        .child(docs.clone()),
-                ),
-            )
-        };
-        let caret = self.projection.bounds(offset).or_else(|| {
-            self.visible_atoms()
-                .find(|a| a.source.contains(&offset))
-                .and_then(|a| self.projection.bounds(a.source.start))
-        })?;
+            };
+        if open {
+            self.ide.popup.anchor = self.projection.bounds(offset).or_else(|| {
+                self.visible_atoms()
+                    .find(|a| a.source.contains(&offset))
+                    .and_then(|a| self.projection.bounds(a.source.start))
+            });
+        }
+        let caret = self.ide.popup.anchor?;
         if !room.intersects(&caret) && !room.contains(&caret.origin) {
             return None;
         }
@@ -602,10 +683,10 @@ impl EditorView {
         let below = room.bottom() - caret.bottom();
         let above = caret.top() - room.top();
         let card = if below < height && above > below {
-            card.bottom(room.bottom() - caret.top() + px(3.))
+            card.bottom(room.bottom() - caret.top() + px(3.) - offset_y)
                 .max_h(above)
         } else {
-            card.top(caret.bottom() - room.top() + px(3.))
+            card.top(caret.bottom() - room.top() + px(3.) - offset_y)
                 .max_h(below.max(px(0.)))
         };
         Some(card.left(x).w(width))
@@ -615,6 +696,94 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_editor_cards_stop_intercepting_at_dismissal_and_settle_without_ticks() {
+        let (mut app, mut visual, editor) = crate::view::tests::mounted("example");
+        let frame = |visual: &mut gpui::VisualTestContext, ms| {
+            visual.executor().advance_clock(Duration::from_millis(ms));
+            let n = visual.update(|window, cx| window.simulate_next_frame(cx));
+            visual.run_until_parked();
+            n
+        };
+        for completion in [false, true] {
+            for open in [true, false] {
+                editor.update(&mut app, |view, cx| {
+                    if open {
+                        let card = if completion {
+                            Card::Completion(Menu::new(
+                                view.query(view.ide.serial, 0),
+                                vec![CompletionItem {
+                                    kind: CompletionKind::Func,
+                                    label: "example".into(),
+                                    detail: None,
+                                    insert_text: "example()".into(),
+                                    replace_utf8: 0..0,
+                                }],
+                            ))
+                        } else {
+                            Card::Documentation(0, "example".into())
+                        };
+                        view.ide.popup.show(card, cx);
+                    } else {
+                        view.ide.dismiss();
+                    }
+                    assert_eq!(view.ide.intercepts("enter"), open && completion);
+                    cx.notify();
+                });
+                visual.run_until_parked();
+                assert!(frame(&mut visual, 16) > 0);
+                app.read(|cx| {
+                    let popup = &editor.read(cx).ide.popup;
+                    assert!(popup.card.is_some() && popup.anchor.is_some());
+                    assert!(popup.track.value() > 0. && popup.track.value() < 1.);
+                });
+                #[cfg(debug_assertions)]
+                {
+                    let actual = visual.debug_bounds("editor-ide-popup").unwrap().top();
+                    app.read(|cx| {
+                        let popup = &editor.read(cx).ide.popup;
+                        let expected = popup.anchor.unwrap().bottom()
+                            + px(3. - 4. * (1. - popup.track.value()));
+                        assert!(
+                            (actual - expected).abs() <= px(1.),
+                            "{actual:?} vs {expected:?}"
+                        );
+                    });
+                }
+                for _ in 0..if open { 4 } else { 3 } {
+                    assert!(frame(&mut visual, 25) > 0);
+                }
+                app.read(|cx| {
+                    let popup = &editor.read(cx).ide.popup;
+                    assert_eq!(popup.track.value(), f32::from(open));
+                    assert_eq!(popup.card.is_some(), open);
+                });
+                assert_eq!(frame(&mut visual, 0), 0);
+            }
+        }
+        for open in [true, false] {
+            editor.update(&mut app, |view, cx| {
+                view.set_reduce_motion(open);
+                cx.set_reduce_motion(!open);
+                if open {
+                    view.ide
+                        .popup
+                        .show(Card::Documentation(0, "text".into()), cx);
+                } else {
+                    view.ide.dismiss();
+                }
+                cx.notify();
+            });
+            visual.run_until_parked();
+            app.read(|cx| {
+                let popup = &editor.read(cx).ide.popup;
+                assert_eq!(popup.track.value(), f32::from(open));
+                assert_eq!(popup.card.is_some(), open);
+            });
+            assert_eq!(frame(&mut visual, 0), 0);
+        }
+    }
+
     #[test]
     fn completion_window_tracks_keyboard_selection_and_wraparound() {
         let q = CursorQuery {

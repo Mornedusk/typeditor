@@ -142,6 +142,7 @@ pub(super) fn project_window(
         assert_eq!(w.viewport_size(), viewport);
         shell.update(cx, |s, cx| {
             s.install(project, doc, false, w, cx);
+            s.test_live(w, cx);
             assert!(s.editor().is_some() && s.session.canvas.is_some());
             assert!(s.session.sidebar.read(cx).model().placement().pinned);
         });
@@ -244,7 +245,7 @@ fn open_project_stretches_workspace_to_window_height() {
         visual.debug_bounds("file-tabs").unwrap().bottom()
     );
     let scope = visual.debug_bounds("scope-trigger").unwrap();
-    assert_eq!(scope.left() - sidebar.left(), px(8.));
+    assert_eq!(scope.left() - sidebar.left(), px(6.));
     bounds(&mut visual, "workspace-body");
     bounds(&mut visual, "workspace-panes");
     let editor = bounds(&mut visual, "editor-viewport");
@@ -448,12 +449,7 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
     let filters = v.debug_bounds("outline-filters").unwrap();
     assert_eq!(filters.size.height, px(26.));
     let edge = v.debug_bounds("sidebar-island").unwrap().left() + px(8.);
-    for id in [
-        "sidebar-title",
-        "search-field",
-        "outline-filter-heading",
-        "outline-level-1",
-    ] {
+    for id in ["search-field", "outline-filter-heading", "outline-level-1"] {
         assert_eq!(v.debug_bounds(id).unwrap().left(), edge, "{id}")
     }
     let mut x = filters.left() + px(8.);
@@ -1346,12 +1342,15 @@ fn propose_edit(v: &mut gpui::VisualTestContext, shell: &gpui::Entity<super::Wor
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
 fn composer_requires_non_whitespace_input_and_keeps_idle_header_clean() {
+    use gpui::Focusable;
     let _lane = WORKFLOW.lock();
     let (_temp, app, mut v, shell) = project_window("Original");
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.settings.set_probe_state(false, true);
-            s.new_chat(w, cx);
+            s.assistant.open = true;
+            w.focus(&s.assistant.draft.focus_handle(cx), cx);
+            cx.notify();
         })
     });
     v.run_until_parked();
@@ -1796,6 +1795,117 @@ mod motion_tests {
             frame(v, 30);
         }
         idle(v, shell);
+    }
+    #[test]
+    fn wave7_preview_reverses_then_snaps_to_split_drag_and_sleeps() {
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Preview");
+        change(&mut v, &shell, |s, _, _| s.settings.reduce = false);
+        settle(&mut v, &shell);
+        let current = |v: &mut VisualTestContext| {
+            v.update(|_, cx| shell.read(cx).motion.preview_dock.value())
+        };
+        let full = current(&mut v);
+        assert!(full > 300.);
+        let toggle =
+            |s: &mut Workbench, w: &mut Window, cx: &mut Cx| s.command(K::TogglePreview, w, cx);
+        change(&mut v, &shell, toggle);
+        frame(&mut v, 12);
+        let closing = current(&mut v);
+        intermediate(closing / full);
+        assert!(v.debug_bounds("split-resize").is_none());
+        change(&mut v, &shell, toggle);
+        frame(&mut v, 10);
+        assert!(current(&mut v) > closing);
+        settle(&mut v, &shell);
+        change(&mut v, &shell, toggle);
+        settle(&mut v, &shell);
+        assert_eq!(current(&mut v), 0.);
+        change(&mut v, &shell, toggle);
+        frame(&mut v, 12);
+        intermediate(current(&mut v) / full);
+        settle(&mut v, &shell);
+        let pt = v.debug_bounds("split-resize-ink").unwrap().center();
+        v.simulate_mouse_down(pt, MouseButton::Left, Default::default());
+        v.simulate_mouse_move(
+            point(pt.x + px(7.), pt.y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        v.run_until_parked();
+        let end = point(pt.x + px(19.), pt.y);
+        v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        v.run_until_parked();
+        let dragged = current(&mut v);
+        assert!((dragged - full + 19.).abs() < 1., "{dragged} {full}");
+        v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        settle(&mut v, &shell);
+        app.quit();
+    }
+    #[test]
+    fn wave7_dual_rail_is_stable_at_fractional_dpi() {
+        use crate::shell::SidebarTab::*;
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("= Hello");
+        for scale in [1., 1.25, 1.5, 2.] {
+            v.simulate_scale_factor_change(scale);
+            for tab in [Files, Outline, Packages, Symbols] {
+                change(&mut v, &shell, |s, _, cx| {
+                    s.session
+                        .sidebar
+                        .update(cx, |side, cx| side.update_model(cx, |m| m.show(tab)))
+                });
+                let left = v.debug_bounds("sidebar-island").unwrap().left();
+                let label = v
+                    .debug_bounds(if tab == Files {
+                        "scope-label"
+                    } else {
+                        "sidebar-title"
+                    })
+                    .unwrap();
+                let x = f32::from(label.left() - left);
+                assert!((scale * (x - 12.)).abs() <= 0.501, "{scale} {tab:?} x={x}");
+            }
+        }
+        app.quit()
+    }
+    #[test]
+    fn wave7_assistant_overlays_retarget_and_sleep_in_the_shared_pump() {
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Test");
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = false;
+            s.assistant.open = true;
+            w.focus(&s.assistant.draft.focus_handle(cx), cx);
+        });
+        settle(&mut v, &shell);
+        v.simulate_input("/");
+        v.run_until_parked();
+        frame(&mut v, 16);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.slash.track.value()));
+        settle(&mut v, &shell);
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+        frame(&mut v, 12);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.slash.track.value()));
+        settle(&mut v, &shell);
+        v.simulate_keystrokes("backspace");
+        v.simulate_input("@");
+        v.run_until_parked();
+        frame(&mut v, 16);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.files.track.value()));
+        v.simulate_keystrokes("escape");
+        change(&mut v, &shell, |s, _, _| {
+            s.live.history_open = true;
+        });
+        frame(&mut v, 16);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.history.value()));
+        settle(&mut v, &shell);
+        change(&mut v, &shell, |s, _, _| s.live.history_open = false);
+        frame(&mut v, 18);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.history.value()));
+        settle(&mut v, &shell);
+        app.quit();
     }
     fn intermediate(p: f32) {
         assert!(p > 0. && p < 1., "progress {p}");
@@ -2269,6 +2379,7 @@ mod motion_tests {
         change(&mut v, &shell, |s, w, cx| {
             s.settings.reduce = false;
             s.settings.set_probe_state(false, false);
+            s.consume(typeditor_ai::SessionEvent::Disconnected(None), w, cx);
             s.attach_reference(w, cx);
             s.assistant
                 .draft
@@ -2310,6 +2421,66 @@ mod motion_tests {
     }
 
     #[test]
+    fn independent_token_tracks_exit_inertly_and_stop() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Hello");
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = false;
+            s.attach_reference(w, cx)
+        });
+        settle(&mut v, &shell);
+        change(&mut v, &shell, |s, w, cx| s.attach_reference(w, cx));
+        frame(&mut v, 24);
+        v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            assert_eq!(m.tokens.len(), 2);
+            assert_eq!(
+                m.tokens.values().filter(|t| t.track.value() == 1.).count(),
+                1
+            );
+        });
+        settle(&mut v, &shell);
+        change(&mut v, &shell, |s, w, cx| {
+            s.assistant.draft.update(cx, |d, cx| {
+                let r = d.tokens()[0].range();
+                d.set_selected_range(r, cx);
+                d.replace("", w, cx);
+            })
+        });
+        frame(&mut v, 24);
+        assert!(v.debug_bounds("exiting-token").is_some());
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.assistant.draft.read(cx).tokens().len(), 1);
+            intermediate(
+                s.motion
+                    .tokens
+                    .values()
+                    .find(|t| !t.track.effectively_open())
+                    .unwrap()
+                    .track
+                    .value(),
+            );
+        });
+        // 24 + 30 + 30 + 30 = 114 ms. The final 1 ms is still part of
+        // the exit even when the opacity is below the general overlay cutoff.
+        for _ in 0..3 {
+            frame(&mut v, 30);
+        }
+        assert!(v.debug_bounds("exiting-token").is_some());
+        v.update(|_, cx| assert_eq!(shell.read(cx).motion.tokens.len(), 2));
+        frame(&mut v, 1);
+        assert!(v.debug_bounds("exiting-token").is_none());
+        v.update(|_, cx| assert_eq!(shell.read(cx).motion.tokens.len(), 1));
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = true;
+            s.assistant.draft.update(cx, |d, cx| d.set_value("", w, cx));
+        });
+        v.update(|_, cx| assert!(shell.read(cx).motion.tokens.is_empty()));
+        idle(&mut v, &shell);
+        app.quit();
+    }
+    #[test]
     fn ambient_stops_with_detection_and_reduced_motion_disarms_all_tracks() {
         let _lane = WORKFLOW.lock();
         let (_temp, app, mut v, shell) = project_window("Hello");
@@ -2323,7 +2494,7 @@ mod motion_tests {
         assert!(v.debug_bounds("assistant-busy").is_some());
         let phase = v.update(|_, cx| {
             let m = &shell.read(cx).motion;
-            intermediate(m.ai_chip.value());
+            intermediate(m.tokens.values().next().unwrap().track.value());
             intermediate(m.ai_trace.value());
             assert!(m.ai_ambient.is_active());
             assert_ne!(
@@ -2403,8 +2574,7 @@ fn selection_pill_freezes_lines_and_focuses_a_deduplicated_composer() {
             s.assistant
                 .draft
                 .update(cx, |input, cx| input.insert("Explain", w, cx));
-            let profile = s.settings.current_profile().unwrap().clone();
-            let (_, request) = s.chat_request(&profile, cx).unwrap();
+            let request = s.chat_request(false, cx).unwrap();
             assert_eq!(request.contexts.len(), 1);
             assert_eq!(request.contexts[0].line_range, Some((1, 2)));
             assert_eq!(request.contexts[0].content, "Hello\n世界");
@@ -2548,8 +2718,7 @@ fn attach_picker_emits_a_deduplicated_path_without_copying_text() {
         shell.update(cx, |s, cx| {
             assert!(s.assistant.draft.focus_handle(cx).is_focused(w));
             s.assistant.draft.update(cx, |d, cx| d.insert("Ask", w, cx));
-            let p = s.settings.current_profile().unwrap().clone();
-            let (_, req) = s.chat_request(&p, cx).unwrap();
+            let req = s.chat_request(false, cx).unwrap();
             assert_eq!(req.contexts.len(), 1);
             assert_eq!(
                 req.contexts[0].path.as_deref(),
@@ -2940,9 +3109,8 @@ mod wave6 {
         v.run_until_parked();
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                let p = s.settings.current_profile().unwrap().clone();
-                let (_, req) = s.chat_request(&p, cx).unwrap();
-                assert_eq!(req.prompt, "A @main.typB");
+                let req = s.chat_request(false, cx).unwrap();
+                assert_eq!(req.prompt.plain.as_ref(), "A @main.typB");
                 assert_eq!(req.contexts.len(), 1);
                 w.focus(&s.assistant.draft.focus_handle(cx), cx);
             })
@@ -3023,4 +3191,32 @@ mod wave6 {
         }
         app.quit();
     }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn first_drawer_label_is_stable_across_scale_and_selection() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    for scale in [1., 1.25, 1.5, 2., 1.] {
+        v.simulate_scale_factor_change(scale);
+        for key in [K::DrawerProblems, K::DrawerBuildLog] {
+            v.update(|_, cx| {
+                shell.update(cx, |s, cx| {
+                    s.session.drawer.show(key);
+                    cx.notify()
+                })
+            });
+            v.run_until_parked();
+            let rail = f32::from(
+                v.debug_bounds("drawer-first-label").unwrap().left()
+                    - v.debug_bounds("bottom-drawer").unwrap().left(),
+            );
+            assert!(
+                ((rail - 12.) * scale).abs() <= 0.501,
+                "{key:?} @ {scale}: {rail}"
+            );
+        }
+    }
+    app.quit();
 }

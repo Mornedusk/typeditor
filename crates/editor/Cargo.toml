@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
-view = ["typeditor-theme/gpui"]
+view = ["typeditor-theme/gpui", "dep:mitex"]
 
 [dependencies]
 typeditor-core.workspace = true
@@ -19,6 +19,7 @@ typst-syntax.workspace = true
 typst-ide.workspace = true
 typst-kit.workspace = true
 typstyle-core.workspace = true
+mitex = { workspace = true, optional = true }
 blake3.workspace = true
 ttf-parser.workspace = true
 image.workspace = true

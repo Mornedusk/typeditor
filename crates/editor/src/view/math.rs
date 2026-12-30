@@ -13,7 +13,7 @@ use world::MicroWorld;
 
 const LEFT: &str = r##"#box(width: 1pt, height: 1pt, baseline: bottom, fill: rgb("#010203"))[]"##;
 const RIGHT: &str = r##"#box(width: 1pt, height: 1pt, baseline: bottom, fill: rgb("#030201"))[]"##;
-const MAX_FORMULA: usize = 8192;
+pub(super) const MAX_FORMULA: usize = 8192;
 const MAINTENANCE_INTERVAL: u8 = 32;
 
 #[derive(Default)]
@@ -122,7 +122,7 @@ impl Compiler {
             if identity != latest.identity(source.id()) || !reads.valid(&latest) {
                 return None;
             }
-            return self.cache.insert(key, reads, list);
+            return Some(self.cache.insert(key, reads, list));
         }
         None
     }

@@ -1,6 +1,6 @@
 //! Project only the on-screen strip and its immediate neighbours. The editor
 //! owns the row tree, including estimates for unmeasured source intervals.
-use super::{CACHE_LEN, CHUNK, PITCH, Rope, RopeExt, WIDTH, outline::Cell, projection};
+use super::{CACHE_LEN, CHUNK, COLUMN_WIDTH, PITCH, Rope, RopeExt, outline::Cell, projection};
 use gpui::{Pixels, Point};
 use std::ops::Range;
 use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
@@ -159,7 +159,6 @@ pub(super) struct Grid {
     pub scale: f32,
     x: f64,
     y: f64,
-    origin_y: f64,
 }
 
 fn phase(edge: f64) -> u32 {
@@ -177,13 +176,14 @@ impl Grid {
         Self {
             scale,
             x: physical(origin.x),
-            y: physical(origin.y) - start * PITCH as f64 * f64::from(scale),
-            origin_y: physical(origin.y),
+            // Translate the strip in whole device pixels. A fractional
+            // pitch must not invalidate every cached glyph during scrolling.
+            y: physical(origin.y) - snap(start * PITCH as f64 * f64::from(scale)),
         }
     }
 
     fn column(self, c: usize) -> f64 {
-        self.x + 2. * c as f64 * f64::from(self.scale)
+        self.x + COLUMN_WIDTH * c as f64 * f64::from(self.scale)
     }
     fn row(self, r: f64) -> f64 {
         self.y + PITCH as f64 * r * f64::from(self.scale)
@@ -194,20 +194,11 @@ impl Grid {
     pub fn y(self, r: f64) -> f64 {
         snap(self.row(r))
     }
-    pub fn width(self) -> usize {
-        (self.x(WIDTH / 2) - self.x(0)) as usize
+    pub fn width(self, columns: usize) -> usize {
+        (self.x(columns) - self.x(0)) as usize
     }
     pub fn phase(self, row: usize) -> [u32; 2] {
-        [phase(self.x), self.row_phase(row)]
-    }
-    fn row_phase(self, row: usize) -> u32 {
-        // At integral device pitches scrolling translates every shared edge
-        // by the same whole pixels. Keep ink fixed inside each moving tile.
-        if (PITCH as f32 * self.scale).fract() == 0. {
-            phase(self.origin_y)
-        } else {
-            phase(self.row(row as f64))
-        }
+        [phase(self.x), phase(self.row(row as f64))]
     }
     pub fn cell(self, row: usize, col: usize, columns: usize) -> Cell {
         Cell {
@@ -215,7 +206,7 @@ impl Grid {
             height: (self.y((row + 1) as f64) - self.y(row as f64)) as usize,
             columns,
             scale: self.scale.to_bits(),
-            phase: [phase(self.column(col)), self.row_phase(row)],
+            phase: [phase(self.column(col)), phase(self.row(row as f64))],
         }
     }
 }

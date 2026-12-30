@@ -102,6 +102,7 @@ pub(super) struct PaneGrid {
     pub overlay: bool,
     pub assistant_slot: f32,
     pub panes: Center,
+    pub preview_slot: f32,
     height: f32,
     scale: f32,
     pub inset: f32,
@@ -245,6 +246,8 @@ impl PaneGrid {
             ));
         }
         if !self.overlay
+            && m.preview_dock.effectively_open()
+            && !m.preview_dock.is_active()
             && let Center::Pair(split) = self.panes
         {
             let edge = start + self.gap + split.editor;
@@ -309,11 +312,12 @@ impl PaneGrid {
         self.assistant_slot = snap(self.assistant_slot);
         self.sidebar_width = (snap(self.sidebar_width + GAP) - self.gap).max(0.);
         self.assistant_width = (snap(self.assistant_width + GAP) - self.gap).max(0.);
+        self.preview_slot = snap(self.preview_slot);
         self.drawer_slot = snap(self.drawer_slot);
         self.drawer_height = snap(self.drawer_height + GAP) - self.gap;
         match &mut self.panes {
             Center::Pair(split) => {
-                split.editor = snap(split.editor);
+                split.editor = self.center - 2. * self.gap - self.preview_slot;
                 split.usable = self.center - 3. * self.gap;
                 split.grip.initial = split.editor;
             }
@@ -326,6 +330,20 @@ impl PaneGrid {
     }
     pub fn fits_pair(self) -> bool {
         self.center >= PAIR_MIN
+    }
+    fn preview_target(self, layout: &super::LayoutState, font: f32) -> f32 {
+        let usable = self.center - 3. * GAP;
+        let editor = match layout.preset {
+            LayoutPreset::Split if layout.preview_visible && self.fits_pair() => {
+                split_width(usable, layout.fraction)
+            }
+            LayoutPreset::Write if layout.temporary && self.fits_pair() => {
+                split_width(usable, METRICS.editor_fraction)
+                    .min((font * 48. + 110.).max(METRICS.editor_min_width))
+            }
+            _ => return 0.,
+        };
+        usable - editor + GAP
     }
     /// Solve paint and drag geometry against this frame's actual slots,
     /// independently of the preferred sizes that drive motion targets.
@@ -347,36 +365,30 @@ impl PaneGrid {
         self.dock = motion.sidebar_dock.value().min(remaining);
         self.center = remaining - self.dock;
         let usable = self.center - 3. * GAP;
+        self.preview_slot = motion
+            .preview_dock
+            .value()
+            .min((self.center - 2. * GAP - METRICS.editor_min_width).max(0.));
+        let editor = (self.center - 2. * GAP - self.preview_slot).max(0.);
         self.panes = match layout.preset {
             LayoutPreset::Review => Center::Preview,
-            LayoutPreset::Write => {
-                let preferred = font * 48. + 110.;
-                Center::Write(if !layout.temporary {
-                    Some(preferred.min((self.center - 2. * GAP).max(0.)))
-                } else if self.fits_pair() {
-                    Some(
-                        split_width(usable, METRICS.editor_fraction)
-                            .min(preferred.max(METRICS.editor_min_width)),
-                    )
-                } else {
-                    None
-                })
-            }
-            LayoutPreset::Split if !layout.preview_visible => Center::Editor,
-            LayoutPreset::Split if !self.fits_pair() => Center::Switcher,
-            LayoutPreset::Split => {
-                let editor = split_width(usable, layout.fraction);
-                Center::Pair(Split {
-                    editor,
-                    usable,
-                    grip: Grip {
-                        initial: editor,
-                        min: METRICS.editor_min_width,
-                        max: usable - METRICS.preview_min_width,
-                        reset: Some(usable * METRICS.editor_fraction),
-                    },
-                })
-            }
+            LayoutPreset::Write => Center::Write(if layout.temporary && !self.fits_pair() {
+                None
+            } else {
+                Some((font * 48. + 110.).min(editor))
+            }),
+            LayoutPreset::Split if !self.fits_pair() && layout.preview_visible => Center::Switcher,
+            LayoutPreset::Split if self.preview_slot <= 0.001 => Center::Editor,
+            LayoutPreset::Split => Center::Pair(Split {
+                editor,
+                usable,
+                grip: Grip {
+                    initial: editor,
+                    min: METRICS.editor_min_width,
+                    max: usable - METRICS.preview_min_width,
+                    reset: Some(usable * METRICS.editor_fraction),
+                },
+            }),
         };
     }
 }
@@ -435,6 +447,22 @@ impl super::Workbench {
             .drawer
             .height
             .clamp(METRICS.drawer_min_height, grid.drawer_max);
+        let font = self.settings.editor_theme().metrics().editor_font_size;
+        let target = if project {
+            grid.preview_target(layout, font)
+        } else {
+            0.
+        };
+        let resizing =
+            old.available != grid.available || old.height != grid.height || layout.resize.is_some();
+        if resizing || !project || layout.preset == LayoutPreset::Review {
+            self.motion.preview_dock.snap(target)
+        } else {
+            self.motion.preview_dock.dock(
+                target,
+                self.settings.reduce || cx.reduce_motion() || !w.is_visible(),
+            );
+        }
         self.layout.grid = grid;
         self.sync_motion(w, cx);
         grid.allocate(

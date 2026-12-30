@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ChatContextItem, ChatEvent, DetectedInstallation, HarnessCapabilities, ProtocolKind};
+use crate::{ChatContextItem, DetectedInstallation, HarnessCapabilities, ProtocolKind};
 use std::{
     env, fs, io,
     path::PathBuf,
@@ -60,7 +60,7 @@ impl HarnessAdapter for TestAdapter {
     fn detect(&self) -> Option<DetectedInstallation> {
         None
     }
-    fn start_turn(&self, _: &HarnessProfile, _: ChatTurnRequest) -> Result<RunningTurn, String> {
+    fn open_session(&self, _: &HarnessProfile, _: PathBuf) -> Result<LiveSession, String> {
         Err("测试适配器未连接".into())
     }
     fn probe(&self, _: &HarnessProfile) -> ProbeReport {
@@ -117,16 +117,16 @@ fn disabled_profile_never_invokes_configured_executable() -> io::Result<()> {
     profile.executable_path = Some(program);
     profile.working_dir = Some(temp.0.clone());
     profile.enabled = false;
-    assert_eq!(
-        registry.discover_catalog(&profile),
-        crate::DiscoveredCatalog::default()
-    );
     let report = registry.probe_profile(&profile);
     assert!(!report.available && report.resolved_path.is_none() && report.version.is_none());
     assert!(report.message.contains("已禁用"));
     assert_eq!(CustomHarness.probe(&profile), report);
-    assert!(registry.start_turn(&profile, request(&temp)).is_err());
-    assert!(CustomHarness.start_turn(&profile, request(&temp)).is_err());
+    assert!(registry.open_session(&profile, temp.0.clone()).is_err());
+    assert!(
+        CustomHarness
+            .open_session(&profile, temp.0.clone())
+            .is_err()
+    );
     assert!(!marker.try_exists()?);
 
     // Positive control: the same script, path and workdir must really run.
@@ -138,83 +138,6 @@ fn disabled_profile_never_invokes_configured_executable() -> io::Result<()> {
 }
 
 #[test]
-fn builtin_metadata_and_defaults_are_available_without_detection() {
-    use ThinkingEffort::{High, Low, Medium, XHigh};
-    let registry = HarnessRegistry::with_builtins();
-    let identities: Vec<_> = registry
-        .adapters()
-        .iter()
-        .map(|a| (a.id(), a.display_name(), a.icon_id(), a.protocol()))
-        .collect();
-    assert_eq!(
-        identities,
-        [
-            ("codex", "Codex", "harness-codex", ProtocolKind::Cli),
-            ("dsh", "DSH", "harness-dsh", ProtocolKind::Cli),
-            (
-                "agy",
-                "Antigravity (AGY)",
-                "harness-agy",
-                ProtocolKind::StreamJson
-            ),
-            (
-                "custom",
-                "自定义 Harness",
-                "harness-custom",
-                ProtocolKind::Cli
-            ),
-        ]
-    );
-    let profiles = registry.default_profiles();
-    assert_eq!(profiles.len(), 3);
-    for (profile, adapter) in profiles.iter().zip(registry.adapters()) {
-        assert!(profile.builtin && profile.enabled);
-        assert_eq!(profile.id, adapter.id());
-        assert_eq!(profile.adapter_id, adapter.id());
-        assert_eq!(profile.protocol, adapter.protocol());
-        assert_eq!(profile.icon_id, adapter.icon_id());
-        assert!(profile.executable_path.is_none());
-        let caps = adapter.capabilities();
-        assert_eq!(caps.supports_acp, profile.protocol == ProtocolKind::Acp);
-        assert_eq!(caps.supported_protocols, [adapter.protocol()]);
-        assert!(caps.supports_model_selection);
-        assert_eq!(caps.supports_fast_mode, adapter.id() == "codex");
-        assert!(caps.supports_thinking_effort);
-        assert_eq!(
-            caps.supports_thinking_effort,
-            caps.supported_efforts.contains(&profile.effort)
-        );
-        assert!(profile.default_model.is_empty());
-    }
-    assert_eq!(
-        CodexHarness.capabilities().supported_efforts,
-        [Low, Medium, High, XHigh]
-    );
-    assert_eq!(
-        DshHarness.capabilities().supported_efforts,
-        [Low, Medium, High, XHigh]
-    );
-    let caps = CustomHarness.capabilities();
-    assert!(caps.supports_acp);
-    assert!(caps.supports_model_selection);
-    assert_eq!(
-        caps.supported_protocols,
-        [
-            ProtocolKind::Cli,
-            ProtocolKind::Acp,
-            ProtocolKind::AppServerJsonl,
-            ProtocolKind::StreamJson
-        ]
-    );
-    assert!(!caps.supports_fast_mode && !caps.supports_thinking_effort);
-    assert_eq!(
-        AgyHarness.capabilities().supported_efforts,
-        [Low, Medium, High, XHigh]
-    );
-    assert!(CustomHarness.detect().is_none());
-}
-
-#[test]
 fn reconcile_preserves_saved_values_and_custom_crud_across_reloads() {
     let registry = HarnessRegistry::with_builtins();
     let mut custom = registry.new_custom_profile("user-1".into(), "我的助手".into());
@@ -223,7 +146,7 @@ fn reconcile_preserves_saved_values_and_custom_crud_across_reloads() {
     custom.executable_path = Some("Tools With Spaces/程序".into());
     custom.working_dir = Some("my book".into());
     custom.extra_args = vec!["--label".into(), "first draft".into()];
-    custom.protocol = ProtocolKind::StreamJson;
+    custom.protocol = ProtocolKind::Acp;
     custom.default_model = "special".into();
     custom.effort = ThinkingEffort::Low;
     custom.fast_mode = true;
@@ -393,23 +316,6 @@ fn stderr_can_report_a_version_but_nonzero_exit_never_succeeds() -> std::io::Res
     Ok(())
 }
 
-fn request(dir: &TempDir) -> ChatTurnRequest {
-    ChatTurnRequest {
-        prompt: "请解释选区 & echo injected".into(),
-        contexts: vec![ChatContextItem {
-            path: Some("06-gauss.typ".into()),
-            label: "选区".into(),
-            line_range: Some((9, 10)),
-            content: "甲\r\n乙".into(),
-        }],
-        project_root: dir.0.clone(),
-        model: "local-model".into(),
-        effort: ThinkingEffort::XHigh,
-        fast_mode: true,
-        session_id: None,
-    }
-}
-
 fn script(dir: &TempDir, body: &str) -> io::Result<HarnessProfile> {
     #[cfg(windows)]
     let (name, code) = (
@@ -430,597 +336,509 @@ fn script(dir: &TempDir, body: &str) -> io::Result<HarnessProfile> {
     Ok(profile)
 }
 
-fn start(profile: &HarnessProfile, req: ChatTurnRequest) -> io::Result<RunningTurn> {
+use crate::{ConfigCategory, QuoteAnchor, QuoteRole, SessionCommand as C, SessionEvent as E};
+use serde_json::{Value, json};
+
+fn open(profile: &HarnessProfile, dir: &TempDir) -> io::Result<LiveSession> {
     HarnessRegistry::with_builtins()
-        .start_turn(profile, req)
+        .open_session(profile, dir.0.clone())
         .map_err(io::Error::other)
 }
-
-fn next(turn: &RunningTurn) -> io::Result<ChatEvent> {
-    turn.events
+fn send(s: &LiveSession, command: C) -> io::Result<()> {
+    s.send(command).map_err(io::Error::other)
+}
+fn next(s: &LiveSession) -> io::Result<E> {
+    s.events
         .recv_timeout(Duration::from_secs(5))
         .map_err(io::Error::other)
 }
-
-#[test]
-fn invocation_matches_local_cli_flags_and_preserves_input() -> io::Result<()> {
-    let dir = TempDir::new()?;
-    let mut req = request(&dir);
-    assert_eq!(
-        runner::prompt(&req),
-        "请解释选区 & echo injected\n\n引用 · 选区 · 06-gauss.typ:L9-10\n「甲\r\n乙」"
-    );
-    req.session_id = Some("session-1".into());
-    let args = |adapter: &dyn HarnessAdapter,
-                configure: fn(
-        &mut std::process::Command,
-        &HarnessProfile,
-        &ChatTurnRequest,
-    ) -> Result<(), String>| {
-        let mut cmd = std::process::Command::new(adapter.id());
-        let mut profile = adapter.default_profile();
-        profile.extra_args = vec!["two words".into()];
-        assert!(configure(&mut cmd, &profile, &req).is_ok());
-        cmd.get_args()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        args(&CodexHarness, codex::configure),
-        [
-            "exec",
-            "--service-tier",
-            "fast",
-            "--sandbox",
-            "read-only",
-            "resume",
-            "--json",
-            "--skip-git-repo-check",
-            "--effort",
-            "xhigh",
-            "--model",
-            "local-model",
-            "two words",
-            "--",
-            "session-1",
-            "-"
-        ]
-    );
-    assert_eq!(
-        args(&AgyHarness, agy::configure),
-        [
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--mode",
-            "plan",
-            "--effort",
-            "xhigh",
-            "--model",
-            "local-model",
-            "--conversation",
-            "session-1",
-            "two words"
-        ]
-    );
-    assert_eq!(args(&CustomHarness, custom::configure), ["two words"]);
-    Ok(())
-}
-
-#[test]
-fn script_streams_before_exit_and_reports_the_real_session() -> io::Result<()> {
-    let dir = TempDir::new()?;
-    #[cfg(windows)]
-    let code = r#"set /p q=
-echo {"type":"session","sessionId":"abc"}
-echo {"type":"thinking_delta","text":"summary"}
-:wait
-if not exist proceed goto wait
-echo {"type":"text","text":"hello"}
-echo {"type":"final","text":"hello","sessionId":"abc"}"#;
-    #[cfg(unix)]
-    let code = r#"cat >/dev/null
-echo '{"type":"session","sessionId":"abc"}'
-echo '{"type":"thinking_delta","text":"summary"}'
-while [ ! -f proceed ]; do sleep 0.01; done
-echo '{"type":"text","text":"hello"}'
-echo '{"type":"final","text":"hello","sessionId":"abc"}'"#;
-    let mut profile = script(&dir, code)?;
-    profile.protocol = ProtocolKind::StreamJson;
-    let turn = start(&profile, request(&dir))?;
-    assert_eq!(next(&turn)?, ChatEvent::Started { session_id: None });
-    assert_eq!(next(&turn)?, ChatEvent::ThinkingDelta("summary".into()));
-    fs::write(dir.0.join("proceed"), [])?;
-    assert_eq!(next(&turn)?, ChatEvent::TextDelta("hello".into()));
-    assert_eq!(
-        next(&turn)?,
-        ChatEvent::Completed {
-            session_id: Some("abc".into())
-        }
-    );
-    assert!(turn.events.recv_timeout(Duration::from_secs(1)).is_err());
-    Ok(())
-}
-
-#[test]
-fn malformed_json_and_nonzero_exit_are_terminal_failures() -> io::Result<()> {
-    let dir = TempDir::new()?;
-    for (code, expected) in [
-        ("echo {broken", "JSON"),
-        (
-            if cfg!(windows) {
-                "echo no-access 1>&2\nexit /b 7"
-            } else {
-                "echo no-access >&2\nexit 7"
-            },
-            "退出码 7",
-        ),
-    ] {
-        let mut profile = script(&dir, code)?;
-        profile.protocol = ProtocolKind::StreamJson;
-        let turn = start(&profile, request(&dir))?;
-        assert!(matches!(next(&turn)?, ChatEvent::Started { .. }));
-        let failure = next(&turn)?;
-        assert!(
-            matches!(&failure, ChatEvent::Failed(msg) if msg.contains(expected)),
-            "{failure:?}"
-        );
-        assert!(turn.events.recv_timeout(Duration::from_secs(1)).is_err());
+fn prompt(text: &str) -> C {
+    C::SendPrompt {
+        prompt: text.into(),
+        contexts: vec![ChatContextItem {
+            label: "selection".into(),
+            path: Some("doc.typ".into()),
+            line_range: Some((2, 5)),
+            content: "甲\r\n乙".into(),
+        }],
+        quotes: vec![QuoteAnchor {
+            turn_index: 3,
+            role: QuoteRole::Diff,
+            excerpt: "quote".into(),
+            comment: Some("review".into()),
+        }],
     }
-    Ok(())
 }
-
-#[test]
-fn cancel_and_drop_kill_descendants_even_when_stdin_is_blocked() -> io::Result<()> {
-    let exe = env::current_exe()?;
-    let fixture = "adapters::probe::tests::inherited_pipes_are_released_with_the_tree";
-    #[cfg(windows)]
-    let code = format!(
-        "set TYPEDITOR_PROBE_TEST_ROLE=sleeping\n\"{}\" --exact {fixture} --nocapture",
-        exe.display()
-    );
-    #[cfg(unix)]
-    let code = format!(
-        "export TYPEDITOR_PROBE_TEST_ROLE=sleeping\n\"{}\" --exact {fixture} --nocapture",
-        exe.display()
-    );
-    for explicit in [true, false] {
-        let dir = TempDir::new()?;
-        let mut profile = script(&dir, &code)?;
-        profile.working_dir = Some(dir.0.clone());
-        let mut req = request(&dir);
-        req.project_root = dir.0.join("not-the-working-directory");
-        req.prompt = "x".repeat(1024 * 1024);
-        let turn = start(&profile, req)?;
-        assert!(matches!(next(&turn)?, ChatEvent::Started { .. }));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !dir.0.join("ready").try_exists()? {
-            assert!(Instant::now() < deadline, "launcher did not start");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let lease = fs::File::options()
-            .read(true)
-            .write(true)
-            .open(dir.0.join("lease"))?;
-        assert!(lease.try_lock().is_err());
-        let stopped = Instant::now() + Duration::from_secs(2);
-        if explicit {
-            turn.cancel();
-            loop {
-                match next(&turn)? {
-                    ChatEvent::TextDelta(_) => continue,
-                    ChatEvent::Cancelled => break,
-                    event => panic!("unexpected event: {event:?}"),
-                }
-            }
-        }
-        drop(turn);
-        while let Err(e) = lease.try_lock() {
-            assert!(
-                Instant::now() < stopped,
-                "descendant survived cancellation: {e}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+fn set(id: &str, value: &str) -> C {
+    C::SetConfigOption {
+        option_id: id.into(),
+        value: value.into(),
     }
-    Ok(())
 }
-
-fn replay(adapter: &dyn HarnessAdapter, frames: &str) -> io::Result<Vec<ChatEvent>> {
-    replay_as(adapter.default_profile(), frames)
-}
-
-fn replay_as(mut profile: HarnessProfile, frames: &str) -> io::Result<Vec<ChatEvent>> {
-    let dir = TempDir::new()?;
-    fs::write(dir.0.join("frames"), frames)?;
-    let code = if cfg!(windows) {
-        "set /p q=\ntype frames"
-    } else {
-        "cat >/dev/null\ncat frames"
-    };
-    profile.executable_path = script(&dir, code)?.executable_path;
-    let turn = start(&profile, request(&dir))?;
-    assert!(matches!(next(&turn)?, ChatEvent::Started { .. }));
-    let mut result = vec![];
-    loop {
-        let event = next(&turn)?;
-        let terminal = matches!(
-            event,
-            ChatEvent::Completed { .. } | ChatEvent::Failed(_) | ChatEvent::Cancelled
-        );
-        result.push(event);
-        if terminal {
-            return Ok(result);
-        }
+fn assert_prompt(s: &Value) {
+    let text = s.as_str().expect("prompt");
+    for token in ["doc.typ:L2-5", "甲\r\n乙", "quote", "review"] {
+        assert!(text.contains(token))
     }
 }
 
-const PRIVATE_DIAGNOSTIC: &str =
-    "apiKey=FAKE_SENTINEL_WAVE6 Bearer sk-secret-123 https://invalid.test/?token=xyz";
-
 #[test]
-fn probe_and_dsh_failure_never_publish_child_diagnostics() -> io::Result<()> {
-    let dir = TempDir::new()?;
+fn native_profiles_only_offer_persistent_protocols() {
     let registry = HarnessRegistry::with_builtins();
-    let mut profile = DshHarness.default_profile();
-    let stderr = format!("echo {PRIVATE_DIAGNOSTIC} 1>&2");
-    profile.executable_path = script(&dir, &stderr)?.executable_path;
-    let report = registry.probe_profile(&profile);
-    assert!(report.available);
-    assert_eq!(report.version, None);
-    assert_eq!(report.message, "程序探测成功。");
-
-    let exit = if cfg!(windows) { "exit /b 2" } else { "exit 2" };
-    profile.executable_path = script(&dir, &format!("{stderr}\n{exit}"))?.executable_path;
-    let report = registry.probe_profile(&profile);
-    assert!(!report.available);
-    assert_eq!(report.version, None);
-    assert_eq!(report.message, "程序探测失败（退出码 2）。");
-    let turn = start(&profile, request(&dir))?;
-    assert!(matches!(next(&turn)?, ChatEvent::Started { .. }));
-    assert_eq!(
-        next(&turn)?,
-        ChatEvent::Failed("助手异常退出（退出码 2）。".into())
-    );
-    Ok(())
-}
-
-#[test]
-fn structured_turn_errors_are_local_diagnostics_only() -> io::Result<()> {
-    use serde_json::json;
-    let mut custom = CustomHarness.default_profile();
-    custom.protocol = ProtocolKind::StreamJson;
-    for (profile, frame) in [
-        (
-            CodexHarness.default_profile(),
-            json!({"type":"turn.failed","error":{"message":PRIVATE_DIAGNOSTIC}}),
-        ),
-        (
-            DshHarness.default_profile(),
-            json!({"type":"error","message":PRIVATE_DIAGNOSTIC}),
-        ),
-        (
-            DshHarness.default_profile(),
-            json!({"type":"final","reason":"failed","text":PRIVATE_DIAGNOSTIC}),
-        ),
-        (
-            AgyHarness.default_profile(),
-            json!({"event":"result","result":{"status":"ERROR","error":PRIVATE_DIAGNOSTIC}}),
-        ),
-        (
-            custom,
-            json!({"type":"result","is_error":true,"result":PRIVATE_DIAGNOSTIC}),
-        ),
+    for (id, protocol) in [
+        ("codex", ProtocolKind::AppServerJsonl),
+        ("agy", ProtocolKind::Acp),
+        ("dsh", ProtocolKind::Acp),
     ] {
-        assert_eq!(
-            replay_as(profile, &frame.to_string())?,
-            [ChatEvent::Failed("助手报告请求失败。".into())]
-        );
+        let a = registry.get(id).expect("builtin");
+        assert_eq!(a.default_profile().protocol, protocol);
+        assert_eq!(a.capabilities().supported_protocols, [protocol]);
+        assert_eq!(a.capabilities().supports_acp, protocol == ProtocolKind::Acp);
+        let mut old = a.default_profile();
+        old.protocol = ProtocolKind::Cli;
+        assert_eq!(registry.reconcile_profiles(vec![old])[0].protocol, protocol);
+    }
+    assert_eq!(
+        CustomHarness.capabilities().supported_protocols,
+        [
+            ProtocolKind::Cli,
+            ProtocolKind::Acp,
+            ProtocolKind::AppServerJsonl
+        ]
+    );
+}
+
+// A tiny standalone Rust peer: each '>' waits for one client frame, other
+// lines are responses or server requests. No account, network or Python needed.
+// A descendant retains a lock, proving that a disconnected UI kills the tree.
+const PEER: &str = r#"
+use std::{io::{self,BufRead,Write},fs::{self,File},thread,time::Duration,env,process};
+fn main()->io::Result<()>{
+    let args=env::args().skip(1).collect::<Vec<_>>();
+    if args==["holder"]{
+        let file=File::create("lease")?;
+        file.lock()?;
+        fs::write("ready",[])?;
+        thread::sleep(Duration::from_secs(30));
+        return Ok(())
+    }
+    fs::write("args",args.join(" "))?;
+    let mut holder=process::Command::new(env::current_exe()?).arg("holder").spawn()?;
+    while !std::path::Path::new("ready").exists(){
+        assert!(holder.try_wait()?.is_none());
+        thread::sleep(Duration::from_millis(3))
+    }
+    let mut log=File::options().create(true).append(true).open("trace")?;
+    let mut input=io::stdin().lock().lines();
+    eprintln!("apiKey=FAKE_SENTINEL_WAVE7 Bearer sk-secret-123 token=xyz");
+    for step in fs::read_to_string("steps")?.lines(){
+        match step.trim(){
+            ">"=>{
+                let line=input.next().expect("expected client frame")?;
+                writeln!(log,"{} {}",process::id(),line)?;
+            }
+            ""=>{},
+            line=>println!("{}",line),
+        }
+    }
+    thread::sleep(Duration::from_secs(30));
+    Ok(())
+}
+"#;
+fn peer(dir: &TempDir, mut profile: HarnessProfile, steps: &str) -> io::Result<LiveSession> {
+    let path = dir.0.join(format!("peer{}", env::consts::EXE_SUFFIX));
+    fs::write(dir.0.join("steps"), steps)?;
+    let src = dir.0.join("peer.rs");
+    fs::write(&src, PEER)?;
+    let status = std::process::Command::new("rustc")
+        .arg("--edition=2024")
+        .arg(src)
+        .arg("-o")
+        .arg(&path)
+        .status()?;
+    assert!(status.success());
+    profile.executable_path = Some(path);
+    open(&profile, dir)
+}
+fn trace(dir: &TempDir) -> io::Result<Vec<Value>> {
+    let mut pid = None;
+    let mut frames = vec![];
+    for row in fs::read_to_string(dir.0.join("trace"))?.lines() {
+        let (current, json) = row.split_once(' ').expect("recorded frame");
+        assert_eq!(*pid.get_or_insert(current), current, "process restarted");
+        frames.push(serde_json::from_str(json)?)
+    }
+    Ok(frames)
+}
+fn verify_teardown(dir: &TempDir, s: LiveSession) -> io::Result<()> {
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.0.join("lease"))?;
+    assert!(lock.try_lock().is_err());
+    drop(s);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while lock.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "child survived session drop");
+        std::thread::sleep(Duration::from_millis(5))
     }
     Ok(())
 }
 
 #[test]
-fn rpc_startup_rejects_private_errors_and_stderr() -> io::Result<()> {
-    for protocol in [ProtocolKind::Acp, ProtocolKind::AppServerJsonl] {
-        let dir = TempDir::new()?;
-        let frame = serde_json::json!({"id":1,"error":{"message":PRIVATE_DIAGNOSTIC}});
-        fs::write(dir.0.join("error-frame"), format!("{frame}\n"))?;
-        let reply = if cfg!(windows) {
-            "set /p q=\ntype error-frame"
-        } else {
-            "read -r q\ncat error-frame"
-        };
-        let mut profile = script(&dir, &format!("echo {PRIVATE_DIAGNOSTIC} 1>&2\n{reply}"))?;
-        profile.protocol = protocol;
-        let turn = start(&profile, request(&dir))?;
-        assert!(matches!(next(&turn)?, ChatEvent::Started { .. }));
-        assert_eq!(
-            next(&turn)?,
-            ChatEvent::Failed("助手拒绝了协议请求。".into())
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn cancellation_discards_private_stderr_and_unfinished_error_frames() -> io::Result<()> {
+fn acp_persistent_bidirectional_session() -> io::Result<()> {
     let dir = TempDir::new()?;
-    // A complete progress frame proves stderr has already been written.
-    // Keep an error frame incomplete so it races neither cancellation nor EOF.
-    fs::write(
-        dir.0.join("frames"),
-        format!(
-            "{{\"type\":\"thinking\",\"text\":\"ready\"}}\n{{\"type\":\"error\",\"message\":\"{PRIVATE_DIAGNOSTIC}"
-        ),
+    let s = peer(
+        &dir,
+        DshHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"test"},"agentCapabilities":{"sessionCapabilities":{"list":{},"resume":{}}}}}
+>
+{"id":2,"result":{"sessionId":"s","configOptions":[{"id":"model","category":"model","currentValue":"m","options":[{"group":"g","name":"group","options":[{"value":"m","name":"M"}]}]},{"id":"reasoning_effort","category":"thought_level","currentValue":"low","options":[{"value":"high","name":"High"}]}]}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"explain","input":{"hint":"file"}}]}}}
+>
+{"id":3,"result":{}}
+>
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"thinking"}}}}
+{"id":"server-1","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"read"},"options":[{"optionId":"yes","kind":"allow_once","name":"allow"}]}}
+>
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"x","status":"pending","content":[{"type":"diff","path":"doc.typ","oldText":"old","newText":"new"}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"hello"}}}}
+{"id":4,"result":{"stopReason":"end_turn","_meta":{"turnUsage":{"usedTokens":40,"maxTokens":80}}}}
+>
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"started"}}}}
+>
+{"id":5,"result":{"stopReason":"cancelled"}}
+>
+{"id":6,"result":{"sessions":[{"sessionId":"saved","title":"book"}]}}
+>
+{"id":7,"result":{"models":{"currentModelId":"one","availableModels":[{"modelId":"two","name":"Two"}]},"modes":{"availableModes":[{"id":"plan","name":"Plan"}]}}}
+>
+{"id":8,"result":{}}
+>
+{"id":9,"result":{}}
+>
+{"id":10,"result":{"stopReason":"end_turn"}}
+"#,
     )?;
-    let wait = if cfg!(windows) {
-        "type frames\n:wait\ngoto wait"
-    } else {
-        "cat frames\nsleep 15"
-    };
-    let mut profile = DshHarness.default_profile();
-    profile.executable_path =
-        script(&dir, &format!("echo {PRIVATE_DIAGNOSTIC} 1>&2\n{wait}"))?.executable_path;
-    let turn = start(&profile, request(&dir))?;
-    assert!(matches!(next(&turn)?, ChatEvent::Started { .. }));
-    assert_eq!(next(&turn)?, ChatEvent::ThinkingDelta("ready".into()));
-    turn.cancel();
-    assert_eq!(next(&turn)?, ChatEvent::Cancelled);
-    assert_eq!(
-        turn.events.recv_timeout(Duration::from_secs(1)),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-    );
-    Ok(())
-}
-
-#[test]
-fn parallel_codex_commands_complete_by_id_in_reverse_order() -> io::Result<()> {
-    let events = replay(
-        &CodexHarness,
-        r#"{"type":"item.started","item":{"type":"command_execution","id":"cmd_1"}}
-{"type":"item.started","item":{"type":"command_execution","id":"cmd_2"}}
-{"type":"item.completed","item":{"type":"command_execution","id":"cmd_2"}}
-{"type":"item.completed","item":{"type":"command_execution","id":"cmd_1"}}
-{"type":"turn.completed"}"#,
-    )?;
-    let command = |id: &str, done| ChatEvent::ToolActivity {
-        call_id: Some(id.into()),
-        done,
-        name: "command_execution".into(),
-        detail: String::new(),
-    };
-    assert_eq!(
-        events,
-        [
-            command("cmd_1", false),
-            command("cmd_2", false),
-            command("cmd_2", true),
-            command("cmd_1", true),
-            ChatEvent::Completed { session_id: None }
-        ]
-    );
-    Ok(())
-}
-
-#[test]
-fn agy_and_dsh_keep_call_identity_and_anonymous_updates() -> io::Result<()> {
-    let agy = replay(
-        &AgyHarness,
-        r#"{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read","call_id":"a","state":"ACTIVE"}}
-{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read","id":"a","state":"COMPLETED"}}
-{"event":"tool_result","tool_name":"read","call_id":"b"}
-{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read"}}
-{"event":"result","result":{"status":"SUCCESS","response":"ok"}}"#,
-    )?;
-    let dsh = replay(
-        &DshHarness,
-        r#"{"type":"tool_call","tool":"read","id":"a"}
-{"type":"tool_result","tool":"read","call_id":"a"}
-{"type":"tool_call","tool":"read","callId":"b","status":"failed"}
-{"type":"tool_call","tool":"read","id":""}
-{"type":"final","reason":"stop","text":"ok"}"#,
-    )?;
-    for events in [agy, dsh] {
-        let calls = events
-            .iter()
-            .filter_map(|ev| match ev {
-                ChatEvent::ToolActivity {
-                    call_id,
-                    name,
-                    done,
-                    ..
-                } => Some((call_id.as_deref(), name.as_str(), *done)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            calls,
-            [
-                (Some("a"), "read", false),
-                (Some("a"), "read", true),
-                (Some("b"), "read", true),
-                (None, "read", false),
-            ]
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn codex_events_only_use_public_summary_and_committed_messages() -> io::Result<()> {
-    let result = replay(
-        &CodexHarness,
-        r#"{"type":"thread.started","thread_id":"thread-1"}
-{"type":"turn.started"}
-{"type":"item.started","item":{"type":"agent_message","text":"still running"}}
-{"type":"item.completed","item":{"type":"reasoning","text":"公开摘要","content":"not public"}}
-{"type":"item.started","item":{"type":"command_execution","command":"ls","status":"in_progress"}}
-{"type":"item.completed","item":{"type":"agent_message","text":"结果"}}
-{"type":"turn.completed"}"#,
-    )?;
-    assert_eq!(
-        result,
-        [
-            ChatEvent::ThinkingDelta("公开摘要".into()),
-            ChatEvent::ToolActivity {
-                call_id: None,
-                done: false,
-                name: "command_execution".into(),
-                detail: "in_progress".into()
-            },
-            ChatEvent::TextDelta("结果".into()),
-            ChatEvent::Completed {
-                session_id: Some("thread-1".into())
-            },
-        ]
+    assert!(
+        matches!(next(&s)?,E::Connected{session_id,agent_name,..} if session_id=="s" && agent_name=="test")
     );
     assert!(
-        matches!(replay(&CodexHarness,r#"{"type":"turn.failed","error":{"message":"oops"}}"#)?.as_slice(),[ChatEvent::Failed(s)] if s=="助手报告请求失败。")
+        matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o[0].choices[0].group.as_deref()==Some("group") && o[1].category==ConfigCategory::ThoughtLevel)
     );
-    Ok(())
-}
-
-#[test]
-fn dsh_and_agy_finals_do_not_duplicate_streamed_text() -> io::Result<()> {
-    let dsh = replay(
-        &DshHarness,
-        r#"{"type":"session","sessionId":"s"}
-{"type":"tool_call","tool":"read","callId":"c"}
-{"type":"text","text":"ok"}
-{"type":"final","reason":"stop","text":"ok"}"#,
-    )?;
-    let agy = replay(
-        &AgyHarness,
-        r#"{"event":"init","conversation_id":"s"}
-{"event":"step_update","step_update":{"step_type":"user_input","text_delta":"do not echo"}}
-{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read","state":"ACTIVE"}}
-{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"ok"}}
-{"event":"result","result":{"status":"SUCCESS","response":"ok"}}"#,
-    )?;
-    for events in [dsh, agy] {
-        assert!(matches!(&events[0],ChatEvent::ToolActivity{name,..} if name=="read"));
-        assert_eq!(
-            events[1..],
-            [
-                ChatEvent::TextDelta("ok".into()),
-                ChatEvent::Completed {
-                    session_id: Some("s".into())
-                }
-            ]
-        );
+    let mut commands = next(&s)?;
+    if commands == E::CommandsUpdated(vec![]) {
+        commands = next(&s)?
     }
+    assert!(matches!(commands,E::CommandsUpdated(c) if c[0].name=="explain"));
+    send(&s, set("reasoning_effort", "high"))?;
+    assert!(matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o[1].current_value=="high"));
+    send(&s, prompt("first"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert_eq!(next(&s)?, E::ThinkingDelta("thinking".into()));
+    let E::ApprovalRequested(a) = next(&s)? else {
+        panic!("approval")
+    };
+    assert!(a.options[0].allow);
+    send(
+        &s,
+        C::RespondApproval {
+            request_id: a.request_id,
+            option_id: "yes".into(),
+        },
+    )?;
+    assert!(matches!(next(&s)?,E::ToolActivity{call_id:Some(id),done:false,..} if id=="x"));
     assert!(
-        matches!(replay(&AgyHarness,r#"{"event":"result","result":{"status":"ERROR","error":"bad model"}}"#)?.as_slice(),[ChatEvent::Failed(s)] if s=="助手报告请求失败。")
+        matches!(next(&s)?,E::ProposedEdit{file,old_text:Some(old),replacement,..} if file==std::path::Path::new("doc.typ") && old=="old" && replacement=="new")
     );
-    Ok(())
-}
-
-#[test]
-fn custom_cli_forwards_braces_and_json_literally() -> io::Result<()> {
-    for literal in [
-        "{ let a = 3; }",
-        r#"{"price":42}"#,
-        r#"{"type":"turn.completed"}"#,
-    ] {
-        assert_eq!(
-            replay(&CustomHarness, literal)?,
-            [
-                ChatEvent::TextDelta(literal.into()),
-                ChatEvent::Completed { session_id: None },
-            ]
+    assert_eq!(next(&s)?, E::TextDelta("hello".into()));
+    assert!(matches!(next(&s)?,E::UsageUpdated(u) if u.percent==Some(50.0)));
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    send(&s, prompt("second"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert_eq!(next(&s)?, E::TextDelta("started".into()));
+    s.cancel_turn();
+    assert_eq!(next(&s)?, E::TurnCancelled);
+    send(&s, C::ListSessions)?;
+    assert!(matches!(next(&s)?,E::SessionsListed(v) if v[0].session_id=="saved"));
+    send(
+        &s,
+        C::ResumeSession {
+            session_id: "saved".into(),
+        },
+    )?;
+    assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id=="saved"));
+    assert!(
+        matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o.len()==2 && o[0].choices[0].value=="two")
+    );
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    for (id, value) in [("model", "two"), ("mode", "plan")] {
+        send(&s, set(id, value))?;
+        assert!(
+            matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o.iter().any(|c|c.id==id && c.current_value==value))
         );
     }
-    Ok(())
-}
-
-#[test]
-fn raw_cli_preserves_utf8_and_line_endings_across_reads() -> io::Result<()> {
-    let literal = format!(
-        "{}汉\r\n🧭\n{}\r\n末行",
-        "a".repeat(8191),
-        r#"{"type":"proposed_edit","file":"a.typ","replacement":"x"}"#
-    );
-    let mut events = replay(&CustomHarness, &literal)?;
+    send(&s, prompt("third"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    assert_eq!(fs::read_to_string(dir.0.join("args"))?, "--profile acp");
+    let t = trace(&dir)?;
+    assert!(t.iter().all(|f| f["jsonrpc"] == "2.0"));
+    assert_eq!(t[2]["method"], "session/set_config_option");
+    assert_prompt(&t[3]["params"]["prompt"][0]["text"]);
     assert_eq!(
-        events.pop(),
-        Some(ChatEvent::Completed { session_id: None })
+        t[4],
+        json!({"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"yes"}}})
     );
-    let mut bytes = String::new();
-    for event in events {
-        let ChatEvent::TextDelta(chunk) = event else {
-            panic!("received {event:?}")
-        };
-        bytes.push_str(&chunk);
-    }
-    assert_eq!(bytes.as_bytes(), literal.as_bytes());
-    Ok(())
+    assert_eq!(t[6]["method"], "session/cancel");
+    assert_eq!(t[8]["method"], "session/resume");
+    assert_eq!(t[9]["method"], "session/set_model");
+    assert_eq!(t[10]["method"], "session/set_mode");
+    assert_eq!(t[11]["params"]["sessionId"], "saved");
+    verify_teardown(&dir, s)
 }
 
 #[test]
-fn custom_stream_json_accepts_only_explicit_well_formed_edit_ranges() -> io::Result<()> {
-    let mut profile = CustomHarness.default_profile();
-    profile.protocol = ProtocolKind::StreamJson;
-    let frames = r#"{"type":"text","text":"甲"}
-{"type":"proposed_edit","file":"a.typ","start_utf8":0,"end_utf8":3,"replacement":"字"}
-{"type":"text","text":"末行"}"#;
-    assert_eq!(
-        replay_as(profile.clone(), frames)?,
-        [
-            ChatEvent::TextDelta("甲".into()),
-            ChatEvent::ProposedEdit {
-                file: "a.typ".into(),
-                start_utf8: Some(0),
-                end_utf8: Some(3),
-                replacement: "字".into()
-            },
-            ChatEvent::TextDelta("末行".into()),
-            ChatEvent::Completed { session_id: None },
-        ]
-    );
-    for range in [
-        r#""start_utf8":-1"#,
-        r#""start_utf8":3,"end_utf8":1"#,
-        r#""truncated":true"#,
-    ] {
-        let frame =
-            format!(r#"{{"type":"proposed_edit","file":"a.typ","replacement":"x",{range}}}"#);
-        assert!(matches!(
-            replay_as(profile.clone(), &frame)?.as_slice(),
-            [ChatEvent::Failed(_)]
-        ));
-    }
-    Ok(())
-}
-
-#[test]
-fn truncated_dsh_preview_waits_for_lossless_final_and_empty_results_fail() -> io::Result<()> {
-    let events = replay(
-        &DshHarness,
-        r#"{"type":"text","text":"cut","truncated":true}
-{"type":"final","text":"cut and restored","sessionId":"actual"}"#,
+fn codex_persistent_bidirectional_session() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let s = peer(
+        &dir,
+        CodexHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{"userAgent":"test"}}
+>
+>
+>
+>
+>
+{"id":5,"result":{"requirements":{"allowedSandboxModes":["read-only","workspace-write"]}}}
+{"id":3,"result":{"data":[{"skills":[{"name":"hidden","enabled":false},{"name":"write","enabled":true,"path":"skill.md","description":"draft"}]}]}}
+{"id":2,"result":{"data":[{"id":"previous","model":"previous","isDefault":true},{"id":"m","model":"m","displayName":"Model","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"serviceTiers":[{"id":"priority","name":"Fast"}]}]}}
+{"id":4,"result":{"thread":{"id":"t"},"model":"previous","sandbox":{"type":"readOnly"}}}
+>
+{"id":6,"result":{"turn":{"id":"a"}}}
+{"method":"turn/started","params":{"threadId":"t","turn":{"id":"a"}}}
+{"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"t","turnId":"a","command":"ls"}}
+{"id":"ask","method":"item/tool/requestUserInput","params":{"threadId":"t","turnId":"a","questions":[{"id":"first","question":"title?","options":[{"label":"book"}]},{"id":"second","question":"body?"}]}}
+>
+>
+{"method":"item/started","params":{"threadId":"t","turnId":"a","item":{"id":"cmd_1","type":"commandExecution"}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"cmd_1","type":"commandExecution"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"other","delta":"foreign"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t","delta":"summary"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"t","delta":"ok"}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"a","tokenUsage":{"last":{"totalTokens":20},"total":{"totalTokens":120},"modelContextWindow":100}}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}
+>
+{"method":"turn/started","params":{"threadId":"t","turn":{"id":"b"}}}
+{"id":7,"result":{"turn":{"id":"b"}}}
+{"id":"unanswered","method":"item/tool/requestUserInput","params":{"threadId":"t","turnId":"b","questions":[{"id":"pending","question":"cancel me"}]}}
+>
+{"id":8,"result":{}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"b","status":"interrupted"}}}
+>
+{"id":9,"result":{"data":[{"id":"old","preview":"history"}]}}
+>
+{"id":10,"result":{"thread":{"id":"old"}}}
+>
+{"id":11,"result":{"turn":{"id":"c"}}}
+{"method":"turn/completed","params":{"threadId":"old","turn":{"id":"c","status":"completed"}}}
+>
+{"id":12,"result":{"turn":{"id":"d"}}}
+{"method":"turn/started","params":{"threadId":"old","turn":{"id":"d"}}}
+{"method":"turn/completed","params":{"threadId":"old","turn":{"id":"d","status":"completed"}}}
+{"method":"skills/changed","params":{}}
+>
+{"id":13,"result":{"data":[{"skills":[{"name":"refreshed","enabled":true,"path":"other.md"}]}]}}
+>
+{"id":14,"result":{"turn":{"id":"e"}}}
+{"id":100,"method":"item/fileChange/requestApproval","params":{"threadId":"old","turnId":"e","itemId":"change","reason":"change requested","changes":[{"path":"chapter.typ","oldText":"甲","newText":"乙"}]}}
+>
+{"id":101,"method":"item/permissions/requestApproval","params":{"threadId":"old","turnId":"e","itemId":"access","permissions":{"network":{"enabled":true}}}}
+>
+{"method":"turn/completed","params":{"threadId":"old","turn":{"id":"e","status":"completed"}}}
+"#,
     )?;
+    assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id=="t"));
+    assert!(matches!(next(&s)?,E::ConfigOptionsUpdated(options) if options.len()==2));
+    assert!(matches!(next(&s)?,E::CommandsUpdated(c) if c.len()==1 && c[0].name=="write"));
+    for (id, value) in [
+        ("model", "m"),
+        ("effort", "high"),
+        ("fast_mode", "priority"),
+        ("mode", "workspace-write"),
+    ] {
+        send(&s, set(id, value))?;
+        assert!(
+            matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o.iter().any(|c|c.id==id && c.current_value==value))
+        );
+    }
+    send(&s, prompt("/write draft"))?;
     assert_eq!(
-        events,
-        [
-            ChatEvent::TextDelta("cut and restored".into()),
-            ChatEvent::Completed {
-                session_id: Some("actual".into())
-            },
-        ]
+        next(&s)?,
+        E::TurnStarted {
+            turn_id: Some("a".into())
+        }
     );
+    let E::ApprovalRequested(a) = next(&s)? else {
+        panic!("approval")
+    };
+    let E::QuestionRequested(q) = next(&s)? else {
+        panic!("question")
+    };
+    assert_eq!(q.options[0].value, "book");
+    let first_id = q.request_id.clone();
+    send(
+        &s,
+        C::RespondQuestion {
+            request_id: q.request_id,
+            answers: vec!["book".into()],
+        },
+    )?;
+    let E::QuestionRequested(q) = next(&s)? else {
+        panic!("follow-up")
+    };
+    assert_ne!(first_id, q.request_id);
+    send(
+        &s,
+        C::RespondQuestion {
+            request_id: q.request_id,
+            answers: vec!["text".into()],
+        },
+    )?;
+    send(
+        &s,
+        C::RespondApproval {
+            request_id: a.request_id,
+            option_id: "accept".into(),
+        },
+    )?;
+    for expected in [false, true] {
+        assert!(
+            matches!(next(&s)?,E::ToolActivity{call_id:Some(id),done,..} if id=="cmd_1" && done==expected)
+        );
+    }
+    assert_eq!(next(&s)?, E::ThinkingDelta("summary".into()));
+    assert_eq!(next(&s)?, E::TextDelta("ok".into()));
+    assert!(matches!(next(&s)?,E::UsageUpdated(u) if u.percent==Some(20.0)));
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    send(&s, prompt("second"))?;
+    assert_eq!(
+        next(&s)?,
+        E::TurnStarted {
+            turn_id: Some("b".into())
+        }
+    );
+    let E::QuestionRequested(waiting) = next(&s)? else {
+        panic!("unanswered")
+    };
+    send(&s, C::CancelTurn)?;
+    assert_eq!(next(&s)?, E::TurnCancelled);
+    send(
+        &s,
+        C::RespondQuestion {
+            request_id: waiting.request_id,
+            answers: vec!["stale".into()],
+        },
+    )?;
     assert!(matches!(
-        replay(&AgyHarness, r#"{"event":"result","result":{}}"#)?.as_slice(),
-        [ChatEvent::Failed(_)]
+        next(&s)?,
+        E::CommandError {
+            option_id: None,
+            ..
+        }
     ));
-    Ok(())
+    send(&s, C::ListSessions)?;
+    assert!(matches!(next(&s)?,E::SessionsListed(v) if v[0].title=="history"));
+    send(
+        &s,
+        C::ResumeSession {
+            session_id: "old".into(),
+        },
+    )?;
+    assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id=="old"));
+    assert!(matches!(next(&s)?, E::ConfigOptionsUpdated(_)));
+    assert!(matches!(next(&s)?, E::CommandsUpdated(_)));
+    for command in ["/review check", "/compact"] {
+        send(&s, prompt(command))?;
+        assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+        assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    }
+    assert!(
+        matches!(next(&s)?,E::CommandsUpdated(c) if c.iter().any(|x|x.name=="refreshed") && !c.iter().any(|x|x.name=="write"))
+    );
+    send(&s, prompt("approve"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert!(
+        matches!(next(&s)?, E::ProposedEdit{file,old_text:Some(old),replacement,..} if file==std::path::Path::new("chapter.typ") && old=="甲" && replacement=="乙")
+    );
+    for expected in [
+        crate::ApprovalKind::FileChange,
+        crate::ApprovalKind::Permission,
+    ] {
+        let E::ApprovalRequested(req) = next(&s)? else {
+            panic!("approval")
+        };
+        assert_eq!(req.kind, expected);
+        let decline = req.options.into_iter().find(|o| !o.allow).expect("decline");
+        send(
+            &s,
+            C::RespondApproval {
+                request_id: req.request_id,
+                option_id: decline.id,
+            },
+        )?;
+    }
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    let t = trace(&dir)?;
+    assert_eq!(fs::read_to_string(dir.0.join("args"))?, "app-server");
+    for (i, method) in [
+        "initialize",
+        "initialized",
+        "model/list",
+        "skills/list",
+        "thread/start",
+        "configRequirements/read",
+        "turn/start",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(t[i]["method"], *method)
+    }
+    let p = &t[6]["params"];
+    assert_eq!(p["model"], "m");
+    assert_eq!(p["effort"], "high");
+    assert_eq!(p["sandboxPolicy"]["type"], "workspaceWrite");
+    assert_eq!(p["serviceTier"], "priority");
+    assert_eq!(p["input"][0]["type"], "skill");
+    assert_prompt(&p["input"][1]["text"]);
+    assert_eq!(
+        t[7],
+        json!({"id":"ask","result":{"answers":{"first":{"answers":["book"]},"second":{"answers":["text"]}}}})
+    );
+    assert_eq!(t[8], json!({"id":5,"result":{"decision":"accept"}}));
+    assert_eq!(t[10]["method"], "turn/interrupt");
+    assert_eq!(t[10]["params"]["turnId"], "b");
+    assert_eq!(t[13]["method"], "turn/start");
+    assert_eq!(t[14]["method"], "turn/start");
+    assert_eq!(t[15]["method"], "skills/list");
+    assert_eq!(t[15]["params"]["forceReload"], true);
+    assert_eq!(t[17], json!({"id":100,"result":{"decision":"decline"}}));
+    assert_eq!(
+        t[18],
+        json!({"id":101,"result":{"permissions":{},"scope":"turn"}})
+    );
+    verify_teardown(&dir, s)
 }
 
 #[test]
-fn slow_consumer_gets_lossless_bounded_deltas_from_a_large_frame() -> io::Result<()> {
+fn raw_cli_is_lossless_and_never_decodes_json() -> io::Result<()> {
     let dir = TempDir::new()?;
-    let mut profile = script(
+    let script = script(
         &dir,
         if cfg!(windows) {
             "set /p q=\ntype frames"
@@ -1028,364 +846,580 @@ fn slow_consumer_gets_lossless_bounded_deltas_from_a_large_frame() -> io::Result
             "cat >/dev/null\ncat frames"
         },
     )?;
-    profile.protocol = ProtocolKind::StreamJson;
-    let answer = "甲🧭".repeat(160_000);
-    let frame = serde_json::json!({"type":"text","text":answer});
-    fs::write(dir.0.join("frames"), format!("{frame}\n"))?;
-    let turn = start(&profile, request(&dir))?;
-    assert_eq!(next(&turn)?, ChatEvent::Started { session_id: None });
-    // The entire frame must be parsed before the first delta is sent. It
-    // produces more than 128 chunks, so pause here before draining the rest.
-    let mut received = String::new();
+    let s = open(&script, &dir)?;
+    assert!(matches!(next(&s)?, E::Connected { .. }));
+    for literal in [
+        "{ let a = 3; }",
+        r#"{"price":42}"#,
+        r#"{"type":"turn.completed"}"#,
+        &format!("{}🧭甲\r\n{}", "x".repeat(8191), "文".repeat(100_000)),
+    ] {
+        fs::write(dir.0.join("frames"), literal)?;
+        send(&s, prompt("hello"))?;
+        assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+        let mut text = String::new();
+        loop {
+            match next(&s)? {
+                E::TextDelta(s) => {
+                    assert!(s.len() <= 8192);
+                    text.push_str(&s)
+                }
+                E::TurnCompleted { .. } => break,
+                event => panic!("unexpected {event:?}"),
+            }
+        }
+        assert_eq!(text, literal);
+    }
+    send(&s, C::Shutdown)?;
+    assert_eq!(next(&s)?, E::Disconnected(None));
+    Ok(())
+}
+
+#[test]
+fn diagnostics_never_echo_child_payloads() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let secret = "apiKey=FAKE_SENTINEL_WAVE7 Bearer sk-secret-123 https://invalid.test/?token=xyz";
+    let exit = if cfg!(windows) { "exit /b 2" } else { "exit 2" };
+    let mut profile = script(&dir, &format!("echo {secret} 1>&2\n{exit}"))?;
+    let report = HarnessRegistry::with_builtins().probe_profile(&profile);
+    assert_eq!(report.message, "程序探测失败（退出码 2）。");
+    assert_eq!(report.version, None);
+    let s = open(&profile, &dir)?;
+    assert!(matches!(next(&s)?, E::Connected { .. }));
+    send(&s, prompt("hello"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert!(
+        matches!(next(&s)?,E::Error(msg) if msg=="助手进程退出（退出码 2）。" || msg=="助手通信中断。")
+    );
+    drop(s);
+    fs::write(
+        dir.0.join("error"),
+        format!("{}\n", json!({"id":1,"error":{"code":-1,"message":secret}})),
+    )?;
+    let reply = if cfg!(windows) {
+        "set /p q=\ntype error"
+    } else {
+        "read -r q\ncat error"
+    };
+    profile = script(&dir, &format!("echo {secret} 1>&2\n{reply}"))?;
+    for protocol in [ProtocolKind::Acp, ProtocolKind::AppServerJsonl] {
+        profile.protocol = protocol;
+        let s = open(&profile, &dir)?;
+        assert!(
+            matches!(next(&s)?,E::Error(msg) if msg=="助手会话初始化失败。" || msg=="无法建立 Codex 会话。")
+        );
+        assert_eq!(next(&s)?, E::Disconnected(None));
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_load_config_updates_and_explicit_shutdown() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let s = peer(
+        &dir,
+        AgyHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}
+>
+{"id":2,"result":{"sessionId":"one","availableCommands":[{"name":"read"}],"modes":{"currentModeId":"a","availableModes":[{"id":"a"},{"id":"b"}]}}}
+{"method":"session/update","params":{"sessionId":"one","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"A","options":[{"value":"A"}]}]}}}
+{"method":"session/update","params":{"sessionId":"one","update":{"sessionUpdate":"current_mode_update","currentModeId":"b"}}}
+{"method":"session/update","params":{"sessionId":"one","update":{"sessionUpdate":"usage_update","used":7,"size":10}}}
+>
+{"id":3,"error":{"code":-32603,"message":"apiKey=FAKE_SENTINEL_WAVE7"}}
+>
+{"id":4,"result":{}}
+>
+{"id":5,"result":{"sessionId":"three"}}
+"#,
+    )?;
+    assert!(
+        matches!(next(&s)?,E::Connected{capabilities,..} if capabilities.supports_resume_session)
+    );
+    assert!(matches!(next(&s)?, E::ConfigOptionsUpdated(_)));
+    assert!(matches!(next(&s)?,E::CommandsUpdated(c) if c[0].name=="read"));
+    assert!(matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o.len()==2));
+    assert!(matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o[1].current_value=="b"));
+    assert!(matches!(next(&s)?,E::UsageUpdated(u) if u.used_tokens==7));
+    send(&s, prompt("fail"))?;
+    assert_eq!(next(&s)?, E::Error("助手未能完成本轮请求。".into()));
+    for (cmd, sid) in [
+        (
+            C::ResumeSession {
+                session_id: "two".into(),
+            },
+            "two",
+        ),
+        (C::NewSession, "three"),
+    ] {
+        send(&s, cmd)?;
+        assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id==sid));
+        assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+        assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    }
+    let t = trace(&dir)?;
+    assert_eq!(t[3]["method"], "session/load");
+    assert_eq!(t[4]["method"], "session/new");
+    assert_eq!(fs::read_to_string(dir.0.join("args"))?, "acp");
+    send(&s, C::Shutdown)?;
+    assert_eq!(next(&s)?, E::Disconnected(None));
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.0.join("lease"))?;
+    assert!(lock.try_lock().is_ok());
+    Ok(())
+}
+
+#[test]
+fn raw_cancel_with_backpressure_then_reuse() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let code = if cfg!(windows) {
+        "set /p q=\ntype frames\nif exist marker exit /b 0\n:loop\ngoto loop"
+    } else {
+        "cat >/dev/null\ncat frames\nif [ ! -f marker ]; then sleep 20; fi"
+    };
+    let p = script(&dir, code)?;
+    let s = open(&p, &dir)?;
+    assert!(matches!(next(&s)?, E::Connected { .. }));
+    fs::write(dir.0.join("frames"), vec![b'x'; 2 * 1024 * 1024])?;
+    send(&s, prompt("first"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert!(matches!(next(&s)?, E::TextDelta(_)));
+    std::thread::sleep(Duration::from_millis(150));
+    s.cancel_turn();
     let mut count = 0;
     loop {
-        match next(&turn)? {
-            ChatEvent::TextDelta(text) => {
-                if count == 0 {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                assert!(text.len() <= 8192);
-                received.push_str(&text);
-                count += 1;
-            }
-            ChatEvent::Completed { .. } => break,
-            other => panic!("unexpected event: {other:?}"),
+        match next(&s)? {
+            E::TurnCancelled => break,
+            E::TextDelta(_) => count += 1,
+            other => panic!("{other:?}"),
         }
     }
-    assert!(count > 128);
-    assert_eq!(received.as_bytes(), answer.as_bytes());
+    assert!(count < 256);
+    fs::write(dir.0.join("frames"), "reused")?;
+    fs::write(dir.0.join("marker"), [])?;
+    send(&s, prompt("second"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert_eq!(next(&s)?, E::TextDelta("reused".into()));
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
     Ok(())
 }
 
 #[test]
-fn codex_cache_is_sorted_filtered_and_uses_only_top_level_config() -> io::Result<()> {
-    use ThinkingEffort::{High, Low, XHigh};
+fn acp_fences_early_updates_and_delayed_config_and_list_across_reopen() -> io::Result<()> {
     let dir = TempDir::new()?;
-    assert_eq!(codex::catalog(&dir.0), crate::DiscoveredCatalog::default());
-    let file = dir.0.join("config.toml");
-    fs::write(
-        &file,
-        "# model = \"ignore\"\n model = \"two\" # active\n[profiles.test]\nmodel='nested'",
+    let s = peer(
+        &dir,
+        AgyHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}}
+>
+{"id":2,"result":{"sessionId":"old","configOptions":[{"id":"model","currentValue":"before","options":[{"value":"after"}]}]}}
+>
+>
+>
+{"method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"STALE_OLD"}]}}}
+{"method":"session/update","params":{"sessionId":"new","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"fresh"}]}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"untagged"}]}}}
+{"id":5,"result":{"sessionId":"new","configOptions":[{"id":"model","currentValue":"A","options":[{"value":"B"}]}]}}
+{"id":3,"result":{"configOptions":[{"id":"STALE"}]}}
+{"id":4,"error":{"message":"STALE"}}
+>
+>
+{"id":7,"result":{"sessionId":"new","availableCommands":[{"name":"reopened"}]}}
+{"id":6,"result":{"configOptions":[{"id":"STALE_SAME_ID"}]}}
+>
+{"id":8,"error":{"message":"apiKey=FAKE_SENTINEL_WAVE7"}}
+"#,
     )?;
-    fs::write(
-        dir.0.join("models_cache.json"),
-        r#"{"models":[
-        {"slug":"hidden","priority":0,"visibility":"hide"},
-        {"slug":"last","priority":9,"service_tiers":[{"name":"Fast"}]},
-        {"slug":"two","display_name":"Second","priority":2,"visibility":"list",
-         "supported_reasoning_levels":[{"effort":"low"},{"effort":"max"},{"effort":"high"},{"effort":"ultra"},{"effort":"persistent"},{"effort":"xhigh"}],
-         "default_reasoning_level":"high","additional_speed_tiers":["fast"]},
-        {"slug":"three","priority":2,"service_tiers":[{"id":"priority"}]},
-        {"slug":"one","priority":1,"default_reasoning_level":"max"},
-        {"slug":"four","priority":3,"service_tiers":[{"id":"fast"}]},
-        {"priority":-1},null
-    ]}"#,
+    assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id=="old"));
+    assert!(matches!(next(&s)?, E::ConfigOptionsUpdated(_)));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    send(&s, set("model", "after"))?;
+    send(&s, C::ListSessions)?;
+    send(&s, C::NewSession)?;
+    assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id=="new"));
+    assert!(matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o[0].current_value=="A"));
+    assert!(matches!(next(&s)?,E::CommandsUpdated(c) if c.len()==1 && c[0].name=="fresh"));
+    send(&s, set("model", "B"))?;
+    send(
+        &s,
+        C::ResumeSession {
+            session_id: "new".into(),
+        },
     )?;
-    let found = codex::catalog(&dir.0);
-    assert_eq!(found.default_model.as_deref(), Some("two"));
-    assert_eq!(
-        found
-            .models
-            .iter()
-            .map(|m| m.id.as_str())
-            .collect::<Vec<_>>(),
-        ["one", "two", "three", "four", "last"]
-    );
-    assert_eq!(found.models[0].display_name, "one");
-    assert_eq!(found.models[0].default_effort, None);
-    assert!(!found.models[0].supports_fast_mode);
-    assert!(found.models[1..].iter().all(|m| m.supports_fast_mode));
-    assert_eq!(found.models[1].supported_efforts, [Low, High, XHigh]);
-    assert_eq!(found.models[1].default_effort, Some(High));
-    assert_eq!(found.models[1].display_name, "Second");
-    fs::write(&file, "[profiles.test]\nmodel = 'nested'")?;
-    fs::write(dir.0.join("models_cache.json"), "{invalid")?;
-    assert_eq!(codex::catalog(&dir.0), crate::DiscoveredCatalog::default());
-    Ok(())
+    assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id=="new"));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert!(matches!(next(&s)?,E::CommandsUpdated(c) if c.len()==1 && c[0].name=="reopened"));
+    send(&s, prompt("rejected before acceptance"))?;
+    assert_eq!(next(&s)?, E::Error("助手未能完成本轮请求。".into()));
+    verify_teardown(&dir, s)
 }
 
 #[test]
-fn agy_catalog_uses_tab_separated_stdout_only_and_skips_disabled_programs() -> io::Result<()> {
+fn acp_busy_setting_and_failed_list_leave_stream_live() -> io::Result<()> {
     let dir = TempDir::new()?;
-    let data = "Fetching available models...\r\n bad id\tIgnored\nalpha-high\tAlpha 1 \r\nalpha-high\tDuplicate\nbeta\t乙\n";
-    let expected = agy::catalog(data);
-    assert_eq!(expected.models.len(), 2);
-    assert_eq!(expected.models[0].display_name, "Alpha 1");
+    let s = peer(
+        &dir,
+        DshHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}
+>
+{"id":2,"result":{"sessionId":"s","configOptions":[{"id":"model","currentValue":"a","options":[{"value":"b"}]}]}}
+>
+{"id":3,"error":{"message":"token=xyz"}}
+>
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"before"}}}}
+>
+{"id":5,"error":{"message":"token=xyz"}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"already","status":"completed","content":[{"type":"diff","path":"done.typ","newText":"applied"}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"after"}}}}
+{"id":4,"result":{"stopReason":"end_turn"}}
+"#,
+    )?;
+    for _ in 0..3 {
+        next(&s)?;
+    }
+    send(&s, set("model", "b"))?;
     assert_eq!(
-        expected.models[0].default_effort,
-        Some(ThinkingEffort::High)
+        next(&s)?,
+        E::CommandError {
+            option_id: Some("model".into()),
+            message: "助手拒绝了配置更改。".into()
+        }
     );
-    assert_eq!(expected.models[1].default_effort, None);
-    assert_eq!(expected.models[1].supported_efforts, EFFORTS);
-    assert!(!expected.models[0].supports_fast_mode);
-    fs::write(dir.0.join("catalog"), data)?;
-    let code = if cfg!(windows) {
-        "if not \"%~1\"==\"models\" exit /b 1\necho ran>marker\necho phantom\tIgnored 1>&2\ntype catalog"
-    } else {
-        "test \"$1\" = models || exit 1\necho ran > marker\necho 'phantom\tIgnored' >&2\ncat catalog"
+    send(&s, prompt("stream"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert_eq!(next(&s)?, E::TextDelta("before".into()));
+    send(&s, set("model", "b"))?;
+    assert!(matches!(next(&s)?,E::CommandError{option_id:Some(id),..} if id=="model"));
+    send(&s, C::ListSessions)?;
+    assert!(
+        matches!(next(&s)?,E::CommandError{option_id:None,message} if !message.contains("xyz"))
+    );
+    assert!(matches!(next(&s)?, E::ToolActivity { done: true, .. }));
+    assert_eq!(next(&s)?, E::TextDelta("after".into()));
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn codex_empty_catalog_typed_ids_and_unapplied_patch() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let s = peer(
+        &dir,
+        CodexHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{}}
+>
+>
+>
+>
+>
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[{"skills":[{"name":"disabled","enabled":false}]}]}}
+{"id":5,"result":{"requirements":{"allowedSandboxModes":[]}}}
+{"id":4,"result":{"thread":{"id":"t"}}}
+>
+{"id":6,"result":{"turn":{"id":"a"}}}
+{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"t","turnId":"a","command":"first"}}
+{"id":"7","method":"item/commandExecution/requestApproval","params":{"threadId":"t","turnId":"a","command":"second"}}
+>
+>
+{"method":"item/fileChange/patchUpdated","params":{"threadId":"t","turnId":"a","itemId":"f","changes":[{"path":"ignore.typ","applied":true,"newText":"ignore"},{"path":"file.typ","kind":{"type":"update"},"diff":"@@ -5 +5 @@\n-old\n+new\n"}]}}
+{"method":"item/agentMessage/delta","params":{"threadId":"t","delta":"ok"}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}
+"#,
+    )?;
+    assert!(matches!(next(&s)?, E::Connected { .. }));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    send(&s, prompt("hello"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    let E::ApprovalRequested(num) = next(&s)? else {
+        panic!("numeric")
     };
-    let registry = HarnessRegistry::with_builtins();
-    let mut p = AgyHarness.default_profile();
-    p.executable_path = script(&dir, code)?.executable_path;
-    p.working_dir = Some(dir.0.clone());
-    p.enabled = false;
-    assert_eq!(
-        registry.discover_catalog(&p),
-        crate::DiscoveredCatalog::default()
-    );
-    assert!(!dir.0.join("marker").try_exists()?);
-    p.enabled = true;
-    assert_eq!(registry.discover_catalog(&p), expected);
-    assert!(dir.0.join("marker").try_exists()?);
-    Ok(())
-}
-
-fn cordis_fixture(dir: &TempDir) -> io::Result<()> {
-    for profile in ["desktop", "headless"] {
-        fs::create_dir_all(dir.0.join("profiles").join(profile))?;
-    }
-    fs::write(
-        dir.0.join("profiles/desktop/cordis.patch.yml"),
-        r#"
-- id: agent-default-model
-  name: "@deepseek-ai/dsh-agent-default-model"
-  config:
-    provider: previous
-    model: old
-- id: llm-pi-ai
-  name: '@deepseek-ai/dsh-llm-pi-ai'
-  config:
-    providers:
-      local:
-        displayName: 本地模型
-        api: openai-completions
-        apiKeyEnv: TEST_REF
-        apiKey: NEVER_COPY_THIS
-        baseURL: http://localhost:8080/v1
-        headers:
-          Authorization: NEVER_COPY_THIS
-        models:
-          - id: choice
-            name: 'Model A'
-            reasoningEfforts:
-              low: low
-              medium: null
-              high: high
-              xhigh: custom
-          - id: other
-      shared:
-        models:
-          - id: small
-            name: Old label
-"#,
-    )?;
-    fs::write(
-        dir.0.join("profiles/headless/cordis.patch.yml"),
-        r#"
-- id: agent-default-model
-  config:
-    provider: native
-    model: "base" # active
-- id: llm-pi-ai
-  config:
-    providers:
-      shared:
-        models:
-          - id: small
-            name: New label
-            reasoningEfforts:
-              high: high
-"#,
-    )
-}
-
-#[test]
-fn dsh_merges_user_sources_and_only_projects_safe_provider_fields() -> io::Result<()> {
-    let dir = TempDir::new()?;
-    cordis_fixture(&dir)?;
-    let mut profile = DshHarness.default_profile();
-    profile.executable_path = Some(dir.0.join("missing"));
-    let catalog = dsh::catalog_at(&profile, Some(&dir.0));
-    assert_eq!(catalog.default_model.as_deref(), Some("native/base"));
-    assert_eq!(
-        catalog
-            .models
-            .iter()
-            .map(|m| m.id.as_str())
-            .collect::<Vec<_>>(),
-        ["native/base", "local/choice", "local/other", "shared/small"]
-    );
-    assert_eq!(catalog.models[0].display_name, "base (native)");
-    assert_eq!(catalog.models[1].display_name, "Model A (本地模型)");
-    assert_eq!(
-        catalog.models[1].supported_efforts,
-        [
-            ThinkingEffort::Low,
-            ThinkingEffort::High,
-            ThinkingEffort::XHigh
-        ]
-    );
-    assert_eq!(catalog.models[3].display_name, "New label (shared)");
-    let mut req = request(&dir);
-    profile.extra_args = vec!["two words".into()];
-    req.session_id = Some("saved".into());
-    for (selected, provider, include) in [
-        ("choice", "local", true),
-        ("shared/small", "shared", false),
-        ("plain", "native", false),
-    ] {
-        let mut cmd = std::process::Command::new("fixture");
-        req.model = selected.into();
-        let guard =
-            dsh::configure(&mut cmd, &profile, &req, Some(&dir.0)).map_err(io::Error::other)?;
-        let args = cmd.get_args().collect::<Vec<_>>();
-        assert_eq!(args[..3], ["--profile", "headless", "--patch"]);
-        assert_eq!(
-            args[4..],
-            ["--json", "--session-id", "saved", "two words", "-"]
-        );
-        let path = PathBuf::from(args[3]);
-        let data = fs::read_to_string(&path)?;
-        assert!(data.contains(&format!("provider: \"{provider}\"")));
-        assert_eq!(data.contains("id: llm-pi-ai"), include);
-        if include {
-            assert!(data.contains("TEST_REF") && data.contains("reasoningEffort: xhigh"));
-            assert!(
-                !data.contains("NEVER_COPY_THIS")
-                    && !data.contains("headers")
-                    && !data.contains("shared")
-            );
-        }
-        drop(guard);
-        assert!(!path.try_exists()?);
-    }
-    for file in ["desktop", "headless"] {
-        fs::write(
-            dir.0.join("profiles").join(file).join("cordis.patch.yml"),
-            "---\n- id: agent-default-model\n  config:\n    model: \"oops\n  : ]\n - id: llm-pi-ai\n",
+    let E::ApprovalRequested(string) = next(&s)? else {
+        panic!("string")
+    };
+    assert_ne!(num.request_id, string.request_id);
+    send(&s, set("model", "m"))?;
+    assert!(matches!(next(&s)?,E::CommandError{option_id:Some(id),..} if id=="model"));
+    for (req, value) in [(string, "decline"), (num, "accept")] {
+        send(
+            &s,
+            C::RespondApproval {
+                request_id: req.request_id,
+                option_id: value.into(),
+            },
         )?;
     }
-    assert!(dsh::catalog_at(&profile, Some(&dir.0)).models.is_empty());
-    Ok(())
-}
-
-#[test]
-fn dsh_overlay_lives_until_exit_failure_or_cancellation() -> io::Result<()> {
-    for mode in ["exit", "failure", "cancel"] {
-        let dir = TempDir::new()?;
-        #[cfg(windows)]
-        let code = r#"if not "%~3"=="--patch" exit /b 3
-if not "%~5"=="--json" exit /b 4
-set /p q=
-echo %~4>path
-type "%~4">copy
-echo {"type":"thinking","text":"ready"}
-:wait
-if not exist proceed goto wait
-if exist fail exit /b 7
-echo {"type":"final","text":"done"}"#;
-        #[cfg(unix)]
-        let code = r#"test "$3" = --patch && test "$5" = --json || exit 3
-cat >/dev/null
-echo "$4" >path
-cat "$4" >copy
-echo '{"type":"thinking","text":"ready"}'
-while [ ! -f proceed ]; do sleep 0.01; done
-if [ -f fail ]; then exit 7; fi
-echo '{"type":"final","text":"done"}'"#;
-        let mut profile = DshHarness.default_profile();
-        profile.executable_path = script(&dir, code)?.executable_path;
-        profile.default_model = "test-provider/test-choice".into();
-        let mut req = request(&dir);
-        req.model.clear();
-        let turn = start(&profile, req)?;
-        assert!(matches!(next(&turn)?, ChatEvent::Started { .. }));
-        assert_eq!(next(&turn)?, ChatEvent::ThinkingDelta("ready".into()));
-        let path = PathBuf::from(fs::read_to_string(dir.0.join("path"))?.trim());
-        assert!(path.try_exists()?);
-        let data = fs::read_to_string(dir.0.join("copy"))?;
-        assert!(
-            data.contains("provider: \"test-provider\"") && data.contains("model: \"test-choice\"")
-        );
-        if mode == "cancel" {
-            turn.cancel();
-            assert_eq!(next(&turn)?, ChatEvent::Cancelled);
-        } else {
-            if mode == "failure" {
-                fs::write(dir.0.join("fail"), [])?;
-            }
-            fs::write(dir.0.join("proceed"), [])?;
-            if mode == "failure" {
-                assert!(matches!(next(&turn)?, ChatEvent::Failed(_)));
-            } else {
-                assert_eq!(next(&turn)?, ChatEvent::TextDelta("done".into()));
-                assert!(matches!(next(&turn)?, ChatEvent::Completed { .. }));
-            }
+    assert!(matches!(next(&s)?, E::ToolActivity { done: false, .. }));
+    assert_eq!(
+        next(&s)?,
+        E::ProposedEdit {
+            file: "file.typ".into(),
+            old_text: Some("old\n".into()),
+            replacement: "new\n".into(),
+            start_utf8: None,
+            end_utf8: None
         }
-        assert!(!path.try_exists()?, "temporary patch survived {mode}");
-    }
-    Ok(())
+    );
+    assert_eq!(next(&s)?, E::TextDelta("ok".into()));
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    let t = trace(&dir)?;
+    assert_eq!(t[7], json!({"id":"7","result":{"decision":"decline"}}));
+    assert_eq!(t[8], json!({"id":7,"result":{"decision":"accept"}}));
+    verify_teardown(&dir, s)
 }
 
 #[test]
-fn dsh_composed_default_is_only_requested_when_missing() -> io::Result<()> {
+fn codex_managed_policy_is_the_only_mode_source() -> io::Result<()> {
     let dir = TempDir::new()?;
-    let code = if cfg!(windows) {
-        "if not \"%~1 %~2 %~3\"==\"--profile headless --dump-config\" exit /b 1\necho ran>marker\ntype catalog"
-    } else {
-        "test \"$1 $2 $3\" = '--profile headless --dump-config' || exit 1\necho ran>marker\ncat catalog"
+    let s = peer(
+        &dir,
+        CodexHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{}}
+>
+>
+>
+>
+>
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[]}}
+{"id":5,"result":{"requirements":{"allowedSandboxModes":["read-only"]}}}
+{"id":4,"result":{"thread":{"id":"locked"},"sandbox":{"type":"readOnly"}}}
+>
+{"id":6,"error":{"message":"token=xyz"}}
+"#,
+    )?;
+    assert!(matches!(next(&s)?, E::Connected { .. }));
+    let E::ConfigOptionsUpdated(options) = next(&s)? else {
+        panic!("managed options")
     };
-    let mut profile = DshHarness.default_profile();
-    profile.executable_path = script(&dir, code)?.executable_path;
-    profile.working_dir = Some(dir.0.clone());
-    let dump = format!(
-        "# {}\n- id: agent-default-model\n  config:\n    provider: from-cli\n    model: fallback\n",
-        "a".repeat(10_000)
-    );
-    fs::write(dir.0.join("catalog"), dump)?;
-    let result = dsh::catalog_at(&profile, Some(&dir.0));
-    assert_eq!(result.default_model.as_deref(), Some("from-cli/fallback"));
-    let marker = dir.0.join("marker");
-    fs::remove_file(&marker)?;
-    cordis_fixture(&dir)?;
-    assert_eq!(
-        dsh::catalog_at(&profile, Some(&dir.0))
-            .default_model
-            .as_deref(),
-        Some("native/base")
-    );
-    assert!(!marker.try_exists()?);
-    let mut req = request(&dir);
-    req.model.clear();
-    let mut cmd = std::process::Command::new("fixture");
-    assert!(
-        dsh::configure(&mut cmd, &profile, &req, Some(&dir.0))
-            .map_err(io::Error::other)?
-            .is_none()
-    );
-    assert_eq!(
-        cmd.get_args().collect::<Vec<_>>(),
-        ["--profile", "headless", "--json", "-"]
-    );
-    Ok(())
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].category, ConfigCategory::Mode);
+    assert_eq!(options[0].choices.len(), 1);
+    assert_eq!(options[0].choices[0].value, "read-only");
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    send(&s, set("mode", "workspace-write"))?;
+    assert!(matches!(next(&s)?,E::CommandError{option_id:Some(id),..} if id=="mode"));
+    send(&s, prompt("rejected"))?;
+    assert_eq!(next(&s)?, E::Error("Codex 未能启动本轮请求。".into()));
+    let t = trace(&dir)?;
+    assert_eq!(t[6]["params"]["sandboxPolicy"]["type"], "readOnly");
+    verify_teardown(&dir, s)
 }
 
 #[test]
-fn custom_model_is_a_single_explicit_argument_without_an_invented_flag() -> io::Result<()> {
+fn acp_rejected_switches_preserve_session_despite_late_list_errors() -> io::Result<()> {
     let dir = TempDir::new()?;
-    let mut profile = CustomHarness.default_profile();
+    let s = peer(
+        &dir,
+        DshHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{},"list":{}}}}}
+>
+{"id":2,"result":{"sessionId":"original"}}
+>
+{"method":"session/update","params":{"sessionId":"discard","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"stale"}]}}}
+{"id":3,"error":{"code":-32603,"message":"token=private"}}
+>
+>
+{"method":"session/update","params":{"sessionId":"original","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"first"}}}}
+{"id":4,"error":{"code":-32603,"message":"apiKey=private"}}
+{"id":5,"result":{"stopReason":"end_turn"}}
+>
+{"id":6,"error":{"code":-32603,"message":"Bearer private"}}
+>
+>
+{"method":"session/update","params":{"sessionId":"original","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"second"}}}}
+{"id":7,"error":{"code":-32603,"message":"apiKey=private"}}
+{"id":8,"result":{"stopReason":"end_turn"}}
+"#,
+    )?;
+    assert!(matches!(next(&s)?, E::Connected{session_id,..} if session_id=="original"));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    for (command, reply) in [
+        (C::NewSession, "first"),
+        (
+            C::ResumeSession {
+                session_id: "missing".into(),
+            },
+            "second",
+        ),
+    ] {
+        send(&s, command)?;
+        assert_eq!(
+            next(&s)?,
+            E::SessionSwitchFailed("助手无法切换会话。".into())
+        );
+        send(&s, C::ListSessions)?;
+        send(&s, prompt("continue"))?;
+        assert_eq!(next(&s)?, E::TurnStarted { turn_id: None });
+        assert_eq!(next(&s)?, E::TextDelta(reply.into()));
+        assert_eq!(
+            next(&s)?,
+            E::CommandError {
+                option_id: None,
+                message: "助手拒绝了协议请求。".into()
+            }
+        );
+        assert_eq!(
+            next(&s)?,
+            E::TurnCompleted {
+                session_id: Some("original".into())
+            }
+        );
+    }
+    let frames = trace(&dir)?;
+    assert_eq!(frames[2]["method"], "session/new");
+    assert_eq!(frames[5]["method"], "session/resume");
+    assert_eq!(frames[5]["params"]["sessionId"], "missing");
+    for i in [4, 7] {
+        assert_eq!(frames[i]["method"], "session/prompt");
+        assert_eq!(frames[i]["params"]["sessionId"], "original");
+    }
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn codex_rejected_switches_preserve_thread_despite_late_list_errors() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let s = peer(
+        &dir,
+        CodexHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{}}
+>
+>
+>
+>
+>
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[]}}
+{"id":5,"result":{"requirements":{}}}
+{"id":4,"result":{"thread":{"id":"original"}}}
+>
+>
+{"id":6,"error":{"message":"token=private"}}
+{"id":7,"error":{"message":"apiKey=private"}}
+>
+{"id":8,"result":{"turn":{"id":"first"}}}
+{"method":"turn/completed","params":{"threadId":"original","turn":{"id":"first","status":"completed"}}}
+>
+>
+{"id":9,"error":{"message":"token=private"}}
+{"id":10,"error":{"message":"Bearer private"}}
+>
+{"id":11,"result":{"turn":{"id":"second"}}}
+{"method":"turn/completed","params":{"threadId":"original","turn":{"id":"second","status":"completed"}}}
+"#,
+    )?;
+    assert!(matches!(next(&s)?, E::Connected{session_id,..} if session_id=="original"));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    for (command, id) in [
+        (C::NewSession, "first"),
+        (
+            C::ResumeSession {
+                session_id: "missing".into(),
+            },
+            "second",
+        ),
+    ] {
+        // The list RPC fails while the switch is already pending.
+        send(&s, C::ListSessions)?;
+        send(&s, command)?;
+        assert_eq!(
+            next(&s)?,
+            E::CommandError {
+                option_id: None,
+                message: "Codex 协议请求失败。".into()
+            }
+        );
+        assert_eq!(
+            next(&s)?,
+            E::SessionSwitchFailed("Codex 无法切换会话。".into())
+        );
+        send(&s, prompt("continue"))?;
+        assert_eq!(
+            next(&s)?,
+            E::TurnStarted {
+                turn_id: Some(id.into())
+            }
+        );
+        assert_eq!(
+            next(&s)?,
+            E::TurnCompleted {
+                session_id: Some("original".into())
+            }
+        );
+    }
+    let frames = trace(&dir)?;
+    assert_eq!(frames[7]["method"], "thread/start");
+    assert_eq!(frames[10]["method"], "thread/resume");
+    assert_eq!(frames[10]["params"]["threadId"], "missing");
+    for i in [8, 11] {
+        assert_eq!(frames[i]["method"], "turn/start");
+        assert_eq!(frames[i]["params"]["threadId"], "original");
+    }
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn acp_cancel_before_first_update_preserves_pid_and_session() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    // The peer waits for the cancel notification before replying to the prompt.
+    let s = peer(
+        &dir,
+        AgyHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}
+>
+{"id":2,"result":{"sessionId":"quiet"}}
+>
+>
+{"id":3,"result":{"stopReason":"cancelled"}}
+>
+{"method":"session/update","params":{"sessionId":"quiet","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok"}}}}
+{"id":4,"result":{"stopReason":"end_turn"}}
+"#,
+    )?;
+    assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id=="quiet"));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    send(&s, prompt("silent"))?;
+    send(&s, C::CancelTurn)?;
+    assert_eq!(next(&s)?, E::TurnCancelled);
+    send(&s, prompt("again"))?;
+    assert_eq!(next(&s)?, E::TurnStarted { turn_id: None });
+    assert_eq!(next(&s)?, E::TextDelta("ok".into()));
     assert_eq!(
-        HarnessRegistry::with_builtins().discover_catalog(&profile),
-        crate::DiscoveredCatalog::default()
+        next(&s)?,
+        E::TurnCompleted {
+            session_id: Some("quiet".into())
+        }
     );
-    profile.extra_args = vec!["choose".into(), "{model}".into()];
-    let mut req = request(&dir);
-    req.model = "local model".into();
-    let mut cmd = std::process::Command::new("fixture");
-    custom::configure(&mut cmd, &profile, &req).map_err(io::Error::other)?;
+    let frames = trace(&dir)?;
+    assert_eq!(frames[2]["method"], "session/prompt");
     assert_eq!(
-        cmd.get_args().collect::<Vec<_>>(),
-        ["choose", "local model"]
+        frames[3],
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"quiet"}})
     );
-    Ok(())
+    assert_eq!(frames[4]["method"], "session/prompt");
+    assert_eq!(frames[4]["params"]["sessionId"], "quiet");
+    verify_teardown(&dir, s)
 }

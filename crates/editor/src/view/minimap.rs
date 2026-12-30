@@ -14,8 +14,25 @@ use layout::{Grid, Layout, Row};
 use parking_lot::Mutex;
 use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
 
-pub(super) const WIDTH: usize = 64;
-const PITCH: usize = 4;
+const PITCH: usize = 3;
+const EM: f32 = PITCH as f32 * 0.75;
+const COLUMN_WIDTH: f64 = PITCH as f64 / 2.;
+/// Solve for the columns that fit the text and its miniature side-by-side.
+/// Quantize down to whole cells so the last glyph never straddles the track.
+pub(super) fn columns(pane: f32, available: f32, advance: f32) -> usize {
+    if pane < 520. {
+        return 0;
+    }
+    let cell = COLUMN_WIDTH as f32;
+    let visible = (available / (advance + cell)).floor().clamp(24., 120.);
+    let width = (visible * cell).clamp(48., (pane * 0.14).clamp(48., 128.));
+    (width / cell).floor() as usize
+}
+
+pub(super) fn width(columns: usize) -> f32 {
+    columns as f32 * COLUMN_WIDTH as f32
+}
+
 const CHUNK: usize = 64;
 const CACHE_LEN: usize = 512 / CHUNK;
 
@@ -25,6 +42,7 @@ struct Style {
     tab: usize,
     families: Families,
     scale: u32,
+    columns: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -98,6 +116,7 @@ pub(super) struct Cache {
     layout: Layout,
     grid: Grid,
     origin: Point<Pixels>,
+    columns: usize,
     families: Families,
 }
 
@@ -135,8 +154,13 @@ impl Cache {
         });
     }
 
-    pub fn set_origin(&mut self, origin: Point<Pixels>) {
+    pub fn width(&self) -> f32 {
+        width(self.columns)
+    }
+
+    pub fn set_geometry(&mut self, origin: Point<Pixels>, span: f32) {
         self.origin = origin;
+        self.columns = (span / COLUMN_WIDTH as f32).round() as usize;
     }
 
     pub fn project(&mut self, p: &projection::SourceProjection, text: &Rope, height: f32) {
@@ -167,7 +191,7 @@ impl Cache {
         colors: SyntaxColorTokens,
         tab: usize,
     ) -> Option<Request> {
-        if self.layout.rows.is_empty() {
+        if self.columns == 0 || self.layout.rows.is_empty() {
             return None;
         }
         self.grid = Grid::new(self.origin, scale, self.layout.window.start);
@@ -176,6 +200,7 @@ impl Cache {
             tab: tab.max(1),
             families: self.families.clone(),
             scale: scale.to_bits(),
+            columns: self.columns,
         };
         if self.style.as_deref() != Some(&style) {
             self.style = Some(Arc::new(style));
@@ -285,7 +310,10 @@ impl Cache {
             let bottom = grid.y((first + rows.len()) as f64);
             let bounds = Bounds::new(
                 point(logical(grid.x(0)), logical(top)),
-                size(logical(grid.width() as f64), logical(bottom - top)),
+                size(
+                    logical(grid.width(style.columns) as f64),
+                    logical(bottom - top),
+                ),
             );
             let _ = window.paint_image(
                 clip,

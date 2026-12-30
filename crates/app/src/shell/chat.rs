@@ -2,60 +2,19 @@
 //! also cancels the subprocess bridge and invalidates outstanding event batches.
 use super::*;
 use settings::Label as L;
-use std::sync::atomic::{AtomicBool, Ordering};
-use typeditor_ai::{ChatEvent, ChatTurnRequest, HarnessProfile, HarnessRegistry};
+use typeditor_ai::{QuoteAnchor, SessionCommand, SessionEvent};
+mod cards;
+mod live;
+mod math;
+mod proposals;
+mod review;
+pub(super) use live::{Connection, Submission};
+pub(super) use review::{Comment, CommentEditor, Excerpt, Review};
 use typeditor_editor::view::InlineDiffHunk;
 
 use gpui_component::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast::Node,
 };
-
-/// Preserve source in selection/copy while separating formulas typographically
-/// from code. Never evaluate model-provided Typst in the workspace.
-struct MathRun {
-    block: bool,
-    background: u32,
-}
-impl MarkdownPlugin for MathRun {
-    fn is_block(&self) -> bool {
-        self.block
-    }
-    fn name(&self) -> &str {
-        if self.block {
-            "display-formula"
-        } else {
-            "inline-formula"
-        }
-    }
-    fn parse(&self, node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
-        let formula = match node {
-            Node::Math(m) if self.block => &m.value,
-            Node::InlineMath(m)
-                if !self.block
-                    && !m.value.starts_with(char::is_whitespace)
-                    && !m.value.ends_with(char::is_whitespace) =>
-            {
-                &m.value
-            }
-            _ => return None,
-        };
-        Some(
-            MarkdownNode::new(self.name().to_owned(), ())
-                .text(formula.clone())
-                .markdown(cx.node_source(node)?.to_owned()),
-        )
-    }
-    fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div()
-            .font_family("Cambria Math")
-            .rounded(px(4.))
-            .bg(rgb(self.background))
-            .px(px(4.))
-            .text_size(px(14.))
-            .when(self.block, |d| d.w_full().py_2().text_center())
-            .child(node.as_text().to_owned())
-    }
-}
 
 pub(super) mod prompt;
 use prompt::Prompt;
@@ -169,36 +128,54 @@ impl RenderOnce for CopyText {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Conversation {
     messages: Vec<Message>,
-    session: Option<(HarnessProfile, String)>,
-    active: Option<Flight>,
-    pub(super) scroll: ScrollHandle,
+    turn: Turn,
+    pub(super) math: math::MathCache,
+    review_source: Option<(WeakEntity<EditorView>, usize)>,
+    pub(super) scroll: ListState,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TurnPhase {
-    Streaming,
-    Cancelling,
+impl Default for Conversation {
+    fn default() -> Self {
+        Self {
+            messages: vec![],
+            turn: Turn::Idle,
+            review_source: None,
+            math: Default::default(),
+            scroll: ListState::new(0, ListAlignment::Top, px(90.)),
+        }
+    }
+}
+/// Until TurnStarted, the composer still owns the editable draft. A cancelled
+/// prompt never moves into history, even if a racing TurnStarted arrives.
+enum Turn {
+    Idle,
+    Awaiting(live::Submission),
+    Streaming(Flight),
+    Cancelling(Option<Flight>),
+}
+
+impl Turn {
+    fn finish(&mut self) -> Option<Flight> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Streaming(flight) | Self::Cancelling(Some(flight)) => Some(flight),
+            _ => None,
+        }
+    }
 }
 
 struct Flight {
-    phase: TurnPhase,
-    cancelled: Arc<AtomicBool>,
-    profile: HarnessProfile,
-    target: Option<(WeakEntity<EditorView>, FileRev, PathBuf)>,
+    target: Option<proposals::Target>,
+    pending_submission: Option<live::Backup>,
     root: PathBuf,
-    pending_session: Option<String>,
-    proposals: Vec<InlineDiffHunk>,
-}
-impl Drop for Flight {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
+
+    proposals: Vec<proposals::Proposal>,
 }
 #[derive(Default)]
 struct Message {
     prompt: Prompt,
+    quotes: Vec<QuoteAnchor>,
+    requests: Vec<cards::Request>,
     summary: Block,
     expanded: bool,
     steps: Timeline,
@@ -300,300 +277,22 @@ impl Block {
         self.tail.is_empty() && self.frozen.is_empty()
     }
 }
-fn terminal(event: &ChatEvent) -> bool {
-    matches!(
-        event,
-        ChatEvent::Completed { .. } | ChatEvent::Cancelled | ChatEvent::Failed(_)
-    )
-}
-
-fn bridge(
-    profile: HarnessProfile,
-    request: ChatTurnRequest,
-    cancelled: Arc<AtomicBool>,
-    tx: async_channel::Sender<ChatEvent>,
-) {
-    if cancelled.load(Ordering::Acquire) {
-        return;
-    }
-    let turn = match HarnessRegistry::with_builtins().start_turn(&profile, request) {
-        Ok(turn) => turn,
-        Err(e) => {
-            let _ = tx.send_blocking(ChatEvent::Failed(e));
-            return;
-        }
-    };
-    forward(turn, cancelled, tx);
-}
-fn forward(
-    turn: typeditor_ai::RunningTurn,
-    cancelled: Arc<AtomicBool>,
-    tx: async_channel::Sender<ChatEvent>,
-) {
-    use std::sync::mpsc::RecvTimeoutError;
-    let mut stopping = false;
-    loop {
-        if !stopping && (cancelled.load(Ordering::Acquire) || tx.is_closed()) {
-            stopping = true;
-            turn.cancel();
-        }
-        let event = match turn.events.recv_timeout(Duration::from_millis(25)) {
-            Ok(e) => e,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => {
-                ChatEvent::Failed("Harness stream disconnected".into())
-            }
-        };
-        let done = terminal(&event);
-        if stopping && !done {
-            continue;
-        }
-        if tx.send_blocking(event).is_err() {
-            turn.cancel();
-            return;
-        }
-        if done {
-            return;
-        }
-    }
-}
-
 impl Conversation {
     pub fn cancelling(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|t| t.phase == TurnPhase::Cancelling)
-    }
-    fn stop(&mut self) {
-        if let Some(active) = self.active.as_mut() {
-            active.phase = TurnPhase::Cancelling;
-            active.cancelled.store(true, Ordering::Release);
-        }
+        matches!(self.turn, Turn::Cancelling(_))
     }
     pub fn running(&self) -> bool {
-        self.active.is_some()
+        !matches!(self.turn, Turn::Idle)
     }
-    pub fn session_id(&self, p: &HarnessProfile) -> Option<String> {
-        self.session
-            .as_ref()
-            .filter(|(profile, _)| p == profile)
-            .map(|(_, id)| id.clone())
-    }
-    fn receive(&mut self, event: ChatEvent, stopped: &str, skipped: &str, cx: &mut Cx) {
-        let (Some(active), Some(message)) = (&mut self.active, self.messages.last_mut()) else {
-            return;
-        };
-        let finished = terminal(&event);
-        let event = if active.phase == TurnPhase::Cancelling {
-            if !finished {
-                return;
-            }
-            ChatEvent::Cancelled
-        } else {
-            event
-        };
-        match event {
-            ChatEvent::ThinkingDelta(chunk) => message.summary.tail.push_str(&chunk),
-            ChatEvent::TextDelta(chunk) => message.text.tail.push_str(&chunk),
-            ChatEvent::ToolActivity {
-                call_id,
-                name,
-                detail,
-                done,
-            } => message.steps.observe(call_id, name, detail, done),
-            ChatEvent::ProposedEdit {
-                file,
-                start_utf8: Some(start),
-                end_utf8: Some(end),
-                replacement,
-            } if active
-                .target
-                .as_ref()
-                .is_some_and(|(_, _, path)| &active.root.join(&file) == path) =>
-            {
-                active.proposals.push(InlineDiffHunk {
-                    id: active.proposals.len() as u64 + 1,
-                    replace_utf8: start..end,
-                    inserted: replacement,
-                });
-            }
-            ChatEvent::ProposedEdit { .. } => message.error = Some(skipped.into()),
-            ChatEvent::Started { session_id } => active.pending_session = session_id,
-            ChatEvent::Completed { session_id } => {
-                if let Some(id) = session_id.or_else(|| active.pending_session.take()) {
-                    self.session = Some((active.profile.clone(), id));
-                }
-                let count = active.proposals.len();
-                if count > 0 {
-                    if let Some((target, rev, _)) = &active.target
-                        && let Some(editor) = target.upgrade()
-                        && editor.read(cx).revision() == *rev
-                        && editor.read(cx).inline_diff_count() == 0
-                    {
-                        editor.update(cx, |e, cx| {
-                            e.set_inline_diff(std::mem::take(&mut active.proposals), cx)
-                        });
-                        if editor.read(cx).inline_diff_count() != count {
-                            message.error = Some(skipped.into());
-                        }
-                    } else {
-                        message.error = Some(skipped.into());
-                    }
-                }
-            }
-            ChatEvent::Failed(reason) => {
-                message.error = Some(reason.into());
-            }
-            ChatEvent::Cancelled => {
-                message.error = Some(stopped.into());
-            }
-        }
-        if finished {
-            let now = time::OffsetDateTime::now_local()
-                .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-            message.completed = Some((
-                message
-                    .started
-                    .take()
-                    .map(|t| t.elapsed())
-                    .unwrap_or_default(),
-                format!("{:02}:{:02}", now.hour(), now.minute()).into(),
-            ));
-            message.summary.finish();
-            message.text.finish();
-            self.active = None;
-        }
+    pub fn waiting(&self) -> bool {
+        matches!(self.turn, Turn::Streaming(_))
+            && self
+                .messages
+                .last()
+                .is_some_and(|m| m.requests.iter().any(cards::Request::open))
     }
 }
-
 impl Workbench {
-    pub(super) fn new_chat(&mut self, w: &mut Window, cx: &mut Cx) {
-        if self.assistant.chat.running() {
-            return;
-        }
-        self.assistant = AssistantState::new(self.assistant.origin.clone(), w, cx);
-        self.assistant.open = true;
-        self.motion.reset_assistant();
-        w.focus(&self.assistant.draft.focus_handle(cx), cx);
-        cx.notify();
-    }
-    pub(super) fn send_or_stop(&mut self, w: &mut Window, cx: &mut Cx) {
-        if !self.can_send_or_stop(cx) {
-            return;
-        }
-        if self.assistant.chat.running() {
-            self.assistant.chat.stop();
-            cx.notify();
-            return;
-        }
-        if self.send_unavailable().is_some() {
-            return;
-        }
-        let Some(profile) = self.settings.current_profile().cloned() else {
-            return;
-        };
-        let Some((prompt, request)) = self.chat_request(&profile, cx) else {
-            return;
-        };
-        let target = self.active().map(|tab| {
-            (
-                tab.view.downgrade(),
-                tab.view.read(cx).revision(),
-                tab.path.clone(),
-            )
-        });
-        let token = Arc::new(AtomicBool::new(false));
-        let chat = &mut self.assistant.chat;
-        if let Some(previous) = chat.messages.last_mut() {
-            previous.expanded = self.assistant.trace_open;
-        }
-        chat.messages.push(Message {
-            prompt,
-            started: Some(Instant::now()),
-            ..Default::default()
-        });
-        if request.session_id.is_none() {
-            chat.session = None;
-        }
-        chat.active = Some(Flight {
-            phase: TurnPhase::Streaming,
-            cancelled: token.clone(),
-            profile: profile.clone(),
-            target,
-            root: request.project_root.clone(),
-            pending_session: None,
-            proposals: Vec::new(),
-        });
-        let cancel = token.clone();
-        let (tx, rx) = async_channel::bounded(64);
-        if let Err(e) = std::thread::Builder::new()
-            .name("typeditor-chat".into())
-            .spawn(move || bridge(profile, request, cancel, tx))
-        {
-            chat.receive(ChatEvent::Failed(e.to_string()), "", "", cx);
-            cx.notify();
-            return;
-        }
-        chat.scroll.scroll_to_bottom();
-        let original = self.assistant.draft.read(cx).content();
-        self.assistant.completion = None;
-        self.assistant.auto_reference = None;
-        self.assistant
-            .draft
-            .update(cx, |input, cx| input.set_value("", w, cx));
-        let pins = std::mem::take(&mut self.assistant.references);
-
-        self.assistant.trace_open = false;
-        self.assistant.refused = false;
-        cx.notify();
-        cx.spawn_in(w, async move |weak, cx| {
-            let mut pins = Some(pins);
-            loop {
-                let first = rx
-                    .recv()
-                    .await
-                    .unwrap_or_else(|_| ChatEvent::Failed("Harness stream disconnected".into()));
-                let keep = weak.update_in(cx, |s, w, cx| {
-                    let chat = &mut s.assistant.chat;
-                    if !chat
-                        .active
-                        .as_ref()
-                        .is_some_and(|f| Arc::ptr_eq(&token, &f.cancelled))
-                    {
-                        return false;
-                    }
-                    let stopped = s.settings.label(L::Stopped);
-                    let skipped = s.settings.label(L::SkippedProposal);
-                    let follow = chat.scroll.offset().y + chat.scroll.max_offset().y < px(8.);
-                    for event in std::iter::once(first)
-                        .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(63))
-                    {
-                        if !chat.cancelling()
-                            && matches!(&event, ChatEvent::Failed(_))
-                            && s.assistant.draft.read(cx).value().is_empty()
-                            && s.assistant.references.is_empty()
-                        {
-                            s.assistant
-                                .draft
-                                .update(cx, |d, cx| d.set_value(original.clone(), w, cx));
-                            s.assistant.references = pins.take().unwrap_or_default();
-                        }
-                        chat.receive(event, &stopped, &skipped, cx);
-                    }
-                    if follow {
-                        chat.scroll.scroll_to_bottom();
-                    }
-                    cx.notify();
-                    chat.running()
-                });
-                if !matches!(keep, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
     fn markdown(
         &self,
         id: (&'static str, usize),
@@ -601,22 +300,31 @@ impl Workbench {
         prompt: Option<&Prompt>,
         cx: &Cx,
     ) -> impl IntoElement + use<> {
-        use gpui_component::text::{TextView, TextViewStyle};
+        use gpui_base::text::{TextView, TextViewMotion, TextViewStyle};
         let ui = self.ui();
         let weak = cx.weak_entity();
+        let selection = weak.clone();
+        let generation = self.live.generation;
         let reduced = self.settings.reduce;
         let code_label = self.t(K::CopyCode);
         let copied = self.t(K::Copied);
         let style = TextViewStyle::default()
-            .paragraph_gap(rems(0.5))
-            .heading_font_size(|level, _| {
-                px(match level {
-                    1 => 16.,
-                    2 => 15.,
-                    _ => 14.,
-                })
+            .with_paragraph_gap(rems(0.5))
+            .with_foreground(rgb(ui.text_primary).into())
+            .with_muted_foreground(rgb(ui.text_secondary).into())
+            .with_selection(rgb(ui.accent_selected).into())
+            .with_link(rgb(self.theme.link()).into())
+            .with_border(rgb(ui.border_subtle).into())
+            .with_heading(|level| {
+                StyleRefinement::default()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(match level {
+                        1 => 16.,
+                        2 => 15.,
+                        _ => 14.,
+                    }))
             })
-            .code_block(
+            .with_code_block(
                 StyleRefinement::default()
                     .bg(rgb(ui.bg_canvas))
                     .rounded(px(6.))
@@ -629,27 +337,29 @@ impl Workbench {
                     .pb_2(),
             );
         let extensions = MarkdownExtensions::default().raw_html(false);
-        let extensions = if let Some(p) = prompt {
-            extensions.plugin(prompt::References {
-                nodes: p.nodes.clone(),
-                ui,
-            })
+        let (source, extensions) = if let Some(p) = prompt {
+            (
+                source,
+                extensions.plugin(prompt::References {
+                    nodes: p.nodes.clone(),
+                    ui,
+                }),
+            )
         } else {
-            extensions
-                .plugin(MathRun {
-                    block: false,
-                    background: ui.bg_elevated,
-                })
-                .plugin(MathRun {
-                    block: true,
-                    background: ui.bg_canvas,
-                })
+            self.assistant
+                .chat
+                .math
+                .extensions(id.1, source, weak.clone(), extensions)
         };
+        let displayed = source.clone();
         TextView::markdown(id, source)
             .markdown_extensions(extensions)
             .selectable(true)
             .scrollable(false)
-            .stream_fade(!self.settings.reduce)
+            .motion(
+                TextViewMotion::default()
+                    .with_stream_fade(Duration::from_millis(u64::from(!self.settings.reduce) * 90)),
+            )
             .style(style)
             .inline_code_style(
                 StyleRefinement::default()
@@ -673,6 +383,37 @@ impl Workbench {
                         caption: true,
                         reduced,
                     })
+            })
+            .on_selection_change(move |sel, w, cx| {
+                if id.0 != "answer" {
+                    return;
+                }
+                let _ = selection.update(cx, |s, cx| {
+                    if s.live.generation != generation {
+                        return;
+                    }
+                    let review = &mut s.assistant.review;
+                    if sel.is_none()
+                        && review
+                            .selection
+                            .as_ref()
+                            .is_none_or(|x| x.anchor.turn_index != id.1)
+                    {
+                        return;
+                    }
+                    review.selection = sel.filter(|sel| !sel.text.is_empty()).map(|sel| {
+                        Excerpt::reply(
+                            id.1,
+                            sel.source_range
+                                .as_ref()
+                                .and_then(|r| displayed.get(r.clone()))
+                                .filter(|raw| raw.trim() == sel.text)
+                                .map_or_else(|| sel.text.clone(), str::to_owned),
+                            sel.position.unwrap_or_else(|| w.mouse_position()),
+                        )
+                    });
+                    cx.notify();
+                });
             })
             .on_link_click(move |href, _, w, cx| {
                 if let Some((path, lines)) = local_link(href) {
@@ -716,10 +457,29 @@ impl Workbench {
             reduced: self.settings.reduce,
         }
     }
-    pub(super) fn conversation(&self, cx: &mut Cx) -> Div {
+    pub(super) fn conversation(&self, cx: &mut Cx) -> impl IntoElement + use<> {
+        let chat = &self.assistant.chat;
+        let n = chat.messages.len().max(1);
+        let prev = chat.scroll.item_count();
+        if n != prev {
+            chat.scroll
+                .splice(n.min(prev)..prev, n.saturating_sub(prev));
+        }
+        let weak = cx.weak_entity();
+        list(chat.scroll.clone(), move |i, w, cx| {
+            weak.update(cx, |s, cx| {
+                s.prepare_math(i, w, cx);
+                s.message_view(i, cx).into_any_element()
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+        })
+        .size_full()
+    }
+    fn message_view(&self, i: usize, cx: &mut Cx) -> Div {
         let chat = &self.assistant.chat;
         let ui = self.ui();
         let mut list = col()
+            .pb_2()
             .gap_2()
             .min_w_0()
             .w_full()
@@ -731,7 +491,12 @@ impl Workbench {
                 .text_color(rgb(ui.text_secondary))
                 .child(self.settings.label(L::AssistantHint));
         }
-        for (i, m) in chat.messages.iter().enumerate() {
+        if let Some(m) = chat.messages.get(i) {
+            let tools = self
+                .motion
+                .tools
+                .get(&i)
+                .map_or(f32::from(m.tools_open), |t| t.value());
             let latest = i + 1 == chat.messages.len();
             let expanded = if latest {
                 self.assistant.trace_open
@@ -741,7 +506,10 @@ impl Workbench {
             let progress = if latest {
                 self.motion.ai_trace.value()
             } else {
-                f32::from(expanded)
+                self.motion
+                    .summaries
+                    .get(&i)
+                    .map_or(f32::from(m.expanded), |t| t.value())
             };
             let duration = m.duration_label(self.settings.english);
             list = list
@@ -774,6 +542,19 @@ impl Workbench {
                                 .bg(rgb(ui.bg_elevated))
                                 .px(px(12.))
                                 .py(px(8.))
+                                .children(m.quotes.iter().enumerate().map(|(j, q)| {
+                                    col()
+                                        .debug_selector(move || format!("sent-quote-{i}-{j}"))
+                                        .border_l(px(3.))
+                                        .border_color(rgb(ui.accent_brand))
+                                        .pl_2()
+                                        .child(
+                                            div()
+                                                .text_color(rgb(ui.text_secondary))
+                                                .child(q.excerpt.clone()),
+                                        )
+                                        .children(q.comment.clone())
+                                }))
                                 .child(self.markdown(
                                     ("user", i),
                                     m.prompt.markup.clone(),
@@ -805,6 +586,10 @@ impl Workbench {
                             if i + 1 == s.assistant.chat.messages.len() {
                                 s.assistant.trace_open = !s.assistant.trace_open;
                             } else if let Some(old) = s.assistant.chat.messages.get_mut(i) {
+                                s.motion
+                                    .summaries
+                                    .entry(i)
+                                    .or_insert_with(|| motion::Track::at(old.expanded));
                                 old.expanded = !old.expanded;
                             }
                             cx.notify();
@@ -836,15 +621,21 @@ impl Workbench {
                         cx,
                         move |s, _, cx| {
                             if let Some(message) = s.assistant.chat.messages.get_mut(i) {
+                                s.motion
+                                    .tools
+                                    .entry(i)
+                                    .or_insert_with(|| motion::Track::at(message.tools_open));
                                 message.tools_open = !message.tools_open;
                                 cx.notify()
                             }
                         },
                     )))
-                    .when(m.tools_open, |d| {
+                    .when(tools > 0., |d| {
                         d.children(m.steps.rows.iter().map(|step| {
                             row()
-                                .h(px(22.))
+                                .opacity(tools)
+                                .h(px(22. * tools))
+                                .overflow_hidden()
                                 .text_xs()
                                 .gap_2()
                                 .child(div().flex_1().min_w_0().truncate().child(step.name.clone()))
@@ -865,6 +656,12 @@ impl Workbench {
                         }))
                     })
                 })
+                .children(
+                    m.requests
+                        .iter()
+                        .enumerate()
+                        .map(|(j, r)| self.request_card(i, j, r, cx)),
+                )
                 .when(!m.text.is_empty(), |d| {
                     d.child(
                         div()
@@ -884,6 +681,9 @@ impl Workbench {
                             .text_color(rgb(ui.text_muted))
                             .when(!m.text.is_empty(), |d| {
                                 d.child(self.chat_copy(format!("copy-reply-{i}"), m.text.display()))
+                                    .child(self.reply_action(i, false, cx))
+                                    .child(self.full_quote_action(i, cx))
+                                    .child(self.reply_action(i, true, cx))
                             })
                             .child(stamp.clone()),
                     )
@@ -894,103 +694,6 @@ impl Workbench {
         }
         list
     }
-}
-
-#[cfg(all(test, feature = "desktop", debug_assertions))]
-#[::core::prelude::v1::test]
-fn streamed_edits_are_reviewed_only_after_completion_and_never_applied_on_cancel() {
-    use super::tests::{WORKFLOW, project_window};
-    let _lane = WORKFLOW.lock();
-    let (_tmp, app, mut v, shell) = project_window("Original");
-    v.update(|w, cx| {
-        shell.update(cx, |s, cx| {
-            let editor = s.editor().unwrap();
-            let profile = s.settings.current_profile().unwrap().clone();
-            let root = s.assistant.origin.clone().unwrap();
-            let mut chat = Conversation::default();
-            for cancelled in [true, false] {
-                let signal = Arc::new(AtomicBool::new(false));
-                chat.active = Some(Flight {
-                    phase: TurnPhase::Streaming,
-                    cancelled: signal.clone(),
-                    profile: profile.clone(),
-                    target: Some((
-                        editor.downgrade(),
-                        editor.read(cx).revision(),
-                        s.active().unwrap().path.clone(),
-                    )),
-                    root: root.clone(),
-                    pending_session: None,
-                    proposals: vec![],
-                });
-                chat.messages.push(Message::default());
-                for event in [
-                    ChatEvent::Started {
-                        session_id: Some("turn".into()),
-                    },
-                    ChatEvent::ThinkingDelta("Plan".into()),
-                    ChatEvent::TextDelta("Hello ".into()),
-                    ChatEvent::TextDelta("world".into()),
-                    ChatEvent::ProposedEdit {
-                        file: "main.typ".into(),
-                        start_utf8: Some(0),
-                        end_utf8: Some(8),
-                        replacement: "Changed".into(),
-                    },
-                ] {
-                    chat.receive(event, "stop", "skip", cx);
-                }
-                assert_eq!(editor.read(cx).inline_diff_count(), 0);
-                let message = chat.messages.last().unwrap();
-                assert_eq!(message.summary.display().as_ref(), "Plan");
-                assert_eq!(message.text.display().as_ref(), "Hello world");
-                if cancelled {
-                    std::mem::swap(&mut s.assistant.chat, &mut chat);
-                    s.send_or_stop(w, cx);
-                    s.send_or_stop(w, cx);
-                    std::mem::swap(&mut s.assistant.chat, &mut chat);
-                    assert!(chat.cancelling());
-                    chat.receive(ChatEvent::TextDelta("late".into()), "stop", "skip", cx);
-                    assert_eq!(
-                        chat.messages.last().unwrap().text.display().as_ref(),
-                        "Hello world"
-                    );
-                    assert!(signal.load(Ordering::Acquire));
-                }
-                chat.receive(
-                    ChatEvent::Completed { session_id: None },
-                    "stop",
-                    "skip",
-                    cx,
-                );
-                assert!(!chat.running());
-                assert_eq!(
-                    chat.session_id(&profile).as_deref(),
-                    (!cancelled).then_some("turn")
-                );
-                assert_eq!(editor.read(cx).inline_diff_count(), usize::from(!cancelled));
-                assert_eq!(editor.read(cx).snapshot().to_string(), "Original");
-            }
-        })
-    });
-    app.quit();
-}
-
-#[cfg(test)]
-#[::core::prelude::v1::test]
-fn cancellation_waits_for_transport_terminal_and_discards_late_events() {
-    let (sender, events) = std::sync::mpsc::channel();
-    let signalled = Arc::new(AtomicBool::new(false));
-    let turn = typeditor_ai::RunningTurn::new(events, signalled.clone());
-    let (tx, rx) = async_channel::bounded(2);
-    let stop = Arc::new(AtomicBool::new(true));
-    let worker = std::thread::spawn(move || forward(turn, stop, tx));
-    sender.send(ChatEvent::TextDelta("late".into())).unwrap();
-    sender.send(ChatEvent::Cancelled).unwrap();
-    worker.join().unwrap();
-    assert!(signalled.load(Ordering::Acquire));
-    assert_eq!(rx.try_recv().unwrap(), ChatEvent::Cancelled);
-    assert!(rx.is_closed() && rx.is_empty());
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
@@ -1138,9 +841,9 @@ fn wave6_frozen_references_distinguish_literals_folders_duplicate_names_and_sele
     let expected = "@main.typ @a/main.typ@b/main.typ@docs@main.typ:L1-2";
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            let p = s.settings.current_profile().unwrap().clone();
-            let (prompt, request) = s.chat_request(&p, cx).unwrap();
-            assert_eq!(request.prompt, expected);
+            let request = s.chat_request(false, cx).unwrap();
+            let prompt = request.prompt;
+            assert_eq!(prompt.plain.as_ref(), expected);
             assert_eq!(request.contexts.len(), 4);
             assert_eq!(request.contexts[3].content, "First\nLast");
             s.assistant.chat.messages.push(Message {
@@ -1176,3 +879,6 @@ fn wave6_frozen_references_distinguish_literals_folders_duplicate_names_and_sele
     });
     app.quit();
 }
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+mod tests;

@@ -30,6 +30,7 @@
 
 mod beacon;
 mod images;
+mod motion;
 mod navigation;
 #[cfg(test)]
 mod tests;

@@ -1,11 +1,11 @@
-//! UI-independent contracts for local AI harnesses and streaming chat.
+//! UI-independent contracts for local AI harnesses and persistent sessions.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc::Receiver,
+    mpsc::{Receiver, SyncSender, TrySendError},
 };
 
 pub mod adapters;
@@ -13,9 +13,9 @@ pub use adapters::HarnessRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtocolKind {
+    #[serde(alias = "StreamJson")]
     Acp,
     AppServerJsonl,
-    StreamJson,
     Cli,
 }
 
@@ -40,23 +40,6 @@ pub struct HarnessCapabilities {
     pub supports_model_selection: bool,
 }
 
-/// A model and its capabilities reported by the local harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveredModel {
-    pub id: String,
-    pub display_name: String,
-    pub supported_efforts: Vec<ThinkingEffort>,
-    pub default_effort: Option<ThinkingEffort>,
-    pub supports_fast_mode: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveredCatalog {
-    pub models: Vec<DiscoveredModel>,
-    pub default_model: Option<String>,
-    pub note: Option<String>,
-}
-
 /// Multiple named profiles can share the same adapter implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessProfile {
@@ -68,9 +51,12 @@ pub struct HarnessProfile {
     pub executable_path: Option<PathBuf>,
     pub working_dir: Option<PathBuf>,
     /// Each entry is one argument, including any embedded spaces.
+    #[serde(default)]
     pub extra_args: Vec<String>,
+    #[serde(default)]
     pub default_model: String,
     pub effort: ThinkingEffort,
+    #[serde(default)]
     pub fast_mode: bool,
     pub enabled: bool,
     pub builtin: bool,
@@ -101,22 +87,138 @@ pub struct ChatContextItem {
     pub content: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatTurnRequest {
-    pub prompt: String,
-    pub contexts: Vec<ChatContextItem>,
-    pub project_root: PathBuf,
-    pub model: String,
-    pub effort: ThinkingEffort,
-    pub fast_mode: bool,
-    pub session_id: Option<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommandKind {
+    Command,
+    Skill,
 }
 
-/// Ordered events for one turn. Completed, Failed and Cancelled are terminal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatEvent {
-    Started {
-        session_id: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    pub argument_hint: Option<String>,
+    pub kind: CommandKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConfigCategory {
+    Model,
+    ThoughtLevel,
+    Mode,
+    FastMode,
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigChoice {
+    pub value: String,
+    pub label: String,
+    pub group: Option<String>,
+    pub description: Option<String>,
+}
+
+/// Live selection and available choices reported by the active harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigOption {
+    pub id: String,
+    pub name: String,
+    pub category: ConfigCategory,
+    pub current_value: String,
+    pub choices: Vec<ConfigChoice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    pub max_tokens: u64,
+    pub percent: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalKind {
+    Command,
+    FileChange,
+    Permission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOption {
+    pub id: String,
+    pub label: String,
+    pub allow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub request_id: String,
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub detail: String,
+    pub options: Vec<ApprovalOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRequest {
+    pub request_id: String,
+    pub prompt: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+    pub allow_custom: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuoteRole {
+    User,
+    Assistant,
+    Diff,
+}
+
+/// A quoted passage or inline review comment attached to a specific excerpt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteAnchor {
+    pub turn_index: usize,
+    pub role: QuoteRole,
+    pub excerpt: String,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCapabilities {
+    pub supports_list_sessions: bool,
+    pub supports_resume_session: bool,
+    pub supports_images: bool,
+    pub supports_cancel: bool,
+}
+
+/// One connection may deliver many turns before disconnection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEvent {
+    Connected {
+        session_id: String,
+        agent_name: String,
+        capabilities: SessionCapabilities,
+    },
+    ConfigOptionsUpdated(Vec<ConfigOption>),
+    CommandsUpdated(Vec<SlashCommand>),
+    SessionsListed(Vec<SessionSummary>),
+    UsageUpdated(ContextUsage),
+    TurnStarted {
+        turn_id: Option<String>,
     },
     /// Only the public progress summary exposed by the harness.
     ThinkingDelta(String),
@@ -131,30 +233,100 @@ pub enum ChatEvent {
     /// Proposed changes require review. Byte ranges are half-open UTF-8 offsets.
     ProposedEdit {
         file: PathBuf,
+        /// Exact pre-edit text, when supplied, for matching against the frozen revision.
+        old_text: Option<String>,
         start_utf8: Option<usize>,
         end_utf8: Option<usize>,
         replacement: String,
     },
-    Completed {
+    ApprovalRequested(ApprovalRequest),
+    QuestionRequested(QuestionRequest),
+    TurnCompleted {
         session_id: Option<String>,
     },
-    Failed(String),
-    Cancelled,
+    TurnCancelled,
+    /// Non-terminal auxiliary command failure. Keep the active turn and open
+    /// requests intact. Only a failed configuration change carries an option ID.
+    CommandError {
+        option_id: Option<String>,
+        message: String,
+    },
+    /// The harness rejected `NewSession` or `ResumeSession`. Keep the previous
+    /// session active and clear the pending switch.
+    SessionSwitchFailed(String),
+    /// Terminal turn or session failure. Adapters must sanitize errors before
+    /// publication and omit raw stderr and secrets.
+    Error(String),
+    Disconnected(Option<String>),
 }
 
-pub struct RunningTurn {
-    pub events: Receiver<ChatEvent>,
-    cancel: Arc<AtomicBool>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCommand {
+    SendPrompt {
+        prompt: String,
+        contexts: Vec<ChatContextItem>,
+        quotes: Vec<QuoteAnchor>,
+    },
+    CancelTurn,
+    SetConfigOption {
+        option_id: String,
+        value: String,
+    },
+    RespondApproval {
+        request_id: String,
+        option_id: String,
+    },
+    RespondQuestion {
+        request_id: String,
+        answers: Vec<String>,
+    },
+    NewSession,
+    ResumeSession {
+        session_id: String,
+    },
+    ListSessions,
+    Shutdown,
 }
 
-impl RunningTurn {
-    pub fn new(events: Receiver<ChatEvent>, cancel: Arc<AtomicBool>) -> Self {
-        Self { events, cancel }
+/// A single consumer owns the event stream. Workers must also handle command
+/// channel closure as shutdown if the queue was full during drop.
+pub struct LiveSession {
+    commands: SyncSender<SessionCommand>,
+    pub events: Receiver<SessionEvent>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl LiveSession {
+    pub fn new(
+        commands: SyncSender<SessionCommand>,
+        events: Receiver<SessionEvent>,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            commands,
+            events,
+            cancel_flag,
+        }
     }
 
-    /// Request cancellation without blocking the caller on process shutdown.
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+    /// Enqueue without blocking the UI or leaking command contents on failure.
+    pub fn send(&self, cmd: SessionCommand) -> Result<(), String> {
+        self.commands.try_send(cmd).map_err(|error| match error {
+            TrySendError::Full(_) => "Session command queue is full".into(),
+            TrySendError::Disconnected(_) => "Session disconnected".into(),
+        })
+    }
+
+    pub fn cancel_turn(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        let _ = self.commands.try_send(SessionCommand::CancelTurn);
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        let _ = self.commands.try_send(SessionCommand::Shutdown);
     }
 }
 
@@ -169,18 +341,13 @@ pub trait HarnessAdapter: Send + Sync {
     fn default_profile(&self) -> HarnessProfile;
     fn detect(&self) -> Option<DetectedInstallation>;
     fn probe(&self, profile: &HarnessProfile) -> ProbeReport;
-    /// Discover real available models and per-model capabilities from the
-    /// locally installed harness CLI or configuration files. Run on a worker.
-    fn discover_catalog(&self, _profile: &HarnessProfile) -> DiscoveredCatalog {
-        DiscoveredCatalog::default()
-    }
-
-    /// Launch on a worker. Report launch errors here and stream subsequent events.
-    fn start_turn(
+    /// Open a persistent bidirectional session for this profile and workspace.
+    /// Run on a worker thread to keep the UI responsive.
+    fn open_session(
         &self,
         profile: &HarnessProfile,
-        request: ChatTurnRequest,
-    ) -> Result<RunningTurn, String>;
+        project_root: PathBuf,
+    ) -> Result<LiveSession, String>;
 }
 
 #[cfg(test)]
@@ -188,54 +355,104 @@ mod contracts {
     use super::*;
 
     #[test]
-    fn adapters_can_be_shared_across_workers() {
+    fn adapters_and_messages_are_shareable_across_workers() {
         fn assert_shared<T: ?Sized + Send + Sync>() {}
+        fn assert_send<T: Send>() {}
         assert_shared::<dyn HarnessAdapter>();
         assert_shared::<HarnessRegistry>();
+        assert_shared::<SessionCommand>();
+        assert_shared::<SessionEvent>();
+        // The event receiver moves with its sole consumer.
+        assert_send::<LiveSession>();
     }
 
     #[test]
-    fn discovered_catalog_round_trips_model_capabilities() -> serde_json::Result<()> {
-        let catalog = DiscoveredCatalog {
-            models: vec![DiscoveredModel {
-                id: "local".into(),
-                display_name: "本地模型".into(),
-                supported_efforts: vec![ThinkingEffort::Low, ThinkingEffort::High],
-                default_effort: Some(ThinkingEffort::High),
-                supports_fast_mode: true,
+    fn session_metadata_and_quotes_round_trip() -> serde_json::Result<()> {
+        let option = ConfigOption {
+            id: "mode".into(),
+            name: "执行模式".into(),
+            category: ConfigCategory::Mode,
+            current_value: "review".into(),
+            choices: vec![ConfigChoice {
+                value: "review".into(),
+                label: "审阅".into(),
+                group: Some("workspace".into()),
+                description: None,
             }],
-            default_model: Some("local".into()),
-            note: Some("来自本地配置".into()),
         };
-        let encoded = serde_json::to_vec(&catalog)?;
+        let command = SlashCommand {
+            name: "review".into(),
+            description: "审阅选区".into(),
+            argument_hint: Some("file".into()),
+            kind: CommandKind::Skill,
+        };
+        let quote = QuoteAnchor {
+            turn_index: 3,
+            role: QuoteRole::Diff,
+            excerpt: "一\n二".into(),
+            comment: Some("保留换行".into()),
+        };
+        let payload = (option, command, quote);
+        let encoded = serde_json::to_vec(&payload)?;
         assert_eq!(
-            serde_json::from_slice::<DiscoveredCatalog>(&encoded)?,
-            catalog
+            serde_json::from_slice::<(ConfigOption, SlashCommand, QuoteAnchor)>(&encoded)?,
+            payload
         );
         Ok(())
     }
 
     #[test]
-    fn default_discovery_returns_no_invented_models() {
-        let adapter: &dyn HarnessAdapter = &adapters::CustomHarness;
-        let profile = adapter.default_profile();
+    fn dropping_session_signals_shutdown() {
+        let (commands, incoming) = std::sync::mpsc::sync_channel(1);
+        let (_sender, events) = std::sync::mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let session = LiveSession::new(commands, events, flag.clone());
+        assert!(!flag.load(Ordering::SeqCst));
+        drop(session);
+        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(incoming.try_recv(), Ok(SessionCommand::Shutdown));
+    }
+
+    #[test]
+    fn cancellation_keeps_the_session_available_for_later_turns() {
+        let (commands, incoming) = std::sync::mpsc::sync_channel(1);
+        let (sender, events) = std::sync::mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let session = LiveSession::new(commands, events, flag.clone());
+        session.cancel_turn();
+        assert!(flag.swap(false, Ordering::SeqCst));
+        assert_eq!(incoming.try_recv(), Ok(SessionCommand::CancelTurn));
+        sender.send(SessionEvent::TurnCancelled).unwrap();
+        assert_eq!(session.events.try_recv(), Ok(SessionEvent::TurnCancelled));
+        session.send(SessionCommand::NewSession).unwrap();
+        assert_eq!(incoming.try_recv(), Ok(SessionCommand::NewSession));
+    }
+
+    #[test]
+    fn full_queue_does_not_block_cancellation_or_shutdown() {
+        let (commands, incoming) = std::sync::mpsc::sync_channel(1);
+        let (_sender, events) = std::sync::mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let session = LiveSession::new(commands, events, flag.clone());
+        session.send(SessionCommand::ListSessions).unwrap();
+        assert!(session.send(SessionCommand::NewSession).is_err());
+        session.cancel_turn();
+        assert!(flag.swap(false, Ordering::SeqCst));
+        drop(session);
+        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(incoming.try_recv(), Ok(SessionCommand::ListSessions));
         assert_eq!(
-            adapter.discover_catalog(&profile),
-            DiscoveredCatalog::default()
+            incoming.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
         );
     }
 
     #[test]
-    fn cancellation_signals_the_worker_and_keeps_the_event_channel_open() {
-        let (sender, events) = std::sync::mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let turn = RunningTurn::new(events, Arc::clone(&cancel));
-        assert!(!cancel.load(Ordering::SeqCst));
-        turn.cancel();
-        turn.cancel();
-        assert!(cancel.load(Ordering::SeqCst));
-        sender.send(ChatEvent::Cancelled).unwrap();
-        assert_eq!(turn.events.try_recv(), Ok(ChatEvent::Cancelled));
+    fn legacy_stream_json_round_trips_as_acp() -> serde_json::Result<()> {
+        let protocol: ProtocolKind = serde_json::from_str(r#""StreamJson""#)?;
+        assert_eq!(protocol, ProtocolKind::Acp);
+        assert_eq!(serde_json::to_string(&protocol)?, r#""Acp""#);
+        Ok(())
     }
 
     #[test]

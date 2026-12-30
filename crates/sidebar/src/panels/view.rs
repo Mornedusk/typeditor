@@ -494,7 +494,7 @@ impl Sidebar {
             cx.notify();
         }
     }
-    fn scope_switcher(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn scope_switcher(&self, inset: f32, cx: &Context<Self>) -> impl IntoElement {
         let scope = self.scope;
         let label = self.text(if scope == FileScope::ProjectFiles {
             Key::ScopeProjectFiles
@@ -505,31 +505,22 @@ impl Sidebar {
         div().flex().flex_1().min_w_0().child(
             div()
                 .id("scope")
-                .group("scope")
-                .relative()
+                .rounded(px(BUTTON_RADIUS))
                 .role(Role::Button)
                 .tab_index(0)
                 .aria_label(label.clone())
                 .aria_expanded(self.scope_open)
                 .debug_selector(|| "scope-trigger".into())
-                .h(px(26.))
-                .px(px(6.))
+                .h(px(28.))
+                .pl(px(typeditor_theme::tokens::PANE_TITLE_X - inset))
+                .pr(px(6.))
                 .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(4.))
                 .cursor_pointer()
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(-2.))
-                        .right_0()
-                        .top(px(-1.))
-                        .bottom(px(-1.))
-                        .rounded(px(BUTTON_RADIUS))
-                        .when(self.scope_open, |d| d.bg(rgb(ui.bg_elevated)))
-                        .group_hover("scope", move |d| d.bg(rgb(ui.bg_elevated))),
-                )
+                .when(self.scope_open, |d| d.bg(rgb(ui.bg_elevated)))
+                .hover(move |d| d.bg(rgb(ui.bg_elevated)))
                 .child(
                     div()
                         .debug_selector(|| "scope-label".into())
@@ -551,7 +542,9 @@ impl Sidebar {
         )
     }
 
-    fn header(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn header(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        // Snap the trigger once; the remaining inset ends on the common optical rail.
+        let inset = (6. * window.scale_factor()).round() / window.scale_factor();
         let pinned = self.model.placement.pinned;
         let ui = self.ui;
         let action = |name: &'static str, key| {
@@ -579,7 +572,15 @@ impl Sidebar {
             .flex()
             .items_center()
             .gap(px(2.))
-            .px(px(PANE_PADDING_X))
+            .pl(px(if files {
+                inset
+            } else {
+                typeditor_theme::tokens::PANE_TITLE_X
+            }))
+            .pr(px(PANE_PADDING_X))
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(rgb(ui.text_primary))
             .child(
                 div()
                     .absolute()
@@ -591,7 +592,7 @@ impl Sidebar {
             )
             .flex_shrink_0()
             .when(files, |d| {
-                d.child(self.scope_switcher(cx))
+                d.child(self.scope_switcher(inset, cx))
                     .child(
                         action("plus", Key::NewFile)
                             .debug_selector(|| "sidebar-create".into())
@@ -938,7 +939,7 @@ impl Sidebar {
             .capture_action(
                 cx.listener(|s, _: &input::Escape, w, cx| s.shortcut(Command::Escape, w, cx)),
             )
-            .child(self.header(cx))
+            .child(self.header(window, cx))
             .when(tab != SidebarTab::Files || self.filter, |d| {
                 d.child(
                     div()

@@ -8,6 +8,9 @@ pub use crate::contracts::{
 use crate::contracts::{MotionKind, MotionPhase, MotionTokens, Rgb, ThemeMode, ThemeProvider};
 use std::time::Duration;
 
+/// Leading title ink inside an island, inset from the control rail.
+pub const PANE_TITLE_X: f32 = 12.;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PillMetrics {
     pub slot_height: f32,

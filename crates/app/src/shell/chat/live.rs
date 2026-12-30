@@ -1,0 +1,655 @@
+//! One owner of the non-blocking command port. The bridge alone consumes
+//! events; a new connection invalidates even already-delivered batches.
+use super::proposals::{Proposal, Target};
+use super::*;
+use gpui_component::input::InputContent;
+
+/// A prompt may have been queued locally even though the server will reject it.
+/// Keep exactly what was taken out of the editable UI until we see a real response.
+pub(super) struct Backup {
+    draft: Option<InputContent>,
+    references: Vec<assistant::Reference>,
+    quotes: Vec<QuoteAnchor>,
+    comments: Vec<Comment>,
+}
+impl Backup {
+    fn take(a: &mut AssistantState, send: &Submission, w: &mut Window, cx: &mut Cx) -> Self {
+        let mut backup = Self {
+            draft: None,
+            references: vec![],
+            quotes: vec![],
+            comments: vec![],
+        };
+        if let Some(draft) = &send.draft
+            && &a.draft.read(cx).content() == draft
+        {
+            backup.draft = Some(draft.clone());
+            backup.references = std::mem::take(&mut a.references);
+            backup.quotes = std::mem::take(&mut a.review.quotes);
+            a.draft.update(cx, |d, cx| d.set_value("", w, cx));
+            a.completion = None;
+            a.slash = None;
+        }
+        if !send.comment_ids.is_empty() {
+            backup.comments = Arc::make_mut(&mut a.review.comments)
+                .extract_if(.., |r| send.comment_ids.contains(&r.id))
+                .collect();
+            a.review.expanded &= !a.review.comments.is_empty();
+        }
+        backup
+    }
+    fn restore(self, a: &mut AssistantState, w: &mut Window, cx: &mut Cx) {
+        if let Some(draft) = self.draft
+            && a.draft.read(cx).value().is_empty()
+            && !a.draft.read(cx).is_composing()
+        {
+            a.references = self.references;
+            a.review.quotes = self.quotes;
+            a.draft.update(cx, |d, cx| d.set_value(draft, w, cx));
+        }
+        if !self.comments.is_empty() {
+            Arc::make_mut(&mut a.review.comments).splice(..0, self.comments);
+            a.review.expanded = true;
+        }
+    }
+}
+
+use SessionCommand as Cmd;
+use SessionEvent as Ev;
+use typeditor_ai::{
+    ChatContextItem, ConfigOption, ContextUsage, HarnessProfile, HarnessRegistry, LiveSession,
+    SessionCapabilities, SessionSummary, SlashCommand,
+};
+
+#[derive(Default)]
+pub(in crate::shell) struct Snapshot {
+    pub id: String,
+    pub name: String,
+    pub caps: SessionCapabilities,
+    pub options: Vec<ConfigOption>,
+    pub revision: u64,
+    pub pending: HashMap<String, String>,
+    pub commands: Option<Vec<SlashCommand>>,
+    pub usage: Option<ContextUsage>,
+    pub history: Option<Vec<SessionSummary>>,
+    applied: std::collections::HashSet<String>,
+}
+
+#[derive(Default)]
+pub(in crate::shell) struct Connection {
+    profile: Option<HarnessProfile>,
+    port: Option<LiveSession>,
+    epoch: u64,
+    pub generation: u64,
+    pub connecting: bool,
+    retry_on_open: bool,
+    pub switching: bool,
+    pub history_open: bool,
+    pub snapshot: Snapshot,
+    pub error: Option<String>,
+    parked: HashMap<(String, String), AssistantState>,
+    #[cfg(all(test, feature = "desktop", debug_assertions))]
+    pub test_commands: Option<std::sync::mpsc::Receiver<Cmd>>,
+}
+impl Connection {
+    pub fn connected(&self) -> bool {
+        self.port.is_some() && !self.connecting
+    }
+    pub fn send(&mut self, cmd: Cmd) -> bool {
+        match self
+            .port
+            .as_ref()
+            .ok_or_else(|| "Session disconnected".to_string())
+            .and_then(|p| p.send(cmd))
+        {
+            Ok(()) => {
+                self.error = None;
+                true
+            }
+            Err(e) => {
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+    fn choose(&mut self, generation: u64, id: String, value: String) {
+        if self.generation != generation
+            || self.switching
+            || self.snapshot.pending.contains_key(&id)
+        {
+            return;
+        }
+        if self
+            .snapshot
+            .options
+            .iter()
+            .any(|o| o.id == id && o.choices.iter().any(|c| c.value == value))
+            && self.send(Cmd::SetConfigOption {
+                option_id: id.clone(),
+                value: value.clone(),
+            })
+        {
+            self.snapshot.pending.insert(id, value);
+        }
+    }
+}
+pub(in crate::shell) struct Submission {
+    pub prompt: Prompt,
+    pub contexts: Vec<ChatContextItem>,
+    pub quotes: Vec<QuoteAnchor>,
+    draft: Option<InputContent>,
+    comment_ids: std::collections::HashSet<u64>,
+    target: Option<Target>,
+}
+impl Submission {
+    pub fn new(
+        prompt: Prompt,
+        contexts: Vec<ChatContextItem>,
+        quotes: Vec<QuoteAnchor>,
+        draft: Option<InputContent>,
+        comment_ids: std::collections::HashSet<u64>,
+    ) -> Self {
+        Self {
+            prompt,
+            contexts,
+            quotes,
+            draft,
+            comment_ids,
+            target: None,
+        }
+    }
+}
+impl Workbench {
+    pub(in crate::shell) fn choose_live(&mut self, generation: u64, id: String, value: String) {
+        if !self.assistant.chat.running() {
+            self.live.choose(generation, id, value)
+        }
+    }
+    pub(in crate::shell) fn reset_chat(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.assistant.chat.math.clear(w, cx);
+        self.live = Connection {
+            epoch: self.live.epoch + 1,
+            generation: self.live.generation + 1,
+            ..Default::default()
+        };
+    }
+    fn switch_draft(&mut self, key: (String, String), w: &mut Window, cx: &mut Cx) {
+        let mut next = self
+            .live
+            .parked
+            .remove(&key)
+            .unwrap_or_else(|| AssistantState::new(self.assistant.origin.clone(), w, cx));
+        next.open = self.assistant.open;
+        let mut last = std::mem::replace(&mut self.assistant, next);
+        last.chat.math.clear(w, cx);
+        last.slash = None;
+        last.review.selection = None;
+        if let Some(p) = &self.live.profile {
+            self.live
+                .parked
+                .insert((p.id.clone(), self.live.snapshot.id.clone()), last);
+        }
+        self.motion.reset_assistant();
+    }
+    pub(in crate::shell) fn sync_chat(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(root) = self
+            .assistant
+            .origin
+            .clone()
+            .filter(|_| self.session.project.is_some())
+        else {
+            return;
+        };
+        let profile = self.settings.current_profile();
+        if self.live.profile.as_ref() != profile && self.live.profile.is_some() {
+            let next = profile.map(|p| p.id.clone()).unwrap_or_default();
+            self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
+            self.switch_draft((next, String::new()), w, cx);
+            self.live = Connection {
+                epoch: self.live.epoch + 1,
+                generation: self.live.generation + 1,
+                parked: std::mem::take(&mut self.live.parked),
+                ..Default::default()
+            };
+        }
+        // Closing the panel preserves healthy processes. A disconnected panel
+        // retries once on explicit reopen, never on a timer or every repaint.
+        if !self.assistant.open {
+            self.live.retry_on_open =
+                self.live.profile.is_some() && !self.live.connecting && !self.live.connected();
+            return;
+        }
+        if std::mem::take(&mut self.live.retry_on_open) {
+            self.live.error = None;
+            self.live.profile = None;
+        }
+        if self.live.profile.is_some() || self.send_unavailable().is_some() {
+            return;
+        }
+        let Some(profile) = self.settings.current_profile().cloned() else {
+            return;
+        };
+        self.live.profile = Some(profile.clone());
+        self.live.connecting = true;
+        self.live.epoch += 1;
+        let epoch = self.live.epoch;
+        work(
+            w,
+            cx,
+            move || HarnessRegistry::with_builtins().open_session(&profile, root),
+            move |s, result, w, cx| {
+                if s.live.epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(port) => s.attach_transport(port, w, cx),
+                    Err(e) => s.consume(Ev::Disconnected(Some(e)), w, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+    pub(super) fn attach_transport(&mut self, mut port: LiveSession, w: &Window, cx: &mut Cx) {
+        let epoch = self.live.epoch;
+        let events = std::mem::replace(&mut port.events, std::sync::mpsc::channel().1);
+        let (tx, rx) = async_channel::bounded(128);
+        let result = std::thread::Builder::new()
+            .name("typeditor-session-events".into())
+            .spawn(move || {
+                for event in events {
+                    if tx.send_blocking(event).is_err() {
+                        return;
+                    }
+                }
+            });
+        if let Err(e) = result {
+            self.live.connecting = false;
+            self.live.error = Some(e.to_string());
+            return;
+        }
+        self.live.port = Some(port);
+        cx.spawn_in(w, async move |weak, cx| {
+            loop {
+                let first = rx.recv().await.unwrap_or(Ev::Disconnected(None));
+                if !matches!(
+                    weak.update_in(cx, |s, w, cx| {
+                        if s.live.epoch != epoch {
+                            return false;
+                        }
+                        for e in std::iter::once(first)
+                            .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(63))
+                        {
+                            s.consume(e, w, cx);
+                            if s.live.epoch != epoch {
+                                cx.notify();
+                                return false;
+                            }
+                        }
+                        cx.notify();
+                        true
+                    }),
+                    Ok(true)
+                ) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(in crate::shell) fn consume(&mut self, event: Ev, w: &mut Window, cx: &mut Cx) {
+        match event {
+            Ev::Connected {
+                session_id,
+                agent_name,
+                capabilities,
+            } => {
+                let old = &self.live.snapshot.id;
+                let profile = self
+                    .live
+                    .profile
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default();
+                let key = (profile, session_id.clone());
+                if !old.is_empty() && *old != session_id
+                    || old.is_empty() && self.live.parked.contains_key(&key)
+                {
+                    self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
+                    self.switch_draft(key, w, cx);
+                }
+                self.live.generation += 1;
+                self.live.connecting = false;
+                self.live.switching = false;
+                self.live.error = None;
+                self.live.snapshot = Snapshot {
+                    id: session_id,
+                    name: agent_name,
+                    caps: capabilities,
+                    ..Default::default()
+                };
+                self.assistant.slash = None;
+                self.assistant.chat.math.cancel_pending();
+            }
+            Ev::Disconnected(reason) => {
+                self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
+                self.live.epoch += 1;
+                self.live.generation += 1;
+                self.live.port = None;
+                self.assistant.chat.math.cancel_pending();
+                self.live.connecting = false;
+                self.live.switching = false;
+                self.live.error =
+                    Some(reason.unwrap_or_else(|| self.settings.label(L::Disconnected)));
+                self.live.history_open = false;
+                self.live.snapshot = Snapshot {
+                    id: std::mem::take(&mut self.live.snapshot.id),
+                    ..Default::default()
+                };
+                self.assistant.slash = None;
+            }
+            Ev::CommandError { option_id, message } => {
+                if let Some(id) = option_id {
+                    self.live.snapshot.pending.remove(&id);
+                }
+                self.live.error = Some(message);
+            }
+            Ev::SessionSwitchFailed(message) => {
+                self.live.switching = false;
+                self.live.error = Some(message);
+            }
+            Ev::Error(e) => {
+                self.live.snapshot.pending.clear();
+                self.live.error = Some(e.clone());
+                self.finish_turn(Some(e), w, cx);
+            }
+            _ if self.live.switching => {}
+            Ev::ConfigOptionsUpdated(options) => {
+                let snap = &mut self.live.snapshot;
+                if snap.options != options {
+                    snap.revision += 1;
+                    snap.options = options;
+                }
+                snap.pending.clear();
+                if self.assistant.chat.running() {
+                    return;
+                }
+                let choices = snap
+                    .options
+                    .iter()
+                    .filter_map(|o| {
+                        let value = self.settings.live_default(o)?;
+                        (snap.applied.insert(o.id.clone()) && o.current_value != value)
+                            .then(|| (o.id.clone(), value.to_owned()))
+                    })
+                    .collect::<Vec<_>>();
+                for (id, value) in choices {
+                    self.choose_live(self.live.generation, id, value);
+                }
+            }
+            Ev::CommandsUpdated(commands) => {
+                self.live.snapshot.commands = Some(commands);
+                self.refresh_slash(cx);
+            }
+            Ev::UsageUpdated(usage) => self.live.snapshot.usage = Some(usage),
+            Ev::SessionsListed(history) => self.live.snapshot.history = Some(history),
+            Ev::TurnStarted { .. } => self.begin_turn(w, cx),
+            Ev::TurnCancelled => self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx),
+            Ev::TurnCompleted { session_id } => {
+                if let Some(id) = session_id {
+                    self.live.snapshot.id = id;
+                }
+                let error = self
+                    .assistant
+                    .chat
+                    .cancelling()
+                    .then(|| self.settings.label(L::Stopped));
+                self.finish_turn(error, w, cx)
+            }
+            other => self.turn_event(other, w, cx),
+        }
+    }
+    fn turn_event(&mut self, event: Ev, w: &mut Window, cx: &mut Cx) {
+        let chat = &mut self.assistant.chat;
+        let turn = chat.messages.len().saturating_sub(1);
+        let (Turn::Streaming(f), Some(m)) = (&mut chat.turn, chat.messages.last_mut()) else {
+            return;
+        };
+        let prior_cards = m.requests.len();
+        if matches!(&event, Ev::TextDelta(s)|Ev::ThinkingDelta(s) if !s.is_empty())
+            || matches!(
+                &event,
+                Ev::ToolActivity { .. }
+                    | Ev::ProposedEdit { .. }
+                    | Ev::ApprovalRequested(_)
+                    | Ev::QuestionRequested(_)
+            )
+        {
+            f.pending_submission = None;
+        }
+        match event {
+            Ev::ThinkingDelta(chunk) => m.summary.tail.push_str(&chunk),
+            Ev::TextDelta(chunk) => m.text.tail.push_str(&chunk),
+            Ev::ToolActivity {
+                call_id,
+                name,
+                detail,
+                done,
+            } => m.steps.observe(call_id, name, detail, done),
+            Ev::ProposedEdit {
+                file,
+                start_utf8: start,
+                end_utf8: end,
+                old_text: old,
+                replacement,
+            } if f
+                .target
+                .as_ref()
+                .is_some_and(|t| f.root.join(&file) == t.path) =>
+            {
+                f.proposals.push(Proposal {
+                    start,
+                    end,
+                    old,
+                    replacement,
+                });
+            }
+            Ev::ProposedEdit { .. } => {
+                m.error = Some(self.settings.label(L::SkippedProposal).into())
+            }
+            Ev::ApprovalRequested(r) => {
+                cards::Request::approval(&mut m.requests, self.live.generation, r)
+            }
+            Ev::QuestionRequested(r) => {
+                cards::Request::question(&mut m.requests, self.live.generation, r, w, cx)
+            }
+            _ => {}
+        }
+        if m.requests.len() > prior_cards {
+            self.motion
+                .cards
+                .insert((turn, prior_cards), motion::Track::collapsed());
+        }
+    }
+    fn finish_turn(&mut self, error: Option<String>, w: &mut Window, cx: &mut Cx) {
+        let Some(f) = self.assistant.chat.turn.finish() else {
+            return;
+        };
+        if error.is_some()
+            && let Some(backup) = f.pending_submission
+        {
+            backup.restore(&mut self.assistant, w, cx);
+        }
+        let chat = &mut self.assistant.chat;
+        let Some(m) = chat.messages.last_mut() else {
+            return;
+        };
+        m.requests.iter_mut().for_each(cards::Request::expire);
+        let resolve = error.is_none() && !f.proposals.is_empty();
+        if let Some(error) = error {
+            m.error = Some(error.into());
+        }
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        m.completed = Some((
+            m.started.take().map(|t| t.elapsed()).unwrap_or_default(),
+            format!("{:02}:{:02}", now.hour(), now.minute()).into(),
+        ));
+        m.summary.finish();
+        m.text.finish();
+        if resolve && let Some(target) = f.target {
+            let turn = chat.messages.len() - 1;
+            self.resolve_proposals(turn, target, f.proposals, w, cx);
+        }
+    }
+    pub(in crate::shell) fn new_chat(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.assistant.open = true;
+        self.switch_session(Cmd::NewSession, cx);
+        w.focus(&self.assistant.draft.focus_handle(cx), cx);
+        cx.notify()
+    }
+    pub(in crate::shell) fn switch_session(&mut self, cmd: Cmd, cx: &mut Cx) {
+        if !self.assistant.chat.running()
+            && !self.live.switching
+            && self.live.connected()
+            && self.live.send(cmd)
+        {
+            self.live.switching = true;
+            self.live.history_open = false;
+            self.assistant.slash = None;
+        }
+        cx.notify();
+    }
+    pub(in crate::shell) fn stop_turn(&mut self, cx: &mut Cx) {
+        let Some(port) = self.live.port.as_ref() else {
+            return;
+        };
+        if !self.can_stop() {
+            return;
+        }
+        let chat = &mut self.assistant.chat;
+        let flight = chat.turn.finish();
+        if flight.is_some()
+            && let Some(m) = chat.messages.last_mut()
+        {
+            m.requests.iter_mut().for_each(cards::Request::expire);
+        }
+        chat.turn = Turn::Cancelling(flight);
+        port.cancel_turn();
+        cx.notify();
+    }
+    pub(in crate::shell) fn submit_prompt(&mut self, comments_only: bool, cx: &mut Cx) {
+        if !self.live.connected() || self.live.switching || self.assistant.chat.running() {
+            return;
+        }
+        let Some(mut send) = self.chat_request(comments_only, cx) else {
+            return;
+        };
+        send.target = self.active().map(|t| Target {
+            editor: t.view.downgrade(),
+            rev: t.view.read(cx).revision(),
+            path: t.path.clone(),
+            snapshot: t.view.read(cx).snapshot(),
+        });
+        if self.live.send(Cmd::SendPrompt {
+            prompt: send.prompt.plain.to_string(),
+            contexts: std::mem::take(&mut send.contexts),
+            quotes: send.quotes.clone(),
+        }) {
+            self.assistant.chat.turn = Turn::Awaiting(send);
+        }
+        cx.notify();
+    }
+    fn begin_turn(&mut self, w: &mut Window, cx: &mut Cx) {
+        let turn = &mut self.assistant.chat.turn;
+        let send = match std::mem::replace(turn, Turn::Idle) {
+            Turn::Awaiting(send) => send,
+            other => {
+                *turn = other;
+                return;
+            }
+        };
+        let Some(root) = self.assistant.origin.clone() else {
+            return;
+        };
+        let backup = Backup::take(&mut self.assistant, &send, w, cx);
+        let chat = &mut self.assistant.chat;
+        if let Some(previous) = chat.messages.last_mut() {
+            previous.expanded = self.assistant.trace_open;
+        }
+        self.assistant.trace_open = false;
+        chat.messages.push(Message {
+            prompt: send.prompt,
+            quotes: send.quotes,
+            started: Some(Instant::now()),
+            ..Default::default()
+        });
+        chat.turn = Turn::Streaming(Flight {
+            pending_submission: Some(backup),
+            target: send.target,
+            root,
+            proposals: Vec::new(),
+        });
+        let n = chat.messages.len();
+        let prev = chat.scroll.item_count();
+        chat.scroll.splice(prev..prev, n.saturating_sub(prev));
+        chat.scroll.set_follow_mode(FollowMode::Tail);
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+impl Workbench {
+    pub(in crate::shell) fn test_live(&mut self, w: &mut Window, cx: &mut Cx) {
+        use typeditor_ai::{ConfigCategory, ConfigChoice};
+        self.live.profile = self.settings.current_profile().cloned();
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        self.live.test_commands = Some(rx);
+        self.live.port = Some(LiveSession::new(
+            tx,
+            std::sync::mpsc::channel().1,
+            Arc::new(false.into()),
+        ));
+        self.consume(
+            Ev::Connected {
+                session_id: "session".into(),
+                agent_name: "test".into(),
+                capabilities: SessionCapabilities {
+                    supports_cancel: true,
+                    supports_resume_session: true,
+                    supports_list_sessions: true,
+                    supports_images: false,
+                },
+            },
+            w,
+            cx,
+        );
+        self.consume(
+            Ev::ConfigOptionsUpdated(
+                [
+                    ("model", ConfigCategory::Model),
+                    ("effort", ConfigCategory::ThoughtLevel),
+                    ("fast", ConfigCategory::FastMode),
+                ]
+                .into_iter()
+                .map(|(id, category)| ConfigOption {
+                    id: id.into(),
+                    name: id.into(),
+                    category,
+                    current_value: "off".into(),
+                    choices: ["off", "on"]
+                        .into_iter()
+                        .map(|v| ConfigChoice {
+                            value: v.into(),
+                            label: v.into(),
+                            description: None,
+                            group: None,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            ),
+            w,
+            cx,
+        );
+    }
+}

@@ -173,7 +173,12 @@ impl Parser {
         Some(first..last + 1)
     }
 
-    pub(super) fn mini_spans(&self, text: &Rope, lines: Range<usize>) -> Vec<SyntaxSpan> {
+    pub(super) fn mini_spans(
+        &self,
+        text: &Rope,
+        lines: Range<usize>,
+        columns: usize,
+    ) -> Vec<SyntaxSpan> {
         // Highlight contiguous batches, skipping tails of unusually long
         // logical lines. A long line must not hide the following rows' colors.
         let mut start = text.line_start_offset(lines.start);
@@ -187,9 +192,7 @@ impl Parser {
             if end - start < 65536 && line + 1 < lines.end {
                 continue;
             }
-            let limit = text
-                .line_start_offset(line)
-                .saturating_add(4 * minimap::WIDTH * 2);
+            let limit = text.line_start_offset(line).saturating_add(4 * columns * 4);
             let bytes = start..text.floor_char_boundary(end.min(limit));
             if !bytes.is_empty() {
                 let (root, base) = self.window(bytes.clone());

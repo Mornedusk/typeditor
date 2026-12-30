@@ -1,21 +1,31 @@
-//! Capability-aware menus for the compact composer footer.
-use super::harnesses::{capabilities, effort_label, icon};
+//! Controls are projections of a single, replaceable protocol snapshot.
+use super::harnesses::icon;
 use super::*;
-use crate::shell::assistant::{ComposerLayout, GAP, ICON_BUTTON, MENU_BUTTON};
 use crate::shell::menus::{Command, ContextMenu, MenuRow};
 use Label as L;
-use gpui_component::{
-    Sizable,
-    button::{Button, ButtonVariants},
-};
-use typeditor_ai::ThinkingEffort as Effort;
-use typeditor_theme::contracts::TAB_RADIUS;
+use typeditor_ai::{ConfigCategory as Cat, ConfigOption, ContextUsage};
 
 #[derive(Clone)]
 pub(in crate::shell) enum HarnessChoice {
     Profile(String),
-    Model(String, String),
-    Effort(String, Effort),
+    Option(u64, String, String),
+    Heading,
+}
+
+fn short(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    format!("{:.1}", n as f64 / 1000.)
+        .trim_end_matches(".0")
+        .to_owned()
+        + "k"
+}
+fn percent(u: ContextUsage) -> Option<f64> {
+    u.percent
+        .filter(|v| (0.0..=100.).contains(v))
+        .map(f64::from)
+        .or_else(|| (u.max_tokens > 0).then_some(100. * u.used_tokens as f64 / u.max_tokens as f64))
 }
 
 impl Workbench {
@@ -25,241 +35,232 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        self.change_settings(w, cx, move |c| match choice {
-            HarnessChoice::Profile(id) if c.profiles().iter().any(|p| p.id == id && p.enabled) => {
-                c.reset_input();
-                c.agent.active = id;
-            }
-            HarnessChoice::Model(id, model)
-                if c.agent.active == id
-                    && c.agent
-                        .current()
-                        .and_then(capabilities)
-                        .is_some_and(|c| c.supports_model_selection) =>
-            {
-                if let Some(p) = c.agent.current_mut() {
-                    p.default_model = model
+        match choice {
+            HarnessChoice::Profile(id) => self.change_settings(w, cx, move |c| {
+                if c.profiles().iter().any(|p| p.id == id && p.enabled) {
+                    c.reset_input();
+                    c.agent.active = id;
                 }
-            }
-            HarnessChoice::Effort(id, effort)
-                if c.agent.active == id
-                    && c.agent
-                        .current()
-                        .is_some_and(|p| c.agent.efforts(p).contains(&effort)) =>
-            {
-                if let Some(p) = c.agent.current_mut() {
-                    p.effort = effort
-                }
-            }
-            _ => {}
-        });
-    }
-
-    fn model_menu(&self) -> Vec<MenuRow> {
-        let a = &self.settings.agent;
-        let Some(current) = a.current() else {
-            return Vec::new();
-        };
-        let profiles = self.settings.profiles().iter().map(|p| {
-            MenuRow::new(
-                p.display_name.clone(),
-                Some(icon(p)),
-                Command::Harness(HarnessChoice::Profile(p.id.clone())),
-            )
-            .checked(p.id == a.active)
-            .enabled(p.enabled)
-        });
-        if !capabilities(current).is_some_and(|caps| caps.supports_model_selection) {
-            return profiles.collect();
+            }),
+            HarnessChoice::Option(gen_id, id, value) => self.choose_live(gen_id, id, value),
+            HarnessChoice::Heading => return,
         }
-        let models = a.models(current, self.settings.label(L::SystemDefault));
-        profiles
-            .chain(models.into_iter().enumerate().map(|(i, (model, label))| {
-                let checked = model == current.default_model;
-                MenuRow::new(
-                    label,
-                    None,
-                    Command::Harness(HarnessChoice::Model(a.active.clone(), model)),
-                )
-                .divider(i == 0)
-                .checked(checked)
-            }))
-            .collect()
+        cx.notify()
     }
-    fn effort_menu(&self) -> Vec<MenuRow> {
-        let Some(current) = self.settings.agent.current() else {
-            return Vec::new();
+    fn group_options(&self, options: &[&ConfigOption]) -> Vec<MenuRow> {
+        let mut rows = Vec::new();
+        let heading = |s: String| {
+            MenuRow::new(s, None, Command::Harness(HarnessChoice::Heading)).enabled(false)
         };
-        self.settings
-            .agent
-            .efforts(current)
-            .iter()
-            .map(|&effort| {
-                MenuRow::new(
-                    self.settings.label(effort_label(effort)),
-                    Some("brain"),
-                    Command::Harness(HarnessChoice::Effort(current.id.clone(), effort)),
-                )
-                .checked(current.effort == effort)
-            })
-            .collect()
+        for option in options {
+            if options.len() > 1 {
+                rows.push(heading(option.name.clone()));
+            }
+            let mut group = None;
+            for choice in &option.choices {
+                if group != choice.group.as_ref() {
+                    group = choice.group.as_ref();
+                    if let Some(label) = group {
+                        rows.push(heading(label.clone()));
+                    }
+                }
+                rows.push(
+                    MenuRow::new(
+                        choice.label.clone(),
+                        None,
+                        Command::Harness(HarnessChoice::Option(
+                            self.live.generation,
+                            option.id.clone(),
+                            choice.value.clone(),
+                        )),
+                    )
+                    .checked(option.current_value == choice.value)
+                    .enabled(
+                        option.choices.len() > 1
+                            && !self.live.snapshot.pending.contains_key(&option.id),
+                    ),
+                );
+            }
+        }
+        rows
     }
-
-    fn assistant_menu_button(
+    fn option_button(
         &self,
-        id: &'static str,
-        glyph: &'static str,
+        options: &[&ConfigOption],
+        model: bool,
         width: f32,
-        label: String,
-        tip: String,
-    ) -> Button {
-        let tint = self.ui().text_secondary;
-        Button::new(id)
-            .ghost()
-            .small()
-            .compact()
-            .h(px(ICON_BUTTON))
-            .max_w(px(width))
-            .justify_start()
-            .px_0()
-            .rounded(px(TAB_RADIUS))
-            .tooltip(tip.clone())
-            .accessibility_label(tip)
-            .child(
-                row()
-                    .min_w_0()
-                    .max_w(px(width))
-                    .justify_start()
-                    .child(chrome::icon(glyph, 16., tint).flex_shrink_0())
-                    .when(width > MENU_BUTTON, |d| {
-                        d.child(div().min_w_0().mx(px(4.)).truncate().child(label))
-                    })
-                    .child(chrome::icon("chevron-down", 12., tint).flex_shrink_0()),
-            )
-    }
-
-    pub(in crate::shell) fn assistant_controls(&self, layout: &ComposerLayout, cx: &mut Cx) -> Div {
-        let c = &self.settings;
-        let Some(p) = c.agent.current() else {
-            return div();
-        };
-        let caps = capabilities(p);
-        let effort_enabled = layout.effort > 0.;
-        let fast_enabled = layout.fast > 0.;
-        let picker = caps.is_some_and(|caps| caps.supports_model_selection);
-        let trigger = if picker {
-            "assistant-model"
-        } else {
-            "assistant-profile"
-        };
-        let model = if !picker {
-            p.display_name.clone()
-        } else if c.detecting() {
-            self.t(K::DiscoveringModels)
-        } else if let Some(m) = c.agent.model(p) {
-            m.display_name.clone()
-        } else if !c.agent.has_models(p) {
-            p.display_name.clone()
-        } else if p.default_model.is_empty() {
-            c.label(L::SystemDefault)
-        } else {
-            p.default_model.clone()
-        };
-        let effort = c.label(effort_label(p.effort));
-        let title = if picker {
-            format!("{} · {}", p.display_name, model)
-        } else {
-            model.clone()
-        };
-        let model_button = self.assistant_menu_button(trigger, icon(p), layout.model, model, title);
-        let tip = format!("{} · {effort}", c.label(L::Reasoning));
-        row()
-            .gap(px(GAP))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .debug_selector(move || trigger.into())
-                    .max_w(px(layout.model))
-                    .h(px(ICON_BUTTON))
-                    .child(
-                        model_button.on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
-                            s.open_menu(
-                                ContextMenu::new(e.position(), s.model_menu()).above(),
-                                w,
-                                cx,
-                            )
-                        })),
+        cx: &mut Cx,
+    ) -> Stateful<Div> {
+        let option = options.first().copied();
+        let profile = self.settings.current_profile();
+        let (selector, glyph, caption) = if model {
+            (
+                if option.is_some() {
+                    "assistant-model"
+                } else {
+                    "assistant-profile"
+                },
+                profile.map_or("assistant", icon),
+                profile
+                    .filter(|_| self.live.snapshot.name.is_empty())
+                    .map_or_else(
+                        || self.live.snapshot.name.clone(),
+                        |p| p.display_name.clone(),
                     ),
             )
-            .when(effort_enabled, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "assistant-effort".into())
-                        .max_w(px(layout.effort))
-                        .h(px(ICON_BUTTON))
-                        .child(
-                            self.assistant_menu_button(
-                                "assistant-effort",
-                                "brain",
-                                layout.effort,
-                                effort,
-                                tip,
-                            )
-                            .on_click(cx.listener(
-                                |s, e: &ClickEvent, w, cx| {
-                                    s.open_menu(
-                                        ContextMenu::new(e.position(), s.effort_menu()).above(),
-                                        w,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        ),
+        } else if options.len() > 1 {
+            (
+                "assistant-more",
+                "more-horizontal",
+                self.settings.label(L::Agent),
+            )
+        } else {
+            match option.map(|o| &o.category) {
+                Some(Cat::ThoughtLevel) => (
+                    "assistant-effort",
+                    "brain",
+                    self.settings.label(L::Reasoning),
+                ),
+                Some(Cat::FastMode) => ("assistant-fast", "bolt", self.settings.label(L::Fast)),
+                _ => ("assistant-mode", "settings", self.t(K::ExecutionMode)),
+            }
+        };
+        let label = if options.len() == 1 {
+            option
+                .map(|o| {
+                    o.choices
+                        .iter()
+                        .find(|c| c.value == o.current_value)
+                        .map_or_else(|| o.current_value.clone(), |c| c.label.clone())
+                })
+                .unwrap_or_default()
+        } else {
+            caption.clone()
+        };
+        let pending = options
+            .iter()
+            .any(|o| self.live.snapshot.pending.contains_key(&o.id));
+        let title = format!("{caption} · {label}");
+        let mut rows = self.group_options(options);
+        if model {
+            rows.extend(self.settings.profiles().iter().enumerate().map(|(i, p)| {
+                MenuRow::new(
+                    p.display_name.clone(),
+                    Some(icon(p)),
+                    Command::Harness(HarnessChoice::Profile(p.id.clone())),
                 )
+                .enabled(p.enabled)
+                .divider(i == 0 && !options.is_empty())
+                .checked(self.settings.agent.active == p.id)
+            }));
+        }
+        let locked = self.assistant.chat.running();
+        let arrow = options.iter().any(|o| o.choices.len() > 1);
+        let tint = self.ui().text_secondary;
+        row()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .h(px(24.))
+            .max_w(px(width))
+            .px(px(4.))
+            .min_w(px(width.min(24.)))
+            .rounded(px(4.))
+            .gap(px(2.))
+            .aria_label(title.clone())
+            .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
+            .child(chrome::icon(glyph, 14., tint).flex_shrink_0())
+            .when(width > 36., |d| {
+                d.child(div().min_w_0().truncate().text_size(px(12.)).child(label))
             })
-            .when(fast_enabled, |d| {
-                d.child(self.fast_button(layout.fast, p.fast_mode, cx))
+            .when(pending, |d| d.child("…"))
+            .when(arrow && !pending && width >= 36., |d| {
+                d.child(chrome::icon("chevron-down", 12., tint).flex_shrink_0())
             })
-            .when(layout.managed > 0., |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(self.ui().text_muted))
-                        .max_w(px(layout.managed))
-                        .truncate()
-                        .child(self.t(K::ManagedByHarness)),
-                )
+            .when(locked, |d| d.opacity(0.55).cursor_default())
+            .when(!locked && !rows.is_empty() && (arrow || model), |d| {
+                d.cursor_pointer()
+                    .tab_index(0)
+                    .hover({
+                        let bg = self.theme.toolbar_hover_bg();
+                        move |d| d.bg(rgb(bg))
+                    })
+                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                        s.open_menu(ContextMenu::new(e.position(), rows.clone()).above(), w, cx)
+                    }))
             })
     }
-
-    fn fast_button(&self, width: f32, fast_mode: bool, cx: &mut Cx) -> Stateful<Div> {
-        let c = &self.settings;
-        let fast_tip = c.label(L::Fast);
-        self.icon_action(
-            "assistant-fast",
-            "bolt",
-            if width > ICON_BUTTON {
-                c.label(L::Fast)
-            } else {
-                String::new()
-            },
-            fast_mode,
+    pub(in crate::shell) fn assistant_controls(&self, width: f32, cx: &mut Cx) -> Div {
+        let snap = &self.live.snapshot;
+        let available = |cat| {
+            snap.options
+                .iter()
+                .filter(move |o| o.category == cat && !o.choices.is_empty())
+        };
+        let models = available(Cat::Model).collect::<Vec<_>>();
+        let controls = [Cat::ThoughtLevel, Cat::Mode, Cat::FastMode]
+            .into_iter()
+            .flat_map(available)
+            .collect::<Vec<_>>();
+        let space = width - 36.;
+        let compact = space < 28. * controls.len() as f32;
+        let n = if compact { 1 } else { controls.len() };
+        let extra = ((space - 28. * n as f32) / (n + 1) as f32).max(0.);
+        let mut bar = row().gap(px(4.)).min_w_0().child(self.option_button(
+            &models,
+            true,
+            (36. + extra).min(168.),
             cx,
-            move |s, w, cx| {
-                s.change_settings(w, cx, |c| {
-                    if let Some(p) = c.agent.current_mut() {
-                        p.fast_mode = !p.fast_mode;
-                    }
-                });
-            },
-        )
-        .debug_selector(|| "assistant-fast".into())
-        .w(px(width))
-        .h(px(ICON_BUTTON))
-        .px(px(4.))
-        .rounded(px(TAB_RADIUS))
-        .aria_toggled((fast_mode).into())
-        .aria_label(fast_tip.clone())
-        .tooltip(move |w, cx| Tooltip::new(fast_tip.clone()).build(w, cx))
+        ));
+        if compact {
+            bar = bar.child(self.option_button(&controls, false, 24., cx));
+        } else {
+            for o in controls {
+                bar = bar.child(self.option_button(&[o], false, (24. + extra).min(94.), cx));
+            }
+        }
+        bar
+    }
+    pub(in crate::shell) fn usage_pill(&self, u: ContextUsage) -> Stateful<Div> {
+        let p = percent(u);
+        let ui = self.ui();
+        let danger = p.is_some_and(|p| p >= 95.);
+        let warn = p.is_some_and(|p| p >= 80.);
+        let color = if danger {
+            ui.diagnostic_error
+        } else {
+            ui.diagnostic_warning
+        };
+        let used = short(u.used_tokens);
+        let hint = if u.max_tokens > 0 {
+            format!(
+                "{} {used} / {} tokens",
+                self.settings.label(L::Used),
+                short(u.max_tokens)
+            )
+        } else {
+            format!("{used} tokens · {}", self.settings.label(L::NoLimit))
+        };
+        row()
+            .id("usage")
+            .debug_selector(|| "chat-usage".into())
+            .aria_label(format!("{} {hint}", self.t(K::ContextUsage)))
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .w(px(40.))
+            .h(px(20.))
+            .flex_shrink_0()
+            .justify_center()
+            .rounded(px(4.))
+            .bg(rgb(ui.bg_elevated))
+            .font_family("monospace")
+            .text_size(px(11.5))
+            .text_color(rgb(
+                if warn && self.theme.mode() == typeditor_theme::contracts::ThemeMode::Dark {
+                    color
+                } else {
+                    ui.text_secondary
+                },
+            ))
+            .when(warn, |d| d.border_b_2().border_color(rgb(color)))
+            .child(p.map_or(used, |n| format!("{}%", n.floor())))
     }
 }

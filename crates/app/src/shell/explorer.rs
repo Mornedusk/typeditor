@@ -297,7 +297,7 @@ impl Workbench {
                     .set_directory(&directory)
                     .set_title(label)
                     .save_file()?;
-                Some(if path.parent() != Some(&directory) {
+                Some(if path.parent() != Some(directory.as_path()) {
                     Err(io::ErrorKind::InvalidInput.into())
                 } else if folder {
                     fs::create_dir(&path).map(|_| path)

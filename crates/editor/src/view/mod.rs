@@ -25,6 +25,7 @@ mod ide;
 mod inlay;
 mod input;
 mod math;
+mod math_service;
 mod minimap;
 mod paint;
 mod projection;
@@ -60,6 +61,7 @@ use typst_syntax::Source;
 pub use diff::InlineDiffHunk;
 pub use format::{FormatStatus, SaveReady};
 pub use inlay::InlayHintsConfig;
+pub use math_service::{MathDialect, MathSnippetCompiler, MathSnippetKey, RenderedMathSnippet};
 pub use text::{byte_to_utf16, utf16_to_byte};
 
 /// Initial file identity and content. The file path should use the same
@@ -349,10 +351,11 @@ impl EditorView {
             cx.on_release_in(window, |this, window, cx| {
                 this.chrome.map.retire(Some(window), cx);
                 this.analysis.retire(window, cx);
-                this.ide.retire(window, cx);
+                this.ide.retire(Some(window), cx);
             }),
             cx.on_release(|this, cx| {
                 this.chrome.map.retire(None, cx);
+                this.ide.retire(None, cx);
                 let state = std::mem::take(&mut this.analysis);
                 state.cancel();
                 cx.background_spawn(async move { drop(state) }).detach();

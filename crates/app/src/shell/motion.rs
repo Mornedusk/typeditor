@@ -74,6 +74,21 @@ impl Track {
         self.started = None;
         self.motion.snap(value);
     }
+    pub(super) fn at(open: bool) -> Self {
+        let mut t = HIDDEN;
+        t.snap(f32::from(open));
+        t
+    }
+    pub(super) fn collapsed() -> Self {
+        HIDDEN
+    }
+    pub(super) fn expand(&mut self, open: bool, reduced: bool) {
+        let mut spec = TOKENS.resolve(Dialog, Enter, reduced);
+        if open {
+            spec.curve = typeditor_theme::contracts::MotionCurve::EaseOutQuart;
+        }
+        self.retarget(f32::from(open), spec);
+    }
     fn retarget(&mut self, value: f32, spec: MotionSpec) {
         let previous = self.target();
         self.motion.retarget(value, spec);
@@ -91,7 +106,7 @@ impl Track {
     }
     // A dock lives in logical pixels, so a new endpoint never rescales the
     // current painted edge. Only direct manipulation bypasses interpolation.
-    fn dock(&mut self, extent: f32, reduced: bool) {
+    pub(super) fn dock(&mut self, extent: f32, reduced: bool) {
         let phase = if extent > 0. { Enter } else { Exit };
         self.retarget(extent, TOKENS.resolve(Panel, phase, reduced));
     }
@@ -128,7 +143,42 @@ impl CopyFeedback {
     }
 }
 
+/// The last value paints during dismissal without keeping its input handlers live.
+pub(super) struct Overlay<T> {
+    pub track: Track,
+    snapshot: Option<T>,
+}
+impl<T: Clone> Overlay<T> {
+    fn new() -> Self {
+        Self {
+            track: HIDDEN,
+            snapshot: None,
+        }
+    }
+    fn sync(&mut self, data: Option<&T>, reduced: bool) {
+        target(&mut self.track, data.is_some(), Popover, reduced);
+        if data.is_some() || !self.track.mounted() {
+            self.snapshot = data.cloned();
+        }
+    }
+    pub fn visible(&self) -> Option<&T> {
+        self.snapshot.as_ref().filter(|_| self.track.mounted())
+    }
+}
+
 pub(super) struct WorkbenchMotion {
+    pub preview_dock: Track,
+    pub files: Overlay<assistant::Completion>,
+    pub slash: Overlay<assistant::SlashMenu>,
+    pub selection: Overlay<chat::Excerpt>,
+    pub comment: Overlay<chat::CommentEditor>,
+    pub history: Track,
+    pub review: Track,
+    pub review_mount: Track,
+    pub pending_comments: Arc<Vec<chat::Comment>>,
+    pub cards: HashMap<(usize, usize), Track>,
+    pub tools: HashMap<usize, Track>,
+    pub summaries: HashMap<usize, Track>,
     pub modal: Track,
     pub exiting_modal: Option<Modal>,
     pub hud: Track,
@@ -145,7 +195,7 @@ pub(super) struct WorkbenchMotion {
     pub assistant_dock: Track,
     pub drawer_dock: Track,
     pub settings_indicator: Track,
-    pub ai_chip: Track,
+    pub tokens: HashMap<SharedString, assistant::TokenPaint>,
     pub ai_copy_badge: Track,
     pub ai_focus: Track,
     pub ai_diff_review: Track,
@@ -178,6 +228,18 @@ pub(super) fn offset(kind: MotionKind, track: Track) -> f32 {
 impl WorkbenchMotion {
     pub fn new() -> Self {
         Self {
+            preview_dock: HIDDEN,
+            files: Overlay::new(),
+            slash: Overlay::new(),
+            selection: Overlay::new(),
+            comment: Overlay::new(),
+            history: HIDDEN,
+            review: HIDDEN,
+            review_mount: HIDDEN,
+            pending_comments: Arc::default(),
+            cards: HashMap::new(),
+            tools: HashMap::new(),
+            summaries: HashMap::new(),
             modal: HIDDEN,
             exiting_modal: None,
             hud: HIDDEN,
@@ -194,7 +256,7 @@ impl WorkbenchMotion {
             assistant_dock: HIDDEN,
             drawer_dock: HIDDEN,
             settings_indicator: HIDDEN,
-            ai_chip: HIDDEN,
+            tokens: HashMap::new(),
             ai_copy_badge: HIDDEN,
             ai_focus: HIDDEN,
             ai_diff_review: HIDDEN,
@@ -210,7 +272,18 @@ impl WorkbenchMotion {
     }
 
     pub fn reset_assistant(&mut self) {
-        self.ai_chip = HIDDEN;
+        self.files = Overlay::new();
+        self.slash = Overlay::new();
+        self.selection = Overlay::new();
+        self.comment = Overlay::new();
+        self.history = HIDDEN;
+        self.review = HIDDEN;
+        self.review_mount = HIDDEN;
+        self.pending_comments = Arc::default();
+        self.cards.clear();
+        self.tools.clear();
+        self.summaries.clear();
+        self.tokens.clear();
         self.ai_copy_badge = HIDDEN;
         self.ai_focus = HIDDEN;
         self.ai_diff_review = HIDDEN;
@@ -219,8 +292,16 @@ impl WorkbenchMotion {
         self.ai_ambient.stop();
     }
 
-    fn tracks(&mut self) -> [&mut Track; 16] {
+    fn tracks(&mut self) -> impl Iterator<Item = &mut Track> {
         [
+            &mut self.preview_dock,
+            &mut self.files.track,
+            &mut self.slash.track,
+            &mut self.selection.track,
+            &mut self.comment.track,
+            &mut self.history,
+            &mut self.review,
+            &mut self.review_mount,
             &mut self.modal,
             &mut self.hud,
             &mut self.menu,
@@ -232,16 +313,20 @@ impl WorkbenchMotion {
             &mut self.assistant_dock,
             &mut self.drawer_dock,
             &mut self.settings_indicator,
-            &mut self.ai_chip,
             &mut self.ai_copy_badge,
             &mut self.ai_focus,
             &mut self.ai_diff_review,
             &mut self.ai_trace,
         ]
+        .into_iter()
+        .chain(self.tokens.values_mut().map(|t| &mut t.track))
+        .chain(self.cards.values_mut())
+        .chain(self.tools.values_mut())
+        .chain(self.summaries.values_mut())
     }
 
     pub fn is_active(&mut self) -> bool {
-        self.ai_ambient.is_active() || self.tracks().iter().any(|track| track.is_active())
+        self.ai_ambient.is_active() || self.tracks().any(|track| track.is_active())
     }
 
     #[cfg(test)]
@@ -261,6 +346,10 @@ impl WorkbenchMotion {
                 track.advance(now, delta);
             }
         }
+        self.tools.retain(|_, t| t.is_active());
+        self.summaries.retain(|_, t| t.is_active());
+        self.cards.retain(|_, t| t.mounted());
+        self.tokens.retain(|_, t| t.retained());
         self.ai_ambient
             .advance(delta, TOKENS.ambient_period_ms(reduced));
         // Finish a floating-to-pinned transfer only when the whole dock fits.
@@ -322,13 +411,13 @@ impl Workbench {
         } else {
             0
         };
-        let chips = self.assistant.open && self.has_context(cx);
         use resize::Dock;
         let grid = self.layout.grid;
         if self.motion.dismissed_selection != self.selection_key(cx) {
             self.motion.dismissed_selection = None;
         }
         let anchor = self.selection_anchor(w, cx);
+        let busy = self.chat_busy();
         let m = &mut self.motion;
         target(&mut m.selection_pill, anchor.is_some(), Popover, reduced);
         if anchor.is_some() {
@@ -381,7 +470,23 @@ impl Workbench {
         } else {
             m.settings_indicator.snap(index);
         }
-        target(&mut m.ai_chip, chips, Popover, reduced);
+        let spec = TOKENS.resolve(Popover, Enter, reduced);
+        let live = self.assistant.draft.read(cx).tokens();
+        let mut ids = std::collections::HashSet::with_capacity(live.len());
+        for span in live {
+            let token = span.token();
+            ids.insert(token.id());
+            m.tokens
+                .entry(token.id().clone())
+                .or_insert_with(|| assistant::TokenPaint::new(&self.assistant, token))
+                .track
+                .retarget(1., spec);
+        }
+        for (id, state) in &mut m.tokens {
+            if !ids.contains(id) {
+                state.track.retarget(0., spec);
+            }
+        }
         target(
             &mut m.ai_copy_badge,
             self.assistant.open && self.assistant.copied,
@@ -402,18 +507,23 @@ impl Workbench {
             TOKENS.resolve(Popover, Enter, reduced),
         );
         // Height glides symmetrically on both expand and collapse.
-        m.ai_trace.retarget(
-            if self.assistant.open && self.assistant.trace_open {
-                1.
-            } else {
-                0.
-            },
-            TOKENS.resolve(Dialog, Enter, reduced),
-        );
-        if m.assistant_dock.effectively_open()
-            && (self.settings.detecting() || self.assistant.chat.running())
-            && !reduced
-        {
+        m.ai_trace
+            .expand(self.assistant.open && self.assistant.trace_open, reduced);
+        m.slash.sync(self.assistant.slash.as_ref(), reduced);
+        m.files.sync(self.assistant.completion.as_ref(), reduced);
+        m.selection
+            .sync(self.assistant.review.selection.as_ref(), reduced);
+        m.comment
+            .sync(self.assistant.review.editor.as_ref(), reduced);
+        target(&mut m.history, self.live.history_open, Popover, reduced);
+        let review = &self.assistant.review;
+        m.review_mount.expand(!review.comments.is_empty(), reduced);
+        m.review.expand(review.expanded, reduced);
+        if !review.comments.is_empty() || !m.review_mount.mounted() {
+            m.pending_comments = review.comments.clone();
+        }
+        self.assistant.chat.animate(m, reduced);
+        if m.assistant_dock.effectively_open() && busy && !reduced {
             m.ai_ambient.start()
         } else {
             m.ai_ambient.stop()

@@ -108,6 +108,12 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "M9.5 2h4.5v4.5M14 2 6.5 9.5M6.5 3.5H2.5v10h10v-4",
     ),
     ("image", "M2 3h12v10H2zM2 11l4-4 3 3 2-2 3 3M10 5.5h.5"),
+    (
+        "clock",
+        "M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 1 1 0-13M8 4v4l3 2",
+    ),
+    ("quote", "M2 9h4V5H2v4c0 2 1 3 2 3m6-3h4V5h-4v4c0 2 1 3 2 3"),
+    ("comment", "M2 2h12v9H7l-4 3v-3H2zM5 6.5h6M8 4v5"),
     ("bolt", "M9.5 1.5 2.5 9H7l-.5 5.5L13.5 7H9z"),
     (
         "brain",

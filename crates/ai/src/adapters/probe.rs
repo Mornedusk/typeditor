@@ -105,13 +105,6 @@ pub(super) enum Check {
     VersionOrHelp,
 }
 
-pub(super) fn harness_home(var: &str, fallback: &str) -> Option<PathBuf> {
-    env::var_os(var)
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| under(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, fallback))
-}
-
 pub(super) fn resolve_executable(
     adapter: &dyn HarnessAdapter,
     profile: &HarnessProfile,
@@ -124,36 +117,6 @@ pub(super) fn resolve_executable(
         .clone()
         .or_else(|| adapter.detect().map(|d| d.executable_path))?;
     path::absolute(path).ok().filter(|p| executable(p))
-}
-
-/// Catalogs use stdout only. Drain diagnostics without retaining their contents.
-/// Reject oversized or truncated structured data instead of parsing a prefix.
-pub(super) fn catalog_stdout(
-    adapter: &dyn HarnessAdapter,
-    profile: &HarnessProfile,
-    args: &[&str],
-) -> Option<String> {
-    const LIMIT: usize = 16 * 1024 * 1024;
-    let mut command = Command::new(resolve_executable(adapter, profile)?);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(cwd) = &profile.working_dir {
-        command.current_dir(cwd);
-    }
-    let (out, _) = collect(
-        &mut command,
-        Instant::now() + Duration::from_secs(8),
-        LIMIT + 1,
-        0,
-    )
-    .ok()?;
-    if out.len() > LIMIT {
-        return None;
-    }
-    String::from_utf8(out).ok()
 }
 
 pub(super) fn check(
@@ -294,20 +257,15 @@ fn execute(
 }
 
 fn run_command(command: &mut Command, deadline: Instant) -> Result<Option<String>, Failure> {
-    let (out, err) = collect(command, deadline, CAPTURE_LIMIT, CAPTURE_LIMIT)?;
+    let (out, err) = collect(command, deadline)?;
     Ok(version(&out).or_else(|| version(&err)))
 }
 
-fn collect(
-    command: &mut Command,
-    deadline: Instant,
-    out_limit: usize,
-    err_limit: usize,
-) -> Result<(Vec<u8>, Vec<u8>), Failure> {
+fn collect(command: &mut Command, deadline: Instant) -> Result<(Vec<u8>, Vec<u8>), Failure> {
     remaining(deadline)?;
     let mut process = process::spawn(command, deadline)?;
-    let mut out = Capture::new(process.child.stdout.take(), out_limit)?;
-    let mut err = Capture::new(process.child.stderr.take(), err_limit)?;
+    let mut out = Capture::new(process.child.stdout.take(), CAPTURE_LIMIT)?;
+    let mut err = Capture::new(process.child.stderr.take(), CAPTURE_LIMIT)?;
     // One bounded read per pipe per iteration. Even an endless stream on
     // stdout cannot starve stderr, the child status check or the deadline.
     let mut buf = [0; CAPTURE_LIMIT];

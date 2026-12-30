@@ -55,15 +55,14 @@ impl Element for EditorElement {
     ) {
         self.view.update(cx, |view, cx| {
             view.ide.bounds = Some(bounds);
-            view.update_rail(bounds);
             view.scale = window.scale_factor();
             if bounds.size.height <= px(0.) || bounds.size.width <= px(0.) {
                 return;
             }
             let mut projection = std::mem::take(&mut view.projection);
-            let room = view.text_room(bounds);
-            let visible = projection.layout(view, room, self.font.clone(), window);
+            let visible = projection.layout(view, bounds, self.font.clone(), window);
             view.projection = projection;
+            view.update_rail(bounds);
             view.analyze(visible, cx);
         });
     }
@@ -653,7 +652,7 @@ impl Render for EditorView {
                     this.leave_hover(cx)
                 }
             }))
-            .children(self.popup(cx))
+            .children(self.popup(window, cx))
             .when_some(notice, |d, key| {
                 d.child(
                     div()

@@ -158,6 +158,11 @@ impl Workbench {
     pub(super) fn shortcut(&mut self, event: &KeystrokeEvent, w: &mut Window, cx: &mut Cx) {
         let k = &event.keystroke;
         let key = k.key.as_str();
+        if self.overlay.modal.is_none() && self.review_key(key, k.modifiers, w, cx) {
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.menu_key(key, w, cx) {
             w.prevent_default();
             cx.stop_propagation();
@@ -209,6 +214,7 @@ impl Workbench {
             let m = k.modifiers;
             if self.assistant.open
                 && m == Modifiers::default()
+                && !self.assistant.draft.read(cx).is_composing()
                 && self.assistant.draft.focus_handle(cx).is_focused(w)
                 && self.completion_key(key, w, cx)
             {
@@ -219,13 +225,12 @@ impl Workbench {
             if key == "enter"
                 && m == Modifiers::default()
                 && self.assistant.open
+                && !self.assistant.draft.read(cx).is_composing()
                 && self.assistant.draft.focus_handle(cx).is_focused(w)
             {
                 w.prevent_default();
                 cx.stop_propagation();
-                if !self.assistant.chat.running() {
-                    self.send_or_stop(w, cx);
-                }
+                self.submit_prompt(false, cx);
                 return;
             }
             let cmd = if m.secondary(cx) && !m.alt {

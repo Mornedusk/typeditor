@@ -29,6 +29,7 @@ typeditor-ai = { path = "crates/ai" }
 
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+gpui-base = "1.2.0"
 gpui-component = "1.2.0"
 ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
 
@@ -52,6 +53,8 @@ clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
 image = { version = "0.25", default-features = false }
 lru = "0.19"
+markdown = "1.0"
+mitex = "0.2.4"
 notify = "=8.2.2"
 parking_lot = "0.12"
 png = "0.18"

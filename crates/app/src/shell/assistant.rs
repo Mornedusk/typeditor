@@ -12,66 +12,58 @@ use typeditor_ai::ChatContextItem;
 const PANEL_INSET: f32 = typeditor_theme::contracts::PANE_PADDING_X;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ICON_BUTTON: f32 = 24.;
-pub(super) const MENU_BUTTON: f32 = 36.;
 const PRIMARY: f32 = 52.;
 const CARD_PADDING: f32 = 6.;
-
-/// Reserve all five hit targets first. Captions disappear in reverse order,
-/// so neither locale nor a custom model name can displace the send action.
-pub(super) struct ComposerLayout {
-    pub model: f32,
-    pub effort: f32,
-    pub fast: f32,
-    pub managed: f32,
-    send: f32,
+pub(super) struct TokenPaint {
+    pub track: motion::Track,
+    kind: Option<ReferenceKind>,
+    label: SharedString,
+    last_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
-impl ComposerLayout {
-    const MIN_WIDTH: f32 =
-        ICON_BUTTON * 2. + MENU_BUTTON * 2. + PRIMARY + GAP * 5. + 2. * (CARD_PADDING + 1.);
-    fn new(width: f32, controls: (bool, bool)) -> Self {
-        let (efforts, fast_mode) = controls;
-        let mut spare = (width - Self::MIN_WIDTH
-            + if efforts { 0. } else { MENU_BUTTON + GAP }
-            + if fast_mode { 0. } else { ICON_BUTTON + GAP })
-        .max(0.);
-
-        let mut reserve = |amount| {
-            spare -= amount;
-            if spare >= 0. { amount } else { 0. }
-        };
-        let mut model = MENU_BUTTON + reserve(48.);
-        let send = PRIMARY + reserve(22.);
-
-        let effort = if efforts {
-            MENU_BUTTON + reserve(58.)
-        } else {
-            0.
-        };
-        let fast = if fast_mode {
-            ICON_BUTTON + reserve(76.)
-        } else {
-            0.
-        };
-        let managed = if !efforts && !fast_mode && spare >= 156. {
-            spare -= 156.;
-            152.
-        } else {
-            0.
-        };
-        if model > MENU_BUTTON {
-            model += spare.clamp(0., 88.);
-        }
+impl TokenPaint {
+    pub fn new(a: &AssistantState, t: &InlineToken) -> Self {
+        let kind = reference_id(t.id())
+            .and_then(|i| a.references.get(i))
+            .map(|r| r.kind);
         Self {
-            model,
-            effort,
-            fast,
-            managed,
-            send,
+            track: motion::Track::collapsed(),
+            kind,
+            label: t.label().clone(),
+            last_bounds: Default::default(),
         }
     }
+    // The exponential curve can become visually negligible before its
+    // deadline. Only the token track decides when its exit has finished.
+    pub(super) fn retained(&self) -> bool {
+        self.track.effectively_open() || self.track.is_active()
+    }
+    fn pill(&self, ui: UiColorTokens) -> Div {
+        if let Some(kind) = self.kind {
+            return prompt::pill(ui, kind, self.label.clone());
+        }
+        row()
+            .h(px(24.))
+            .rounded(px(6.))
+            .border_l(px(3.))
+            .border_color(rgb(ui.accent_brand))
+            .bg(rgb(ui.bg_canvas))
+            .px(px(6.))
+            .text_size(px(12.))
+            .gap_1()
+            .child(div().min_w_0().truncate().child(self.label.clone()))
+    }
+}
+mod slash;
+pub(super) use slash::SlashMenu;
+fn reference_id(id: &str) -> Option<usize> {
+    id.split_once(':')?.0.parse().ok()
 }
 
 impl AssistantState {
+    pub(super) fn token_id(&mut self, key: impl std::fmt::Display) -> String {
+        self.token_serial += 1;
+        format!("{key}:{}", self.token_serial)
+    }
     pub(super) fn new(origin: Option<PathBuf>, w: &mut Window, cx: &mut Cx) -> Self {
         let draft = cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).auto_grow(1, 8));
         let events = cx.subscribe_in(&draft, w, |s, entity, event: &InputEvent, w, cx| {
@@ -81,12 +73,13 @@ impl AssistantState {
             match event {
                 InputEvent::Change => {
                     s.assistant.completion = s.reference_completion(cx);
-                    s.assistant.refused = false;
+                    s.refresh_slash(cx);
                     s.assistant.copied = false;
                     cx.notify();
                 }
                 InputEvent::Blur => {
                     s.assistant.completion = None;
+                    s.assistant.slash = None;
                     s.assistant.copied = false;
                     cx.notify();
                 }
@@ -99,9 +92,11 @@ impl AssistantState {
         });
         Self {
             chat: Default::default(),
+            slash: None,
+            review: Default::default(),
             origin,
             open: false,
-            refused: false,
+            token_serial: 0,
             trace_open: false,
             copied: false,
             _draft_events: events,
@@ -115,6 +110,7 @@ impl AssistantState {
 
 /// File references deliberately carry no file contents. A selection is frozen
 /// once, with the same path and one-based line range used on the wire.
+#[derive(Clone)]
 pub(super) struct Completion {
     range: std::ops::Range<usize>,
     choices: Vec<PathBuf>,
@@ -142,7 +138,7 @@ impl Reference {
 impl Workbench {
     pub(super) fn rotate_assistant(&mut self, root: &Path, w: &mut Window, cx: &mut Cx) {
         if self.assistant.origin.as_deref() != Some(root) {
-            // Replace the entity too, so Undo cannot resurrect another project's text.
+            self.reset_chat(w, cx);
             let open = self.assistant.open;
             self.assistant = AssistantState::new(Some(root.to_owned()), w, cx);
             self.assistant.open = open;
@@ -173,7 +169,7 @@ impl Workbench {
                 if let Some(t) = d
                     .tokens()
                     .iter()
-                    .find(|t| t.token().id().parse::<usize>() == Ok(i))
+                    .find(|t| reference_id(t.token().id()) == Some(i))
                 {
                     let range = t.range();
                     d.set_selected_range(range, cx);
@@ -220,7 +216,7 @@ impl Workbench {
             .tokens()
             .iter()
             .filter_map(move |span| {
-                let i = span.token().id().parse::<usize>().ok()?;
+                let i = reference_id(span.token().id())?;
                 if !seen.insert(i) {
                     return None;
                 }
@@ -251,7 +247,7 @@ impl Workbench {
         };
         let label = reference_label(&reference.item.label, reference.item.line_range);
         let text = reference_label(&path.to_string_lossy(), reference.item.line_range);
-        let pins = &mut self.assistant.references;
+        let pins = &self.assistant.references;
         let id = pins
             .iter()
             .position(|r| {
@@ -260,19 +256,18 @@ impl Workbench {
                     && r.selection == reference.selection
             })
             .unwrap_or(pins.len());
-        let token = InlineToken::new(id.to_string(), text).with_label(label);
+        let token = InlineToken::new(self.assistant.token_id(id), text).with_label(label);
         let result = self.assistant.draft.update(cx, |d, cx| match range {
             Some(r) => d.replace_range_with_token(r, token, w, cx),
             None => d.replace_with_token(token, w, cx),
         });
         if result.is_ok() {
-            if id == pins.len() {
-                pins.push(reference)
+            if id == self.assistant.references.len() {
+                self.assistant.references.push(reference)
             }
             self.assistant.open = true;
             self.assistant.completion = None;
             self.assistant.copied = false;
-            self.motion.ai_chip.snap(0.);
             cx.notify();
         }
     }
@@ -348,6 +343,12 @@ impl Workbench {
         })
     }
     pub(super) fn completion_key(&mut self, key: &str, w: &mut Window, cx: &mut Cx) -> bool {
+        if self.assistant.draft.read(cx).is_composing() {
+            return false;
+        }
+        if self.assistant.slash.is_some() {
+            return self.slash_key(key, w, cx);
+        }
         let Some(list) = &mut self.assistant.completion else {
             return false;
         };
@@ -420,7 +421,7 @@ impl Workbench {
         let pins = self.live_references(cx);
         if prompt.contains('\0') || pins.clone().any(|r| r.item.content.contains('\0')) {
             drop(pins);
-            self.assistant.refused = true;
+            self.live.error = Some(self.settings.label(L::BinaryContext));
             cx.notify();
             return None;
         }
@@ -444,10 +445,15 @@ impl Workbench {
             if !text.is_empty() {
                 nodes.push(MessageNode::Text(text.to_owned()));
             }
+            if span.token().id().starts_with("quote:") {
+                nodes.push(MessageNode::Text(value.get(range.clone())?.to_owned()));
+                offset = range.end;
+                continue;
+            }
             let reference = self
                 .assistant
                 .references
-                .get(span.token().id().parse::<usize>().ok()?)?;
+                .get(reference_id(span.token().id())?)?;
             let item = &reference.item;
             nodes.push(MessageNode::Reference {
                 kind: reference.kind,
@@ -464,24 +470,40 @@ impl Workbench {
     }
     pub(super) fn chat_request(
         &mut self,
-        profile: &typeditor_ai::HarnessProfile,
+        comments_only: bool,
         cx: &mut Cx,
-    ) -> Option<(Prompt, typeditor_ai::ChatTurnRequest)> {
-        let prompt = self.freeze_prompt(cx)?;
-        if prompt.plain.trim().is_empty() {
+    ) -> Option<chat::Submission> {
+        let (prompt, contexts, mut quotes) = if comments_only {
+            (Prompt::default(), Vec::new(), Vec::new())
+        } else {
+            let prompt = self.freeze_prompt(cx)?;
+            let contexts = self.contexts(&prompt.plain, cx)?;
+            let quotes = self
+                .assistant
+                .draft
+                .read(cx)
+                .tokens()
+                .iter()
+                .filter_map(|span| {
+                    let i = span.token().id().strip_prefix("quote:")?;
+                    let i = reference_id(i)?;
+                    self.assistant.review.quotes.get(i).cloned()
+                })
+                .collect();
+            (prompt, contexts, quotes)
+        };
+        let comments = &self.assistant.review.comments;
+        if prompt.plain.trim().is_empty() && comments.is_empty() {
             return None;
         }
-        let contexts = self.contexts(&prompt.plain, cx)?;
-        let request = typeditor_ai::ChatTurnRequest {
-            prompt: prompt.plain.to_string(),
+        quotes.extend(comments.iter().map(|r| r.anchor.clone()));
+        Some(chat::Submission::new(
+            prompt,
             contexts,
-            project_root: self.assistant.origin.clone()?,
-            model: profile.default_model.clone(),
-            effort: profile.effort,
-            fast_mode: profile.fast_mode,
-            session_id: self.assistant.chat.session_id(profile),
-        };
-        Some((prompt, request))
+            quotes,
+            (!comments_only).then(|| self.assistant.draft.read(cx).content()),
+            comments.iter().map(|r| r.id).collect(),
+        ))
     }
     pub(super) fn attach_reference(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(key) = self.selection_key(cx) {
@@ -495,17 +517,39 @@ impl Workbench {
             self.pin(Reference::path(path.to_owned()), w, cx);
         }
     }
-    pub(super) fn has_context(&self, cx: &App) -> bool {
-        !self.assistant.draft.read(cx).tokens().is_empty() || self.assistant.refused
+    pub(super) fn token_exits(&self) -> Vec<AnyElement> {
+        let ui = self.ui();
+        self.motion
+            .tokens
+            .values()
+            .filter_map(|t| {
+                if t.track.effectively_open() || !t.retained() {
+                    return None;
+                }
+                let b = t.last_bounds.get()?;
+                Some(surface::interactive(
+                    t.pill(ui)
+                        .absolute()
+                        .left(b.left())
+                        .top(b.top())
+                        .w(b.size.width)
+                        .h(b.size.height)
+                        .opacity(t.track.value())
+                        .overflow_hidden()
+                        .debug_selector(|| "exiting-token".into())
+                        .child(icon("x", 12., ui.text_secondary)),
+                    false,
+                ))
+            })
+            .collect()
     }
     fn composer(&self, width: f32, cx: &mut Cx) -> Stateful<Div> {
-        let layout = ComposerLayout::new(width, self.settings.model_controls());
+        let review_height = self.review_height();
         let focus = self.motion.ai_focus.value();
         let ring = self.theme.link();
         let accent = self.ui().accent_brand;
         let ui = self.ui();
         let draft = self.assistant.draft.clone();
-        let alpha = self.motion.ai_chip.value();
         let caret = draft.clone();
         let shell = cx.weak_entity();
         let editor = gpui_component::input::Textarea::new(&self.assistant.draft)
@@ -513,22 +557,43 @@ impl Workbench {
                 let range = token.range();
                 let pos = range.start;
                 let id = token.token().id().clone();
-                let tip = token.token().text().clone();
-                let draft = draft.clone();
-                let kind = shell
-                    .upgrade()
-                    .and_then(|shell| {
+                let tip = id
+                    .strip_prefix("quote:")
+                    .and_then(reference_id)
+                    .and_then(|i| {
                         shell
+                            .upgrade()?
                             .read(cx)
                             .assistant
-                            .references
-                            .get(id.parse::<usize>().ok()?)
-                            .map(|r| r.kind)
+                            .review
+                            .quotes
+                            .get(i)
+                            .map(|q| SharedString::from(q.excerpt.clone()))
                     })
-                    .unwrap_or(ReferenceKind::File);
-
-                prompt::pill(ui, kind, token.token().label().clone())
-                    .id(("reference", pos))
+                    .unwrap_or_else(|| token.token().text().clone());
+                let draft = draft.clone();
+                let Some(view) = shell.upgrade() else {
+                    return div().id("stale-token");
+                };
+                let Some(state) = view.read(cx).motion.tokens.get(&id) else {
+                    return div().id("missing-token");
+                };
+                let alpha = state.track.value();
+                let last = state.last_bounds.clone();
+                state
+                    .pill(ui)
+                    .id(id.clone())
+                    .relative()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |b, _, w, _| {
+                                last.set(b.intersects(&w.content_mask().bounds).then_some(b))
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .debug_selector(move || format!("inline-reference-{pos}"))
                     .max_w(token.available_width().min(px(220.)))
@@ -536,6 +601,8 @@ impl Workbench {
                     .child(
                         div()
                             .id(("remove-reference", pos))
+                            .size(px(16.))
+                            .rounded(px(4.))
                             .cursor_pointer()
                             .child(icon("x", 12., ui.text_secondary))
                             .on_click(move |_, w, cx| {
@@ -559,7 +626,11 @@ impl Workbench {
             .line_height(px(21.))
             .w_full()
             .min_h(px(24.))
-            .max_h(px(152.));
+            .max_h(px(if review_height > 0. {
+                148. - review_height
+            } else {
+                152.
+            }));
         col()
             .id("composer-drop")
             .group("composer-drop")
@@ -606,13 +677,11 @@ impl Workbench {
                         .inset_0(),
                     ),
             )
-            .when_some(self.assistant.completion.as_ref(), |d, list| {
+            .when_some(self.motion.files.visible(), |d, list| {
                 d.child(
-                    deferred(
-                        typeditor_theme::tokens::popup_frame(self.theme.mode())
-                            .absolute()
-                            .left_0()
-                            .bottom_full()
+                    deferred(surface::interactive(
+                        self.composer_popup(self.motion.files.track)
+                            .rounded(px(8.))
                             .w_full()
                             .flex()
                             .flex_col()
@@ -630,11 +699,21 @@ impl Workbench {
                                 .truncate()
                                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                             })),
-                    )
+                        self.motion.files.track.effectively_open(),
+                    ))
                     .with_priority(2),
                 )
             })
-            .child(self.composer_actions(&layout, cx))
+            .when(review_height > 0., |d| {
+                d.child(surface::interactive(
+                    self.pending_review(cx),
+                    self.motion.review_mount.effectively_open(),
+                ))
+            })
+            .when_some(self.motion.slash.visible(), |d, menu| {
+                d.child(self.slash_popup(menu, cx))
+            })
+            .child(self.composer_actions(width - 14., cx))
             // Paint inside the card without changing the text's available width.
             .child(
                 canvas(
@@ -657,25 +736,43 @@ impl Workbench {
             )
     }
 
-    pub(super) fn can_send_or_stop(&self, cx: &App) -> bool {
-        if self.assistant.chat.running() {
-            return !self.assistant.chat.cancelling();
-        }
-        self.assistant
-            .draft
-            .read(cx)
-            .text()
-            .chunks()
-            .any(|chunk| !chunk.trim().is_empty())
+    pub(super) fn can_stop(&self) -> bool {
+        self.live.connected()
+            && self.live.snapshot.caps.supports_cancel
+            && self.assistant.chat.running()
+            && !self.assistant.chat.cancelling()
     }
 
-    fn composer_actions(&self, layout: &ComposerLayout, cx: &mut Cx) -> Div {
+    pub(super) fn can_send_or_stop(&self, cx: &App) -> bool {
+        if self.assistant.chat.running() {
+            return self.can_stop();
+        }
+        if !self.live.connected() || self.live.switching {
+            return false;
+        }
+        !self.assistant.review.comments.is_empty()
+            || self
+                .assistant
+                .draft
+                .read(cx)
+                .text()
+                .chunks()
+                .any(|chunk| !chunk.trim().is_empty())
+    }
+
+    fn composer_actions(&self, width: f32, cx: &mut Cx) -> Div {
+        let send_width = if width > 300. { 74. } else { PRIMARY };
+        let usage = self.live.snapshot.usage;
+        let controls =
+            width - ICON_BUTTON - send_width - 3. * GAP - if usage.is_some() { 44. } else { 0. };
         let attach = self.settings.label(L::AttachFile);
         let editing = !self.session.tabs.is_empty();
         let running = self.assistant.chat.running();
         let cancelling = self.assistant.chat.cancelling();
         let fallback = !running && self.send_unavailable().is_some();
-        let send = if cancelling {
+        let send = if running && !self.live.snapshot.caps.supports_cancel {
+            self.settings.label(L::NoCancel)
+        } else if cancelling {
             self.settings.label(L::Stopping)
         } else {
             self.t(if running { K::StopGenerating } else { K::Send })
@@ -711,14 +808,15 @@ impl Workbench {
                     .aria_label(attach.clone())
                     .tooltip(move |w, cx| Tooltip::new(attach.clone()).build(w, cx)),
             )
-            .child(self.assistant_controls(layout, cx))
+            .child(self.assistant_controls(controls, cx))
             .child(spacer())
+            .when_some(usage, |d, u| d.child(self.usage_pill(u)))
             .child(if fallback {
                 self.action("copy-fallback", self.t(K::Copy), false, cx, |s, _, cx| {
                     s.copy_with_context(cx)
                 })
                 .debug_selector(|| "copy-fallback".into())
-                .w(px(layout.send))
+                .w(px(send_width))
                 .h(px(28.))
                 .bg(rgb(self.ui().bg_editor))
                 .px_0()
@@ -726,18 +824,26 @@ impl Workbench {
                 let enabled = self.can_send_or_stop(cx);
                 self.primary_action_if(
                     "send-chat",
-                    if layout.send > PRIMARY {
+                    if send_width > PRIMARY {
                         send.clone()
                     } else {
                         String::new()
                     },
                     if running { "stop" } else { "send" },
                     cx,
-                    enabled.then_some(Self::send_or_stop),
+                    // Bind the rendered intent. A stale Stop click after
+                    // cancellation must never become a new Send.
+                    enabled.then_some(move |s: &mut Self, _: &mut Window, cx: &mut Cx| {
+                        if running {
+                            s.stop_turn(cx)
+                        } else {
+                            s.submit_prompt(false, cx)
+                        }
+                    }),
                 )
                 .debug_selector(|| "send-chat".into())
                 .h(px(28.))
-                .w(px(layout.send))
+                .w(px(send_width))
                 .px(px(4.))
                 .rounded(px(TAB_RADIUS))
                 .aria_label(send.clone())
@@ -846,19 +952,69 @@ impl Workbench {
 
     fn assistant_header(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let new_chat = self.t(K::NewChat);
+        let (status, color) = if self.live.connecting {
+            (L::Connecting, ui.accent_brand)
+        } else if self.live.connected() {
+            (L::Connected, ui.diagnostic_success)
+        } else {
+            (L::Disconnected, ui.diagnostic_error)
+        };
+        let hint = self.settings.label(status);
+        let control =
+            |id: &'static str, glyph, key, callback: fn(&mut Workbench, &mut Window, &mut Cx)| {
+                let label = self.t(key);
+                row()
+                    .id(id)
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .size(px(24.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .justify_center()
+                    .hover({
+                        let hover = self.theme.toolbar_hover_bg();
+                        move |d| d.bg(rgb(hover))
+                    })
+                    .debug_selector(move || id.into())
+                    .aria_label(label.clone())
+                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                    .child(icon(glyph, 14., ui.text_secondary))
+                    .on_click(cx.listener(move |s, _, w, cx| callback(s, w, cx)))
+            };
         row()
-            .gap(px(4.))
+            .relative()
             .h(px(METRICS.toolbar_height))
             .flex_shrink_0()
             .child(icon("assistant", 16., ui.text_primary))
             .child(
                 div()
+                    .ml(px(4.))
                     .min_w_0()
                     .truncate()
                     .child(self.settings.label(L::Assistant)),
             )
-            .child(self.assistant_status())
+            .child(
+                div()
+                    .id("assistant-harness-status")
+                    .relative()
+                    .ml(px(6.))
+                    .size(px(6.))
+                    .rounded(px(3.))
+                    .bg(rgb(color))
+                    .when(self.live.connecting, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(-3.))
+                                .top(px(-3.))
+                                .size(px(12.))
+                                .rounded(px(6.))
+                                .bg(rgb(color).opacity(0.3 * self.motion.ai_ambient.pulse())),
+                        )
+                    })
+                    .aria_label(hint.clone())
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+            )
             .child(spacer())
             .when(self.motion.ai_copy_badge.value() > 0., |d| {
                 d.child(
@@ -870,63 +1026,46 @@ impl Workbench {
                 )
             })
             .child(
-                self.icon_action(
-                    "new-chat",
-                    "plus",
-                    if width > 350. {
-                        new_chat.clone()
-                    } else {
-                        String::new()
-                    },
-                    false,
-                    cx,
-                    Self::new_chat,
-                )
-                .when(width <= 350., |d| d.size(px(24.)).px_0())
-                .when(self.assistant.chat.running(), |d| {
-                    d.opacity(0.5).cursor_default()
-                })
-                .debug_selector(|| "new-chat".into())
-                .aria_label(new_chat.clone())
-                .tooltip(move |w, cx| Tooltip::new(new_chat.clone()).build(w, cx)),
+                row()
+                    .gap(px(2.))
+                    .child(control(
+                        "chat-history",
+                        "clock",
+                        K::SessionHistory,
+                        Self::history,
+                    ))
+                    .child(control("new-chat", "plus", K::NewChat, Self::new_chat))
+                    .child(control("close-assistant", "x", K::Close, |s, w, cx| {
+                        s.menu_command(&Assistant, w, cx)
+                    })),
             )
-            .child(
-                self.icon_action("close-assistant", "x", "", false, cx, |s, w, cx| {
-                    s.menu_command(&Assistant, w, cx)
-                })
-                .size(px(24.))
-                .px_0()
-                .aria_label(self.t(K::Close)),
-            )
+            .when(self.motion.history.mounted(), |d| {
+                d.child(self.history_menu(width, cx))
+            })
     }
-
     fn assistant_thread(&self, cx: &mut Cx) -> Stateful<Div> {
         let count = self.motion.review_count;
         col()
             .id("assistant-thread")
-            .track_scroll(&self.assistant.chat.scroll)
             .debug_selector(|| "assistant-thread".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .child(
-                col()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .child(self.conversation(cx))
-                    .when(count > 0, |d| {
-                        d.child(surface::interactive(
-                            self.review_controls(count, cx)
-                                .relative()
-                                .opacity(self.motion.ai_diff_review.value())
-                                .top(px(motion::offset(
-                                    typeditor_theme::contracts::MotionKind::Popover,
-                                    self.motion.ai_diff_review,
-                                ))),
-                            self.motion.ai_diff_review.target() > 0.,
-                        ))
-                    }),
-            )
+            .overflow_hidden()
+            .child(div().flex_1().min_h_0().child(self.conversation(cx)))
+            .when(count > 0, |d| {
+                d.child(surface::interactive(
+                    col()
+                        .child(self.review_controls(count, cx))
+                        .children(self.diff_comments(cx))
+                        .relative()
+                        .opacity(self.motion.ai_diff_review.value())
+                        .top(px(motion::offset(
+                            typeditor_theme::contracts::MotionKind::Popover,
+                            self.motion.ai_diff_review,
+                        ))),
+                    self.motion.ai_diff_review.target() > 0.,
+                ))
+            })
     }
     pub(super) fn assistant_slot(&self, width: f32, slot: f32, cx: &mut Cx) -> Div {
         col()
@@ -949,7 +1088,8 @@ impl Workbench {
             .pb(px(PANEL_INSET))
             .child(
                 self.assistant_header(width, cx)
-                    .px(px(PANEL_INSET))
+                    .pl(px(typeditor_theme::tokens::PANE_TITLE_X))
+                    .pr(px(PANEL_INSET))
                     .border_b_1()
                     .border_color(rgb(self.ui().border_subtle))
                     .debug_selector(|| "assistant-header".into()),
@@ -969,10 +1109,9 @@ impl Workbench {
                         self.ui().text_muted
                     )),
             )
-            .when(
-                self.settings.detecting() || self.assistant.chat.running(),
-                |d| d.child(self.ambient_strip().mx(px(PANEL_INSET)).flex_shrink_0()),
-            )
+            .when(self.chat_busy(), |d| {
+                d.child(self.ambient_strip().mx(px(PANEL_INSET)).flex_shrink_0())
+            })
             .when_some(
                 self.send_unavailable()
                     .filter(|_| !self.assistant.chat.running()),
@@ -1006,6 +1145,19 @@ impl Workbench {
                     )
                 },
             )
+            .when_some(
+                self.live.error.as_ref().filter(|_| self.live.connected()),
+                |d, e| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "assistant-session-notice".into())
+                            .mx_2()
+                            .text_xs()
+                            .text_color(rgb(self.ui().text_secondary))
+                            .child(e.clone()),
+                    )
+                },
+            )
             .child(
                 self.composer(width - 2. * PANEL_INSET, cx)
                     .mx(px(PANEL_INSET)),
@@ -1018,25 +1170,5 @@ impl Workbench {
             .py(px(self.layout.grid.inset))
             .pr(px(self.layout.grid.gap))
             .child(super::surface::island(self.theme, panel))
-    }
-}
-
-#[cfg(test)]
-#[::core::prelude::v1::test]
-fn actions_fit_all_composer_widths() {
-    assert_eq!(ComposerLayout::MIN_WIDTH, 206.);
-    for w in 206..=1600 {
-        let a = ComposerLayout::new(w as f32, (true, true));
-        let used = a.model
-            + a.effort
-            + a.fast
-            + a.send
-            + ICON_BUTTON
-            + GAP * 5.
-            + 2. * (CARD_PADDING + 1.);
-        assert!(used <= w as f32);
-        assert!(a.fast == ICON_BUTTON || a.effort > MENU_BUTTON);
-        assert!(a.effort == MENU_BUTTON || a.send > PRIMARY);
-        assert!(a.send == PRIMARY || a.model > MENU_BUTTON);
     }
 }

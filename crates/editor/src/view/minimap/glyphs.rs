@@ -70,8 +70,7 @@ fn lookup(faces: &[usize], loaded: &mut FxHashMap<usize, FontInstance>, ch: char
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(STORE.font(index)?.instantiate(
                     Default::default(),
-                    // The three logical pixel em at 96 dpi.
-                    Abs::pt(3. * 72. / 96.),
+                    Abs::pt(f64::from(super::EM) * 72. / 96.),
                     &Default::default(),
                 ))
             }

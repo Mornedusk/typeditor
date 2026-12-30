@@ -10,12 +10,22 @@ const ROW: f64 = 146.;
 #[derive(Default)]
 pub(super) struct Strip {
     pub open: bool,
+    pub transition: motion::Transition,
     offset: f64,
     focused: Option<u32>,
     digits: String,
 }
 
 impl Strip {
+    pub fn width(&self) -> f32 {
+        let progress = self.transition.value();
+        if progress > 0.001 {
+            WIDTH as f32 * progress
+        } else {
+            0.
+        }
+    }
+
     pub fn scroll(&mut self, delta: f64, total: u32, height: f64) {
         self.offset = (self.offset + delta).clamp(0., (ROW * f64::from(total) - height).max(0.));
     }
@@ -37,7 +47,7 @@ impl Strip {
     }
 
     pub fn rows(&self, total: u32, height: f64, buffered: bool) -> Range<u32> {
-        if !self.open || height <= 0. {
+        if (!self.open && self.width() == 0.) || height <= 0. {
             return 0..0;
         }
         let margin = if buffered { height } else { 0. };
@@ -55,10 +65,11 @@ impl Strip {
 impl PreviewCanvas {
     pub fn set_thumbnails(&mut self, open: bool) {
         if self.strip.open != open {
-            self.strip = Strip {
-                open,
-                ..Default::default()
-            };
+            // Keep the scroll offset and visible images through exit/reversal.
+            self.strip.open = open;
+            if open {
+                self.strip.focused = None;
+            }
             self.nav.invalidate();
         }
     }
@@ -68,7 +79,7 @@ impl PreviewCanvas {
     }
 
     pub(super) fn paint_strip(&mut self, bucket: i16, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.strip.open {
+        if self.strip.width() == 0. || self.area.strip.is_empty() {
             return;
         }
         let bounds = self.area.strip;
@@ -144,7 +155,7 @@ impl PreviewCanvas {
                     origin + point(px(0.), px((y + 123.) as f32)),
                     px(17.),
                     TextAlign::Center,
-                    Some(bounds.size.width),
+                    Some(px(WIDTH as f32)),
                     window,
                     cx,
                 );

@@ -65,8 +65,13 @@ impl EditorView {
         self.projection.invalidate();
         cx.notify();
     }
+    /// Pending review anchors in source order, adjusted for accepted edits.
+    pub fn inline_diff_hunks(&self) -> &[InlineDiffHunk] {
+        &self.review.0
+    }
+
     pub fn inline_diff_count(&self) -> usize {
-        self.review.0.len()
+        self.inline_diff_hunks().len()
     }
     pub fn accept_diff_hunk(
         &mut self,

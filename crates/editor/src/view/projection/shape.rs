@@ -250,7 +250,8 @@ impl<'a> Shaper<'a> {
         let gutter = px(
             (41. + (digit * digits as f32).max(16.)).max(if review.is_some() { 80. } else { 52. }),
         );
-        let width = (bounds.size.width - gutter).max(px(1.));
+        let rails = view.rail_width(bounds.size.width, gutter, digit);
+        let width = (bounds.size.width - gutter - rails).max(px(1.));
         let viewport = Bounds::new(
             point(bounds.left() + gutter, bounds.top()),
             size(width, bounds.size.height),

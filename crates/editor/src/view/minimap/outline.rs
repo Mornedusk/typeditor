@@ -123,9 +123,12 @@ impl OutlineBuilder for Outline {
 pub(super) fn raster(face: &Face<'_>, id: GlyphId, cell: Cell, mark: bool) -> Box<[u8]> {
     let scale = f32::from_bits(cell.scale) * SAMPLES as f32;
     let [dx, dy] = cell.phase.map(|v| f32::from_bits(v) * SAMPLES as f32);
-    // One shared three-pixel em and baseline. Center advances, never stretch
+    // Share one em and baseline across both cell widths. Center advances, never stretch
     // the ink box: a period must stay small even next to a full-width glyph.
-    let unit = 3. * scale / f32::from(face.units_per_em());
+    let pitch = super::PITCH as f32 * scale;
+    let em = super::EM * scale;
+    let top = dy + (pitch - em) * 0.5;
+    let unit = em / f32::from(face.units_per_em());
     let center = if mark {
         face.glyph_bounding_box(id)
             .map_or(0., |b| (f32::from(b.x_min) + f32::from(b.x_max)) * 0.5)
@@ -136,12 +139,12 @@ pub(super) fn raster(face: &Face<'_>, id: GlyphId, cell: Cell, mark: bool) -> Bo
         pen: (0., 0.),
         start: (0., 0.),
         origin: (
-            dx + cell.columns as f32 * scale - center * unit,
-            dy + 2.9 * scale,
+            dx + cell.columns as f32 * super::COLUMN_WIDTH as f32 * scale * 0.5 - center * unit,
+            top + 0.8 * em,
         ),
         unit,
         crossings: vec![Vec::new(); cell.height * SAMPLES],
     };
     face.outline_glyph(id, &mut path);
-    path.coverage(cell, dy + 0.5 * scale, dy + 3.5 * scale)
+    path.coverage(cell, top, top + em)
 }

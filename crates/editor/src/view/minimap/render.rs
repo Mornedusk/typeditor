@@ -3,18 +3,31 @@ use image::{Frame, RgbaImage};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+// Recover hairline contrast after area sampling without a powf per pixel.
+pub(super) static INK: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let boosted = ((i as f32 / 255.).powf(0.58) * 1.35).min(1.);
+        (boosted * 255.).round() as u8
+    })
+});
+
 fn opacity(role: SyntaxRole) -> f32 {
     match role {
-        SyntaxRole::Text => 0.46,
+        SyntaxRole::Text => 0.78,
         SyntaxRole::Heading => 1.,
-        _ => 0.85,
+        _ => 0.92,
     }
 }
 
-pub(super) fn cells(line: &str, tab: usize, mut visit: impl FnMut(usize, usize, usize, &str)) {
+pub(super) fn cells(
+    line: &str,
+    tab: usize,
+    capacity: usize,
+    mut visit: impl FnMut(usize, usize, usize, &str),
+) {
     let mut col = 0;
     for (offset, cluster) in line.grapheme_indices(true) {
-        if col >= WIDTH / 2 {
+        if col >= capacity {
             break;
         }
         if cluster == "\t" {
@@ -22,6 +35,9 @@ pub(super) fn cells(line: &str, tab: usize, mut visit: impl FnMut(usize, usize, 
             continue;
         }
         let columns = cluster.width().min(2);
+        if col + columns > capacity {
+            break;
+        }
         if columns == 0 {
             continue;
         }
@@ -76,7 +92,7 @@ impl Canvas<'_> {
                     }
                     let i = start + 4 * x;
                     let pixel = &mut self.image.as_mut()[i..i + 4];
-                    let alpha = (f32::from(coverage) * factor).round() as u8;
+                    let alpha = (f32::from(INK[usize::from(coverage)]) * factor).round() as u8;
                     pixel.copy_from_slice(&[blue, green, red, alpha.max(pixel[3])]);
                 }
             }
@@ -94,7 +110,7 @@ pub(super) fn tile(
     let top = grid.y(key.first as f64);
     let height = grid.y((key.first + key.rows.len()) as f64) - top;
     let mut canvas = Canvas {
-        image: RgbaImage::new(grid.width() as u32, height as u32),
+        image: RgbaImage::new(grid.width(key.style.columns) as u32, height as u32),
         grid,
         top,
         glyphs,
@@ -109,7 +125,7 @@ pub(super) fn tile(
             end = end.max(key.rows[at].line + 1);
             at += 1;
         }
-        spans.extend(parser.mini_spans(text, start..end));
+        spans.extend(parser.mini_spans(text, start..end, key.style.columns));
     }
     let source = parser.source();
     let mut span = 0;
@@ -129,23 +145,28 @@ pub(super) fn tile(
         else {
             continue;
         };
-        cells(line, key.style.tab, |col, columns, byte, cluster| {
-            let byte = byte + start;
-            while span < spans.len() && spans[span].range_utf8.end <= byte {
-                span += 1;
-            }
-            let role = spans
-                .get(span)
-                .filter(|s| s.range_utf8.start <= byte)
-                .map_or(SyntaxRole::Text, |s| s.role);
-            canvas.draw(
-                key.first + i,
-                col,
-                columns,
-                cluster,
-                (projection::shape::color(key.style.colors, role), role),
-            );
-        });
+        cells(
+            line,
+            key.style.tab,
+            key.style.columns,
+            |col, columns, byte, cluster| {
+                let byte = byte + start;
+                while span < spans.len() && spans[span].range_utf8.end <= byte {
+                    span += 1;
+                }
+                let role = spans
+                    .get(span)
+                    .filter(|s| s.range_utf8.start <= byte)
+                    .map_or(SyntaxRole::Text, |s| s.role);
+                canvas.draw(
+                    key.first + i,
+                    col,
+                    columns,
+                    cluster,
+                    (projection::shape::color(key.style.colors, role), role),
+                );
+            },
+        );
     }
     Arc::new(RenderImage::new([Frame::new(canvas.image)]))
 }

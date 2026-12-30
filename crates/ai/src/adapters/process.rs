@@ -20,9 +20,15 @@ pub(super) struct Process {
     group: Option<platform::Group>,
 }
 
+impl Process {
+    pub(super) fn terminate_descendants(&mut self) {
+        drop(self.group.take());
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
-        drop(self.group.take());
+        self.terminate_descendants();
         // Also covers a suspended Windows process whose job assignment failed.
         let _ = self.child.kill();
         let _ = self.child.wait();

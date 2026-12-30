@@ -461,6 +461,16 @@ impl Workbench {
     }
     fn drawer_header(&self, cx: &mut Cx) -> Div {
         let d = &self.session.drawer;
+        // Round the nested track inset once. The label consumes the remaining
+        // distance to the optical rail, including the permanent pill border.
+        let scale = self.layout.scale_factor;
+        let snapped = |v: f32| (v * scale).round() / scale;
+        let inset = snapped(SEGMENT_TRACK_PADDING);
+        let edge = snapped(1.);
+        let label_pad = snapped(typeditor_theme::tokens::PANE_TITLE_X)
+            - snapped(typeditor_theme::contracts::PANE_PADDING_X)
+            - inset
+            - edge;
         let mut head = row()
             .h(px(METRICS.toolbar_height))
             .flex_shrink_0()
@@ -469,7 +479,7 @@ impl Workbench {
             .px(px(typeditor_theme::contracts::PANE_PADDING_X))
             .gap_1()
             .child(
-                self.track().h(px(28.)).gap(px(2.)).children(
+                self.track().pl(px(inset)).h(px(28.)).gap(px(2.)).children(
                     [K::DrawerProblems, K::DrawerBuildLog]
                         .into_iter()
                         .map(|key| {
@@ -483,10 +493,22 @@ impl Workbench {
                                 })
                                 .h(px(24.))
                                 .rounded(px(typeditor_theme::contracts::TAB_RADIUS))
-                                .px(px(10.))
+                                .border(px(edge))
+                                .pl(px(if key == K::DrawerProblems {
+                                    label_pad
+                                } else {
+                                    10. - edge
+                                }))
+                                .pr(px(10.))
                                 .py_0()
                                 .aria_label(self.t(key))
-                                .child(self.t(key))
+                                .child(
+                                    div()
+                                        .when(key == K::DrawerProblems, |d| {
+                                            d.debug_selector(|| "drawer-first-label".into())
+                                        })
+                                        .child(self.t(key)),
+                                )
                                 .on_click(cx.listener(move |s, _, w, cx| s.command(key, w, cx)))
                         }),
                 ),

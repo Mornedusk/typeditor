@@ -1,0 +1,511 @@
+//! Parse visible Markdown turns independently. Compile only clipped-in formulas
+//! after paint and retire the least recently used vector images on eviction.
+use super::*;
+use gpui_component::text::{InlineElement, InlineRenderContext};
+use lru::LruCache;
+use std::{collections::HashSet, num::NonZeroUsize};
+use std::{ops::Range, sync::Mutex};
+use typeditor_editor::view::{
+    MathDialect, MathSnippetCompiler, MathSnippetKey, RenderedMathSnippet,
+};
+const LIMIT: usize = 192;
+pub(in crate::shell) struct MathCache {
+    compiler: Arc<Mutex<MathSnippetCompiler>>,
+    rendered: LruCache<Arc<MathSnippetKey>, RenderedMathSnippet>,
+    plans: HashMap<usize, Plan>,
+    scanning: HashSet<usize>,
+    visible: HashSet<Arc<MathSnippetKey>>,
+    compiling: bool,
+    last_scroll: ListOffset,
+    // Suppress retries only for one uninterrupted appearance on screen.
+    unsupported: HashSet<Arc<MathSnippetKey>>,
+}
+impl Default for MathCache {
+    fn default() -> Self {
+        Self {
+            last_scroll: Default::default(),
+            compiler: Default::default(),
+            rendered: LruCache::new(NonZeroUsize::new(LIMIT).expect("non-zero cache capacity")),
+            plans: Default::default(),
+            scanning: Default::default(),
+            visible: Default::default(),
+            compiling: false,
+            unsupported: Default::default(),
+        }
+    }
+}
+struct Plan {
+    source: SharedString,
+    markup: SharedString,
+    formulas: Arc<Vec<(Arc<MathSnippetKey>, String)>>,
+    style: (u32, u32),
+}
+fn code_ranges(node: &Node, out: &mut Vec<Range<usize>>) {
+    if matches!(
+        node,
+        Node::Code(_) | Node::InlineCode(_) | Node::Link(_) | Node::Image(_)
+    ) {
+        if let Some(pos) = node.position() {
+            out.push(pos.start.offset..pos.end.offset)
+        }
+    } else if let Some(children) = node.children() {
+        for child in children {
+            code_ranges(child, out)
+        }
+    }
+}
+fn scan(source: SharedString, style: (u32, u32)) -> Plan {
+    use std::fmt::Write;
+    let mut ranges = Vec::new();
+    if let Ok(tree) = markdown::to_mdast(&source, &markdown::ParseOptions::default()) {
+        code_ranges(&tree, &mut ranges)
+    }
+    let mut spans = ranges.into_iter().peekable();
+    let mut formulas = vec![];
+    let mut markup = String::new();
+    let mut i = 0;
+    let mut start = 0;
+    while i < source.len() {
+        if let Some(range) = spans.peek()
+            && range.start <= i
+        {
+            i = i.max(range.end);
+            spans.next();
+            continue;
+        }
+        let rest = &source[i..spans.peek().map_or(source.len(), |r| r.start)];
+        let Some((open, close)) = [("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")]
+            .into_iter()
+            .find(|(open, _)| rest.starts_with(open))
+        else {
+            i += if rest.starts_with('\\') {
+                rest.chars().take(2).map(char::len_utf8).sum()
+            } else {
+                rest.chars().next().map_or(1, char::len_utf8)
+            };
+            continue;
+        };
+        let body = &rest[open.len()..];
+        let Some((end, _)) = body.match_indices(close).find(|(j, _)| {
+            body.as_bytes()[..*j]
+                .iter()
+                .rev()
+                .take_while(|b| **b == b'\\')
+                .count()
+                % 2
+                == 0
+        }) else {
+            i += open.len();
+            continue;
+        };
+        let expr = body[..end].trim();
+        let display = matches!(open, "$$" | r"\[");
+        if expr.is_empty() || (!display && expr.contains('\n')) {
+            i += open.len();
+            continue;
+        }
+        let dialect = if open.starts_with('$')
+            && (expr.starts_with("typst:")
+                || ["frac(", "sqrt(", "mat(", "vec(", "root(", "cases("]
+                    .iter()
+                    .any(|s| expr.contains(s)))
+        {
+            MathDialect::Typst
+        } else {
+            MathDialect::Latex
+        };
+        let key = MathSnippetKey {
+            dialect,
+            source: expr
+                .strip_prefix("typst:")
+                .unwrap_or(expr)
+                .trim()
+                .to_owned(),
+            display,
+            font_size_q: 13 * 64,
+            fg_rgb: style.0,
+            scale_bits: style.1,
+        };
+        markup.push_str(&source[start..i]);
+        let pad = if display { "\n\n" } else { "" };
+        let _ = write!(markup, "{pad}[@](snippet:{}){pad}", formulas.len());
+        start = i + open.len() + end + close.len();
+        formulas.push((Arc::new(key), source[i..start].to_string()));
+        i = start;
+    }
+    markup.push_str(&source[start..]);
+    Plan {
+        source,
+        markup: markup.into(),
+        style,
+        formulas: Arc::new(formulas),
+    }
+}
+impl MathCache {
+    pub(super) fn clear(&mut self, w: &mut Window, cx: &mut App) {
+        self.retire(Some(w), cx)
+    }
+    pub(in crate::shell) fn retire(&mut self, mut w: Option<&mut Window>, cx: &mut App) {
+        while let Some((_, snippet)) = self.rendered.pop_lru() {
+            snippet.retire(w.as_deref_mut(), cx)
+        }
+        self.plans.clear();
+        self.cancel_pending();
+    }
+    pub(super) fn cancel_pending(&mut self) {
+        self.scanning.clear();
+        self.visible.clear();
+        self.unsupported.clear();
+        self.compiling = false;
+    }
+    pub(super) fn extensions(
+        &self,
+        i: usize,
+        source: SharedString,
+        weak: WeakEntity<Workbench>,
+        ext: MarkdownExtensions,
+    ) -> (SharedString, MarkdownExtensions) {
+        let Some(plan) = self.plans.get(&i) else {
+            return (source, ext);
+        };
+        if plan.formulas.is_empty() || source.len() < plan.source.len() {
+            return (source, ext);
+        }
+        let markup = if source.len() == plan.source.len() {
+            plan.markup.clone()
+        } else {
+            format!("{}{}", plan.markup, &source[plan.source.len()..]).into()
+        };
+        let plugin = |block| MathRun {
+            block,
+            weak: weak.clone(),
+            formulas: plan.formulas.clone(),
+        };
+        (markup, ext.plugin(plugin(false)).plugin(plugin(true)))
+    }
+}
+impl Workbench {
+    // The variable-height list asks only for visible turns plus its overdraw.
+    // Coalesce delta bursts independently per turn, never walk the transcript.
+    pub(super) fn prepare_math(&mut self, i: usize, w: &Window, cx: &mut Cx) {
+        let style = (self.ui().text_primary, w.scale_factor().to_bits());
+        let chat = &mut self.assistant.chat;
+        let Some(m) = chat.messages.get(i) else {
+            return;
+        };
+        let c = &mut chat.math;
+        if m.text.is_empty()
+            || c.plans.get(&i).is_some_and(|p| {
+                p.style == style && p.source.len() == m.text.tail.len() + m.text.frozen.len()
+            })
+            || !c.scanning.insert(i)
+        {
+            return;
+        }
+        let source = m.text.display();
+        let generation = self.live.generation;
+        work(
+            w,
+            cx,
+            move || scan(source, style),
+            move |s, plan, _, cx| {
+                if s.live.generation == generation {
+                    let c = &mut s.assistant.chat.math;
+                    c.scanning.remove(&i);
+                    c.plans.insert(i, plan);
+                    cx.notify();
+                }
+            },
+        );
+    }
+    // Batch only painted, clipped-in formulas. An evicted key is demanded again
+    // on scroll-back; malformed input cannot spin a perpetual redraw loop.
+    fn compile_visible(&mut self, w: &Window, cx: &mut Cx) {
+        let offset = self.assistant.chat.scroll.logical_scroll_top();
+        let c = &mut self.assistant.chat.math;
+        if offset != c.last_scroll {
+            c.unsupported.clear();
+            c.last_scroll = offset;
+        }
+        let visible = std::mem::take(&mut c.visible);
+        c.unsupported.retain(|key| visible.contains(key));
+        if c.compiling {
+            return;
+        }
+        let missing: Vec<_> = visible
+            .into_iter()
+            .filter(|key| !c.rendered.promote(key) && !c.unsupported.contains(key))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let generation = self.live.generation;
+        c.compiling = true;
+        let compiler = c.compiler.clone();
+        work(
+            w,
+            cx,
+            move || {
+                let mut compiler = compiler.lock().unwrap_or_else(|e| e.into_inner());
+                missing
+                    .into_iter()
+                    .map(|key| {
+                        let result = compiler.compile_snippet(&key);
+                        (key, result)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |s, batch, w, cx| {
+                if generation != s.live.generation {
+                    for snippet in batch.into_iter().filter_map(|(_, v)| v) {
+                        snippet.retire(Some(w), cx)
+                    }
+                    return;
+                }
+                let c = &mut s.assistant.chat.math;
+                c.compiling = false;
+                for (key, result) in batch {
+                    if let Some(v) = result {
+                        if let Some((_, evicted)) = c.rendered.push(key, v) {
+                            evicted.retire(Some(w), cx)
+                        }
+                    } else {
+                        c.unsupported.insert(key);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+}
+struct MathRun {
+    block: bool,
+    weak: WeakEntity<Workbench>,
+    formulas: Arc<Vec<(Arc<MathSnippetKey>, String)>>,
+}
+impl MarkdownPlugin for MathRun {
+    fn is_block(&self) -> bool {
+        self.block
+    }
+    fn name(&self) -> &str {
+        if self.block {
+            "display-math"
+        } else {
+            "inline-math"
+        }
+    }
+    fn parse(&self, node: &Node, _: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let link = match node {
+            Node::Paragraph(p) if self.block && p.children.len() == 1 => p.children.first()?,
+            _ if !self.block => node,
+            _ => return None,
+        };
+        let Node::Link(link) = link else { return None };
+        let i = link.url.strip_prefix("snippet:")?.parse::<usize>().ok()?;
+        let (key, raw) = self.formulas.get(i)?;
+        (key.display == self.block).then(|| {
+            MarkdownNode::new(self.name().to_owned(), i)
+                .text(raw.clone())
+                .markdown(raw.clone())
+        })
+    }
+    fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(shell) = self.weak.upgrade() else {
+            return div().into_any_element();
+        };
+        let s = shell.read(cx);
+        let cache = &s.assistant.chat.math;
+        let i = node.data::<usize>().copied().unwrap_or_default();
+        let body = if let Some(snippet) = self
+            .formulas
+            .get(i)
+            .and_then(|(key, _)| cache.rendered.peek(key))
+        {
+            div()
+                .debug_selector(move || format!("vector-formula-{i}"))
+                .child(snippet)
+        } else {
+            div()
+                .font_family("monospace")
+                .child(node.as_text().to_owned())
+        };
+        let formulas = self.formulas.clone();
+        let generation = s.live.generation;
+        let weak = self.weak.clone();
+        let body = body.relative().child(
+            canvas(
+                |_, _, _| (),
+                move |b, _, w, cx| {
+                    if !b.intersects(&w.content_mask().bounds) {
+                        return;
+                    }
+                    let Some((key, _)) = formulas.get(i) else {
+                        return;
+                    };
+                    let first = weak
+                        .update(cx, |s, _| {
+                            let c = &mut s.assistant.chat.math;
+                            if s.live.generation != generation || c.visible.len() >= LIMIT {
+                                return false;
+                            }
+                            let first = c.visible.is_empty();
+                            c.visible.insert(key.clone());
+                            first
+                        })
+                        .unwrap_or(false);
+                    if first {
+                        let weak = weak.clone();
+                        w.defer(cx, move |w, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                if s.live.generation == generation {
+                                    s.compile_visible(w, cx)
+                                }
+                            });
+                        });
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+        if !self.block {
+            return body.into_any_element();
+        }
+        row()
+            .w_full()
+            .group("math")
+            .my(px(8.))
+            .p(px(6.))
+            .relative()
+            .child(
+                row()
+                    .id(("math-scroll", i))
+                    .overflow_x_scroll()
+                    .flex_1()
+                    .child(row().min_w_full().justify_center().child(body)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .invisible()
+                    .group_hover("math", |d| d.visible())
+                    .child(CopyText {
+                        label: s.settings.label(L::CopySource),
+                        ..s.chat_copy(format!("copy-math-{i}"), node.as_text().to_owned().into())
+                    }),
+            )
+            .into_any_element()
+    }
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        _: &InlineRenderContext,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        let (key, _) = self.formulas.get(*node.data::<usize>()?)?;
+        let baseline = self
+            .weak
+            .upgrade()?
+            .read(cx)
+            .assistant
+            .chat
+            .math
+            .rendered
+            .peek(key)
+            .map(RenderedMathSnippet::baseline);
+        let el = InlineElement::new(self.render(node, w, cx));
+        Some(if let Some(b) = baseline {
+            el.with_baseline(px(b))
+        } else {
+            el
+        })
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+impl MathCache {
+    pub(super) fn assert_rendered(&self) {
+        assert_eq!(self.rendered.len(), 3);
+        assert!(self.unsupported.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn visible_math_rehydrates_when_scrolling_across_capacity_dpi_and_theme() {
+    use super::super::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Math");
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = 520.;
+            for i in 0..30 {
+                let source = (i * 10..i * 10 + 10)
+                    .map(|j| format!("$x + {j}$"))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                s.assistant.chat.messages.push(Message {
+                    text: Block {
+                        frozen: source.into(),
+                        ..Default::default()
+                    },
+                    completed: Some((Duration::ZERO, "10:00".into())),
+                    ..Default::default()
+                });
+            }
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    for i in (0..30).chain([0, 29, 0]) {
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant.chat.scroll.scroll_to(ListOffset {
+                    item_ix: i,
+                    offset_in_item: px(0.),
+                });
+                cx.notify()
+            })
+        });
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let c = &shell.read(cx).assistant.chat.math;
+            assert!(c.rendered.len() <= LIMIT);
+            assert_eq!(c.plans[&i].formulas.len(), 10);
+            for (k, _) in c.plans[&i].formulas.iter() {
+                assert!(c.rendered.contains(k), "scroll to {i}, missing {k:?}");
+            }
+        });
+    }
+    for (scale, mode) in [
+        (1.25, ThemeMode::Dark),
+        (1.25, ThemeMode::Light),
+        (2., ThemeMode::Light),
+    ] {
+        v.simulate_scale_factor_change(scale);
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.theme = Theme::new(mode);
+                cx.notify()
+            })
+        });
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let c = &s.assistant.chat.math;
+            assert_eq!(c.plans[&0].style, (s.ui().text_primary, scale.to_bits()));
+            assert!(
+                c.plans[&0]
+                    .formulas
+                    .iter()
+                    .all(|(k, _)| c.rendered.contains(k))
+            );
+            assert!(c.rendered.len() <= LIMIT);
+        });
+    }
+    app.quit();
+}

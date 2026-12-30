@@ -24,15 +24,36 @@ macro_rules! settings_text {
     };
 }
 settings_text! {
+Connected=>("已连接","Connected"),
+Connecting=>("正在连接…","Connecting…"),
+Disconnected=>("连接断开","Disconnected"),
+CopySource=>("复制源码","Copy source"),
+Unverified=>("未验证","Unverified"),
+OptionDefault=>("下次会话默认值","Default for next session"),
+CurrentValue=>("当前","Current"),
+FetchingCommands=>("正在获取命令…","Fetching commands…"),
+NoCommands=>("当前助手未提供命令或技能","No commands or skills available"),
+Skill=>("技能","Skill"),
+CommandKind=>("命令","Command"),
+HistoryUnavailable=>("此助手不支持历史会话","History unavailable"),
+NoLimit=>("上限未提供","Limit unknown"),
+Used=>("已用","Used"),
+Expired=>("已失效","Expired"),
+Allowed=>("已允许","Allowed"),
+Denied=>("已拒绝","Denied"),
+Answered=>("已回答","Answered"),
+PendingReview=>("条待发送评论","pending comments"),
+NoCancel=>("不可取消","Cannot cancel"),
+
     Obsidian=>("深色 · 黑曜石","Dark · Obsidian"),
     Agent=>("AI / 智能体","AI / Agent"),
     HarnessDetecting=>("正在检测","Detecting"),
     AgentBackend=>("默认 Agent 后端","Default Agent Backend"),
     Reasoning=>("思考等级","Reasoning Effort"),
-    EffortLow=>("低","Low"),
-    EffortMedium=>("中","Medium"),
-    EffortHigh=>("高","High"),
-    EffortXHigh=>("极高","XHigh"),
+
+
+
+
     Fast=>("快速模式","Fast Mode"),
     AutoSelection=>("自动附带选区","Include Selection"),
     SpreadHint=>("并排显示连续两页。","View adjacent pages side by side."),
@@ -62,8 +83,8 @@ TypeHint=>("在声明旁显示推断类型。","Show inferred declaration types.
     ArgsHint=>("每行填写一个启动参数。","Enter one launch argument per row."),
     ModelHint=>("留空使用助手的默认模型。","Leave empty to use the harness default model."),
     ProtocolHint=>("编辑器与助手之间使用的通信协议。","Transport used between the editor and the harness."),
-    EffortHint=>("适用于支持推理等级的模型。","For models with adjustable reasoning."),
-    FastHint=>("优先使用后端的低延迟选项。","Prefer low latency when supported."),
+
+
     AutoHint=>("将当前选中的文字作为上下文。","Use selected text as context."),
     PathHint=>("留空使用后端默认路径。","Leave empty to use the default path."),
     LanguageHint=>("可导入自定义 JSON 语言包。","Import a custom JSON translation."),

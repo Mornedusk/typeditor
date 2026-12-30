@@ -1,0 +1,781 @@
+use super::{
+    super::tests::{WORKFLOW, project_window},
+    *,
+};
+use typeditor_ai::{SessionCommand as Cmd, SessionEvent as Ev, *};
+#[::core::prelude::v1::test]
+fn wave7_live_slash_options_usage_and_session_fence() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = 480.;
+            s.consume(
+                Ev::UsageUpdated(ContextUsage {
+                    used_tokens: 950,
+                    max_tokens: 1000,
+                    percent: None,
+                }),
+                w,
+                cx,
+            );
+            s.consume(
+                Ev::CommandsUpdated(
+                    vec!["old", "diagram", "diff"]
+                        .into_iter()
+                        .map(|name| SlashCommand {
+                            name: name.into(),
+                            description: "helper".into(),
+                            argument_hint: None,
+                            kind: CommandKind::Skill,
+                        })
+                        .collect(),
+                ),
+                w,
+                cx,
+            );
+            w.focus(&s.assistant.draft.focus_handle(cx), cx);
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("https://host/d", w, cx));
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("chat-usage").is_some());
+    assert!(v.debug_bounds("assistant-model").is_some());
+    assert!(v.debug_bounds("slash-menu").is_none());
+    v.simulate_keystrokes("space / d i");
+    v.run_until_parked();
+    assert!(v.debug_bounds("slash-row-1").is_some());
+    assert!(v.debug_bounds("slash-row-2").is_none());
+    v.simulate_keystrokes("down tab");
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(s.assistant.draft.read(cx).value(), "https://host/d /diff ");
+            let g = s.live.generation;
+            s.choose_live(g, "model".into(), "on".into());
+            let command = s.live.test_commands.as_ref().unwrap().try_recv().unwrap();
+            assert!(matches!(command,Cmd::SetConfigOption{value,..} if value=="on"));
+            s.switch_session(Cmd::NewSession, cx);
+            s.consume(
+                Ev::Connected {
+                    session_id: "two".into(),
+                    agent_name: "agent".into(),
+                    capabilities: Default::default(),
+                },
+                w,
+                cx,
+            );
+            assert!(
+                s.live.snapshot.usage.is_none()
+                    && s.live.snapshot.options.is_empty()
+                    && s.live.snapshot.commands.is_none()
+            );
+            assert!(g < s.live.generation);
+        });
+    });
+    app.quit();
+}
+#[::core::prelude::v1::test]
+fn wave7_interactive_requests_review_and_vector_math() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.assistant_width = 520.;
+            s.assistant.open = true;
+            s.settings.reduce = true;
+            s.assistant.draft.update(cx, |d, cx| d.insert("Hi", w, cx));
+            s.submit_prompt(false, cx);
+            let command = s.live.test_commands.as_ref().unwrap().try_recv().unwrap();
+            assert!(matches!(command,Cmd::SendPrompt{prompt,..}if prompt=="Hi"));
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.consume(
+                Ev::ApprovalRequested(ApprovalRequest {
+                    request_id: "1".into(),
+                    title: "Test".into(),
+                    kind: ApprovalKind::Permission,
+                    detail: "read".into(),
+                    options: vec![ApprovalOption {
+                        id: "ok".into(),
+                        label: "Allow".into(),
+                        allow: true,
+                    }],
+                }),
+                w,
+                cx,
+            );
+            s.consume(
+                Ev::QuestionRequested(QuestionRequest {
+                    request_id: "2".into(),
+                    prompt: "Choose".into(),
+                    options: vec![QuestionOption {
+                        label: "choice".into(),
+                        value: "foo".into(),
+                        description: None,
+                    }],
+                    multi_select: true,
+                    allow_custom: true,
+                }),
+                w,
+                cx,
+            );
+            cx.notify()
+        });
+    });
+    let click = |v: &mut VisualTestContext, id: &'static str| {
+        v.run_until_parked();
+        let b = v.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+        v.simulate_click(b.center(), Default::default());
+        v.run_until_parked();
+    };
+    for id in ["request-0-0-0", "request-0-1-0", "request-0-1-submit"] {
+        click(&mut v, id)
+    }
+    for id in ["request-0-0-settled", "request-0-1-settled"] {
+        assert!(v.debug_bounds(id).is_some(), "{id}")
+    }
+    let body =
+        "Answer\n\n$\\frac{1}{2}$ and \\(x^2\\) and $$frac(1, 2)$$\n\n`$code$`\n\n```typ\n$x$\n```";
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let rx = s.live.test_commands.as_ref().unwrap();
+            let command = rx.try_recv().unwrap();
+            assert!(matches!(command,Cmd::RespondApproval{option_id,..} if option_id=="ok"));
+            let command = rx.try_recv().unwrap();
+            assert!(matches!(command,Cmd::RespondQuestion{answers,..} if answers==["foo"]));
+            s.consume(Ev::TextDelta(body.into()), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    v.update(|_, cx| shell.read(cx).assistant.chat.math.assert_rendered());
+    for id in ["vector-formula-0", "vector-formula-1", "vector-formula-2"] {
+        assert!(v.debug_bounds(id).is_some(), "{id}")
+    }
+    click(&mut v, "quote-0");
+    click(&mut v, "comment-0");
+    assert!(v.debug_bounds("comment-entry").is_some());
+    v.simulate_keystrokes("a b enter");
+    v.run_until_parked();
+    assert!(v.debug_bounds("pending-review").is_some());
+    click(&mut v, "send-chat");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let Cmd::SendPrompt { quotes, .. } =
+                s.live.test_commands.as_ref().unwrap().try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(quotes.len(), 2);
+            assert_eq!(quotes[0].excerpt, "Answer");
+            assert_eq!(quotes[1].comment.as_deref(), Some("ab"));
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("sent-quote-1-1").is_some());
+    assert!(v.debug_bounds("pending-review").is_none());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn wave7_selection_popover_freezes_only_the_highlighted_excerpt() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.reduce = true;
+            s.assistant.open = true;
+            s.assistant.chat.messages.push(Message {
+                text: Block {
+                    frozen: "Alpha beta gamma delta".into(),
+                    ..Default::default()
+                },
+                completed: Some((Duration::from_secs(3), "10:00".into())),
+                ..Default::default()
+            });
+            cx.notify()
+        })
+    });
+    v.run_until_parked();
+    let box_ = v.debug_bounds("assistant-prose-0").unwrap();
+    let a = point(box_.left() + px(1.), box_.top() + px(9.));
+    let b = point(a.x + px(43.), a.y);
+    v.simulate_mouse_down(a, MouseButton::Left, Default::default());
+    v.simulate_mouse_move(b, MouseButton::Left, Default::default());
+    v.simulate_mouse_up(b, MouseButton::Left, Default::default());
+    v.run_until_parked();
+    let selected = v.update(|_, cx| {
+        shell
+            .read(cx)
+            .assistant
+            .review
+            .selection
+            .as_ref()
+            .unwrap()
+            .anchor
+            .excerpt
+            .clone()
+    });
+    assert!(!selected.is_empty() && !selected.contains("delta"));
+    let bar = v.debug_bounds("quote-selection").unwrap();
+    let button = v.debug_bounds("selection-quote").unwrap();
+    assert!(bar.contains(&button.center()));
+    v.simulate_click(button.center(), Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let request = s.chat_request(false, cx).unwrap();
+            assert_eq!(request.quotes[0].excerpt, selected);
+        })
+    });
+    app.quit()
+}
+
+#[::core::prelude::v1::test]
+fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Test");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.consume(
+                Ev::Connected {
+                    session_id: String::new(),
+                    agent_name: "script".into(),
+                    capabilities: SessionCapabilities {
+                        supports_cancel: true,
+                        ..Default::default()
+                    },
+                },
+                w,
+                cx,
+            );
+            assert!(s.live.connected());
+            s.assistant.draft.update(cx, |d, cx| d.insert("One", w, cx));
+            s.submit_prompt(false, cx);
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.consume(
+                Ev::QuestionRequested(QuestionRequest {
+                    request_id: "a".into(),
+                    prompt: "Name?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    allow_custom: true,
+                }),
+                w,
+                cx,
+            );
+            assert!(s.assistant.chat.waiting());
+            s.stop_turn(cx);
+            s.stop_turn(cx);
+            assert!(s.assistant.chat.cancelling() && !s.assistant.chat.waiting());
+            s.assistant.draft.update(cx, |d, cx| d.insert("Two", w, cx));
+            s.submit_prompt(false, cx);
+            s.consume(Ev::TextDelta("late".into()), w, cx);
+            assert!(s.assistant.chat.messages[0].text.is_empty());
+            s.consume(Ev::TurnCancelled, w, cx);
+            s.submit_prompt(false, cx);
+            let rx = s.live.test_commands.as_ref().unwrap();
+            assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="One"));
+            assert!(matches!(rx.try_recv(), Ok(Cmd::CancelTurn)));
+            assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="Two"));
+            assert!(rx.try_recv().is_err())
+        })
+    });
+    app.quit()
+}
+
+fn start(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
+    s.assistant.open = true;
+    s.settings.assistant_width = 520.;
+    s.assistant
+        .draft
+        .update(cx, |d, cx| d.insert("Hello", w, cx));
+    s.submit_prompt(false, cx);
+    assert!(matches!(
+        s.live.test_commands.as_ref().unwrap().try_recv(),
+        Ok(Cmd::SendPrompt { .. })
+    ));
+    s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+    cx.notify();
+}
+fn question(id: &str) -> Ev {
+    Ev::QuestionRequested(QuestionRequest {
+        request_id: id.into(),
+        prompt: "Choose".into(),
+        options: vec![QuestionOption {
+            label: "Yes".into(),
+            value: "yes".into(),
+            description: None,
+        }],
+        multi_select: false,
+        allow_custom: false,
+    })
+}
+fn click_chat(v: &mut VisualTestContext, selector: &'static str) {
+    v.run_until_parked();
+    let b = v
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector}"));
+    v.simulate_click(b.center(), Default::default());
+    v.run_until_parked();
+}
+#[::core::prelude::v1::test]
+fn independent_subquestions_survive_option_failure_and_expire_on_stop() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            s.consume(Ev::TextDelta("before".into()), w, cx);
+            s.choose_live(s.live.generation, "model".into(), "on".into());
+            assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+            s.consume(question("ask#q0"), w, cx);
+            s.consume(question("ask#q0"), w, cx);
+            for id in ["model", "mode"] {
+                s.live.snapshot.pending.insert(id.into(), "test".into());
+            }
+            s.consume(
+                Ev::CommandError {
+                    option_id: Some("model".into()),
+                    message: "option rejected".into(),
+                },
+                w,
+                cx,
+            );
+            s.consume(Ev::TextDelta(" after".into()), w, cx);
+            assert!(s.assistant.chat.running() && s.assistant.chat.waiting());
+            assert_eq!(s.assistant.chat.messages[0].text.display(), "before after");
+            assert!(
+                !s.live.snapshot.pending.contains_key("model")
+                    && s.live.snapshot.pending.contains_key("mode")
+            );
+            assert_eq!(s.live.error.as_deref(), Some("option rejected"));
+        })
+    });
+    for (id, option, submit) in [
+        ("ask#q0", "request-0-0-0", "request-0-0-submit"),
+        ("ask#q1", "request-0-1-0", "request-0-1-submit"),
+    ] {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.consume(question(id), w, cx);
+                cx.notify()
+            })
+        });
+        click_chat(&mut v, option);
+        click_chat(&mut v, submit);
+        v.update(|w,cx|shell.update(cx,|s,cx|{
+            assert!(matches!(s.live.test_commands.as_ref().unwrap().try_recv(),Ok(Cmd::RespondQuestion{request_id,answers})if request_id==id && answers==["yes"]));
+            s.consume(question(id),w,cx);
+            assert!(!s.assistant.chat.waiting());
+        }));
+    }
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(s.assistant.chat.messages[0].requests.len(), 2);
+            s.consume(question("ask#q2"), w, cx);
+            s.consume(Ev::TurnCancelled, w, cx);
+            assert!(!s.assistant.chat.waiting());
+            cx.notify()
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("request-0-2-settled").is_some());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn edit_event_resolves_utf8_and_posts_review_anchor() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello 世界!");
+    // Use the production receiver bridge and command port, with a local
+    // protocol peer so the regression does not require a signed-in account.
+    let (tx, events) = std::sync::mpsc::channel();
+    let (commands, rx) = std::sync::mpsc::sync_channel(16);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.attach_transport(
+                LiveSession::new(commands, events, Arc::new(false.into())),
+                w,
+                cx,
+            );
+            s.assistant.open = true;
+            s.settings.assistant_width = 500.;
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("Hello", w, cx));
+            s.submit_prompt(false, cx);
+        })
+    });
+    assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { .. })));
+    tx.send(Ev::TurnStarted { turn_id: None }).unwrap();
+    tx.send(Ev::ProposedEdit {
+        file: "main.typ".into(),
+        old_text: Some("世界".into()),
+        start_utf8: None,
+        end_utf8: None,
+        replacement: "World".into(),
+    })
+    .unwrap();
+    tx.send(Ev::TurnCompleted { session_id: None }).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        v.run_until_parked();
+        if !v.update(|_, cx| shell.read(cx).assistant.chat.running()) {
+            break;
+        }
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let editor = shell.read(cx).editor().unwrap();
+        let hunks = editor.read(cx).inline_diff_hunks();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].replace_utf8, 6..12);
+    });
+    click_chat(&mut v, "diff-comment-0");
+    v.simulate_keystrokes("o k enter");
+    click_chat(&mut v, "submit-review");
+    let Cmd::SendPrompt { quotes, .. } = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(quotes[0].role, QuoteRole::Diff);
+    assert_eq!(quotes[0].comment.as_deref(), Some("ok"));
+    assert!(quotes[0].excerpt.contains("世界"));
+    app.quit()
+}
+
+#[::core::prelude::v1::test]
+fn rejected_comments_and_inline_draft_remain_editable_without_overwriting_newer_work() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            let comment = Comment {
+                id: 42,
+                anchor: QuoteAnchor {
+                    turn_index: 0,
+                    role: QuoteRole::Diff,
+                    excerpt: "change".into(),
+                    comment: Some("why".into()),
+                },
+            };
+            s.assistant.review.comments = Arc::new(vec![comment.clone()]);
+            for comments_only in [true, false, true] {
+                if !comments_only {
+                    s.attach_reference(w, cx);
+                    s.assistant
+                        .draft
+                        .update(cx, |d, cx| d.insert("prompt", w, cx));
+                }
+                let draft = s.assistant.draft.read(cx).content();
+                s.submit_prompt(comments_only, cx);
+                let Cmd::SendPrompt { quotes, .. } =
+                    s.live.test_commands.as_ref().unwrap().try_recv().unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(quotes, std::slice::from_ref(&comment.anchor));
+                s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+                assert!(s.assistant.review.comments.is_empty());
+                s.consume(Ev::Error("rejected".into()), w, cx);
+                assert_eq!(s.assistant.draft.read(cx).content(), draft);
+                assert_eq!(s.assistant.review.comments.len(), 1);
+            }
+            s.submit_prompt(false, cx);
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("newer", w, cx));
+            s.consume(Ev::Disconnected(None), w, cx);
+            assert_eq!(s.assistant.review.comments[0].anchor, comment.anchor);
+            assert_eq!(s.assistant.draft.read(cx).value(), "newer");
+            assert!(!s.assistant.chat.running());
+            cx.notify()
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("pending-review").is_some());
+    app.quit()
+}
+
+#[::core::prelude::v1::test]
+fn quote_keeps_long_first_paragraph_and_offers_full_reply() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    let paragraph = "e\u{301}".repeat(145);
+    let body = format!("{paragraph}\n\nNext");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            s.consume(Ev::TextDelta(body.clone()), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+        })
+    });
+    click_chat(&mut v, "quote-0");
+    click_chat(&mut v, "quote-full-0");
+    click_chat(&mut v, "send-chat");
+    v.update(|_, cx| {
+        let rx = shell.read(cx).live.test_commands.as_ref().unwrap();
+        let Cmd::SendPrompt { quotes, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(quotes[0].excerpt, paragraph);
+        assert_eq!(quotes[1].excerpt, body);
+    });
+    app.quit();
+}
+
+fn compose_with_comment(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
+    s.assistant.open = true;
+    s.settings.assistant_width = 520.;
+    s.assistant
+        .draft
+        .update(cx, |d, cx| d.set_value("Continue", w, cx));
+    s.assistant.review.comments = Arc::new(vec![Comment {
+        id: 1,
+        anchor: QuoteAnchor {
+            turn_index: 0,
+            role: QuoteRole::Assistant,
+            excerpt: "Prior response".into(),
+            comment: Some("Clarify".into()),
+        },
+    }]);
+    cx.notify();
+}
+
+fn assert_unsent(s: &Workbench, cx: &App) {
+    assert_eq!(s.assistant.draft.read(cx).value(), "Continue");
+    assert_eq!(s.assistant.review.comments.len(), 1);
+    assert_eq!(
+        s.assistant.review.comments[0].anchor.comment.as_deref(),
+        Some("Clarify")
+    );
+}
+
+#[::core::prelude::v1::test]
+fn rejected_switch_restores_the_prior_session_and_allows_sending() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    for switch in [
+        Cmd::NewSession,
+        Cmd::ResumeSession {
+            session_id: "missing".into(),
+        },
+    ] {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                compose_with_comment(s, w, cx);
+                let generation = s.live.generation;
+                s.switch_session(switch.clone(), cx);
+                assert_eq!(
+                    s.live.test_commands.as_ref().unwrap().try_recv().unwrap(),
+                    switch
+                );
+                s.consume(
+                    Ev::CommandError {
+                        option_id: None,
+                        message: "late history error".into(),
+                    },
+                    w,
+                    cx,
+                );
+                assert!(s.live.switching && !s.can_send_or_stop(cx));
+                s.consume(Ev::SessionSwitchFailed("Switch rejected".into()), w, cx);
+                assert!(s.live.connected() && !s.live.switching && s.can_send_or_stop(cx));
+                assert_eq!(s.live.snapshot.id, "session");
+                assert_eq!(s.live.generation, generation);
+                assert_eq!(s.live.error.as_deref(), Some("Switch rejected"));
+                assert_unsent(s, cx);
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("assistant-session-notice").is_some());
+        click_chat(&mut v, "send-chat");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let cmd = s.live.test_commands.as_ref().unwrap().try_recv().unwrap();
+                let Cmd::SendPrompt { prompt, quotes, .. } = cmd else {
+                    panic!("Expected follow-up prompt");
+                };
+                assert_eq!(prompt, "Continue");
+                assert_eq!(quotes.len(), 1);
+                s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+                s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+                assert!(!s.assistant.chat.running());
+            })
+        });
+    }
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn racing_first_delta_does_not_accept_or_resubmit_a_cancelled_prompt() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            compose_with_comment(s, w, cx);
+            s.submit_prompt(false, cx);
+            s.live.snapshot.caps.supports_cancel = false;
+            assert!(!s.can_send_or_stop(cx));
+            s.stop_turn(cx);
+            s.live.snapshot.caps.supports_cancel = true;
+            s.stop_turn(cx);
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            s.consume(Ev::TextDelta("late".into()), w, cx);
+            assert!(s.assistant.chat.cancelling());
+            assert!(!s.can_send_or_stop(cx));
+            assert_unsent(s, cx);
+            s.stop_turn(cx);
+            s.consume(Ev::TurnCancelled, w, cx);
+            s.stop_turn(cx);
+            assert_unsent(s, cx);
+            assert!(s.assistant.chat.messages.is_empty());
+            assert!(!s.assistant.chat.running());
+            let rx = s.live.test_commands.as_ref().unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { .. })));
+            assert_eq!(rx.try_recv().unwrap(), Cmd::CancelTurn);
+            assert!(rx.try_recv().is_err());
+        })
+    });
+    app.quit();
+}
+
+// Exercise the actual ACP wire. Withhold the first response until a cancel
+// arrives, then gate its acknowledgement so the test can click Stop twice.
+fn silent_peer(root: &Path) -> LiveSession {
+    let src = root.join("silent_peer.rs");
+    let exe = root.join(format!("silent_peer{}", std::env::consts::EXE_SUFFIX));
+    let script = r##"
+use std::{fs, io::{self, BufRead, Write}, path::Path, time::Duration};
+fn main() -> io::Result<()> {
+    let mut trace = fs::File::create("trace")?;
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        writeln!(trace, "{line}")?;
+        let reply = if line.contains("initialize") {
+            r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}"#
+        } else if line.contains("session/new") {
+            r#"{"id":2,"result":{"sessionId":"silent"}}"#
+        } else if line.contains("session/prompt") {
+            fs::write("waiting", [])?;
+            continue;
+        } else if line.contains("session/cancel") {
+            fs::write("cancelled", [])?;
+            while !Path::new("ack").exists() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            r#"{"id":3,"result":{"stopReason":"cancelled"}}"#
+        } else if line.contains("session/list") {
+            r#"{"id":4,"result":{"sessions":[]}}"#
+        } else {
+            panic!("unexpected frame");
+        };
+        println!("{reply}");
+    }
+    Ok(())
+}
+"##;
+    std::fs::write(&src, script).unwrap();
+    assert!(
+        std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(src)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let registry = HarnessRegistry::with_builtins();
+    let mut profile = registry.new_custom_profile("silent".into(), "Silent".into());
+    profile.enabled = true;
+    profile.protocol = ProtocolKind::Acp;
+    profile.executable_path = Some(exe);
+    registry.open_session(&profile, root.to_owned()).unwrap()
+}
+
+#[::core::prelude::v1::test]
+fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
+    let peer_dir = super::super::tests::Temp::new();
+    let peer = silent_peer(&peer_dir.0);
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    let wait = |v: &mut VisualTestContext, ready: &dyn Fn(&Workbench) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            v.run_until_parked();
+            if v.update(|_, cx| ready(shell.read(cx))) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "ACP peer timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    v.update(|w, cx| shell.update(cx, |s, cx| s.attach_transport(peer, w, cx)));
+    wait(&mut v, &|s| s.live.snapshot.id == "silent");
+    v.update(|w, cx| shell.update(cx, |s, cx| compose_with_comment(s, w, cx)));
+    click_chat(&mut v, "send-chat");
+    wait(&mut v, &|_| peer_dir.0.join("waiting").exists());
+    v.executor().advance_clock(Duration::from_millis(240));
+    v.update(|w, cx| {
+        w.simulate_next_frame(cx);
+        let s = shell.read(cx);
+        assert!(matches!(s.assistant.chat.turn, Turn::Awaiting(_)));
+        assert!(s.can_send_or_stop(cx));
+        assert_unsent(s, cx);
+    });
+    click_chat(&mut v, "send-chat");
+    wait(&mut v, &|_| peer_dir.0.join("cancelled").exists());
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.assistant.chat.cancelling() && !s.can_send_or_stop(cx));
+        assert_unsent(s, cx);
+    });
+    click_chat(&mut v, "send-chat");
+    std::fs::write(peer_dir.0.join("ack"), []).unwrap();
+    wait(&mut v, &|s| !s.assistant.chat.running());
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            assert_unsent(s, cx);
+            assert!(s.assistant.chat.messages.is_empty() && s.can_send_or_stop(cx));
+            assert!(s.live.send(Cmd::ListSessions));
+        })
+    });
+    wait(&mut v, &|s| s.live.snapshot.history.is_some());
+    // Wait for process teardown before dropping the temporary executable on Windows.
+    v.update(|_, cx| shell.update(cx, |s, _| assert!(s.live.send(Cmd::Shutdown))));
+    wait(&mut v, &|s| !s.live.connected());
+    let frames = std::fs::read_to_string(peer_dir.0.join("trace")).unwrap();
+    let methods = frames
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["method"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "session/new",
+            "session/prompt",
+            "session/cancel",
+            "session/list"
+        ]
+    );
+    app.quit();
+}

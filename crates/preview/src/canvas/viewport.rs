@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 use std::time::Duration;
 
 use typeditor_theme::{
-    contracts::{ISLAND_GAP, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH as TRACK},
+    contracts::{ISLAND_GAP, MotionKind, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH as TRACK},
     tokens::scrollbar::paint_vertical_scrollbar,
 };
 
@@ -27,14 +27,9 @@ pub(super) struct PaneBounds {
     pub strip: Bounds<Pixels>,
 }
 impl PaneBounds {
-    fn new(body: Bounds<Pixels>, open: bool, scale: f32) -> Self {
+    fn new(body: Bounds<Pixels>, strip_width: f32, scale: f32) -> Self {
         let snap = |p: Pixels| px((f32::from(p) * scale).round() / scale);
-        let split = body.left()
-            + if open {
-                px(thumbnails::WIDTH as f32).min(body.size.width)
-            } else {
-                px(0.)
-            };
+        let split = body.left() + px(strip_width).min(body.size.width);
         let strip = Bounds::from_corners(
             body.origin.map(snap),
             point(snap(split), snap(body.bottom())),
@@ -92,21 +87,8 @@ impl Element for PaperViewport {
         let paper = self
             .0
             .update(cx, |canvas, _| {
-                let area = PaneBounds::new(bounds, canvas.strip.open, window.scale_factor());
-                if area != canvas.area {
-                    canvas.area = area;
-                    canvas.last_demand = None;
-                    canvas.redraw = true;
-                }
-                if canvas.nav.resize(
-                    f64::from(area.paper.size.width),
-                    f64::from(area.paper.size.height),
-                    f64::from(window.scale_factor()),
-                ) {
-                    canvas.apply_pending();
-                    canvas.redraw = true;
-                }
-                area.paper
+                canvas.redraw |= canvas.resize_pane(bounds, window.scale_factor());
+                canvas.area.paper
             })
             .unwrap_or_default();
         let track = Bounds::new(
@@ -266,7 +248,7 @@ impl PreviewCanvas {
 
     fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self.bar = Toolbar::default();
+        self.bar.dismiss();
         let (x, y) = self.local(e.position);
         if self.area.paper.contains(&e.position)
             && x >= self.nav.view.width - f64::from(TRACK)
@@ -277,6 +259,24 @@ impl PreviewCanvas {
             cx.stop_propagation();
         }
         cx.notify();
+    }
+
+    fn resize_pane(&mut self, bounds: Bounds<Pixels>, scale: f32) -> bool {
+        let area = PaneBounds::new(bounds, self.strip.width(), scale);
+        let changed = self.area != area;
+        if changed {
+            self.area = area;
+            self.last_demand = None;
+        }
+        let resized = self.nav.resize(
+            f64::from(area.paper.size.width),
+            f64::from(area.paper.size.height),
+            f64::from(scale),
+        );
+        if resized {
+            self.apply_pending();
+        }
+        changed || resized
     }
 
     fn window_origin(&self) -> (f64, f64) {
@@ -337,7 +337,7 @@ impl PreviewCanvas {
         self.engine.begin_frame();
         let well = self.area.paper;
         window.paint_quad(fill(well, rgb(self.ui.bg_canvas)).corner_radii(px(ROW_RADIUS)));
-        if self.strip.open {
+        if !self.area.strip.is_empty() {
             let strip = self.area.strip;
             window.paint_quad(fill(strip, rgb(self.ui.bg_sidebar)));
             let divider = Bounds::new(
@@ -656,7 +656,7 @@ impl PreviewCanvas {
 }
 
 impl Render for PreviewCanvas {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare(cx);
         self.prepare_beacon(cx);
         self.finish_reflow();
@@ -665,6 +665,21 @@ impl Render for PreviewCanvas {
             self.notice = None;
         }
         self.schedule_overlays(now, cx);
+        let frame = motion::Frame {
+            now: cx.background_executor().now(),
+            reduced: self.nav.reduced || cx.reduce_motion(),
+        };
+        let old_width = self.strip.width();
+        self.redraw |= self
+            .strip
+            .transition
+            .sample(frame, MotionKind::Panel, self.strip.open);
+        // A strip animation changes the paper geometry before captions are
+        // built. Prepaint only has to request another pass for a host resize.
+        if self.strip.width() != old_width && !self.area.body.is_empty() {
+            self.resize_pane(self.area.body, window.scale_factor());
+        }
+        self.redraw |= self.bar.advance(frame);
         self.captions.update(
             self.current_page().unwrap_or(0),
             self.total_pages(),
@@ -741,7 +756,7 @@ impl Render for PreviewCanvas {
             .text_color(rgb(self.ui.text_primary))
             .child(self.toolbar(cx))
             .child(body)
-            .children(self.overlays(now, cx))
+            .children(self.overlays(now, frame, cx))
     }
 }
 
@@ -786,11 +801,11 @@ mod tests {
     fn snapped_inner_well_drives_fit_demand_and_pointer_geometry() {
         let body = Bounds::new(point(px(21.3), px(83.7)), size(px(687.2), px(582.4)));
         for scale in [1., 1.25, 1.5, 2., 2.25] {
-            for open in [false, true] {
-                let area = PaneBounds::new(body, open, scale);
+            for width in [0., 38.5, 112.] {
+                let area = PaneBounds::new(body, width, scale);
                 let paper = area.paper;
                 let pixels = |x: Pixels| f32::from(x) * scale;
-                let split = body.left() + px(if open { 112. } else { 0. });
+                let split = body.left() + px(width);
                 assert!((pixels(area.strip.right()) - pixels(split).round()).abs() < 0.001);
                 assert!((pixels(paper.left()) - pixels(split + px(6.)).round()).abs() < 0.001);
                 assert!(

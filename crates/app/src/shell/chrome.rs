@@ -203,7 +203,14 @@ impl Workbench {
             .text_color(rgb(style.foreground))
             .font_weight(FontWeight(style.weight as f32))
             .when_some(style.background, |d, c| d.bg(rgb(c)))
-            .when_some(style.border, |d, c| d.border_1().border_color(rgb(c)))
+            .border_1()
+            .border_color(
+                style
+                    .border
+                    .map(rgb)
+                    .map(Hsla::from)
+                    .unwrap_or_else(transparent_black),
+            )
             .when(!active, |tab| {
                 tab.hover(move |d| {
                     d.text_color(rgb(hover.foreground))
@@ -425,6 +432,25 @@ impl Workbench {
             .justify_center()
             .child(self.t(K::PreviewUnavailable))
     }
+    fn preview_slot(&self) -> Div {
+        let slot = self.layout.grid.preview_slot;
+        let gap = self.layout.grid.gap;
+        let track = self.motion.preview_dock;
+        let width = (slot - gap).max(0.);
+        col()
+            .debug_selector(|| "preview-slot".into())
+            .h_full()
+            .flex_shrink_0()
+            .w(px(width))
+            .overflow_hidden()
+            .child(surface::interactive(
+                col()
+                    .w(px(width.max(METRICS.preview_min_width)))
+                    .h_full()
+                    .child(self.preview_pane()),
+                track.effectively_open(),
+            ))
+    }
     fn panes(&self, cx: &mut Cx) -> Div {
         let panes = hbox()
             .debug_selector(|| "workspace-panes".into())
@@ -432,7 +458,7 @@ impl Workbench {
             .flex_1()
             .size_full()
             .px(px(self.layout.grid.gap))
-            .gap(px(self.layout.grid.gap))
+            .gap(px(self.layout.grid.gap.min(self.layout.grid.preview_slot)))
             .overflow_hidden();
         let editor = |width: f32| {
             col()
@@ -457,11 +483,7 @@ impl Workbench {
                     .top(px(12.))
                     .right(px(12.));
                 let panes = if let Some(width) = width {
-                    let slot = if self.layout.temporary {
-                        editor(width)
-                    } else {
-                        col().flex_1().h_full()
-                    };
+                    let slot = col().flex_1().min_w_0().h_full();
                     panes.child(
                         slot.debug_selector(|| "writing-island".into())
                             .child(surface::island(
@@ -478,13 +500,17 @@ impl Workbench {
                 } else {
                     panes.pt(px(WRITE_HEADER_HEIGHT)).child(toggle)
                 };
-                panes.when(self.layout.temporary, |d| {
-                    d.child(col().flex_1().min_w_0().h_full().child(self.preview_pane()))
-                })
+                if width.is_none() {
+                    panes.child(self.preview_pane())
+                } else {
+                    panes.when(self.layout.grid.preview_slot > 0., |d| {
+                        d.child(self.preview_slot())
+                    })
+                }
             }
             Center::Pair(split) => panes
                 .child(editor(split.editor).child(self.source(cx)))
-                .child(col().flex_1().min_w_0().h_full().child(self.preview_pane())),
+                .child(self.preview_slot()),
         }
     }
     fn narrow_pane(&self, cx: &mut Cx) -> Div {
@@ -874,6 +900,7 @@ impl Render for Workbench {
         let size = w.viewport_size();
         self.layout.scale_factor = w.scale_factor();
         let width = f32::from(size.width);
+        self.sync_chat(w, cx);
         self.solve_grid(w, cx);
         self.refresh_tabs(w, cx);
         let pane_grid::PaneGrid {
@@ -929,6 +956,9 @@ impl Render for Workbench {
                 self.performance(w, start, cx),
                 self.motion.hud.effectively_open(),
             ));
+        }
+        if self.assistant.open {
+            root = root.children(self.review_overlays(w, cx));
         }
         self.overlays(root, w, cx)
     }

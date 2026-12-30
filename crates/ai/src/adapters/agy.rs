@@ -1,9 +1,9 @@
-use super::{probe, profile_for, runner};
+use super::{probe, profile_for, protocol};
 use crate::{
-    ChatTurnRequest, DetectedInstallation, DiscoveredCatalog, HarnessAdapter, HarnessCapabilities,
-    HarnessProfile, ProbeReport, ProtocolKind, RunningTurn,
+    DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile, LiveSession,
+    ProbeReport, ProtocolKind,
 };
-use std::process::Command;
+use std::path::PathBuf;
 
 #[derive(Debug, Default)]
 pub struct AgyHarness;
@@ -22,13 +22,13 @@ impl HarnessAdapter for AgyHarness {
     }
 
     fn protocol(&self) -> ProtocolKind {
-        ProtocolKind::StreamJson
+        ProtocolKind::Acp
     }
 
     fn capabilities(&self) -> HarnessCapabilities {
         HarnessCapabilities {
             supported_protocols: vec![self.protocol()],
-            supports_acp: false,
+            supports_acp: true,
             supports_thinking_effort: true,
             supported_efforts: super::EFFORTS.to_vec(),
             supports_model_selection: true,
@@ -66,81 +66,11 @@ impl HarnessAdapter for AgyHarness {
         probe::check(self, profile, probe::Check::Version)
     }
 
-    fn discover_catalog(&self, profile: &HarnessProfile) -> DiscoveredCatalog {
-        probe::catalog_stdout(self, profile, &["models"])
-            .map(|stdout| catalog(&stdout))
-            .unwrap_or_default()
-    }
-
-    fn start_turn(
+    fn open_session(
         &self,
         profile: &HarnessProfile,
-        request: ChatTurnRequest,
-    ) -> Result<RunningTurn, String> {
-        runner::start(
-            self,
-            profile,
-            request,
-            runner::OutputCodec::AgyStreamJson,
-            configure,
-        )
-    }
-}
-
-pub(super) fn configure(
-    cmd: &mut Command,
-    profile: &HarnessProfile,
-    request: &ChatTurnRequest,
-) -> Result<(), String> {
-    cmd.args([
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--mode",
-        "plan",
-        "--effort",
-        runner::effort(request.effort),
-    ]);
-    runner::model(cmd, profile, request);
-    if let Some(session) = &request.session_id {
-        cmd.arg("--conversation").arg(session);
-    }
-    cmd.args(&profile.extra_args);
-    Ok(())
-}
-
-pub(super) fn catalog(stdout: &str) -> DiscoveredCatalog {
-    let mut seen = std::collections::HashSet::new();
-    let models = stdout
-        .lines()
-        .filter_map(|line| {
-            let (id, label) = line.split_once('\t')?;
-            let (id, label) = (id.trim(), label.trim());
-            if !id.starts_with(|c: char| c.is_ascii_alphanumeric())
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
-                || label.is_empty()
-                || label.chars().any(char::is_control)
-                || !seen.insert(id)
-            {
-                return None;
-            }
-            let default_effort = id
-                .rsplit_once('-')
-                .and_then(|(_, e)| super::parse_effort(e));
-            Some(crate::DiscoveredModel {
-                id: id.into(),
-                display_name: label.into(),
-                supported_efforts: super::EFFORTS.to_vec(),
-                default_effort,
-                supports_fast_mode: false,
-            })
-        })
-        .collect();
-    DiscoveredCatalog {
-        models,
-        ..Default::default()
+        project_root: PathBuf,
+    ) -> Result<LiveSession, String> {
+        protocol::open(self, profile, project_root, &["acp"])
     }
 }

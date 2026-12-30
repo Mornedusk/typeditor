@@ -8,8 +8,6 @@ use typeditor_theme::{
     tokens::scrollbar::{ScrollbarThumb, paint_vertical_scrollbar},
 };
 
-const MAP: f32 = minimap::WIDTH as f32;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rail {
     Minimap,
@@ -22,7 +20,6 @@ pub(super) struct Chrome {
     disabled: bool,
     hover: Option<Rail>,
     drag: Option<(Rail, f32)>,
-    visible: bool,
     height: f32,
     pub map: minimap::Cache,
 }
@@ -41,7 +38,7 @@ impl Chrome {
         self.hover = None;
     }
     pub fn set_projection(&mut self, projection: &projection::SourceProjection, text: &Rope) {
-        if self.visible {
+        if self.map.width() > 0. {
             self.map.project(projection, text, self.height);
         }
     }
@@ -53,7 +50,7 @@ impl Chrome {
         colors: SyntaxColorTokens,
         tab: usize,
     ) -> Option<minimap::Request> {
-        if !self.visible || viewport.is_empty() || viewport.start >= total {
+        if self.map.width() == 0. || viewport.is_empty() || viewport.start >= total {
             return None;
         }
         self.map.request(scale, colors, tab)
@@ -94,17 +91,30 @@ impl EditorView {
             cx.notify();
         }
     }
+    /// Compute both rails from the same advance and gutter as line wrapping.
+    pub(super) fn rail_width(&self, pane: Pixels, gutter: Pixels, advance: f32) -> Pixels {
+        if self.chrome.disabled {
+            return px(TRACK);
+        }
+        let available = f32::from(pane - gutter) - TRACK - 8.;
+        px(TRACK + minimap::width(minimap::columns(f32::from(pane), available, advance)))
+    }
+
     pub(super) fn text_room(&self, mut b: Bounds<Pixels>) -> Bounds<Pixels> {
-        let map = !self.chrome.disabled && b.size.width >= px(520.);
-        b.size.width = (b.size.width - px(TRACK + if map { MAP } else { 0. })).max(px(0.));
+        b.size.width = (b.size.width - px(TRACK + self.chrome.map.width())).max(px(0.));
         b
     }
+
     pub(super) fn update_rail(&mut self, b: Bounds<Pixels>) {
+        let left = self.projection.viewport.right();
+        let width = f32::from(b.right() - left) - TRACK;
         self.chrome
             .map
-            .set_origin(point(b.right() - px(TRACK + MAP), b.top()));
+            .set_geometry(point(left, b.top()), width.max(0.));
         self.chrome.height = f32::from(b.size.height);
-        self.chrome.visible = !self.chrome.disabled && b.size.width >= px(520.);
+        if self.chrome.map.width() == 0. && self.chrome.active(Rail::Minimap) {
+            self.chrome.dismiss();
+        }
     }
     fn slider(&self, b: Bounds<Pixels>, rail: Rail) -> ScrollbarThumb {
         if rail == Rail::Minimap {
@@ -120,16 +130,17 @@ impl EditorView {
         let rect = |left: Pixels, y: f32, w: f32, h: f32| {
             Bounds::new(point(left, b.top() + px(y)), size(px(w), px(h)))
         };
-        if self.chrome.visible {
-            let left = x - px(MAP);
+        let width = self.chrome.map.width();
+        if width > 0. {
+            let left = x - px(width);
             self.chrome
                 .map
-                .paint(rect(left, 0., MAP, f32::from(b.size.height)), window);
+                .paint(rect(left, 0., width, f32::from(b.size.height)), window);
             let slider = self.chrome.map.slider();
             if slider.height > 0. {
                 window.paint_quad(
                     fill(
-                        rect(left, slider.top, MAP, slider.height),
+                        rect(left, slider.top, width, slider.height),
                         self.chrome.map_fill(self.palette.mode),
                     )
                     .corner_radii(px(2.)),
@@ -277,6 +288,37 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_keeps_text_minimap_and_scrollbar_hit_regions_adjacent() {
+        let (_app, mut visual, editor) = crate::view::tests::mounted(&"text\n".repeat(300));
+        visual.update(|window, cx| {
+            editor.update(cx, |view, _| {
+                let mut widths = Vec::new();
+                for width in [540., 820., 1200., 480.] {
+                    let pane = Bounds::new(point(px(13.5), px(4.)), size(px(width), px(360.)));
+                    let mut projection = std::mem::take(&mut view.projection);
+                    projection.layout(view, pane, gpui::font("Consolas"), window);
+                    view.projection = projection;
+                    view.update_rail(pane);
+                    let edge = view.projection.viewport.right();
+                    assert_eq!(view.text_room(pane).right(), edge);
+                    let hit = |x| view.rail_at(pane, point(x, px(50.)));
+                    assert!(hit(edge - px(0.5)).is_none());
+                    assert!(hit(pane.right() - px(0.5)) == Some(Rail::Scrollbar));
+                    if width >= 520. {
+                        assert!(hit(edge + px(0.5)) == Some(Rail::Minimap));
+                        assert!(hit(pane.right() - px(TRACK + 0.5)) == Some(Rail::Minimap));
+                    } else {
+                        assert!(hit(edge + px(0.5)) == Some(Rail::Scrollbar));
+                    }
+                    widths.push(view.chrome.map.width());
+                }
+                assert!(widths[0] < widths[1] && widths[1] <= widths[2]);
+                assert_eq!(widths[3], 0.);
+            });
+        });
+    }
 
     #[test]
     fn neutral_overlay_distinguishes_hover_capture_and_the_other_track() {

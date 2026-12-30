@@ -60,6 +60,8 @@ enum EditField {
     AgentName,
     AgentWorkDir,
     AgentModel,
+    AgentReasoning,
+    AgentMode,
     AgentArg(usize),
     Delay,
 }

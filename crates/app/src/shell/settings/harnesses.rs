@@ -5,6 +5,12 @@ use typeditor_ai::{
     HarnessCapabilities, HarnessProfile, HarnessRegistry, ProtocolKind, ThinkingEffort as Effort,
 };
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Unverified {
+    thought_level: String,
+    mode: String,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct AgentSettings {
@@ -15,8 +21,8 @@ pub(super) struct AgentSettings {
     pub(super) detection: HashMap<String, Option<String>>,
     #[serde(skip)]
     busy: bool,
-    #[serde(skip)]
-    pub(super) catalogs: HashMap<String, Arc<typeditor_ai::DiscoveredCatalog>>,
+    defaults: HashMap<String, HashMap<String, String>>,
+    unverified: HashMap<String, Unverified>,
 }
 impl Default for AgentSettings {
     fn default() -> Self {
@@ -33,54 +39,12 @@ impl Default for AgentSettings {
             implicit_selection: true,
             detection: HashMap::new(),
             busy: false,
-            catalogs: HashMap::new(),
+            defaults: HashMap::new(),
+            unverified: HashMap::new(),
         }
     }
 }
-fn selected_model<'a>(
-    catalog: Option<&'a Arc<typeditor_ai::DiscoveredCatalog>>,
-    p: &HarnessProfile,
-) -> Option<&'a typeditor_ai::DiscoveredModel> {
-    let cat = catalog?;
-    let id = if p.default_model.is_empty() {
-        cat.default_model.as_deref()?
-    } else {
-        &p.default_model
-    };
-    cat.models.iter().find(|m| m.id == id)
-}
 impl AgentSettings {
-    pub(super) fn model(&self, p: &HarnessProfile) -> Option<&typeditor_ai::DiscoveredModel> {
-        selected_model(self.catalogs.get(&p.id), p)
-    }
-    pub(super) fn has_models(&self, p: &HarnessProfile) -> bool {
-        self.catalogs
-            .get(&p.id)
-            .is_some_and(|c| !c.models.is_empty())
-    }
-    pub(super) fn models(&self, p: &HarnessProfile, default: String) -> Vec<(String, String)> {
-        std::iter::once((String::new(), default))
-            .chain(
-                self.catalogs
-                    .get(&p.id)
-                    .into_iter()
-                    .flat_map(|c| &c.models)
-                    .map(|m| (m.id.clone(), m.display_name.clone())),
-            )
-            .collect()
-    }
-    pub(super) fn efforts(&self, p: &HarnessProfile) -> &[Effort] {
-        let Some(caps) = capabilities(p).filter(|c| c.supports_thinking_effort) else {
-            return &[];
-        };
-        self.model(p)
-            .map_or(&caps.supported_efforts, |m| &m.supported_efforts)
-    }
-    pub(super) fn fast(&self, p: &HarnessProfile) -> bool {
-        capabilities(p).is_some_and(|c| c.supports_fast_mode)
-            && self.model(p).is_none_or(|m| m.supports_fast_mode)
-    }
-
     pub(super) fn normalize(&mut self) {
         let registry = HarnessRegistry::with_builtins();
         self.profiles = registry.reconcile_profiles(std::mem::take(&mut self.profiles));
@@ -89,19 +53,10 @@ impl AgentSettings {
                 if !info.caps.supported_protocols.contains(&p.protocol) {
                     p.protocol = info.default_protocol;
                 }
-                let model = selected_model(self.catalogs.get(&p.id), p);
-                let efforts = model.map_or(&info.caps.supported_efforts, |m| &m.supported_efforts);
-                if !efforts.contains(&p.effort) {
-                    p.effort = model
-                        .and_then(|m| m.default_effort)
-                        .or_else(|| efforts.first().copied())
-                        .unwrap_or(info.default_effort);
+                if !info.caps.supported_efforts.contains(&p.effort) {
+                    p.effort = info.default_effort;
                 }
-                p.fast_mode &=
-                    info.caps.supports_fast_mode && model.is_none_or(|m| m.supports_fast_mode);
-                if !info.caps.supports_model_selection {
-                    p.default_model.clear();
-                }
+                p.fast_mode &= info.caps.supports_fast_mode;
             }
         }
         if !self
@@ -149,7 +104,9 @@ impl AgentSettings {
         );
     }
     fn reset_or_remove(&mut self) {
-        self.catalogs.remove(&self.active);
+        self.defaults.remove(&self.active);
+        self.unverified.remove(&self.active);
+
         self.detection.remove(&self.active);
         let Some(p) = self.current() else { return };
         if p.builtin {
@@ -164,6 +121,15 @@ impl AgentSettings {
         }
     }
     pub(super) fn edit_field(&mut self, field: EditField, value: &str) -> bool {
+        if matches!(field, EditField::AgentReasoning | EditField::AgentMode) {
+            let raw = self.unverified.entry(self.active.clone()).or_default();
+            if field == EditField::AgentReasoning {
+                raw.thought_level = value.into()
+            } else {
+                raw.mode = value.into()
+            }
+            return true;
+        }
         let Some(p) = self.current_mut() else {
             return false;
         };
@@ -191,7 +157,6 @@ impl AgentSettings {
             field,
             EditField::AgentCommand | EditField::AgentArg(_) | EditField::AgentWorkDir
         ) {
-            self.catalogs.remove(&self.active);
             self.detection.remove(&self.active);
         }
         true
@@ -216,6 +181,16 @@ impl AgentSettings {
                 .to_string(),
             EditField::AgentArg(i) => p.extra_args.get(i).cloned().unwrap_or_default(),
             EditField::AgentModel => p.default_model.clone(),
+            EditField::AgentReasoning => self
+                .unverified
+                .get(&self.active)
+                .map(|r| r.thought_level.clone())
+                .unwrap_or_default(),
+            EditField::AgentMode => self
+                .unverified
+                .get(&self.active)
+                .map(|r| r.mode.clone())
+                .unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -250,10 +225,24 @@ impl AppSettings {
     pub(in crate::shell) fn implicit_selection(&self) -> bool {
         self.agent.implicit_selection
     }
-    pub(in crate::shell) fn model_controls(&self) -> (bool, bool) {
-        self.agent.current().map_or((false, false), |p| {
-            (!self.agent.efforts(p).is_empty(), self.agent.fast(p))
-        })
+    pub(in crate::shell) fn live_default(&self, o: &typeditor_ai::ConfigOption) -> Option<&str> {
+        use typeditor_ai::ConfigCategory::*;
+        let a = &self.agent;
+        let raw = a.unverified.get(&a.active);
+        let value = a
+            .defaults
+            .get(&a.active)
+            .and_then(|m| m.get(&o.id))
+            .map(String::as_str)
+            .or_else(|| {
+                Some(match o.category {
+                    Model => a.current()?.default_model.as_str(),
+                    ThoughtLevel => raw?.thought_level.as_str(),
+                    Mode => raw?.mode.as_str(),
+                    _ => return None,
+                })
+            })?;
+        (!value.is_empty() && o.choices.iter().any(|c| c.value == value)).then_some(value)
     }
     pub(in crate::shell) fn current_profile(&self) -> Option<&HarnessProfile> {
         self.agent.current()
@@ -305,7 +294,6 @@ fn protocols(p: &HarnessProfile) -> impl Iterator<Item = (ProtocolKind, String)>
                     ProtocolKind::Acp => "ACP",
                     ProtocolKind::Cli => "CLI",
                     ProtocolKind::AppServerJsonl => "App Server JSONL",
-                    ProtocolKind::StreamJson => "Stream JSON",
                 }
                 .into(),
             )
@@ -317,14 +305,6 @@ pub(super) fn icon(p: &HarnessProfile) -> &'static str {
         "harness-dsh" => "harness-dsh",
         "harness-agy" => "harness-agy",
         _ => "harness-custom",
-    }
-}
-pub(super) fn effort_label(effort: Effort) -> L {
-    match effort {
-        Effort::Low => L::EffortLow,
-        Effort::Medium => L::EffortMedium,
-        Effort::High => L::EffortHigh,
-        Effort::XHigh => L::EffortXHigh,
     }
 }
 impl Workbench {
@@ -339,6 +319,12 @@ impl Workbench {
         let Some(p) = self.settings.current_profile() else {
             return Some(self.settings.label(L::NoHarness));
         };
+        if self.live.connected() || self.live.connecting {
+            return None;
+        }
+        if let Some(reason) = &self.live.error {
+            return Some(reason.clone());
+        }
         match self.settings.agent.detection.get(&p.id) {
             Some(Some(_)) => None,
             Some(None) => Some(self.t(K::HarnessNotFound).to_string()),
@@ -376,23 +362,15 @@ impl Workbench {
                                 .and_then(|adapter| adapter.detect())
                                 .map(|v| v.version.unwrap_or_default())
                         };
-                        {
-                            let catalog = if version.is_some() {
-                                registry.discover_catalog(&p)
-                            } else {
-                                Default::default()
-                            };
-                            (p, version, Arc::new(catalog))
-                        }
+                        (p, version)
                     })
                     .collect::<Vec<_>>()
             },
             |s, rows, w, cx| {
                 let a = &mut s.settings.agent;
                 a.busy = false;
-                for (p, v, catalog) in rows {
+                for (p, v) in rows {
                     if a.profiles.contains(&p) {
-                        a.catalogs.insert(p.id.clone(), catalog);
                         a.detection.insert(p.id, v);
                     }
                 }
@@ -403,27 +381,6 @@ impl Workbench {
                 cx.notify()
             },
         );
-    }
-    fn effort_picker(&self, id: &'static str, cx: &mut Cx) -> Div {
-        let c = &self.settings;
-        let Some(current) = c.agent.current() else {
-            return div();
-        };
-        self.select(
-            id,
-            current.effort,
-            c.agent
-                .efforts(current)
-                .iter()
-                .copied()
-                .map(|v| (v, c.label(effort_label(v)))),
-            cx,
-            |c, v| {
-                if let Some(p) = c.agent.current_mut() {
-                    p.effort = v
-                }
-            },
-        )
     }
     fn harness_status(&self, id: &str) -> Div {
         let c = &self.settings;
@@ -446,31 +403,6 @@ impl Workbench {
             .text_color(rgb(color))
             .child(chrome::icon("dirty", 16., color))
             .child(status)
-    }
-    pub(in crate::shell) fn assistant_status(&self) -> Stateful<Div> {
-        let a = &self.settings.agent;
-        let Some(p) = a.current() else {
-            return row()
-                .id("no-harness")
-                .child(self.settings.label(L::NoHarness));
-        };
-        let color = if a.detection.get(&p.id).is_some_and(Option::is_some) {
-            self.ui().diagnostic_success
-        } else {
-            self.ui().text_muted
-        };
-        let status = match a.detection.get(&p.id) {
-            Some(Some(version)) => format!("{} {version}", self.t(K::HarnessDetected)),
-            None if a.busy => self.settings.label(L::HarnessDetecting),
-            _ => self.t(K::HarnessNotFound),
-        };
-        let hint = format!("{} · {status}", p.display_name);
-        row()
-            .id("assistant-harness-status")
-            .aria_label(hint.clone())
-            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-            .child(chrome::icon(icon(p), 16., self.ui().text_primary))
-            .child(chrome::icon("dirty", 12., color))
     }
     fn harness_profiles(&self, cx: &mut Cx) -> Stateful<Div> {
         let c = &self.settings;
@@ -499,7 +431,7 @@ impl Workbench {
                 .child(self.harness_status(&profile.id))
             }))
     }
-    fn harness_browser(&self, narrow: bool, cx: &mut Cx) -> Div {
+    fn harness_browser(&self, cx: &mut Cx) -> Div {
         let c = &self.settings;
         let a = &c.agent;
         let p = a.current();
@@ -540,19 +472,65 @@ impl Workbench {
                     }),
             )
             .child(self.harness_profiles(cx))
-            .when(p.is_some_and(|p| !c.agent.efforts(p).is_empty()), |d| {
-                d.child(self.field(
-                    c.label(L::Reasoning),
-                    L::EffortHint,
-                    self.effort_picker("agent-effort", cx),
-                    narrow,
-                ))
-            })
     }
     fn harness_column(narrow: bool) -> Pixels {
         px(if narrow { 226. } else { 280. })
     }
 
+    fn live_fields(&self, narrow: bool, cx: &mut Cx) -> Div {
+        use typeditor_ai::ConfigCategory::*;
+        let c = &self.settings;
+
+        col().children(
+            self.live
+                .snapshot
+                .options
+                .iter()
+                .filter(|o| !o.choices.is_empty())
+                .map(|o| {
+                    let key = o.id.clone();
+                    let id = match o.category {
+                        Model => "agent-model",
+                        ThoughtLevel => "agent-effort",
+                        Mode => "agent-mode",
+                        FastMode => "agent-fast",
+                        Other(_) => "agent-option",
+                    };
+                    let current = o
+                        .choices
+                        .iter()
+                        .find(|v| v.value == o.current_value)
+                        .map_or(&o.current_value, |v| &v.label);
+                    let label = format!("{} · {} {}", o.name, c.label(L::CurrentValue), current);
+                    let choices = std::iter::once((String::new(), c.label(L::SystemDefault)))
+                        .chain(o.choices.iter().map(|v| (v.value.clone(), v.label.clone())));
+                    self.field(
+                        label,
+                        L::OptionDefault,
+                        div()
+                            .id(SharedString::from(format!(
+                                "live-{}-{}-{}",
+                                self.live.generation, key, self.live.snapshot.revision
+                            )))
+                            .child(self.select(
+                                id,
+                                c.live_default(o).unwrap_or_default().to_owned(),
+                                choices,
+                                cx,
+                                move |cfg, v| {
+                                    let map = cfg
+                                        .agent
+                                        .defaults
+                                        .entry(cfg.agent.active.clone())
+                                        .or_default();
+                                    map.insert(key.clone(), v);
+                                },
+                            )),
+                        narrow,
+                    )
+                }),
+        )
+    }
     fn harness_fields(&self, narrow: bool, cx: &mut Cx) -> Div {
         let c = &self.settings;
         let mut panel = col().gap_1();
@@ -573,52 +551,23 @@ impl Workbench {
                 c.label(L::HarnessModel),
                 L::ModelHint,
             ),
+            (
+                EditField::AgentReasoning,
+                c.label(L::Reasoning),
+                L::OptionDefault,
+            ),
+            (
+                EditField::AgentMode,
+                self.t(K::ExecutionMode),
+                L::OptionDefault,
+            ),
         ] {
-            if f == EditField::AgentModel
-                && !c
-                    .agent
-                    .current()
-                    .and_then(capabilities)
-                    .is_some_and(|caps| caps.supports_model_selection)
-            {
+            let raw = matches!(
+                f,
+                EditField::AgentModel | EditField::AgentMode | EditField::AgentReasoning
+            );
+            if raw && self.live.connected() {
                 continue;
-            }
-            if f == EditField::AgentModel
-                && let Some(p) = c.agent.current()
-            {
-                let models = c.agent.models(p, c.label(L::SystemDefault));
-                let picker = self.select(
-                    "catalog-model",
-                    p.default_model.clone(),
-                    models,
-                    cx,
-                    |c, v| {
-                        if let Some(p) = c.agent.current_mut() {
-                            p.default_model = v
-                        }
-                    },
-                );
-                panel = panel.child(
-                    self.field(
-                        title.clone(),
-                        hint,
-                        col()
-                            .debug_selector(|| "agent-model".into())
-                            .child(picker)
-                            .when(c.agent.busy, |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(self.ui().text_muted))
-                                        .child(self.t(K::DiscoveringModels)),
-                                )
-                            }),
-                        narrow,
-                    ),
-                );
-                if p.adapter_id != "custom" {
-                    continue;
-                }
             }
             let path = matches!(f, EditField::AgentCommand | EditField::AgentWorkDir);
             let controls = row()
@@ -647,7 +596,19 @@ impl Workbench {
                         .flex_shrink_0(),
                     )
                 });
-            panel = panel.child(self.field(title, hint, controls, narrow));
+            let title = if raw {
+                format!("{} · {}", title, c.label(L::Unverified))
+            } else {
+                title
+            };
+            panel = panel.child(self.field(
+                title,
+                hint,
+                controls.when(f == EditField::AgentModel, |d| {
+                    d.debug_selector(|| "agent-model".into())
+                }),
+                narrow,
+            ));
         }
         panel
     }
@@ -670,7 +631,7 @@ impl Workbench {
                 {
                     s.change_settings(w, cx, move |c| {
                         c.reset_input();
-                        c.agent.catalogs.remove(&id);
+
                         c.agent.detection.remove(&id);
                         if let Some(p) = c.agent.current_mut() {
                             if field == EditField::AgentCommand {
@@ -759,7 +720,7 @@ impl Workbench {
                 d.arg_keys
                     .push(format!("arg-{}-{}", p.id, d.next_arg).into());
             }
-            c.agent.catalogs.remove(&c.agent.active);
+
             c.agent.detection.remove(&c.agent.active);
         });
     }
@@ -768,7 +729,7 @@ impl Workbench {
         let a = &c.agent;
         let p = a.current();
         col()
-            .child(self.harness_browser(narrow, cx))
+            .child(self.harness_browser(cx))
             .when_some(p, |d, p| {
                 let Some(caps) = capabilities(p) else {
                     return d;
@@ -779,9 +740,10 @@ impl Workbench {
                         c.label(L::HarnessProtocol),
                         L::ProtocolHint,
                         if caps.supported_protocols.len() <= 1 {
-                            div()
+                            row()
+                                .h(px(22.))
+                                .debug_selector(|| "protocol".into())
                                 .px_2()
-                                .py_1()
                                 .rounded(px(ROW_RADIUS))
                                 .bg(rgb(self.ui().bg_elevated))
                                 .child(
@@ -799,22 +761,7 @@ impl Workbench {
                         },
                         narrow,
                     ))
-                    .when(c.agent.fast(p), |d| {
-                        d.child(self.toggle(
-                            c.label(L::Fast),
-                            L::FastHint,
-                            p.fast_mode,
-                            narrow,
-                            cx,
-                            |s, w, cx| {
-                                s.change_settings(w, cx, |c| {
-                                    if let Some(p) = c.agent.current_mut() {
-                                        p.fast_mode = !p.fast_mode
-                                    }
-                                })
-                            },
-                        ))
-                    })
+                    .child(self.live_fields(narrow, cx))
             })
             .child(self.toggle(
                 c.label(L::AutoSelection),
@@ -872,25 +819,17 @@ fn active_and_options_follow_adapter_capabilities() {
     assert_ne!(codex.protocol, ProtocolKind::Acp);
     assert!(protocols(codex).all(|(p, _)| p != ProtocolKind::Acp));
     assert!(cfg.enabled_profiles().all(|p| p.id != "codex"));
-    let p = cfg.profiles.iter().find(|p| p.id == "dsh").unwrap();
-    assert!(capabilities(p).unwrap().supports_model_selection);
-    cfg.catalogs.insert(
-        "dsh".into(),
-        Arc::new(typeditor_ai::DiscoveredCatalog {
-            models: vec![typeditor_ai::DiscoveredModel {
-                id: p.default_model.clone(),
-                display_name: "Test".into(),
-                supported_efforts: vec![Effort::Medium],
-                default_effort: Some(Effort::Medium),
-                supports_fast_mode: false,
-            }],
-            ..Default::default()
-        }),
-    );
-    cfg.normalize();
-    let dsh = cfg.profiles.iter().find(|p| p.id == "dsh").unwrap();
-    assert_eq!(dsh.effort, Effort::Medium);
-    assert!(!cfg.fast(dsh));
+    for (id, protocol) in [
+        ("agy", ProtocolKind::Acp),
+        ("dsh", ProtocolKind::Acp),
+        ("custom", ProtocolKind::Cli),
+        ("codex", ProtocolKind::AppServerJsonl),
+    ] {
+        assert_eq!(
+            cfg.profiles.iter().find(|p| p.id == id).unwrap().protocol,
+            protocol
+        );
+    }
     for p in &mut cfg.profiles {
         p.enabled = false;
     }
@@ -912,6 +851,7 @@ fn unavailable_chat_has_explicit_copy_and_settings_actions() {
             a.detection.remove("dsh");
             a.current_mut().unwrap().executable_path = Some(tmp.0.join("does-not-exist"));
             s.assistant.open = true;
+            s.sync_chat(w, cx);
             s.assistant
                 .draft
                 .update(cx, |d, cx| d.set_value("Draft", w, cx));
@@ -921,7 +861,8 @@ fn unavailable_chat_has_explicit_copy_and_settings_actions() {
     v.run_until_parked();
     assert!(v.debug_bounds("send-unavailable").is_some());
     assert!(v.debug_bounds("send-chat").is_none());
-    assert!(v.debug_bounds("assistant-model").is_some());
+    assert!(v.debug_bounds("assistant-model").is_none());
+    assert!(v.debug_bounds("assistant-profile").is_some());
     for selector in ["copy-fallback", "configure-chat"] {
         let point = v.debug_bounds(selector).unwrap().center();
         v.simulate_click(point, Default::default());

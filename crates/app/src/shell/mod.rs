@@ -230,8 +230,10 @@ struct OverlayState {
 struct AssistantState {
     open: bool,
     origin: Option<PathBuf>,
-    refused: bool,
+    token_serial: u64,
     chat: chat::Conversation,
+    slash: Option<assistant::SlashMenu>,
+    review: chat::Review,
     trace_open: bool,
     copied: bool,
     _draft_events: Subscription,
@@ -266,6 +268,7 @@ pub struct Workbench {
     nav: NavSync,
     overlay: OverlayState,
     assistant: AssistantState,
+    live: chat::Connection,
     home: WelcomeState,
     activity: ActivityState,
 }
@@ -352,6 +355,8 @@ impl ActivityState {
 impl Workbench {
     fn new(settings: Settings, tr: I18nBundle, w: &mut Window, cx: &mut Cx) -> Self {
         let theme = settings.theme();
+        cx.on_release(|s, cx| s.assistant.chat.math.retire(None, cx))
+            .detach();
         let mut shell = Self {
             motion: motion::WorkbenchMotion::new(),
             session: WorkspaceSession::new(theme, &tr, &settings, w, cx),
@@ -369,6 +374,7 @@ impl Workbench {
                 notice: None,
             },
             assistant: AssistantState::new(None, w, cx),
+            live: Default::default(),
             home: WelcomeState {
                 tab: K::WelcomeProjects,
                 search: cx.new(|cx| {

@@ -22,6 +22,7 @@ fn setup(value: &str) -> (Rope, syntax::Parser, SyntaxColorTokens) {
 }
 
 fn show(cache: &mut Cache, lines: Range<usize>) {
+    cache.columns = 56;
     cache.layout.first = lines.start;
     cache.layout.window = lines.start as f64..lines.end as f64;
     cache.layout.rows = lines
@@ -39,6 +40,7 @@ fn e3_graphemes_use_display_columns_for_marks_emoji_and_tabs() {
     render::cells(
         "\u{301}a\u{301}中👩🏽‍💻🇨🇳❤️\tＢ\u{200b}X",
         4,
+        56,
         |x, w, _, _| ranges.push((x, w)),
     );
     assert_eq!(
@@ -46,27 +48,53 @@ fn e3_graphemes_use_display_columns_for_marks_emoji_and_tabs() {
         [(0, 1), (1, 2), (3, 2), (5, 2), (7, 2), (12, 2), (14, 1)]
     );
     let mut count = 0;
-    render::cells(&"一".repeat(10000), 2, |_, _, _, _| count += 1);
-    assert_eq!(count, 16);
+    render::cells(&"一".repeat(10000), 2, 56, |_, _, _, _| count += 1);
+    assert_eq!(count, 28);
+    let mut count = 0;
+    render::cells(&"A".repeat(100), 2, 56, |_, _, _, _| count += 1);
+    assert_eq!(count, 56);
+}
+
+#[test]
+fn overview_follows_measured_columns_without_crowding_the_editor() {
+    let budget = |pane, advance| columns(pane, pane - 84., advance);
+    assert_eq!(budget(519., 9.), 0);
+    assert_eq!(budget(520., 20.), 32);
+    assert_eq!(budget(672., 9.), 56);
+    assert!(budget(850., 9.) > budget(672., 9.));
+    assert!(budget(850., 16.) < budget(850., 9.));
+    for pane in 520..=1800 {
+        let pane = pane as f32;
+        let w = width(budget(pane, 6.));
+        assert!((48. ..=(pane * 0.14).min(128.)).contains(&w));
+    }
+}
+
+#[test]
+fn ink_boost_keeps_spaces_clear_and_restores_fine_strokes() {
+    let ink = &*render::INK;
+    assert_eq!((ink[0], ink[255]), (0, 255));
+    assert!(ink.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!((200..=205).contains(&ink[102]));
 }
 
 #[test]
 fn native_cells_share_edges_at_fractional_dpi_and_projected_hits() {
-    for (scale, w, h) in [(1., 2, 4), (1.25, 3, 5), (1.5, 3, 6), (2., 4, 8)] {
+    for (scale, w, h) in [(1., 2, 3), (1.25, 2, 4), (1.5, 2, 5), (2., 3, 6)] {
         let grid = Grid::new(point(px(0.), px(0.)), scale, 0.);
         assert_eq!(
             (grid.cell(0, 0, 1).width, grid.cell(0, 0, 1).height),
             (w, h)
         );
-        assert_eq!(grid.width(), (64. * scale) as usize);
+        assert_eq!(grid.width(56), (84. * scale) as usize);
         assert_eq!(
-            (0..32).map(|i| grid.cell(0, i, 1).width).sum::<usize>(),
-            grid.width()
+            (0..56).map(|i| grid.cell(0, i, 1).width).sum::<usize>(),
+            grid.width(56)
         );
-        assert_eq!(grid.cell(0, 1, 2).width, h);
+        assert_eq!(grid.cell(0, 0, 2).width, h);
         if scale == 1.25 {
             assert_eq!(grid.cell(0, 1, 1).width, 2);
-            assert_eq!(grid.width(), 80);
+            assert_eq!(grid.width(56), 105);
         }
     }
     let mut cache = Cache::default();
@@ -74,7 +102,7 @@ fn native_cells_share_edges_at_fractional_dpi_and_projected_hits() {
     cache.layout.window = 3.25..151.25;
     let grid = Grid::new(point(px(3.5), px(11.25)), 1.375, 3.25);
     for row in 4..151 {
-        let y = ((11.25 + (row as f64 - 3.25) * 4.) * 1.375).round();
+        let y = ((11.25 + row as f64 * 3.) * 1.375).round() - (3.25_f64 * 3. * 1.375).round();
         assert_eq!(grid.y(row as f64), y);
         let hit = |delta: f64| {
             cache
@@ -134,9 +162,9 @@ fn real_contours_preserve_gray_coverage_spacing_and_token_alpha() {
     let data = image.as_bytes(0).unwrap();
     let pixels = |line: usize, column: usize| {
         let mut out = Vec::new();
-        for y in line * 8..line * 8 + 8 {
-            for x in column * 4..column * 4 + 4 {
-                let i = (y * 128 + x) * 4;
+        for y in line * 6..line * 6 + 6 {
+            for x in column * 3..column * 3 + 3 {
+                let i = (y * 168 + x) * 4;
                 out.push((
                     u32::from_le_bytes([data[i], data[i + 1], data[i + 2], 0]),
                     data[i + 3],
@@ -162,8 +190,8 @@ fn real_contours_preserve_gray_coverage_spacing_and_token_alpha() {
                 (colors.text, colors.heading, colors.comment)
             );
         }
-        assert_eq!(text_a, (f32::from(alpha) * 0.46).round() as u8);
-        assert_eq!(comment_a, (f32::from(alpha) * 0.85).round() as u8);
+        assert_eq!(text_a, (f32::from(alpha) * 0.78).round() as u8);
+        assert_eq!(comment_a, (f32::from(alpha) * 0.92).round() as u8);
     }
     assert!(
         pixels(3, 1)
@@ -187,7 +215,7 @@ fn tiles_survive_unrelated_edits_and_reject_obsolete_dpi_fonts_and_projection() 
             .render(&text, &parser);
         assert_eq!(result.0.len(), 4);
         for chunk in &result.0 {
-            assert_eq!(chunk.image.as_bytes(0).unwrap().len(), 80 * 5 * 64 * 4);
+            assert_eq!(chunk.image.as_bytes(0).unwrap().len(), 105 * 240 * 4);
         }
         let keep = result.0[0].image.clone();
         cache.install(result, cx);
@@ -214,6 +242,13 @@ fn tiles_survive_unrelated_edits_and_reject_obsolete_dpi_fonts_and_projection() 
         cache.install(late, cx);
         assert!(cache.request(2., colors, 2).is_some());
         cache.install(req.render(&text, &parser), cx);
+        cache.columns = 72;
+        let wider = cache.request(2., colors, 2).unwrap();
+        assert!(wider.jobs.iter().all(|j| !j.cached));
+        let wider = wider.render(&text, &parser);
+        assert_eq!(wider.0[0].image.as_bytes(0).unwrap().len(), 216 * 384 * 4);
+        cache.install(wider, cx);
+        assert!(cache.request(2., colors, 2).is_none());
         cache.families.primary = "Libertinus Serif".into();
         let req = cache.request(2., colors, 2).unwrap();
         assert!(req.jobs.iter().all(|j| !j.cached));

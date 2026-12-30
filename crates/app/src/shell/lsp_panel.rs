@@ -1,5 +1,6 @@
 //! Project-scoped Tinymist transport, journal, navigation and edit transactions.
 use super::*;
+use build_log::EventTime;
 use drawer::Page;
 use settings::Label as L;
 use std::{
@@ -118,13 +119,18 @@ impl Project {
             .spawn(move || {
                 let mut cursor = 0;
                 loop {
-                    let mut entries = client.logs_since(cursor);
+                    let entries = client.logs_since(cursor);
                     if let Some(last) = entries.last() {
                         cursor = last.id;
                     }
-                    for e in &mut entries {
-                        sanitize(e, &root);
-                    }
+                    let entries = entries
+                        .into_iter()
+                        .filter_map(|mut event| {
+                            sanitize(&mut event, &root);
+                            let at = EventTime::from_epoch_ms(event.timestamp_ms)?;
+                            Some(ServiceRecord { event, at })
+                        })
+                        .collect();
                     if send.send_blocking((client.telemetry(), entries)).is_err() {
                         break;
                     }
@@ -532,44 +538,55 @@ fn sanitize(e: &mut LspLogEntry, root: &Path) {
         _ => e.detail = "[redacted]".into(),
     }
 }
-fn level(level: LspLogLevel) -> &'static str {
+/// Keep a single narrow glyph column. Speech and support logs use full names.
+fn level(level: LspLogLevel) -> (&'static str, &'static str) {
     match level {
-        LspLogLevel::Lifecycle => "LIFECYCLE",
-        LspLogLevel::Request => "REQ",
-        LspLogLevel::Response => "OK",
-        LspLogLevel::Notification => "INFO",
-        LspLogLevel::Warning => "WARN",
-        LspLogLevel::Error => "ERR",
+        LspLogLevel::Lifecycle => ("◆", "LIFECYCLE"),
+        LspLogLevel::Request => ("→", "REQUEST"),
+        LspLogLevel::Response => ("←", "RESPONSE"),
+        LspLogLevel::Notification => ("i", "NOTIFICATION"),
+        LspLogLevel::Warning => ("!", "WARNING"),
+        LspLogLevel::Error => ("×", "ERROR"),
     }
 }
-fn timestamp(ms: u64) -> String {
-    format!(
-        "[{:02}:{:02}:{:02}.{:03}]",
-        ms / 3600000 % 24,
-        ms / 60000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
+
+struct ServiceRecord {
+    event: LspLogEntry,
+    at: EventTime,
 }
+
 fn latency(e: &LspLogEntry) -> String {
     e.elapsed_ms
         .map_or_else(String::new, |v| format!("{v:.1} ms"))
 }
-fn line(e: &LspLogEntry) -> String {
-    format!(
-        "{} {} {} {} {}",
-        timestamp(e.timestamp_ms),
-        level(e.level),
-        e.method,
-        e.detail,
-        latency(e)
-    )
+impl ServiceRecord {
+    fn line(&self) -> String {
+        let e = &self.event;
+        format!(
+            "{} {} {} {} {}",
+            self.at.full(),
+            level(e.level).1,
+            e.method,
+            e.detail,
+            latency(e)
+        )
+    }
 }
+
+fn service_log(entries: &[Arc<ServiceRecord>], exported: EventTime) -> String {
+    use std::fmt::Write as _;
+    let mut text = format!("Typeditor Tinymist Log\nExported: {}\n\n", exported.full());
+    for record in entries {
+        let _ = writeln!(text, "{}", record.line());
+    }
+    text
+}
+
 #[derive(Default)]
 pub(super) struct Console {
     telemetry: LspTelemetry,
-    entries: VecDeque<Arc<LspLogEntry>>,
-    issues: VecDeque<Arc<LspLogEntry>>,
+    entries: VecDeque<Arc<ServiceRecord>>,
+    issues: VecDeque<Arc<ServiceRecord>>,
     filtered: bool,
     selected: Option<u64>,
     unread: usize,
@@ -580,7 +597,7 @@ impl Console {
     pub(super) fn len(&self) -> usize {
         self.visible().len()
     }
-    fn visible(&self) -> &VecDeque<Arc<LspLogEntry>> {
+    fn visible(&self) -> &VecDeque<Arc<ServiceRecord>> {
         if self.filtered {
             &self.issues
         } else {
@@ -590,17 +607,17 @@ impl Console {
     fn update(
         &mut self,
         t: LspTelemetry,
-        entries: Vec<LspLogEntry>,
+        entries: Vec<ServiceRecord>,
         scroll: &UniformListScrollHandle,
     ) {
-        if entries.iter().any(|e| e.method == "restart") {
+        if entries.iter().any(|e| e.event.method == "restart") {
             self.restarting = false
         }
         self.telemetry = t;
         let mut added = 0;
         let before = self.len();
         for entry in entries {
-            let issue = matches!(entry.level, LspLogLevel::Warning | LspLogLevel::Error);
+            let issue = matches!(entry.event.level, LspLogLevel::Warning | LspLogLevel::Error);
             let entry = Arc::new(entry);
             if issue {
                 self.issues.push_back(entry.clone())
@@ -610,10 +627,14 @@ impl Console {
             if self.entries.len() > 1000
                 && let Some(old) = self.entries.pop_front()
             {
-                if self.issues.front().is_some_and(|e| e.id == old.id) {
+                if self
+                    .issues
+                    .front()
+                    .is_some_and(|e| e.event.id == old.event.id)
+                {
                     self.issues.pop_front();
                 }
-                if self.selected == Some(old.id) {
+                if self.selected == Some(old.event.id) {
                     self.selected = None
                 }
             }
@@ -706,7 +727,7 @@ impl Workbench {
         let entries: Vec<_> = c
             .visible()
             .iter()
-            .filter(|e| c.selected.is_none_or(|id| id == e.id))
+            .filter(|e| c.selected.is_none_or(|id| id == e.event.id))
             .cloned()
             .collect();
         if entries.is_empty() {
@@ -717,11 +738,7 @@ impl Workbench {
             w,
             cx,
             move || -> io::Result<Option<String>> {
-                let text = entries
-                    .iter()
-                    .map(|e| line(e))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = service_log(&entries, EventTime::now());
                 if !export {
                     return Ok(Some(text));
                 }
@@ -755,7 +772,7 @@ impl Workbench {
         let pid = t.pid.map_or_else(|| "—".into(), |p| p.to_string());
         let main = t.main_file.as_deref().map_or_else(|| "—".into(), name);
         let info = format!(
-            "PID {pid}   {} {}   OK {}   ERR {}",
+            "{} {}   OK {}   ERR {}",
             self.bilingual("文档", "Docs"),
             t.open_documents,
             t.requests_completed,
@@ -767,11 +784,18 @@ impl Workbench {
         let enabled =
             self.settings.lsp_enabled && t.status != LspStatus::Starting && !console.restarting;
         let restart = self.bilingual("重启 Tinymist", "Restart Tinymist");
+        let pid = div()
+            .debug_selector(|| "lsp-pid".into())
+            .flex_shrink_0()
+            .text_color(rgb(self.ui().text_secondary))
+            .child(format!("PID {pid}"));
         let details = div()
+            .debug_selector(|| "lsp-counts".into())
             .min_w_0()
             .truncate()
             .text_color(rgb(self.ui().text_secondary))
             .child(info);
+        let mut pid = Some(pid);
         let mut bar = row()
             .gap(px(12.))
             .h(px(34.))
@@ -792,8 +816,10 @@ impl Workbench {
                     .child(status.clone())
                     .tooltip(move |w, cx| Tooltip::new(status.clone()).build(w, cx)),
             )
+            .when(!compact, |bar| bar.children(pid.take()))
             .child(
                 div()
+                    .debug_selector(|| "lsp-main".into())
                     .flex_1()
                     .min_w_0()
                     .text_ellipsis_middle()
@@ -844,11 +870,14 @@ impl Workbench {
             .border_b_1()
             .border_color(rgb(self.ui().border_subtle))
             .child(bar)
-            .children(details)
+            .when_some(details, |d, counts| {
+                d.child(row().gap(px(12.)).children(pid).child(counts))
+            })
     }
     pub(super) fn lsp_row(&self, i: usize, base: Stateful<Div>, cx: &mut Cx) -> Option<AnyElement> {
         let c = &self.session.drawer.service;
-        let e = c.visible().get(i)?;
+        let record = c.visible().get(i)?;
+        let e = &record.event;
         let id = e.id;
         let selected = c.selected == Some(id);
         let palette = self.theme.mode().surfaces();
@@ -858,20 +887,20 @@ impl Workbench {
             LspLogLevel::Response => palette.emerald,
             _ => palette.neutral,
         };
-        let hint = line(e);
+        let hint = record.line();
         let compact = self.layout.grid.center < 570.;
-        let mut time = timestamp(e.timestamp_ms);
-        if compact {
-            time.truncate(9);
-            time.push(']')
-        }
-        let tag = level(e.level);
+        let time = record.at.clock();
+        let (tag, _) = level(e.level);
         Some(
             base.when(i + 1 == c.len(), |row| {
                 row.debug_selector(|| "lsp-tail".into())
             })
             .tab_index(0)
+            .role(Role::ListBoxOption)
+            .aria_selected(selected)
+            .aria_label(hint.clone())
             .cursor_pointer()
+            .text_size(px(12.))
             .font_family("monospace")
             .gap(px(8.))
             .when(selected, |d| {
@@ -879,7 +908,9 @@ impl Workbench {
             })
             .child(
                 div()
-                    .w(px(if compact { 76. } else { 102. }))
+                    .debug_selector(move || format!("lsp-clock-{i}"))
+                    .min_w(px(96.))
+                    .whitespace_nowrap()
                     .flex_shrink_0()
                     .text_color(rgb(self.ui().text_muted))
                     .child(time),
@@ -888,13 +919,11 @@ impl Workbench {
                 div()
                     .text_color(rgb(color))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(if compact { 32. } else { 68. }))
+                    .debug_selector(move || format!("lsp-level-{i}"))
+                    .w(px(20.))
+                    .text_center()
                     .flex_shrink_0()
-                    .child(if compact && tag == "LIFECYCLE" {
-                        "LIFE"
-                    } else {
-                        tag
-                    }),
+                    .child(tag),
             )
             .child(
                 div()
@@ -1186,6 +1215,46 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn both_drawers_agree_across_midnight_and_distinguish_utc_fallback() {
+        use time::{OffsetDateTime, UtcOffset};
+        let east = UtcOffset::from_hms(8, 0, 0).unwrap();
+        for (ms, date, clock) in [
+            (57_599_999_u64, "1970-01-01", "[23:59:59.999]"),
+            (57_600_000, "1970-01-02", "[00:00:00.000]"),
+            (62_852_931, "1970-01-02", "[01:27:32.931]"),
+        ] {
+            let utc =
+                OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).unwrap();
+            let at = EventTime::at_offset(utc, Some(east));
+            let event = LspLogEntry {
+                id: 1,
+                timestamp_ms: ms,
+                level: LspLogLevel::Request,
+                method: "initialize".into(),
+                detail: String::new(),
+                elapsed_ms: None,
+            };
+            let record = Arc::new(ServiceRecord { event, at });
+            assert!(build_log::tests::build_clock(at).starts_with(clock));
+            assert_eq!(record.at.clock(), clock);
+            assert!(record.line().contains("REQUEST initialize"));
+            assert!(
+                service_log(&[record], at).contains(&format!("Exported: {date} {clock} +08:00"))
+            );
+            assert!(
+                !EventTime::at_offset(utc, Some(UtcOffset::UTC))
+                    .full()
+                    .contains("fallback")
+            );
+            assert!(
+                EventTime::at_offset(utc, None)
+                    .full()
+                    .contains("UTC fallback")
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn console_redacts_untrusted_text_and_caps_filtered_history() {
         let mut c = Console::default();
         let entries = (1..=1100)
@@ -1203,22 +1272,70 @@ mod tests {
                     elapsed_ms: None,
                 };
                 sanitize(&mut e, Path::new("."));
-                assert!(!line(&e).contains("secret"));
-                e
+                let record = ServiceRecord {
+                    at: EventTime::from_epoch_ms(e.timestamp_ms).unwrap(),
+                    event: e,
+                };
+                assert!(!record.line().contains("secret"));
+                record
             })
             .collect();
         c.update(Default::default(), entries, &UniformListScrollHandle::new());
         assert_eq!(c.len(), 1000);
         c.filtered = true;
         assert_eq!(c.len(), 500);
-        assert_eq!(c.visible()[0].id, 102);
-        assert_eq!(timestamp(1234), "[00:00:01.234]");
+        assert_eq!(c.visible()[0].event.id, 102);
     }
 
     #[cfg(all(feature = "desktop", debug_assertions))]
     mod desktop {
         use super::*;
         use crate::shell::tests::{WORKFLOW, project_window};
+
+        #[::core::prelude::v1::test]
+        fn service_summary_and_direction_column_preserve_order_and_full_level() {
+            let _guard = WORKFLOW.lock();
+            let (_tmp, app, mut v, shell) = project_window("Hello");
+            v.simulate_accessibility_activation();
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.show_page(Page::Lsp, w, cx);
+                    let service = &mut s.session.drawer.service;
+                    service.entries.clear();
+                    service.entries.push_back(Arc::new(ServiceRecord {
+                        at: EventTime::from_epoch_ms(1234).unwrap(),
+                        event: LspLogEntry {
+                            id: 1,
+                            timestamp_ms: 1234,
+                            level: LspLogLevel::Response,
+                            method: "initialize".into(),
+                            detail: String::new(),
+                            elapsed_ms: Some(2.),
+                        },
+                    }));
+                })
+            });
+            v.run_until_parked();
+            let status = v.debug_bounds("lsp-status").unwrap();
+            let pid = v.debug_bounds("lsp-pid").unwrap();
+            let main = v.debug_bounds("lsp-main").unwrap();
+            let docs = v.debug_bounds("lsp-counts").unwrap();
+            assert!(
+                status.right() <= pid.left()
+                    && pid.right() <= main.left()
+                    && main.right() <= docs.left()
+            );
+            assert_eq!(v.debug_bounds("lsp-level-0").unwrap().size.width, px(20.));
+            assert!(v.debug_bounds("lsp-clock-0").unwrap().size.width >= px(96.));
+            v.update(|w, _| {
+                assert!(
+                    w.debug_a11y_tree_json()
+                        .unwrap()
+                        .contains("RESPONSE initialize")
+                )
+            });
+            app.quit();
+        }
 
         #[::core::prelude::v1::test]
         fn reference_rows_navigate_to_the_exact_utf8_offset() {
@@ -1356,7 +1473,9 @@ mod tests {
                     let s = shell.read(cx);
                     let c = &s.session.drawer.service;
                     matches!(&c.telemetry.status,LspStatus::Ready{version} if version=="0.15.14")
-                        && c.entries.iter().any(|e| e.method == "textDocument/didOpen")
+                        && c.entries
+                            .iter()
+                            .any(|e| e.event.method == "textDocument/didOpen")
                 }) {
                     break;
                 }

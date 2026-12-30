@@ -7,6 +7,7 @@ const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const LICENSE: &str = "MITNC-1.1";
 const REPOSITORY: &str = "github.com/Mornedusk/typeditor";
 const INSET: f32 = 16.;
+const CREDIT_HEIGHT: f32 = 48.;
 const NAME_SIZE: f32 = 13.;
 
 struct Library {
@@ -37,14 +38,19 @@ const TYPSTYLE: Library = library("Typstyle", "0.15.4", "Apache-2.0", L::CreditT
 const MITEX: Library = library("MiTeX", "0.2.4", "Apache-2.0", L::CreditMitex);
 const SYNTECT: Library = library("Syntect", "5.3.0", "MIT", L::CreditSyntect);
 
-// Inspiration and multi-project credits have no single linked crate version.
+const TINYMIST: Library = library(
+    "Tinymist",
+    settings::BUNDLED_TINYMIST,
+    "Apache-2.0",
+    L::CreditTinymist,
+);
 const CREDITS: &[Library] = &[
     TYPST,
     GPUI,
     COMPONENT,
     TYPSTYLE,
     MITEX,
-    library("Tinymist", "", "Apache-2.0", L::CreditTinymist),
+    TINYMIST,
     library("ripgrep", "", "Unlicense / MIT", L::CreditRipgrep),
     library("Ropey", "2.0.0-beta.1", "MIT / Apache-2.0", L::CreditRopey),
     SYNTECT,
@@ -60,12 +66,13 @@ const CREDITS: &[Library] = &[
     ),
 ];
 
-fn engine_lines() -> [String; 2] {
+fn engine_components() -> [String; 3] {
     [
         format!(
             "Typst {} · GPUI {} · gpui-component {}",
             TYPST.version, GPUI.version, COMPONENT.version
         ),
+        format!("{} {}", TINYMIST.name, TINYMIST.version),
         format!(
             "Typstyle {} · MiTeX {} · Syntect {}",
             TYPSTYLE.version, MITEX.version, SYNTECT.version
@@ -73,12 +80,17 @@ fn engine_lines() -> [String; 2] {
     ]
 }
 
+fn engine_lines() -> [String; 2] {
+    let [ui, server, tools] = engine_components();
+    [format!("{ui} · {server}"), tools]
+}
+
 fn version_info() -> String {
-    let [ui, tools] = engine_lines();
+    let [ui, server, tools] = engine_components();
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     format!(
-        "Typeditor {VERSION}\nSystem: {os} ({arch})\nEngine: {ui}\nTools: {tools}\nLicense: {LICENSE}\nhttps://{REPOSITORY}"
+        "Typeditor {VERSION}\nSystem: {os} ({arch})\nEngine: {ui}\nTools: {server} · {tools}\nLicense: {LICENSE}\nhttps://{REPOSITORY}"
     )
 }
 
@@ -189,7 +201,7 @@ impl Workbench {
             .items_start()
             .gap(px(12.))
             .px(px(INSET))
-            .py(px(12.))
+            .py(px(8.))
             .child(assets::BrandMark(44.))
             .child(details)
     }
@@ -211,7 +223,8 @@ impl Workbench {
         let ui = self.ui();
         col()
             .debug_selector(move || format!("credit-{}", lib.name))
-            .py(px(6.))
+            .min_h(px(CREDIT_HEIGHT))
+            .justify_center()
             .child(
                 row()
                     .gap(px(8.))
@@ -247,7 +260,7 @@ impl Workbench {
         let scroll = &self.overlay.about.scroll;
         let name_width = CREDITS
             .iter()
-            .map(|lib| surface::advance(w, lib.name, NAME_SIZE))
+            .map(|lib| surface::selectable_advance(w, cx, lib.name, NAME_SIZE))
             .fold(px(0.), Pixels::max);
         let heading = row()
             .debug_selector(|| "about-credits".into())
@@ -268,11 +281,11 @@ impl Workbench {
             .id("about-libraries")
             .debug_selector(|| "about-viewport".into())
             .size_full()
+            .max_h(px(7. * CREDIT_HEIGHT))
             .track_scroll(scroll)
             .overflow_y_scroll()
             .pl(px(INSET))
             .pr(px(INSET.max(SCROLLBAR_TRACK_WIDTH + 4.)))
-            .pb(px(8.))
             .children(CREDITS.iter().map(|lib| self.about_credit(lib, name_width)));
         col()
             .flex_1()
@@ -285,8 +298,10 @@ impl Workbench {
                 col()
                     .relative()
                     .flex_1()
-                    .rounded_bl(px(DIALOG_RADIUS))
-                    .rounded_br(px(DIALOG_RADIUS))
+                    .min_h_0()
+                    .pb(px(4.))
+                    .rounded_bl(px(DIALOG_RADIUS - 1.))
+                    .rounded_br(px(DIALOG_RADIUS - 1.))
                     .bg(rgb(ui.bg_editor))
                     .child(list)
                     .child(typeditor_theme::vertical_scrollbar!(
@@ -309,6 +324,20 @@ mod tests {
         assert!(include_str!("../../../../LICENSE").contains(LICENSE));
         assert_eq!(CREDITS.len(), 14);
         for lib in CREDITS.iter().filter(|lib| !lib.version.is_empty()) {
+            if lib.name == "Tinymist" {
+                assert_eq!(lib.version, super::settings::BUNDLED_TINYMIST);
+                let ps = include_str!("../../../../scripts/build-tinymist.ps1");
+                let sh = include_str!("../../../../scripts/build-tinymist.sh");
+                assert!(
+                    ps.lines()
+                        .any(|l| l.trim() == format!("$version = '{}'", lib.version))
+                );
+                assert!(
+                    sh.lines()
+                        .any(|l| l.trim() == format!("version={}", lib.version))
+                );
+                continue;
+            }
             let name = match lib.name {
                 "Typstyle" => "typstyle-core".to_owned(),
                 "GPUI (Zed)" => "gpui".to_owned(),
@@ -329,6 +358,7 @@ mod tests {
         for name in ["grep-searcher", "grep-regex", "ignore", "globset"] {
             assert!(manifest.contains(&format!("\n{name} = ")));
         }
+        assert!(super::engine_lines()[0].contains("Tinymist 0.15.14"));
         let summary = version_info();
         for value in [
             env!("CARGO_PKG_VERSION"),
@@ -338,6 +368,7 @@ mod tests {
             "Typst 0.15.1",
             "GPUI 0.3.0",
             "gpui-component 1.2.0",
+            "Tools: Tinymist 0.15.14",
             "Typstyle 0.15.4",
             "MiTeX 0.2.4",
             "Syntect 5.3.0",
@@ -435,6 +466,8 @@ mod layout_tests {
         let _lane = WORKFLOW.lock();
         let (_dir, app, mut v, shell) = project_window("Hello");
         for light in [false, true] {
+            let scale = if light { 1.25 } else { 1. };
+            v.simulate_scale_factor_change(scale);
             for (width, height) in [(1280., 800.), (760., 480.)] {
                 v.simulate_resize(size(px(width), px(height)));
                 let focus = v.update(|w, cx| {
@@ -460,7 +493,8 @@ mod layout_tests {
                 assert!(dialog.left() >= px(16.) && dialog.right() <= px(width - 16.));
                 assert!(dialog.top() >= px(16.) && dialog.bottom() <= px(height - 16.));
                 assert_eq!(header.size.height, px(40.));
-                assert_eq!(copy.size.height, px(26.));
+                // A 26px control is 32.5 physical pixels at 125% DPI.
+                assert!(((copy.size.height - px(26.)) * scale).abs() <= px(0.5));
                 assert!(header.bottom() <= identity.top() && identity.bottom() <= heading.top());
                 assert!(heading.bottom() <= list.top() && list.bottom() < dialog.bottom());
                 let version = bounds(&mut v, concat!("about-v", env!("CARGO_PKG_VERSION")));
@@ -473,6 +507,24 @@ mod layout_tests {
                     bounds(&mut v, "credit-version-Typst").left(),
                     bounds(&mut v, "credit-version-gpui-component").left()
                 );
+                let server = bounds(&mut v, "credit-version-Tinymist");
+                assert_eq!(server.left(), bounds(&mut v, "credit-version-Typst").left());
+                let role = v.update(|_, cx| shell.read(cx).settings.label(L::CreditTinymist));
+                assert_eq!(
+                    role,
+                    if light {
+                        "Bundled Typst language server (LSP)"
+                    } else {
+                        "随附的 Typst 语言服务器（LSP）"
+                    }
+                );
+                if height == 800. {
+                    assert!(
+                        bounds(&mut v, "credit-ripgrep").bottom() <= list.bottom(),
+                        "{list:?}"
+                    );
+                    assert!(bounds(&mut v, "credit-Ropey").top() >= list.bottom());
+                }
                 v.simulate_keystrokes("end");
                 v.run_until_parked();
                 let last = bounds(&mut v, "credit-Lucide & Codicons");

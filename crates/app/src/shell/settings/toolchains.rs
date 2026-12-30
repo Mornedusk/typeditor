@@ -32,6 +32,14 @@ fn locked_version(name: &str) -> Option<&'static str> {
     VERSIONS.get(name).copied()
 }
 
+fn restart_disabled(enabled: bool, status: Option<&LspStatus>) -> Option<L> {
+    if !enabled {
+        Some(L::EnableService)
+    } else {
+        matches!(status, None | Some(LspStatus::Starting)).then_some(L::CheckVersion)
+    }
+}
+
 impl Workbench {
     pub(super) fn embedded_tool(&self, name: &str) -> Div {
         let c = &self.settings;
@@ -111,7 +119,7 @@ impl Workbench {
     }
     pub(super) fn tinymist_field(&self, w: &Window, cx: &mut Cx) -> Div {
         let c = &self.settings;
-        let version = "0.15.14";
+        let version = BUNDLED_TINYMIST;
         let bundled = format!("{} {version}", c.label(L::Bundled));
         let live = self.session.project.as_ref().map(|_| self.lsp_status());
         let status = live.as_ref().or_else(|| {
@@ -130,7 +138,7 @@ impl Workbench {
                 let _ = shell.update(cx, |s, cx| s.probe_server(false, w, cx));
             });
         }
-        let restartable = c.lsp_enabled && !matches!(status, None | Some(LspStatus::Starting));
+        let disabled = restart_disabled(c.lsp_enabled, status);
         let (ok, text) = match status {
             Some(LspStatus::Ready { version: v })
                 if c.lsp_override_path.is_none() && v != version =>
@@ -157,20 +165,19 @@ impl Workbench {
             )
             .child(
                 row().child(
-                    self.form_button(
+                    self.form_button_if(
                         "settings-restart-lsp",
-                        "retry",
-                        c.label(L::Restart),
+                        ("retry", c.label(L::Restart)),
                         true,
+                        disabled,
                         cx,
                         move |s, w, cx| {
-                            if restartable && s.commit_pending(w, cx) {
+                            if s.commit_pending(w, cx) {
                                 s.probe_server(true, w, cx)
                             }
                         },
                     )
-                    .debug_selector(|| "settings-restart-lsp".into())
-                    .when(!restartable, |d| d.opacity(0.55).cursor_default()),
+                    .debug_selector(|| "settings-restart-lsp".into()),
                 ),
             )
     }
@@ -238,4 +245,27 @@ fn count_fonts(dir: PathBuf) -> io::Result<usize> {
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn restart_requires_enabled_and_settled_service() {
+    assert_eq!(
+        restart_disabled(false, Some(&LspStatus::Stopped)),
+        Some(L::EnableService)
+    );
+    assert_eq!(restart_disabled(true, None), Some(L::CheckVersion));
+    assert_eq!(
+        restart_disabled(true, Some(&LspStatus::Starting)),
+        Some(L::CheckVersion)
+    );
+    assert_eq!(
+        restart_disabled(
+            true,
+            Some(&LspStatus::Ready {
+                version: BUNDLED_TINYMIST.into()
+            })
+        ),
+        None
+    );
 }

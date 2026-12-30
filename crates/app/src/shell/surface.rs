@@ -156,6 +156,25 @@ pub(super) fn advance(w: &Window, text: &str, font_size: f32) -> Pixels {
         .width
         .ceil()
 }
+/// Fit the same label before and after selection, including fractional DPI.
+pub(super) fn selectable_advance(w: &Window, cx: &App, text: &str, size: f32) -> Pixels {
+    use gpui_component::ActiveTheme;
+    let mut run = w.text_style().to_run(text.len());
+    run.font.family = cx.theme().font_family.clone();
+    let label = SharedString::from(text.to_owned());
+    let mut width = px(0.);
+    for weight in [FontWeight::NORMAL, FontWeight::SEMIBOLD] {
+        run.font.weight = weight;
+        width = width.max(
+            w.text_system()
+                .shape_line(label.clone(), px(size), std::slice::from_ref(&run), None)
+                .width,
+        );
+    }
+    let scale = w.scale_factor();
+    (width * scale).ceil() / scale
+}
+
 impl Workbench {
     pub(super) fn floating_toolbar(
         &self,

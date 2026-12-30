@@ -62,16 +62,6 @@ fn menu_origin(at: Pixels, extent: Pixels, limit: Pixels, prefer_before: bool) -
     origin.clamp(start, (end - extent).max(start))
 }
 
-fn label_width(w: &Window, label: &str) -> Pixels {
-    let mut run = w.text_style().to_run(label.len());
-    run.font.weight = FontWeight::SEMIBOLD;
-    w.text_system()
-        .shape_line(label.to_owned().into(), px(LABEL_SIZE), &[run], None)
-        .width
-        .ceil()
-        .max(surface::advance(w, label, LABEL_SIZE))
-}
-
 // The shell asset set has no lightbulb yet. Use the same monochrome 16 px mask grammar.
 fn menu_icon(glyph: &'static str, ink: u32) -> Div {
     if glyph == "lightbulb" {
@@ -152,19 +142,13 @@ impl MenuRow {
         )
     }
 
-    fn measured_width(&self, w: &Window, columns: Columns) -> Pixels {
+    fn measured_width(&self, w: &Window, cx: &App, columns: Columns) -> Pixels {
         let inset = px(2. * (MENU_INSET + ROW_PADDING));
         if self.is_heading() {
-            let mut run = w.text_style().to_run(self.label.len());
-            run.font.weight = FontWeight::SEMIBOLD;
-            return inset
-                + w.text_system()
-                    .shape_line(self.label.clone().into(), px(DETAIL_SIZE), &[run], None)
-                    .width
-                    .ceil();
+            return inset + surface::selectable_advance(w, cx, &self.label, DETAIL_SIZE);
         }
         // advance shapes the full run with the window font and rounds up.
-        let mut text = label_width(w, &self.label);
+        let mut text = surface::selectable_advance(w, cx, &self.label, LABEL_SIZE);
         if let Some(desc) = &self.description {
             text = text.max(surface::advance(w, desc, DETAIL_SIZE));
         }
@@ -429,7 +413,7 @@ impl ContextMenu {
             let labels = self
                 .items
                 .iter()
-                .map(|r| label_width(w, &r.label))
+                .map(|r| surface::selectable_advance(w, cx, &r.label, LABEL_SIZE))
                 .max()
                 .unwrap_or_default();
             let keys = self
@@ -443,10 +427,14 @@ impl ContextMenu {
         } else {
             self.items
                 .iter()
-                .map(|item| item.measured_width(w, columns) + rounding)
+                .map(|item| item.measured_width(w, cx, columns) + rounding)
                 .fold(px(176.), Pixels::max)
         };
-        let width = (desired + gutter).min((limit.width - px(2. * MENU_MARGIN)).max(px(0.)));
+        // Anchored popovers round their origin to logical pixels. Round the
+        // card out before clamping so its far edge retains the safe margin.
+        let width = (desired + gutter)
+            .ceil()
+            .min((limit.width - px(2. * MENU_MARGIN)).max(px(0.)));
         let (ambient, contact) = match theme.mode() {
             ThemeMode::Dark => (0.32, 0.18),
             ThemeMode::Light => (0.10, 0.06),
@@ -981,7 +969,8 @@ mod tests {
             assert!(
                 card.size.width >= px(248.)
                     && card.right() <= px(1432.)
-                    && card.bottom() <= px(892.)
+                    && card.bottom() <= px(892.),
+                "{card:?}"
             );
             assert_eq!(row.size.height, px(26.));
             assert_eq!(row.left() - card.left(), px(6.));

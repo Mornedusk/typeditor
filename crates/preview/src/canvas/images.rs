@@ -32,9 +32,10 @@ pub(super) fn into_image(buffer: BgraBuffer) -> Arc<RenderImage> {
 pub(super) struct Drawn {
     pub id: BuildId,
     pub sequence: u64,
-    // A tile is never a scalable backing for the whole page.
+    // Only a whole page from the preceding publication can bridge a refresh.
     pub key: Option<RasterKey>,
-    pub low: bool,
+    pub density: f32,
+    pub paper: PaperColorMode,
 }
 
 #[derive(Default)]
@@ -161,15 +162,10 @@ impl Images {
             .ok()
     }
 
-    pub fn warm(&self, key: RasterKey) -> bool {
-        self.previous.contains(&key) && self.resident.contains_key(&key)
-    }
-
     pub fn paint(
         &mut self,
         key: RasterKey,
         paper: Bounds<Pixels>,
-        backing: Option<gpui::Hsla>,
         engine: &mut RenderEngine,
         window: &mut Window,
     ) -> bool {
@@ -180,11 +176,6 @@ impl Images {
         let Some(image) = self.resident.get(&key) else {
             return false;
         };
-        // Transparent native tiles replace their backing instead of
-        // compositing the same glyphs twice at two different densities.
-        if let Some(color) = backing {
-            window.paint_quad(gpui::fill(paper, color));
-        }
         // No clock reads for warm draws. paint_image is synchronous and
         // cannot be interrupted, so elapsed time gates the next admission.
         let start = (before != self.uploaded).then(Instant::now);

@@ -1,11 +1,11 @@
-use super::{Failure, Instant, Process, remaining};
+use super::{Instant, Process, remaining};
 use std::{
     io::{self, Read},
     os::unix::process::CommandExt,
     process::Command,
 };
 
-pub(super) use std::os::fd::AsRawFd as Pipe;
+pub(in crate::adapters) use std::os::fd::AsRawFd as Pipe;
 
 #[repr(C)]
 struct PollFd {
@@ -35,7 +35,7 @@ impl Drop for Group {
     }
 }
 
-pub(super) fn spawn(command: &mut Command, deadline: Instant) -> Result<Process, Failure> {
+pub(super) fn spawn(command: &mut Command, deadline: Instant) -> io::Result<Process> {
     remaining(deadline)?;
     let child = command.process_group(0).spawn()?;
     Ok(Process {
@@ -44,7 +44,10 @@ pub(super) fn spawn(command: &mut Command, deadline: Instant) -> Result<Process,
     })
 }
 
-pub(super) fn read_ready(pipe: &mut (impl Pipe + Read), buf: &mut [u8]) -> io::Result<usize> {
+pub(in crate::adapters) fn read_ready(
+    pipe: &mut (impl Pipe + Read),
+    buf: &mut [u8],
+) -> io::Result<usize> {
     const POLLIN: i16 = 1;
     let mut fd = PollFd {
         fd: pipe.as_raw_fd(),

@@ -18,13 +18,14 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
  ├── 智写产品部 (AI Writing Product Studio · GPT-6.3-Astra Lead + Worker Pool)
  │    Owns: docs/design/06–07 & crates/ai (thin multi-harness plugin sockets)
  ├── 美学规范院 (Visual Craft & Design Studio · GPT-6.3-Astra Lead + Worker Pool)
- │    Owns: docs/design/08,10,11 & UI/UX pixel-level visual audits
+ │    Owns: docs/design/08,10–13 & UI/UX pixel-level visual/motion audits
  └── 架构审计院 (Architecture & Code Quality Audit Division · GPT-6.3-Astra Lead + Worker Pool)
-      Owns: Independent Code Complete 2 structural audits, coupling/cohesion gates, and adversarial review before release
+      Owns: First-principles architecture & tree-hierarchy audits, pure-Rust time/space & multi-core/GPU bottleneck reviews, Code Complete 2 gates, and adversarial review before release
 ```
 
 ### Chief Architect & Engineering Discipline (Non-Negotiable)
-- **Strict Review & Rejection Gate**: Chief Architect owns system architecture and ruthless code review. Any code that violates architectural boundaries, performance budgets, or quality bars MUST be **rejected and sent back for rewrite** — never merged out of convenience.
+- **First-Principles Concept → Architecture → Code**: Every UI, render, VFS, editor, and AI subsystem MUST form a clean, explicit tree hierarchy (`WindowFrame → ChromeStrips + WorkspacePaneGrid → Pane(IslandFrame + PaneHeader + PaneViewport)`, dynamic layout constraint solver, layered `AssetSource`, single-source `SurfaceTokens` / `MotionTokens`, ultra-thin AI CLI passthrough). Never assume an existing design is reasonable — every architectural audit MUST challenge tree hierarchy, cohesion, and abstraction boundaries FIRST before hunting line-level bugs.
+- **Strict Review & Adversarial Adjudication Gate**: Chief Architect owns system architecture and ruthless code review, engaging in independent adversarial adjudication with the Architecture Audit Division (upholding every genuine architectural/performance/dead-code flaw and rejecting dogmatic over-engineering). Any substandard code MUST be **rejected and sent back for rewrite** — never merged out of convenience.
 - **Grow From Architecture, Never Patch Around**: Every feature must grow cleanly from the layered architecture. **Band-aid patches are strictly forbidden.**
 - **Delete First, Then Build**: Before modifying existing logic, aggressively delete dead code, obsolete paths, and unused shims. Zero legacy compatibility layers.
 - **Root-Cause Bug Fixing**: Never treat symptoms in isolation. Synthesize all observed failure signals to isolate the true root cause, then deliver a fundamental fix.
@@ -71,17 +72,19 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
 
 ## 3. Core Product & Engineering Mandates
 
-### Performance (Non-Negotiable)
-- **240 Hz Smoothness on 3,000-Page Documents**: Frame period `4.16 ms`; GPUI foreground work P99 `<= 3.5 ms`; per-frame GPU texture upload throttled (`<= 2 MiB` / `<= 0.6 ms` for batching, while always admitting the first crisp HiDPI visible page per frame).
-- **Razor-Sharp HiDPI Preview Without Performance Sacrifice**: Preview rendering MUST deliver crisp, native-DPI quality across all integer and fractional display scales (`1×`, `1.25×`, `1.5×`, `1.75×`, `2×`, `2.25×`, `3×`, 4K/Retina — any `window_scale`) and zoom levels (`实际大小`, `适合页宽`, `适合整页`, presets, arbitrary %, `Ctrl+wheel`) — NEVER silently downscale visible pages into blurry thumbnails to satisfy a low byte cap.
-- **Zero Main-Thread Blocking**: Compilation, rasterization, diffing, file I/O, font/package loading, PDF/PNG/SVG export, and dropping large `Arc<PagedDocument>` snapshots MUST run off the UI thread.
-- **Real Algorithms Only**: `ropey::Rope` + `typst-syntax` incremental `Source::edit()` + viewport-bounded 3-mode highlighting; in-process real-time Watch with single-flight coalescing, adaptive EWMA debounce, `comemo::evict`, and `notify` reverse-index; `f64` prefix-sum virtual layout (`O(log N)`), BLAKE3 `PageDigest` diffing, 256 MiB byte-budget LRU + `cx.drop_image`, 64-item priority cancellation heap.
+### Performance Philosophy: Hard Floor, Uncapped Ceiling · Multi-Core + GPU First · Space-for-Time (Non-Negotiable)
+- **Hard Floor, Uncapped Ceiling Across Every Subsystem**: Performance applies equally to **Editor, IDE Core (VFS/Compiler/Index), Preview, AI Passthrough, and Shell UI**. Built from scratch in pure Rust with zero legacy baggage, Typeditor MUST guarantee a strict non-negotiable floor while continuously pushing the performance ceiling upward — if pure Rust doesn't feel dramatically faster than legacy IDEs, the design has failed.
+- **Maximize Time & Space Efficiency; Trade Space for Time on Conflict**: Use rock-solid asymptotic data structures (`ropey::Rope`, `rpds::HashTrieMapSync`, `f64` prefix-sum `O(log N)` layout index, `O(1)` normalized-path hash maps, `O(1)` byte-budgeted LRU, BLAKE3 incremental `PageDigest`, `BinaryHeap` priority cancellation, and mature embedded stores such as SQLite if persistent indexing ever warrants it). Whenever time efficiency and memory footprint conflict, decisively **trade space for time** (generous RAM-scaled warm native-DPI preview caches, pre-rendered directional ahead-of-viewport native buffers, chunk-cached VS Code micro-glyph Minimap textures, incremental `comemo` memoization).
+- **Multi-Core Parallelism & GPU-First Architecture (Typst-Grade)**: Design every compute-heavy stage from day one for **multi-core CPU parallelism** (adaptive hardware-core worker pools for preview tile rasterization, parallel page digesting/indexing/export, off-thread incremental analysis & vector math) and **GPU-first compositing** via GPUI (Metal / D3D11 / Vulkan GPU-resident `RenderImage` textures & vector paths composited at **240 Hz** with zero redundant CPU redraws).
+- **240 Hz Smoothness on 3,000-Page Documents**: Frame period `4.16 ms`; GPUI foreground work P99 `<= 3.5 ms`; zero idle animation frames (`0%` idle CPU when motion settles); per-frame GPU texture upload throttled while always admitting visible HiDPI pages without stutter.
+- **Razor-Sharp Native-DPI Preview & Zero Blurry-to-Sharp Flash**: Render AND prefetch adjacent pages at exact physical density `zoom * (96/72) * window_scale` across all integer and fractional scales (`1×`–`3×`, 4K/Retina) with bounded SVG/raster tile crops and aggressive off-viewport job cancellation — NEVER silently downscale visible or prefetched pages into blurry bucket thumbnails.
+- **Zero Main-Thread Blocking**: Compilation, rasterization, diffing, file I/O, font/package loading, PDF/PNG/SVG export, AI subprocess streaming, and dropping large `Arc<PagedDocument>` snapshots MUST run off the UI thread.
 
 ### Core IDE Capabilities
-- **Production Bidirectional Jump**: Real `typst_ide::jump_from_click` & `jump_from_cursor` across `#include` chapters, math, headings, internal links, and 1×/2× DPI; exact logical-px ↔ pt mapping; anti-feedback sync lock; 600 ms editor pulse & 700 ms preview teal beacon.
+- **Production Bidirectional Jump**: Real `typst_ide::jump_from_click` & `jump_from_cursor` across `#include` chapters, math, headings, internal links, and 1×/2× DPI; exact logical-px ↔ pt mapping; anti-feedback sync lock; crisp 900 ms editor pulse & preview teal beacon.
 - **Zero-Blank-Flash Error Recovery**: Compile errors preserve the last valid rendered snapshot with a subtle 6% dim overlay and non-blocking banner.
-- **Layer-0 i18n**: Strongly typed `TextKey` + `I18nBundle` (`crates/theme`). v1 ships 100% Simplified Chinese (`分栏` / `专注写作` / `审阅`, `文件` / `大纲` / `宏包` / `符号`, `问题` / `构建日志` / `耗时`) with hot-switchable & JSON-extensible locales.
-- **AI Writing Collaboration (Thin Harness Model)**: Zero-action implicit selection context (`Ctrl+L` for multi-selection stacking), drag-and-drop files/chapters into chat footer, preview/diagnostic quick-ask, Inline Diff accept/partial/reject, ultra-thin pluggable `HarnessAdapter` (`ACP`, JSON-RPC/NDJSON, CLI) for **AGY, Codex, DSH, OpenCode, Claude Code**, and future agents.
+- **Layer-0 i18n**: Strongly typed `TextKey` + `I18nBundle` (`crates/theme`). v1 ships 100% Simplified Chinese with hot-switchable & JSON-extensible locales.
+- **AI Writing Collaboration (Ultra-Thin Real CLI Passthrough Socket)**: Typeditor owns ONLY the native UI (Cursor-style floating selection pill, composer-attached `@file`/selection chips, `Enter` send / `Shift+Enter` newline, streaming thinking/text/tool trace, inline Diff review) and clean subprocess-tree transport (Job Object / process group). All real AI capabilities belong 100% to the local Harness CLI (**Codex, DSH, AGY, Custom**, and future agents) — pass supported options straight through; hide/omit unsupported knobs; NEVER fake capabilities or impose artificial context caps.
 
 ### Visual Craft & Geometry Standard
 - **Restrained Micro-Radius System** (NO harsh `0px` right angles on interactive surfaces, NO bubbly `14–24px` / `999px` pills; strictly `R_outer = R_inner + padding`):

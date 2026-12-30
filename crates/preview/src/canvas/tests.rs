@@ -69,7 +69,7 @@ mod compile_status {
                 visual.debug_bounds("preview-toolbar").unwrap().size.height,
                 px(41.)
             );
-            if width >= 316. {
+            if width >= 342. {
                 assert_eq!(
                     visual.debug_bounds("preview-next").unwrap().size,
                     size(px(24.), px(24.))
@@ -82,8 +82,10 @@ mod compile_status {
     #[cfg(debug_assertions)]
     #[test]
     fn compact_toolbar_keeps_primary_actions_without_duplicate_menus() {
-        for width in [212., 315., 316., 341., 342., 352., 393., 394., 450., 600.] {
-            let (_app, mut visual, _canvas) = pending_at(width);
+        for width in [
+            212., 237., 238., 316., 320., 341., 342., 352., 393., 394., 400., 450., 600.,
+        ] {
+            let (_app, mut visual, canvas) = pending_at(width);
             let export = visual.debug_bounds("preview-export").unwrap();
             let sync = visual.debug_bounds("preview-sync").unwrap();
             let paper = visual.debug_bounds("preview-dark").unwrap();
@@ -96,13 +98,22 @@ mod compile_status {
             );
             assert_eq!(
                 visual.debug_bounds("preview-thumbnails").is_some(),
-                width >= 342.
+                width >= 238.
             );
+            assert_eq!(visual.debug_bounds("preview-next").is_some(), width >= 342.);
             for id in ["preview-fit-width", "preview-fit-page"] {
                 assert_eq!(visual.debug_bounds(id).is_some(), width >= 394.);
             }
             assert!(visual.debug_bounds("preview-more").is_none());
             assert!(visual.debug_bounds("preview-export-format").is_none());
+            if (320.0..=400.0).contains(&width) {
+                for open in [true, false] {
+                    let toggle = visual.debug_bounds("preview-thumbnails").unwrap();
+                    visual.simulate_click(toggle.center(), Default::default());
+                    frame(&mut visual);
+                    visual.update(|_, cx| assert_eq!(canvas.read(cx).thumbnails(), open));
+                }
+            }
         }
     }
 
@@ -325,6 +336,42 @@ mod compile_status {
     }
 
     #[test]
+    fn preview_track_captures_only_its_width_and_releases_outside() {
+        use gpui::{MouseButton, point};
+        use typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH;
+
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |view, cx| {
+            view.publish(Some(sized_snapshot(&[(595., 842.); 16])));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        frame(&mut visual);
+        let bounds = app.read(|cx| {
+            let view = canvas.read(cx);
+            assert!(view.nav.thumb().is_some());
+            view.area.paper
+        });
+        let edge = bounds.right() - px(SCROLLBAR_TRACK_WIDTH);
+        let outside = point(edge - px(1.), bounds.center().y);
+        let inside = point(edge + px(1.), bounds.center().y);
+        visual.simulate_mouse_move(outside, None, Default::default());
+        visual.simulate_mouse_down(outside, MouseButton::Left, Default::default());
+        app.read(|cx| assert!(!canvas.read(cx).nav.scrubbing()));
+        visual.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(inside, None, Default::default());
+        visual.simulate_mouse_down(inside, MouseButton::Left, Default::default());
+        app.read(|cx| assert!(canvas.read(cx).nav.scrubbing()));
+        let bottom = point(bounds.left(), bounds.bottom() + px(5.));
+        visual.simulate_mouse_move(bottom, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(bottom, MouseButton::Left, Default::default());
+        app.read(|cx| {
+            assert!(!canvas.read(cx).nav.scrubbing());
+            assert_eq!(canvas.read(cx).current_page(), Some(16));
+        });
+    }
+
+    #[test]
     fn paused_banner_keeps_the_last_valid_book_interactive() {
         let (mut app, mut visual, canvas) = pending();
         let snap = snapshot();
@@ -353,7 +400,7 @@ mod compile_status {
     }
 }
 
-fn nav(count: usize) -> Navigation {
+pub(super) fn nav(count: usize) -> Navigation {
     let pages = PageIndex::new(vec![
         PageMeta {
             width_pt: 595.,
@@ -1014,7 +1061,8 @@ fn latest_click_has_to_match_every_generation_and_the_visible_frame() {
             id: old,
             sequence: 1,
             key: Some(key),
-            low: false,
+            density: 1.,
+            paper: PaperColorMode::Standard,
         },
     );
     assert!(!images.matches(42, build, Some(1)));

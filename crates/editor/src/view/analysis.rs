@@ -223,9 +223,13 @@ impl EditorView {
         };
         let range = start..end;
         let request = (self.rev, range.clone(), self.selection.head_utf8);
-        let mini = self
-            .chrome
-            .request(first..last + 1, src.lines_len(), self.rev);
+        let mini = self.chrome.request(
+            first..last + 1,
+            src.lines_len(),
+            self.scale,
+            self.palette.syntax,
+            self.typography.as_ref().map_or(2, |t| t.tab_width),
+        );
         let state = &mut self.analysis;
         state.viewport = visible;
         if state.desired.as_ref() != Some(&range) {
@@ -264,7 +268,12 @@ impl EditorView {
                 }
                 hints.sort_by_key(|h| h.at);
             }
-            let mini = mini.map(|lines| parser.miniature(&text, lines));
+            let mini = mini.map(|mut request| {
+                if let Some(lines) = &a.reparsed {
+                    request.invalidate(lines);
+                }
+                request.render(&text, &parser)
+            });
             let visual = need_visual.then(|| {
                 let mut jobs = Candidates::default();
                 if let Some(source) = parser.source() {
@@ -285,9 +294,12 @@ impl EditorView {
                     return;
                 }
                 this.parser = Some(parser);
+                if let Some(lines) = &result.reparsed {
+                    this.chrome.map.invalidate(lines, cx);
+                }
                 if this.rev == result.request.rev {
                     if let Some(mini) = mini {
-                        this.chrome.install(this.rev, mini);
+                        this.chrome.map.install(mini, cx);
                     }
                     if let Some(folds) = folds {
                         this.folds = folds

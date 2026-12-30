@@ -1,7 +1,7 @@
 //! The viewport is a single GPUI element. Prepaint resolves geometry once;
 //! mouse hits, platform input bounds and painting all see this generation.
 use super::{
-    EditorView, FormatStatus, TextKey, diagnostics,
+    EditorView, FormatStatus, SelectionAnchor, TextKey, diagnostics,
     projection::{Ink, Row, RowKind},
 };
 use gpui::{
@@ -155,6 +155,50 @@ fn action_box(viewport: Bounds<Pixels>, top: Pixels, index: usize) -> Bounds<Pix
 }
 
 impl EditorView {
+    /// Project both selection edges with the same visible glyph fragments
+    /// and newline cells as painting, independently of drag direction.
+    pub fn selection_pill_anchor(&self) -> Option<SelectionAnchor> {
+        let selected = self.selected_range();
+        if self.dragging || self.composing || selected.is_empty() || self.chrome.scrubbing() {
+            return None;
+        }
+        let projection = &self.projection;
+        let mut first = None;
+        let mut last = None;
+        for (row, top) in projection.rows() {
+            if row.kind != RowKind::Source {
+                continue;
+            }
+            let mut row_bounds: Option<Bounds<Pixels>> = None;
+            let mut include = |left: f32, width: f32| {
+                let bounds = Bounds::new(
+                    point(projection.origin_x() + px(left), top),
+                    size(px(width.max(1.)), px(row.height)),
+                )
+                .intersect(&projection.viewport);
+                if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                    row_bounds = Some(row_bounds.map_or(bounds, |prev| prev.union(&bounds)));
+                }
+            };
+            fragments(row, &selected, &mut include);
+            if row.end_of_line && selected.contains(&row.source.end) {
+                include(row.width, self.palette.metrics.editor_font_size * 0.5);
+            }
+            if let Some(bounds) = row_bounds {
+                first.get_or_insert(bounds);
+                last = Some(bounds);
+            }
+        }
+        Some(SelectionAnchor {
+            file_id: self.id,
+            rev: self.rev,
+            range_utf8: selected,
+            first_row: first?,
+            last_row: last?,
+            text_bounds: projection.viewport,
+        })
+    }
+
     pub(super) fn review_action(&self, p: gpui::Point<Pixels>) -> Option<(u64, bool)> {
         if self.composing || self.review.0.is_empty() || !self.projection.viewport.contains(&p) {
             return None;

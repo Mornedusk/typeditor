@@ -1,48 +1,14 @@
 use super::*;
-use typeditor_sidebar::panels::{Placement, SidebarModel};
 use typeditor_theme::tokens::ISLAND_GAP;
 
-use resize::{Axis, ResizableEdge};
+use resize::Dock;
 
-/// The dock reserves exactly its animated slot. While unpinning, the old
-/// slot shrinks underneath the single floating instance of the sidebar.
-struct WorkspaceLayout {
-    dock: f32,
-    overlay: bool,
-    offset: f32,
-    inset: f32,
-}
-impl WorkspaceLayout {
-    fn new(layout: LayoutPreset, placement: Placement, progress: f32, floating: f32) -> Self {
-        let split = layout == LayoutPreset::Split;
-        let dock = if progress > 0.001 { progress } else { 0. };
-        let progress = (dock / placement.width).min(1.);
-        Self {
-            dock,
-            overlay: floating > 0.001,
-            offset: dock
-                + if split {
-                    METRICS.activity_rail_width
-                } else {
-                    0.
-                },
-            inset: ISLAND_GAP * (1. - progress),
-        }
-    }
-}
-
+use pane_grid::{Center, PaneGrid};
 pub(super) fn icon(id: &'static str, size: f32, color: u32) -> Svg {
     svg()
         .path(format!("icons/{id}.svg"))
         .size(px(size))
         .text_color(rgb(color))
-}
-
-pub(super) fn split_width(available: f32, fraction: f32) -> f32 {
-    (available * fraction).round().clamp(
-        METRICS.editor_min_width,
-        (available - METRICS.preview_min_width).max(METRICS.editor_min_width),
-    )
 }
 
 pub(super) fn breadcrumb_segments(path: &str) -> impl Iterator<Item = &str> {
@@ -70,7 +36,7 @@ impl Workbench {
         label: impl Into<SharedString>,
         active: bool,
         cx: &mut Cx,
-        callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+        callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
         let ui = self.ui();
         let hover = self.theme.toolbar_hover_bg();
@@ -80,7 +46,6 @@ impl Workbench {
             .aria_label(label.into())
             .flex_shrink_0()
             .justify_center()
-            .cursor_pointer()
             .h(px(28.))
             .px(px(8.))
             .rounded(px(BUTTON_RADIUS))
@@ -94,14 +59,21 @@ impl Workbench {
             .when(!active, |button| {
                 button.hover(move |d| d.bg(rgb(hover)).text_color(rgb(ui.text_primary)))
             })
-            .on_mouse_down(MouseButton::Left, |_, w, cx| {
-                w.prevent_default();
-                cx.stop_propagation()
+            .map(|button| {
+                let Some(callback) = callback else {
+                    return button.cursor_default().opacity(0.45);
+                };
+                button
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        w.prevent_default();
+                        cx.stop_propagation()
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        callback(s, w, cx)
+                    }))
             })
-            .on_click(cx.listener(move |s, _, w, cx| {
-                cx.stop_propagation();
-                callback(s, w, cx)
-            }))
     }
 
     pub(super) fn action(
@@ -113,7 +85,7 @@ impl Workbench {
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
         let label = label.into();
-        self.action_frame(id, label.clone(), active, cx, callback)
+        self.action_frame(id, label.clone(), active, cx, Some(callback))
             .when(!label.is_empty(), |d| d.child(label))
     }
 
@@ -127,7 +99,7 @@ impl Workbench {
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
         let label = label.into();
-        let button = self.action_frame(id, label.clone(), active, cx, callback);
+        let button = self.action_frame(id, label.clone(), active, cx, Some(callback));
         icon_caption(button, glyph, label, self.ui().text_primary)
     }
 
@@ -139,6 +111,18 @@ impl Workbench {
         cx: &mut Cx,
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
+        self.primary_action_if(id, label, glyph, cx, Some(callback))
+    }
+
+    pub(super) fn primary_action_if(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        glyph: &'static str,
+        cx: &mut Cx,
+        callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
+    ) -> Stateful<Div> {
+        let enabled = callback.is_some();
         let theme = self.theme;
         let label = label.into();
         let button = self.action_frame(id, label.clone(), true, cx, callback);
@@ -150,7 +134,9 @@ impl Workbench {
         )
         .text_color(rgb(theme.mode().surfaces().primary_button_fg))
         .bg(rgb(theme.primary_button_bg(false)))
-        .hover(move |d| d.bg(rgb(theme.primary_button_bg(true))))
+        .when(enabled, |button| {
+            button.hover(move |d| d.bg(rgb(theme.primary_button_bg(true))))
+        })
     }
     pub(super) fn button(
         &self,
@@ -196,7 +182,7 @@ impl Workbench {
             .p(px(SEGMENT_TRACK_PADDING))
             .gap(px(PILL.gap))
             .rounded(px(SEGMENT_TRACK_RADIUS))
-            .bg(rgb(self.ui().bg_canvas))
+            .bg(rgb(self.ui().bg_window))
     }
     pub(super) fn pill(&self, id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
         let ui = self.ui();
@@ -246,12 +232,25 @@ impl Workbench {
             (Some(SidebarTab::Outline), K::SidebarOutline, "outline"),
             (Some(SidebarTab::Packages), K::SidebarPackages, "packages"),
             (Some(SidebarTab::Symbols), K::SidebarSymbols, "symbols"),
+            (None, K::DrawerProblems, "problems"),
+            (None, K::DrawerBuildLog, "build-log"),
             (None, K::Settings, "settings"),
         ] {
-            if tab.is_none() {
-                rail = rail.child(spacer())
+            if key == K::DrawerProblems {
+                rail = rail.child(spacer()).child(
+                    div()
+                        .mx(px(3.))
+                        .w(px(24.))
+                        .h(px(1.))
+                        .bg(rgb(ui.border_strong)),
+                );
             }
-            let selected = active == tab && tab.is_some();
+            let drawer = matches!(key, K::DrawerProblems | K::DrawerBuildLog);
+            if drawer && self.session.project.is_none() {
+                continue;
+            }
+            let selected = (active == tab && tab.is_some())
+                || (drawer && self.session.drawer.open && self.session.drawer.tab == key);
             let mut hint = self.t(key);
             if let Some((_, shortcut)) = dialogs::SHORTCUTS
                 .iter()
@@ -274,9 +273,10 @@ impl Workbench {
                             s.focus_editor(w, cx)
                         }
                     } else {
-                        s.command(K::Settings, w, cx)
+                        s.command(if selected { K::CloseDrawer } else { key }, w, cx)
                     }
                 })
+                .debug_selector(move || format!("left-tool-{glyph}"))
                 .aria_label(self.t(key))
                 .size(px(typeditor_theme::tokens::RAIL_BUTTON_SIZE))
                 .rounded(px(TAB_RADIUS))
@@ -293,82 +293,6 @@ impl Workbench {
                 ))
                 .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
             )
-        }
-        rail
-    }
-    fn right_rail(&self, cx: &mut Cx) -> Div {
-        let ui = self.ui();
-        #[cfg(feature = "desktop")]
-        let thumbs = self
-            .session
-            .canvas
-            .as_ref()
-            .is_some_and(|v| v.read(cx).thumbnails());
-        #[cfg(not(feature = "desktop"))]
-        let thumbs = false;
-        let mut rail = col()
-            .debug_selector(|| "right-rail".into())
-            .w(px(METRICS.activity_rail_width))
-            .flex_shrink_0()
-            .h_full()
-            .px(px(5.))
-            .py(px(6.))
-            .gap(px(10.));
-        use title::MenuCommand::{Assistant, Run};
-        for (command, glyph, on) in [
-            (Run(K::Thumbnails), "thumbnails", thumbs),
-            (Assistant, "assistant", self.assistant.open),
-            (
-                Run(K::DrawerProblems),
-                "problems",
-                self.session.drawer.open && self.session.drawer.tab == K::DrawerProblems,
-            ),
-            (
-                Run(K::DrawerBuildLog),
-                "build-log",
-                self.session.drawer.open && self.session.drawer.tab == K::DrawerBuildLog,
-            ),
-        ] {
-            if command == Run(K::DrawerProblems) {
-                rail = rail.child(spacer())
-            }
-            let hint = match command {
-                Assistant => self.settings.label(settings::Label::Assistant),
-                Run(k) => self.t(k),
-            };
-            rail = rail.child(
-                self.action(
-                    SharedString::from(format!("right-tool-{glyph}")),
-                    "",
-                    on,
-                    cx,
-                    move |s, w, cx| match command {
-                        Run(K::Thumbnails) => {
-                            s.show_preview(w, cx);
-                            #[cfg(feature = "desktop")]
-                            if let Some(view) = &s.session.canvas {
-                                view.update(cx, |v, cx| {
-                                    v.set_thumbnails(!thumbs);
-                                    cx.notify()
-                                })
-                            }
-                        }
-                        Assistant => s.menu_command(&Assistant, w, cx),
-                        Run(key) => s.command(if on { K::CloseDrawer } else { key }, w, cx),
-                    },
-                )
-                .debug_selector(move || format!("right-tool-{glyph}"))
-                .size(px(typeditor_theme::tokens::RAIL_BUTTON_SIZE))
-                .rounded(px(TAB_RADIUS))
-                .px_0()
-                .aria_label(hint.clone())
-                .child(icon(
-                    glyph,
-                    20.,
-                    if on { ui.text_primary } else { ui.text_muted },
-                ))
-                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
-            );
         }
         rail
     }
@@ -492,7 +416,7 @@ impl Workbench {
             .flex_1()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(self.ui().bg_canvas));
+            .bg(rgb(self.ui().bg_editor));
         #[cfg(feature = "desktop")]
         if let Some(view) = &self.session.canvas {
             return pane.child(view.clone());
@@ -501,99 +425,52 @@ impl Workbench {
             .justify_center()
             .child(self.t(K::PreviewUnavailable))
     }
-    fn panes(&self, width: f32, layout: &WorkspaceLayout, cx: &mut Cx) -> Div {
-        let gap = ISLAND_GAP;
-        let inset = layout.inset;
+    fn panes(&self, cx: &mut Cx) -> Div {
         let panes = hbox()
             .debug_selector(|| "workspace-panes".into())
             .relative()
             .flex_1()
             .size_full()
             .py(px(typeditor_theme::tokens::FRAME_INSET_Y))
+            .px(px(ISLAND_GAP))
+            .gap(px(ISLAND_GAP))
             .overflow_hidden();
-        if self.layout.preset == LayoutPreset::Review {
-            return panes.px(px(gap)).child(self.preview_pane());
-        }
-        if self.layout.preset == LayoutPreset::Write {
-            return self.writing_panes(panes, width, cx);
-        }
-        if !self.layout.preview_visible {
-            return panes.pl(px(inset)).pr(px(gap)).child(self.source(cx));
-        }
-        if width < METRICS.single_pane_below {
-            return panes.pl(px(inset)).pr(px(gap)).child(self.narrow_pane(cx));
-        }
-        let x = split_width(width, self.layout.fraction);
-        panes
-            .child(
-                col()
-                    .w(px(x))
-                    .pl(px(inset))
-                    .pr(px(gap / 2.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(self.source(cx)),
-            )
-            .child(
-                col()
-                    .flex_1()
-                    .h_full()
-                    .pl(px(gap / 2.))
-                    .pr(px(gap))
-                    .child(self.preview_pane()),
-            )
-            .child(
-                ResizableEdge::new(
-                    "split-resize",
-                    Axis::X,
-                    METRICS.editor_min_width,
-                    width - METRICS.preview_min_width,
-                )
-                .reset(width * METRICS.editor_fraction)
-                .handle(self.theme, x, cx, move |s, x, _| {
-                    s.layout.fraction = x / width
+        let editor = |width: f32| {
+            col()
+                .w(px(width))
+                .flex_shrink_0()
+                .h_full()
+                .overflow_hidden()
+        };
+        match self.layout.grid.panes {
+            Center::Preview => panes.child(self.preview_pane()),
+            Center::Editor => panes.child(self.source(cx)),
+            Center::Switcher => panes.child(self.narrow_pane(cx)),
+            Center::Write(width) => panes
+                .justify_center()
+                .pt(px(48.))
+                .when_some(width, |d, width| {
+                    d.child(editor(width).child(self.source(cx)))
                 })
-                .left(px(x - 4.))
-                .top_0(),
-            )
-    }
-    fn writing_panes(&self, mut panes: Div, width: f32, cx: &mut Cx) -> Div {
-        let gap = ISLAND_GAP;
-        panes = panes.px(px(gap)).gap(px(gap)).justify_center().pt(px(48.));
-        if !self.layout.temporary || width >= METRICS.single_pane_below {
-            panes = panes.child(
-                col()
-                    .h_full()
-                    .w(px((self
-                        .settings
-                        .editor_theme()
-                        .metrics()
-                        .editor_font_size
-                        * 48.
-                        + 110.)
-                        .min(if self.layout.temporary {
-                            width * 0.55
-                        } else {
-                            width
-                        })))
-                    .child(self.source(cx)),
-            )
+                .when(self.layout.temporary, |d| {
+                    d.child(col().flex_1().min_w_0().h_full().child(self.preview_pane()))
+                })
+                .child(
+                    self.button(
+                        K::TogglePreview,
+                        self.t(K::TogglePreview),
+                        self.layout.temporary,
+                        cx,
+                    )
+                    .absolute()
+                    .top(px(12.))
+                    .right(px(12.)),
+                ),
+            Center::Pair(split) => panes
+                .child(editor(split.editor).child(self.source(cx)))
+                .child(col().flex_1().min_w_0().h_full().child(self.preview_pane()))
+                .child(self.split_handle(split, cx)),
         }
-        if self.layout.temporary {
-            panes = panes.child(self.preview_pane())
-        }
-        panes.child(
-            self.button(
-                K::TogglePreview,
-                self.t(K::TogglePreview),
-                self.layout.temporary,
-                cx,
-            )
-            .absolute()
-            .top(px(12.))
-            .right(px(12.)),
-        )
     }
     fn narrow_pane(&self, cx: &mut Cx) -> Div {
         col()
@@ -627,8 +504,8 @@ impl Workbench {
                 self.source(cx)
             }))
     }
-    fn sidebar_split(&self, content: Div, layout: &WorkspaceLayout, cx: &mut Cx) -> Div {
-        let placement = self.session.sidebar.read(cx).model().placement();
+    fn sidebar_split(&self, content: Div, layout: &PaneGrid, cx: &mut Cx) -> Div {
+        let side_width = self.layout.grid.sidebar_width;
         let sidebar = self.session.sidebar.clone();
         let slide = self.motion.sidebar_float;
         hbox()
@@ -648,30 +525,16 @@ impl Workbench {
                         .overflow_hidden()
                         .when(!layout.overlay, |slot| {
                             slot.child(surface::interactive(
-                                sidebar.clone(),
+                                div()
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .w(px(side_width))
+                                    .child(sidebar.clone()),
                                 self.motion.sidebar_dock.effectively_open(),
                             ))
-                            .when(
-                                self.motion.sidebar_dock.effectively_open(),
-                                |slot| {
-                                    slot.child(
-                                        ResizableEdge::new(
-                                            "sidebar-width",
-                                            Axis::X,
-                                            SidebarModel::MIN_WIDTH,
-                                            SidebarModel::MAX_WIDTH,
-                                        )
-                                        .dock(resize::Dock::Sidebar)
-                                        .handle(self.theme, layout.dock, cx, |s, value, cx| {
-                                            s.session.sidebar.update(cx, |side, cx| {
-                                                side.update_model(cx, |m| m.resize(value))
-                                            });
-                                        })
-                                        .right_0()
-                                        .top_0(),
-                                    )
-                                },
-                            )
+                            .when(self.motion.sidebar_dock.effectively_open(), |slot| {
+                                slot.child(self.dock_handle(Dock::Sidebar, cx))
+                            })
                         }),
                 )
             })
@@ -683,8 +546,8 @@ impl Workbench {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left_0()
-                        .w(px(placement.width))
+                        .left(px(ISLAND_GAP))
+                        .w(px(side_width))
                         .overflow_hidden()
                         .child(surface::interactive(
                             div()
@@ -692,7 +555,7 @@ impl Workbench {
                                 .top_0()
                                 .bottom_0()
                                 .left(px(-dx))
-                                .w(px(placement.width))
+                                .w(px(side_width))
                                 .opacity(slide.value())
                                 .child(sidebar),
                             slide.effectively_open(),
@@ -701,45 +564,25 @@ impl Workbench {
             })
     }
 
-    fn sidebar_layout(&self, preset: LayoutPreset, cx: &Cx) -> WorkspaceLayout {
-        WorkspaceLayout::new(
-            preset,
-            self.session.sidebar.read(cx).model().placement(),
-            self.motion.sidebar_dock.value(),
-            self.motion.sidebar_float.value(),
-        )
-    }
-
-    pub(super) fn drawer_height(&self, height: f32) -> f32 {
-        self.session.drawer.height.min(
-            (height - METRICS.title_bar_height - METRICS.status_bar_height).max(0.)
-                * METRICS.drawer_max_fraction,
-        )
-    }
-    pub(super) fn assistant_width(&self, width: f32) -> f32 {
-        self.settings
-            .assistant_width
-            .min((width - METRICS.activity_rail_width).max(0.))
-    }
-    fn workspace(&self, width: f32, height: f32, cx: &mut Cx) -> Div {
+    fn workspace(&self, cx: &mut Cx) -> Div {
         let split = self.layout.preset == LayoutPreset::Split;
-        let layout = self.sidebar_layout(self.layout.preset, cx);
+        let layout = self.layout.grid;
         let dock = self.motion.drawer_dock;
-        let h = self.drawer_height(height);
+        let h = layout.drawer_height;
         let center = col()
             .flex_1()
             .min_w_0()
             .relative()
             .h_full()
-            .child(self.panes(width - layout.offset, &layout, cx))
+            .child(self.panes(cx))
             .when(dock.mounted(), |d| {
                 d.child(
                     col()
                         .flex_shrink_0()
-                        .pl(px(layout.inset))
+                        .pl(px(ISLAND_GAP))
                         .pr(px(ISLAND_GAP))
                         .overflow_hidden()
-                        .h(px(dock.value()))
+                        .h(px(layout.drawer_slot))
                         .debug_selector(|| "drawer-dock".into())
                         .w_full()
                         .child(surface::interactive(
@@ -752,21 +595,7 @@ impl Workbench {
                         )),
                 )
                 .when(dock.effectively_open(), |d| {
-                    d.child(
-                        ResizableEdge::new(
-                            "drawer-resize",
-                            Axis::Y,
-                            120.,
-                            (height - METRICS.title_bar_height - METRICS.status_bar_height)
-                                * METRICS.drawer_max_fraction,
-                        )
-                        .reversed()
-                        .dock(resize::Dock::Drawer)
-                        .handle(self.theme, dock.value() - ISLAND_GAP, cx, |s, value, _| {
-                            s.session.drawer.height = value
-                        })
-                        .bottom(px(dock.value() - 4.)),
-                    )
+                    d.child(self.dock_handle(Dock::Drawer, cx))
                 })
             });
         let body = self.sidebar_split(center, &layout, cx);
@@ -809,7 +638,7 @@ impl Workbench {
     }
     fn browse_body(&self, root: Stateful<Div>, width: f32, cx: &mut Cx) -> Stateful<Div> {
         if let Some(folder) = &self.session.folder {
-            let layout = self.sidebar_layout(LayoutPreset::Split, cx);
+            let layout = self.layout.grid;
             let dir = folder.root.clone();
             let content = if self.active_media().is_some() {
                 self.source(cx)
@@ -838,8 +667,122 @@ impl Workbench {
             root.child(self.welcome(width, cx))
         }
     }
+    fn selection_pill(
+        &self,
+        anchor: &typeditor_editor::view::SelectionAnchor,
+        cx: &mut Cx,
+    ) -> AnyElement {
+        let track = self.motion.selection_pill;
+        let identity = motion::SelectionKey::from(anchor);
+        // Lay out inside the integer envelope. GPUI rounds positions, while
+        // the glyph origin can sit on a fractional logical pixel.
+        let bounds = anchor.text_bounds;
+        let preferred = if self.tr.text(K::AddToChat) == K::AddToChat.zh_cn() {
+            264.
+        } else {
+            312.
+        };
+        let compact = bounds.right().floor() - bounds.left().ceil() < px(preferred);
+        let width = if compact { 64. } else { preferred };
+        let x = (anchor.first_row.center().x - px(width * 0.5))
+            .clamp(bounds.left().ceil(), bounds.right().floor() - px(width));
+        let above = anchor.first_row.top() - px(36.);
+        let y = if above >= bounds.top() {
+            above
+        } else {
+            anchor.last_row.bottom() + px(6.)
+        };
+        let dy = motion::offset(typeditor_theme::contracts::MotionKind::Popover, track);
+        let y =
+            f32::from((y - px(dy)).clamp(bounds.top().ceil(), bounds.bottom().floor() - px(30.)))
+                + dy;
+        let guarded = move |action: fn(&mut Self, &mut Window, &mut Cx)| {
+            move |s: &mut Self, w: &mut Window, cx: &mut Cx| {
+                if s.selection_key(cx) == Some(identity)
+                    && s.motion.dismissed_selection != Some(identity)
+                {
+                    action(s, w, cx);
+                }
+            }
+        };
+        let add = format!("{}  {}", self.t(K::AddToChat), dialogs::keys("Ctrl+L"));
+        let preview = self.t(K::JumpToPreview);
+        let pill = surface::popover(self.theme, track, surface::PopoverOrigin::AnchoredTop(y))
+            .debug_selector(|| "selection-pill".into())
+            .occlude()
+            .left(x)
+            .w(px(width))
+            .h(px(30.))
+            .rounded(px(8.))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .child(
+                self.icon_action(
+                    "add-to-chat",
+                    "assistant",
+                    if compact { String::new() } else { add.clone() },
+                    false,
+                    cx,
+                    guarded(Self::add_to_chat),
+                )
+                .aria_label(add)
+                .debug_selector(|| "add-to-chat".into())
+                .h(px(26.))
+                .px_1(),
+            )
+            .child(
+                self.icon_action(
+                    "selection-preview",
+                    "preview",
+                    if compact {
+                        String::new()
+                    } else {
+                        preview.to_string()
+                    },
+                    false,
+                    cx,
+                    guarded(Self::jump_to_preview),
+                )
+                .aria_label(preview)
+                .h(px(26.))
+                .px_1(),
+            );
+        surface::interactive(pill, track.effectively_open())
+    }
     fn overlays(&self, mut root: Stateful<Div>, w: &mut Window, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
+        if let Some(anchor) = &self.motion.selection_anchor {
+            root = root.child(self.selection_pill(anchor, cx));
+        }
+        if self.selection_key(cx).is_some() && self.motion.dismissed_selection.is_none() {
+            // Editor projection is committed during layout, after shell render.
+            let weak = cx.weak_entity();
+            root = root.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, cx| {
+                        w.defer(cx, move |w, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                let next = s.selection_anchor(w, cx);
+                                let shown = s
+                                    .motion
+                                    .selection_pill
+                                    .effectively_open()
+                                    .then_some(s.motion.selection_anchor.as_ref())
+                                    .flatten();
+                                if next.as_ref() != shown {
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
         if self.motion.loading.value() > 0. || self.session.loading {
             root = root.child(
                 surface::popover(
@@ -899,39 +842,21 @@ impl Render for Workbench {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.layout.window_active = w.is_window_active();
         self.schedule_activity(w, cx);
+        if self.assistant.open && self.settings.needs_harness_detection() {
+            self.detect_harnesses(false, w, cx);
+        }
         let size = w.viewport_size();
         self.layout.scale_factor = w.scale_factor();
-        let (width, height) = (f32::from(size.width), f32::from(size.height));
-        let dock_assistant = self.session.project.is_some() && width >= 1090.;
-        let assistant_width = self.assistant_width(width);
-        let available = width
-            - if self.layout.preset == LayoutPreset::Split {
-                METRICS.activity_rail_width
-            } else {
-                0.
-            };
-        let workspace_width = available
-            - if dock_assistant && self.assistant.open {
-                assistant_width
-            } else {
-                0.
-            };
-        if self.layout.fit != workspace_width {
-            self.layout.fit = workspace_width;
-            self.session.sidebar.update(cx, |s, cx| {
-                s.update_model(cx, |m| m.fit(workspace_width - METRICS.single_pane_below))
-            });
-        }
-        self.sync_motion(w, cx);
+        let width = f32::from(size.width);
+        self.solve_grid(w, cx);
+        let pane_grid::PaneGrid {
+            assistant_docked: dock_assistant,
+            assistant_slot,
+            assistant_width,
+            ..
+        } = self.layout.grid;
         let hud_start = self.motion.hud.mounted().then(Instant::now);
-        let assistant_slot = self.motion.assistant_dock.value();
         let mounted = self.motion.assistant_dock.mounted();
-        let workspace_width = available
-            - if dock_assistant && mounted {
-                assistant_slot
-            } else {
-                0.
-            };
         let mut root = self.window_frame(width, cx);
         if let Some(p) = &self.session.project {
             if p.missing {
@@ -947,12 +872,9 @@ impl Render for Workbench {
                 hbox()
                     .w_full()
                     .flex_1()
-                    .child(self.workspace(workspace_width, height, cx))
+                    .child(self.workspace(cx))
                     .when(dock_assistant && mounted, |d| {
                         d.child(self.assistant_slot(assistant_width, assistant_slot, cx))
-                    })
-                    .when(self.layout.preset == LayoutPreset::Split, |d| {
-                        d.child(self.right_rail(cx))
                     }),
             );
             if self.layout.preset != LayoutPreset::Write {
@@ -978,56 +900,5 @@ impl Render for Workbench {
             ));
         }
         self.overlays(root, w, cx)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{LayoutPreset, SidebarModel, WorkspaceLayout};
-
-    #[test]
-    fn only_visible_pinned_sidebar_reserves_the_editor_and_preview_width() {
-        let mut sidebar = SidebarModel::default();
-        let layout = |s: &SidebarModel| {
-            let p = s.placement();
-            WorkspaceLayout::new(
-                LayoutPreset::Split,
-                p,
-                p.occupied_width(),
-                if p.visible && !p.pinned { 1. } else { 0. },
-            )
-        };
-        let docked = layout(&sidebar);
-        assert_eq!(
-            (docked.dock, docked.offset, docked.overlay),
-            (240., 280., false)
-        );
-        sidebar.resize(336.);
-        assert_eq!(layout(&sidebar).offset, 376.);
-        sidebar.toggle();
-        assert_eq!(layout(&sidebar).offset, 40.);
-        assert!(!layout(&sidebar).overlay);
-        sidebar.toggle();
-        sidebar.set_pinned(false);
-        let overlay = layout(&sidebar);
-        assert_eq!(
-            (overlay.dock, overlay.offset, overlay.overlay),
-            (0., 40., true)
-        );
-        for mode in [LayoutPreset::Review, LayoutPreset::Write] {
-            let layout = WorkspaceLayout::new(mode, sidebar.placement(), 0., 0.);
-            assert_eq!(
-                (layout.dock, layout.offset, layout.overlay),
-                (0., 0., false)
-            );
-        }
-        sidebar.set_pinned(true);
-        sidebar.fit(160.);
-        assert_eq!(layout(&sidebar).offset, 40.);
-        sidebar.toggle();
-        assert!(layout(&sidebar).overlay);
-        sidebar.fit(400.);
-        assert_eq!(layout(&sidebar).offset, 376.);
-        assert!(!layout(&sidebar).overlay);
     }
 }

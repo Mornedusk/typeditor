@@ -71,15 +71,14 @@ impl PreviewCanvas {
         if !self.strip.open {
             return;
         }
-        let origin = self.bounds.origin - point(px(WIDTH as f32), px(0.));
-        let bounds = Bounds::new(origin, size(px(WIDTH as f32), self.bounds.size.height));
+        let bounds = self.area.strip;
+        let origin = bounds.origin;
         let page = self.strip.focused;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.paint_quad(fill(bounds, rgb(self.ui.bg_sidebar)));
             let mut run = window.text_style().to_run(0);
             for i in self
                 .strip
-                .rows(self.total_pages(), self.nav.view.height, false)
+                .rows(self.total_pages(), self.area.strip_height(), false)
             {
                 let Some(meta) = self
                     .book
@@ -116,8 +115,7 @@ impl PreviewCanvas {
                 };
                 window.paint_quad(fill(rect, rgb(bg)));
                 if let Some(hit) = self.engine.lookup(i + 1, bucket, true) {
-                    self.images
-                        .paint(hit.key, rect, None, &mut self.engine, window);
+                    self.images.paint(hit.key, rect, &mut self.engine, window);
                 }
                 if active {
                     window.paint_quad(quad(

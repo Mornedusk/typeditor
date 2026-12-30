@@ -80,6 +80,14 @@ catalog! {
     HarnessWorkDir => "工作目录",
     HarnessDetected => "已检测到",
     HarnessNotFound => "未检测到",
+    Browse => "浏览…",
+    AddArg => "添加参数",
+    RemoveArg => "移除参数",
+    NewChat => "新对话",
+    AddToChat => "添加到对话",
+    Send => "发送",
+    StopGenerating => "停止",
+    ThinkingProcess => "思考过程",
     ThemeDark => "深色",
     ThemeLight => "浅色",
     SwitchTheme => "切换主题",
@@ -90,7 +98,6 @@ catalog! {
     RejectHunk => "拒绝",
     Refresh => "刷新",
     Search => "搜索",
-    ClearSearch => "清空搜索",
     NoResults => "没有匹配结果",
     ShowMore => "加载更多",
     ToggleSidebar => "收起或展开侧栏",
@@ -384,6 +391,23 @@ mod tests {
         assert_eq!(bundle.text(TextKey::AcceptHunk), "接受");
         assert_eq!(bundle.text(TextKey::RejectHunk), "拒绝");
         assert_eq!(bundle.fmt_compile_ms(18.), "编译耗时 18 毫秒");
+    }
+
+    #[test]
+    fn chat_and_harness_controls_match_zh_cn() {
+        let bundle = I18nBundle::default();
+        for (key, expected) in [
+            (TextKey::Send, "发送"),
+            (TextKey::StopGenerating, "停止"),
+            (TextKey::AddToChat, "添加到对话"),
+            (TextKey::Browse, "浏览…"),
+            (TextKey::AddArg, "添加参数"),
+            (TextKey::RemoveArg, "移除参数"),
+            (TextKey::ThinkingProcess, "思考过程"),
+            (TextKey::NewChat, "新对话"),
+        ] {
+            assert_eq!(bundle.text(key), expected, "{key:?}");
+        }
     }
 
     #[test]

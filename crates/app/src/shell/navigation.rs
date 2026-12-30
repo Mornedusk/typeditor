@@ -60,8 +60,7 @@ impl Workbench {
     pub(super) fn show_preview(&mut self, w: &mut Window, cx: &mut Cx) {
         self.layout.preview_visible = true;
         self.layout.temporary = self.layout.preset == LayoutPreset::Write
-            || (self.layout.preset == LayoutPreset::Split
-                && self.layout.fit < METRICS.single_pane_below);
+            || (self.layout.preset == LayoutPreset::Split && !self.layout.grid.fits_pair());
         self.focus_preview(w, cx);
         cx.notify()
     }

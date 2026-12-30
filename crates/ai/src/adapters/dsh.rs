@@ -1,8 +1,9 @@
-use super::{probe, profile_for};
+use super::{probe, profile_for, runner};
 use crate::{
-    DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile, ProbeReport,
-    ProtocolKind, ThinkingEffort,
+    ChatTurnRequest, DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile,
+    ProbeReport, ProtocolKind, RunningTurn,
 };
+use std::process::Command;
 
 #[derive(Debug, Default)]
 pub struct DshHarness;
@@ -21,19 +22,17 @@ impl HarnessAdapter for DshHarness {
     }
 
     fn protocol(&self) -> ProtocolKind {
-        ProtocolKind::Acp
+        ProtocolKind::Cli
     }
 
     fn capabilities(&self) -> HarnessCapabilities {
         HarnessCapabilities {
-            supports_acp: true,
-            supports_thinking_effort: true,
-            supported_efforts: vec![
-                ThinkingEffort::Low,
-                ThinkingEffort::Medium,
-                ThinkingEffort::High,
-            ],
-            supports_fast_mode: true,
+            supported_protocols: vec![self.protocol()],
+            supports_acp: false,
+            supports_thinking_effort: false,
+            supported_efforts: vec![],
+            supports_model_selection: false,
+            supports_fast_mode: false,
             default_models: vec!["default".into()],
         }
     }
@@ -70,4 +69,26 @@ impl HarnessAdapter for DshHarness {
     fn probe(&self, profile: &HarnessProfile) -> ProbeReport {
         probe::check(self, profile, probe::Check::VersionOrHelp)
     }
+
+    fn start_turn(
+        &self,
+        profile: &HarnessProfile,
+        request: ChatTurnRequest,
+    ) -> Result<RunningTurn, String> {
+        runner::start(
+            self,
+            profile,
+            request,
+            runner::OutputCodec::DshJsonl,
+            configure,
+        )
+    }
+}
+
+pub(super) fn configure(cmd: &mut Command, profile: &HarnessProfile, request: &ChatTurnRequest) {
+    cmd.args(["--profile", "headless", "--json"]);
+    if let Some(session) = &request.session_id {
+        cmd.arg("--session-id").arg(session);
+    }
+    cmd.args(&profile.extra_args).arg("-");
 }

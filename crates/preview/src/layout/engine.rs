@@ -24,7 +24,8 @@ use typeditor_core::contracts::{BuildId, PreviewSnapshot, ViewEpoch};
 const HEAP_LIMIT: usize = 64;
 const READY_LIMIT: usize = 8;
 // Keep the full 64 MiB scratch envelope available even for dark paper.
-const MAX_WORKERS: usize = (64 << 20) / raster::SCRATCH_PER_WORKER;
+const SCRATCH_LIMIT: usize = 64 << 20;
+const MAX_WORKERS: usize = 6;
 const QUIET: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +58,7 @@ enum Failure {
 }
 const FAILURE_LIMIT: usize = 512;
 
-/// A resident image in the canvas's map. Only the same verified drawing
-/// may substitute for a missing density, including a thumbnail.
+/// One resident whole page. Only the strip allows proximity hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheHit {
     pub key: RasterKey,
@@ -132,6 +132,33 @@ struct NativeView {
 }
 
 impl NativeView {
+    fn planned(
+        digests: &Digests,
+        page: u32,
+        d: &RenderDemand,
+        density: f32,
+        region: TileRect,
+    ) -> Option<Self> {
+        Some(Self {
+            page: digests.native(page, d.paper, d.bucket, density)?,
+            density,
+            region,
+            digest: digests.pixels(page, d.paper)?,
+        })
+    }
+
+    fn refine_failed(&mut self, failed: &LruCache<RasterKey, Failure>, limit: usize) {
+        while self
+            .keys()
+            .take(limit)
+            .any(|k| matches!(failed.peek(&k), Some(Failure::Deterministic)))
+        {
+            if !self.page.refine() {
+                break;
+            }
+        }
+    }
+
     fn keys(self) -> impl Iterator<Item = RasterKey> {
         self.page.tiles(self.region)
     }
@@ -142,19 +169,20 @@ impl NativeView {
 }
 
 struct Running {
+    scratch: usize,
     page: u32,
     cancel: Arc<AtomicBool>,
     tier: Tier,
 }
 
 /// Single foreground owner for the active window. Construct once with 256 MiB
-/// (or a configured 192–384 MiB). No worker touches UI state. All handoff is
+/// (or a configured 192–1024 MiB). No worker touches UI state. All handoff is
 /// by move, and the foreground never joins, waits on a worker, or hashes pages.
 ///
 /// Publish the snapshot, submit the latest demand on each view change, and
 /// call begin_frame / pump / take_ready / lookup on subsequent frames while
 /// pending. During a pinch, lookup at the continuous zoom and defer the new
-/// bucket demand until stable for 80 ms. Keep one image map keyed by RasterKey.
+/// native demand until stable for 80 ms. Keep one image map keyed by RasterKey.
 /// Drain retirement notifications even if the project is closed.
 pub struct RenderEngine {
     pool: ThreadPool,
@@ -165,6 +193,8 @@ pub struct RenderEngine {
     demand: Option<RenderDemand>,
     density: f32,
     native: HashMap<u32, NativeView>,
+    neighbors: smallvec::SmallVec<[(u32, NativeView); 8]>,
+    backward: bool,
     thumbs: Vec<u32>,
     cache: Cache,
     queue: BinaryHeap<Job>,
@@ -187,12 +217,14 @@ impl RenderEngine {
         Self::new(256)
     }
 
+    pub fn default_worker_count() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get().div_ceil(2).clamp(2, MAX_WORKERS))
+            .unwrap_or(2)
+    }
+
     pub fn new(budget_mib: usize) -> Result<Self, ThreadPoolBuildError> {
-        let worker_limit = if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
-            MAX_WORKERS
-        } else {
-            1
-        };
+        let worker_limit = Self::default_worker_count();
         let pool = ThreadPoolBuilder::new()
             .num_threads(MAX_WORKERS)
             .thread_name(|n| format!("typeditor-preview-{n}"))
@@ -208,6 +240,8 @@ impl RenderEngine {
             demand: None,
             density: 0.,
             native: HashMap::new(),
+            neighbors: Default::default(),
+            backward: false,
             thumbs: Vec::new(),
             cache: Cache::new(budget_mib),
             queue: BinaryHeap::with_capacity(HEAP_LIMIT),
@@ -243,6 +277,7 @@ impl RenderEngine {
         self.demand = None;
         self.native.clear();
         self.density = 0.;
+        self.backward = false;
         self.thumbs.clear();
         self.resume = None;
         self.dirty = false;
@@ -305,34 +340,91 @@ impl RenderEngine {
         self.native.get(&page).is_some_and(|view| view.page.tiled())
     }
 
+    // Use the entry edge of the next page on the same device grid. Whole
+    // pages produce one exact key; extreme zoom only visits the leading band.
+    fn index_neighbors(&mut self, d: &RenderDemand) {
+        self.neighbors.clear();
+        if !self.policy.allow_prefetch {
+            return;
+        }
+        let (Some(first), Some(last)) = (d.visible.first(), d.visible.last()) else {
+            return;
+        };
+        // Warm the next viewport on the current grid before moving on to
+        // adjacent pages. During a fling only this leading band survives.
+        if d.velocity != 0. {
+            for visible in d.visible.iter().take(HEAP_LIMIT) {
+                let page = visible.page_1based;
+                let Some(mut next) = self.native.get(&page).copied().filter(|v| v.page.tiled())
+                else {
+                    continue;
+                };
+                let full = next.page.full.tile_rect;
+                let r = &mut next.region;
+                if self.backward {
+                    r.height = r.height.min(r.y);
+                    r.y -= r.height;
+                } else {
+                    r.y = r.y.saturating_add(r.height);
+                    r.height = r.height.min(full.height.saturating_sub(r.y));
+                }
+                if r.height > 0 {
+                    self.neighbors.push((page, next));
+                }
+            }
+        }
+        if self.resume.is_some() {
+            return;
+        }
+        for (ahead, distance) in [(true, 1), (true, 2), (true, 3), (false, 1)] {
+            let above = self.backward == ahead;
+            let edge = if above { first } else { last };
+            let page = if above {
+                edge.page_1based.saturating_sub(distance)
+            } else {
+                edge.page_1based.saturating_add(distance)
+            };
+            let Some(mut view) =
+                NativeView::planned(&self.digests, page, d, self.density, edge.region)
+            else {
+                continue;
+            };
+            let full = view.page.full.tile_rect;
+            let region = &mut view.region;
+            region.width = region.width.min(full.width);
+            // Include the next predicted band when crossing a seam.
+            let bands = if ahead && distance == 1 && d.velocity != 0. {
+                2
+            } else {
+                1
+            };
+            region.height = region.height.saturating_mul(bands).min(full.height);
+            region.x = region.x.min(full.width - region.width);
+            region.y = if above {
+                full.height - region.height
+            } else {
+                0
+            };
+            view.refine_failed(&self.failed, HEAP_LIMIT);
+            self.neighbors.push((page, view));
+        }
+    }
+
     fn index_native(&mut self, d: &RenderDemand) {
         let density = self.density;
         for v in d.visible.iter() {
             let page = v.page_1based;
             if let std::collections::hash_map::Entry::Vacant(slot) = self.native.entry(page)
-                && let Some(output) = self.digests.native(page, d.paper, d.bucket, density)
-                && let Some(digest) = self.digests.pixels(page, d.paper)
+                && let Some(view) = NativeView::planned(&self.digests, page, d, density, v.region)
             {
-                slot.insert(NativeView {
-                    page: output,
-                    region: v.region,
-                    density,
-                    digest,
-                });
+                slot.insert(view);
             }
         }
         // Account for aligned GPU rows as well as CPU storage. A viewport
         // grazing several 1536px cells may otherwise pin more than the budget.
         let mut bytes = 0usize;
         for view in self.native.values_mut() {
-            while view
-                .keys()
-                .any(|k| matches!(self.failed.peek(&k), Some(Failure::Deterministic)))
-            {
-                if !view.page.refine() {
-                    break;
-                }
-            }
+            view.refine_failed(&self.failed, usize::MAX);
             for key in view.keys() {
                 if let Some(charge) = Charge::new(key, false) {
                     bytes = bytes.saturating_add(charge.total());
@@ -349,6 +441,7 @@ impl RenderEngine {
                 }
             }
         }
+        self.index_neighbors(d);
     }
 
     fn submit(&mut self, next: RenderDemand, thumbnails: &[u32], density: f32) {
@@ -363,8 +456,14 @@ impl RenderEngine {
         if next.velocity.abs() > 3. {
             self.resume = Some(Instant::now() + QUIET)
         }
+        let backward = if next.velocity == 0. {
+            self.backward
+        } else {
+            next.velocity < 0.
+        };
         let same = self.demand.as_ref().is_some_and(|d| {
-            self.density == density
+            self.backward == backward
+                && self.density == density
                 && d.view_epoch == next.view_epoch
                 && d.bucket == next.bucket
                 && d.paper == next.paper
@@ -372,6 +471,7 @@ impl RenderEngine {
                 && d.visible == next.visible
         });
         if !same {
+            self.backward = backward;
             self.native.clear();
             self.density = density;
             self.index_native(&next);
@@ -397,6 +497,7 @@ impl RenderEngine {
 
     fn cancel_all(&mut self) {
         self.native.clear();
+        self.neighbors.clear();
         self.cancel_obsolete();
     }
 
@@ -405,14 +506,32 @@ impl RenderEngine {
         // A failed preflight is deterministic within a publication. Keep
         // exact-key failures across scroll events, never across builds.
         self.prefetched.clear();
-        let keep = |page, key| self.native.get(&page).is_some_and(|v| v.contains(key));
-        for (&key, task) in &self.running {
-            if !keep(task.page, key) {
-                task.cancel.store(true, Relaxed)
+        // A neighbor crossing the viewport boundary is promoted in place.
+        // Fast motion suppresses the entire speculative band, so distant
+        // workers see cancellation before any replacement is dispatched.
+        let tier = |page, key| {
+            if self.native.get(&page).is_some_and(|v| v.contains(key)) {
+                Some(Tier::Visible)
+            } else if self
+                .neighbors
+                .iter()
+                .any(|(n, v)| *n == page && v.contains(key))
+            {
+                Some(Tier::Neighbor)
+            } else {
+                None
+            }
+        };
+        for (&key, task) in &mut self.running {
+            if let Some(next) = tier(task.page, key) {
+                task.tier = next;
+            } else {
+                task.cancel.store(true, Relaxed);
             }
         }
-        self.ready.retain(|output| {
-            if keep(output.job.page, output.job.key()) {
+        self.ready.retain_mut(|output| {
+            if let Some(next) = tier(output.job.page, output.job.key()) {
+                output.job.tier = next;
                 return true;
             }
             self.cache.dequeue(output.job.charge, false);
@@ -440,15 +559,6 @@ impl RenderEngine {
         });
     }
 
-    fn key(&self, page: u32, demand: &RenderDemand, thumbnail: bool) -> Option<RasterKey> {
-        Some(
-            self.cache.limit(
-                self.digests
-                    .key(page, demand.paper, demand.bucket, thumbnail)?,
-            ),
-        )
-    }
-
     fn valid(&self, job: Job) -> bool {
         self.demand.as_ref().is_some_and(|d| {
             d.build_id == job.build
@@ -457,7 +567,11 @@ impl RenderEngine {
                     || self
                         .native
                         .get(&job.page)
-                        .is_some_and(|v| v.contains(job.key())))
+                        .is_some_and(|v| v.contains(job.key()))
+                    || self
+                        .neighbors
+                        .iter()
+                        .any(|(n, v)| *n == job.page && v.contains(job.key())))
         })
     }
 
@@ -539,70 +653,61 @@ impl RenderEngine {
                         return;
                     }
                 }
-            } else if let Some(key) = self.key(page, d, false) {
-                enqueue(self, page, Tier::Visible, key, None);
+            } else if d.target_page == Some(page) {
+                // Before navigation lands, warm the target's first native cell.
+                let origin = TileRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                };
+                if let Some(mut view) =
+                    NativeView::planned(&self.digests, page, d, self.density, origin)
+                {
+                    view.refine_failed(&self.failed, 1);
+                    if let Some(key) = view.keys().next() {
+                        enqueue(self, page, Tier::Visible, key, Some(view));
+                    }
+                }
             }
         }
-        // Temporary backings follow *all* native work. On a compact grid
-        // spend the budget on the exact cells unless the renderer declined
-        // one, in which case a backing still carries the omitted content.
-        for page in super::center_out(&d.visible) {
-            let Some(view) = self.native.get(&page).copied() else {
-                continue;
-            };
-            if self.cache.closest(view.digest, d.bucket).is_some() {
-                continue;
-            }
-            let incomplete = view.page.tiled()
-                && !view.page.clipped()
-                && view.keys().any(|k| !self.cache.resident(k));
-            if (incomplete || view.keys().any(|k| self.blocked(k, d.view_epoch)))
-                && let Some(key) =
-                    self.digests
-                        .key(page, d.paper, d.bucket.saturating_sub(1).min(0), false)
-            {
-                enqueue(self, page, Tier::Visible, self.cache.limit(key), None);
-            }
-        }
-        let mut push = |this: &mut Self, page, tier| {
-            if let Some(key) = this.key(page, d, tier == Tier::Thumbnail) {
-                enqueue(this, page, tier, key, None);
-            }
-        };
-        if (waiting && !self.indexed()) || self.resume.is_some() || self.cache.shrinking() {
+        if (waiting && !self.indexed()) || self.cache.shrinking() {
             return;
         }
-        if self.policy.allow_prefetch
-            && let (Some(first), Some(last)) = (d.visible.first(), d.visible.last())
-        {
-            for delta in 1..=2 {
-                let mut neighbors = [
-                    last.page_1based.saturating_add(delta),
-                    first.page_1based.saturating_sub(delta),
-                ];
-                if d.velocity < 0. {
-                    neighbors.reverse()
+        // Cap speculative work by the byte ledger as well as job slots.
+        // Never churn the cache fetching a grid larger than the window.
+        let mut budget = self.cache.target() / 2;
+        'neighbors: for i in 0..self.neighbors.len() {
+            let (page, view) = self.neighbors[i];
+            for key in view.keys().take(HEAP_LIMIT) {
+                if self.queue.len() == HEAP_LIMIT {
+                    return;
                 }
-                for page in neighbors {
-                    if self.queue.len() == HEAP_LIMIT {
-                        return;
-                    }
-                    push(self, page, Tier::Neighbor);
-                }
+                let Some(charge) = Charge::new(key, false) else {
+                    continue;
+                };
+                let Some(left) = budget.checked_sub(charge.total()) else {
+                    break 'neighbors;
+                };
+                budget = left;
+                enqueue(self, page, Tier::Neighbor, key, Some(view));
             }
         }
-        if !self.policy.allow_thumbnails {
+        if self.resume.is_some() || !self.policy.allow_thumbnails {
             return;
         }
         for i in 0..self.thumbs.len() {
             if self.queue.len() == HEAP_LIMIT {
                 return;
             }
-            push(self, self.thumbs[i], Tier::Thumbnail);
+            let page = self.thumbs[i];
+            if let Some(key) = self.digests.key(page, d.paper, d.bucket, true) {
+                enqueue(self, page, Tier::Thumbnail, self.cache.limit(key), None);
+            }
         }
     }
 
-    fn dispatch(&mut self, job: Job) {
+    fn dispatch(&mut self, job: Job, scratch: usize) {
         let doc = self
             .doc
             .clone()
@@ -612,6 +717,7 @@ impl RenderEngine {
         self.running.insert(
             job.key(),
             Running {
+                scratch,
                 page: job.page,
                 cancel: cancel.clone(),
                 tier: job.tier,
@@ -655,6 +761,10 @@ impl RenderEngine {
                 // Only the owner in running may settle a reservation once.
                 self.cache.stats.stale_drops += 1;
                 continue;
+            };
+            let job = Job {
+                tier: task.tier,
+                ..job
             };
             let current = !task.cancel.load(Relaxed) && self.valid(job);
             if !current {
@@ -721,6 +831,22 @@ impl RenderEngine {
             {
                 break;
             }
+            let scratch = self.digests.scratch(job.page, job.paper);
+            let used = self
+                .running
+                .values()
+                .map(|task| task.scratch)
+                .sum::<usize>();
+            if used + scratch > SCRATCH_LIMIT {
+                break;
+            }
+            if job.tier != Tier::Visible
+                && self.worker_limit > 1
+                && (self.running.len() >= self.worker_limit - 1
+                    || used + scratch > SCRATCH_LIMIT - raster::SCRATCH_PER_WORKER)
+            {
+                break;
+            }
             if !self.cache.reserve(job.charge) {
                 if job.tier == Tier::Visible {
                     self.cancel_below(Tier::Visible)
@@ -732,7 +858,7 @@ impl RenderEngine {
                 break;
             }
             self.queue.pop();
-            self.dispatch(job);
+            self.dispatch(job, scratch);
         }
     }
 
@@ -800,38 +926,29 @@ impl RenderEngine {
         self.cache.pin(key)
     }
 
-    /// Touch and pin the closest verified resident for this frame.
+    /// Paper lookup is exact. Only the thumbnail strip may resample a
+    /// whole-page resident or ask for a neighboring density.
     pub fn lookup(&mut self, page: u32, bucket: i16, thumbnail: bool) -> Option<CacheHit> {
-        let paper = self
-            .demand
-            .as_ref()
-            .map_or(PaperColorMode::Standard, |d| d.paper);
-        let digest = self.digests.pixels(page, paper)?;
-        // Compare against the requested density, before either output or
-        // scratch limits. A normal paint only reads the digest and cache.
-        let wanted = if thumbnail {
-            self.digests.key(page, paper, bucket, true)?.dpi_bucket
+        let hit = if thumbnail {
+            let paper = self.demand.as_ref()?.paper;
+            let digest = self.digests.pixels(page, paper)?;
+            let wanted = self.digests.key(page, paper, bucket, true)?.dpi_bucket;
+            let key = self.cache.closest(digest, wanted)?;
+            CacheHit {
+                key,
+                is_fallback: key.dpi_bucket != wanted,
+            }
         } else {
-            bucket
+            let view = self.native.get(&page)?;
+            if view.page.tiled() {
+                return None;
+            }
+            CacheHit {
+                key: view.keys().next()?,
+                is_fallback: false,
+            }
         };
-        let exact = self
-            .native
-            .get(&page)
-            .filter(|v| !thumbnail && !v.page.tiled())
-            .and_then(|v| v.keys().next())
-            .filter(|&k| self.cache.resident(k));
-        let key = exact.or_else(|| self.cache.closest(digest, wanted))?;
-        self.pin(key);
-        Some(CacheHit {
-            key,
-            is_fallback: if thumbnail {
-                key.dpi_bucket != wanted
-            } else {
-                self.native
-                    .get(&page)
-                    .is_none_or(|view| view.page.tiled() || key != view.page.full)
-            },
-        })
+        self.pin(hit.key).then_some(hit)
     }
 
     pub fn evict(&mut self, key: RasterKey) -> bool {

@@ -1,11 +1,12 @@
 use super::raster::OutputPlan;
 use crate::contracts::{PaperColorMode, RasterKey, RenderDemand};
 use crossbeam_channel::{Receiver, Sender, bounded};
+use rayon::prelude::*;
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -60,25 +61,39 @@ impl Hasher for Commands {
 
 // Only used while the immutable document is leased. Slice addresses coalesce
 // reads of the same living resource; the digest includes its actual contents.
+type BlobKey = (usize, usize);
+type BlobSlot = Arc<OnceLock<Option<Digest>>>;
+type BlobIndex = Arc<Mutex<HashMap<BlobKey, BlobSlot>>>;
+
 #[derive(Default)]
 struct Resources {
-    blobs: HashMap<(usize, usize), Digest>,
+    // Only first use per lane visits the index. Never hold the map lock
+    // while hashing a font or PDF, or waiting for another lane to do so.
+    shared: BlobIndex,
+    blobs: HashMap<BlobKey, Digest>,
 }
 
 impl Resources {
     fn blob(&mut self, bytes: &[u8], h: &mut Commands, cancel: &AtomicBool) -> Option<()> {
         let key = (bytes.as_ptr() as usize, bytes.len());
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.blobs.entry(key) {
-            let mut hash = blake3::Hasher::new();
-            for part in bytes.chunks(65536) {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                hash.update(part);
+        let digest = match self.blobs.entry(key) {
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let shared = self.shared.lock().ok()?.entry(key).or_default().clone();
+                let digest = *shared.get_or_init(|| {
+                    let mut hash = blake3::Hasher::new();
+                    for part in bytes.chunks(65536) {
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        hash.update(part);
+                    }
+                    Some(hash.finalize().into())
+                });
+                slot.insert(digest?)
             }
-            slot.insert(hash.finalize().into());
-        }
-        h.write(&self.blobs[&key]);
+        };
+        h.write(digest);
         Some(())
     }
 
@@ -255,6 +270,16 @@ impl Digests {
             .native(self.pixels(page, paper)?, bucket, p)
     }
 
+    pub fn scratch(&self, page: u32, paper: PaperColorMode) -> usize {
+        if paper == PaperColorMode::DarkPaper
+            || self.identity(page).is_none_or(|i| i.plan.requires_scratch)
+        {
+            super::raster::SCRATCH_PER_WORKER
+        } else {
+            0
+        }
+    }
+
     pub fn get(&self, page: u32) -> Option<Digest> {
         Some(self.identity(page)?.base)
     }
@@ -296,8 +321,14 @@ impl Digests {
         let pages = self
             .pages
             .get_or_init(|| (0..n).map(|_| OnceLock::new()).collect());
-        let mut resources = Resources::default();
-        let mut verify = |i: usize| {
+        let shared = BlobIndex::default();
+        let mut lanes: Vec<_> = (0..rayon::current_num_threads().min(n.max(1)))
+            .map(|_| Resources {
+                shared: shared.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let verify = |resources: &mut Resources, i: usize| {
             if self.cancel.load(Ordering::Relaxed) {
                 return None;
             }
@@ -324,23 +355,41 @@ impl Digests {
                 Some(value) => value,
                 None => Identity::new(resources.page(page, &self.cancel)?, page),
             };
-            let _ = pages[i].set(digest);
-            self.progress.fetch_add(1, Ordering::Release);
+            if self.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if pages[i].set(digest).is_ok() {
+                self.progress.fetch_add(1, Ordering::Release);
+            }
             Some(())
         };
-        for i in 0..n {
+        // Bound the latency of new priority requests to a single small
+        // batch. The caller runs inside the dedicated preview pool.
+        let batch = lanes.len() * 4;
+        for base in (0..n).step_by(batch) {
             if let Ok(demand) = self.priority.try_recv() {
                 let urgent = demand
                     .target_page
                     .into_iter()
                     .chain(super::center_out(&demand.visible));
                 for page in urgent.take(64).filter(|&p| p > 0 && p as usize <= n) {
-                    if verify((page - 1) as usize).is_none() {
+                    if verify(&mut lanes[0], (page - 1) as usize).is_none() {
                         return;
                     }
                 }
             }
-            if verify(i).is_none() {
+            let end = (base + batch).min(n);
+            let stride = lanes.len();
+            if lanes
+                .par_iter_mut()
+                .enumerate()
+                .try_for_each(|(lane, resources)| {
+                    (base + lane..end)
+                        .step_by(stride)
+                        .try_for_each(|i| verify(resources, i))
+                })
+                .is_none()
+            {
                 return;
             }
         }
@@ -357,6 +406,8 @@ impl Digests {
                 .or_default()
                 .push((i + 1) as u32);
         }
-        let _ = self.reverse.set(reverse);
+        if !self.cancel.load(Ordering::Relaxed) {
+            let _ = self.reverse.set(reverse);
+        }
     }
 }

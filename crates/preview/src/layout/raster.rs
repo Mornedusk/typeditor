@@ -145,6 +145,7 @@ impl NativePage {
 pub(super) struct OutputPlan {
     size: Size,
     images: ImageProfile,
+    pub requires_scratch: bool,
     main: Option<(i16, TileRect)>,
     thumb: Option<(i16, TileRect)>,
 }
@@ -157,6 +158,11 @@ impl OutputPlan {
         Self {
             size,
             images,
+            requires_scratch: images.scratch
+                || matches!(
+                    page.fill_or_white(),
+                    Some(Paint::Gradient(_) | Paint::Tiling(_))
+                ),
             main: output_limit(size, false),
             thumb: output_limit(size, true),
         }
@@ -217,14 +223,34 @@ impl OutputPlan {
 struct ImageProfile {
     largest: f64,
     raster_layers: usize,
+    scratch: bool,
 }
 
 impl ImageProfile {
     fn measure(&mut self, frame: &Frame, ts: Transform) {
         for (_, item) in frame.items() {
             match item {
-                FrameItem::Group(g) => self.measure(&g.frame, ts.pre_concat(g.transform)),
+                FrameItem::Group(g) => {
+                    self.scratch |= g.clip.is_some();
+                    self.measure(&g.frame, ts.pre_concat(g.transform));
+                }
+                FrameItem::Shape(s, _) => {
+                    self.scratch |= s
+                        .fill
+                        .as_ref()
+                        .is_some_and(|p| !matches!(p, Paint::Solid(_)))
+                        || s.stroke
+                            .as_ref()
+                            .is_some_and(|s| !matches!(s.paint, Paint::Solid(_)));
+                }
+                FrameItem::Text(t) => {
+                    self.scratch |= !matches!(t.fill, Paint::Solid(_))
+                        || t.stroke
+                            .as_ref()
+                            .is_some_and(|s| !matches!(s.paint, Paint::Solid(_)));
+                }
                 FrameItem::Image(image, size, _) => {
+                    self.scratch = true;
                     let aspect = image.width() / image.height();
                     let w = ts.sx.get().hypot(ts.kx.get())
                         * size.x.to_pt().max(aspect * size.y.to_pt());

@@ -27,7 +27,7 @@ fn inherited_pipes_are_released_with_the_tree() -> io::Result<()> {
             thread::sleep(Duration::from_secs(15));
             return Ok(());
         }
-        Ok(mode @ ("success" | "failure" | "timeout")) => {
+        Ok(mode @ ("success" | "failure" | "timeout" | "sleeping")) => {
             let mut cmd = fixture("holder")?;
             #[cfg(windows)]
             {
@@ -40,6 +40,9 @@ fn inherited_pipes_are_released_with_the_tree() -> io::Result<()> {
             while !Path::new("ready").try_exists()? {
                 assert!(holder.try_wait()?.is_none());
                 thread::sleep(Duration::from_millis(5));
+            }
+            if mode == "sleeping" {
+                thread::sleep(Duration::from_secs(15));
             }
             if mode == "timeout" {
                 // Neither continuous output nor a full prefix may reset the

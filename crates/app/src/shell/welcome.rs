@@ -259,7 +259,11 @@ impl Workbench {
                     .flex_1()
                     .min_w(px(90.))
                     .when(width <= 218., |d| d.min_w_full())
-                    .child(Input::new(&self.home.search)),
+                    .child(typeditor_sidebar::panels::search_field(
+                        &self.home.search,
+                        self.tr.clone(),
+                        self.theme.mode(),
+                    )),
             )
             .children(ACTIONS.map(|(key, g)| {
                 let caption = self.t(key);
@@ -310,7 +314,7 @@ impl Workbench {
                         .cursor_pointer()
                         .hover(move |d| d.bg(rgb(ui.bg_elevated)))
                         .on_click(cx.listener(move |s, _, w, cx| s.open(open.clone(), w, cx)))
-                        .child(assets::BrandMark(20.))
+                        .child(assets::BrandMark(32.))
                         .child(
                             col()
                                 .flex_1()

@@ -55,6 +55,78 @@ impl Options {
 }
 
 type Choices = SearchableVec<OptionRow>;
+/// Each argument owns an input entity so IME, selection and undo follow
+/// the same row even when its neighbors are removed.
+struct FormInput {
+    state: Entity<InputState>,
+    _events: Subscription,
+}
+#[derive(IntoElement)]
+pub(super) struct HarnessInput {
+    pub profile: String,
+    pub field: EditField,
+    pub value: String,
+    pub label: String,
+    pub shell: WeakEntity<Workbench>,
+    pub key: SharedString,
+    pub focus: bool,
+}
+impl RenderOnce for HarnessInput {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        let profile = self.profile;
+        let field = self.field;
+        let key = self.key;
+        let shell = self.shell;
+        let binding = w.use_keyed_state(key.clone(), cx, |w, cx: &mut Context<FormInput>| {
+            let state = cx.new(|cx| InputState::new(w, cx).default_value(self.value.clone()));
+            let events = cx.subscribe_in(&state, w, move |_, input, event: &InputEvent, w, cx| {
+                if matches!(event, InputEvent::Focus) {
+                    let _ = shell.update(cx, |s, _| s.settings.dialog.focus_arg = None);
+                }
+                if !matches!(event, InputEvent::Change) || input.read(cx).is_composing() {
+                    return;
+                }
+                let value = input.read(cx).value();
+                let _ = shell.update(cx, |s, cx| {
+                    if s.settings.agent.active != profile {
+                        return;
+                    }
+                    let f = if matches!(field, EditField::AgentArg(_)) {
+                        let Some(i) = s.settings.dialog.arg_keys.iter().position(|id| *id == key)
+                        else {
+                            return;
+                        };
+                        EditField::AgentArg(i)
+                    } else {
+                        field
+                    };
+                    if s.settings.agent.field_value(f) != value.as_ref() {
+                        s.change_settings(w, cx, |c| {
+                            c.dialog.invalid = !c.agent.edit_field(f, &value);
+                        });
+                    }
+                });
+            });
+            FormInput {
+                state,
+                _events: events,
+            }
+        });
+        let state = binding.read(cx).state.clone();
+        if !state.read(cx).is_composing() && state.read(cx).value().as_ref() != self.value {
+            state.update(cx, |i, cx| i.set_value(self.value, w, cx));
+        }
+        if self.focus {
+            w.focus(&state.focus_handle(cx), cx);
+        }
+        div()
+            .debug_selector(move || format!("harness-input-{field:?}"))
+            .p(px(2.))
+            .min_w_0()
+            .flex_1()
+            .child(typeditor_theme::tokens::input_frame(Input::new(&state)).aria_label(self.label))
+    }
+}
 struct Binding {
     state: Entity<SelectState<Choices>>,
     _events: Subscription,
@@ -133,7 +205,11 @@ impl AppSettings {
     }
 
     pub(super) fn accept(&mut self, value: &str) -> bool {
-        let value = value.trim();
+        let value = if matches!(self.dialog.editing, EditField::AgentArg(_)) {
+            value
+        } else {
+            value.trim()
+        };
         match self.dialog.editing {
             EditField::Primary if valid_font(value) => self.primary_font = value.into(),
             EditField::Fallback
@@ -285,7 +361,7 @@ impl Workbench {
 
     pub(super) fn edit_field(&self, which: EditField, label: String, cx: &mut Cx) -> Stateful<Div> {
         self.icon_action(
-            ("edit-setting", which as usize),
+            SharedString::from(format!("edit-{which:?}")),
             "write",
             label,
             self.settings.dialog.editing == which,
@@ -298,11 +374,6 @@ impl Workbench {
         self.settings.dialog.invalid = false;
         let value = match which {
             EditField::Primary => self.settings.primary_font.clone(),
-            EditField::AgentCommand
-            | EditField::AgentModel
-            | EditField::AgentArgs
-            | EditField::AgentWorkDir
-            | EditField::AgentName => self.settings.agent.field_value(which),
             EditField::Delay => self.settings.debounce_ms.unwrap_or(100).to_string(),
             _ => String::new(),
         };
@@ -319,12 +390,9 @@ impl Workbench {
             .gap_1()
             .child(
                 choices()
-                    .child(
-                        div()
-                            .min_w(px(94.))
-                            .flex_1()
-                            .child(Input::new(&self.overlay.input)),
-                    )
+                    .child(div().min_w(px(94.)).flex_1().p(px(2.)).child(
+                        typeditor_theme::tokens::input_frame(Input::new(&self.overlay.input)),
+                    ))
                     .child(self.primary_action(
                         "setting-commit",
                         self.t(K::Confirm),

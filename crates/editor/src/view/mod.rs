@@ -25,6 +25,7 @@ mod ide;
 mod inlay;
 mod input;
 mod math;
+mod minimap;
 mod paint;
 mod projection;
 mod semantic;
@@ -264,6 +265,17 @@ pub struct EditorView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Selection identity and clipped visual edges, in window coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectionAnchor {
+    pub file_id: FileId,
+    pub rev: FileRev,
+    pub range_utf8: Range<usize>,
+    pub first_row: gpui::Bounds<gpui::Pixels>,
+    pub last_row: gpui::Bounds<gpui::Pixels>,
+    pub text_bounds: gpui::Bounds<gpui::Pixels>,
+}
+
 impl EventEmitter<EditorEvent> for EditorView {}
 impl EventEmitter<JumpToPreview> for EditorView {}
 impl EventEmitter<CursorSettled> for EditorView {}
@@ -311,10 +323,12 @@ impl EditorView {
                 cx.notify();
             }),
             cx.on_release_in(window, |this, window, cx| {
+                this.chrome.map.retire(Some(window), cx);
                 this.analysis.retire(window, cx);
                 this.ide.retire(window, cx);
             }),
             cx.on_release(|this, cx| {
+                this.chrome.map.retire(None, cx);
                 let state = std::mem::take(&mut this.analysis);
                 state.cancel();
                 cx.background_spawn(async move { drop(state) }).detach();
@@ -418,7 +432,7 @@ impl EditorView {
         self.spans.clear();
         self.folds.clear();
         self.folded.clear();
-        self.chrome.reset_document();
+        self.chrome.reset_document(cx);
         self.ide.dismiss();
         self.ide.lease = Default::default();
         self.clear_diagnostics();
@@ -431,6 +445,7 @@ impl EditorView {
     }
 
     pub fn set_theme(&mut self, theme: &dyn ThemeProvider, cx: &mut Context<Self>) {
+        self.chrome.map.reset(cx);
         self.palette = Palette::new(theme);
         self.projection.invalidate();
         self.analysis.reset(cx);
@@ -468,6 +483,9 @@ impl EditorView {
             return;
         }
 
+        if self.typography.as_ref().map_or(2, |t| t.tab_width) != typography.tab_width {
+            self.chrome.map.reset(cx);
+        }
         self.typography = Some(typography);
         self.projection.invalidate();
         cx.notify();
@@ -500,6 +518,21 @@ impl EditorView {
     pub fn revision(&self) -> FileRev {
         self.rev
     }
+    /// The exact selected source and inclusive, one-based logical line numbers.
+    /// Exclude the next line when the selection ends at its first byte.
+    pub fn selected_text(&self) -> Option<(String, (u32, u32))> {
+        let range = self.selected_range();
+        if self.composing || range.is_empty() {
+            return None;
+        }
+        let line = |offset| u32::try_from(self.committed.offset_to_point(offset).row + 1).ok();
+        let lines = (
+            line(range.start)?,
+            line(self.committed.floor_char_boundary(range.end - 1))?,
+        );
+        Some((self.committed.slice(range).to_string(), lines))
+    }
+
     pub fn selection(&self) -> EditorSelection {
         if let Some(preedit) = &self.preedit {
             let (anchor_utf8, head_utf8) = preedit.original;

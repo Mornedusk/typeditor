@@ -1,6 +1,39 @@
 //! One foreground clock and at most one pending platform callback per workbench.
 //! Layout, input and visibility remain authoritative while the painted surfaces catch up.
 use super::*;
+use typeditor_editor::view::SelectionAnchor;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SelectionKey(pub FileId, pub FileRev, pub usize, pub usize);
+impl From<&SelectionAnchor> for SelectionKey {
+    fn from(a: &SelectionAnchor) -> Self {
+        Self(a.file_id, a.rev, a.range_utf8.start, a.range_utf8.end)
+    }
+}
+impl Workbench {
+    pub(super) fn selection_key(&self, cx: &App) -> Option<SelectionKey> {
+        let sel = self.editor()?.read(cx).selection();
+        (sel.anchor_utf8 != sel.head_utf8).then_some(SelectionKey(
+            sel.file_id,
+            sel.rev,
+            sel.anchor_utf8.min(sel.head_utf8),
+            sel.anchor_utf8.max(sel.head_utf8),
+        ))
+    }
+    pub(super) fn selection_anchor(&self, w: &Window, cx: &App) -> Option<SelectionAnchor> {
+        let editor = self.editor()?;
+        if self.overlay.modal.is_some()
+            || self.overlay.menu.is_some()
+            || !editor.focus_handle(cx).contains_focused(w, cx)
+        {
+            return None;
+        }
+        editor.read(cx).selection_pill_anchor().filter(|a| {
+            Some(SelectionKey::from(a)) != self.motion.dismissed_selection
+                && a.text_bounds.right().floor() - a.text_bounds.left().ceil() >= px(64.)
+                && a.text_bounds.bottom().floor() - a.text_bounds.top().ceil() >= px(30.)
+        })
+    }
+}
 use typeditor_theme::contracts::{
     CycleTrack,
     MotionKind::{self, Micro, Modal as Dialog, Panel, Popover},
@@ -69,6 +102,9 @@ pub(super) struct WorkbenchMotion {
     pub exiting_modal: Option<Modal>,
     pub hud: Track,
     pub menu: Track,
+    pub selection_pill: Track,
+    pub selection_anchor: Option<SelectionAnchor>,
+    pub dismissed_selection: Option<SelectionKey>,
     pub exiting_menu: Option<menus::ContextMenu>,
     pub loading: Track,
     pub notice: Track,
@@ -117,6 +153,9 @@ impl WorkbenchMotion {
             exiting_modal: None,
             hud: HIDDEN,
             menu: HIDDEN,
+            selection_pill: HIDDEN,
+            selection_anchor: None,
+            dismissed_selection: None,
             exiting_menu: None,
             loading: HIDDEN,
             notice: HIDDEN,
@@ -155,11 +194,12 @@ impl WorkbenchMotion {
         self.ai_ambient.stop();
     }
 
-    fn tracks(&mut self) -> [&mut Track; 16] {
+    fn tracks(&mut self) -> [&mut Track; 17] {
         [
             &mut self.modal,
             &mut self.hud,
             &mut self.menu,
+            &mut self.selection_pill,
             &mut self.notice,
             &mut self.loading,
             &mut self.sidebar_dock,
@@ -262,10 +302,17 @@ impl Workbench {
             0
         };
         let chips = self.assistant.open && self.has_context(cx);
-        let size = w.viewport_size();
-        let drawer_height = self.drawer_height(f32::from(size.height));
-        let assistant_width = self.assistant_width(f32::from(size.width));
+        use resize::Dock;
+        let grid = self.layout.grid;
+        if self.motion.dismissed_selection != self.selection_key(cx) {
+            self.motion.dismissed_selection = None;
+        }
+        let anchor = self.selection_anchor(w, cx);
         let m = &mut self.motion;
+        target(&mut m.selection_pill, anchor.is_some(), Popover, reduced);
+        if anchor.is_some() {
+            m.selection_anchor = anchor;
+        }
         target(&mut m.modal, self.overlay.modal.is_some(), Dialog, reduced);
         target(&mut m.hud, project && self.overlay.hud, Popover, reduced);
         target(&mut m.loading, self.session.loading, Popover, reduced);
@@ -283,12 +330,12 @@ impl Workbench {
             m.sidebar_float.snap(
                 m.sidebar_float
                     .value()
-                    .max((m.sidebar_dock.value() / placement.width).min(1.)),
+                    .max((m.sidebar_dock.value() / (grid.slot(Dock::Sidebar))).min(1.)),
             );
         }
         m.sidebar_dock.dock(
-            if sidebar {
-                placement.occupied_width()
+            if sidebar && placement.pinned {
+                grid.slot(Dock::Sidebar)
             } else {
                 0.
             },
@@ -298,20 +345,14 @@ impl Workbench {
         target(&mut m.sidebar_float, floating, Panel, reduced);
         m.assistant_dock.dock(
             if self.assistant.open {
-                assistant_width
+                grid.slot(Dock::Assistant)
             } else {
                 0.
             },
             reduced,
         );
-        m.drawer_dock.dock(
-            if drawer {
-                drawer_height + typeditor_theme::contracts::ISLAND_GAP
-            } else {
-                0.
-            },
-            reduced,
-        );
+        m.drawer_dock
+            .dock(if drawer { grid.slot(Dock::Drawer) } else { 0. }, reduced);
         let index = self.settings.category_index();
         if matches!(self.overlay.modal, Some(Modal::Settings)) && m.modal.value() > 0. {
             m.settings_indicator
@@ -351,7 +392,7 @@ impl Workbench {
             TOKENS.resolve(Dialog, Enter, reduced),
         );
         if m.assistant_dock.effectively_open()
-            && (self.settings.detecting() || self.assistant.preparing)
+            && (self.settings.detecting() || self.assistant.chat.running())
             && !reduced
         {
             m.ai_ambient.start()
@@ -359,6 +400,9 @@ impl Workbench {
             m.ai_ambient.stop()
         }
         m.pump(w, cx, reduced);
+        if !m.selection_pill.mounted() {
+            m.selection_anchor = None;
+        }
         self.check_resize(w, cx);
     }
 }

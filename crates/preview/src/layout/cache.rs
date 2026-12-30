@@ -35,7 +35,7 @@ impl RenderStats {
 pub(super) struct Charge {
     pub key: RasterKey,
     pub thumbnail: bool,
-    // Only complete pages can stand in for another density or a thumbnail.
+    // The thumbnail strip can reuse complete pages at nearby densities.
     pub whole_page: Option<Digest>,
     cpu: usize,
     gpu: usize,
@@ -86,8 +86,10 @@ pub(super) struct Cache {
     retiring_thumbs: usize,
 }
 
+pub const MAX_CACHE_MIB: u32 = 1024;
+
 fn budget(mib: usize) -> usize {
-    mib.clamp(192, 384) << 20
+    mib.clamp(192, MAX_CACHE_MIB as usize) << 20
 }
 
 impl Cache {

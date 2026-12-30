@@ -1,7 +1,9 @@
-use super::{ExportError, ExportFormat, ExportJobRequest, ExportStage, Worker, checkpoint, output};
+use super::{ExportError, checkpoint, output};
 use crate::contracts::PdfStandard;
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{io::Write, num::NonZeroUsize, ops::RangeInclusive, path::Path};
+use typeditor_core::contracts::PagedDocument;
 use typst::{
     foundations::{Datetime, Duration},
     layout::PageRanges,
@@ -92,99 +94,119 @@ pub(super) fn dimensions(page: &Page, number: u32, dpi: u32) -> Result<(u32, u32
     Ok((w, h))
 }
 
-impl Worker {
-    pub(super) fn encode(
-        &mut self,
-        request: &ExportJobRequest,
-        pages: &RangeInclusive<u32>,
-        number: u32,
-        writer: &mut impl Write,
-        path: &Path,
-    ) -> Result<(), ExportError> {
-        let document = &request.snapshot.doc;
-        let page = &document.pages()[(number - 1) as usize];
-        checkpoint(&self.cancelled)?;
-        let data = match request.format {
-            ExportFormat::Pdf { pdf_standard } => {
-                let options = pdf_options(document.pages().len(), pages, pdf_standard)?;
-                typst_pdf::pdf(document, &options).map_err(|diagnostics| {
-                    let reasons = diagnostics
-                        .iter()
-                        .map(|diag| {
-                            let mut text = diag.message.to_string();
-                            for hint in &diag.hints {
-                                text.push_str("\n  ");
-                                text.push_str(&hint.v);
-                            }
-                            text
-                        })
-                        .collect::<Vec<_>>();
-                    pdf_error(pdf_standard, reasons.join("\n"))
-                })?
-            }
-            ExportFormat::Svg => typst_svg::svg(page, &Default::default()).into_bytes(),
-            ExportFormat::Png { dpi } => return self.png(page, number, dpi, writer, path),
-        };
-        self.report(ExportStage::Writing);
-        for bytes in data.chunks(256 * 1024) {
-            checkpoint(&self.cancelled)?;
-            writer
-                .write_all(bytes)
-                .map_err(|err| output::error(path, err))?;
-        }
-        Ok(())
-    }
+pub(super) fn pdf(
+    document: &PagedDocument,
+    pages: &RangeInclusive<u32>,
+    pdf_standard: Option<PdfStandard>,
+) -> Result<Vec<u8>, ExportError> {
+    let options = pdf_options(document.pages().len(), pages, pdf_standard)?;
+    typst_pdf::pdf(document, &options).map_err(|diagnostics| {
+        let reasons = diagnostics
+            .iter()
+            .map(|diag| {
+                let mut text = diag.message.to_string();
+                for hint in &diag.hints {
+                    text.push_str("\n  ");
+                    text.push_str(&hint.v);
+                }
+                text
+            })
+            .collect::<Vec<_>>();
+        pdf_error(pdf_standard, reasons.join("\n"))
+    })
+}
 
-    fn png(
-        &mut self,
+pub(super) fn write_data(
+    data: &[u8],
+    writer: &mut impl Write,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), ExportError> {
+    for bytes in data.chunks(256 * 1024) {
+        checkpoint(cancelled)?;
+        writer
+            .write_all(bytes)
+            .map_err(|err| output::error(path, err))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Image {
+    Png(u32),
+    Svg,
+}
+
+impl Image {
+    pub fn write(
+        self,
         page: &Page,
         number: u32,
-        dpi: u32,
         writer: &mut impl Write,
         path: &Path,
+        cancelled: &AtomicBool,
     ) -> Result<(), ExportError> {
-        let (width, height) = dimensions(page, number, dpi)?;
-        let options = typst_render::RenderOptions {
-            pixel_per_pt: Scalar::new(f64::from(dpi) / 72.0),
-            render_bleed: false,
-        };
-        let pixmap = typst_render::render(page, &options);
-        checkpoint(&self.cancelled)?;
-        if (pixmap.width(), pixmap.height()) != (width, height) {
-            return Err(ExportError::Dimensions(number));
+        checkpoint(cancelled)?;
+        match self {
+            Self::Png(dpi) => png(page, number, dpi, writer, path, cancelled),
+            Self::Svg => write_data(
+                typst_svg::svg(page, &Default::default()).as_bytes(),
+                writer,
+                path,
+                cancelled,
+            ),
         }
-        self.report(ExportStage::Writing);
-        let mut encoder = png::Encoder::new(writer, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let ppm = (f64::from(dpi) / 0.0254).round() as u32;
-        encoder.set_pixel_dims(Some(png::PixelDimensions {
-            xppu: ppm,
-            yppu: ppm,
-            unit: png::Unit::Meter,
-        }));
-        let fail = |err: png::EncodingError| output::error(path, err);
-        let mut png = encoder.write_header().map_err(fail)?;
-        let mut stream = png.stream_writer().map_err(fail)?;
-        // Consume the pixmap's allocation in place. PNG stores straight RGBA,
-        // whereas tiny-skia stores colors premultiplied by alpha.
-        for row in pixmap.take().chunks_exact_mut(width as usize * 4) {
-            checkpoint(&self.cancelled)?;
-            for pixel in row.as_chunks_mut::<4>().0 {
-                let alpha = u16::from(pixel[3]);
-                if alpha == 0 {
-                    pixel.fill(0);
-                } else if alpha < 255 {
-                    for channel in &mut pixel[..3] {
-                        *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-                    }
+    }
+}
+
+fn png(
+    page: &Page,
+    number: u32,
+    dpi: u32,
+    writer: &mut impl Write,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), ExportError> {
+    let (width, height) = dimensions(page, number, dpi)?;
+    let options = typst_render::RenderOptions {
+        pixel_per_pt: Scalar::new(f64::from(dpi) / 72.0),
+        render_bleed: false,
+    };
+    let pixmap = typst_render::render(page, &options);
+    checkpoint(cancelled)?;
+    if (pixmap.width(), pixmap.height()) != (width, height) {
+        return Err(ExportError::Dimensions(number));
+    }
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let ppm = (f64::from(dpi) / 0.0254).round() as u32;
+    encoder.set_pixel_dims(Some(png::PixelDimensions {
+        xppu: ppm,
+        yppu: ppm,
+        unit: png::Unit::Meter,
+    }));
+    let fail = |err: png::EncodingError| output::error(path, err);
+    let mut png = encoder.write_header().map_err(fail)?;
+    let mut stream = png.stream_writer().map_err(fail)?;
+    // Consume the pixmap's allocation in place. PNG stores straight RGBA,
+    // whereas tiny-skia stores colors premultiplied by alpha.
+    for row in pixmap.take().chunks_exact_mut(width as usize * 4) {
+        checkpoint(cancelled)?;
+        for pixel in row.as_chunks_mut::<4>().0 {
+            let alpha = u16::from(pixel[3]);
+            if alpha == 0 {
+                pixel.fill(0);
+            } else if alpha < 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
                 }
             }
-            stream
-                .write_all(row)
-                .map_err(|err| output::error(path, err))?;
         }
-        stream.finish().map_err(fail)?;
-        png.finish().map_err(fail)
+        stream
+            .write_all(row)
+            .map_err(|err| output::error(path, err))?;
     }
+    stream.finish().map_err(fail)?;
+    png.finish().map_err(fail)
 }

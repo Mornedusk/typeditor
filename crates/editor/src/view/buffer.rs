@@ -210,6 +210,9 @@ impl EditorView {
             self.review.edit(range.clone(), inserted.len());
             self.projection.invalidate();
         }
+        self.chrome
+            .map
+            .edit(&self.committed, range.clone(), &next, cx);
         self.projection.edit(&self.committed, range.clone(), &next);
         self.folded.retain_mut(|r| {
             if r.end < range.start {

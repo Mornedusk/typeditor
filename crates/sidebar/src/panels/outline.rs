@@ -1,16 +1,11 @@
-use super::{
-    Row, RowKind, SidebarModel,
-    index::{self, Node},
-};
+use super::{Row, RowKind, SidebarModel, index::Node};
 use crate::contracts::{RowId, SidebarTab};
 use std::{collections::HashMap, path::Path, sync::Arc};
 use typeditor_core::contracts::{
     BuildId, FileId, OutlineEntry, OutlineKind, PagePosition, SourceLocation, SourceMap,
 };
-use typst_syntax::{
-    LinkedNode, Source, SyntaxKind,
-    ast::{Arg, AstNode, Expr, FuncCall, Heading},
-};
+use typeditor_core::outline::extract_source_outline;
+use typst_syntax::Source;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Categories(u8);
@@ -64,100 +59,27 @@ impl Categories {
     }
 }
 
-// The standalone sidebar has no compiler dependency. Match literal Typst
-// figure kinds here until the compiler supplies resolved layout instances.
-fn figure_kind(figure: FuncCall<'_>) -> OutlineKind {
-    fn is_table(body: Expr<'_>) -> bool {
-        match body {
-            Expr::FuncCall(call) => {
-                matches!(call.callee(), Expr::Ident(id) if id.as_str()=="table")
-            }
-            Expr::ContentBlock(block) => block.body().exprs().any(is_table),
-            Expr::Parenthesized(group) => is_table(group.expr()),
-            _ => false,
-        }
-    }
-    let mut kind = OutlineKind::Figure;
-    for arg in figure.args().items() {
-        match arg {
-            Arg::Named(named) if named.name().as_str() == "kind" => match named.expr() {
-                Expr::Auto(_) => (),
-                Expr::Ident(id) if id.as_str() == "table" => return OutlineKind::Table,
-                _ => return OutlineKind::Figure,
-            },
-            Arg::Pos(body) if is_table(body) => kind = OutlineKind::Table,
-            _ => (),
-        }
-    }
-    kind
-}
-
-/// Walk an existing incremental syntax tree. No parsing or evaluation on paint.
+/// Preserve the engine's stable source identity through page enrichment.
 pub fn source_outline(source: &Source) -> Vec<OutlineEntry> {
-    let mut entries = Vec::new();
-    let mut stack = vec![(LinkedNode::new(source.root()), false)];
-    let mut level = 0;
-    while let Some((node, in_figure)) = stack.pop() {
-        let call = node.cast::<FuncCall>();
-        let is_figure = call
-            .is_some_and(|call| matches!(call.callee(), Expr::Ident(id) if id.as_str()=="figure"));
-        // A figure owns the jump target. Walk its body for equations and
-        // labels but never emit another table row for the wrapped body.
-        stack.extend(
-            node.children()
-                .rev()
-                .map(|child| (child, in_figure || is_figure)),
-        );
-        let kind = match node.kind() {
-            SyntaxKind::Heading => OutlineKind::Heading,
-            SyntaxKind::Label => OutlineKind::Label,
-            SyntaxKind::Equation => OutlineKind::Equation,
-            SyntaxKind::FuncCall => {
-                let Some(call) = call else {
-                    continue;
-                };
-                match call.callee() {
-                    _ if is_figure => figure_kind(call),
-                    Expr::Ident(id) if id.as_str() == "table" && !in_figure => OutlineKind::Table,
-                    Expr::FieldAccess(field)
-                        if field.field().as_str() == "equation"
-                            && matches!(field.target(), Expr::Ident(id) if id.as_str()=="math") =>
-                    {
-                        OutlineKind::Equation
-                    }
-                    Expr::Ident(id) if id.as_str() == "heading" => {
-                        level = 1;
-                        OutlineKind::Heading
-                    }
-                    _ => continue,
-                }
-            }
-            _ => continue,
-        };
-        let title = if let Some(h) = node.cast::<Heading>() {
-            level = h.depth().get() as u32;
-            h.body().to_untyped().full_text().trim().to_owned()
-        } else {
-            source.text()[node.range()]
+    extract_source_outline(source)
+        .into_iter()
+        .map(|entry| OutlineEntry {
+            id: entry.id,
+            kind: entry.kind,
+            byte_offset: entry.byte_offset,
+            file_id: source.id(),
+            level: u32::from(entry.level),
+            page: None,
+            title: entry
+                .title
                 .lines()
                 .next()
                 .unwrap_or_default()
                 .chars()
                 .take(120)
-                .collect()
-        };
-        entries.push(OutlineEntry {
-            // Match the compiler's first layout instance for this span.
-            id: index::id((node.span(), kind, 0usize)).0,
-            level,
-            title,
-            page: None,
-            file_id: source.id(),
-            byte_offset: node.offset(),
-            kind,
-        });
-    }
-    entries
+                .collect(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]

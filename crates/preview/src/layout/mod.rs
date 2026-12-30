@@ -17,7 +17,7 @@
 //!    once indexing completes, only if the user hasn't moved in the meantime.
 //! 3. On viewport changes issue a new ViewEpoch with [LayoutIndex::visible_pages_at]
 //!    and [RenderEngine::demand_native] at the same physical density.
-//! 4. Each frame begin_frame, pin in-use fallback images, pump, then promote
+//! 4. Each frame begin_frame, pin in-use native images, pump, then promote
 //!    take_ready buffers and lookup resident keys. Charge actual platform
 //!    uploads separately, including reuploads. Allow one whole page, then
 //!    gate further uploads at 2 MiB and 0.6 ms per frame.
@@ -28,7 +28,7 @@
 //!
 //! Native demand uses [LayoutIndex::visible_pages_at] and
 //! [RenderEngine::demand_native]. Oversized pages are rendered into translated
-//! hard frames on a fixed device grid. Only whole pages enter proximity lookup.
+//! hard frames on a fixed device grid. Only the thumbnail strip uses proximity lookup.
 
 mod cache;
 mod digest;
@@ -36,7 +36,7 @@ mod engine;
 mod geometry;
 mod raster;
 
-pub use cache::RenderStats;
+pub use cache::{MAX_CACHE_MIB, RenderStats};
 #[cfg(test)]
 use digest::visual_digest;
 pub use engine::{CacheHit, PreviewAdmissionPolicy, RenderEngine};

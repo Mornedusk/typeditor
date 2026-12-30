@@ -1,5 +1,6 @@
 use super::dag;
 use crate::contracts::*;
+use crate::outline::{OutlineIds, extract_source_outline};
 use std::{
     cell::LazyCell,
     collections::{HashMap, HashSet},
@@ -14,10 +15,7 @@ use typst::{
     math::EquationElem,
     model::{FigureElem, FigureKind, HeadingElem, TableElem},
 };
-use typst_syntax::{
-    DiagSpan, Lines, LinkedNode, Source, SyntaxKind,
-    ast::{Arg, Expr, FuncCall, Heading},
-};
+use typst_syntax::{DiagSpan, Lines};
 
 fn hash(value: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
@@ -96,104 +94,6 @@ pub(super) fn diagnostic(world: &dyn FrozenWorld, d: &SourceDiagnostic) -> Diagn
     }
 }
 
-// Predict literal calls without evaluating code. The synthesized figure kind
-// in the document supersedes this guess for aliases, set rules and functions.
-fn syntax_figure_kind(call: FuncCall<'_>) -> OutlineKind {
-    fn table_body(expr: Expr<'_>) -> bool {
-        match expr {
-            Expr::FuncCall(call) => {
-                matches!(call.callee(), Expr::Ident(id) if id.as_str() == "table")
-            }
-            Expr::ContentBlock(block) => block.body().exprs().any(table_body),
-            Expr::Parenthesized(group) => table_body(group.expr()),
-            _ => false,
-        }
-    }
-    let mut table = false;
-    for arg in call.args().items() {
-        match arg {
-            Arg::Named(pair) if pair.name().as_str() == "kind" => match pair.expr() {
-                Expr::Auto(_) => {}
-                Expr::Ident(id) if id.as_str() == "table" => return OutlineKind::Table,
-                _ => return OutlineKind::Figure,
-            },
-            Arg::Pos(body) => table |= table_body(body),
-            _ => {}
-        }
-    }
-    if table {
-        OutlineKind::Table
-    } else {
-        OutlineKind::Figure
-    }
-}
-
-/// Fast source-only outline. Run on the VFS syntax worker after Source::edit.
-/// With no layout each item has a source identity and no physical page.
-pub fn syntax_outline(source: &Source) -> Vec<OutlineEntry> {
-    fn collect(
-        node: LinkedNode<'_>,
-        src: &Source,
-        out: &mut Vec<OutlineEntry>,
-        mut in_figure: bool,
-    ) {
-        let text = || src.text().get(node.range()).unwrap_or_default();
-        let item = match node.kind() {
-            SyntaxKind::Heading => {
-                let level = node.cast::<Heading>().map_or(1, |h| h.depth().get() as u32);
-                Some((
-                    OutlineKind::Heading,
-                    level,
-                    text().trim_start_matches('=').trim(),
-                ))
-            }
-            SyntaxKind::Label => Some((OutlineKind::Label, 0, text().trim_matches(['<', '>']))),
-            SyntaxKind::Equation => {
-                Some((OutlineKind::Equation, 0, text().trim_matches('$').trim()))
-            }
-            SyntaxKind::FuncCall => node
-                .cast::<FuncCall>()
-                .and_then(|call| match call.callee() {
-                    Expr::Ident(id) if id.as_str() == "figure" => {
-                        in_figure = true;
-                        Some((syntax_figure_kind(call), 0, text()))
-                    }
-                    Expr::Ident(id) if id.as_str() == "table" && !in_figure => {
-                        Some((OutlineKind::Table, 0, text()))
-                    }
-                    Expr::Ident(id) if id.as_str() == "heading" => {
-                        Some((OutlineKind::Heading, 1, text()))
-                    }
-                    Expr::FieldAccess(field)
-                        if field.field().as_str() == "equation"
-                            && matches!(field.target(), Expr::Ident(id) if id.as_str() == "math") =>
-                    {
-                        Some((OutlineKind::Equation, 0, text()))
-                    }
-                    _ => None,
-                }),
-            _ => None,
-        };
-        if let Some((kind, level, title)) = item {
-            out.push(OutlineEntry {
-                id: hash((node.span(), kind, 0usize)),
-                level,
-                title: title.chars().take(512).collect(),
-                page: None,
-                file_id: src.id(),
-                byte_offset: node.offset(),
-                kind,
-            });
-        }
-        for child in node.children() {
-            collect(child, src, out, in_figure)
-        }
-    }
-    let mut items = vec![];
-    collect(LinkedNode::new(source.root()), source, &mut items, false);
-    items
-}
-
 #[derive(Debug, Clone)]
 pub enum SearchHit {
     File(FileId, PathBuf),
@@ -202,39 +102,60 @@ pub enum SearchHit {
 }
 
 /// Immutable, versioned index. Outline hits reference `outline` by row.
-/// A page of results contains at most 100 items, in document order.
+/// File rows form a contiguous prefix, followed by outline and bibliography.
 #[derive(Default)]
 pub struct SearchIndex {
     pub outline: Arc<[OutlineEntry]>,
     rows: Vec<(String, SearchHit)>,
+    file_rows: usize,
     by_source: HashMap<FileId, Vec<usize>>,
     by_page: Vec<(u32, f64, usize)>,
 }
 impl SearchIndex {
-    pub fn search(&self, query: &str, skip: usize) -> Vec<&SearchHit> {
+    /// Resume from an absolute row in this immutable index. Restart at zero
+    /// when the publication, query or file inclusion policy changes.
+    pub fn search_cursor(
+        &self,
+        query: &str,
+        include_files: bool,
+        cursor: usize,
+        limit: usize,
+    ) -> (Vec<SearchHit>, Option<usize>) {
+        let start = if include_files {
+            cursor
+        } else {
+            cursor.max(self.file_rows)
+        };
+        if limit == 0 || start >= self.rows.len() {
+            return (Vec::new(), None);
+        }
         let (prefix, q) = match query.chars().next() {
             Some(p @ ('/' | '#' | '@')) => (Some(p), &query[1..]),
             _ => (None, query),
         };
         let q = q.trim().to_lowercase();
-        self.rows
-            .iter()
-            .filter_map(|(key, row)| {
-                let kind = match row {
-                    SearchHit::File(..) => '/',
-                    SearchHit::Outline(i) if self.outline[*i].kind != OutlineKind::Label => '#',
-                    _ => '@',
-                };
-                if prefix.is_some_and(|p| p != kind) {
-                    return None;
+        let mut hits = Vec::with_capacity(limit.min(self.rows.len() - start).min(100));
+        for (relative, (key, row)) in self.rows[start..].iter().enumerate() {
+            let kind = match row {
+                SearchHit::File(..) => '/',
+                SearchHit::Outline(i) if self.outline[*i].kind != OutlineKind::Label => '#',
+                _ => '@',
+            };
+            if prefix.is_some_and(|p| p != kind) {
+                continue;
+            }
+            let mut chars = key.chars();
+            if q.chars().all(|c| chars.any(|k| k == c)) {
+                hits.push(row.clone());
+                if hits.len() == limit {
+                    let next = start + relative + 1;
+                    return (hits, (next < self.rows.len()).then_some(next));
                 }
-                let mut chars = key.chars();
-                q.chars().all(|c| chars.any(|k| c == k)).then_some(row)
-            })
-            .skip(skip)
-            .take(100)
-            .collect()
+            }
+        }
+        (hits, None)
     }
+
     pub fn heading_at_source(&self, file: FileId, offset: usize) -> Option<&OutlineEntry> {
         let rows = self.by_source.get(&file)?;
         let end = rows.partition_point(|&i| self.outline[i].byte_offset <= offset);
@@ -308,12 +229,24 @@ impl SyntaxCache {
                     id,
                     CachedSource {
                         rev: v.rev,
-                        outline: syntax_outline(&source),
+                        outline: extract_source_outline(&source)
+                            .into_iter()
+                            .map(|entry| OutlineEntry {
+                                id: entry.id,
+                                kind: entry.kind,
+                                level: u32::from(entry.level),
+                                title: entry.title,
+                                file_id: id,
+                                page: None,
+                                byte_offset: entry.byte_offset,
+                            })
+                            .collect(),
                         dependencies: dag::literals(&source),
                     },
                 );
             }
         }
+        let file_rows = rows.len();
         for (&id, _) in files {
             if let Some(entry) = self.entries.get(&id) {
                 for e in &entry.outline {
@@ -344,6 +277,7 @@ impl SyntaxCache {
                     .collect::<HashSet<_>>()
             });
             let mut instances = HashMap::new();
+            let mut ids = HashMap::new();
             for elem in intro.elements().all() {
                 let span = elem.span();
                 let Some(file_id) = span.id() else { continue };
@@ -388,6 +322,7 @@ impl SyntaxCache {
                     }
                 } else {
                     elem.to_packed::<EquationElem>()
+                        .filter(|e| e.block.get(StyleChain::default()))
                         .map(|e| (OutlineKind::Equation, 0, e.body.plain_text()))
                 };
                 if item.is_none() && elem.label().is_none() {
@@ -408,8 +343,11 @@ impl SyntaxCache {
                     .and_then(|p| PagePosition::try_from(p).ok());
                 let page = position.map(|p| p.page_1based);
                 let mut push = |kind, level, title: String, offset| {
-                    let n = instances.entry((span, kind)).or_insert(0usize);
-                    let id = hash((span, kind, *n));
+                    let n = instances.entry((file_id, offset, kind)).or_insert(0usize);
+                    let id = ids
+                        .entry(file_id)
+                        .or_insert_with(|| OutlineIds::new(file_id))
+                        .entry(kind, offset, *n);
                     *n += 1;
                     placed.insert((file_id, kind, offset));
                     if kind == OutlineKind::Heading
@@ -488,8 +426,66 @@ impl SyntaxCache {
         SearchIndex {
             outline: outline.into(),
             rows,
+            file_rows,
             by_source,
             by_page,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_cursor_resumes_on_absolute_rows_and_masks_the_file_prefix() {
+        let file = typst_syntax::Source::detached("").id();
+        let mut index = SearchIndex {
+            file_rows: 3,
+            ..Default::default()
+        };
+        for i in 0..index.file_rows {
+            index.rows.push((
+                "match".into(),
+                SearchHit::File(file, format!("{i}.typ").into()),
+            ));
+        }
+        for n in 0..1031 {
+            let name = if n % 3 == 0 { "Matching" } else { "unrelated" };
+            index.rows.push((
+                name.to_lowercase(),
+                SearchHit::Bibliography {
+                    key: n.to_string(),
+                    title: None,
+                },
+            ));
+        }
+        assert!(index.search_cursor("/match", false, 0, 5).0.is_empty());
+        assert_eq!(index.search_cursor("/match", true, 0, 5).0.len(), 3);
+        assert_eq!(index.search_cursor("mtch", false, 0, 1).1, Some(4));
+        let mut cursor = 0;
+        let mut rows = Vec::new();
+        loop {
+            let (batch, next) = index.search_cursor("mtch", false, cursor, 17);
+            assert!(batch.len() <= 17);
+            for hit in batch {
+                let SearchHit::Bibliography { key, .. } = hit else {
+                    panic!("unexpected file hit")
+                };
+                rows.push(key);
+            }
+            let Some(next) = next else { break };
+            assert!(next > cursor);
+            cursor = next;
+        }
+        assert_eq!(
+            rows,
+            (0..1031)
+                .step_by(3)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(index.search_cursor("", true, usize::MAX, 17).1.is_none());
+        assert!(index.search_cursor("", true, 0, 0).0.is_empty());
     }
 }

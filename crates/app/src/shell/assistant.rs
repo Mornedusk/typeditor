@@ -1,30 +1,31 @@
 use super::*;
 use chrome::icon;
-use resize::{Axis, ResizableEdge};
+use resize::Dock;
 use settings::Label as L;
 use title::MenuCommand::Assistant;
 use typeditor_theme::contracts::{ISLAND_GAP, ISLAND_RADIUS, TAB_RADIUS};
 use typeditor_theme::tokens::FRAME_INSET_Y;
 
+use motion::SelectionKey;
+use typeditor_ai::ChatContextItem;
 const PANEL_INSET: f32 = 8.;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ICON_BUTTON: f32 = 24.;
 pub(super) const MENU_BUTTON: f32 = 36.;
-const PRIMARY: f32 = 28.;
+const PRIMARY: f32 = 52.;
 const CARD_PADDING: f32 = 6.;
 
-/// Reserve all six hit targets first. Captions disappear in reverse order,
-/// so neither locale nor a custom model name can displace the copy action.
+/// Reserve all five hit targets first. Captions disappear in reverse order,
+/// so neither locale nor a custom model name can displace the send action.
 pub(super) struct ComposerLayout {
     pub model: f32,
     pub effort: f32,
     pub fast: f32,
-    preview: f32,
-    copy: f32,
+    send: f32,
 }
 impl ComposerLayout {
     const MIN_WIDTH: f32 =
-        ICON_BUTTON * 3. + MENU_BUTTON * 2. + PRIMARY + GAP * 6. + 2. * (CARD_PADDING + 1.);
+        ICON_BUTTON * 2. + MENU_BUTTON * 2. + PRIMARY + GAP * 5. + 2. * (CARD_PADDING + 1.);
     fn new(width: f32) -> Self {
         let mut spare = (width - Self::MIN_WIDTH).max(0.);
         let mut reserve = |amount| {
@@ -32,27 +33,20 @@ impl ComposerLayout {
             if spare >= 0. { amount } else { 0. }
         };
         let mut model = MENU_BUTTON + reserve(48.);
-        let copy = PRIMARY + reserve(40.);
-        let preview = ICON_BUTTON + reserve(78.);
+        let send = PRIMARY + reserve(22.);
+
         let effort = MENU_BUTTON + reserve(58.);
         let fast = ICON_BUTTON + reserve(76.);
         if model > MENU_BUTTON {
-            let used = model
-                + copy
-                + preview
-                + effort
-                + fast
-                + ICON_BUTTON
-                + GAP * 6.
-                + 2. * (CARD_PADDING + 1.);
+            let used =
+                model + send + effort + fast + ICON_BUTTON + GAP * 5. + 2. * (CARD_PADDING + 1.);
             model += (width - used).clamp(0., 88.);
         }
         Self {
             model,
             effort,
             fast,
-            preview,
-            copy,
+            send,
         }
     }
 }
@@ -65,7 +59,12 @@ impl AssistantState {
                 return;
             }
             match event {
-                InputEvent::Blur | InputEvent::Change if s.assistant.copied => {
+                InputEvent::Change => {
+                    s.assistant.refused = false;
+                    s.assistant.copied = false;
+                    cx.notify();
+                }
+                InputEvent::Blur if s.assistant.copied => {
                     s.assistant.copied = false;
                     cx.notify();
                 }
@@ -74,11 +73,11 @@ impl AssistantState {
             }
         });
         Self {
+            chat: Default::default(),
             origin,
             open: false,
             refused: false,
             trace_open: false,
-            preparing: false,
             copied: false,
             _draft_events: events,
             references: Vec::new(),
@@ -87,59 +86,22 @@ impl AssistantState {
     }
 }
 
-type SelectionKey = (FileId, FileRev, usize, usize);
-struct Candidate {
-    selection: SelectionKey,
-    file: PathBuf,
-}
-impl Candidate {
-    fn header(&self) -> String {
-        format!("\n\n@{}\n", self.file.display())
-    }
-    fn cost(&self) -> usize {
-        let (_, _, start, end) = self.selection;
-        self.header().len().saturating_add(end - start)
-    }
-}
-
-/// No rope leases are retained in the draft. Only admitted text is captured.
+/// File references deliberately carry no file contents. A selection is frozen
+/// once, with the same path and one-based line range used on the wire.
 pub(super) struct Reference {
-    item: Candidate,
-    encoded: String,
+    selection: Option<SelectionKey>,
+    item: ChatContextItem,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Exclusion {
-    PinsOverBudget,
-    Candidate,
-}
-struct ContextPlan<'a> {
-    pinned: &'a [Reference],
-    candidate: Option<Candidate>,
-    exclusion: Option<Exclusion>,
-}
-impl<'a> ContextPlan<'a> {
-    fn build(pinned: &'a [Reference], candidate: Option<Candidate>, budget: usize) -> Self {
-        // Pins are an atomic commitment. Keep every one removable even if
-        // a newly reduced limit no longer admits their combined payload.
-        let remaining = pinned
-            .iter()
-            .try_fold(budget, |left, r| left.checked_sub(r.encoded.len()));
-        let Some(remaining) = remaining else {
-            return Self {
-                pinned,
-                candidate: None,
-                exclusion: Some(Exclusion::PinsOverBudget),
-            };
-        };
-        let candidate =
-            candidate.filter(|item| !pinned.iter().any(|r| r.item.selection == item.selection));
-        let excluded = candidate
-            .as_ref()
-            .is_some_and(|item| pinned.len() >= 24 || item.cost() > remaining);
+impl Reference {
+    fn path(file: PathBuf) -> Self {
         Self {
-            pinned,
-            candidate: candidate.filter(|_| !excluded),
-            exclusion: excluded.then_some(Exclusion::Candidate),
+            selection: None,
+            item: ChatContextItem {
+                label: name(&file),
+                path: Some(file),
+                content: String::new(),
+                line_range: None,
+            },
         }
     }
 }
@@ -153,81 +115,168 @@ impl Workbench {
             self.motion.reset_assistant();
         }
     }
-    fn candidate(&self, cx: &App, implicit: bool) -> Option<Candidate> {
+    fn implicit(&self, cx: &App) -> Option<SelectionKey> {
+        let key = self.selection_key(cx)?;
+        (self.settings.implicit_selection()
+            && !self
+                .assistant
+                .references
+                .iter()
+                .any(|r| r.selection == Some(key)))
+        .then_some(key)
+    }
+    fn capture(&self, key: SelectionKey, cx: &App) -> Option<Reference> {
         let tab = self.active()?;
-        let sel = tab.view.read(cx).selection();
-        let start = sel.anchor_utf8.min(sel.head_utf8);
-        let end = sel.anchor_utf8.max(sel.head_utf8);
-        if implicit && (!self.settings.context_options().0 || start == end) {
+        if self.selection_key(cx) != Some(key) {
             return None;
         }
-        let file = tab
+        let path = tab
             .path
-            .strip_prefix(self.session.project.as_ref()?.root())
+            .strip_prefix(self.assistant.origin.as_ref()?)
             .ok()?
             .to_owned();
-        Some(Candidate {
-            file,
-            selection: (sel.file_id, sel.rev, start, end),
+        let (content, lines) = tab.view.read(cx).selected_text()?;
+        Some(Reference {
+            selection: Some(key),
+            item: ChatContextItem {
+                label: name(&path),
+                path: Some(path),
+                content,
+                line_range: Some(lines),
+            },
         })
     }
-    fn context_plan(&self, cx: &App, implicit: bool) -> ContextPlan<'_> {
-        ContextPlan::build(
-            &self.assistant.references,
-            self.candidate(cx, implicit),
-            self.settings.context_options().1,
-        )
-    }
-    fn capture(&self, item: Candidate, cx: &App) -> Option<Reference> {
-        let (_, _, start, end) = item.selection;
-        let mut encoded = item.header();
-        encoded.push_str(
-            &self
-                .active()?
-                .view
-                .read(cx)
-                .snapshot()
-                .slice(start..end)
-                .to_string(),
-        );
-        Some(Reference { item, encoded })
-    }
-    pub(super) fn attach_reference(&mut self, cx: &mut Cx) {
-        let plan = self.context_plan(cx, false);
-        let excluded = matches!(plan.exclusion, Some(Exclusion::Candidate));
-        if let Some(item) = plan.candidate
-            && let Some(reference) = self.capture(item, cx)
+    fn pin(&mut self, reference: Reference, cx: &mut Cx) {
+        self.assistant.open = true;
+        let pins = &mut self.assistant.references;
+        if !pins
+            .iter()
+            .any(|r| r.item.path == reference.item.path && r.selection == reference.selection)
         {
+            pins.push(reference);
             self.assistant.copied = false;
-            self.assistant.references.push(reference);
             self.motion.ai_chip.snap(0.);
         }
-        self.assistant.refused = excluded;
-        self.assistant.open = true;
-        cx.notify()
+        cx.notify();
+    }
+    fn attachment_menu(&mut self, at: Point<Pixels>, w: &mut Window, cx: &mut Cx) {
+        use menus::{Command, ContextMenu, MenuRow};
+        let Some(root) = self.assistant.origin.as_ref() else {
+            return;
+        };
+        let selection = self.selection_key(cx).map(|key| {
+            MenuRow::new(
+                self.settings.label(L::AttachSelection),
+                Some("assistant"),
+                Command::PinSelection(key),
+            )
+        });
+        let files = self.session.tabs.iter().filter_map(|tab| {
+            let file = tab.path.strip_prefix(root).ok()?;
+            Some(
+                MenuRow::new(
+                    format!("@{}", file.display()),
+                    Some("file-generic"),
+                    Command::Attach(tab.id, tab.path.clone()),
+                )
+                .checked(
+                    self.assistant
+                        .references
+                        .iter()
+                        .any(|r| r.selection.is_none() && r.item.path.as_deref() == Some(file)),
+                ),
+            )
+        });
+        let menu = ContextMenu::new(at, selection.into_iter().chain(files)).above();
+        self.open_menu(menu, w, cx);
+    }
+    pub(super) fn attach_file(&mut self, id: FileId, path: PathBuf, w: &mut Window, cx: &mut Cx) {
+        if self
+            .session
+            .tabs
+            .iter()
+            .any(|t| t.id == id && t.path == path)
+            && let Some(root) = &self.assistant.origin
+            && let Ok(file) = path.strip_prefix(root)
+        {
+            self.pin(Reference::path(file.to_owned()), cx);
+            w.focus(&self.assistant.draft.focus_handle(cx), cx);
+        }
+    }
+    fn contexts(&mut self, prompt: &str, cx: &mut Cx) -> Option<Vec<ChatContextItem>> {
+        let extra = match self.implicit(cx) {
+            Some(key) => Some(self.capture(key, cx)?),
+            None => None,
+        };
+        let pins = self.assistant.references.iter().chain(extra.iter());
+        if prompt.contains('\0') || pins.clone().any(|r| r.item.content.contains('\0')) {
+            self.assistant.refused = true;
+            cx.notify();
+            return None;
+        }
+        Some(pins.map(|r| r.item.clone()).collect())
+    }
+    pub(super) fn add_to_chat(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.attach_reference(cx);
+        if self.settings.needs_harness_detection() {
+            self.detect_harnesses(false, w, cx);
+        }
+        w.focus(&self.assistant.draft.focus_handle(cx), cx);
+    }
+    pub(super) fn chat_request(
+        &mut self,
+        profile: &typeditor_ai::HarnessProfile,
+        cx: &mut Cx,
+    ) -> Option<typeditor_ai::ChatTurnRequest> {
+        let prompt = self.assistant.draft.read(cx).value();
+        if prompt.trim().is_empty() {
+            return None;
+        }
+        let contexts = self.contexts(&prompt, cx)?;
+        Some(typeditor_ai::ChatTurnRequest {
+            prompt: prompt.to_string(),
+            contexts,
+            project_root: self.assistant.origin.clone()?,
+            model: profile.default_model.clone(),
+            effort: profile.effort,
+            fast_mode: profile.fast_mode,
+            session_id: self.assistant.chat.session_id(profile),
+        })
+    }
+    pub(super) fn attach_reference(&mut self, cx: &mut Cx) {
+        if let Some(key) = self.selection_key(cx) {
+            if let Some(reference) = self.capture(key, cx) {
+                self.pin(reference, cx);
+            }
+        } else if let Some(path) = self
+            .active()
+            .and_then(|tab| tab.path.strip_prefix(self.assistant.origin.as_ref()?).ok())
+        {
+            self.pin(Reference::path(path.to_owned()), cx);
+        }
     }
     pub(super) fn has_context(&self, cx: &App) -> bool {
         !self.assistant.references.is_empty()
-            || self.candidate(cx, true).is_some()
+            || self.implicit(cx).is_some()
             || self.assistant.refused
     }
     fn context_chips(&self, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let plan = self.context_plan(cx, true);
-        let warning = match plan.exclusion {
-            Some(Exclusion::PinsOverBudget) => Some(L::PinsOverBudget),
-            Some(Exclusion::Candidate) => Some(L::ExcludedContext),
-            None => self.assistant.refused.then_some(L::ExcludedContext),
-        };
+        let pinned = &self.assistant.references;
+        let implicit = self
+            .implicit(cx)
+            .and_then(|_| self.active())
+            .map(|t| name(&t.path));
+        let warning = self.assistant.refused.then_some(L::BinaryContext);
         let opacity = self.motion.ai_chip.value();
         let dy = px(motion::offset(
             typeditor_theme::contracts::MotionKind::Popover,
             self.motion.ai_chip,
         ));
         let removed = self.motion.removed_chip.as_ref();
-        let count = plan.pinned.len() + usize::from(removed.is_some());
+        let count = pinned.len() + usize::from(removed.is_some());
         row()
-            .flex_wrap()
+            .h(px(24.))
             .gap_1()
             .children((0..count).map(|slot| {
                 let (frame, label) = if let Some((index, label)) = removed
@@ -252,23 +301,23 @@ impl Workbench {
                                 // Keep at most one label for paint. The captured selection
                                 // leaves the clipboard plan in this same input event.
                                 let old = s.assistant.references.remove(i);
-                                s.motion.removed_chip = Some((i, name(&old.item.file)));
+                                s.motion.removed_chip = Some((i, old.item.label));
                                 s.motion.chip_exit.snap(1.);
                                 s.assistant.copied = false;
                                 s.assistant.refused = false;
                                 cx.notify()
                             }
                         })
-                        .when(i + 1 == plan.pinned.len(), |d| {
+                        .when(i + 1 == pinned.len(), |d| {
                             d.relative().opacity(opacity).top(dy)
                         })
                         .debug_selector(move || format!("context-pin-{i}"))
                         .aria_label(self.settings.label(L::RemoveContext));
-                    (frame, name(&plan.pinned[i].item.file))
+                    (frame, pinned[i].item.label.clone())
                 };
                 frame
                     .flex_shrink_0()
-                    .h(px(18.))
+                    .h(px(20.))
                     .rounded(px(ROW_RADIUS))
                     .px(px(5.))
                     .text_size(px(12.))
@@ -287,7 +336,7 @@ impl Workbench {
                         .child(self.settings.label(label)),
                 )
             })
-            .when_some(plan.candidate, |d, item| {
+            .when_some(implicit, |d, label| {
                 d.child(
                     div()
                         .relative()
@@ -296,13 +345,13 @@ impl Workbench {
                         .max_w(px(150.))
                         .truncate()
                         .rounded(px(ROW_RADIUS))
-                        .h(px(18.))
+                        .h(px(20.))
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .bg(rgb(self.theme.selected_bg()))
                         .text_color(rgb(self.theme.selected_fg()))
                         .px_1()
-                        .child(format!("@{}", name(&item.file))),
+                        .child(format!("@{label}")),
                 )
             })
     }
@@ -319,7 +368,13 @@ impl Workbench {
             .line_height(px(20.))
             .w_full()
             .min_h(px(24.))
-            .max_h(px(152.));
+            .max_h(px(
+                if self.has_context(cx) || self.motion.removed_chip.is_some() {
+                    124.
+                } else {
+                    152.
+                },
+            ));
         col()
             .debug_selector(|| "assistant-composer".into())
             .relative()
@@ -332,6 +387,20 @@ impl Workbench {
             .border_1()
             .border_color(rgb(self.theme.mode().surfaces().popup_border))
             .bg(rgb(self.ui().bg_elevated))
+            .when(
+                self.has_context(cx) || self.motion.removed_chip.is_some(),
+                |d| {
+                    d.child(
+                        div()
+                            .id("composer-chips")
+                            .debug_selector(|| "composer-chips".into())
+                            .h(px(24.))
+                            .flex_shrink_0()
+                            .overflow_x_scroll()
+                            .child(self.context_chips(cx)),
+                    )
+                },
+            )
             .child(editor)
             .child(self.composer_actions(&layout, cx))
             // Paint inside the card without changing the text's available width.
@@ -356,14 +425,30 @@ impl Workbench {
             )
     }
 
+    pub(super) fn can_send_or_stop(&self, cx: &App) -> bool {
+        if self.assistant.chat.running() {
+            return !self.assistant.chat.cancelling();
+        }
+        self.assistant
+            .draft
+            .read(cx)
+            .text()
+            .chunks()
+            .any(|chunk| !chunk.trim().is_empty())
+    }
+
     fn composer_actions(&self, layout: &ComposerLayout, cx: &mut Cx) -> Div {
-        let attach = self.settings.label(L::AttachSelection);
-        let preview = self.settings.label(L::PreviewDiff);
-        let copy = self.settings.label(L::CopyDraft);
-        let editing = self.editor().is_some();
-        let reviewing = self
-            .editor()
-            .is_some_and(|e| e.read(cx).inline_diff_count() > 0);
+        let attach = self.settings.label(L::AttachFile);
+        let editing = !self.session.tabs.is_empty();
+        let running = self.assistant.chat.running();
+        let cancelling = self.assistant.chat.cancelling();
+        let fallback = !running && self.send_unavailable().is_some();
+        let send = if cancelling {
+            self.settings.label(L::Stopping)
+        } else {
+            self.t(if running { K::StopGenerating } else { K::Send })
+                .to_string()
+        };
         row()
             .debug_selector(|| "assistant-actions".into())
             .h(px(30.))
@@ -371,125 +456,73 @@ impl Workbench {
             .flex_shrink_0()
             .gap(px(GAP))
             .child(
-                self.icon_action("attach-current", "paperclip", "", false, cx, |s, _, cx| {
-                    s.attach_reference(cx)
-                })
-                .debug_selector(|| "attach-current".into())
-                .size(px(ICON_BUTTON))
-                .px_0()
-                .rounded(px(TAB_RADIUS))
-                .when(!editing, |d| d.opacity(0.45).cursor_default())
-                .aria_label(attach.clone())
-                .tooltip(move |w, cx| Tooltip::new(attach.clone()).build(w, cx)),
+                row()
+                    .id("attach-current")
+                    .role(Role::Button)
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover({
+                        let hover = self.theme.toolbar_hover_bg();
+                        move |d| d.bg(rgb(hover))
+                    })
+                    .child(icon("paperclip", 16., self.ui().text_secondary))
+                    .when(editing, |d| {
+                        d.on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
+                            s.attachment_menu(e.position(), w, cx)
+                        }))
+                    })
+                    .debug_selector(|| "attach-current".into())
+                    .size(px(ICON_BUTTON))
+                    .px_0()
+                    .rounded(px(TAB_RADIUS))
+                    .when(!editing, |d| d.opacity(0.45).cursor_default())
+                    .aria_label(attach.clone())
+                    .tooltip(move |w, cx| Tooltip::new(attach.clone()).build(w, cx)),
             )
             .child(self.assistant_controls(layout, cx))
             .child(spacer())
-            .child(
-                self.icon_action(
-                    "preview-edit",
-                    "diff",
-                    if layout.preview > ICON_BUTTON {
-                        preview.clone()
+            .child(if fallback {
+                self.action("copy-fallback", self.t(K::Copy), false, cx, |s, _, cx| {
+                    s.copy_with_context(cx)
+                })
+                .debug_selector(|| "copy-fallback".into())
+                .w(px(layout.send))
+                .h(px(28.))
+                .bg(rgb(self.ui().bg_editor))
+                .px_0()
+            } else {
+                let enabled = self.can_send_or_stop(cx);
+                self.primary_action_if(
+                    "send-chat",
+                    if layout.send > PRIMARY {
+                        send.clone()
                     } else {
                         String::new()
                     },
-                    false,
+                    if running { "stop" } else { "send" },
                     cx,
-                    |s, w, cx| s.preview_draft(w, cx),
+                    enabled.then_some(Self::send_or_stop),
                 )
-                .debug_selector(|| "preview-edit".into())
-                .h(px(ICON_BUTTON))
-                .w(px(layout.preview))
+                .debug_selector(|| "send-chat".into())
+                .h(px(28.))
+                .w(px(layout.send))
                 .px(px(4.))
                 .rounded(px(TAB_RADIUS))
-                .when(!editing || reviewing, |d| d.opacity(0.45).cursor_default())
-                .aria_label(preview.clone())
-                .tooltip(move |w, cx| Tooltip::new(preview.clone()).build(w, cx)),
-            )
-            .child(
-                self.primary_action(
-                    "copy-draft",
-                    if layout.copy > PRIMARY {
-                        self.t(K::Copy)
-                    } else {
-                        String::new()
-                    },
-                    "copy",
-                    cx,
-                    |s, _, cx| s.copy_with_context(cx),
-                )
-                .debug_selector(|| "copy-draft".into())
-                .h(px(PRIMARY))
-                .w(px(layout.copy))
-                .px(px(4.))
-                .rounded(px(TAB_RADIUS))
-                .aria_label(copy.clone())
-                .tooltip(move |w, cx| Tooltip::new(copy.clone()).build(w, cx)),
-            )
-    }
-
-    fn preview_draft(&mut self, w: &Window, cx: &mut Cx) {
-        let Some(editor) = self.editor() else { return };
-        if self.assistant.preparing || editor.read(cx).inline_diff_count() > 0 {
-            return;
-        }
-        let draft = self.assistant.draft.clone();
-        let text = draft.read(cx).value();
-        if text.is_empty() {
-            return;
-        }
-        let selection = editor.read(cx).selection();
-        let original = editor.read(cx).snapshot();
-        self.assistant.preparing = true;
-        cx.notify();
-        work(
-            w,
-            cx,
-            move || {
-                let replace_utf8 = selection.anchor_utf8.min(selection.head_utf8)
-                    ..selection.anchor_utf8.max(selection.head_utf8);
-                let inserted = text.to_string();
-                let changed = original.slice(replace_utf8.clone()) != inserted.as_str();
-                (
-                    text,
-                    changed.then_some(typeditor_editor::view::InlineDiffHunk {
-                        id: 1,
-                        replace_utf8,
-                        inserted,
-                    }),
-                )
-            },
-            move |s, (text, hunk), _, cx| {
-                if s.assistant.draft != draft {
-                    return;
-                }
-                s.assistant.preparing = false;
-                cx.notify();
-                if let Some(hunk) = hunk
-                    && s.editor().as_ref() == Some(&editor)
-                    && editor.read(cx).selection() == selection
-                    && editor.read(cx).inline_diff_count() == 0
-                    && draft.read(cx).value() == text
-                {
-                    editor.update(cx, |e, cx| e.set_inline_diff(vec![hunk], cx));
-                }
-            },
-        );
+                .aria_label(send.clone())
+                .tooltip(move |w, cx| Tooltip::new(send.clone()).build(w, cx))
+            })
     }
 
     fn copy_with_context(&mut self, cx: &mut Cx) {
-        let plan = self.context_plan(cx, true);
-        if matches!(plan.exclusion, Some(Exclusion::PinsOverBudget)) {
-            return;
-        }
         let mut text = self.assistant.draft.read(cx).value().to_string();
-        for r in plan.pinned {
-            text.push_str(&r.encoded);
-        }
-        if let Some(item) = plan.candidate
-            && let Some(reference) = self.capture(item, cx)
-        {
-            text.push_str(&reference.encoded);
+        let Some(items) = self.contexts(&text, cx) else {
+            return;
+        };
+        for item in items {
+            if let Some(path) = item.path {
+                text.push_str(&format!("\n\n@{}\n", path.display()));
+            }
+            text.push_str(&item.content);
         }
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -502,6 +535,7 @@ impl Workbench {
         row()
             .flex_wrap()
             .gap_1()
+            .child(icon("diff", 16., self.ui().text_secondary))
             .child(format!("{} · {count}", self.settings.label(L::PreviewDiff)))
             .child(
                 self.action(
@@ -537,8 +571,10 @@ impl Workbench {
 
     fn ambient_strip(&self) -> Stateful<Div> {
         let cycle = self.motion.ai_ambient;
-        let text = self.settings.label(if self.assistant.preparing {
-            L::PreparingDiff
+        let text = self.settings.label(if self.assistant.chat.cancelling() {
+            L::Stopping
+        } else if self.assistant.chat.running() {
+            L::Streaming
         } else {
             L::CheckingHarness
         });
@@ -574,61 +610,67 @@ impl Workbench {
             }))
     }
 
-    fn context_trace(&self, cx: &mut Cx) -> Div {
-        let progress = self.motion.ai_trace.value();
-        let open = self.assistant.trace_open;
-        let label = self.settings.label(L::ContextDetails);
-        col()
+    fn assistant_header(&self, width: f32, cx: &mut Cx) -> Div {
+        let ui = self.ui();
+        let new_chat = self.t(K::NewChat);
+        row()
+            .gap(px(3.))
+            .h(px(30.))
+            .flex_shrink_0()
+            .child(icon("assistant", 16., ui.text_primary))
             .child(
-                self.icon_action(
-                    "context-details",
-                    if open {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    label,
-                    false,
-                    cx,
-                    |s, _, cx| {
-                        s.assistant.trace_open = !s.assistant.trace_open;
-                        cx.notify();
-                    },
-                )
-                .debug_selector(|| "context-details".into())
-                .aria_expanded(open),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.settings.label(L::Assistant)),
             )
-            .when(progress > 0., |d| {
-                let bytes = self
-                    .assistant
-                    .references
-                    .iter()
-                    .map(|r| r.encoded.len())
-                    .sum::<usize>();
+            .child(self.assistant_status())
+            .child(spacer())
+            .when(self.motion.ai_copy_badge.value() > 0., |d| {
                 d.child(
-                    col()
-                        .debug_selector(|| "context-trace".into())
-                        .h(px(48. * progress))
-                        .opacity(progress)
-                        .overflow_hidden()
-                        .px_2()
-                        .text_size(px(12.))
-                        .text_color(rgb(self.ui().text_secondary))
-                        .child(self.assistant_status())
-                        .child(div().truncate().child(format!(
-                            "{} · {} / {}",
-                            self.settings.label(L::PinnedBytes),
-                            format_bytes(bytes as u64),
-                            format_bytes(self.settings.context_options().1 as u64)
-                        ))),
+                    row()
+                        .debug_selector(|| "copy-confirmed".into())
+                        .opacity(self.motion.ai_copy_badge.value())
+                        .child(icon("check", 14., ui.diagnostic_success))
+                        .when(width > 440., |d| d.child(self.settings.label(L::Copied))),
                 )
             })
+            .child(
+                self.icon_action(
+                    "new-chat",
+                    "plus",
+                    if width > 350. {
+                        new_chat.clone()
+                    } else {
+                        String::new()
+                    },
+                    false,
+                    cx,
+                    Self::new_chat,
+                )
+                .when(width <= 350., |d| d.size(px(24.)).px_0())
+                .when(self.assistant.chat.running(), |d| {
+                    d.opacity(0.5).cursor_default()
+                })
+                .debug_selector(|| "new-chat".into())
+                .aria_label(new_chat.clone())
+                .tooltip(move |w, cx| Tooltip::new(new_chat.clone()).build(w, cx)),
+            )
+            .child(
+                self.icon_action("close-assistant", "x", "", false, cx, |s, w, cx| {
+                    s.menu_command(&Assistant, w, cx)
+                })
+                .size(px(24.))
+                .px_0()
+                .aria_label(self.t(K::Close)),
+            )
     }
 
     fn assistant_thread(&self, cx: &mut Cx) -> Stateful<Div> {
         let count = self.motion.review_count;
         col()
             .id("assistant-thread")
+            .track_scroll(&self.assistant.chat.scroll)
             .debug_selector(|| "assistant-thread".into())
             .flex_1()
             .min_h_0()
@@ -637,6 +679,7 @@ impl Workbench {
                 col()
                     .flex_shrink_0()
                     .gap_2()
+                    .child(self.conversation(cx))
                     .when(count > 0, |d| {
                         d.child(surface::interactive(
                             self.review_controls(count, cx)
@@ -648,15 +691,7 @@ impl Workbench {
                                 ))),
                             self.motion.ai_diff_review.target() > 0.,
                         ))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(self.ui().text_secondary))
-                            .child(self.settings.label(L::AssistantHint)),
-                    )
-                    .child(self.context_chips(cx))
-                    .child(self.context_trace(cx)),
+                    }),
             )
     }
     pub(super) fn assistant_slot(&self, width: f32, slot: f32, cx: &mut Cx) -> Div {
@@ -665,78 +700,93 @@ impl Workbench {
             .w(px(slot))
             .h_full()
             .flex_shrink_0()
-            .when(slot < width, |d| d.overflow_hidden())
+            .when(slot < width + ISLAND_GAP, |d| d.overflow_hidden())
             .child(surface::interactive(
                 self.assistant(width, cx),
                 self.motion.assistant_dock.effectively_open(),
             ))
     }
     fn assistant(&self, width: f32, cx: &mut Cx) -> Div {
-        let ui = self.ui();
         let panel = col()
             .debug_selector(|| "assistant-panel".into())
             .size_full()
             .occlude()
             .gap(px(PANEL_INSET))
-            .p(px(PANEL_INSET))
+            .pb(px(PANEL_INSET))
             .child(
-                row()
-                    .gap_2()
-                    .child(icon("assistant", 16., ui.text_primary))
-                    .child(self.settings.label(L::Assistant))
-                    .child(spacer())
-                    .when(self.motion.ai_copy_badge.value() > 0., |d| {
-                        let p = self.motion.ai_copy_badge.value();
-                        d.child(
-                            row()
-                                .debug_selector(|| "copy-confirmed".into())
-                                .gap_1()
-                                .opacity(p)
-                                .text_size(px(12.))
-                                .text_color(rgb(ui.diagnostic_success))
-                                .child(icon("check", 14., ui.diagnostic_success))
-                                .child(self.settings.label(L::Copied)),
-                        )
-                    })
-                    .child(
-                        self.action("close-assistant", "", false, cx, |s, w, cx| {
-                            s.menu_command(&Assistant, w, cx)
-                        })
-                        .child(icon("x", 14., ui.text_secondary))
-                        .rounded(px(ROW_RADIUS))
-                        .aria_label(self.t(K::Close)),
-                    ),
+                self.assistant_header(width, cx)
+                    .px(px(PANEL_INSET))
+                    .h(px(41.))
+                    .border_b_1()
+                    .border_color(rgb(self.ui().border_subtle))
+                    .debug_selector(|| "assistant-header".into()),
             )
-            .child(self.assistant_thread(cx))
-            .when(self.settings.detecting() || self.assistant.preparing, |d| {
-                d.child(self.ambient_strip().flex_shrink_0())
-            })
-            .child(self.composer(width - ISLAND_GAP - 2. * PANEL_INSET, cx));
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .mx(px(PANEL_INSET))
+                    .child(self.assistant_thread(cx))
+                    .child(typeditor_theme::vertical_scrollbar!(
+                        "chat-scroll",
+                        &self.assistant.chat.scroll,
+                        self.ui().text_muted
+                    )),
+            )
+            .when(
+                self.settings.detecting() || self.assistant.chat.running(),
+                |d| d.child(self.ambient_strip().mx(px(PANEL_INSET)).flex_shrink_0()),
+            )
+            .when_some(
+                self.send_unavailable()
+                    .filter(|_| !self.assistant.chat.running()),
+                |d, reason| {
+                    d.child(
+                        row()
+                            .debug_selector(|| "send-unavailable".into())
+                            .flex_shrink_0()
+                            .mx(px(PANEL_INSET))
+                            .text_size(px(12.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(self.ui().text_secondary))
+                                    .child(reason),
+                            )
+                            .child(
+                                self.action(
+                                    "configure-chat",
+                                    self.settings.label(L::Configure),
+                                    false,
+                                    cx,
+                                    Self::configure_harness,
+                                )
+                                .debug_selector(|| "configure-chat".into())
+                                .h(px(22.)),
+                            ),
+                    )
+                },
+            )
+            .child(
+                self.composer(width - 2. * PANEL_INSET, cx)
+                    .mx(px(PANEL_INSET)),
+            );
         col()
             .relative()
-            .w(px(width))
+            .w(px(width + ISLAND_GAP))
             .h_full()
             .flex_shrink_0()
             .py(px(FRAME_INSET_Y))
             .pr(px(ISLAND_GAP))
             .child(super::surface::island(self.theme, panel))
             .when(self.motion.assistant_dock.effectively_open(), |d| {
-                d.child(
-                    ResizableEdge::new("assistant-resize", Axis::X, 260., 620.)
-                        .reversed()
-                        .dock(resize::Dock::Assistant)
-                        .reset(340.)
-                        .handle(
-                            self.theme,
-                            self.motion.assistant_dock.value(),
-                            cx,
-                            |s, value, _| {
-                                s.settings.assistant_width = value;
-                            },
-                        )
-                        .top_0()
-                        .left(px(-4.)),
-                )
+                d.child(self.dock_handle(Dock::Assistant, cx))
             })
     }
 }
@@ -744,42 +794,19 @@ impl Workbench {
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn actions_fit_all_composer_widths() {
-    assert_eq!(ComposerLayout::MIN_WIDTH, 210.);
-    for w in 210..=620 {
+    assert_eq!(ComposerLayout::MIN_WIDTH, 206.);
+    for w in 206..=1600 {
         let a = ComposerLayout::new(w as f32);
         let used = a.model
             + a.effort
             + a.fast
-            + a.preview
-            + a.copy
+            + a.send
             + ICON_BUTTON
-            + GAP * 6.
+            + GAP * 5.
             + 2. * (CARD_PADDING + 1.);
         assert!(used <= w as f32);
         assert!(a.fast == ICON_BUTTON || a.effort > MENU_BUTTON);
-        assert!(a.effort == MENU_BUTTON || a.preview > ICON_BUTTON);
-        assert!(a.preview == ICON_BUTTON || a.copy > PRIMARY);
-        assert!(a.copy == PRIMARY || a.model > MENU_BUTTON);
+        assert!(a.effort == MENU_BUTTON || a.send > PRIMARY);
+        assert!(a.send == PRIMARY || a.model > MENU_BUTTON);
     }
-}
-
-#[::core::prelude::v1::test]
-fn context_budget_includes_utf8_path_headers_before_capture() {
-    let id = typst_syntax::Source::detached("").id();
-    let candidate = || Candidate {
-        file: "章节.typ".into(),
-        selection: (id, FileRev(0), 0, 6),
-    };
-    let encoded = "\n\n@章节.typ\n标题";
-    let exact = ContextPlan::build(&[], Some(candidate()), encoded.len());
-    assert!(exact.candidate.is_some() && exact.exclusion.is_none());
-    let over = ContextPlan::build(&[], Some(candidate()), encoded.len() - 1);
-    assert!(over.candidate.is_none() && over.exclusion.is_some());
-    let pinned = [Reference {
-        item: candidate(),
-        encoded: encoded.into(),
-    }];
-    let unique = ContextPlan::build(&pinned, Some(candidate()), encoded.len());
-    assert_eq!(unique.pinned.len(), 1);
-    assert!(unique.candidate.is_none() && unique.exclusion.is_none());
 }

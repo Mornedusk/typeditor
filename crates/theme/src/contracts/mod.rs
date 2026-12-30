@@ -26,6 +26,13 @@ pub const TAB_RADIUS: f32 = 6.;
 pub const POPOVER_RADIUS: f32 = 10.;
 pub const DIALOG_RADIUS: f32 = 10.;
 
+/// Shared scrollbar dimensions in logical pixels and thumb opacity.
+pub const SCROLLBAR_TRACK_WIDTH: f32 = 10.;
+pub const SCROLLBAR_THUMB_WIDTH: f32 = 6.;
+pub const SCROLLBAR_MIN_HEIGHT: f32 = 28.;
+pub const SCROLLBAR_IDLE_OPACITY: f32 = 0.85;
+pub const SCROLLBAR_HOVER_OPACITY: f32 = 1.;
+
 /// Resolved surface and icon colors. Fields ending in `_rgba` store
 /// 0xRRGGBBAA overlays for gpui::rgba. All other colors are opaque.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +197,6 @@ pub struct LayoutMetrics {
     pub activity_rail_width: f32,
     pub sidebar_width: f32,
     pub sidebar_min_width: f32,
-    pub sidebar_max_width: f32,
     pub tree_row_height: f32,
     pub tree_indent: f32,
     pub tab_height: f32,
@@ -205,8 +211,6 @@ pub struct LayoutMetrics {
     pub drawer_min_height: f32,
     pub drawer_max_fraction: f32,
     pub status_bar_height: f32,
-    pub collapse_sidebar_below: f32,
-    pub single_pane_below: f32,
     pub spread_min_width: f32,
     pub editor_font_size: f32,
     pub editor_line_height: f32,
@@ -266,6 +270,17 @@ mod tests {
             assert_eq!(surface.dark_paper_bg, 0x191A1C);
             assert_eq!(surface.primary_button_fg, 0xFFFFFF);
         }
+    }
+
+    #[test]
+    fn scrollbar_thumb_fits_inside_the_track() {
+        const { assert!(SCROLLBAR_THUMB_WIDTH < SCROLLBAR_TRACK_WIDTH) }
+        assert_eq!((SCROLLBAR_TRACK_WIDTH, SCROLLBAR_THUMB_WIDTH), (10., 6.));
+        assert_eq!(SCROLLBAR_MIN_HEIGHT, 28.);
+        assert_eq!(
+            (SCROLLBAR_IDLE_OPACITY, SCROLLBAR_HOVER_OPACITY),
+            (0.85, 1.)
+        );
     }
 
     #[test]

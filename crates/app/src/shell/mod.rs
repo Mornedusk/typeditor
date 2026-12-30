@@ -2,11 +2,13 @@
 //! their EditorView, while the canvas survives every layout change.
 mod assets;
 mod assistant;
+mod chat;
 mod chrome;
 mod dialogs;
 mod drawer;
 mod menus;
 mod motion;
+mod pane_grid;
 mod perf_hud;
 mod status_bar;
 mod surface;
@@ -200,7 +202,7 @@ struct LayoutState {
     preset: LayoutPreset,
     fraction: f32,
     temporary: bool,
-    fit: f32,
+    grid: pane_grid::PaneGrid,
     scale_factor: f32,
 }
 
@@ -227,8 +229,8 @@ struct AssistantState {
     open: bool,
     origin: Option<PathBuf>,
     refused: bool,
+    chat: chat::Conversation,
     trace_open: bool,
-    preparing: bool,
     copied: bool,
     _draft_events: Subscription,
     references: Vec<assistant::Reference>,
@@ -312,7 +314,7 @@ impl LayoutState {
             preset: LayoutPreset::Split,
             fraction: METRICS.editor_fraction,
             temporary: false,
-            fit: -1.,
+            grid: Default::default(),
             scale_factor: w.scale_factor(),
         }
     }
@@ -406,6 +408,7 @@ impl Workbench {
                     SidebarEvent::FocusEditor => s.focus_editor(w, cx),
                     SidebarEvent::LayoutChanged => cx.notify(),
                     SidebarEvent::Scope(scope) => s.change_scope(*scope, cx),
+                    SidebarEvent::CreateMenu(position) => s.create_menu(*position, w, cx),
                     SidebarEvent::Locate => s.locate_current(w, cx),
                     SidebarEvent::Expand(path) => s.expand(path.clone(), None, w, cx),
                     SidebarEvent::FileMenu {

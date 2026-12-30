@@ -68,11 +68,23 @@ impl Explorer {
             && self.stamp == fs::metadata(root).and_then(|m| m.modified()).ok()
     }
     pub fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files_from(PathBuf::new(), 0).map(|(_, _, file)| file)
+    }
+    pub fn files_from(
+        &self,
+        dir: PathBuf,
+        offset: usize,
+    ) -> impl Iterator<Item = (&PathBuf, usize, &PathBuf)> {
         self.pages
-            .values()
-            .flat_map(|page| page.items.iter())
-            .filter(|(_, d)| !*d)
-            .map(|(path, _)| path)
+            .range(dir.clone()..)
+            .flat_map(move |(path, page)| {
+                let first = if *path == dir { offset } else { 0 };
+                page.items
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .filter_map(move |(i, (file, folder))| (!folder).then_some((path, i, file)))
+            })
     }
     pub fn refresh(&self, vfs: &Vfs) -> Option<Pages> {
         let changed = self
@@ -142,7 +154,7 @@ pub(super) fn reachable(graph: Option<&DependencyGraph>, main: PathBuf) -> Depen
 }
 
 impl Workbench {
-    fn explorer(&self) -> Option<&Explorer> {
+    pub(super) fn explorer(&self) -> Option<&Explorer> {
         self.session
             .project
             .as_ref()

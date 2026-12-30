@@ -11,7 +11,6 @@ pub(super) struct AgentSettings {
     pub(super) active: String,
     profiles: Vec<HarnessProfile>,
     pub(super) implicit_selection: bool,
-    pub(super) context_kib: usize,
     #[serde(skip)]
     pub(super) detection: HashMap<String, Option<String>>,
     #[serde(skip)]
@@ -30,7 +29,6 @@ impl Default for AgentSettings {
                 profiles
             },
             implicit_selection: true,
-            context_kib: 32,
             detection: HashMap::new(),
             busy: false,
         }
@@ -42,16 +40,17 @@ impl AgentSettings {
         self.profiles = registry.reconcile_profiles(std::mem::take(&mut self.profiles));
         for p in &mut self.profiles {
             if let Some(info) = metadata(p) {
-                if !info.protocols.contains(&p.protocol) {
+                if !info.caps.supported_protocols.contains(&p.protocol) {
                     p.protocol = info.default_protocol;
                 }
                 let efforts = &info.caps.supported_efforts;
-                if !efforts.contains(&p.effort)
-                    && let Some(&first) = efforts.first()
-                {
-                    p.effort = first;
+                if !efforts.contains(&p.effort) {
+                    p.effort = efforts.first().copied().unwrap_or(info.default_effort);
                 }
                 p.fast_mode &= info.caps.supports_fast_mode;
+                if !info.caps.supports_model_selection {
+                    p.default_model.clear();
+                }
             }
         }
         if !self
@@ -118,17 +117,20 @@ impl AgentSettings {
             EditField::AgentName if !value.is_empty() => p.display_name = value.into(),
             EditField::AgentWorkDir => p.working_dir = (!value.is_empty()).then(|| value.into()),
             EditField::AgentModel => p.default_model = value.into(),
-            EditField::AgentArgs => {
-                let Ok(args) = serde_json::from_str::<Vec<String>>(value) else {
+            EditField::AgentArg(index) if !value.contains('\0') => {
+                if index == p.extra_args.len() {
+                    p.extra_args.push(value.into());
+                } else if let Some(arg) = p.extra_args.get_mut(index) {
+                    *arg = value.into();
+                } else {
                     return false;
-                };
-                p.extra_args = args;
+                }
             }
             _ => return false,
         }
         if matches!(
             field,
-            EditField::AgentCommand | EditField::AgentArgs | EditField::AgentWorkDir
+            EditField::AgentCommand | EditField::AgentArg(_) | EditField::AgentWorkDir
         ) {
             self.detection.remove(&self.active);
         }
@@ -152,21 +154,37 @@ impl AgentSettings {
                 .unwrap_or(Path::new(""))
                 .display()
                 .to_string(),
-            EditField::AgentArgs => serde_json::to_string(&p.extra_args).unwrap_or_default(),
+            EditField::AgentArg(i) => p.extra_args.get(i).cloned().unwrap_or_default(),
             EditField::AgentModel => p.default_model.clone(),
             _ => String::new(),
         }
     }
 }
 impl AppSettings {
+    #[cfg(all(test, feature = "desktop", debug_assertions))]
+    pub(in crate::shell) fn set_probe_state(&mut self, busy: bool, available: bool) {
+        self.agent.busy = busy;
+        self.agent.detection.insert(
+            self.agent.active.clone(),
+            available.then(|| "1.0".to_owned()),
+        );
+    }
+
     pub(in crate::shell) fn detecting(&self) -> bool {
         self.agent.busy
     }
     pub(in crate::shell) fn needs_harness_detection(&self) -> bool {
-        self.agent.detection.is_empty() && !self.agent.busy
+        !self.agent.busy
+            && self
+                .agent
+                .enabled_profiles()
+                .any(|p| !self.agent.detection.contains_key(&p.id))
     }
-    pub(in crate::shell) fn context_options(&self) -> (bool, usize) {
-        (self.agent.implicit_selection, self.agent.context_kib * 1024)
+    pub(in crate::shell) fn implicit_selection(&self) -> bool {
+        self.agent.implicit_selection
+    }
+    pub(in crate::shell) fn current_profile(&self) -> Option<&HarnessProfile> {
+        self.agent.current()
     }
     pub(in crate::shell) fn profiles(&self) -> &[HarnessProfile] {
         &self.agent.profiles
@@ -176,7 +194,7 @@ impl AppSettings {
 // A frame should not rebuild every harness and clone its model catalog.
 struct Metadata {
     default_protocol: ProtocolKind,
-    protocols: Vec<ProtocolKind>,
+    default_effort: Effort,
     caps: HarnessCapabilities,
 }
 fn metadata(profile: &HarnessProfile) -> Option<&'static Metadata> {
@@ -188,24 +206,11 @@ fn metadata(profile: &HarnessProfile) -> Option<&'static Metadata> {
                 .map(|a| {
                     let caps = a.capabilities();
                     let default_protocol = a.protocol();
-                    let mut protocols = if a.id() == "custom" {
-                        vec![
-                            ProtocolKind::Acp,
-                            ProtocolKind::Cli,
-                            ProtocolKind::AppServerJsonl,
-                            ProtocolKind::StreamJson,
-                        ]
-                    } else {
-                        vec![default_protocol]
-                    };
-                    if caps.supports_acp && !protocols.contains(&ProtocolKind::Acp) {
-                        protocols.push(ProtocolKind::Acp);
-                    }
                     (
                         a.id(),
                         Metadata {
                             default_protocol,
-                            protocols,
+                            default_effort: a.default_profile().effort,
                             caps,
                         },
                     )
@@ -220,7 +225,7 @@ pub(super) fn capabilities(p: &HarnessProfile) -> Option<&'static HarnessCapabil
 fn protocols(p: &HarnessProfile) -> impl Iterator<Item = (ProtocolKind, String)> {
     metadata(p)
         .into_iter()
-        .flat_map(|m| m.protocols.iter())
+        .flat_map(|m| m.caps.supported_protocols.iter())
         .map(|&v| {
             (
                 v,
@@ -251,6 +256,23 @@ pub(super) fn effort_label(effort: Effort) -> L {
     }
 }
 impl Workbench {
+    pub(in crate::shell) fn configure_harness(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.settings.dialog.category = Category::Agent;
+        self.show(Modal::Settings, w, cx);
+    }
+    pub(in crate::shell) fn send_unavailable(&self) -> Option<String> {
+        if self.session.project.is_none() || self.assistant.origin.is_none() {
+            return Some(self.settings.label(L::NeedProject));
+        }
+        let Some(p) = self.settings.current_profile() else {
+            return Some(self.settings.label(L::NoHarness));
+        };
+        match self.settings.agent.detection.get(&p.id) {
+            Some(Some(_)) => None,
+            Some(None) => Some(self.t(K::HarnessNotFound).to_string()),
+            None => Some(self.settings.label(L::CheckingHarness)),
+        }
+    }
     pub(in crate::shell) fn detect_harnesses(&mut self, explicit: bool, w: &Window, cx: &mut Cx) {
         if self.settings.agent.busy {
             return;
@@ -260,6 +282,7 @@ impl Workbench {
             .settings
             .agent
             .enabled_profiles()
+            .filter(|p| explicit || !self.settings.agent.detection.contains_key(&p.id))
             .cloned()
             .collect::<Vec<_>>();
         work(
@@ -273,25 +296,28 @@ impl Workbench {
                         let version = if explicit {
                             let report = registry.probe_profile(&p);
                             report.available.then(|| report.version.unwrap_or_default())
-                        } else if p.executable_path.is_none() {
+                        } else if let Some(path) = &p.executable_path {
+                            (path.is_absolute() && path.is_file()).then(String::new)
+                        } else {
                             registry
                                 .get(&p.adapter_id)
                                 .and_then(|adapter| adapter.detect())
                                 .map(|v| v.version.unwrap_or_default())
-                        } else {
-                            None
                         };
                         (p, version)
                     })
                     .collect::<Vec<_>>()
             },
-            |s, rows, _, cx| {
+            |s, rows, w, cx| {
                 let a = &mut s.settings.agent;
                 a.busy = false;
                 for (p, v) in rows {
                     if a.profiles.contains(&p) {
                         a.detection.insert(p.id, v);
                     }
+                }
+                if s.settings.needs_harness_detection() {
+                    s.detect_harnesses(false, w, cx);
                 }
                 cx.notify()
             },
@@ -323,7 +349,11 @@ impl Workbench {
         let (status, color) = match c.agent.detection.get(id) {
             Some(Some(v)) => (
                 format!("{} {v}", self.t(K::HarnessDetected)),
-                ui.diagnostic_success,
+                if id == c.agent.active {
+                    self.theme.success_on_selection()
+                } else {
+                    ui.diagnostic_success
+                },
             ),
             None if c.agent.busy => (c.label(L::HarnessDetecting), ui.text_secondary),
             _ => (self.t(K::HarnessNotFound), ui.text_secondary),
@@ -335,25 +365,30 @@ impl Workbench {
             .child(chrome::icon("dirty", 16., color))
             .child(status)
     }
-    pub(in crate::shell) fn assistant_status(&self) -> Div {
+    pub(in crate::shell) fn assistant_status(&self) -> Stateful<Div> {
         let a = &self.settings.agent;
         let Some(p) = a.current() else {
-            return row().child(self.settings.label(L::NoHarness));
+            return row()
+                .id("no-harness")
+                .child(self.settings.label(L::NoHarness));
         };
+        let color = if a.detection.get(&p.id).is_some_and(Option::is_some) {
+            self.ui().diagnostic_success
+        } else {
+            self.ui().text_muted
+        };
+        let status = match a.detection.get(&p.id) {
+            Some(Some(version)) => format!("{} {version}", self.t(K::HarnessDetected)),
+            None if a.busy => self.settings.label(L::HarnessDetecting),
+            _ => self.t(K::HarnessNotFound),
+        };
+        let hint = format!("{} · {status}", p.display_name);
         row()
-            .min_w_0()
-            .gap_1()
-            .child(chrome::icon(icon(p), 16., self.ui().text_secondary))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(p.display_name.clone()),
-            )
-            .when(a.busy || a.detection.contains_key(&p.id), |d| {
-                d.child(self.harness_status(&p.id))
-            })
+            .id("assistant-harness-status")
+            .aria_label(hint.clone())
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .child(chrome::icon(icon(p), 16., self.ui().text_primary))
+            .child(chrome::icon("dirty", 12., color))
     }
     fn harness_profiles(&self, cx: &mut Cx) -> Stateful<Div> {
         let c = &self.settings;
@@ -423,49 +458,197 @@ impl Workbench {
                     }),
             )
             .child(self.harness_profiles(cx))
-            .when(p.is_some(), |d| {
-                d.child(self.field(
-                    c.label(L::Reasoning),
-                    L::EffortHint,
-                    self.effort_picker("agent-effort", cx),
-                    narrow,
-                ))
-            })
+            .when(
+                p.and_then(capabilities).is_some_and(|caps| {
+                    caps.supports_thinking_effort && !caps.supported_efforts.is_empty()
+                }),
+                |d| {
+                    d.child(self.field(
+                        c.label(L::Reasoning),
+                        L::EffortHint,
+                        self.effort_picker("agent-effort", cx),
+                        narrow,
+                    ))
+                },
+            )
     }
+    fn harness_column(narrow: bool) -> Pixels {
+        px(if narrow { 226. } else { 280. })
+    }
+
     fn harness_fields(&self, narrow: bool, cx: &mut Cx) -> Div {
         let c = &self.settings;
-        let a = &c.agent;
         let mut panel = col().gap_1();
-        for (f, title) in [
-            (EditField::AgentName, c.label(L::HarnessName)),
-            (EditField::AgentCommand, self.t(K::HarnessExecutablePath)),
-            (EditField::AgentWorkDir, self.t(K::HarnessWorkDir)),
-            (EditField::AgentArgs, c.label(L::HarnessArgs)),
-            (EditField::AgentModel, c.label(L::HarnessModel)),
+        for (f, title, hint) in [
+            (EditField::AgentName, c.label(L::HarnessName), L::NameHint),
+            (
+                EditField::AgentCommand,
+                self.t(K::HarnessExecutablePath),
+                L::PathHint,
+            ),
+            (
+                EditField::AgentWorkDir,
+                self.t(K::HarnessWorkDir),
+                L::PathHint,
+            ),
+            (
+                EditField::AgentModel,
+                c.label(L::HarnessModel),
+                L::ModelHint,
+            ),
         ] {
-            let value = a.field_value(f);
-            panel = panel
-                .child(
-                    self.field(
-                        title,
-                        L::PathHint,
-                        self.edit_field(
-                            f,
-                            if value.is_empty() {
-                                c.label(L::SystemDefault)
-                            } else {
-                                value
-                            },
+            if f == EditField::AgentModel
+                && !c
+                    .agent
+                    .current()
+                    .and_then(capabilities)
+                    .is_some_and(|caps| caps.supports_model_selection)
+            {
+                continue;
+            }
+            let path = matches!(f, EditField::AgentCommand | EditField::AgentWorkDir);
+            let controls = row()
+                .when(f == EditField::AgentModel, |d| {
+                    d.debug_selector(|| "agent-model".into())
+                })
+                .w(Self::harness_column(narrow))
+                .gap_2()
+                .child(controls::HarnessInput {
+                    profile: c.agent.active.clone(),
+                    field: f,
+                    value: c.agent.field_value(f),
+                    label: title.clone(),
+                    shell: cx.weak_entity(),
+                    key: format!("harness-{}-{f:?}", c.agent.active).into(),
+                    focus: false,
+                })
+                .when(path, |d| {
+                    d.child(
+                        self.icon_action(
+                            SharedString::from(format!("browse-{f:?}")),
+                            "folder",
+                            self.t(K::Browse),
+                            false,
                             cx,
+                            move |s, w, cx| s.browse_harness_path(f, w, cx),
                         )
-                        .w(px(220.))
-                        .truncate(),
-                        narrow,
-                    ),
-                )
-                .when(c.dialog.editing == f, |d| d.child(self.edit_control(cx)));
+                        .h(px(30.))
+                        .flex_shrink_0(),
+                    )
+                });
+            panel = panel.child(self.field(title, hint, controls, narrow));
         }
         panel
+    }
+    fn browse_harness_path(&mut self, field: EditField, w: &Window, cx: &mut Cx) {
+        let id = self.settings.agent.active.clone();
+        work(
+            w,
+            cx,
+            move || {
+                let picker = rfd::FileDialog::new();
+                if field == EditField::AgentCommand {
+                    picker.pick_file()
+                } else {
+                    picker.pick_folder()
+                }
+            },
+            move |s, path, w, cx| {
+                if let Some(path) = path
+                    && id == s.settings.agent.active
+                {
+                    s.change_settings(w, cx, move |c| {
+                        c.reset_input();
+                        c.agent.detection.remove(&id);
+                        if let Some(p) = c.agent.current_mut() {
+                            if field == EditField::AgentCommand {
+                                p.executable_path = Some(path)
+                            } else {
+                                p.working_dir = Some(path)
+                            }
+                        }
+                    })
+                }
+            },
+        );
+    }
+    fn argument_rows(&self, p: &HarnessProfile, narrow: bool, cx: &mut Cx) -> Div {
+        let mut list = col().gap_1().w(Self::harness_column(narrow));
+        let state = &self.settings.dialog;
+        for (i, value) in p.extra_args.iter().enumerate() {
+            let key = state.arg_keys[i].clone();
+            let label = self.t(K::RemoveArg);
+            list = list.child(
+                row()
+                    .gap(px(6.))
+                    .child(controls::HarnessInput {
+                        profile: p.id.clone(),
+                        field: EditField::AgentArg(i),
+                        value: value.clone(),
+                        label: format!("{} {}", self.settings.label(L::HarnessArgs), i + 1),
+                        shell: cx.weak_entity(),
+                        key,
+                        focus: state.focus_arg == Some(i),
+                    })
+                    .child(
+                        self.icon_action(
+                            ("remove-arg", i),
+                            "minus",
+                            "",
+                            false,
+                            cx,
+                            move |s, w, cx| s.modify_args(Some(i), w, cx),
+                        )
+                        .debug_selector(move || format!("remove-arg-{i}"))
+                        .size(px(24.))
+                        .px_0()
+                        .aria_label(label.clone())
+                        .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx)),
+                    ),
+            );
+        }
+        let controls = list.child(
+            row().child(
+                self.icon_action(
+                    "add-arg",
+                    "plus",
+                    self.t(K::AddArg),
+                    false,
+                    cx,
+                    |s, w, cx| s.modify_args(None, w, cx),
+                )
+                .debug_selector(|| "add-arg".into()),
+            ),
+        );
+        self.field(
+            self.settings.label(L::HarnessArgs),
+            L::ArgsHint,
+            controls,
+            narrow,
+        )
+    }
+    fn modify_args(&mut self, remove: Option<usize>, w: &mut Window, cx: &mut Cx) {
+        self.change_settings(w, cx, |c| {
+            let Some(p) = c.agent.current_mut() else {
+                return;
+            };
+            let d = &mut c.dialog;
+            if let Some(i) = remove {
+                if i >= p.extra_args.len() {
+                    return;
+                }
+                p.extra_args.remove(i);
+                d.arg_keys.remove(i);
+                d.focus_arg = p.extra_args.len().checked_sub(1).map(|last| i.min(last));
+            } else {
+                d.focus_arg = Some(p.extra_args.len());
+                p.extra_args.push(String::new());
+                d.next_arg += 1;
+                d.arg_keys
+                    .push(format!("arg-{}-{}", p.id, d.next_arg).into());
+            }
+            c.agent.detection.remove(&c.agent.active);
+        });
     }
     pub(super) fn agent_panel(&self, narrow: bool, cx: &mut Cx) -> Div {
         let c = &self.settings;
@@ -474,31 +657,51 @@ impl Workbench {
         col()
             .child(self.harness_browser(narrow, cx))
             .when_some(p, |d, p| {
+                let Some(caps) = capabilities(p) else {
+                    return d;
+                };
                 d.child(self.harness_fields(narrow, cx))
+                    .child(self.argument_rows(p, narrow, cx))
                     .child(self.field(
                         c.label(L::HarnessProtocol),
-                        L::BackendHint,
-                        self.select("protocol", p.protocol, protocols(p), cx, |c, v| {
-                            if let Some(p) = c.agent.current_mut() {
-                                p.protocol = v
-                            }
-                        }),
-                        narrow,
-                    ))
-                    .child(self.toggle(
-                        c.label(L::Fast),
-                        L::FastHint,
-                        p.fast_mode,
-                        narrow,
-                        cx,
-                        |s, w, cx| {
-                            s.change_settings(w, cx, |c| {
+                        L::ProtocolHint,
+                        if caps.supported_protocols.len() <= 1 {
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(ROW_RADIUS))
+                                .bg(rgb(self.ui().bg_elevated))
+                                .child(
+                                    protocols(p)
+                                        .next()
+                                        .map(|(_, label)| label)
+                                        .unwrap_or_else(|| c.label(L::Undeclared)),
+                                )
+                        } else {
+                            self.select("protocol", p.protocol, protocols(p), cx, |c, v| {
                                 if let Some(p) = c.agent.current_mut() {
-                                    p.fast_mode = !p.fast_mode
+                                    p.protocol = v
                                 }
                             })
                         },
+                        narrow,
                     ))
+                    .when(caps.supports_fast_mode, |d| {
+                        d.child(self.toggle(
+                            c.label(L::Fast),
+                            L::FastHint,
+                            p.fast_mode,
+                            narrow,
+                            cx,
+                            |s, w, cx| {
+                                s.change_settings(w, cx, |c| {
+                                    if let Some(p) = c.agent.current_mut() {
+                                        p.fast_mode = !p.fast_mode
+                                    }
+                                })
+                            },
+                        ))
+                    })
             })
             .child(self.toggle(
                 c.label(L::AutoSelection),
@@ -511,18 +714,6 @@ impl Workbench {
                         c.agent.implicit_selection = !c.agent.implicit_selection
                     })
                 },
-            ))
-            .child(self.field(
-                c.label(L::ContextLimit),
-                L::BudgetHint,
-                self.select(
-                    "agent-budget",
-                    a.context_kib,
-                    [16, 32, 64, 128].map(|v| (v, format!("{v} KiB"))),
-                    cx,
-                    |c, v| c.agent.context_kib = v,
-                ),
-                narrow,
             ))
     }
 }
@@ -561,6 +752,7 @@ fn active_and_options_follow_adapter_capabilities() {
     cfg.current_mut().unwrap().enabled = false;
     let dsh = cfg.profiles.iter_mut().find(|p| p.id == "dsh").unwrap();
     dsh.effort = Effort::XHigh;
+    dsh.default_model = "unavailable".into();
     cfg.normalize();
     assert!(cfg.current().unwrap().enabled);
     let codex = cfg.profiles.iter().find(|p| p.id == "codex").unwrap();
@@ -571,10 +763,66 @@ fn active_and_options_follow_adapter_capabilities() {
         Effort::XHigh
     );
     assert!(cfg.enabled_profiles().all(|p| p.id != "codex"));
+    assert!(
+        cfg.profiles
+            .iter()
+            .filter(|p| p.id == "dsh" || p.id == "custom")
+            .all(|p| !capabilities(p).unwrap().supports_model_selection
+                && p.default_model.is_empty())
+    );
     for p in &mut cfg.profiles {
         p.enabled = false;
     }
     cfg.normalize();
     assert!(cfg.current().is_none());
     assert_eq!(cfg.enabled_profiles().count(), 0);
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn unavailable_chat_has_explicit_copy_and_settings_actions() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (tmp, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let a = &mut s.settings.agent;
+            a.active = "dsh".into();
+            a.current_mut().unwrap().executable_path = Some(tmp.0.join("does-not-exist"));
+            s.assistant.open = true;
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Draft", w, cx));
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("send-unavailable").is_some());
+    assert!(v.debug_bounds("send-chat").is_none());
+    assert!(v.debug_bounds("assistant-model").is_none());
+    for selector in ["copy-fallback", "configure-chat"] {
+        let point = v.debug_bounds(selector).unwrap().center();
+        v.simulate_click(point, Default::default());
+        v.run_until_parked();
+    }
+    assert!(v.debug_bounds("agent-model").is_none());
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.settings.dialog.category == Category::Agent);
+            assert!(matches!(s.overlay.modal, Some(Modal::Settings)));
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("Draft")
+            );
+            assert!(s.settings.agent.detection["dsh"].is_none());
+            for p in &mut s.settings.agent.profiles {
+                p.enabled = false;
+            }
+            s.settings.agent.normalize();
+            assert_eq!(s.send_unavailable(), Some(s.settings.label(L::NoHarness)));
+            s.assistant.origin = None;
+            assert_eq!(s.send_unavailable(), Some(s.settings.label(L::NeedProject)));
+        })
+    });
+    app.quit();
 }

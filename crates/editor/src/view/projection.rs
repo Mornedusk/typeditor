@@ -297,6 +297,17 @@ impl SourceProjection {
         self.scroll_y = self.max_scroll() * progress.clamp(0., 1.);
     }
 
+    /// A hidden line lands on its owning folded group. Prefixes include
+    /// measured wraps, math blocks and diff rows as well as estimated runs.
+    pub(super) fn seek_line(&mut self, text: &Rope, line: usize) {
+        let prefix = self
+            .tree
+            .line(text, line.min(text.lines_len().saturating_sub(1)));
+        self.scroll(0., 0.);
+        self.scroll_y = (prefix.height - f64::from(self.viewport.size.height) * 0.4)
+            .clamp(0., self.max_scroll());
+    }
+
     fn max_scroll(&self) -> f64 {
         (self.tree.total().height - f64::from(f32::from(self.viewport.size.height))).max(0.)
     }
@@ -601,6 +612,46 @@ mod tests {
     use super::*;
     use crate::view::math;
     use typst_syntax::Source;
+
+    #[test]
+    fn minimap_seeks_use_measured_math_and_fold_prefixes() {
+        let text = Rope::from("x\n".repeat(100_100));
+        let mut p = SourceProjection {
+            viewport: Bounds::new(point(px(0.), px(0.)), size(px(400.), px(100.))),
+            ..Default::default()
+        };
+        p.tree.reset(&text, 20.);
+        p.tree.measure(
+            &text,
+            49999,
+            Metrics {
+                lines: 1,
+                bytes: 2,
+                rows: 1,
+                height: 220.,
+                width: 100.,
+            },
+        );
+        p.tree.measure(
+            &text,
+            50000,
+            Metrics {
+                lines: 10,
+                bytes: 20,
+                rows: 1,
+                height: 20.,
+                width: 100.,
+            },
+        );
+        p.seek_line(&text, 50007);
+        assert_eq!(p.scroll_y, 1_000_160.);
+        p.seek_line(&text, 50010);
+        assert_eq!(p.scroll_y, 1_000_180.);
+        p.seek_line(&text, 0);
+        assert_eq!(p.scroll_y, 0.);
+        p.seek_line(&text, 100100);
+        assert_eq!(p.scroll_y, p.max_scroll());
+    }
 
     #[test]
     fn disjoint_folds_and_connected_multiline_atoms_reopen_independently() {

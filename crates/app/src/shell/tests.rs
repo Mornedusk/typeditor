@@ -1,10 +1,10 @@
 use super::{
     K, Settings,
-    chrome::split_width,
     dialogs::fuzzy,
     drawer::{LOG_LIMIT, push},
     export::Export,
     navigation::coordinates,
+    pane_grid::split_width,
     project::{self, Overlay, Project, Start},
 };
 use crate::contracts::{ReplayAction, ReplayDriver};
@@ -128,6 +128,10 @@ pub(super) fn project_window(
         });
     });
     visual.run_until_parked();
+    assert_eq!(
+        visual.debug_bounds("search-field").unwrap().size.height,
+        px(34.)
+    );
     let new = visual.debug_bounds("welcome-new").unwrap();
     let open = visual.debug_bounds("welcome-open").unwrap();
     assert_eq!(new.size.height, px(26.));
@@ -225,16 +229,21 @@ fn open_project_stretches_workspace_to_window_height() {
         visual.debug_bounds("file-tab-0").unwrap().size.height,
         px(28.)
     );
-    assert_eq!(
-        visual.debug_bounds("right-rail").unwrap().size.width,
-        px(40.)
-    );
+    assert!(visual.debug_bounds("right-rail").is_none());
     assert_eq!(
         visual.debug_bounds("activity-rail").unwrap().size.width,
         px(40.)
     );
     let rail = bounds(&mut visual, "activity-rail");
     let sidebar = bounds(&mut visual, "sidebar-island");
+    let header = visual.debug_bounds("sidebar-header").unwrap();
+    assert_eq!(header.size.height, px(41.));
+    assert_eq!(
+        header.bottom(),
+        visual.debug_bounds("file-tabs").unwrap().bottom()
+    );
+    let scope = visual.debug_bounds("scope-label").unwrap();
+    assert_eq!(scope.left() - sidebar.left(), px(8.));
     bounds(&mut visual, "workspace-body");
     bounds(&mut visual, "workspace-panes");
     let editor = bounds(&mut visual, "editor-viewport");
@@ -360,16 +369,28 @@ fn assert_composer(v: &mut gpui::VisualTestContext) {
         "assistant-model",
         "assistant-effort",
         "assistant-fast",
-        "preview-edit",
-        "copy-draft",
+        "send-chat",
     ] {
         let b = v
             .debug_bounds(selector)
+            .or_else(|| {
+                if selector == "send-chat" {
+                    v.debug_bounds("copy-fallback")
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| panic!("missing {selector}"));
         assert!(
             end <= b.left() && b.right() <= footer.right(),
             "{selector} {b:?} after {end:?} in {footer:?}"
         );
+        if selector == "assistant-model" {
+            assert_eq!(b.left() - end, px(super::assistant::GAP));
+        }
+        if selector == "send-chat" {
+            assert_eq!(b.right(), footer.right());
+        }
         assert_eq!(b.center().y, footer.center().y, "{selector}");
         end = b.right();
     }
@@ -377,15 +398,32 @@ fn assert_composer(v: &mut gpui::VisualTestContext) {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
-fn right_rail_outline_and_hud_have_distinct_bounded_surfaces() {
+fn file_header_opens_only_the_two_creation_commands() {
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut v, _) = project_window("= Main");
+    let add = v.debug_bounds("sidebar-create").unwrap();
+    assert_eq!(add.size, gpui::size(gpui::px(20.), gpui::px(20.)));
+    v.simulate_click(add.center(), Default::default());
+    v.run_until_parked();
+    assert!(v.debug_bounds("menu-row-0").is_some());
+    assert!(v.debug_bounds("menu-row-1").is_some());
+    assert!(v.debug_bounds("menu-row-2").is_none());
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("workbench-menu").is_none());
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
     use gpui::{px, size};
     let _lane = WORKFLOW.lock();
     let (_temp, app, mut v, shell) = project_window("= Heading");
     for selector in [
-        "right-tool-thumbnails",
-        "right-tool-assistant",
-        "right-tool-problems",
-        "right-tool-build-log",
+        "left-tool-problems",
+        "left-tool-build-log",
+        "left-tool-settings",
     ] {
         assert_eq!(
             v.debug_bounds(selector).unwrap().size,
@@ -404,6 +442,7 @@ fn right_rail_outline_and_hud_have_distinct_bounded_surfaces() {
         })
     });
     v.run_until_parked();
+    assert_eq!(v.debug_bounds("search-field").unwrap().size.height, px(34.));
     let filters = v.debug_bounds("outline-filters").unwrap();
     assert_eq!(filters.size.height, px(32.));
     let mut x = filters.left() + px(8.);
@@ -1276,8 +1315,59 @@ fn nested_project_browses_without_recursive_entry_search() -> gpui::Result<()> {
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]
+fn propose_edit(v: &mut gpui::VisualTestContext, shell: &gpui::Entity<super::Workbench>) {
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let hunk = typeditor_editor::view::InlineDiffHunk {
+                id: 1,
+                replace_utf8: 0.."Original".len(),
+                inserted: "Proposed".into(),
+            };
+            s.editor()
+                .unwrap()
+                .update(cx, |e, cx| e.set_inline_diff(vec![hunk], cx));
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
-fn assistant_stages_and_reviews_the_real_editor_buffer() {
+fn composer_requires_non_whitespace_input_and_keeps_idle_header_clean() {
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut v, shell) = project_window("Original");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.set_probe_state(false, true);
+            s.new_chat(w, cx);
+        })
+    });
+    v.run_until_parked();
+    for selector in ["preview-edit", "copy-draft", "copy-fallback", "reject-all"] {
+        assert!(v.debug_bounds(selector).is_none());
+    }
+    let send = v.debug_bounds("send-chat").unwrap();
+    v.simulate_click(send.center(), Default::default());
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let s = shell.read(cx);
+        assert!(!s.assistant.chat.running() && !s.can_send_or_stop(cx));
+        let draft = s.assistant.draft.clone();
+        draft.update(cx, |d, cx| d.focus(w, cx));
+    });
+    for (input, ready) in [("   ", false), ("Hello", true)] {
+        v.simulate_input(input);
+        v.run_until_parked();
+        assert_eq!(v.update(|_, cx| shell.read(cx).can_send_or_stop(cx)), ready);
+        assert_eq!(v.debug_bounds("send-chat").unwrap(), send);
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn assistant_reviews_proposed_changes_to_the_real_editor_buffer() {
     let _lane = WORKFLOW.lock();
     let (_tmp, app, mut visual, shell) = project_window("Original");
     visual.update(|w, cx| {
@@ -1308,11 +1398,11 @@ fn assistant_stages_and_reviews_the_real_editor_buffer() {
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
     assert!(visual.debug_bounds("workbench-menu").is_none());
-    click(&mut visual, "preview-edit");
+    propose_edit(&mut visual, &shell);
     assert_eq!(content(&mut visual), (1, "Original".into()));
     click(&mut visual, "reject-all");
     assert_eq!(content(&mut visual), (0, "Original".into()));
-    click(&mut visual, "preview-edit");
+    propose_edit(&mut visual, &shell);
     click(&mut visual, "accept-all");
     let (count, text) = content(&mut visual);
     assert_eq!(count, 0);
@@ -1652,7 +1742,7 @@ fn reverse_jump_requires_the_displayed_sequence_even_for_an_unchanged_build() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 mod motion_tests {
-    use super::{WORKFLOW, project_window};
+    use super::{WORKFLOW, project_window, propose_edit};
     use crate::shell::{
         Cx, K, LayoutPreset, Modal, Workbench,
         menus::{Command, ContextMenu, MenuRow},
@@ -1700,6 +1790,43 @@ mod motion_tests {
         assert!(p > 0. && p < 1., "progress {p}");
     }
 
+    #[test]
+    fn writing_preview_and_animated_docks_respect_the_pair_boundary() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        change(&mut v, &shell, |s, _, _| {
+            s.layout.preset = LayoutPreset::Write;
+            s.layout.temporary = true;
+        });
+        for width in [737., 738., 739., 1005., 1004., 1003.] {
+            v.simulate_resize(size(px(width), px(900.)));
+            change(&mut v, &shell, |s, _, _| {
+                s.settings.reduce = true;
+                s.assistant.open = width > 1000.;
+            });
+            let preview = v.debug_bounds("preview-pane").unwrap();
+            assert!(preview.size.width >= px(320.), "{width}: {preview:?}");
+            if width == 737. {
+                assert!(v.debug_bounds("editor-viewport").is_none());
+                continue;
+            }
+            let ed = v.debug_bounds("editor-viewport").unwrap();
+            assert!(ed.size.width >= px(400.), "{width}: {ed:?}");
+            assert_eq!(preview.left() - ed.right(), px(6.));
+            if width >= 1004. {
+                change(&mut v, &shell, |s, _, _| {
+                    s.settings.reduce = false;
+                    s.assistant.open = false;
+                });
+                for time in [4, 16, 30, 30, 30, 20] {
+                    frame(&mut v, time);
+                    assert!(v.debug_bounds("editor-viewport").unwrap().size.width >= px(400.));
+                    assert!(v.debug_bounds("preview-pane").unwrap().size.width >= px(320.));
+                }
+            }
+        }
+        app.quit();
+    }
     #[test]
     fn wall_deadline_is_per_target_and_gpui_reduction_stops_active_motion() {
         let _lane = WORKFLOW.lock();
@@ -1844,6 +1971,7 @@ mod motion_tests {
         });
         frame(&mut v, 24);
         let painted = v.debug_bounds("assistant-dock").unwrap().size.width;
+        v.simulate_resize(gpui::size(gpui::px(1800.), gpui::px(900.)));
         change(&mut v, &shell, |s, _, _| s.settings.assistant_width = 420.);
         assert_eq!(
             v.debug_bounds("assistant-dock").unwrap().size.width,
@@ -1919,8 +2047,8 @@ mod motion_tests {
         let (_temp, app, mut v, shell) = project_window("012345678901234567890123456789");
         change(&mut v, &shell, |s, w, cx| s.focus_editor(w, cx));
         for _ in 0..24 {
+            v.simulate_keystrokes("shift-right");
             change(&mut v, &shell, |s, _, cx| s.attach_reference(cx));
-            v.simulate_keystrokes("right");
         }
         v.simulate_resize(size(px(510.), px(400.)));
         change(&mut v, &shell, |s, w, cx| {
@@ -1929,7 +2057,7 @@ mod motion_tests {
             s.assistant
                 .draft
                 .update(cx, |d, cx| d.set_value("line\n".repeat(32), w, cx));
-            s.assistant.preparing = true;
+            s.settings.set_probe_state(true, false);
         });
         frame(&mut v, 20);
         let strip = v.debug_bounds("assistant-busy").unwrap();
@@ -2129,6 +2257,7 @@ mod motion_tests {
         let (_temp, app, mut v, shell) = project_window("Original");
         change(&mut v, &shell, |s, w, cx| {
             s.settings.reduce = false;
+            s.settings.set_probe_state(false, false);
             s.attach_reference(cx);
             s.assistant
                 .draft
@@ -2147,7 +2276,7 @@ mod motion_tests {
         assert!(v.update(|_, cx| shell.read(cx).assistant.references.is_empty()));
         settle(&mut v, &shell);
         assert!(v.debug_bounds("context-exit").is_none());
-        click(&mut v, "copy-draft");
+        click(&mut v, "copy-fallback");
         frame(&mut v, 16);
         intermediate(v.update(|_, cx| shell.read(cx).motion.ai_copy_badge.value()));
         settle(&mut v, &shell);
@@ -2163,7 +2292,7 @@ mod motion_tests {
         v.run_until_parked();
         settle(&mut v, &shell);
         assert!(v.debug_bounds("copy-confirmed").is_none());
-        click(&mut v, "preview-edit");
+        propose_edit(&mut v, &shell);
         frame(&mut v, 16);
         intermediate(v.update(|_, cx| shell.read(cx).motion.ai_diff_review.value()));
         settle(&mut v, &shell);
@@ -2177,13 +2306,13 @@ mod motion_tests {
     }
 
     #[test]
-    fn ambient_stops_with_preparation_and_reduced_motion_disarms_all_tracks() {
+    fn ambient_stops_with_detection_and_reduced_motion_disarms_all_tracks() {
         let _lane = WORKFLOW.lock();
         let (_temp, app, mut v, shell) = project_window("Hello");
         change(&mut v, &shell, |s, _, cx| {
             s.settings.reduce = false;
             s.attach_reference(cx);
-            s.assistant.preparing = true;
+            s.settings.set_probe_state(true, false);
             s.assistant.trace_open = true;
         });
         frame(&mut v, 16);
@@ -2208,11 +2337,13 @@ mod motion_tests {
         v.run_until_parked();
         frame(&mut v, 12);
         v.update(|_, cx| assert!(shell.read(cx).motion.ai_ambient.is_active()));
-        change(&mut v, &shell, |s, _, _| s.assistant.preparing = false);
+        change(&mut v, &shell, |s, _, _| {
+            s.settings.set_probe_state(false, false)
+        });
         settle(&mut v, &shell);
         assert!(v.debug_bounds("assistant-busy").is_none());
         change(&mut v, &shell, |s, _, _| {
-            s.assistant.preparing = true;
+            s.settings.set_probe_state(true, false);
             s.overlay.hud = true;
             s.session.drawer.show(K::DrawerProblems)
         });
@@ -2239,5 +2370,216 @@ mod motion_tests {
         });
         idle(&mut v, &shell);
         app.quit();
+    }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn selection_pill_freezes_lines_and_focuses_a_deduplicated_composer() {
+    use gpui::{Focusable, px};
+    let _lane = WORKFLOW.lock();
+    let (_tmp, app, mut v, shell) = project_window("Hello\n世界");
+    v.update(|w, cx| {
+        let e = shell.read(cx).editor().unwrap();
+        w.focus(&e.focus_handle(cx), cx);
+        e.update(cx, |e, cx| e.select_all(w, cx));
+    });
+    v.run_until_parked();
+    let pill = v.debug_bounds("selection-pill").unwrap();
+    assert_eq!(pill.size.height, px(30.));
+    let add = v.debug_bounds("add-to-chat").unwrap();
+    v.simulate_click(add.center(), Default::default());
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.assistant.open);
+            assert!(s.assistant.draft.focus_handle(cx).is_focused(w));
+            s.attach_reference(cx);
+            assert_eq!(s.assistant.references.len(), 1);
+            s.assistant
+                .draft
+                .update(cx, |input, cx| input.set_value("Explain", w, cx));
+            let profile = s.settings.current_profile().unwrap().clone();
+            let request = s.chat_request(&profile, cx).unwrap();
+            assert_eq!(request.contexts.len(), 1);
+            assert_eq!(request.contexts[0].line_range, Some((1, 2)));
+            assert_eq!(request.contexts[0].content, "Hello\n世界");
+        });
+    });
+    v.run_until_parked();
+    let card = v.debug_bounds("assistant-composer").unwrap();
+    let chips = v.debug_bounds("composer-chips").unwrap();
+    assert!(chips.top() > card.top() && chips.bottom() < card.bottom());
+    v.simulate_keystrokes("shift-enter");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert!(
+            shell
+                .read(cx)
+                .assistant
+                .draft
+                .read(cx)
+                .value()
+                .contains('\n')
+        )
+    });
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn pane_grid_keeps_four_minima_at_boundary_and_recovers_preferred_widths() {
+    use gpui::{px, size};
+    let _lane = WORKFLOW.lock();
+    let (_tmp, app, mut v, shell) = project_window("Hello");
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            cx.notify();
+        })
+    });
+    for width in [1600., 1234., 1233., 510., 1600.] {
+        v.simulate_resize(size(px(width), px(900.)));
+        v.run_until_parked();
+        let ai = v.debug_bounds("assistant-panel").unwrap();
+        assert!(ai.right() <= px(width));
+        assert!(v.debug_bounds("right-rail").is_none());
+        if width >= 1234. {
+            let side = v.debug_bounds("sidebar-island").unwrap();
+            let ed = v.debug_bounds("editor-viewport").unwrap();
+            let preview = v.debug_bounds("preview-pane").unwrap();
+            assert_eq!(side.left(), px(46.));
+            assert_eq!(ed.left() - side.right(), px(6.));
+            assert_eq!(preview.left() - ed.right(), px(6.));
+            assert_eq!(ai.left() - preview.right(), px(6.));
+            assert_eq!(
+                side.size.width,
+                px(if width == 1234. { 184. } else { 240. })
+            );
+            assert_eq!(ai.size.width, px(if width == 1234. { 260. } else { 340. }));
+            assert!(ed.size.width >= px(400.) && preview.size.width >= px(320.));
+        } else {
+            assert!(v.debug_bounds("sidebar-island").is_none());
+        }
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn selection_actions_stay_inside_text_and_escape_is_per_range() {
+    use gpui::{Focusable, px, size};
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut v, shell) = project_window("Original");
+    v.update(|w, cx| {
+        let e = shell.read(cx).editor().unwrap();
+        w.focus(&e.focus_handle(cx), cx);
+        e.update(cx, |e, cx| e.select_all(w, cx));
+    });
+    for width in [1440., 920., 510.] {
+        v.simulate_resize(size(px(width), px(900.)));
+        v.run_until_parked();
+        let b = v.debug_bounds("selection-pill").unwrap();
+        let a = v.update(|_, cx| {
+            shell
+                .read(cx)
+                .editor()
+                .unwrap()
+                .read(cx)
+                .selection_pill_anchor()
+                .unwrap()
+        });
+        let t = a.text_bounds;
+        assert!(
+            b.left() >= t.left()
+                && b.top() >= t.top()
+                && b.right() <= t.right()
+                && b.bottom() <= t.bottom(),
+            "{width} {b:?} {t:?}"
+        );
+    }
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("selection-pill").is_none());
+    v.update(|_, cx| {
+        assert_eq!(
+            shell
+                .read(cx)
+                .editor()
+                .unwrap()
+                .read(cx)
+                .selected_text()
+                .unwrap()
+                .0,
+            "Original"
+        )
+    });
+    v.simulate_keystrokes("shift-left");
+    v.run_until_parked();
+    assert!(v.debug_bounds("selection-pill").is_some());
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn attach_picker_emits_a_deduplicated_path_without_copying_text() {
+    use gpui::Focusable;
+    let _lane = WORKFLOW.lock();
+    let (_t, app, mut v, shell) = project_window("Private text");
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    for _ in 0..2 {
+        for selector in ["attach-current", "menu-row-0"] {
+            let target = v.debug_bounds(selector).unwrap();
+            v.simulate_click(target.center(), Default::default());
+            v.run_until_parked();
+        }
+    }
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.assistant.draft.focus_handle(cx).is_focused(w));
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Ask", w, cx));
+            let p = s.settings.current_profile().unwrap().clone();
+            let req = s.chat_request(&p, cx).unwrap();
+            assert_eq!(req.contexts.len(), 1);
+            assert_eq!(
+                req.contexts[0].path.as_deref(),
+                Some(std::path::Path::new("main.typ"))
+            );
+            assert!(req.contexts[0].content.is_empty() && req.contexts[0].line_range.is_none());
+        })
+    });
+    app.quit();
+}
+
+#[test]
+fn compiled_document_keeps_source_outline_identity() {
+    let _lane = WORKFLOW.lock();
+    let t = Temp::new();
+    fs::write(
+        t.0.join("main.typ"),
+        "= First\n#figure(table(columns:1,[X]))\n$ a $\n== Second",
+    )
+    .unwrap();
+    let p = t.open();
+    let (_, source) = p.vfs.source(p.vfs.main()).unwrap();
+    let entries = typeditor_sidebar::panels::source_outline(&source);
+    let result = wait(&p, p.wanted);
+    let published = &result.last_success.as_ref().unwrap().outline;
+    assert!(entries.len() >= 4);
+    for entry in entries {
+        assert!(
+            published
+                .iter()
+                .any(|e| e.id == entry.id && e.kind == entry.kind && e.file_id == entry.file_id),
+            "{entry:?} {published:?}"
+        );
     }
 }

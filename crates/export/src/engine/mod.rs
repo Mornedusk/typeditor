@@ -38,7 +38,8 @@
 //! call in flight can finish, then its output is discarded before publication.
 //! Each published file is final even if a later page fails or is cancelled.
 //!
-//! PNG uses one canvas per page (up to 256 MiB, 32,768 pixels per edge) and
+//! Two to six image workers prepare at most one unpublished file each.
+//! Each PNG worker uses one canvas (up to 256 MiB, 32,768 pixels per edge) and
 //! streams rows to the temporary file. Embedded images and renderer scratch
 //! space may use additional memory. PDF is encoded as one buffer. Partial PDFs
 //! use Typst's physical page filter, which cannot produce tagged output.
@@ -55,10 +56,11 @@ use crate::contracts::{
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::{
+    collections::HashSet,
     io,
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -66,6 +68,7 @@ use std::{
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
+use tempfile::NamedTempFile;
 use thiserror::Error;
 
 pub use output::ExportPreview;
@@ -340,27 +343,99 @@ impl Worker {
         preview: ExportPreview,
     ) -> Result<Vec<PathBuf>, ExportError> {
         let approved = preview.approved(request)?;
-        let is_pdf = matches!(request.format, ExportFormat::Pdf { .. });
-        if !is_pdf {
-            self.event.total_files = Some(preview.files.len() as u32);
-        }
-        for (path, page) in preview.files.iter().zip(pages.clone()) {
-            checkpoint(&self.cancelled)?;
-            self.report(ExportStage::Encoding);
-            let mut temp = output::create(path)?;
-            self.encode(request, &pages, page, &mut temp, path)?;
-            output::publish(
-                temp,
-                path,
-                approved.contains(path.as_path()),
-                &self.cancelled,
-            )?;
-            self.event.completed_files += 1;
-            self.report(ExportStage::Writing);
-            thread::yield_now();
+        checkpoint(&self.cancelled)?;
+        let image = match request.format {
+            ExportFormat::Pdf { pdf_standard } => {
+                self.report(ExportStage::Encoding);
+                let path = &preview.files[0];
+                let data = encode::pdf(&request.snapshot.doc, &pages, pdf_standard)?;
+                checkpoint(&self.cancelled)?;
+                self.report(ExportStage::Writing);
+                let mut temp = output::create(path)?;
+                encode::write_data(&data, &mut temp, path, &self.cancelled)?;
+                self.publish(temp, path, &approved)?;
+                None
+            }
+            ExportFormat::Png { dpi } => Some(encode::Image::Png(dpi)),
+            ExportFormat::Svg => Some(encode::Image::Svg),
+        };
+        if let Some(image) = image {
+            let files = &preview.files;
+            let cancelled = self.cancelled.clone();
+            self.write_images(files, &approved, |index| {
+                checkpoint(&cancelled)?;
+                let number = *pages.start() + index as u32;
+                let path = &files[index];
+                let mut temp = output::create(path)?;
+                let page = &request.snapshot.doc.pages()[number as usize - 1];
+                image.write(page, number, &mut temp, path, &cancelled)?;
+                Ok(temp)
+            })?;
         }
         self.event.total_files = Some(self.event.completed_files);
         self.report(ExportStage::Finalizing);
         Ok(preview.files)
+    }
+
+    fn publish(
+        &mut self,
+        temp: NamedTempFile,
+        path: &Path,
+        approved: &HashSet<&Path>,
+    ) -> Result<(), ExportError> {
+        output::publish(temp, path, approved.contains(path), &self.cancelled)?;
+        self.event.completed_files += 1;
+        self.report(ExportStage::Writing);
+        Ok(())
+    }
+
+    // A rendezvous per encoder bounds outstanding work, even if the first
+    // page takes much longer than the others. Only this thread may commit
+    // files or advance progress. Dropping the receivers releases all blocked
+    // senders and their unpublished NamedTempFiles before the scope joins.
+    fn write_images(
+        &mut self,
+        files: &[PathBuf],
+        approved: &HashSet<&Path>,
+        encode: impl Fn(usize) -> Result<NamedTempFile, ExportError> + Sync,
+    ) -> Result<(), ExportError> {
+        self.event.total_files = Some(files.len() as u32);
+        self.report(ExportStage::Encoding);
+        if let [path] = files {
+            return self.publish(encode(0)?, path, approved);
+        }
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        let width = cores.div_ceil(2).clamp(2, 6).min(files.len());
+        thread::scope(|scope| {
+            let mut lanes = Vec::with_capacity(width);
+            let encode = &encode;
+            for lane in 0..width {
+                let (tx, rx) = bounded(0);
+                thread::Builder::new()
+                    .name(format!("export-image-{lane}"))
+                    .spawn_scoped(scope, move || {
+                        for index in (lane..files.len()).step_by(width) {
+                            let result = encode(index);
+                            let failed = result.is_err();
+                            if tx.send(result).is_err() || failed {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(ExportError::Spawn)?;
+                lanes.push(rx);
+            }
+            for (index, path) in files.iter().enumerate() {
+                checkpoint(&self.cancelled)?;
+                if index > 0 {
+                    self.report(ExportStage::Encoding);
+                }
+                let temp = lanes[index % width]
+                    .recv()
+                    .map_err(|_| output::error(path, "image encoder stopped"))??;
+                self.publish(temp, path, approved)?;
+            }
+            Ok(())
+        })
     }
 }

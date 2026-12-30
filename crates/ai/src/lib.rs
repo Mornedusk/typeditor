@@ -1,7 +1,12 @@
-//! UI-independent contracts for discovering and configuring local AI harnesses.
+//! UI-independent contracts for local AI harnesses and streaming chat.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::Receiver,
+};
 
 pub mod adapters;
 pub use adapters::HarnessRegistry;
@@ -25,10 +30,14 @@ pub enum ThinkingEffort {
 /// Static adapter capabilities, independent of any particular installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessCapabilities {
+    /// Protocol choices offered by this adapter, including its default.
+    pub supported_protocols: Vec<ProtocolKind>,
     pub supports_acp: bool,
     pub supports_thinking_effort: bool,
     pub supported_efforts: Vec<ThinkingEffort>,
     pub supports_fast_mode: bool,
+    /// Whether the adapter can pass the selected model to the harness.
+    pub supports_model_selection: bool,
     pub default_models: Vec<String>,
 }
 
@@ -66,6 +75,70 @@ pub struct ProbeReport {
     pub message: String,
 }
 
+/// Context captured at send time. Preserve the selected text and line endings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatContextItem {
+    pub path: Option<PathBuf>,
+    pub label: String,
+    /// One-based, inclusive source lines for display.
+    pub line_range: Option<(u32, u32)>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnRequest {
+    pub prompt: String,
+    pub contexts: Vec<ChatContextItem>,
+    pub project_root: PathBuf,
+    pub model: String,
+    pub effort: ThinkingEffort,
+    pub fast_mode: bool,
+    pub session_id: Option<String>,
+}
+
+/// Ordered events for one turn. Completed, Failed and Cancelled are terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEvent {
+    Started {
+        session_id: Option<String>,
+    },
+    /// Only the public progress summary exposed by the harness.
+    ThinkingDelta(String),
+    TextDelta(String),
+    ToolActivity {
+        name: String,
+        detail: String,
+    },
+    /// Proposed changes require review. Byte ranges are half-open UTF-8 offsets.
+    ProposedEdit {
+        file: PathBuf,
+        start_utf8: Option<usize>,
+        end_utf8: Option<usize>,
+        replacement: String,
+    },
+    Completed {
+        session_id: Option<String>,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+pub struct RunningTurn {
+    pub events: Receiver<ChatEvent>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl RunningTurn {
+    pub fn new(events: Receiver<ChatEvent>, cancel: Arc<AtomicBool>) -> Self {
+        Self { events, cancel }
+    }
+
+    /// Request cancellation without blocking the caller on process shutdown.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Metadata must be available without I/O. Run detection and probing on a
 /// background worker, without sending project contents to the harness.
 pub trait HarnessAdapter: Send + Sync {
@@ -77,6 +150,12 @@ pub trait HarnessAdapter: Send + Sync {
     fn default_profile(&self) -> HarnessProfile;
     fn detect(&self) -> Option<DetectedInstallation>;
     fn probe(&self, profile: &HarnessProfile) -> ProbeReport;
+    /// Launch on a worker. Report launch errors here and stream subsequent events.
+    fn start_turn(
+        &self,
+        profile: &HarnessProfile,
+        request: ChatTurnRequest,
+    ) -> Result<RunningTurn, String>;
 }
 
 #[cfg(test)]
@@ -88,6 +167,19 @@ mod contracts {
         fn assert_shared<T: ?Sized + Send + Sync>() {}
         assert_shared::<dyn HarnessAdapter>();
         assert_shared::<HarnessRegistry>();
+    }
+
+    #[test]
+    fn cancellation_signals_the_worker_and_keeps_the_event_channel_open() {
+        let (sender, events) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let turn = RunningTurn::new(events, Arc::clone(&cancel));
+        assert!(!cancel.load(Ordering::SeqCst));
+        turn.cancel();
+        turn.cancel();
+        assert!(cancel.load(Ordering::SeqCst));
+        sender.send(ChatEvent::Cancelled).unwrap();
+        assert_eq!(turn.events.try_recv(), Ok(ChatEvent::Cancelled));
     }
 
     #[test]

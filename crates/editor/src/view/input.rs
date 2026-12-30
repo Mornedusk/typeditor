@@ -218,14 +218,18 @@ impl EditorView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.dragging = false;
+                    if std::mem::take(&mut this.dragging) {
+                        cx.notify();
+                    }
                     this.end_scrub(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.dragging = false;
+                    if std::mem::take(&mut this.dragging) {
+                        cx.notify();
+                    }
                     this.end_scrub(cx);
                 }),
             )

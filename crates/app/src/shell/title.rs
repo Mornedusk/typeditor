@@ -169,6 +169,9 @@ impl Workbench {
         match *command {
             Assistant => {
                 self.assistant.open = !self.assistant.open;
+                if self.assistant.open && self.settings.needs_harness_detection() {
+                    self.detect_harnesses(false, w, cx);
+                }
                 if !self.assistant.open {
                     self.finish_resize(w, cx);
                     self.focus_editor(w, cx)
@@ -243,7 +246,7 @@ impl Workbench {
             LayoutPreset::Write => self.layout.temporary,
             LayoutPreset::Split => {
                 self.layout.preview_visible
-                    && (self.layout.fit >= METRICS.single_pane_below || self.layout.temporary)
+                    && (self.layout.grid.fits_pair() || self.layout.temporary)
             }
         }
     }

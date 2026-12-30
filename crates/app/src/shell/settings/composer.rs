@@ -5,7 +5,7 @@ use crate::shell::assistant::{ComposerLayout, GAP, ICON_BUTTON, MENU_BUTTON};
 use crate::shell::menus::{Command, ContextMenu, MenuRow};
 use Label as L;
 use gpui_component::{
-    Disableable, Sizable,
+    Sizable,
     button::{Button, ButtonVariants},
 };
 use typeditor_ai::ThinkingEffort as Effort;
@@ -30,7 +30,13 @@ impl Workbench {
                 c.reset_input();
                 c.agent.active = id;
             }
-            HarnessChoice::Model(id, model) if c.agent.active == id => {
+            HarnessChoice::Model(id, model)
+                if c.agent.active == id
+                    && c.agent
+                        .current()
+                        .and_then(capabilities)
+                        .is_some_and(|c| c.supports_model_selection) =>
+            {
                 if let Some(p) = c.agent.current_mut() {
                     p.default_model = model
                 }
@@ -64,6 +70,9 @@ impl Workbench {
             .checked(p.id == a.active)
             .enabled(p.enabled)
         });
+        if !capabilities(current).is_some_and(|caps| caps.supports_model_selection) {
+            return profiles.collect();
+        }
         let offered = capabilities(current)
             .into_iter()
             .flat_map(|caps| caps.default_models.iter().cloned());
@@ -126,7 +135,8 @@ impl Workbench {
             .small()
             .compact()
             .h(px(ICON_BUTTON))
-            .w(px(width))
+            .max_w(px(width))
+            .justify_start()
             .px_0()
             .rounded(px(TAB_RADIUS))
             .tooltip(tip.clone())
@@ -134,8 +144,8 @@ impl Workbench {
             .child(
                 row()
                     .min_w_0()
-                    .w_full()
-                    .justify_center()
+                    .max_w(px(width))
+                    .justify_start()
                     .child(chrome::icon(glyph, 16., tint).flex_shrink_0())
                     .when(width > MENU_BUTTON, |d| {
                         d.child(div().min_w_0().mx(px(4.)).truncate().child(label))
@@ -153,30 +163,34 @@ impl Workbench {
         let effort_enabled =
             caps.is_some_and(|a| a.supports_thinking_effort && !a.supported_efforts.is_empty());
         let fast_enabled = caps.is_some_and(|a| a.supports_fast_mode);
-        let model = if p.default_model.is_empty() {
+        let picker = caps.is_some_and(|caps| caps.supports_model_selection);
+        let trigger = if picker {
+            "assistant-model"
+        } else {
+            "assistant-profile"
+        };
+        let model = if !picker {
+            p.display_name.clone()
+        } else if p.default_model.is_empty() {
             c.label(L::SystemDefault)
         } else {
             p.default_model.clone()
         };
         let effort = c.label(effort_label(p.effort));
-        let title = format!("{} · {}", p.display_name, model);
-        let model_button =
-            self.assistant_menu_button("assistant-model", icon(p), layout.model, model, title);
-        let tip = if effort_enabled {
-            format!("{} · {effort}", c.label(L::Reasoning))
+        let title = if picker {
+            format!("{} · {}", p.display_name, model)
         } else {
-            c.label(L::UnsupportedOption)
+            model.clone()
         };
-        let effort_button = self
-            .assistant_menu_button("assistant-effort", "brain", layout.effort, effort, tip)
-            .disabled(!effort_enabled);
+        let model_button = self.assistant_menu_button(trigger, icon(p), layout.model, model, title);
+        let tip = format!("{} · {effort}", c.label(L::Reasoning));
         row()
             .gap(px(GAP))
             .flex_shrink_0()
             .child(
                 div()
-                    .debug_selector(|| "assistant-model".into())
-                    .w(px(layout.model))
+                    .debug_selector(move || trigger.into())
+                    .max_w(px(layout.model))
                     .h(px(ICON_BUTTON))
                     .child(
                         model_button.on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
@@ -188,37 +202,40 @@ impl Workbench {
                         })),
                     ),
             )
-            .child(
-                div()
-                    .debug_selector(|| "assistant-effort".into())
-                    .w(px(layout.effort))
-                    .h(px(ICON_BUTTON))
-                    .child(
-                        effort_button.on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
-                            s.open_menu(
-                                ContextMenu::new(e.position(), s.effort_menu()).above(),
-                                w,
-                                cx,
+            .when(effort_enabled, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "assistant-effort".into())
+                        .max_w(px(layout.effort))
+                        .h(px(ICON_BUTTON))
+                        .child(
+                            self.assistant_menu_button(
+                                "assistant-effort",
+                                "brain",
+                                layout.effort,
+                                effort,
+                                tip,
                             )
-                        })),
-                    ),
-            )
-            .child(self.fast_button(layout.fast, fast_enabled, p.fast_mode, cx))
+                            .on_click(cx.listener(
+                                |s, e: &ClickEvent, w, cx| {
+                                    s.open_menu(
+                                        ContextMenu::new(e.position(), s.effort_menu()).above(),
+                                        w,
+                                        cx,
+                                    )
+                                },
+                            )),
+                        ),
+                )
+            })
+            .when(fast_enabled, |d| {
+                d.child(self.fast_button(layout.fast, p.fast_mode, cx))
+            })
     }
 
-    fn fast_button(
-        &self,
-        width: f32,
-        fast_enabled: bool,
-        fast_mode: bool,
-        cx: &mut Cx,
-    ) -> Stateful<Div> {
+    fn fast_button(&self, width: f32, fast_mode: bool, cx: &mut Cx) -> Stateful<Div> {
         let c = &self.settings;
-        let fast_tip = c.label(if fast_enabled {
-            L::Fast
-        } else {
-            L::UnsupportedOption
-        });
+        let fast_tip = c.label(L::Fast);
         self.icon_action(
             "assistant-fast",
             "bolt",
@@ -227,16 +244,14 @@ impl Workbench {
             } else {
                 String::new()
             },
-            fast_enabled && fast_mode,
+            fast_mode,
             cx,
             move |s, w, cx| {
-                if fast_enabled {
-                    s.change_settings(w, cx, |c| {
-                        if let Some(p) = c.agent.current_mut() {
-                            p.fast_mode = !p.fast_mode;
-                        }
-                    });
-                }
+                s.change_settings(w, cx, |c| {
+                    if let Some(p) = c.agent.current_mut() {
+                        p.fast_mode = !p.fast_mode;
+                    }
+                });
             },
         )
         .debug_selector(|| "assistant-fast".into())
@@ -244,8 +259,7 @@ impl Workbench {
         .h(px(ICON_BUTTON))
         .px(px(4.))
         .rounded(px(TAB_RADIUS))
-        .when(!fast_enabled, |d| d.opacity(0.45).cursor_default())
-        .aria_toggled((fast_enabled && fast_mode).into())
+        .aria_toggled((fast_mode).into())
         .aria_label(fast_tip.clone())
         .tooltip(move |w, cx| Tooltip::new(fast_tip.clone()).build(w, cx))
     }

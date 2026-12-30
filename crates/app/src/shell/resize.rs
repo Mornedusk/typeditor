@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) enum Axis {
+enum Axis {
     X,
     Y,
 }
@@ -22,12 +22,10 @@ impl Dock {
             Self::Assistant => &mut motion.assistant_dock,
         }
     }
-    fn extent(self, size: f32) -> f32 {
-        if self == Self::Drawer {
-            size + typeditor_theme::contracts::ISLAND_GAP
-        } else {
-            size
-        }
+}
+impl Resize {
+    pub(super) fn dock(self) -> Option<Dock> {
+        self.edge.dock
     }
 }
 
@@ -41,6 +39,41 @@ pub(super) struct Resize {
 }
 
 impl Workbench {
+    pub(super) fn split_handle(&self, split: pane_grid::Split, cx: &mut Cx) -> Stateful<Div> {
+        let grip = split.grip;
+        ResizableEdge::for_grip("split-resize", Axis::X, grip, None)
+            .handle(self.theme, grip.initial, cx, move |s, x, _| {
+                s.layout.fraction = x / split.usable
+            })
+            .left(px(grip.offset))
+            .top_0()
+    }
+    pub(super) fn dock_handle(&self, dock: Dock, cx: &mut Cx) -> Stateful<Div> {
+        let grip = self.layout.grid.grip(dock);
+        let (id, axis) = match dock {
+            Dock::Sidebar => ("sidebar-width", Axis::X),
+            Dock::Assistant => ("assistant-resize", Axis::X),
+            Dock::Drawer => ("drawer-resize", Axis::Y),
+        };
+        let handle = ResizableEdge::for_grip(id, axis, grip, Some(dock)).handle(
+            self.theme,
+            grip.initial,
+            cx,
+            move |s, value, cx| match dock {
+                Dock::Sidebar => s
+                    .session
+                    .sidebar
+                    .update(cx, |side, cx| side.update_model(cx, |m| m.resize(value))),
+                Dock::Assistant => s.settings.assistant_width = value,
+                Dock::Drawer => s.session.drawer.height = value,
+            },
+        );
+        match dock {
+            Dock::Sidebar => handle.right(px(grip.offset)).top_0(),
+            Dock::Assistant => handle.left(px(grip.offset)).top_0(),
+            Dock::Drawer => handle.bottom(px(grip.offset)),
+        }
+    }
     pub(super) fn finish_resize(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(resize) = self.layout.resize.take() {
             cx.stop_active_drag(w);
@@ -66,7 +99,7 @@ impl Workbench {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ResizableEdge {
+struct ResizableEdge {
     id: &'static str,
     axis: Axis,
     min: f32,
@@ -88,16 +121,17 @@ impl ResizableEdge {
             dock: None,
         }
     }
-    pub fn dock(mut self, dock: Dock) -> Self {
-        self.dock = Some(dock);
-        self
+    fn for_grip(id: &'static str, axis: Axis, grip: pane_grid::Grip, dock: Option<Dock>) -> Self {
+        let mut edge = Self::new(id, axis, grip.min, grip.max);
+        edge.dock = dock;
+        edge.reset = grip.reset;
+        if matches!(dock, Some(Dock::Assistant | Dock::Drawer)) {
+            edge = edge.reversed();
+        }
+        edge
     }
-    pub fn reversed(mut self) -> Self {
+    fn reversed(mut self) -> Self {
         self.sign = -1.;
-        self
-    }
-    pub fn reset(mut self, value: f32) -> Self {
-        self.reset = Some(value);
         self
     }
     fn size(self, start: f32, delta: Point<Pixels>) -> f32 {
@@ -126,13 +160,14 @@ impl ResizableEdge {
             .rounded(px(ROW_RADIUS))
             .hover(move |s| s.bg(rgba(theme.mode().surfaces().resize_hover_rgba)));
         let handle = match self.axis {
-            Axis::X => handle.w(px(8.)).h_full().cursor_col_resize(),
-            Axis::Y => handle.h(px(8.)).w_full().cursor_row_resize(),
+            Axis::X => handle.w(px(pane_grid::GRIP)).h_full().cursor_col_resize(),
+            Axis::Y => handle.h(px(pane_grid::GRIP)).w_full().cursor_row_resize(),
         };
         let apply = move |s: &mut Workbench, value: f32, cx: &mut Cx| {
             apply(s, value, cx);
             if let Some(dock) = self.dock {
-                dock.track(&mut s.motion).snap(dock.extent(value));
+                dock.track(&mut s.motion)
+                    .snap(value + typeditor_theme::contracts::ISLAND_GAP);
             }
             if let Some(resize) = &mut s.layout.resize {
                 resize.dirty = true;

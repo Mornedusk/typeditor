@@ -248,7 +248,7 @@ impl Sidebar {
         let hint = path.display().to_string();
         line = line
             .child(mask.text_color(rgb(color)))
-            .child(title(&row.title).mx(px(ROW_INSET)))
+            .child(title(&row.title).text_ellipsis_middle().mx(px(ROW_INSET)))
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx));
         if row.has_children
             && !list.open(id)

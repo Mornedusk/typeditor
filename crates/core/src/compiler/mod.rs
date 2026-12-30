@@ -58,7 +58,7 @@ mod tests;
 
 pub use dag::{DependencyEdge, DependencyGraph, DependencyKind, DependencyNode};
 pub use ide::nearest_visible;
-pub use index::{SearchHit, SearchIndex, syntax_outline};
+pub use index::{SearchHit, SearchIndex};
 pub use memory::{MemoryStatus, Pressure};
 
 use crate::contracts::*;

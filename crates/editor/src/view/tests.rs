@@ -563,3 +563,41 @@ fn context_request_carries_window_position_and_shell_action_state() {
     assert!(!event.has_cursor_jump);
     assert!(requests.try_recv().is_err());
 }
+
+#[test]
+fn selection_pill_tracks_active_visible_row_and_preserves_utf8_lines() {
+    let prefix = "\u{7532}\u{1f642}\nsecond\n";
+    let (app, mut visual, editor) = mounted(&format!("{prefix}{}", "more\n".repeat(300)));
+    visual.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            assert!(v.selection_pill_anchor().is_none() && v.selected_text().is_none());
+            v.select(0, prefix.len(), false, window, cx);
+            assert_eq!(v.selected_text(), Some((prefix.to_string(), (1, 2))));
+            let anchor = v.selection_pill_anchor().unwrap();
+            assert_eq!(anchor.file_id, v.id);
+            assert_eq!(anchor.rev, v.rev);
+            assert_eq!(anchor.range_utf8, 0..prefix.len());
+            assert_eq!(anchor.text_bounds, v.projection.viewport);
+            let pane = v.ide.bounds.unwrap();
+            assert!(anchor.text_bounds.left() > pane.left());
+            assert_eq!(anchor.text_bounds.right(), v.text_room(pane).right());
+            assert!(anchor.first_row.top() < anchor.last_row.top());
+            for edge in [anchor.first_row, anchor.last_row] {
+                assert_eq!(edge.intersect(&anchor.text_bounds), edge);
+                assert!(edge.size.width > gpui::px(0.));
+            }
+            v.select(prefix.len(), 0, false, window, cx);
+            assert_eq!(v.selection_pill_anchor(), Some(anchor));
+            v.dragging = true;
+            assert!(v.selection_pill_anchor().is_none());
+            v.dragging = false;
+            v.composing = true;
+            assert!(v.selection_pill_anchor().is_none() && v.selected_text().is_none());
+            v.composing = false;
+            v.projection.scrub(1.);
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    app.read(|cx| assert!(editor.read(cx).selection_pill_anchor().is_none()));
+}

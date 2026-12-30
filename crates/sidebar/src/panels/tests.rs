@@ -190,8 +190,9 @@ fn search_caps_batches_and_preserves_identity_on_refresh() {
 #[test]
 fn split_overlay_restores_width_and_collapses_only_after_jump() {
     let mut m = files();
-    m.resize(500.);
-    assert_eq!(m.placement().occupied_width(), 400.);
+    m.fit(720.);
+    m.resize(800.);
+    assert_eq!(m.placement().occupied_width(), 720.);
     m.resize(50.);
     assert_eq!(m.placement().occupied_width(), 184.);
     m.fit(183.);
@@ -249,7 +250,7 @@ fn source_structure_and_folded_highlight_are_independent_from_focus() {
     m.collapse_to(1);
     assert_eq!(m.len(), 1);
     m.search("gauss".into());
-    assert_eq!(titles(&m), ["Chapter", "高斯积分", "<gauss>"]);
+    assert_eq!(titles(&m), ["Chapter", "高斯积分", "gauss"]);
     assert!(
         matches!(m.execute(Command::Enter),Some(Action::Intent(AppIntent::JumpToSource(loc))) if loc.line==2 && loc.byte_offset==source.text().find("<gauss>").unwrap())
     );
@@ -279,10 +280,7 @@ fn source_categories_preserve_folds_query_and_utf8_targets() {
     m.toggle_outline_kind(Table);
     assert_eq!(titles(&m), ["章", "End"]);
     m.toggle_outline_kind(Heading);
-    assert_eq!(
-        titles(&m),
-        ["figure(table([β]), caption: [Data])", "table([δ])"]
-    );
+    assert_eq!(titles(&m), ["Data", "δ"]);
     assert!(m.rows(0..m.len()).all(|r| r.depth == 0 && !r.has_children));
     m.search("Data".into());
     assert_eq!(m.len(), 1);
@@ -302,7 +300,7 @@ fn source_categories_preserve_folds_query_and_utf8_targets() {
     assert!(m.is_empty());
     assert_eq!(m.execute(Command::Enter), None);
     m.toggle_outline_kind(Label);
-    assert_eq!(titles(&m), ["<data>"]);
+    assert_eq!(titles(&m), ["data"]);
     m.toggle_outline_kind(Table);
     assert_eq!(m.state(Outline).selected, Some(table));
     assert_eq!(m.state(Outline).first_visible, Some(table));
@@ -320,7 +318,7 @@ fn source_categories_preserve_folds_query_and_utf8_targets() {
 fn literal_table_wrappers_are_single_rows_and_keep_nested_content() {
     use OutlineKind::*;
     let src = Source::detached(
-        "#table([A])\n#figure(table([$x$])) <t>\n#figure[#table([C])]\n#figure([a], kind: table)\n#figure(table([x]), kind: image)\n#figure[table()]",
+        "#table([A])\n#figure(table([$ x $])) <t>\n#figure[#table([C])]\n#figure([a], kind: table)\n#figure(table([x]), kind: image)\n#figure[table()]",
     );
     let entries = source_outline(&src);
     assert_eq!(
@@ -542,7 +540,7 @@ fn refresh_keeps_later_search_page_and_keyboard_crosses_batch_boundary() {
 
 #[test]
 fn pending_layout_keeps_old_badge_without_jumping_to_a_stale_page() {
-    let src = Source::detached("#heading[Title]\n#math.equation[$x$]");
+    let src = Source::detached("#heading[Title]\n#math.equation(block: true)[$x$]");
     let mut m = SidebarModel::default();
     m.show(Outline);
     let mut entries = source_outline(&src);

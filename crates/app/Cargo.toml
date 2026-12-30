@@ -14,7 +14,7 @@ required-features = ["shell"]
 [features]
 default = []
 shell = [
-    "typeditor-theme/tokens",
+    "typeditor-theme/gpui",
     "typeditor-core/vfs",
     "typeditor-core/compiler",
     "typeditor-preview/layout",

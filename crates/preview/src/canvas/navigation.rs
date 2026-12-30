@@ -1,6 +1,7 @@
 use super::*;
 use crate::layout::Anchor;
 use typeditor_core::contracts::{OutlineEntry, OutlineKind, PageIndex};
+use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
 
 /// Built once on the background executor. Keep only heading indices so a
 /// scrub does not allocate copies of the outline or scan labels and figures.
@@ -46,34 +47,10 @@ impl Chapters {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Thumb {
-    pub top: f64,
-    pub height: f64,
-    travel: f64,
-    range: f64,
-}
-
-impl Thumb {
-    fn new(view: Viewport, extent: f64) -> Option<Self> {
-        let range = extent - view.height;
-        if range <= 0. || view.height <= 28. {
-            return None;
-        }
-        let height = (view.height * view.height / extent).max(28.);
-        let travel = view.height - height;
-        Some(Self {
-            top: travel * view.scroll_y / range,
-            height,
-            range,
-            travel,
-        })
-    }
-}
-
 struct Scrub {
-    grab: f64,
-    thumb: Thumb,
+    grab: f32,
+    thumb: ScrollbarThumb,
+    range: f64,
 }
 
 struct Motion {
@@ -339,29 +316,39 @@ impl Navigation {
         }
     }
 
-    pub fn thumb(&self) -> Option<Thumb> {
-        Thumb::new(self.view, self.layout.extent(self.view).1)
+    pub fn thumb(&self) -> Option<ScrollbarThumb> {
+        let thumb = ScrollbarThumb::layout(
+            self.view.height as f32,
+            self.view.scroll_y,
+            self.layout.extent(self.view).1,
+        );
+        (thumb.height > 0.).then_some(thumb)
     }
     pub fn scrubbing(&self) -> bool {
         self.scrub.is_some()
     }
 
     pub fn begin_scrub(&mut self, y: f64, now: u64) {
-        if let Some(thumb) = self.thumb() {
-            let grab = if (thumb.top..=thumb.top + thumb.height).contains(&y) {
-                y - thumb.top
+        if let Some(thumb) = self.thumb().filter(|t| t.travel > 0.) {
+            let local_y = y as f32;
+            let grab = if (thumb.top..=thumb.top + thumb.height).contains(&local_y) {
+                local_y - thumb.top
             } else {
                 thumb.height / 2.
             };
-            self.scrub = Some(Scrub { grab, thumb });
+            self.scrub = Some(Scrub {
+                grab,
+                thumb,
+                range: self.layout.extent(self.view).1 - self.view.height,
+            });
             self.drag(y, now);
         }
     }
 
     pub fn drag(&mut self, y: f64, now: u64) {
         if let Some(scrub) = &self.scrub {
-            let ratio = ((y - scrub.grab) / scrub.thumb.travel).clamp(0., 1.);
-            self.scroll(0., ratio * scrub.thumb.range - self.view.scroll_y, now);
+            let ratio = scrub.thumb.progress(y as f32, scrub.grab);
+            self.scroll(0., ratio * scrub.range - self.view.scroll_y, now);
         }
     }
 

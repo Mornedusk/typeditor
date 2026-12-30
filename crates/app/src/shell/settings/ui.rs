@@ -69,7 +69,23 @@ impl Workbench {
             .text_size(px(13.))
             .line_height(px(18.))
             .text_color(rgb(fg))
-            .when(active, |d| d.bg(rgb(self.theme.selected_bg())))
+            .when(active, |d| {
+                // Keep the resting marker relative to the row, including at fractional DPI.
+                const MARK: f32 = 16.;
+                let offset =
+                    (self.motion.settings_indicator.value() - i as f32) * (ROW_HEIGHT + ROW_GAP);
+                d.bg(rgb(self.theme.selected_bg())).child(
+                    div()
+                        .debug_selector(move || format!("settings-indicator-{i}"))
+                        .absolute()
+                        .left(px(4.))
+                        .top(px((ROW_HEIGHT - MARK) * 0.5 + offset))
+                        .w(px(2.))
+                        .h(px(MARK))
+                        .rounded(px(1.))
+                        .bg(rgb(self.theme.link())),
+                )
+            })
             .when(!active, |d| d.hover(move |s| s.bg(rgba(hover))))
             .child(chrome::icon(category.icon(), 16., fg).flex_shrink_0())
             .child(
@@ -89,10 +105,6 @@ impl Workbench {
 
     fn settings_nav(&self, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
-        let index = self.settings.dialog.category as usize;
-        let y = NAV_PADDING
-            + (ROW_HEIGHT - 16.) * 0.5
-            + self.motion.settings_indicator.value() * (ROW_HEIGHT + ROW_GAP);
         col()
             .relative()
             .id("settings-navigation")
@@ -112,17 +124,6 @@ impl Workbench {
                 TABS.into_iter()
                     .enumerate()
                     .map(|(i, cat)| self.category_button(i, cat, cx)),
-            )
-            .child(
-                div()
-                    .debug_selector(move || format!("settings-indicator-{index}"))
-                    .absolute()
-                    .left(px(12.))
-                    .top(px(y))
-                    .w(px(2.))
-                    .h(px(16.))
-                    .rounded(px(1.))
-                    .bg(rgb(self.theme.link())),
             )
     }
 
@@ -266,7 +267,7 @@ impl Workbench {
         let budgets = self.select(
             "preview-budget",
             cfg.budget,
-            [192, 256, 384].map(|v| (v, format!("{v} MiB"))),
+            CACHE_OPTIONS.map(|v| (v, format!("{v} MiB"))),
             cx,
             |c, v| c.budget = v,
         );

@@ -12,6 +12,9 @@ pub(super) struct Request {
 }
 
 pub(super) struct Analysis {
+    /// Lines whose syntax may have changed beyond the textual edit, e.g.
+    /// downstream lines after opening a multiline comment.
+    pub reparsed: Option<Range<usize>>,
     pub request: Request,
     pub spans: Vec<SyntaxSpan>,
     pub mode: SyntaxMode,
@@ -49,6 +52,7 @@ impl Parser {
         request: Request,
         changes: text::Unchanged,
     ) -> (Analysis, Option<Vec<FoldRange>>) {
+        let mut reparsed = None;
         let changed = self.rev != Some(request.rev) || self.source.is_none();
         if self.rev.is_none() || self.source.is_none() {
             self.starts.clear();
@@ -74,7 +78,7 @@ impl Parser {
                 self.starts.push(offset);
             }
         } else if changed {
-            self.reparse(&text, changes);
+            reparsed = self.reparse(&text, changes);
         }
         self.rev = Some(request.rev);
         let mut spans = Vec::new();
@@ -106,6 +110,7 @@ impl Parser {
             .find_map(|n| pair_at(n, base, cursor));
         (
             Analysis {
+                reparsed,
                 request,
                 spans,
                 mode,
@@ -118,10 +123,8 @@ impl Parser {
     pub(super) fn source(&self) -> Option<Source> {
         self.source.clone()
     }
-    fn reparse(&mut self, text: &Rope, changes: text::Unchanged) {
-        let Some(source) = self.source.as_mut() else {
-            return;
-        };
+    fn reparse(&mut self, text: &Rope, changes: text::Unchanged) -> Option<Range<usize>> {
+        let source = self.source.as_mut()?;
         let old_len = source.text().len();
         let (old, new) = changes.ranges(old_len, text.len());
         let parsed = source.edit(old, &text.slice(new).to_string());
@@ -163,28 +166,44 @@ impl Parser {
         self.regions.splice(a..b, regions);
         debug_assert_eq!(self.starts.len(), nodes.len() + 1);
         debug_assert_eq!(self.starts.last(), Some(&text.len()));
+        let first = text.offset_to_point(parsed.start).row;
+        let last = text
+            .offset_to_point(text.floor_char_boundary(parsed.end.saturating_sub(1)))
+            .row;
+        Some(first..last + 1)
     }
 
-    pub(super) fn miniature(&self, text: &Rope, lines: Range<usize>) -> chrome::Miniature {
-        let start = text.line_start_offset(lines.start);
-        let end = if lines.end < text.lines_len() {
-            text.line_start_offset(lines.end)
-        } else {
-            text.len()
-        };
-        let bytes = start..text.floor_char_boundary(end.min(start + 65536));
+    pub(super) fn mini_spans(&self, text: &Rope, lines: Range<usize>) -> Vec<SyntaxSpan> {
+        // Highlight contiguous batches, skipping tails of unusually long
+        // logical lines. A long line must not hide the following rows' colors.
+        let mut start = text.line_start_offset(lines.start);
         let mut spans = Vec::new();
-        if !bytes.is_empty() {
-            let (root, base) = self.window(bytes.clone());
-            collect(
-                &LinkedNode::new(&root),
-                base,
-                &bytes,
-                SyntaxRole::Text,
-                &mut spans,
-            );
+        for line in lines.clone() {
+            let end = if line + 1 < text.lines_len() {
+                text.line_start_offset(line + 1)
+            } else {
+                text.len()
+            };
+            if end - start < 65536 && line + 1 < lines.end {
+                continue;
+            }
+            let limit = text
+                .line_start_offset(line)
+                .saturating_add(4 * minimap::WIDTH * 2);
+            let bytes = start..text.floor_char_boundary(end.min(limit));
+            if !bytes.is_empty() {
+                let (root, base) = self.window(bytes.clone());
+                collect(
+                    &LinkedNode::new(&root),
+                    base,
+                    &bytes,
+                    SyntaxRole::Text,
+                    &mut spans,
+                );
+            }
+            start = end;
         }
-        chrome::Miniature::new(text, lines, &spans)
+        spans
     }
 
     pub(super) fn window(&self, range: Range<usize>) -> (SyntaxNode, usize) {

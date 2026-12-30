@@ -252,8 +252,9 @@ fn run(args: &Headless, times: &mut Timings, report: &mut Value) -> Result<()> {
             } else {
                 format!("#River survey {target}")
             };
-            let hits =
-                measurements.measure("search_first_batch", || Ok(index.search(&needle, 0)))?;
+            let hits = measurements.measure("search_first_batch", || {
+                Ok(index.search_cursor(&needle, true, 0, 100).0)
+            })?;
             if hits.is_empty() || hits.len() > 100 {
                 return Err("invalid search batch".into());
             }

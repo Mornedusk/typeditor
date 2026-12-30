@@ -25,9 +25,9 @@ const ROLES: [(SyntaxRole, Rgb, Rgb); 19] = [
 const MODES: [Theme; 2] = [Theme::new(ThemeMode::Dark), Theme::new(ThemeMode::Light)];
 #[test]
 fn frame_palette() {
-    for (th, frame, island, pop) in [
-        (MODES[0], 0x26282C, 0x191A1C, 0x26282C),
-        (MODES[1], 0xE9EAEE, 0xFFFFFF, 0xFFFFFF),
+    for (th, frame, canvas, island, pop) in [
+        (MODES[0], 0x26282C, 0x131417, 0x191A1C, 0x26282C),
+        (MODES[1], 0xEBECF0, 0xE6E8EC, 0xFFFFFF, 0xFFFFFF),
     ] {
         let ui = th.ui();
         assert_eq!(
@@ -38,7 +38,7 @@ fn frame_palette() {
                 ui.bg_editor,
                 th.popup_bg()
             ),
-            (frame, frame, island, island, pop)
+            (frame, canvas, island, island, pop)
         );
     }
 }
@@ -85,6 +85,21 @@ fn shared_surfaces_preserve_selection_contrast_and_file_semantics() {
         assert_eq!(t.ui().accent_fg, surfaces.file_icon_typst);
         assert_contrast(t.selected_fg(), t.selected_bg(), 4.5);
         assert_contrast(t.link(), t.selected_bg(), 3.);
+    }
+}
+
+#[test]
+fn input_placeholders_and_selected_success_labels_have_text_contrast() {
+    let dark = Theme::new(ThemeMode::Dark);
+    assert_eq!(dark.input_muted(), 0xA9B0BB);
+    assert_eq!(dark.success_on_selection(), 0x92E1AD);
+    assert_contrast(dark.input_muted(), 0x2F3134, 4.5);
+    for theme in [dark, Theme::new(ThemeMode::Light)] {
+        assert_contrast(
+            theme.success_on_selection(),
+            theme.ui().accent_selected,
+            4.5,
+        );
     }
 }
 

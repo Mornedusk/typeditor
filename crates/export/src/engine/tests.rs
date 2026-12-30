@@ -469,17 +469,30 @@ fn encoders_report_real_write_failure_with_destination_path() {
         ExportFormat::default(),
     ] {
         let request = job(dir.path(), format);
-        let mut worker = Worker::new(&request);
-        let err = worker
-            .encode(&request, &(1..=3), 1, &mut read_only, &path)
-            .unwrap_err();
-        assert!(matches!(err, ExportError::Output { path: p, .. } if p == path));
-        assert_eq!(worker.event.completed_files, 0);
-        if matches!(format, ExportFormat::Pdf { .. }) {
-            let progress = worker.stale.try_recv().unwrap();
-            assert_eq!(progress.stage, ExportStage::Writing);
-            assert_eq!(progress.total_files, None);
+        let worker = Worker::new(&request);
+        let document = &request.snapshot.doc;
+        let err = match format {
+            ExportFormat::Pdf { pdf_standard } => {
+                let data = encode::pdf(document, &(1..=3), pdf_standard).unwrap();
+                encode::write_data(&data, &mut read_only, &path, &worker.cancelled)
+            }
+            ExportFormat::Png { dpi } => encode::Image::Png(dpi).write(
+                &document.pages()[0],
+                1,
+                &mut read_only,
+                &path,
+                &worker.cancelled,
+            ),
+            ExportFormat::Svg => encode::Image::Svg.write(
+                &document.pages()[0],
+                1,
+                &mut read_only,
+                &path,
+                &worker.cancelled,
+            ),
         }
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Output { path: p, .. } if p == path));
     }
     assert_eq!(fs::read(path).unwrap(), b"original");
 }
@@ -648,4 +661,97 @@ fn filesystem_errors_have_path_and_clean_up_temporary_files() {
     assert!(output::publish(temp, &request.output_path, false, &AtomicBool::new(false)).is_err());
     assert!(failed(request).contains("blocked.pdf"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn parallel_image_ranges_publish_in_physical_order_with_exact_totals() {
+    let _guard = ENGINE.lock();
+    for (format, ext) in [
+        (ExportFormat::Png { dpi: 144 }, "png"),
+        (ExportFormat::Svg, "svg"),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut request = job(dir.path(), format);
+        request.snapshot = snapshot((1..=16).map(|n| page(f64::from(n), 10., [0; 4])).collect());
+        request.range = PageRangeSpec::Range { start: 2, end: 15 };
+        let handle = ExportEngine::new().submit(&request).unwrap();
+        let outcome = handle.result.recv_timeout(TIMEOUT).unwrap();
+        let ExportOutcome::Completed { files } = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(files.len(), 14);
+        for (number, path) in (2..=15).zip(&files) {
+            assert_eq!(path, &dir.path().join(format!("book-{number}.{ext}")));
+            let bytes = fs::read(path).unwrap();
+            if ext == "png" {
+                assert_eq!(
+                    png::Decoder::new(Cursor::new(bytes))
+                        .read_info()
+                        .unwrap()
+                        .info()
+                        .width,
+                    number * 2
+                );
+            } else {
+                assert!(String::from_utf8(bytes).unwrap().contains("<svg"));
+            }
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 14);
+        let progress = handle.progress.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(progress.stage, ExportStage::Finalizing);
+        assert_eq!(
+            (progress.completed_files, progress.total_files),
+            (14, Some(14))
+        );
+    }
+}
+
+#[test]
+fn second_encoder_can_finish_first_and_cancel_before_ordered_publication() {
+    for (format, image) in [
+        (ExportFormat::Png { dpi: 144 }, encode::Image::Png(144)),
+        (ExportFormat::Svg, encode::Image::Svg),
+    ] {
+        let dir = tempdir().unwrap();
+        let request = job(dir.path(), format);
+        let mut worker = Worker::new(&request);
+        let progress = worker.stale.clone();
+        let cancelled = worker.cancelled.clone();
+        let files = output::inspect(&request, 1..=3, &cancelled).unwrap().files;
+        let (prepared, second) = bounded(1);
+        let result = worker.write_images(&files, &HashSet::new(), |i| {
+            let path = &files[i];
+            let mut temp = output::create(path)?;
+            image.write(
+                &request.snapshot.doc.pages()[i],
+                i as u32 + 1,
+                &mut temp,
+                path,
+                &cancelled,
+            )?;
+            match i {
+                0 => second.recv_timeout(TIMEOUT).unwrap(),
+                1 => {
+                    // The first encoder is blocked until another real image is
+                    // ready. Hold this second temporary until page 1 commits.
+                    assert!(files.iter().all(|p| !p.exists()));
+                    prepared.send(()).unwrap();
+                    loop {
+                        let event = progress.recv_timeout(TIMEOUT).unwrap();
+                        if event.completed_files == 1 {
+                            assert_eq!(event.total_files, Some(3));
+                            break;
+                        }
+                    }
+                    cancelled.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+            Ok(temp)
+        });
+        assert!(matches!(result, Err(ExportError::Cancelled)));
+        assert_eq!(worker.event.completed_files, 1);
+        assert!(files[0].exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

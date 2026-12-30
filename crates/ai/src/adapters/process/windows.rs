@@ -1,5 +1,5 @@
 //! Start suspended so the launcher cannot create children before assignment.
-use super::{Failure, Instant, Process, remaining};
+use super::{Instant, Process, remaining};
 use std::{
     io::{self, Read},
     os::windows::{
@@ -10,7 +10,7 @@ use std::{
     ptr::{null, null_mut},
 };
 
-pub(super) use std::os::windows::io::AsRawHandle as Pipe;
+pub(in crate::adapters) use std::os::windows::io::AsRawHandle as Pipe;
 pub(super) type Group = OwnedHandle;
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -92,7 +92,7 @@ fn job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-pub(super) fn spawn(command: &mut Command, deadline: Instant) -> Result<Process, Failure> {
+pub(super) fn spawn(command: &mut Command, deadline: Instant) -> io::Result<Process> {
     let job = job()?;
     let handle = job.as_raw_handle();
     remaining(deadline)?;
@@ -105,18 +105,21 @@ pub(super) fn spawn(command: &mut Command, deadline: Instant) -> Result<Process,
     // SAFETY: process owns both live handles. On failure its destructor
     // kills and reaps the still-suspended launcher.
     if unsafe { AssignProcessToJobObject(handle, process.child.as_raw_handle()) } == 0 {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
     // Process creation may itself have exhausted the budget.
     remaining(deadline)?;
     // SAFETY: the primary thread belongs to the suspended child above.
     if unsafe { ResumeThread(process.child.main_thread_handle().as_raw_handle()) } == u32::MAX {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
     Ok(process)
 }
 
-pub(super) fn read_ready(pipe: &mut (impl Pipe + Read), buf: &mut [u8]) -> io::Result<usize> {
+pub(in crate::adapters) fn read_ready(
+    pipe: &mut (impl Pipe + Read),
+    buf: &mut [u8],
+) -> io::Result<usize> {
     let mut available = 0;
     // SAFETY: the pipe is live, the count is writable, and no payload is
     // requested. This probe owns the only reader, so no bytes can be stolen.

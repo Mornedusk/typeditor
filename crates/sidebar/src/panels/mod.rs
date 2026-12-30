@@ -19,7 +19,7 @@ use outline::Chapters;
 pub use outline::source_outline;
 pub use packages::{ImportEdit, PackageCatalog, PackagePaths, PackageRow, plan_import};
 use std::path::{Path, PathBuf};
-pub use view::{Sidebar, SidebarEvent, reveal};
+pub use view::{Sidebar, SidebarEvent, reveal, search_field};
 
 pub const TABS: [SidebarTab; 4] = [
     SidebarTab::Files,
@@ -116,7 +116,7 @@ impl Default for SidebarModel {
                 width: 240.,
             },
             wide_visibility: None,
-            available: Self::MAX_WIDTH,
+            available: f32::INFINITY,
             lists,
             root: None,
             main: None,
@@ -133,10 +133,19 @@ impl Default for SidebarModel {
 
 impl SidebarModel {
     pub const MIN_WIDTH: f32 = 184.;
-    pub const MAX_WIDTH: f32 = 400.;
+    fn available_width(&self) -> f32 {
+        self.available.max(Self::MIN_WIDTH)
+    }
 
     pub fn active(&self) -> SidebarTab {
         self.active
+    }
+    /// Preferred size and visibility survive transient window constraints.
+    pub fn preferred_placement(&self) -> Placement {
+        Placement {
+            visible: self.wide_visibility.unwrap_or(self.placement.visible),
+            ..self.placement
+        }
     }
     pub fn placement(&self) -> Placement {
         let mut p = self.placement;
@@ -164,7 +173,7 @@ impl SidebarModel {
     }
     pub fn resize(&mut self, width: f32) {
         if width.is_finite() {
-            self.placement.width = width.clamp(Self::MIN_WIDTH, Self::MAX_WIDTH);
+            self.placement.width = width.clamp(Self::MIN_WIDTH, self.available_width());
         }
     }
     pub fn set_pinned(&mut self, pinned: bool) {

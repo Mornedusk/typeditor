@@ -15,6 +15,8 @@ pub(super) enum Command {
     Title(title::MenuCommand),
     Tab(TabId, K),
     Harness(settings::HarnessChoice),
+    Attach(FileId, PathBuf),
+    PinSelection(motion::SelectionKey),
 }
 
 pub(super) struct MenuRow {
@@ -255,6 +257,12 @@ impl Workbench {
             Some(Command::Editor(id, key)) => self.editor_action(id, key, w, cx),
             Some(Command::Title(op)) => self.menu_command(&op, w, cx),
             Some(Command::Harness(choice)) => self.select_harness(choice, w, cx),
+            Some(Command::Attach(id, path)) => self.attach_file(id, path, w, cx),
+            Some(Command::PinSelection(key)) => {
+                if self.selection_key(cx) == Some(key) {
+                    self.add_to_chat(w, cx)
+                }
+            }
             Some(Command::Tab(id, key)) => self.tab_action(id, key, w, cx),
             None => {}
         }
@@ -327,6 +335,28 @@ impl Workbench {
             _ => {}
         });
     }
+    fn creation_rows(&self, dir: &Path, divider: bool) -> [MenuRow; 2] {
+        [
+            (K::NewFile, "new-file", false),
+            (K::NewFolder, "new-folder", true),
+        ]
+        .map(|(key, icon, folder)| {
+            MenuRow::new(
+                self.t(key),
+                Some(icon),
+                Command::Create(dir.to_owned(), folder),
+            )
+            .divider(divider && !folder)
+        })
+    }
+
+    pub(super) fn create_menu(&mut self, position: Point<Pixels>, w: &mut Window, cx: &mut Cx) {
+        if let Some(tree) = self.explorer() {
+            let rows = self.creation_rows(&tree.root, false);
+            self.open_menu(ContextMenu::new(position, rows), w, cx);
+        }
+    }
+
     pub(super) fn file_menu(
         &mut self,
         position: Point<Pixels>,
@@ -352,18 +382,8 @@ impl Workbench {
         if kind == FileKind::Typst {
             items.push(file(K::SetMainEntry, "pin", FileCommand::SetMain));
         }
+        items.extend(self.creation_rows(dir, true));
         items.extend([
-            row(
-                K::NewFile,
-                "new-file",
-                Command::Create(dir.to_owned(), false),
-            )
-            .divider(true),
-            row(
-                K::NewFolder,
-                "new-folder",
-                Command::Create(dir.to_owned(), true),
-            ),
             row(K::CopyPath, "copy", Command::CopyPath(path.to_owned())).divider(true),
             file(K::CopyRelativePath, "copy", FileCommand::Copy),
             file(K::RevealInFileManager, "external", FileCommand::Reveal),

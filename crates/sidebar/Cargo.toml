@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
-panels = []
+panels = ["typeditor-theme/gpui"]
 
 [dependencies]
 typeditor-core.workspace = true

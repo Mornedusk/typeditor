@@ -1,8 +1,9 @@
-use super::{probe, profile_for};
+use super::{probe, profile_for, runner};
 use crate::{
-    DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile, ProbeReport,
-    ProtocolKind, ThinkingEffort,
+    ChatTurnRequest, DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile,
+    ProbeReport, ProtocolKind, RunningTurn, ThinkingEffort,
 };
+use std::process::Command;
 
 #[derive(Debug, Default)]
 pub struct AgyHarness;
@@ -21,12 +22,13 @@ impl HarnessAdapter for AgyHarness {
     }
 
     fn protocol(&self) -> ProtocolKind {
-        ProtocolKind::Acp
+        ProtocolKind::StreamJson
     }
 
     fn capabilities(&self) -> HarnessCapabilities {
         HarnessCapabilities {
-            supports_acp: true,
+            supported_protocols: vec![self.protocol()],
+            supports_acp: false,
             supports_thinking_effort: true,
             supported_efforts: vec![
                 ThinkingEffort::Low,
@@ -34,7 +36,8 @@ impl HarnessAdapter for AgyHarness {
                 ThinkingEffort::High,
                 ThinkingEffort::XHigh,
             ],
-            supports_fast_mode: true,
+            supports_model_selection: true,
+            supports_fast_mode: false,
             default_models: vec![
                 "gemini-4-neon".into(),
                 "gemini-3.5-pro".into(),
@@ -72,4 +75,36 @@ impl HarnessAdapter for AgyHarness {
     fn probe(&self, profile: &HarnessProfile) -> ProbeReport {
         probe::check(self, profile, probe::Check::Version)
     }
+
+    fn start_turn(
+        &self,
+        profile: &HarnessProfile,
+        request: ChatTurnRequest,
+    ) -> Result<RunningTurn, String> {
+        runner::start(
+            self,
+            profile,
+            request,
+            runner::OutputCodec::AgyStreamJson,
+            configure,
+        )
+    }
+}
+
+pub(super) fn configure(cmd: &mut Command, profile: &HarnessProfile, request: &ChatTurnRequest) {
+    cmd.args([
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--mode",
+        "plan",
+        "--effort",
+        runner::effort(request.effort),
+    ]);
+    runner::model(cmd, profile, request);
+    if let Some(session) = &request.session_id {
+        cmd.arg("--conversation").arg(session);
+    }
+    cmd.args(&profile.extra_args);
 }

@@ -220,6 +220,14 @@ impl Element for IslandFrame {
         // from batching these paths below an opaque child image.
         if radius > px(0.) {
             window.paint_layer(|window| {
+                window.paint_quad(quad(
+                    bounds,
+                    radius,
+                    transparent_black(),
+                    px(1.),
+                    rgb(ui.border_subtle),
+                    BorderStyle::default(),
+                ));
                 for path in spandrels(bounds, radius) {
                     window.paint_path(path, rgb(ui.bg_window));
                 }

@@ -41,6 +41,12 @@ impl Theme {
             ThemeMode::Light => light,
         }
     }
+    pub fn input_muted(self) -> Rgb {
+        self.pair(0xA9B0BB, self.ui().text_secondary)
+    }
+    pub fn success_on_selection(self) -> Rgb {
+        self.pair(0x92E1AD, 0x22633B)
+    }
     pub const fn popup_bg(self) -> Rgb {
         self.0.surfaces().popup_bg
     }

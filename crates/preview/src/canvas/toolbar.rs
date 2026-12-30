@@ -92,8 +92,7 @@ pub(super) struct Toolbar {
     editing: Option<Editing>,
 }
 
-/// Share the physical page label across toolbar and pill. Formatting and
-/// binary page lookup should not run once per button on animation frames.
+/// Cache the physical page labels for the toolbar and scrubber.
 #[derive(Default)]
 pub(super) struct Captions {
     current: u32,
@@ -102,7 +101,6 @@ pub(super) struct Captions {
     pages: SharedString,
     page: SharedString,
     total_label: SharedString,
-    pill: SharedString,
     zoom: SharedString,
 }
 
@@ -123,11 +121,13 @@ impl Captions {
         // gaps and two minimum insets. Only optional controls use spare space.
         let base = f64::from(ZOOM_WIDTH) + 4. * 24. + 16. + 2. * f64::from(self.page_width());
         let spare = width - base;
-        let nav = 4. * 26.;
-        let thumbs = nav + 26.;
-        let fits = thumbs + 2. * 26.;
+        // Reserve the strip toggle before the navigation shortcuts. Page
+        // and zoom are still directly editable when those shortcuts fold.
+        let thumbs = 26.;
+        let nav = thumbs + 4. * 26.;
+        let fits = nav + 2. * 26.;
         // Only spend leftover pixels on the wider desktop insets and divider.
-        let used = [fits, thumbs, nav]
+        let used = [fits, nav, thumbs]
             .into_iter()
             .find(|&budget| spare >= budget)
             .unwrap_or(0.);
@@ -148,7 +148,6 @@ impl Captions {
             self.pages = tr.fmt_pages(current, total).into();
             self.page = current.to_string().into();
             self.total_label = format!("/ {total}").into();
-            self.pill = format!("p. {}", self.pages).into();
         }
         let percent = (zoom * 100.).round() as u32;
         if self.zoom.is_empty() || self.percent != percent {
@@ -282,14 +281,13 @@ impl PreviewCanvas {
     }
 
     fn button(&self, key: K, caption: Option<SharedString>, cx: &Context<Self>) -> AnyElement {
-        self.control(key, caption, None, false, cx)
+        self.control(key, caption, None, cx)
     }
     fn control(
         &self,
         key: K,
         caption: Option<SharedString>,
         icon: Option<&'static str>,
-        field: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let ui = self.ui;
@@ -324,14 +322,7 @@ impl PreviewCanvas {
             _ => None,
         };
         div()
-            .id((
-                if field {
-                    "preview-field"
-                } else {
-                    "preview-control"
-                },
-                key as usize,
-            ))
+            .id(("preview-control", key as usize))
             .when(key == K::RetryCompile, |d| {
                 d.debug_selector(|| "preview-retry".into())
                     .flex_none()
@@ -364,8 +355,7 @@ impl PreviewCanvas {
                     .w_full()
                     .justify_end()
             })
-            .when(key == K::JumpToPage, |d| d.flex_none())
-            .when(key == K::JumpToPage && field, |d| d.w_full())
+            .when(key == K::JumpToPage, |d| d.flex_none().w_full())
             .flex()
             .items_center()
             .when(key != K::Zoom, |d| d.justify_center())
@@ -417,7 +407,7 @@ impl PreviewCanvas {
                 Field::Page => self.captions.page.clone(),
                 Field::Zoom => self.captions.zoom.clone(),
             };
-            self.control(field.key(), Some(caption), None, true, cx)
+            self.control(field.key(), Some(caption), None, cx)
         };
         div()
             .flex_none()
@@ -518,7 +508,7 @@ impl PreviewCanvas {
                 menu.child(
                     div()
                         .id("preview-zoom-list")
-                        .max_h((self.bounds.size.height - px(16.)).max(px(50.)))
+                        .max_h((self.area.paper.size.height - px(16.)).max(px(50.)))
                         .overflow_y_scroll()
                         .children(rows),
                 )
@@ -526,14 +516,9 @@ impl PreviewCanvas {
     }
 
     pub(super) fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let width = f64::from(self.bounds.size.width)
-            + if self.strip.open {
-                thumbnails::WIDTH
-            } else {
-                0.
-            };
+        let width = f64::from(self.area.body.size.width);
         let plan = self.captions.plan(width);
-        let icon = |key, path| self.control(key, None, Some(path), false, cx);
+        let icon = |key, path| self.control(key, None, Some(path), cx);
         let separator = |margin| {
             div()
                 .w(px(1.))
@@ -547,6 +532,7 @@ impl PreviewCanvas {
             .w_full()
             .flex_none()
             .h(px(HEIGHT))
+            .bg(rgb(self.ui.bg_editor))
             .debug_selector(|| "preview-toolbar".into())
             .px(px(plan.inset))
             .gap(px(2.))
@@ -583,17 +569,12 @@ impl PreviewCanvas {
             .child(icon(K::Export, "icons/export.svg"))
     }
 
-    pub(super) fn overlays(&self, now: u64, cx: &Context<Self>) -> SmallVec<[AnyElement; 6]> {
+    pub(super) fn overlays(&self, now: u64, cx: &Context<Self>) -> SmallVec<[AnyElement; 5]> {
         let mut items = SmallVec::new();
         let ui = self.ui;
         let total = self.captions.total;
         let current = self.captions.current;
-        let width = f64::from(self.bounds.size.width)
-            + if self.strip.open {
-                thumbnails::WIDTH
-            } else {
-                0.
-            };
+        let width = f64::from(self.area.body.size.width);
         let text = |key| SharedString::new(self.tr.text(key));
         let panel = || {
             div()
@@ -627,35 +608,8 @@ impl PreviewCanvas {
                     .right(px(18.))
                     .max_w(px((width - 30.).max(0.) as f32))
                     .truncate()
-                    .top(px(
-                        (f64::from(HEIGHT) + thumb.top + thumb.height / 2. - 14.) as f32,
-                    ))
+                    .top(px(HEIGHT + thumb.top + thumb.height / 2. - 14.))
                     .child(hint(current))
-                    .into_any_element(),
-            );
-        }
-        if total > 0 {
-            items.push(
-                div()
-                    .absolute()
-                    .bottom(px(16.))
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("preview-page-pill")
-                            .occlude()
-                            .rounded(px(POPOVER_RADIUS))
-                            .bg(rgb(self.surfaces.popup_bg))
-                            .shadow_md()
-                            .p(px(2.))
-                            .child(self.button(
-                                K::JumpToPage,
-                                Some(self.captions.pill.clone()),
-                                cx,
-                            )),
-                    )
                     .into_any_element(),
             );
         }
@@ -783,7 +737,7 @@ impl PreviewCanvas {
         if let Some(key) = notice {
             items.push(
                 panel()
-                    .bottom(px(if total > 0 { 52. } else { 12. }))
+                    .bottom(px(12.))
                     .left(px(12.))
                     .max_w(px((width - 24.).max(0.) as f32))
                     .truncate()
@@ -851,12 +805,15 @@ mod tests {
     fn toolbar_reserves_digit_width_before_admitting_buttons() {
         let mut captions = Captions::default();
         let tr = I18nBundle::default();
-        for (total, nav, thumbs, fits) in [
-            (9, 316., 342., 394.),
-            (22, 332., 358., 410.),
-            (3000, 364., 390., 442.),
+        for (total, thumbs, nav, fits) in [
+            (9, 238., 342., 394.),
+            (22, 254., 358., 410.),
+            (3000, 286., 390., 442.),
         ] {
             captions.update(1, total, 1., &tr);
+            for width in [320., 352., 400.] {
+                assert!(captions.plan(width).thumbnails);
+            }
             assert!(!captions.plan(nav - 0.5).navigation);
             assert!(captions.plan(nav).navigation);
             assert!(!captions.plan(thumbs - 0.5).thumbnails);
@@ -866,13 +823,14 @@ mod tests {
         }
     }
     #[test]
-    fn both_page_captions_follow_the_physical_page_even_at_fixed_zoom() {
+    fn toolbar_and_scrubber_follow_the_physical_page_even_at_fixed_zoom() {
         let mut captions = Captions::default();
         let tr = I18nBundle::default();
         captions.update(1, 3000, 1., &tr);
         captions.update(1428, 3000, 1., &tr);
         assert_eq!(captions.pages.as_ref(), "1428 / 3000");
-        assert_eq!(captions.pill.as_ref(), "p. 1428 / 3000");
+        assert_eq!(captions.page.as_ref(), "1428");
+        assert_eq!(captions.total_label.as_ref(), "/ 3000");
         assert_eq!(captions.zoom.as_ref(), "100%");
     }
 }

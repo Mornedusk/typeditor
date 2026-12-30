@@ -50,7 +50,7 @@ enum Category {
     Shortcuts,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum EditField {
     #[default]
     None,
@@ -60,7 +60,7 @@ enum EditField {
     AgentName,
     AgentWorkDir,
     AgentModel,
-    AgentArgs,
+    AgentArg(usize),
     Delay,
 }
 
@@ -109,6 +109,10 @@ pub(super) struct SettingsDialogState {
     category: Category,
     editing: EditField,
     invalid: bool,
+    arg_profile: String,
+    arg_keys: Vec<SharedString>,
+    next_arg: u64,
+    focus_arg: Option<usize>,
     pub(super) system_fonts: Arc<[String]>,
 }
 
@@ -196,7 +200,7 @@ impl Default for AppSettings {
             english: false,
             json: None,
             pinned: true,
-            assistant_width: 340.,
+            assistant_width: pane_grid::DEFAULT_ASSISTANT,
             agent: AgentSettings::default(),
             primary_font: MONO.into(),
             fallback_fonts,
@@ -226,8 +230,8 @@ impl Default for AppSettings {
             dark_paper: false,
             default_zoom: Zoom::FitWidth,
             reduce: false,
-            budget: 256,
-            render_workers: 2,
+            budget: 512,
+            render_workers: typeditor_preview::layout::RenderEngine::default_worker_count(),
             hud_details: true,
             recent: vec![],
             workspace_mains: Default::default(),
@@ -273,13 +277,22 @@ impl AppSettings {
         self.dialog.category = Category::Shortcuts;
     }
     fn normalize(&mut self) {
-        self.assistant_width = self.assistant_width.clamp(260., 620.);
-        if ![16, 32, 64, 128].contains(&self.agent.context_kib) {
-            self.agent.context_kib = 32
-        }
+        self.assistant_width = self.assistant_width.max(pane_grid::MIN_ASSISTANT);
         self.agent.normalize();
-        if ![192, 256, 384].contains(&self.budget) {
-            self.budget = 256
+        let d = &mut self.dialog;
+        let count = self.agent.current().map_or(0, |p| p.extra_args.len());
+        if d.arg_profile != self.agent.active || d.arg_keys.len() != count {
+            d.arg_profile.clone_from(&self.agent.active);
+            d.focus_arg = None;
+            d.arg_keys = (0..count)
+                .map(|i| format!("arg-{}-initial-{i}", self.agent.active).into())
+                .collect();
+        }
+        self.budget = self
+            .budget
+            .min(typeditor_preview::layout::MAX_CACHE_MIB as usize);
+        if !CACHE_OPTIONS.contains(&self.budget) {
+            self.budget = 512;
         }
         if ![144, 300, 600].contains(&self.png_dpi) {
             self.png_dpi = 144
@@ -458,3 +471,10 @@ impl ThemeProvider for EditorTheme {
         &self.1
     }
 }
+
+const CACHE_OPTIONS: [usize; 4] = [
+    256,
+    512,
+    768,
+    typeditor_preview::layout::MAX_CACHE_MIB as usize,
+];

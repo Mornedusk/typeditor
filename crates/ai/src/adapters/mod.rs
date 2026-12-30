@@ -6,13 +6,17 @@ pub mod codex;
 pub mod custom;
 pub mod dsh;
 pub mod probe;
+mod process;
+mod runner;
 
 pub use agy::AgyHarness;
 pub use codex::CodexHarness;
 pub use custom::CustomHarness;
 pub use dsh::DshHarness;
 
-use crate::{DetectedInstallation, HarnessAdapter, HarnessProfile, ProbeReport, ThinkingEffort};
+use crate::{
+    ChatTurnRequest, HarnessAdapter, HarnessProfile, ProbeReport, RunningTurn, ThinkingEffort,
+};
 use std::{collections::HashSet, sync::Arc};
 
 fn profile_for(adapter: &dyn HarnessAdapter, builtin: bool) -> HarnessProfile {
@@ -79,15 +83,6 @@ impl HarnessRegistry {
             .collect()
     }
 
-    /// Discover default installations only. This never consults saved paths
-    /// or starts a program, including when a user disables a profile.
-    pub fn detect_all(&self) -> Vec<(String, Option<DetectedInstallation>)> {
-        self.adapters
-            .iter()
-            .map(|a| (a.id().into(), a.detect()))
-            .collect()
-    }
-
     pub fn probe_profile(&self, profile: &HarnessProfile) -> ProbeReport {
         // Enforce the policy before dispatch, including for external adapters.
         if !profile.enabled {
@@ -97,6 +92,19 @@ impl HarnessRegistry {
             Some(adapter) => adapter.probe(profile),
             None => probe::unavailable("未注册此助手，请检查配置。"),
         }
+    }
+
+    pub fn start_turn(
+        &self,
+        profile: &HarnessProfile,
+        request: ChatTurnRequest,
+    ) -> Result<RunningTurn, String> {
+        if !profile.enabled {
+            return Err("助手已禁用，未启动程序。".into());
+        }
+        self.get(&profile.adapter_id)
+            .ok_or("未注册此助手，请检查配置。")?
+            .start_turn(profile, request)
     }
 
     pub fn new_custom_profile(&self, id: String, display_name: String) -> HarnessProfile {

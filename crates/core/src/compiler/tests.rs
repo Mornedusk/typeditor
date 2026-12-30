@@ -513,8 +513,12 @@ $ x = 1 $ <formula>
         Equation, Label,
     ];
     let kinds = |rows: &[OutlineEntry]| rows.iter().map(|e| e.kind).collect::<Vec<_>>();
-    let syntax = syntax_outline(&Source::new(file(MAIN), main.into()));
-    assert_eq!(kinds(&syntax), expected, "{syntax:?}");
+    let syntax = crate::outline::extract_source_outline(&Source::new(file(MAIN), main.into()));
+    assert_eq!(
+        syntax.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        expected,
+        "{syntax:?}"
+    );
 
     let (_, c, rx) = Provider::setup(main, "");
     let p = publish(&c, &rx, build(1));
@@ -522,6 +526,12 @@ $ x = 1 $ <formula>
     let ix = c.search_index(build(1)).unwrap();
     assert_eq!(kinds(&ix.outline), expected, "{:?}", ix.outline);
     assert!(ix.outline.iter().all(|e| e.page == Some(1)));
+    assert!(
+        syntax
+            .iter()
+            .zip(ix.outline.iter())
+            .all(|(a, b)| a.id == b.id)
+    );
     let titles = ix
         .outline
         .iter()
@@ -529,8 +539,8 @@ $ x = 1 $ <formula>
         .map(|e| e.title.as_str())
         .collect::<Vec<_>>();
     assert_eq!(titles, ["Photo", "Data", "Manual", "standalone", "Diagram"]);
-    assert_eq!(ix.search("#Data", 0).len(), 1);
-    assert_eq!(ix.search("@standalone", 0).len(), 1);
+    assert_eq!(ix.search_cursor("#Data", true, 0, 100).0.len(), 1);
+    assert_eq!(ix.search_cursor("@standalone", true, 0, 100).0.len(), 1);
 }
 
 #[test]
@@ -570,9 +580,9 @@ $ x = 1 $ <eq>
     assert_eq!(&*s.pages.heights, &[300., 400.]);
     assert_ne!(s.pages.structural_hashes[0], s.pages.structural_hashes[1]);
     let ix = c.search_index(build(1)).unwrap();
-    assert_eq!(ix.search("#Dyn", 0).len(), 2);
-    assert_eq!(ix.search("@demo", 0).len(), 1);
-    assert_eq!(ix.search("/main", 0).len(), 1);
+    assert_eq!(ix.search_cursor("#Dyn", true, 0, 100).0.len(), 2);
+    assert_eq!(ix.search_cursor("@demo", true, 0, 100).0.len(), 1);
+    assert_eq!(ix.search_cursor("/main", true, 0, 100).0.len(), 1);
     for kind in [
         OutlineKind::Heading,
         OutlineKind::Figure,

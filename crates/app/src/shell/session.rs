@@ -276,6 +276,14 @@ impl Workbench {
             }
         });
         let subs = vec![
+            cx.observe(&view, |s, view, cx| {
+                if s.editor().as_ref() == Some(&view) {
+                    let sel = view.read(cx).selection();
+                    if sel.anchor_utf8 != sel.head_utf8 || s.motion.selection_anchor.is_some() {
+                        cx.notify();
+                    }
+                }
+            }),
             cx.subscribe_in(&view, w, |s, view, event: &EditorEvent, w, cx| {
                 if !s.session.tabs.iter().any(|t| t.view == *view) {
                     return;

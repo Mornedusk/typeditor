@@ -22,7 +22,13 @@
 mod chrome;
 mod english;
 mod gpui;
+#[cfg(feature = "gpui")]
+pub use gpui::input_frame;
 mod locale;
+#[cfg(feature = "gpui")]
+pub mod scrollbar;
+#[cfg(feature = "gpui")]
+pub use scrollbar::{ScrollbarThumb, paint_vertical_scrollbar};
 #[cfg(test)]
 mod tests;
 pub use chrome::*;
@@ -69,7 +75,6 @@ pub const METRICS: LayoutMetrics = LayoutMetrics {
     activity_rail_width: 40.0,
     sidebar_width: 240.,
     sidebar_min_width: 184.,
-    sidebar_max_width: 400.,
     tree_row_height: 24.0,
     tree_indent: 18.0,
     tab_height: 40.0,
@@ -84,8 +89,6 @@ pub const METRICS: LayoutMetrics = LayoutMetrics {
     drawer_min_height: 120.,
     drawer_max_fraction: 0.45,
     status_bar_height: 32.0,
-    collapse_sidebar_below: 948.,
-    single_pane_below: 764.,
     spread_min_width: 864.,
     editor_font_size: 13.0,
     editor_line_height: 22.,
@@ -100,7 +103,7 @@ pub const DARK_UI: UiColorTokens = UiColorTokens {
     bg_window: 0x26282C,
     bg_sidebar: 0x191A1C,
     bg_editor: 0x191A1C,
-    bg_canvas: 0x26282C,
+    bg_canvas: 0x131417,
     bg_paper: 0xFFFFFF,
     bg_elevated: 0x212326,
     border_subtle: 0x26282C,
@@ -118,10 +121,10 @@ pub const DARK_UI: UiColorTokens = UiColorTokens {
 };
 
 pub const LIGHT_UI: UiColorTokens = UiColorTokens {
-    bg_window: 0xE9EAEE,
+    bg_window: 0xEBECF0,
     bg_sidebar: 0xFFFFFF,
     bg_editor: 0xFFFFFF,
-    bg_canvas: 0xE9EAEE,
+    bg_canvas: 0xE6E8EC,
     bg_paper: 0xFFFFFF,
     bg_elevated: 0xF7F8F9,
     border_subtle: 0xE9EAEE,

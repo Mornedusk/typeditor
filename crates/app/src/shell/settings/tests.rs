@@ -94,6 +94,7 @@ fn serialized_preferences_preserve_font_order_and_skip_transient_state() {
             editing: EditField::Delay,
             invalid: true,
             system_fonts: vec!["Example Mono".into()].into(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -131,10 +132,10 @@ fn preference_file_is_replaced_without_leaving_temporary_files() {
     let path = dir.join("settings.json");
     let mut settings = AppSettings::default();
     settings.write(&path, 1).unwrap();
-    settings.budget = 384;
+    settings.budget = 768;
     settings.write(&path, 2).unwrap();
     let loaded: AppSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(loaded.budget, 384);
+    assert_eq!(loaded.budget, 768);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
@@ -147,28 +148,27 @@ fn assistant_preferences_round_trip_without_transient_ui() {
     cfg.assistant_width = 730.;
     cfg.agent.active = "custom".into();
     cfg.agent.current_mut().unwrap().effort = typeditor_ai::ThinkingEffort::XHigh;
-    cfg.agent.context_kib = 128;
     cfg.agent.current_mut().unwrap().fast_mode = true;
     cfg.agent.implicit_selection = false;
     cfg.dialog.editing = EditField::AgentCommand;
     assert!(cfg.accept("C:/Program Files/tools/agent.exe"));
     cfg.dialog.system_fonts = vec!["test".into()].into();
     let json = serde_json::to_value(&cfg).unwrap();
-    assert_eq!(json["assistant_width"], 620.);
+    assert_eq!(json["assistant_width"], 730.);
     assert!(json.get("system_fonts").is_none());
     let mut restored: AppSettings = serde_json::from_value(json).unwrap();
     assert!(restored.agent.active == "custom");
-    assert!(restored.agent.current().unwrap().effort == typeditor_ai::ThinkingEffort::XHigh);
-    assert!(restored.agent.current().unwrap().fast_mode && !restored.agent.implicit_selection);
-    assert_eq!(restored.agent.context_kib, 128);
+    assert_eq!(
+        restored.agent.current().unwrap().effort,
+        typeditor_ai::ThinkingEffort::High
+    );
+    assert!(!restored.agent.current().unwrap().fast_mode && !restored.agent.implicit_selection);
     assert_eq!(
         restored.agent.field_value(EditField::AgentCommand),
         "C:/Program Files/tools/agent.exe"
     );
-    restored.agent.context_kib = 1024;
     restored.assistant_width = 42.;
     restored.normalize();
-    assert_eq!(restored.agent.context_kib, 32);
     assert_eq!(restored.assistant_width, 260.);
 }
 
@@ -191,12 +191,16 @@ fn invalid_preferences_are_bounded_and_fallback_duplicates_are_removed() {
     );
     assert_eq!(
         (cfg.budget, cfg.png_dpi, cfg.debounce_ms),
-        (256, 144, Some(400))
+        (512, 144, Some(400))
     );
     assert!(
         typeditor_preview::layout::RenderEngine::worker_count_range().contains(&cfg.render_workers)
     );
     assert!(cfg.font_paths.is_empty());
+    cfg.budget = usize::MAX;
+    cfg.normalize();
+    assert_eq!(cfg.budget, 1024);
+    assert_eq!(super::CACHE_OPTIONS, [256, 512, 768, 1024]);
 }
 
 #[test]
@@ -321,56 +325,136 @@ fn settings_catalog_is_complete_and_overrides_are_atomic() {
     assert_eq!(cfg.label(Label::PrimaryFont), "Primary Code Font");
 }
 
+#[test]
+fn argument_rows_preserve_spaces_and_reject_stale_indices() {
+    let mut settings = AppSettings::default();
+    let index = settings.agent.current().unwrap().extra_args.len();
+    assert!(
+        settings
+            .agent
+            .edit_field(EditField::AgentArg(index), " two words ")
+    );
+    assert_eq!(
+        settings.agent.field_value(EditField::AgentArg(index)),
+        " two words "
+    );
+    assert!(
+        !settings
+            .agent
+            .edit_field(EditField::AgentArg(index + 2), "bad")
+    );
+}
+
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
-fn lowering_budget_blocks_partial_copy_and_keeps_the_pin_removable() {
+fn capabilities_remove_controls_and_argument_rows_are_editable() {
     use crate::shell::tests::{WORKFLOW, project_window};
-    use gpui::ClipboardItem;
     let _lane = WORKFLOW.lock();
-    let (_temp, app, mut visual, shell) = project_window(&"0123456789abcdefghi\n".repeat(1024));
-    visual.update(|w, cx| {
+    let (_tmp, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.settings.agent.context_kib = 32;
-            s.editor().unwrap().update(cx, |e, cx| e.select_all(w, cx));
-            s.attach_reference(cx);
-            assert_eq!(s.assistant.references.len(), 1);
-            s.assistant
-                .draft
-                .update(cx, |input, cx| input.set_value("draft", w, cx));
-        });
+            s.change_settings(w, cx, |c| c.agent.active = "custom".into());
+            s.assistant.open = true;
+            s.show(crate::shell::Modal::Settings, w, cx);
+            s.settings.dialog.category = Category::Agent;
+            cx.notify();
+        })
     });
-    visual.run_until_parked();
-    visual.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
-        shell.update(cx, |s, cx| {
-            s.settings.agent.context_kib = 16;
-            cx.notify()
-        });
-    });
-    visual.run_until_parked();
-    let copy = visual.debug_bounds("copy-draft").unwrap().center();
-    visual.simulate_click(copy, Default::default());
-    visual.run_until_parked();
-    visual.update(|_, cx| {
+    v.run_until_parked();
+    assert!(
+        v.debug_bounds("assistant-effort").is_none() && v.debug_bounds("assistant-fast").is_none()
+    );
+    assert!(v.debug_bounds("agent-effort").is_none());
+    assert!(v.debug_bounds("assistant-model").is_none());
+    assert!(v.debug_bounds("agent-model").is_none());
+    assert!(v.debug_bounds("assistant-profile").is_some());
+    assert!(v.debug_bounds("protocol").is_some());
+    let name = v.debug_bounds("harness-input-AgentName").unwrap();
+    let add_button = v.debug_bounds("add-arg").unwrap();
+    assert_eq!(name.left(), add_button.left());
+    for selector in [
+        "harness-input-AgentName",
+        "harness-input-AgentCommand",
+        "harness-input-AgentWorkDir",
+    ] {
+        let control = v.debug_bounds(selector).unwrap();
+        assert_eq!(control.left(), name.left());
+        assert_eq!(control.size.height, gpui::px(34.));
+    }
+    let add = add_button.center();
+    v.simulate_click(add, Default::default());
+    v.run_until_parked();
+    let argument = v.debug_bounds("harness-input-AgentArg(0)").unwrap();
+    assert_eq!(argument.left(), name.left());
+    assert_eq!(argument.size.height, gpui::px(34.));
+    v.simulate_keystrokes("a space b");
+    v.run_until_parked();
+    v.update(|_, cx| {
         assert_eq!(
-            cx.read_from_clipboard().and_then(|v| v.text()).as_deref(),
-            Some("sentinel")
-        );
-        assert_eq!(shell.read(cx).assistant.references.len(), 1);
+            shell
+                .read(cx)
+                .settings
+                .current_profile()
+                .unwrap()
+                .extra_args,
+            ["a b"]
+        )
     });
-    assert!(visual.debug_bounds("context-warning").is_some());
-    let pin = visual.debug_bounds("context-pin-0").unwrap().center();
-    visual.simulate_click(pin, Default::default());
-    visual.run_until_parked();
-    visual.update(|_, cx| assert!(shell.read(cx).assistant.references.is_empty()));
-    // The same button writes again once no excluded pin is pending.
-    visual.simulate_click(copy, Default::default());
-    visual.run_until_parked();
-    visual.update(|_, cx| {
+    let remove = v.debug_bounds("remove-arg-0").unwrap().center();
+    v.simulate_click(remove, Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert!(
+            shell
+                .read(cx)
+                .settings
+                .current_profile()
+                .unwrap()
+                .extra_args
+                .is_empty()
+        )
+    });
+    v.simulate_scale_factor_change(1.25);
+    v.run_until_parked();
+    let row = v.debug_bounds("settings-tab-4").unwrap();
+    let mark = v.debug_bounds("settings-indicator-4").unwrap();
+    assert!((row.center().y - mark.center().y).abs() <= gpui::px(0.5));
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use gpui::px;
+    let _lane = WORKFLOW.lock();
+    let (_tmp, app, mut v, shell) = project_window("Hello");
+    let mut widths = Vec::new();
+    for label in ["o3", "a-very-long-custom-model-name-that-must-ellipsize"] {
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.settings.assistant_width = 700.;
+                s.assistant.open = true;
+                s.settings.agent.current_mut().unwrap().default_model = label.into();
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        let attach = v.debug_bounds("attach-current").unwrap();
+        let model = v.debug_bounds("assistant-model").unwrap();
+        let send = v
+            .debug_bounds("send-chat")
+            .or_else(|| v.debug_bounds("copy-fallback"))
+            .unwrap();
+        let footer = v.debug_bounds("assistant-actions").unwrap();
         assert_eq!(
-            cx.read_from_clipboard().and_then(|v| v.text()).as_deref(),
-            Some("draft")
+            model.left() - attach.right(),
+            px(crate::shell::assistant::GAP)
         );
-    });
+        assert_eq!(send.right(), footer.right());
+        assert!(model.right() < send.left());
+        widths.push(model.size.width);
+    }
+    assert!(widths[0] < widths[1], "{widths:?}");
     app.quit();
 }

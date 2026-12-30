@@ -61,7 +61,34 @@ impl RenderOnce for BrandMark {
 
 pub struct Assets;
 
-const SHAPES: &[(&str, &str)] = &[
+// gpui-component resolves these by name at runtime, including platform
+// controls that have no references in any workbench view.
+const FRAMEWORK_ICONS: &[(&str, &str)] = &[
+    ("window-minimize", "M3 8.5h10"),
+    ("window-maximize", "M3 3h10v10H3z"),
+    ("window-restore", "M5 5V2.5h8.5V11H11M2.5 5H11v8.5H2.5z"),
+    ("window-close", "M3 3l10 10M13 3L3 13"),
+    ("close", "M4 4l8 8M4 12L12 4"),
+    (
+        "search",
+        "M11.5 7a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M10 10l4 4",
+    ),
+    ("x", "M4 4l8 8M4 12L12 4"),
+    ("chevron-down", "M3.5 6l4.5 4.5 4.5-4.5"),
+    ("chevron-right", "M6 3.5l4.5 4.5-4.5 4.5"),
+    ("chevron-up", "M3.5 10l4.5-4.5 4.5 4.5"),
+    ("check", "M2.5 8l3.5 3.5 7.5-7.5"),
+    (
+        "circle-x",
+        "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M6 6l4 4M6 10l4-4",
+    ),
+];
+
+const TYPEDITOR_ICONS: &[(&str, &str)] = &[
+    ("send", "M8 14V2M2.5 7.5L8 2l5.5 5.5"),
+    ("stop", "M4 4h8v8H4z"),
+    ("plus", "M8 2v12M2 8h12"),
+    ("minus", "M2 8h12"),
     ("left-panel", "M2 2.5h12v10.5H2zM6 2.5v10.5"),
     ("bottom-panel", "M2 2.5h12v10.5H2zM2 9.5h12"),
     (
@@ -168,19 +195,6 @@ const SHAPES: &[(&str, &str)] = &[
     (
         "folder",
         "M2 4q0-1.5 1.5-1.5h3.5l1.5 2h4.5q1.5 0 1.5 1.5v6.5H2z",
-    ),
-    (
-        "search",
-        "M11.5 7a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M10 10l4 4",
-    ),
-    ("x", "M4 4l8 8M4 12L12 4"),
-    ("chevron-down", "M3.5 6l4.5 4.5 4.5-4.5"),
-    ("chevron-right", "M6 3.5l4.5 4.5-4.5 4.5"),
-    ("chevron-up", "M3.5 10l4.5-4.5 4.5 4.5"),
-    ("check", "M2.5 8l3.5 3.5 7.5-7.5"),
-    (
-        "circle-x",
-        "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M6 6l4 4M6 10l4-4",
     ),
     (
         "locate-current",
@@ -324,15 +338,17 @@ impl AssetSource for Assets {
         if let Some((_, data)) = ARTWORK.iter().find(|(name, _)| *name == id) {
             return Ok(Some(Cow::Borrowed(data)));
         }
-        Ok(SHAPES
+        Ok(FRAMEWORK_ICONS
             .iter()
+            .chain(TYPEDITOR_ICONS)
             .find(|(name, _)| *name == id)
             .map(|(_, path)| Cow::Owned(mask_svg(id, path))))
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(SHAPES
+        Ok(FRAMEWORK_ICONS
             .iter()
+            .chain(TYPEDITOR_ICONS)
             .map(|(name, _)| name)
             .chain(ARTWORK.iter().map(|(name, _)| name))
             .map(|name| format!("icons/{name}.svg"))
@@ -346,7 +362,7 @@ impl AssetSource for Assets {
 fn optical_masks_are_addressable_and_unique() {
     let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(Assets));
     let mut seen = std::collections::HashSet::new();
-    for &(id, _) in SHAPES {
+    for &(id, _) in FRAMEWORK_ICONS.iter().chain(TYPEDITOR_ICONS) {
         assert!(seen.insert(id));
         let mask = Assets
             .load(&format!("icons/{id}.svg"))
@@ -440,4 +456,14 @@ fn brand_cache_reuses_physical_sizes_across_fractional_scales() {
     assert!(!Arc::ptr_eq(&title, &load(22., 1.5, 33)));
     assert!(Arc::ptr_eq(&title, &load(22., 1.25, 28)));
     app.quit();
+}
+
+#[test]
+fn framework_titlebar_window_control_icons_resolve() {
+    for action in ["minimize", "maximize", "restore", "close"] {
+        assert!(matches!(
+            Assets.load(&format!("icons/window-{action}.svg")),
+            Ok(Some(_))
+        ));
+    }
 }

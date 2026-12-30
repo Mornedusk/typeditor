@@ -9,8 +9,8 @@ use gpui_component::{
 use std::{ops::Range, time::Duration};
 use typeditor_core::contracts::OutlineKind;
 use typeditor_theme::contracts::{
-    BUTTON_RADIUS, I18nBundle, ISLAND_GAP, ISLAND_RADIUS, ROW_INSET, ROW_RADIUS, TAB_RADIUS,
-    TextKey as Key, ThemeMode, ThemeProvider, Translator, UiColorTokens,
+    BUTTON_RADIUS, I18nBundle, ISLAND_RADIUS, ROW_INSET, ROW_RADIUS, TAB_RADIUS, TextKey as Key,
+    ThemeMode, ThemeProvider, Translator, UiColorTokens,
 };
 
 const OUTLINE_FILTERS: [(OutlineKind, Key, &str); 5] = [
@@ -29,6 +29,7 @@ pub enum SidebarEvent {
     Scope(FileScope),
     Expand(PathBuf),
     Locate,
+    CreateMenu(Point<Pixels>),
     FileMenu {
         position: Point<Pixels>,
         id: RowId,
@@ -461,18 +462,73 @@ impl Sidebar {
             .child(label)
     }
 
-    fn header(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn scope_switcher(&self, cx: &Context<Self>) -> impl IntoElement {
         use gpui_component::{
             button::{Button, ButtonVariants},
             menu::{DropdownMenu, PopupMenuItem},
         };
-        let pinned = self.model.placement.pinned;
         let scope = self.scope;
+        let scope_label = self.text(if scope == FileScope::ProjectFiles {
+            Key::ScopeProjectFiles
+        } else {
+            Key::ScopeMainDag
+        });
         let items = [
             (FileScope::ProjectFiles, Key::ScopeProjectFiles),
             (FileScope::MainDag, Key::ScopeMainDag),
         ];
         let weak = cx.weak_entity();
+        div()
+            .flex()
+            .justify_start()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                Button::new("scope")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .justify_start()
+                    .px(px(6.))
+                    .accessibility_label(scope_label.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .justify_start()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .debug_selector(|| "scope-label".into())
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(scope_label),
+                            )
+                            .child(rows::icon("chevron-down")),
+                    )
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        let Some(v) = weak.upgrade() else { return menu };
+                        let s = v.read(cx);
+                        for (next, key) in items {
+                            let weak = weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(s.text(key))
+                                    .checked(scope == next)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak
+                                            .update(cx, |_, cx| cx.emit(SidebarEvent::Scope(next)));
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+    }
+
+    fn header(&self, cx: &Context<Self>) -> impl IntoElement {
+        let pinned = self.model.placement.pinned;
         let ui = self.ui;
         let action = |name: &'static str, key| {
             let hint = self.text(key);
@@ -492,62 +548,44 @@ impl Sidebar {
         };
         let files = self.model.active == SidebarTab::Files;
         div()
+            .debug_selector(|| "sidebar-header".into())
             .h(px(41.))
+            .mx(px(-ROW_INSET))
+            .border_b_1()
+            .border_color(rgb(ui.border_subtle))
             .flex()
             .items_center()
             .gap(px(2.))
-            .px(px(4.))
+            .pl(px(if files { 2. } else { ROW_INSET + 2. }))
+            .pr(px(4.))
             .flex_shrink_0()
             .when(files, |d| {
-                d.child(
-                    div().flex_1().min_w_0().overflow_hidden().child(
-                        Button::new("scope")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .label(self.text(if scope == FileScope::ProjectFiles {
-                                Key::ScopeProjectFiles
+                d.child(self.scope_switcher(cx))
+                    .child(
+                        action("plus", Key::NewFile)
+                            .debug_selector(|| "sidebar-create".into())
+                            .on_click(cx.listener(|_, e: &ClickEvent, _, cx| {
+                                cx.emit(SidebarEvent::CreateMenu(e.position()))
+                            })),
+                    )
+                    .child(
+                        action("locate-current", Key::LocateCurrentFile)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Locate))),
+                    )
+                    .child(action("collapse-all", Key::CollapseAll).on_click(
+                        cx.listener(|s, _, _, cx| s.update_model(cx, SidebarModel::collapse_files)),
+                    ))
+                    .child(action("filter", Key::FilterFiles).on_click(cx.listener(
+                        |s, _, w, cx| {
+                            s.filter = !s.filter;
+                            if s.filter {
+                                s.focus_search(w, cx)
                             } else {
-                                Key::ScopeMainDag
-                            }))
-                            .child(rows::icon("chevron-down"))
-                            .dropdown_menu(move |mut menu, _, cx| {
-                                let Some(v) = weak.upgrade() else { return menu };
-                                let s = v.read(cx);
-                                for (next, key) in items {
-                                    let weak = weak.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(s.text(key))
-                                            .checked(scope == next)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = weak.update(cx, |_, cx| {
-                                                    cx.emit(SidebarEvent::Scope(next))
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
-                    ),
-                )
-                .child(
-                    action("locate-current", Key::LocateCurrentFile)
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Locate))),
-                )
-                .child(action("collapse-all", Key::CollapseAll).on_click(
-                    cx.listener(|s, _, _, cx| s.update_model(cx, SidebarModel::collapse_files)),
-                ))
-                .child(
-                    action("filter", Key::FilterFiles).on_click(cx.listener(|s, _, w, cx| {
-                        s.filter = !s.filter;
-                        if s.filter {
-                            s.focus_search(w, cx)
-                        } else {
-                            s.update_model(cx, |m| m.search(String::new()))
-                        }
-                        cx.notify()
-                    })),
-                )
+                                s.update_model(cx, |m| m.search(String::new()))
+                            }
+                            cx.notify()
+                        },
+                    )))
             })
             .when(!files, |d| {
                 d.child(
@@ -760,57 +798,48 @@ impl Sidebar {
     }
 }
 
+/// Common input chrome, with room for the component's external focus ring.
+pub fn search_field(input: &Entity<InputState>, bundle: I18nBundle, mode: ThemeMode) -> Div {
+    let palette = typeditor_theme::tokens::Theme::new(mode);
+    let search = typeditor_theme::tokens::input_frame(Input::new(input))
+        .cleanable(true)
+        .prefix(
+            svg()
+                .path("icons/search.svg")
+                .size(px(14.))
+                .text_color(rgb(palette.input_muted())),
+        )
+        .border_1()
+        .border_color(rgb(palette.ui().border_subtle))
+        .context_menu(move |menu, _, _| {
+            menu.menu(bundle.text(Key::Undo).to_owned(), Box::new(input::Undo))
+                .menu(bundle.text(Key::Redo).to_owned(), Box::new(input::Redo))
+                .separator()
+                .menu(bundle.text(Key::Cut).to_owned(), Box::new(input::Cut))
+                .menu(bundle.text(Key::Copy).to_owned(), Box::new(input::Copy))
+                .menu(bundle.text(Key::Paste).to_owned(), Box::new(input::Paste))
+                .menu(
+                    bundle.text(Key::SelectAll).to_owned(),
+                    Box::new(input::SelectAll),
+                )
+        });
+    div()
+        .debug_selector(|| "search-field".into())
+        .p(px(2.))
+        .w_full()
+        .flex_shrink_0()
+        .child(search)
+}
 impl Sidebar {
-    fn search_input(&self, window: &mut Window, cx: &mut Context<Self>) -> Input {
-        let ui = self.ui;
+    fn search_input(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tab = self.model.active;
         let input = &self.inputs[tab as usize];
         let query = &self.model.state(tab).query;
         if !input.read(cx).is_composing() && input.read(cx).value().as_ref() != query {
             input.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
         }
-        let bundle = self.i18n.clone();
-        let mut search = Input::new(input)
-            .small()
-            .rounded(px(BUTTON_RADIUS))
-            .border_1()
-            .border_color(rgb(ui.border_subtle))
-            .context_menu(move |menu, _, _| {
-                menu.menu(bundle.text(Key::Undo).to_owned(), Box::new(input::Undo))
-                    .menu(bundle.text(Key::Redo).to_owned(), Box::new(input::Redo))
-                    .separator()
-                    .menu(bundle.text(Key::Cut).to_owned(), Box::new(input::Cut))
-                    .menu(bundle.text(Key::Copy).to_owned(), Box::new(input::Copy))
-                    .menu(bundle.text(Key::Paste).to_owned(), Box::new(input::Paste))
-                    .menu(
-                        bundle.text(Key::SelectAll).to_owned(),
-                        Box::new(input::SelectAll),
-                    )
-            });
-        if !query.is_empty() {
-            let clear = self.text(Key::ClearSearch);
-            search = search.suffix(
-                div()
-                    .id("clear-search")
-                    .size(px(24.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(ROW_RADIUS))
-                    .hover(move |s| s.bg(rgb(ui.accent_selected)))
-                    .cursor_pointer()
-                    .text_color(rgb(ui.text_muted))
-                    .child(rows::icon("x"))
-                    .tooltip(move |w, cx| Tooltip::new(clear.clone()).build(w, cx))
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.update_model(cx, |m| m.search(String::new()));
-                        s.focus_search(w, cx);
-                    })),
-            );
-        }
-        search
+        search_field(input, self.i18n.clone(), self.mode)
     }
-
     fn panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let ui = self.ui;
         let tab = self.model.active;
@@ -892,16 +921,28 @@ impl Sidebar {
             );
         }
         content.child(
-            uniform_list(
-                ("sidebar-list", tab as usize),
-                self.model.len(),
-                cx.processor(Self::visible_rows),
-            )
-            .track_scroll(&self.scroll[tab as usize])
-            .debug_selector(|| "sidebar-list".into())
-            .flex_1()
-            .min_h_0()
-            .size_full(),
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .size_full()
+                .child(
+                    uniform_list(
+                        ("sidebar-list", tab as usize),
+                        self.model.len(),
+                        cx.processor(Self::visible_rows),
+                    )
+                    .track_scroll(&self.scroll[tab as usize])
+                    .debug_selector(|| "sidebar-list".into())
+                    .flex_1()
+                    .min_h_0()
+                    .size_full(),
+                )
+                .child(typeditor_theme::vertical_scrollbar!(
+                    "sidebar-scroll",
+                    &self.scroll[tab as usize],
+                    ui.text_muted
+                )),
         )
     }
 }
@@ -924,9 +965,8 @@ impl Render for Sidebar {
             .flex_shrink_0()
             .min_h_0()
             .h_full()
-            .w(px(placement.width))
+            .w_full()
             .py(px(3.))
-            .pr(px(ISLAND_GAP))
             .child(content)
             .into_any_element()
     }
@@ -934,9 +974,8 @@ impl Render for Sidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ISLAND_GAP, ISLAND_RADIUS, ROW_RADIUS, Sidebar, SidebarModel, SidebarTab, inset_padding,
-    };
+    use super::{ISLAND_RADIUS, ROW_RADIUS, Sidebar, SidebarModel, SidebarTab, inset_padding};
+    use typeditor_theme::contracts::ISLAND_GAP;
 
     #[test]
     fn outline_filter_order_matches_the_icon_and_toggle_contract() {
@@ -979,7 +1018,8 @@ mod tests {
     #[test]
     fn sidebar_model_enforces_the_shared_dock_limits() {
         let mut model = SidebarModel::default();
-        for (width, expected) in [(259., 259.), (800., 400.), (-200., 184.)] {
+        model.fit(670.);
+        for (width, expected) in [(259., 259.), (800., 670.), (-200., 184.)] {
             model.resize(width);
             assert_eq!(model.placement().occupied_width(), expected);
         }

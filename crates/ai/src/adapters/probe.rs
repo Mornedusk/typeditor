@@ -1,27 +1,21 @@
 //! Discovery never executes a candidate. Only an explicit probe runs a
 //! trusted local program, with fixed arguments and no conversation data.
 
+use super::process::{self, platform};
 use crate::{DetectedInstallation, HarnessAdapter, HarnessProfile, ProbeReport};
 use std::{
     env,
     io::{self, Read},
     path::{self, Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
-#[path = "probe/unix.rs"]
-mod platform;
-#[cfg(windows)]
-#[path = "probe/windows.rs"]
-mod platform;
-
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 const CAPTURE_LIMIT: usize = 8192;
 
-fn executable(path: &Path) -> bool {
+pub(super) fn executable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };
@@ -207,24 +201,11 @@ enum Failure {
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
-        Self::Io(error.kind())
-    }
-}
-
-/// The group and direct child have exactly one owner on every return path.
-/// Release the group even after a successful exit: launchers can leave
-/// descendants holding copies of both write ends.
-struct Process {
-    child: Child,
-    group: Option<platform::Group>,
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        drop(self.group.take());
-        // Also covers a suspended Windows process whose job assignment failed.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if error.kind() == io::ErrorKind::TimedOut {
+            Self::Timeout
+        } else {
+            Self::Io(error.kind())
+        }
     }
 }
 
@@ -257,7 +238,7 @@ fn execute(
 
 fn run_command(command: &mut Command, deadline: Instant) -> Result<Option<String>, Failure> {
     remaining(deadline)?;
-    let mut process = platform::spawn(command, deadline)?;
+    let mut process = process::spawn(command, deadline)?;
     let mut out = Capture::new(process.child.stdout.take())?;
     let mut err = Capture::new(process.child.stderr.take())?;
     // One bounded read per pipe per iteration. Even an endless stream on
@@ -315,7 +296,7 @@ impl<R: Read + platform::Pipe> Capture<R> {
     }
 }
 
-fn first_line(bytes: &[u8]) -> Option<String> {
+pub(super) fn first_line(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let mut chars = text.chars().peekable();
     let mut line = String::new();

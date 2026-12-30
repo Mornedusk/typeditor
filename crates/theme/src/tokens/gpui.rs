@@ -1,3 +1,11 @@
+/// Style the actual frame. Input's inherent h() only configures multiline editors.
+#[cfg(feature = "gpui")]
+pub fn input_frame<T: ::gpui::Styled>(input: T) -> T {
+    input
+        .h(::gpui::px(30.))
+        .rounded(::gpui::px(crate::contracts::TAB_RADIUS))
+}
+
 /// Synchronize gpui-component 1.2 after its init and on theme or locale changes.
 /// The app supplies GPUI and a borrowed ThemeProvider. The optional third
 /// argument is a borrowed Translator for component-owned strings.
@@ -41,8 +49,9 @@ macro_rules! sync_gpui_theme {
             c.status_bar_border = c.border;
             c.window_border = c.border;
             c.input = color(palette.control_border());
-            c.scrollbar_thumb = c.input;
-            c.scrollbar_thumb_hover = color(ui.text_muted);
+            c.scrollbar = ::gpui::transparent_black();
+            c.scrollbar_thumb = color(ui.text_muted).opacity($crate::contracts::SCROLLBAR_IDLE_OPACITY);
+            c.scrollbar_thumb_hover = color(ui.text_muted).opacity($crate::contracts::SCROLLBAR_HOVER_OPACITY);
             c.switch = c.input;
             c.switch_thumb = color(ui.bg_editor);
             c.ring = color(ui.accent_brand);
@@ -62,7 +71,7 @@ macro_rules! sync_gpui_theme {
             c.secondary = color(ui.bg_sidebar);
             c.secondary_foreground = color(ui.text_secondary);
             c.muted = c.secondary;
-            c.muted_foreground = color(ui.text_muted);
+            c.muted_foreground = color(palette.input_muted());
             c.accent = color(ui.accent_selected);
             c.accent_foreground = c.foreground;
             c.selection = c.accent;
@@ -120,5 +129,45 @@ macro_rules! sync_gpui_theme {
             theme.focus_ring = true;
             theme.motion.duration_fast = $crate::tokens::hover_duration(reduced);
         });
+    }};
+}
+
+/// Use the component's native scroll handles and pointer capture with the
+/// same track and capsule geometry as the editor and preview canvases.
+#[macro_export]
+macro_rules! vertical_scrollbar {
+    ($id:expr, $handle:expr, $rgb:expr) => {{
+        use $crate::contracts::{
+            SCROLLBAR_HOVER_OPACITY, SCROLLBAR_IDLE_OPACITY, SCROLLBAR_MIN_HEIGHT,
+            SCROLLBAR_THUMB_WIDTH, SCROLLBAR_TRACK_WIDTH,
+        };
+        let color = ::gpui::Hsla::from(::gpui::rgb($rgb));
+        let thumb = |style: ::gpui_component::scroll::ScrollbarThumbStyle, alpha| {
+            style
+                .width(::gpui::px(SCROLLBAR_THUMB_WIDTH))
+                .radius(::gpui::px(SCROLLBAR_THUMB_WIDTH / 2.))
+                .min_length(::gpui::px(SCROLLBAR_MIN_HEIGHT))
+                .inset(::gpui::px(
+                    (SCROLLBAR_TRACK_WIDTH - SCROLLBAR_THUMB_WIDTH) / 2.,
+                ))
+                .bg(color.opacity(alpha))
+        };
+        let track = |style: ::gpui_component::scroll::ScrollbarTrackStyle| {
+            style
+                .width(::gpui::px(SCROLLBAR_TRACK_WIDTH))
+                .bg(::gpui::transparent_black())
+        };
+        ::gpui::div().absolute().inset_0().child(
+            ::gpui_component::scroll::Scrollbar::vertical($handle)
+                .id($id)
+                .styles(|s| {
+                    s.track(track)
+                        .track_hover(track)
+                        .track_active(track)
+                        .thumb(|v| thumb(v, SCROLLBAR_IDLE_OPACITY))
+                        .thumb_hover(|v| thumb(v, SCROLLBAR_HOVER_OPACITY))
+                        .thumb_active(|v| thumb(v, SCROLLBAR_HOVER_OPACITY))
+                }),
+        )
     }};
 }

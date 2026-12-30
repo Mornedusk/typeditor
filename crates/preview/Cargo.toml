@@ -14,7 +14,7 @@ canvas = [
     "dep:gpui-component",
     "dep:image",
     "dep:typeditor-theme",
-    "typeditor-theme/tokens",
+    "typeditor-theme/gpui",
 ]
 
 [dependencies]

@@ -1,11 +1,12 @@
 use super::*;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use lookup::Choices;
 
 pub(super) struct Rename {
     pub range: Range<usize>,
     input: gpui::Entity<InputState>,
     _blur: Subscription,
+    _change: Subscription,
     _count: Task<()>,
     count: Option<(usize, usize)>,
     invalid: bool,
@@ -23,6 +24,31 @@ fn applicable(edit: &LspWorkspaceEdit) -> bool {
 }
 fn usable(item: &LspCodeAction) -> bool {
     item.edit.as_ref().is_some_and(applicable)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ActionGroup {
+    QuickFix,
+    Refactor,
+    Other,
+}
+
+impl ActionGroup {
+    pub fn icon(self) -> icons::Icon {
+        match self {
+            Self::QuickFix => icons::Icon::Bulb,
+            Self::Refactor => icons::Icon::Refactor,
+            Self::Other => icons::Icon::Symbol,
+        }
+    }
+}
+
+pub(super) fn action_group(item: &LspCodeAction) -> ActionGroup {
+    match item.kind.as_deref().and_then(|s| s.split('.').next()) {
+        Some("quickfix") => ActionGroup::QuickFix,
+        Some("refactor") => ActionGroup::Refactor,
+        _ => ActionGroup::Other,
+    }
 }
 
 impl EditorView {
@@ -115,6 +141,18 @@ impl EditorView {
         let original = self.committed.slice(range.clone()).to_string();
         let input = cx.new(|cx| InputState::new(w, cx).default_value(original));
         let serial = self.ide.serial;
+        let change = cx.subscribe(&input, move |v, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && v.ide.serial == serial
+                && let Some(Card::Rename(r)) = &mut v.ide.popup.card
+                && r.invalid
+            {
+                let value = input.read(cx).value();
+                r.invalid =
+                    value.trim().is_empty() || v.committed.slice(r.range.clone()) == value.as_str();
+                cx.notify();
+            }
+        });
         let blur = cx.on_blur(&input.focus_handle(cx), w, move |v, _, cx| {
             if v.ide.serial == serial && v.ide.renaming() {
                 v.ide.dismiss();
@@ -153,6 +191,7 @@ impl EditorView {
                 range,
                 input: input.clone(),
                 _blur: blur,
+                _change: change,
                 _count: count,
                 count: None,
                 invalid: false,
@@ -220,17 +259,21 @@ impl EditorView {
         let ui = self.palette.ui;
         let name = self.committed.slice(r.range.clone()).to_string();
         let width = (self.measure(&name, 13., FontWeight::NORMAL, w, cx) + px(18.))
-            .clamp(px(240.), px(320.))
+            .clamp(px(220.), px(320.))
             .min(safe.size.width);
         let x = (anchor.left() - px(9.)).clamp(safe.left(), safe.right() - width);
-        if safe.size.height < px(28.) {
+        let input_height = px(28.);
+        let gap = px(4.);
+        if safe.size.height <= input_height + gap {
             return None;
         }
-        let y = (anchor.top() + (anchor.size.height - px(28.)) * 0.5)
-            .clamp(safe.top(), safe.bottom() - px(28.));
         let detail = if r.invalid {
-            self.localized("请输入新名称", "Enter a new name")
-                .to_owned()
+            if r.input.read(cx).value().trim().is_empty() {
+                self.localized("名称不能为空", "Name cannot be empty")
+            } else {
+                self.localized("请输入不同的名称", "Choose a different name")
+            }
+            .to_owned()
         } else if let Some((files, refs)) = r.count {
             if self.strings.locale().tag().starts_with("zh") {
                 format!("{files} 个文件 · {refs} 处引用")
@@ -240,9 +283,39 @@ impl EditorView {
         } else {
             self.localized("正在统计…", "Counting…").to_owned()
         };
+        let detail: SharedString = detail.into();
+        let detail_width = (width - px(16.) - if r.invalid { px(20.) } else { px(0.) }).max(px(1.));
+        let mut run = w.text_style().to_run(detail.len());
+        run.color = rgb(if r.invalid {
+            ui.diagnostic_error
+        } else {
+            ui.text_secondary
+        })
+        .into();
+        let measured = layout::wrapped_extent(
+            w,
+            detail.clone(),
+            std::slice::from_ref(&run),
+            px(12.),
+            px(18.),
+            detail_width,
+        )?;
+        let detail_height = (measured.height + px(2.)).min(safe.size.height - input_height - gap);
+        let height = input_height + gap + detail_height;
+        let y = anchor.top() + (anchor.size.height - input_height) * 0.5;
+        let above = y + height > safe.bottom();
+        let top = if above { y - gap - detail_height } else { y };
+        let rect = Bounds::new(
+            point(
+                x,
+                top.clamp(safe.top(), (safe.bottom() - height).max(safe.top())),
+            ),
+            size(width, height),
+        );
         let input = div()
             .w_full()
-            .h(px(28.))
+            .h(input_height)
+            .flex_shrink_0()
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(self.palette.surfaces.control_border))
@@ -269,32 +342,49 @@ impl EditorView {
                     .border_2()
                     .border_color(rgb(ui.accent_brand)),
             );
-        let show_count = y + px(52.) <= safe.bottom();
-        let rect = Bounds::new(
-            point(x, y),
-            size(width, px(if show_count { 52. } else { 28. })),
-        );
-        Some((
-            rect,
-            div().child(input).when(show_count, |d| {
+        let feedback = div()
+            .id("rename-feedback")
+            .debug_selector(|| "lsp-rename-detail".into())
+            .role(if r.invalid {
+                gpui::Role::Alert
+            } else {
+                gpui::Role::Status
+            })
+            .aria_label(detail.clone())
+            .flex()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .h(detail_height)
+            .w_full()
+            .overflow_y_scroll()
+            .rounded(px(4.))
+            .px(px(8.))
+            .py(px(1.))
+            .bg(rgb(self.palette.surfaces.popup_bg))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .when(r.invalid, |d| {
                 d.child(
                     div()
-                        .mt(px(4.))
-                        .h(px(20.))
-                        .rounded(px(4.))
-                        .px(px(8.))
-                        .bg(rgb(self.palette.surfaces.popup_bg))
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(rgb(if r.invalid {
-                            ui.diagnostic_error
-                        } else {
-                            ui.text_secondary
-                        }))
-                        .truncate()
-                        .child(detail),
+                        .debug_selector(|| "lsp-rename-error".into())
+                        .flex_shrink_0()
+                        .child(icons::draw(icons::Icon::Error, ui.diagnostic_error)),
                 )
-            }),
+            })
+            .child(
+                div()
+                    .w(detail_width)
+                    .min_w_0()
+                    .child(StyledText::new(detail).with_runs(vec![run])),
+            );
+        let group = div().flex().flex_col().gap(gap);
+        Some((
+            rect,
+            if above {
+                group.child(feedback).child(input)
+            } else {
+                group.child(input).child(feedback)
+            },
         ))
     }
 
@@ -329,7 +419,7 @@ impl EditorView {
             );
             return;
         }
-        items.sort_by_key(|item| !item.is_preferred);
+        items.sort_by_key(|item| (action_group(item), !item.is_preferred));
         let menu = Menu::new(
             Choices::Actions(items),
             self.selection.head_utf8,
@@ -411,5 +501,90 @@ impl EditorView {
                     ),
             ),
         )
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::view::tests::mounted;
+    use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
+
+    #[test]
+    fn rename_validation_follows_the_first_and_last_visual_lines() {
+        let src = format!("word{}word", "\n".repeat(64));
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for at in [0, src.len() - 4] {
+                let (app, mut visual, editor) = mounted(&src);
+                visual.update(|w, cx| {
+                    editor.update(cx, |v, cx| {
+                        v.set_theme(&Theme::new(mode), cx);
+                        v.set_reduce_motion(true);
+                        v.focus(w, cx);
+                        v.select(at, at, false, w, cx);
+                        v.projection.reveal(at, false);
+                        cx.notify();
+                    })
+                });
+                visual.run_until_parked();
+                visual.update(|w, cx| {
+                    editor.update(cx, |v, cx| {
+                        v.open_rename(at..at + 4, w, cx);
+                        let Some(Card::Rename(r)) = &mut v.ide.popup.card else {
+                            panic!("rename")
+                        };
+                        r.count = Some((2, 17));
+                    })
+                });
+                visual.run_until_parked();
+                let input = visual.debug_bounds("lsp-rename").expect("input");
+                assert_eq!(input.size, size(px(220.), px(28.)));
+                assert!(visual.debug_bounds("lsp-rename-error").is_none());
+                for keys in ["enter", "backspace enter"] {
+                    visual.simulate_keystrokes(keys);
+                    visual.run_until_parked();
+                    let detail = visual
+                        .debug_bounds("lsp-rename-detail")
+                        .expect("validation");
+                    let error = visual.debug_bounds("lsp-rename-error").expect("error icon");
+                    assert!(detail.contains(&error.center()));
+                    assert!(detail.top() >= px(8.) && detail.bottom() <= px(532.));
+                    if at == 0 {
+                        assert_eq!(detail.top(), input.bottom() + px(4.));
+                    } else {
+                        assert_eq!(detail.bottom() + px(4.), input.top());
+                    }
+                    app.read(|cx| {
+                        let Some(Card::Rename(r)) = editor.read(cx).ide.current() else {
+                            panic!("closed")
+                        };
+                        assert_eq!(r.input.read(cx).value().is_empty(), keys != "enter");
+                    });
+                    visual.update(|w, cx| {
+                        editor.update(cx, |v, cx| {
+                            let Some(Card::Rename(r)) = v.ide.current() else {
+                                panic!("closed")
+                            };
+                            let safe = Bounds::new(point(px(8.), px(8.)), size(px(78.), px(200.)));
+                            let (group, _) = v
+                                .rename_view(r, safe, input, w, cx)
+                                .expect("narrow validation");
+                            assert!(group.size.height > px(52.));
+                            assert!(group.top() >= safe.top() && group.bottom() <= safe.bottom());
+                        })
+                    });
+                }
+                visual.simulate_input("other");
+                visual.run_until_parked();
+                assert!(visual.debug_bounds("lsp-rename-error").is_none());
+                assert!(visual.debug_bounds("lsp-rename-detail").is_some());
+                visual.simulate_keystrokes("escape");
+                app.read(|cx| {
+                    let v = editor.read(cx);
+                    assert!(!v.ide.renaming());
+                    assert_eq!(v.snapshot(), src.as_str());
+                });
+            }
+        }
     }
 }

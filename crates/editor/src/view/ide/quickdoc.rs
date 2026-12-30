@@ -1,5 +1,6 @@
 use super::*;
 use gpui_component::text::{MarkdownExtensions, TextView, TextViewStyle};
+use gpui_component::{ActiveTheme, label::Label};
 use lookup::Documentation;
 
 pub(super) struct Document {
@@ -8,10 +9,33 @@ pub(super) struct Document {
     markdown: bool,
     range: Option<Range<usize>>,
     scroll: ScrollHandle,
+    selecting: std::rc::Rc<std::cell::Cell<bool>>,
+    copy_scope: std::cell::OnceCell<gpui::FocusHandle>,
     rail: scroll::Rail,
 }
 
 impl Document {
+    fn markdown_style(v: &EditorView, w: &Window, cx: &App) -> TextViewStyle {
+        let ui = v.palette.ui;
+        // The component facade merges this refinement into the active base theme.
+        TextViewStyle {
+            paragraph_gap: gpui::rems(6. / f32::from(w.rem_size())),
+            is_dark: matches!(v.palette.mode, typeditor_theme::contracts::ThemeMode::Dark),
+            highlight_theme: cx.theme().highlight_theme.clone(),
+            inline_code: HighlightStyle {
+                color: Some(rgb(v.palette.syntax.text).into()),
+                background_color: Some(rgb(ui.bg_editor).into()),
+                ..Default::default()
+            },
+            code_block: gpui::StyleRefinement::default()
+                .bg(rgb(ui.bg_editor))
+                .text_color(rgb(v.palette.syntax.text))
+                .font_family(v.mono(cx))
+                .rounded(px(5.)),
+            ..Default::default()
+        }
+    }
+
     pub fn plain(text: String) -> Self {
         Self {
             signature: None,
@@ -19,6 +43,8 @@ impl Document {
             markdown: false,
             range: None,
             scroll: ScrollHandle::new(),
+            selecting: Default::default(),
+            copy_scope: Default::default(),
             rail: Default::default(),
         }
     }
@@ -44,14 +70,18 @@ impl Document {
             markdown: true,
             range: None,
             scroll: ScrollHandle::new(),
+            selecting: Default::default(),
+            copy_scope: Default::default(),
             rail: Default::default(),
         }
     }
 
     pub fn render(&self, v: &EditorView, w: &Window, cx: &App) -> Div {
         let ui = v.palette.ui;
+        let selecting = self.selecting.clone();
         let mut content = div()
             .id("editor-documentation")
+            .on_mouse_down(MouseButton::Left, move |_, _, _| selecting.set(true))
             .flex()
             .flex_col()
             .size_full()
@@ -85,26 +115,30 @@ impl Document {
         if !self.body.is_empty() {
             let body = div()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .px(px(10.))
                 .py(px(8.))
+                .text_color(rgb(ui.text_primary))
                 .text_size(px(12.5))
                 .line_height(px(18.125));
             content = content.child(if self.markdown {
-                let style = TextViewStyle {
-                    paragraph_gap: gpui::rems(6. / f32::from(w.rem_size())),
-                    is_dark: matches!(v.palette.mode, typeditor_theme::contracts::ThemeMode::Dark),
-                    ..Default::default()
-                };
                 body.child(
                     TextView::markdown("lsp-doc-body", self.body.clone())
                         .markdown_extensions(MarkdownExtensions::default().raw_html(false))
                         .scrollable(false)
                         .selectable(true)
-                        .style(style),
+                        .style(Self::markdown_style(v, w, cx)),
                 )
             } else {
-                body.child(self.body.clone())
+                body.debug_selector(|| "lsp-doc-plain".into()).child(
+                    Label::new(self.body.clone())
+                        .id("lsp-doc-plain")
+                        .selectable(true)
+                        .text_color(rgb(ui.text_primary))
+                        .line_height(px(18.125))
+                        .w_full(),
+                )
             });
         }
         div()
@@ -161,6 +195,38 @@ impl Document {
 }
 
 impl EditorView {
+    /// Copy normally belongs to the source editor. Route a QuickDoc selection
+    /// through the window's selection layer without moving the editing focus.
+    pub(in crate::view) fn doc_copy_scope(
+        &self,
+        root: gpui::Stateful<Div>,
+        cx: &App,
+    ) -> AnyElement {
+        let doc = match self.ide.current() {
+            Some(Card::Documentation(_, doc)) => Some(doc),
+            Some(Card::Completion(m)) if m.documentation.visible() => m.preview.as_ref(),
+            _ => None,
+        };
+        let Some(doc) = doc else {
+            return root.into_any_element();
+        };
+        let selecting = doc.selecting.clone();
+        let scope = doc.copy_scope.get_or_init(|| cx.focus_handle()).clone();
+        div()
+            .size_full()
+            .track_focus(&scope)
+            .tab_stop(false)
+            .child(
+                root.capture_action(move |action: &gpui_component::input::Copy, w, cx| {
+                    if selecting.get() {
+                        scope.dispatch_action(action, w, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .into_any_element()
+    }
+
     pub fn trigger_hover(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.hover_at(self.selection.head_utf8, true, w, cx);
     }

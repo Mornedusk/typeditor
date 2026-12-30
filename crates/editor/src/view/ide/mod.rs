@@ -77,6 +77,9 @@ impl Popup {
     }
 
     fn show(&mut self, card: Card, cx: &mut App) {
+        if matches!(card, Card::Completion(_)) {
+            lookup::install_bindings(cx);
+        }
         self.retire(None, cx);
         self.card = Some(card);
         self.open = true;
@@ -301,7 +304,7 @@ impl EditorView {
                     return false;
                 }
             }
-            _ if self.menu_key(key, w, cx) => {}
+            _ if self.menu_key(key, cx) => {}
             _ => return false,
         }
         w.prevent_default();

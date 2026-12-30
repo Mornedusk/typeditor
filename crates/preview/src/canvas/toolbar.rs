@@ -401,6 +401,7 @@ impl PreviewCanvas {
             .id(("preview-control", key as usize))
             .when(key == K::ViewProblems, |d| {
                 d.debug_selector(|| "preview-problems".into())
+                    .flex_shrink_0()
             })
             .when(key == K::RetryCompile, |d| {
                 d.debug_selector(|| "preview-retry".into()).flex_none()
@@ -834,12 +835,26 @@ impl PreviewCanvas {
                         .child(text(K::CompileFailed)),
                 )
                 .child(self.tr.fmt_errors(failure.count));
-            if let Some(message) = &failure.message {
-                banner = banner.child(div().flex_1().min_w_0().truncate().child(message.clone()));
-            }
+            let slot = div().flex_1().min_w_0();
+            banner = banner.child(if let Some(message) = &failure.message {
+                let full = SharedString::from(message.clone());
+                let label = gpui::StyledText::new(full.clone());
+                let layout = label.layout().clone();
+                slot.truncate()
+                    .debug_selector(|| "preview-failure-message".into())
+                    .child(
+                        gpui::InteractiveText::new("failure-message", label).tooltip(
+                            move |_, window, cx| {
+                                (layout.text() != full.as_str())
+                                    .then(|| Tooltip::new(full.clone()).build(window, cx))
+                            },
+                        ),
+                    )
+            } else {
+                slot
+            });
             items.push(
                 banner
-                    .child(div().flex_1())
                     .child(self.button(K::ViewProblems, None, cx))
                     .occlude()
                     .into_any_element(),

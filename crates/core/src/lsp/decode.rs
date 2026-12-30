@@ -66,9 +66,8 @@ pub(super) fn hover(r: Reply<'_>) -> Result<Option<LspHover>> {
 }
 
 fn edit(enc: Encoding, text: &Rope, v: &Value) -> Result<LspTextEdit> {
-    let range = v.get("range").unwrap_or(&v["replace"]);
     Ok(LspTextEdit {
-        range_utf8: enc.range(text, range)?,
+        range_utf8: enc.range(text, &v["range"])?,
         new_text: required(&v["newText"])?,
     })
 }
@@ -76,11 +75,27 @@ pub(super) fn completion(r: Reply<'_>) -> Result<Vec<LspCompletionItem>> {
     list(r.value.get("items").unwrap_or(&r.value))
         .map(|v| {
             let label = required(&v["label"])?;
-            let text_edit = v
-                .get("textEdit")
-                .filter(|v| !v.is_null())
-                .map(|v| edit(r.encoding, r.text, v))
-                .transpose()?;
+            let (text_edit, insert_range_utf8) = match &v["textEdit"] {
+                Value::Null => (None, None),
+                e if e.get("range").is_some() => (Some(edit(r.encoding, r.text, e)?), None),
+                e => {
+                    let insert = r.encoding.range(r.text, &e["insert"])?;
+                    let replace = r.encoding.range(r.text, &e["replace"])?;
+                    if insert.start != replace.start
+                        || insert.end > replace.end
+                        || e["replace"]["start"]["line"] != e["replace"]["end"]["line"]
+                    {
+                        return Err(LspError::InvalidRange);
+                    }
+                    (
+                        Some(LspTextEdit {
+                            range_utf8: replace,
+                            new_text: required(&e["newText"])?,
+                        }),
+                        Some(insert),
+                    )
+                }
+            };
             let insert_text = text_edit
                 .as_ref()
                 .map(|e| e.new_text.clone())
@@ -96,6 +111,7 @@ pub(super) fn completion(r: Reply<'_>) -> Result<Vec<LspCompletionItem>> {
                 insert_text,
                 is_snippet: v["insertTextFormat"] == 2,
                 text_edit,
+                insert_range_utf8,
                 additional_text_edits: list(&v["additionalTextEdits"])
                     .map(|v| edit(r.encoding, r.text, v))
                     .collect::<Result<_>>()?,

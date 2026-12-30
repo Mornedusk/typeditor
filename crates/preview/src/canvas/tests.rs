@@ -721,6 +721,38 @@ pub(super) mod compile_status {
         }
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn first_failure_message_uses_the_entire_slot_before_problems() {
+        let mut action_width = None;
+        for width in [610., 340.] {
+            let (mut app, mut visual, canvas) = pending_at(width);
+            for message in [
+                "unknown variable: diff".to_owned(),
+                "cannot reference heading ".repeat(16),
+            ] {
+                canvas.update(&mut app, |v, cx| {
+                    v.builds.failure = Some(Failure {
+                        count: 1,
+                        message: Some(message),
+                    });
+                    cx.notify();
+                });
+                visual.run_until_parked();
+                let label = visual
+                    .debug_bounds("preview-failure-message")
+                    .expect("error");
+                let action = visual.debug_bounds("preview-problems").expect("action");
+                assert_eq!(label.right() + px(6.), action.left());
+                assert!(label.size.width > px(0.));
+                assert_eq!(
+                    *action_width.get_or_insert(action.size.width),
+                    action.size.width
+                );
+            }
+        }
+    }
+
     #[test]
     fn first_failure_without_a_book_is_immediate_even_for_an_edit() {
         let (mut app, mut visual, canvas) = pending();

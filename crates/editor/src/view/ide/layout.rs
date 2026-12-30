@@ -7,6 +7,29 @@ use typeditor_theme::tokens::popup_frame;
 
 type Rect = Bounds<Pixels>;
 
+/// Measure the very same runs rendered by StyledText, including hard breaks
+/// and every soft wrap at the actual content width.
+pub(super) fn wrapped_extent(
+    w: &Window,
+    text: SharedString,
+    runs: &[gpui::TextRun],
+    font_size: Pixels,
+    line_height: Pixels,
+    width: Pixels,
+) -> Option<Size<Pixels>> {
+    let lines = w
+        .text_system()
+        .shape_text(text, font_size, runs, Some(width), None)
+        .ok()?;
+    let mut extent = size(px(0.), px(0.));
+    for line in lines {
+        let measured = line.size(line_height);
+        extent.width = extent.width.max(measured.width);
+        extent.height += measured.height;
+    }
+    Some(extent)
+}
+
 pub(super) fn place(safe: Rect, anchor: Rect, wanted: Size<Pixels>, left: Pixels) -> Option<Rect> {
     let below = safe.bottom() - anchor.bottom() - px(4.);
     let above = anchor.top() - safe.top() - px(4.);
@@ -186,11 +209,11 @@ impl EditorView {
                         .opacity(self.ide.popup.track.value())
                         .when(open, |d| {
                             d.occlude()
-                                .on_mouse_move(cx.listener(|v, _, _, cx| {
+                                // Occlusion shields the source. Let pointer events bubble
+                                // to GPUI's window selection layer for QuickDoc drags.
+                                .on_mouse_move(cx.listener(|v, _, _, _| {
                                     v.ide.hover_exit = None;
-                                    cx.stop_propagation();
                                 }))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                         });
                     result.push(self.layer(rect, frame));
@@ -262,7 +285,7 @@ impl EditorView {
                             Documentation::Requested
                         };
                 }
-                let list = self.menu_view(menu, rect.size.width, cx);
+                let list = self.menu_view(menu, rect.size.width, w, cx);
                 if menu.documentation != Documentation::Off
                     && let Some(doc) = &menu.preview
                 {

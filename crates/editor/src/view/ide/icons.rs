@@ -13,6 +13,8 @@ pub(super) enum Icon {
     Folder,
     Label,
     Bulb,
+    Refactor,
+    Error,
     Symbol,
 }
 
@@ -85,6 +87,22 @@ pub(super) fn draw(icon: Icon, color: u32) -> impl IntoElement {
                     path.curve_to(p(10., 11.), p(12.5, 8.));
                     &[&[(5, 11), (11, 11)], &[(6, 14), (10, 14)]]
                 }
+                Refactor => &[&[(2, 5), (13, 5), (10, 2)], &[(14, 11), (3, 11), (6, 14)]],
+                Error => &[
+                    &[
+                        (5, 2),
+                        (11, 2),
+                        (14, 5),
+                        (14, 11),
+                        (11, 14),
+                        (5, 14),
+                        (2, 11),
+                        (2, 5),
+                        (5, 2),
+                    ],
+                    &[(8, 4), (8, 9)],
+                    &[(8, 10), (8, 12)],
+                ],
                 Symbol => &[&[(8, 2), (14, 8), (8, 14), (2, 8), (8, 2)]],
             };
             for stroke in strokes {

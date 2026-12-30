@@ -13,6 +13,7 @@ use gpui_component::ActiveTheme;
 use std::{ops::Range, time::Duration};
 use typeditor_core::contracts::Severity;
 use typeditor_theme::contracts::{ROW_RADIUS, Rgb};
+use unicode_segmentation::UnicodeSegmentation;
 
 struct EditorElement {
     view: Entity<EditorView>,
@@ -146,6 +147,41 @@ fn paint_text(line: &ShapedLine, x: Pixels, baseline: Pixels, window: &mut Windo
         window,
         cx,
     );
+}
+
+/// The projection already excludes the gutter and rails. Keep the full shaped
+/// line cached on the row and fit only the paint copy to the current clip.
+fn fit_diagnostic<'a>(
+    line: &'a ShapedLine,
+    room: Pixels,
+    shape: impl Fn(String) -> ShapedLine,
+) -> Option<std::borrow::Cow<'a, ShapedLine>> {
+    use std::borrow::Cow;
+    if line.width <= room {
+        return Some(Cow::Borrowed(line));
+    }
+    let available = room - shape("…".into()).width;
+    if available <= px(0.) {
+        return None;
+    }
+    // Kerning and ligatures may change at the cut. Verify the shaped
+    // candidate including the ellipsis before letting it reach the mask.
+    let limit = line.index_for_x(available).unwrap_or(line.len());
+    let prefix = line
+        .text
+        .grapheme_indices(true)
+        .take_while(|(at, _)| *at <= limit)
+        .last()?
+        .0;
+    let mut text = line.text[..prefix].trim_end();
+    while !text.is_empty() {
+        let candidate = shape(format!("{text}…"));
+        if candidate.width <= room {
+            return Some(Cow::Owned(candidate));
+        }
+        text = &text[..text.grapheme_indices(true).next_back()?.0];
+    }
+    None
 }
 
 fn fragments(row: &Row, range: &Range<usize>, mut emit: impl FnMut(f32, f32)) {
@@ -578,35 +614,36 @@ impl EditorView {
                         )
                     });
                 }
+                let label_x = x + px(row.width + 16.);
                 if row.end_of_line
-                    && x + px(row.width + 52.) < viewport.right()
+                    && label_x >= viewport.left()
+                    && label_x < viewport.right()
                     && let Some(item) = diagnostic(row)
                 {
+                    let shape = |message: String| {
+                        let mut run = window.text_style().to_run(message.len());
+                        run.color = diagnostics::color(ui, item.severity);
+                        window.text_system().shape_line(
+                            message.into(),
+                            font_size * 0.85,
+                            &[run],
+                            None,
+                        )
+                    };
                     let mut cached = row.diagnostic.borrow_mut();
                     if cached
                         .as_ref()
                         .is_none_or(|(serial, _)| *serial != self.diagnostics_serial)
                     {
-                        let message: String = item
-                            .message
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .chars()
-                            .take(120)
-                            .collect();
-                        let mut run = window.text_style().to_run(message.len());
-                        run.color = diagnostics::color(ui, item.severity);
-                        let line = window.text_system().shape_line(
-                            message.into(),
-                            font_size * 0.85,
-                            &[run],
-                            None,
-                        );
+                        let line =
+                            shape(item.message.lines().next().unwrap_or_default().to_owned());
                         *cached = Some((self.diagnostics_serial, Box::new(line)));
                     }
-                    if let Some((_, line)) = cached.as_ref() {
-                        paint_text(line, x + px(row.width + 16.), baseline, window, cx);
+                    if let Some((_, line)) = cached.as_ref()
+                        && let Some(fitted) =
+                            fit_diagnostic(line, viewport.right() - label_x, shape)
+                    {
+                        paint_text(&fitted, label_x, baseline, window, cx);
                     }
                 }
                 if let Some(pair) = &self.pair {
@@ -713,7 +750,10 @@ impl Render for EditorView {
                 view: cx.entity(),
                 font,
             });
-        self.events(root, cx)
+        let popups = self.popups(window, cx);
+        let root = self.events(root, cx);
+        let editor = self
+            .lookup_events(root, cx)
             .id("typst-editor")
             .track_focus(&self.focus)
             .on_hover(cx.listener(|this, inside: &bool, _, cx| {
@@ -722,7 +762,7 @@ impl Render for EditorView {
                     this.leave_hover(cx)
                 }
             }))
-            .children(self.popups(window, cx))
+            .children(popups)
             .when_some(notice, |d, key| {
                 d.child(
                     div()
@@ -735,7 +775,8 @@ impl Render for EditorView {
                         .text_color(rgb(ui.diagnostic_warning))
                         .child(self.strings.text(key).to_owned()),
                 )
-            })
+            });
+        self.doc_copy_scope(editor, cx)
     }
 }
 
@@ -744,7 +785,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_match_preserves_syntax_contrast() {
+    fn continuation_diagnostic_fits_cjk_and_narrow_splits_without_changing_rows() {
+        use crate::view::tests::mounted;
+        use typeditor_core::contracts::DiagnosticItem;
+        let src = "很长的中文段落 ".repeat(25);
+        let (app, mut visual, editor) = mounted(&src);
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_soft_wrap(true, w, cx);
+                v.diagnostics = std::sync::Arc::new(diagnostics::Index::build(
+                    &v.path,
+                    &v.committed,
+                    &[DiagnosticItem {
+                        file_path: Some(v.path.clone()),
+                        severity: Severity::Error,
+                        line: None,
+                        col: None,
+                        byte_range: Some(0..3),
+                        message: "unknown variable: diff".into(),
+                        hints: vec![],
+                    }],
+                ));
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        app.read(|cx| {
+            let v = editor.read(cx);
+            let rows = v.projection.rows().map(|(row, _)| row).collect::<Vec<_>>();
+            assert!(rows.len() > 1);
+            let (last, first) = rows.split_last().expect("continuation");
+            assert!(last.end_of_line && first.iter().all(|r| r.diagnostic.borrow().is_none()));
+            let cached = last.diagnostic.borrow();
+            let (_, line) = cached.as_ref().expect("cached full diagnostic");
+            assert_eq!(line.text.as_str(), "unknown variable: diff");
+        });
+        visual.update(|w, _| {
+            let shape = |s: String| {
+                let run = w.text_style().to_run(s.len());
+                w.text_system().shape_line(s.into(), px(12.), &[run], None)
+            };
+            let line = shape("中文e\u{301}诊断信息".into());
+            let fit = |width| fit_diagnostic(&line, width, shape);
+            assert!(fit(px(1.)).is_none());
+            assert!(fit(shape("中…".into()).width - px(0.1)).is_none());
+            for sample in ["中…", "中文…", "中文e\u{301}…"] {
+                let width = shape(sample.into()).width + px(0.1);
+                assert_eq!(fit(width).expect("elision").text.as_str(), sample);
+            }
+            let narrow = fit(line.width - px(0.1)).expect("elide");
+            assert!(narrow.width < line.width && narrow.text.ends_with('…'));
+            assert_eq!(fit(line.width + px(0.1)).expect("full").text, line.text);
+        });
+    }
+
+    #[test]
+    fn active_match_and_quickdoc_preserve_syntax_contrast() {
         use typeditor_theme::contracts::{SyntaxRole::*, ThemeMode};
         use typeditor_theme::tokens::Theme;
 
@@ -769,7 +865,6 @@ mod tests {
                 let expected = 0.85 * f64::from(base[i]) + 0.15 * f64::from(beacon[i]);
                 assert_eq!(channel, expected.round() as u8);
             }
-            let bg = luminance(fill);
             for role in [
                 Text,
                 Heading,
@@ -792,8 +887,14 @@ mod tests {
                 Error,
             ] {
                 let fg = luminance(palette.syntax.color(role));
-                let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
-                assert!(ratio >= 4.5, "{mode:?} {role:?} on #{fill:06X}: {ratio}:1");
+                for background in [fill, palette.ui.bg_elevated, palette.ui.bg_editor] {
+                    let bg = luminance(background);
+                    let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                    assert!(
+                        ratio >= 4.5,
+                        "{mode:?} {role:?} on #{background:06X}: {ratio}:1"
+                    );
+                }
             }
         }
     }

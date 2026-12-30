@@ -130,17 +130,6 @@ fn commands(sections: Sections) -> impl Iterator<Item = (bool, MenuCommand)> {
         })
 }
 
-pub(super) fn bottom_indicator(blue: u32) -> Div {
-    div()
-        .absolute()
-        .bottom(px(1.))
-        .left_0()
-        .right_0()
-        .flex()
-        .justify_center()
-        .child(div().w(px(14.)).h(px(2.)).rounded(px(1.)).bg(rgb(blue)))
-}
-
 impl MenuCommand {
     fn glyph(self) -> &'static str {
         match self {
@@ -367,12 +356,13 @@ impl Workbench {
     }
 
     pub(super) fn title(&self, width: f32, cx: &mut Cx) -> TitleBar {
-        let mut bar = row()
-            .w_full()
-            .min_w_0()
-            .gap(px(2.))
-            .pr(px(6.))
-            .child(assets::BrandMark(22.));
+        let mut bar = row().w_full().min_w_0().gap(px(2.)).pr(px(6.)).child(
+            div()
+                .debug_selector(|| "title-brand-mark".into())
+                .flex_shrink_0()
+                .mr(px(8.))
+                .child(assets::BrandMark(22.)),
+        );
         if !cfg!(target_os = "macos") {
             if width >= 1100. {
                 for &(label, items) in GROUPS {
@@ -555,11 +545,11 @@ impl Workbench {
                 self.panel_toggle(glyph, active, ui.bg_window, cx, move |s, w, cx| {
                     s.menu_command(&op, w, cx)
                 })
+                .debug_selector(move || format!("title-toggle-{glyph}"))
                 .aria_label(tip.clone())
                 .size(px(26.))
                 .px_0()
                 .when(!enabled, |d| d.opacity(0.45).cursor_default())
-                .when(active, |d| d.child(bottom_indicator(palette.blue)))
                 .child(icon(
                     glyph,
                     16.,

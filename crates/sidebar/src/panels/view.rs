@@ -676,8 +676,25 @@ impl Sidebar {
         let scale = window.scale_factor();
         px(((PANE_PADDING_X + 30. * index as f32) * scale).round() / scale)
     }
+    fn outline_filter_button(mode: ThemeMode, host: u32, kind: OutlineKind, active: bool) -> Div {
+        let surface = mode.surfaces();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(26.))
+            .rounded(px(BUTTON_RADIUS))
+            .cursor_pointer()
+            .border_2()
+            .border_color(transparent_black())
+            .text_color(rgb(surface.icon(rows::outline_role(kind))))
+            .when(active, |d| d.bg(rgb(surface.active_bg(host))))
+            .when(!active, |d| {
+                d.hover(move |d| d.bg(rgba(surface.toolbar_hover_rgba)))
+            })
+    }
     fn outline_filters(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let surface = self.mode.surfaces();
         let indicator = self.indicator;
         let mut bar = div()
             .debug_selector(|| "outline-filters".into())
@@ -696,44 +713,20 @@ impl Sidebar {
                     .px(px(10.))
             };
             let focus = &self.filter_focus[index];
-            let mut button = div()
-                .id(("outline-filter", index))
-                .absolute()
-                .top_0()
-                .left(Self::outline_left(index, window))
-                .debug_selector(move || format!("outline-filter-{glyph}"))
-                .track_focus(focus)
-                .tab_index(index as isize)
-                .role(Role::Button)
-                .aria_label(label.clone())
-                .aria_toggled(active.into())
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .size(px(26.))
-                .rounded(px(BUTTON_RADIUS))
-                .cursor_pointer()
-                .border_2()
-                .border_color(transparent_black())
-                .focus_visible(move |d| d.border_color(rgb(indicator)))
-                .text_color(rgb(surface.icon(rows::outline_role(kind))))
-                .when(active, |d| {
-                    d.bg(rgb(surface.active_bg(self.ui.bg_sidebar))).child(
-                        div()
-                            .absolute()
-                            .bottom(px(1.))
-                            .left(px(4.))
-                            .w(px(14.))
-                            .h(px(2.))
-                            .rounded(px(1.))
-                            .bg(rgb(surface.blue)),
-                    )
-                })
-                .when(!active, |d| {
-                    d.hover(move |d| d.bg(rgba(surface.toolbar_hover_rgba)))
-                })
-                .child(rows::icon(glyph));
+            let mut button =
+                Self::outline_filter_button(self.mode, self.ui.bg_sidebar, kind, active)
+                    .id(("outline-filter", index))
+                    .absolute()
+                    .top_0()
+                    .left(Self::outline_left(index, window))
+                    .debug_selector(move || format!("outline-filter-{glyph}"))
+                    .track_focus(focus)
+                    .tab_index(index as isize)
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .aria_toggled(active.into())
+                    .focus_visible(move |d| d.border_color(rgb(indicator)))
+                    .child(rows::icon(glyph));
             if focus.is_focused(window) && window.last_input_was_keyboard() {
                 let view = tip(label.clone()).build(window, cx);
                 button = button.child(deferred(
@@ -1095,6 +1088,30 @@ impl Render for Sidebar {
 mod tests {
     use super::{ISLAND_RADIUS, ROW_RADIUS, Sidebar, SidebarModel, SidebarTab, inset_padding};
     use typeditor_theme::contracts::{ISLAND_GAP, ROW_INSET};
+
+    #[test]
+    fn outline_filters_use_the_sidebar_fill_and_keep_their_icon_tint() {
+        use gpui::{Styled, rgb};
+        use typeditor_theme::{
+            contracts::{ThemeMode, ThemeProvider},
+            tokens::Theme,
+        };
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let host = Theme::new(mode).ui().bg_sidebar;
+            let wash = mode.surfaces().active_bg(host);
+            assert_ne!(wash, host);
+            for (kind, _, _) in super::OUTLINE_FILTERS {
+                let mut active = Sidebar::outline_filter_button(mode, host, kind, true);
+                let mut idle = Sidebar::outline_filter_button(mode, host, kind, false);
+                assert_eq!(active.style().background, Some(rgb(wash).into()));
+                assert_eq!(idle.style().background, None);
+                let tint = mode.surfaces().icon(super::rows::outline_role(kind));
+                assert_eq!(active.style().text.color, Some(rgb(tint).into()));
+                assert_eq!(idle.style().text.color, active.style().text.color);
+            }
+        }
+    }
 
     #[test]
     fn outline_filter_order_matches_the_icon_and_toggle_contract() {

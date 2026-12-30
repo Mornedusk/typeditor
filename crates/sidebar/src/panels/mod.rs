@@ -21,8 +21,9 @@ pub use packages::{ImportEdit, PackageCatalog, PackagePaths, PackageRow, plan_im
 use std::path::{Path, PathBuf};
 pub use view::{DraggedWorkspacePath, Sidebar, SidebarEvent, reveal, search_field};
 
-pub const TABS: [SidebarTab; 4] = [
+pub const TABS: [SidebarTab; 5] = [
     SidebarTab::Files,
+    SidebarTab::Search,
     SidebarTab::Outline,
     SidebarTab::Packages,
     SidebarTab::Symbols,
@@ -92,7 +93,7 @@ pub struct SidebarModel {
     placement: Placement,
     wide_visibility: Option<bool>,
     available: f32,
-    lists: [List; 4],
+    lists: [List; TABS.len()],
     root: Option<PathBuf>,
     main: Option<PathBuf>,
     mode: Option<InsertionMode>,

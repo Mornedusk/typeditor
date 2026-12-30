@@ -2,8 +2,8 @@
 use super::METRICS;
 use super::Theme;
 pub use crate::contracts::{
-    BUTTON_RADIUS, DIALOG_RADIUS, ISLAND_GAP, ISLAND_RADIUS, POPOVER_RADIUS, ROW_INSET, ROW_RADIUS,
-    TAB_RADIUS,
+    BUTTON_RADIUS, CARD_RADIUS, CHECKBOX_RADIUS, CONTROL_RADIUS, DIALOG_RADIUS, ISLAND_GAP,
+    ISLAND_RADIUS, MODAL_RADIUS, PAPER_RADIUS, POPOVER_RADIUS, ROW_INSET, ROW_RADIUS, TAB_RADIUS,
 };
 use crate::contracts::{MotionKind, MotionPhase, MotionTokens, Rgb, ThemeMode, ThemeProvider};
 use std::time::Duration;
@@ -82,7 +82,7 @@ impl Theme {
         self.pair(0x777C85, 0x81858D)
     }
     pub const fn control_border(self) -> Rgb {
-        self.pair(0x64676C, 0x929498)
+        self.0.surfaces().control_border
     }
     pub fn link(self) -> Rgb {
         self.syntax().link
@@ -97,10 +97,11 @@ impl Theme {
         self.0.surfaces().file_icon_image
     }
     pub const fn primary_button_bg(self, hovered: bool) -> Rgb {
+        let surface = self.0.surfaces();
         if hovered {
-            self.pair(0x4774CB, 0x3061C2)
+            surface.primary_hover
         } else {
-            0x3871E1
+            surface.primary
         }
     }
     pub fn pill(self, active: bool, hovered: bool) -> PillStyle {

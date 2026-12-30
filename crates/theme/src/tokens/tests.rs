@@ -1,5 +1,5 @@
 use super::*;
-use crate::contracts::{I18nBundle, Locale, TextKey, Translator};
+use crate::contracts::{I18nBundle, IconRole, Locale, TextKey, Translator};
 
 const ROLES: [(SyntaxRole, Rgb, Rgb); 19] = [
     (SyntaxRole::Text, 0xBCBEC4, 0x080808),
@@ -26,7 +26,7 @@ const MODES: [Theme; 2] = [Theme::new(ThemeMode::Dark), Theme::new(ThemeMode::Li
 #[test]
 fn frame_palette() {
     for (th, frame, canvas, island, pop) in [
-        (MODES[0], 0x26282C, 0x131417, 0x191A1C, 0x26282C),
+        (MODES[0], 0x26282C, 0x131417, 0x191A1C, 0x33363D),
         (MODES[1], 0xEBECF0, 0xE6E8EC, 0xFFFFFF, 0xFFFFFF),
     ] {
         let ui = th.ui();
@@ -70,6 +70,34 @@ fn assert_contrast(foreground: Rgb, background: Rgb, minimum: f64) {
         ratio >= minimum,
         "#{foreground:06X} on #{background:06X} has contrast {ratio}, expected at least {minimum}"
     );
+}
+
+#[test]
+fn semantic_ink_is_legible_on_selected_surfaces() {
+    for (mode, worst_case_base) in [(ThemeMode::Dark, 0x33363D), (ThemeMode::Light, 0xE4E7EC)] {
+        let s = mode.surfaces();
+        let bg = s.active_bg(worst_case_base);
+        for role in [
+            IconRole::Neutral,
+            IconRole::Blue,
+            IconRole::Emerald,
+            IconRole::Crimson,
+            IconRole::Azure,
+            IconRole::Violet,
+            IconRole::Amber,
+            IconRole::Teal,
+            IconRole::Sand,
+        ] {
+            assert_contrast(s.icon(role), bg, 4.5);
+        }
+        assert_contrast(s.control_border, bg, 3.);
+        for fill in [s.primary, s.primary_hover, s.primary_pressed] {
+            assert_contrast(s.primary_button_fg, fill, 4.5);
+            if let Some(border) = s.primary_border {
+                assert_contrast(border, fill, 3.);
+            }
+        }
+    }
 }
 
 #[test]
@@ -179,16 +207,16 @@ fn selected_tabs() {
 #[test]
 fn geometry() {
     assert_eq!(PILL.slot_height - 2. * PILL.padding_y, 28.);
-    assert_eq!(ISLAND_RADIUS - ISLAND_GAP, ROW_RADIUS);
+    assert_eq!(ISLAND_RADIUS - ROW_INSET, ROW_RADIUS);
     assert_eq!(
         (PILL.radius, BUTTON_RADIUS, POPOVER_RADIUS, DIALOG_RADIUS),
-        (6., 4., 10., 10.)
+        (6., 4., 8., 10.)
     );
 }
 #[test]
 fn primary_actions() {
     for t in MODES {
-        assert_eq!(t.primary_button_bg(false), 0x3871E1);
+        assert_eq!(t.primary_button_bg(false), 0x3062C6);
         assert_ne!(t.primary_button_bg(true), t.primary_button_bg(false));
     }
 }

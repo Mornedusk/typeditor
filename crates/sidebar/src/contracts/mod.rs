@@ -6,6 +6,7 @@ pub use typeditor_core::contracts::AppIntent;
 pub enum SidebarTab {
     #[default]
     Files,
+    Search,
     Outline,
     Packages,
     Symbols,

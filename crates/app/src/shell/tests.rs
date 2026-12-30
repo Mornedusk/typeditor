@@ -2186,7 +2186,7 @@ mod motion_tests {
         let (_tmp, app, mut v, shell) = project_window("= Hello");
         for scale in [1., 1.25, 1.5, 2.] {
             v.simulate_scale_factor_change(scale);
-            for tab in [Files, Outline, Packages, Symbols] {
+            for tab in [Files, Search, Outline, Packages, Symbols] {
                 change(&mut v, &shell, |s, _, cx| {
                     s.session
                         .sidebar

@@ -91,6 +91,7 @@ pub fn reveal(path: &std::path::Path) -> std::io::Result<()> {
 fn labels(tab: SidebarTab) -> (Key, Key) {
     match tab {
         SidebarTab::Files => (Key::SidebarFiles, Key::FilterFiles),
+        SidebarTab::Search => (Key::SidebarSearch, Key::SearchInFiles),
         SidebarTab::Outline => (Key::SidebarOutline, Key::SearchOutline),
         SidebarTab::Packages => (Key::SidebarPackages, Key::SearchPackages),
         SidebarTab::Symbols => (Key::SidebarSymbols, Key::SearchSymbols),
@@ -116,8 +117,8 @@ pub struct Sidebar {
     focus: FocusHandle,
     scope_open: bool,
     filter_focus: [FocusHandle; OUTLINE_FILTERS.len()],
-    inputs: [Entity<InputState>; 4],
-    scroll: [UniformListScrollHandle; 4],
+    inputs: [Entity<InputState>; TABS.len()],
+    scroll: [UniformListScrollHandle; TABS.len()],
     paths: PackagePaths,
     package_generation: u64,
     local_loaded: bool,
@@ -229,6 +230,7 @@ impl Sidebar {
     fn height(tab: SidebarTab) -> f32 {
         match tab {
             SidebarTab::Files | SidebarTab::Outline => 24.,
+            SidebarTab::Search => 26.,
             SidebarTab::Symbols | SidebarTab::Packages => 34.,
         }
     }
@@ -989,6 +991,8 @@ impl Sidebar {
             let message = if self.model.has_more() || indexing {
                 self.continue_search(window, cx);
                 Key::Indexing
+            } else if tab == SidebarTab::Search {
+                Key::NoSearchResults
             } else {
                 Key::NoResults
             };
@@ -1046,7 +1050,7 @@ impl Render for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::{ISLAND_RADIUS, ROW_RADIUS, Sidebar, SidebarModel, SidebarTab, inset_padding};
-    use typeditor_theme::contracts::ISLAND_GAP;
+    use typeditor_theme::contracts::{ISLAND_GAP, ROW_INSET};
 
     #[test]
     fn outline_filter_order_matches_the_icon_and_toggle_contract() {
@@ -1069,6 +1073,7 @@ mod tests {
     fn tree_scroll_round_trips_and_insets_count_the_snapped_border() {
         for (tab, height) in [
             (SidebarTab::Files, 24.),
+            (SidebarTab::Search, 26.),
             (SidebarTab::Outline, 24.),
             (SidebarTab::Packages, 34.),
             (SidebarTab::Symbols, 34.),
@@ -1081,7 +1086,7 @@ mod tests {
         }
         for (scale, stroke) in [(1., 1.), (1.25, 1.), (1.5, 1.), (1.75, 2.), (2., 2.)] {
             let inset = inset_padding(scale) + stroke / scale;
-            assert_eq!(ROW_RADIUS + ISLAND_GAP, ISLAND_RADIUS);
+            assert_eq!(ROW_RADIUS + ROW_INSET, ISLAND_RADIUS);
             assert_eq!(240. - 2. * (ISLAND_GAP + inset), 220.);
         }
     }

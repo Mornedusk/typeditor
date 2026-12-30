@@ -8,7 +8,7 @@
 //! let theme = Theme::new(ThemeMode::Dark);
 //! let active = theme.pill(true, false);
 //! assert_eq!(active.background, Some(theme.tab_selected_bg()));
-//! assert_eq!(ISLAND_RADIUS, 10.);
+//! assert_eq!(ISLAND_RADIUS, 8.);
 //!
 //! let mut strings = I18nBundle::default();
 //! assert_eq!(strings.text(TextKey::PinSidebar), "固定");

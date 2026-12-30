@@ -14,7 +14,9 @@ use smallvec::SmallVec;
 use std::time::Duration;
 
 use typeditor_theme::{
-    contracts::{ISLAND_GAP, MotionKind, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH as TRACK},
+    contracts::{
+        ISLAND_GAP, MotionKind, PAPER_RADIUS, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH as TRACK, ThemeMode,
+    },
     tokens::scrollbar::paint_vertical_scrollbar,
 };
 
@@ -532,9 +534,13 @@ impl PreviewCanvas {
         bounds: Bounds<Pixels>,
         region: TileRect,
     ) {
+        let opacity = match self.mode {
+            ThemeMode::Light => 0.08,
+            ThemeMode::Dark => 0.16,
+        };
         let shadow =
-            BoxShadow::new(px(0.), px(2.), gpui::black().opacity(0.14)).blur_radius(px(8.));
-        window.paint_drop_shadows(bounds, px(2.).into(), &[shadow]);
+            BoxShadow::new(px(0.), px(2.), gpui::black().opacity(opacity)).blur_radius(px(6.));
+        window.paint_drop_shadows(bounds, px(PAPER_RADIUS).into(), &[shadow]);
         let dark = self.paper == PaperColorMode::DarkPaper;
         let paper: Hsla = rgb(if dark {
             self.surfaces.dark_paper_bg
@@ -542,7 +548,7 @@ impl PreviewCanvas {
             self.ui.bg_paper
         })
         .into();
-        window.paint_quad(fill(bounds, paper).corner_radii(px(2.)));
+        window.paint_quad(fill(bounds, paper).corner_radii(px(PAPER_RADIUS)));
         let Some(sequence) = self.book.as_ref().map(|b| b.snapshot.sequence) else {
             return;
         };

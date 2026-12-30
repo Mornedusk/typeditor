@@ -1,0 +1,162 @@
+use super::*;
+use std::{io, thread};
+
+struct Peer {
+    client: LspClient,
+    from_client: Receiver<Value>,
+    to_client: Sender<io::Result<Value>>,
+    join: thread::JoinHandle<std::result::Result<bool, LspStatus>>,
+}
+
+impl Peer {
+    fn new() -> Self {
+        let (commands, rx) = bounded(8);
+        let (stop, shutdown) = bounded(1);
+        let (wake, cancel) = bounded(1);
+        let state = Arc::new(State::default());
+        let client = LspClient {
+            state: state.clone(),
+            commands,
+            stop,
+            wake,
+        };
+        let mut session = Session::new(
+            std::env::temp_dir(),
+            LspConfig::default(),
+            state,
+            rx,
+            shutdown,
+            cancel,
+        );
+        let (outgoing, from_client) = bounded(64);
+        let (to_client, incoming) = bounded(64);
+        let join = thread::spawn(move || session.serve(&Transport { outgoing, incoming }));
+        Self {
+            client,
+            from_client,
+            to_client,
+            join,
+        }
+    }
+    fn next(&self) -> Value {
+        self.from_client
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+    }
+    fn send(&self, msg: Value) {
+        self.to_client.send(Ok(msg)).unwrap()
+    }
+    fn init(&self, version: &str) {
+        let msg = self.next();
+        assert_eq!(msg["method"], "initialize");
+        let opts = &msg["params"]["initializationOptions"];
+        assert_eq!(opts["exportPdf"], "never");
+        assert_eq!(opts["formatterMode"], "disable");
+        self.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{
+            "capabilities":{"positionEncoding":"utf-8"},"serverInfo":{"name":"tinymist","version":version}}}));
+    }
+}
+
+#[test]
+fn configuration_supersession_explicit_cancel_and_shutdown() {
+    let peer = Peer::new();
+    peer.init("0.15.14");
+    assert_eq!(peer.next()["method"], "initialized");
+    peer.send(json!({"jsonrpc":"2.0","id":"config","method":"workspace/configuration",
+        "params":{"items":[{"section":"tinymist.exportPdf"},{"section":"tinymist.systemFonts"},{"section":"unknown"}]}}));
+    let config = peer.next();
+    assert_eq!(config["id"], "config");
+    assert_eq!(config["result"], json!(["never", true, null]));
+    for method in [
+        "client/registerCapability",
+        "window/workDoneProgress/create",
+    ] {
+        peer.send(json!({"id":7,"method":method}));
+        assert_eq!(peer.next(), json!({"jsonrpc":"2.0","id":7,"result":null}));
+    }
+    let path = std::env::temp_dir().join("稿.typ");
+    peer.client.open_document(&path, "中🙂").unwrap();
+    assert_eq!(peer.next()["method"], "textDocument/didOpen");
+    let first = peer.client.hover(&path, 7);
+    let msg = peer.next();
+    assert_eq!(msg["params"]["position"]["character"], 7);
+    let second = peer.client.hover(&path, 3);
+    let cancel = peer.next();
+    assert_eq!(cancel["method"], "$/cancelRequest");
+    assert_eq!(cancel["params"]["id"], msg["id"]);
+    assert_eq!(
+        first.recv_timeout(Duration::from_secs(1)),
+        Err(LspError::Cancelled)
+    );
+    let next = peer.next();
+    assert!(next["id"].as_u64() > msg["id"].as_u64());
+    peer.send(json!({"id":msg["id"],"result":{"contents":"stale"}}));
+    second.cancel();
+    assert_eq!(peer.next()["params"]["id"], next["id"]);
+    assert_eq!(
+        second.recv_timeout(Duration::from_secs(1)),
+        Err(LspError::Cancelled)
+    );
+    let stale = peer.client.complete(&path, 7);
+    let id = peer.next()["id"].clone();
+    peer.client.change_document(&path, "abc").unwrap();
+    assert_eq!(peer.next()["params"]["id"], id);
+    assert_eq!(peer.next()["params"]["textDocument"]["version"], 2);
+    assert_eq!(
+        stale.recv_timeout(Duration::from_secs(1)),
+        Err(LspError::Cancelled)
+    );
+    peer.client.shutdown();
+    let shutdown = peer.next();
+    assert_eq!(shutdown["method"], "shutdown");
+    peer.send(json!({"id":shutdown["id"],"result":null}));
+    assert_eq!(peer.next()["method"], "exit");
+    drop(peer.to_client);
+    assert_eq!(peer.join.join().unwrap(), Ok(true));
+}
+
+#[test]
+fn rejects_incompatible_server_and_detects_crash() {
+    let peer = Peer::new();
+    peer.init("0.14.0");
+    assert!(matches!(
+        peer.join.join().unwrap(),
+        Err(LspStatus::Unavailable { .. })
+    ));
+    let peer = Peer::new();
+    peer.init("0.15.14");
+    assert_eq!(peer.next()["method"], "initialized");
+    peer.to_client
+        .send(Err(io::ErrorKind::BrokenPipe.into()))
+        .unwrap();
+    assert!(matches!(
+        peer.join.join().unwrap(),
+        Err(LspStatus::Failed { .. })
+    ));
+}
+
+#[test]
+fn request_deadline_cancels_unresponsive_peer() {
+    let peer = Peer::new();
+    peer.init("0.15.14");
+    let _ = peer.next();
+    let path = std::env::temp_dir().join("main.typ");
+    peer.client.open_document(&path, "test").unwrap();
+    let _ = peer.next();
+    let (tx, rx) = bounded(1);
+    peer.client
+        .send(Command::Query(Query {
+            path,
+            method: "textDocument/hover",
+            scope: Scope::Cursor(0),
+            cancelled: Arc::default(),
+            deadline: Instant::now() + Duration::from_millis(100),
+            finish: Box::new(move |r| tx.send(r.err()).unwrap()),
+        }))
+        .unwrap();
+    let msg = peer.next();
+    assert_eq!(peer.next()["params"]["id"], msg["id"]);
+    assert_eq!(rx.recv().unwrap(), Some(LspError::Timeout));
+    drop(peer.to_client);
+    assert!(peer.join.join().unwrap().is_err());
+}

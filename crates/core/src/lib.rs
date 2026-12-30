@@ -1,4 +1,5 @@
 pub mod contracts;
+pub mod lsp;
 pub mod outline;
 mod paths;
 pub mod search;

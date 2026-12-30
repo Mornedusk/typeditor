@@ -1,0 +1,256 @@
+use super::*;
+use crate::paths::key;
+use crossbeam_channel::{never, select_biased};
+use std::collections::HashMap;
+use transport::Transport;
+
+mod queries;
+mod rpc;
+
+pub(super) struct Document {
+    pub path: PathBuf,
+    pub text: Rope,
+    pub version: i64,
+}
+
+struct Flight {
+    query: Query,
+    id: u64,
+    result: Option<Value>,
+    types: HashMap<u64, (usize, String)>,
+    inferred: Vec<LspInlayHint>,
+}
+
+pub(super) struct Session {
+    root: PathBuf,
+    main: Option<PathBuf>,
+    config: LspConfig,
+    state: Arc<State>,
+    commands: Receiver<Command>,
+    stop: Receiver<()>,
+    wake: Receiver<()>,
+    docs: HashMap<PathBuf, Document>,
+    encoding: Encoding,
+    next_id: u64,
+    pending: Vec<Flight>,
+}
+
+impl Session {
+    pub fn new(
+        root: PathBuf,
+        config: LspConfig,
+        state: Arc<State>,
+        commands: Receiver<Command>,
+        stop: Receiver<()>,
+        wake: Receiver<()>,
+    ) -> Self {
+        Self {
+            root: crate::paths::normal(&root),
+            config,
+            state,
+            commands,
+            stop,
+            wake,
+            main: None,
+            docs: HashMap::new(),
+            encoding: Encoding::default(),
+            next_id: 0,
+            pending: vec![],
+        }
+    }
+
+    pub fn run(mut self) {
+        loop {
+            let status = if self.config.enabled {
+                self.state.set(LspStatus::Starting);
+                match self.connect() {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(status) => status,
+                }
+            } else {
+                LspStatus::Stopped
+            };
+            self.state.set(status);
+            // Keep snapshots while disabled or failed. A config update explicitly
+            // retries startup, avoiding a crash/relaunch loop on broken installs.
+            loop {
+                select_biased! {
+                    recv(self.stop) -> _ => return self.state.set(LspStatus::Stopped),
+                    recv(self.commands) -> cmd => match cmd {
+                        Err(_) => return,
+                        Ok(Command::Config(config)) => {
+                            self.config = config;
+                            break;
+                        }
+                        Ok(Command::Query(q)) => (q.finish)(Err(LspError::Stopped)),
+                        Ok(cmd) => { let _ = self.document(cmd, None); }
+                    },
+                }
+            }
+        }
+        self.state.set(LspStatus::Stopped);
+    }
+
+    fn connect(&mut self) -> std::result::Result<bool, LspStatus> {
+        let path = locate::locate(&self.config)?;
+        let (process, io) =
+            transport::start(&path, &self.root).map_err(|e| LspStatus::Unavailable {
+                reason: format!("{}: {e}", path.display()),
+            })?;
+        self.state.pid.store(process.child.id(), Ordering::Release);
+        let result = self.serve(&io);
+        drop(process);
+        self.state.pid.store(0, Ordering::Release);
+        for f in self.pending.drain(..) {
+            (f.query.finish)(Err(LspError::Stopped));
+        }
+        result
+    }
+
+    fn serve(&mut self, io: &Transport) -> std::result::Result<bool, LspStatus> {
+        let failed = |e: LspError| LspStatus::Failed {
+            message: e.to_string(),
+        };
+        let init = match self.initialize(io) {
+            Ok(init) => init,
+            Err(LspError::Stopped) => return Ok(true),
+            Err(e) => return Err(failed(e)),
+        };
+        let info = &init["serverInfo"];
+        let version = info["version"].as_str().unwrap_or_default();
+        if info["name"] != "tinymist"
+            || !version
+                .strip_prefix("0.15.")
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        {
+            return Err(LspStatus::Unavailable {
+                reason: format!("Expected Tinymist 0.15.x, received {info}"),
+            });
+        }
+        self.encoding = match init["capabilities"]["positionEncoding"].as_str() {
+            Some("utf-8") => Encoding::Utf8,
+            None | Some("utf-16") => Encoding::Utf16,
+            Some(s) => {
+                return Err(failed(protocol(format!(
+                    "Unsupported position encoding {s}"
+                ))));
+            }
+        };
+        io.notify("initialized", json!({})).map_err(failed)?;
+        for doc in self.docs.values() {
+            io.open(doc).map_err(failed)?;
+        }
+        if self.main.is_some() {
+            self.pin(io).map_err(failed)?;
+        }
+        self.state.set(LspStatus::Ready {
+            version: version.to_owned(),
+        });
+        let stop = self.dispatch(io).map_err(failed)?;
+        self.shutdown(io);
+        Ok(stop)
+    }
+
+    fn dispatch(&mut self, io: &Transport) -> Result<bool> {
+        loop {
+            self.cancel(io, |_| false)?;
+            let timeout = self
+                .pending
+                .iter()
+                .map(|f| f.query.deadline)
+                .min()
+                .map(crossbeam_channel::at)
+                .unwrap_or_else(never);
+            select_biased! {
+                recv(self.stop) -> _ => return Ok(true),
+                recv(timeout) -> _ => continue,
+                recv(self.wake) -> _ => continue,
+                recv(self.commands) -> cmd => match cmd {
+                    Err(_) => return Ok(true),
+                    Ok(Command::Query(q)) => self.submit(io, q)?,
+                    Ok(Command::Config(config)) => {
+                        let restart = !config.enabled || self.config.override_path != config.override_path;
+                        self.config = config;
+                        if restart { return Ok(false); }
+                        self.cancel(io, |_| true)?;
+                        io.notify("workspace/didChangeConfiguration",
+                            json!({"settings": {"tinymist": self.options()}}))?;
+                    }
+                    Ok(cmd) => {
+                        self.cancel(io, |_| true)?;
+                        self.document(cmd, Some(io))?;
+                    }
+                },
+                recv(io.incoming) -> frame => {
+                    let msg = frame.map_err(protocol)?.map_err(protocol)?;
+                    if let Some(id) = self.response_id(io, &msg)? {
+                        self.resolve(id, msg);
+                    }
+                },
+            }
+        }
+    }
+
+    fn document(&mut self, cmd: Command, io: Option<&Transport>) -> Result<()> {
+        match cmd {
+            Command::Open(path, text) | Command::Change(path, text) => {
+                let k = key(&path);
+                if let Some(doc) = self.docs.get_mut(&k) {
+                    doc.version += 1;
+                    doc.text = text;
+                    if let Some(io) = io {
+                        io.notify(
+                            "textDocument/didChange",
+                            json!({
+                                "textDocument":{"uri":uri(&doc.path)?,"version":doc.version},
+                                "contentChanges":[{"text":doc.text.to_string()}]
+                            }),
+                        )?;
+                    }
+                } else {
+                    let doc = Document {
+                        path: crate::paths::normal(&path),
+                        text,
+                        version: 1,
+                    };
+                    if let Some(io) = io {
+                        io.open(&doc)?;
+                    }
+                    self.docs.insert(k, doc);
+                }
+            }
+            Command::Close(path) => {
+                if let Some(doc) = self.docs.remove(&key(&path))
+                    && let Some(io) = io
+                {
+                    io.notify(
+                        "textDocument/didClose",
+                        json!({"textDocument":{"uri":uri(&doc.path)?}}),
+                    )?;
+                }
+            }
+            Command::Save(path) => {
+                if let Some(io) = io
+                    && let Some(doc) = self.docs.get(&key(&path))
+                {
+                    io.notify(
+                        "textDocument/didSave",
+                        json!({"textDocument":{"uri":uri(&doc.path)?}}),
+                    )?;
+                }
+            }
+            Command::Main(path) => {
+                self.main = path.as_deref().map(crate::paths::normal);
+                if let Some(io) = io {
+                    self.pin(io)?;
+                }
+            }
+            Command::Config(_) | Command::Query(_) => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

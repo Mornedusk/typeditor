@@ -212,11 +212,13 @@ impl Workbench {
         self.nav.follow_serial += 1;
         self.nav.settled = None;
         self.activity.perf = PerfSnapshot::default();
+        self.activity.hud = None;
         self.activity.memory = MemoryStatus::default();
         self.session.drawer = Drawer::default();
         self.session.export = Export::default();
         self.layout.tab_strip.invalidate();
         self.rotate_assistant(p.root(), w, cx);
+        p.start_lsp(self.settings.language_config(), cx);
         if !retain {
             self.nav.history = title::History::default();
             self.session.tabs.clear();
@@ -233,6 +235,7 @@ impl Workbench {
                 v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
                 v.set_ide(Some(p.compiler.clone()), cx);
                 v.set_build(p.wanted, cx);
+                p.bind_lsp(v, &t.path, cx);
             })
         }
         self.session.folder = None;
@@ -271,11 +274,13 @@ impl Workbench {
             v.set_ide(Some(p.compiler.clone()), cx);
             v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
             self.style_editor(v, w, cx);
+            p.bind_lsp(v, &doc.path, cx);
             if let Some(publication) = p.current() {
                 v.publish(publication, w, cx);
             }
         });
         let subs = vec![
+            cx.subscribe_in(&view, w, Self::lsp_editor_event),
             cx.observe_in(&view, w, |s, view, w, cx| {
                 s.resume_auto_save(&view, w, cx);
                 if s.editor().as_ref() == Some(&view) {
@@ -365,6 +370,10 @@ impl Workbench {
         let id = edit.id;
         let rev = edit.new_rev;
         if let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id) {
+            p.sync_document(
+                lsp_panel::Document::Change(tab.path.clone(), tab.view.read(cx).snapshot()),
+                cx,
+            );
             self.layout.tab_strip.dirty(id, tab.saved != rev);
         }
         match p.vfs.apply_edit(edit) {
@@ -730,6 +739,10 @@ impl Workbench {
                 s.layout.tab_strip.dirty(id, false);
                 view.update(cx, |v, cx| {
                     v.reload_document(doc.doc, cx);
+                    p.sync_document(
+                        lsp_panel::Document::Change(t.path.clone(), v.snapshot()),
+                        cx,
+                    );
                     v.set_build(p.wanted, cx);
                     let old = std::mem::replace(&mut t.disk, v.snapshot());
                     cx.background_spawn(async move { drop(old) }).detach();
@@ -780,6 +793,11 @@ impl Workbench {
     }
     pub(super) fn remove_tab(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
         if let Some(p) = &mut self.session.project {
+            if let Some(tab) = self.session.tabs.iter().find(|t| t.id == id) {
+                p.sync_document(lsp_panel::Document::Close(tab.path.clone()), cx);
+                tab.view
+                    .update(cx, |v, cx| v.set_lsp_client(None, None, cx));
+            }
             p.tab_task(cx, move |vfs| vfs.release_clean(id)).detach();
         }
         self.nav.history.remove(TabId::Text(id));

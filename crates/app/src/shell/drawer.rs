@@ -1,4 +1,4 @@
-//! Two virtualized views over project diagnostics and bounded build history.
+//! Independently anchored, virtualized project tool windows.
 use super::*;
 use settings::Label as L;
 use std::collections::HashSet;
@@ -126,21 +126,49 @@ impl DiagnosticDetail {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Page {
+    Problems,
+    Build,
+    Lsp,
+    References,
+}
+impl Page {
+    fn for_key(key: K) -> Option<Self> {
+        match key {
+            K::DrawerProblems => Some(Self::Problems),
+            K::DrawerBuildLog => Some(Self::Build),
+            _ => None,
+        }
+    }
+    fn label(self, s: &Workbench) -> String {
+        match self {
+            Self::Problems => s.t(K::DrawerProblems),
+            Self::Build => s.t(K::DrawerBuildLog),
+            Self::Lsp => "Tinymist LSP".into(),
+            Self::References => s.bilingual("引用", "References").into(),
+        }
+    }
+}
 pub(super) struct Drawer {
     pub open: bool,
-    pub(super) tab: K,
+    pub(super) tab: Page,
+    pub(super) service: lsp_panel::Console,
+    pub(super) references: lsp_panel::References,
     filter: Option<Severity>,
     pub(super) publication: Option<(BuildId, u64)>,
     pub(super) problems: Problems,
     pub(super) feedback: status_bar::CompileFeedback,
     pub(super) logs: build_log::BuildLog,
-    pub(super) scroll: [UniformListScrollHandle; 2],
+    pub(super) scroll: [UniformListScrollHandle; 4],
 }
 impl Default for Drawer {
     fn default() -> Self {
         Self {
             open: false,
-            tab: K::DrawerProblems,
+            tab: Page::Problems,
+            service: Default::default(),
+            references: Default::default(),
             filter: None,
             publication: None,
             problems: Problems::default(),
@@ -155,11 +183,12 @@ impl Drawer {
         match key {
             K::ToggleDrawer => self.open = !self.open,
             K::CloseDrawer => self.open = false,
-            K::DrawerProblems | K::DrawerBuildLog => {
-                self.open = true;
-                self.tab = key
+            _ => {
+                if let Some(page) = Page::for_key(key) {
+                    self.open = true;
+                    self.tab = page;
+                }
             }
-            _ => {}
         }
     }
     pub fn apply(&mut self, build: BuildId, sequence: u64, mut problems: Problems) {
@@ -174,13 +203,14 @@ impl Drawer {
             .then_some((self.problems.errors, self.problems.warnings))
     }
     fn index(&self) -> usize {
-        usize::from(self.tab == K::DrawerBuildLog)
+        self.tab as usize
     }
     fn count(&self) -> usize {
-        if self.tab == K::DrawerBuildLog {
-            self.logs.len()
-        } else {
-            self.problems.rows.len()
+        match self.tab {
+            Page::Build => self.logs.len(),
+            Page::Problems => self.problems.rows.len(),
+            Page::Lsp => self.service.len(),
+            Page::References => self.references.len(),
         }
     }
 }
@@ -193,7 +223,7 @@ impl Workbench {
     }
 
     pub(super) fn drawer_tab_active(&self, key: K) -> bool {
-        self.drawer_visible() && self.session.drawer.tab == key
+        self.drawer_visible() && Some(self.session.drawer.tab) == Page::for_key(key)
     }
 
     /// Selecting an internal tab or following a diagnostic always reveals it.
@@ -204,12 +234,20 @@ impl Workbench {
             self.layout(LayoutPreset::Split, w, cx);
         }
         self.overlay.hud = false;
-        let drawer = &mut self.session.drawer;
-        drawer.show(if hidden && key == K::ToggleDrawer {
-            drawer.tab
+        if hidden && key == K::ToggleDrawer {
+            self.session.drawer.open = true;
         } else {
-            key
-        });
+            self.session.drawer.show(key);
+        }
+        cx.notify();
+    }
+    pub(super) fn show_page(&mut self, page: Page, w: &mut Window, cx: &mut Cx) {
+        if self.layout.preset == LayoutPreset::Write {
+            self.layout(LayoutPreset::Split, w, cx)
+        }
+        self.overlay.hud = false;
+        self.session.drawer.open = true;
+        self.session.drawer.tab = page;
         cx.notify();
     }
 
@@ -231,10 +269,12 @@ impl Workbench {
                     .gap_2()
                     .rounded(px(ROW_RADIUS))
                     .hover(move |d| d.bg(rgb(ui.bg_elevated)));
-                if d.tab == K::DrawerBuildLog {
-                    return self.log_row(i, base, cx);
+                match d.tab {
+                    Page::Build => self.log_row(i, base, cx),
+                    Page::Problems => self.problem_row(i, base.cursor_pointer(), cx),
+                    Page::Lsp => self.lsp_row(i, base, cx),
+                    Page::References => self.reference_row(i, base, cx),
                 }
-                self.problem_row(i, base.cursor_pointer(), cx)
             })
             .collect()
     }
@@ -365,59 +405,63 @@ impl Workbench {
     }
     fn drawer_header(&self, cx: &mut Cx) -> Div {
         let d = &self.session.drawer;
+        let pages = [Page::Problems, Page::Build, Page::Lsp, Page::References];
+        let compact = self.layout.grid.center < if self.settings.english { 546. } else { 490. };
+        let track = self
+            .track()
+            .debug_selector(|| "drawer-track".into())
+            .text_size(px(12.))
+            .h(px(28.))
+            .gap(px(2.))
+            .children(
+                pages
+                    .into_iter()
+                    .filter(|page| !compact || *page == d.tab)
+                    .map(|page| {
+                        let (key, id) = match page {
+                            Page::Problems => ("drawer-problems", "drawer-first-label"),
+                            Page::Build => ("drawer-log", "drawer-log-label"),
+                            Page::Lsp => ("drawer-lsp", "drawer-lsp-label"),
+                            Page::References => ("drawer-references", "drawer-references-label"),
+                        };
+                        let label = page.label(self);
+                        self.pill(("drawer", page as usize), page == d.tab)
+                            .debug_selector(move || key.into())
+                            .h(px(24.))
+                            .rounded(px(TAB_RADIUS))
+                            .when(d.tab == page, |v| {
+                                v.bg(rgb(self.theme.active_surface(self.ui().bg_window)))
+                            })
+                            .px(px(10.))
+                            .justify_center()
+                            .py_0()
+                            .tab_index(0)
+                            .aria_label(label.clone())
+                            .child(div().debug_selector(move || id.into()).child(label))
+                            .on_click(cx.listener(move |s, _, w, cx| s.show_page(page, w, cx)))
+                    }),
+            );
         let mut head = row()
-            .h(px(METRICS.toolbar_height))
+            .h(px(40.))
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(self.ui().border_subtle))
             .px(px(typeditor_theme::contracts::PANE_PADDING_X))
             .gap_1()
-            .child(
-                self.track()
-                    .debug_selector(|| "drawer-track".into())
-                    .text_size(px(12.))
-                    .h(px(28.))
-                    .gap(px(2.))
-                    .children(
-                        [K::DrawerProblems, K::DrawerBuildLog]
-                            .into_iter()
-                            .map(|key| {
-                                self.pill(("drawer", key as usize), d.tab == key)
-                                    .debug_selector(move || {
-                                        if key == K::DrawerProblems {
-                                            "drawer-problems".into()
-                                        } else {
-                                            "drawer-log".into()
-                                        }
-                                    })
-                                    .h(px(24.))
-                                    .rounded(px(typeditor_theme::contracts::TAB_RADIUS))
-                                    .when(d.tab == key, |d| {
-                                        d.bg(rgb(self.theme.active_surface(self.ui().bg_window)))
-                                    })
-                                    .px(px(10.))
-                                    .justify_center()
-                                    .py_0()
-                                    .aria_label(self.t(key))
-                                    .child(
-                                        div()
-                                            .debug_selector(move || {
-                                                if key == K::DrawerProblems {
-                                                    "drawer-first-label".into()
-                                                } else {
-                                                    "drawer-log-label".into()
-                                                }
-                                            })
-                                            .child(self.t(key)),
-                                    )
-                                    .on_click(
-                                        cx.listener(move |s, _, w, cx| s.show_drawer(key, w, cx)),
-                                    )
-                            }),
-                    ),
-            )
+            .child(track)
+            .when(compact, |head| {
+                let items = pages
+                    .into_iter()
+                    .filter(|p| *p != d.tab)
+                    .map(|p| (p.label(self), p))
+                    .collect();
+                head.child(self.more_tools("drawer-more", 24., items, cx, Self::show_page))
+            })
             .child(spacer());
-        if d.tab == K::DrawerProblems {
+        if d.tab == Page::Lsp {
+            head = head.child(self.lsp_actions(cx));
+        }
+        if d.tab == Page::Problems {
             for (i, (label, filter)) in [("error", Severity::Error), ("warning", Severity::Warning)]
                 .into_iter()
                 .enumerate()
@@ -450,7 +494,7 @@ impl Workbench {
                 );
             }
         }
-        if d.tab == K::DrawerBuildLog {
+        if d.tab == Page::Build {
             head = head.child(self.log_actions(cx));
         }
         head.child(
@@ -529,7 +573,7 @@ impl Workbench {
     pub(super) fn drawer_body(&self, cx: &mut Cx) -> Div {
         let d = &self.session.drawer;
         let n = d.count();
-        let stale = d.tab == K::DrawerProblems
+        let stale = d.tab == Page::Problems
             && self
                 .session
                 .project
@@ -541,11 +585,15 @@ impl Workbench {
             .bg(rgb(self.ui().bg_sidebar))
             .pb(px(6.))
             .child(self.drawer_header(cx))
+            .when(d.tab == Page::Lsp, |v| v.child(self.lsp_summary(cx)))
+            .when(d.tab == Page::References, |v| {
+                v.child(self.references_summary())
+            })
             .when(n == 0 || stale, |v| {
                 let palette = self.theme.mode().surfaces();
                 let (glyph, color, key) = if stale {
                     ("clock", palette.neutral, K::WaitingForBuild)
-                } else if d.tab == K::DrawerProblems && d.filter.is_none() {
+                } else if d.tab == Page::Problems && d.filter.is_none() {
                     ("success", palette.neutral, K::NoProblems)
                 } else {
                     ("info", palette.neutral, K::NoResults)
@@ -568,6 +616,8 @@ impl Workbench {
                         cx.processor(Self::drawer_rows),
                     )
                     .track_scroll(&d.scroll[d.index()])
+                    .text_size(px(12.))
+                    .line_height(px(18.))
                     .w_full()
                     .flex_1()
                     .min_h_0(),

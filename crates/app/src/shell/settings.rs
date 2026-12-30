@@ -283,6 +283,16 @@ impl AppSettings {
                 .insert(key.to_owned(), entry.to_owned());
         }
     }
+    pub(super) fn language_config(&self) -> LspConfig {
+        LspConfig {
+            enabled: true,
+            font_paths: self.font_paths.clone(),
+            system_fonts: self.scan_system_fonts,
+            inlay_parameter_hints: self.inlay && self.parameters,
+            inlay_type_hints: true,
+            override_path: None,
+        }
+    }
     pub fn mode_label(&self) -> String {
         self.label(match self.compile_mode {
             CompileMode::Live => Label::LiveBuild,

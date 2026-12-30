@@ -655,7 +655,11 @@ fn status_problems_and_rail_toggle_only_the_visible_drawer_tab() {
             let s = shell.read(cx);
             assert_eq!(
                 s.session.drawer.open.then_some(s.session.drawer.tab),
-                expected,
+                expected.map(|key| if key == K::DrawerProblems {
+                    super::drawer::Page::Problems
+                } else {
+                    super::drawer::Page::Build
+                }),
                 "{selector}"
             );
         });
@@ -859,7 +863,7 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
         hud.bottom_right(),
         gpui::point(px(1430.), bar.top() - px(6.))
     );
-    assert_eq!(hud.size.width, px(360.));
+    assert_eq!(hud.size.width, px(436.));
     let label = v.debug_bounds("perf-label-0").unwrap();
     let value = v.debug_bounds("perf-value-0").unwrap();
     assert_eq!(label.size.width, px(142.));
@@ -2519,7 +2523,7 @@ mod motion_tests {
         v.update(|_, cx| {
             let s = shell.read(cx);
             assert_eq!(s.layout.preset, LayoutPreset::Write);
-            assert_eq!(s.session.drawer.tab, K::DrawerProblems);
+            assert_eq!(s.session.drawer.tab, crate::shell::drawer::Page::Problems);
             assert!(!s.motion.drawer_dock.effectively_open());
         });
         settle(&mut v, &shell);

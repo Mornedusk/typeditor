@@ -97,6 +97,8 @@ pub(super) fn current_success(publication: &BuildPublication) -> Option<&Arc<Pre
 }
 
 pub(super) struct Project {
+    pub lsp: Option<typeditor_core::lsp::LspClient>,
+    pub language: lsp_panel::LanguageService,
     pub signals: Signals,
     pub rebased: HashMap<FileId, (FileRev, EditorDocument)>,
     pub scanning: bool,
@@ -113,6 +115,14 @@ pub(super) struct Project {
     pub deferred: bool,
     tab_io: Option<async_channel::Receiver<()>>,
     _watch: WatchGuard,
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        if let Some(client) = &self.lsp {
+            client.shutdown();
+        }
+    }
 }
 
 impl Project {
@@ -225,6 +235,8 @@ impl Project {
         }
         Ok((
             Self {
+                lsp: None,
+                language: Default::default(),
                 vfs,
                 compiler,
                 signals,

@@ -47,6 +47,7 @@ lru.workspace = true
 markdown.workspace = true
 regex.workspace = true
 syntect.workspace = true
+sysinfo = { workspace = true }
 time.workspace = true
 unicode-segmentation.workspace = true
 url.workspace = true

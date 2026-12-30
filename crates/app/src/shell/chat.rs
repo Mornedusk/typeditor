@@ -354,6 +354,9 @@ impl Conversation {
                 .last()
                 .is_some_and(|m| m.requests.iter().any(cards::Request::open))
     }
+    pub(super) fn streaming(&self) -> bool {
+        matches!(self.turn, Turn::Streaming(_))
+    }
 }
 impl Workbench {
     fn chat_action(

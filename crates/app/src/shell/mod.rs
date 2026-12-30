@@ -10,6 +10,7 @@ use chrome::IconHint;
 mod dialogs;
 mod drawer;
 mod find_replace;
+mod lsp_panel;
 mod menus;
 mod motion;
 mod pane_grid;
@@ -254,6 +255,7 @@ struct WelcomeState {
 }
 
 struct ActivityState {
+    hud: Option<Entity<perf_hud::HudSamples>>,
     started: Instant,
     pending: bool,
     perf: PerfSnapshot,
@@ -352,6 +354,7 @@ impl ActivityState {
         .detach();
         Self {
             started,
+            hud: None,
             pending: false,
             perf: PerfSnapshot::default(),
             memory: MemoryStatus::default(),
@@ -534,6 +537,7 @@ impl Workbench {
                     s.poll_export(w, cx);
                 }
                 s.sample(cx);
+                s.poll_hud(cx);
                 s.schedule_activity(w, cx);
             });
         })

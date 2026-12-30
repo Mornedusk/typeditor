@@ -283,6 +283,7 @@ impl Workbench {
                     return;
                 }
                 tab.saved = rev;
+                p.sync_document(lsp_panel::Document::Save(tab.path.clone()), cx);
                 s.layout.tab_strip.dirty(id, tab.dirty(cx));
                 retire(std::mem::replace(&mut tab.disk, disk), cx);
                 let stale = editor.read(cx).revision() != rev

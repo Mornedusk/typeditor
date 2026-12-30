@@ -3,6 +3,11 @@
 pub(super) mod shape;
 mod tree;
 
+// Keep GPUI and access to the private row index out of the headless binary.
+#[cfg(test)]
+#[path = "../../../bench/src/long_line.rs"]
+mod long_line;
+
 use super::{AtomVisual, EditorView, Rope, RopeExt, SyntaxSpan, vector::VectorMathDisplayList};
 use gpui::{Bounds, Pixels, Point, ShapedLine, Window, point, px, size};
 pub(in crate::view) use shape::ClusterIndex;
@@ -248,7 +253,7 @@ impl Row {
         piece.hit(x, y - self.baseline)
     }
 
-    fn caret(&self, byte: usize) -> f32 {
+    pub(super) fn caret(&self, byte: usize) -> f32 {
         let i = self.pieces.partition_point(|p| p.source.end <= byte);
         self.pieces
             .get(i)
@@ -365,6 +370,31 @@ impl SourceProjection {
     pub(super) fn minimap_line(&self, text: &Rope, row: usize) -> (usize, usize) {
         let p = self.tree.row(text, row);
         (p.lines, p.rows)
+    }
+
+    /// Source position of a visual row on the overview. Use measured wrap
+    /// boundaries in the shaping band and interpolate only the unshaped tails.
+    pub(super) fn minimap_row_start(&self, text: &Rope, row: usize) -> usize {
+        let prefix = self.tree.row(text, row);
+        let index = row - prefix.rows;
+        if index == 0 {
+            return prefix.bytes;
+        }
+        if let Ok(i) = self.frame.binary_search_by_key(&prefix.lines, |g| g.first) {
+            let g = &self.frame[i];
+            if index < g.skipped {
+                return prefix.bytes + index * (g.band.start - prefix.bytes) / g.skipped;
+            }
+            if let Some(measured) = g.rows.get(index - g.skipped) {
+                return measured.source.start;
+            }
+            let first = g.skipped + g.rows.len();
+            return g.band.end
+                + (index - first) * (prefix.bytes + g.metrics.bytes - g.band.end)
+                    / (g.metrics.rows - first);
+        }
+        let end = self.tree.line(text, prefix.lines + 1);
+        prefix.bytes + index * (end.bytes - prefix.bytes) / (end.rows - prefix.rows).max(1)
     }
 
     pub fn reveal(&mut self, byte: usize, center: bool) {

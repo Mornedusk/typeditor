@@ -20,6 +20,7 @@ mod buffer;
 mod chrome;
 mod diagnostics;
 mod diff;
+mod find;
 mod format;
 mod ide;
 mod inlay;
@@ -59,6 +60,7 @@ use typeditor_theme::contracts::{
 use typst_syntax::Source;
 
 pub use diff::InlineDiffHunk;
+pub use find::{FindMatches, FindQuery, FindStatus, ReplaceOptions};
 pub use format::{FormatStatus, SaveReady};
 pub use inlay::InlayHintsConfig;
 pub use math_service::{MathDialect, MathSnippetCompiler, MathSnippetKey, RenderedMathSnippet};
@@ -256,6 +258,9 @@ pub struct EditorView {
     clusters: projection::ClusterIndex,
     selection: EditorSelection,
     history: buffer::History,
+    find: find::State,
+    pending_input: bool,
+    pending_selection: bool,
     preedit: Option<buffer::Preedit>,
     marked: Option<Range<usize>>,
     composing: bool,
@@ -391,6 +396,9 @@ impl EditorView {
             review: Default::default(),
             hint_config: Default::default(),
             history: Default::default(),
+            find: Default::default(),
+            pending_input: false,
+            pending_selection: false,
             preedit: None,
             marked: None,
             composing: false,
@@ -462,6 +470,7 @@ impl EditorView {
         self.folds.clear();
         self.folded.clear();
         self.chrome.reset_document(cx);
+        self.find = Default::default();
         self.ide.dismiss();
         self.ide.lease = Default::default();
         self.clear_diagnostics();

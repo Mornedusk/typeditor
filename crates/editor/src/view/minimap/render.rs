@@ -68,6 +68,7 @@ impl Canvas<'_> {
         let left = (self.grid.x(col) - self.grid.x(0)) as usize;
         let top = (self.grid.y(row as f64) - self.top) as usize;
         let stride = self.image.width() as usize;
+        let pixels: &mut [u8] = self.image.as_mut();
         let [blue, green, red, _] = ink.0.to_le_bytes();
         let factor = opacity(ink.1);
         let mut base = false;
@@ -91,7 +92,7 @@ impl Canvas<'_> {
                         continue;
                     }
                     let i = start + 4 * x;
-                    let pixel = &mut self.image.as_mut()[i..i + 4];
+                    let pixel = &mut pixels[i..i + 4];
                     let alpha = (f32::from(INK[usize::from(coverage)]) * factor).round() as u8;
                     pixel.copy_from_slice(&[blue, green, red, alpha.max(pixel[3])]);
                 }

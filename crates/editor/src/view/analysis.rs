@@ -111,10 +111,18 @@ impl State {
     }
     pub fn edit(&mut self, edit: &buffer::EditShift, cx: &mut App) {
         self.refresh();
-        let range = &edit.removed;
         self.hints.retain_mut(|hint| edit.anchor(&mut hint.at));
         self.images.retain_mut(|(source, _)| edit.range(source));
-        self.atoms.edit(range.clone(), edit.inserted, cx);
+        if edit.gaps.is_empty() {
+            self.atoms.edit(edit.removed.clone(), edit.inserted, cx);
+        } else {
+            let removed: Vec<_> = self
+                .atoms
+                .0
+                .extract_if(.., |a| !edit.range(&mut a.source))
+                .collect();
+            retire_images(&removed, self.atoms.iter(), None, cx);
+        }
     }
     pub fn reset(&mut self, cx: &mut Context<EditorView>) {
         self.refresh();
@@ -346,6 +354,23 @@ impl Candidates {
     }
 }
 
+/// Ten context lines are cheap only on short paragraphs. Bound the source
+/// parsed for styles, hints and math together, so edits never have to shift
+/// an entire chapter of offscreen spans. Align overscan to stable blocks to
+/// avoid cancelling the worker on every sub-row scroll.
+pub(super) fn analysis_range(
+    src: &Rope,
+    visible: &Range<usize>,
+    lines: Range<usize>,
+) -> Range<usize> {
+    const BLOCK: usize = 4096;
+    let left = (visible.start / BLOCK).saturating_sub(1) * BLOCK;
+    let right = (visible.end.div_ceil(BLOCK) + 1) * BLOCK;
+    let start = src.line_start_offset(lines.start.saturating_sub(10));
+    let end = src.line_start_offset(lines.end + 10);
+    src.floor_char_boundary(left.max(start))..src.ceil_char_boundary(right.min(end))
+}
+
 impl EditorView {
     pub fn set_world_provider(
         &mut self,
@@ -409,13 +434,7 @@ impl EditorView {
         let src = &self.committed;
         let first = src.offset_to_point(visible.start.min(src.len())).row;
         let last = src.offset_to_point(visible.end.min(src.len())).row;
-        let start = src.line_start_offset(first.saturating_sub(10));
-        let end = if last + 11 < src.lines_len() {
-            src.line_start_offset(last + 11)
-        } else {
-            src.len()
-        };
-        let range = start..end;
+        let range = analysis_range(src, &visible, first..last + 1);
         let request = (self.rev, range.clone(), self.selection.head_utf8);
         self.chrome.set_projection(&self.projection, src);
         let mini = self.chrome.request(
@@ -670,6 +689,18 @@ fn same<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_paragraph_analysis_has_stable_utf8_bounded_overscan() {
+        let text = Rope::from("前言\n");
+        assert_eq!(analysis_range(&text, &(0..0), 0..1), 0..text.len());
+        let text = Rope::from("中".repeat(350_000).as_str());
+        let viewport = 500_001..503_001;
+        let band = analysis_range(&text, &viewport, 0..1);
+        assert!(band.start + 4096 <= viewport.start && band.end >= viewport.end + 4096);
+        assert!(band.len() <= viewport.len() + 4 * 4096 + 6);
+        assert!(text.is_char_boundary(band.start) && text.is_char_boundary(band.end));
+        assert_eq!(band, analysis_range(&text, &(500_031..503_031), 0..1));
+    }
     fn extract(s: &str, r: Range<usize>, config: ConcealmentConfig) -> Candidates {
         let source = Source::detached(s);
         let mut c = Candidates::new(&source, &[]);

@@ -64,11 +64,15 @@ fn join(left: Link, right: Link) -> Link {
 
 #[derive(Default)]
 pub(super) struct RowTree {
+    #[cfg(test)]
+    pub resets: usize,
+    #[cfg(test)]
+    pub edits: Vec<std::time::Duration>,
+    #[cfg(test)]
+    pub split_visits: usize,
     root: Link,
     step: f64,
     seed: u64,
-    #[cfg(test)]
-    pub(super) resets: usize,
 }
 
 impl RowTree {
@@ -122,6 +126,10 @@ impl RowTree {
         let Some(mut node) = tree else {
             return (None, None);
         };
+        #[cfg(test)]
+        {
+            self.split_visits += 1;
+        }
         let start = base + sum(&node.before).lines;
         let end = start + node.run.lines;
         if at <= start {
@@ -158,6 +166,8 @@ impl RowTree {
     }
 
     pub fn edit(&mut self, old: &Rope, replaced: Range<usize>, new: &Rope) -> Range<usize> {
+        #[cfg(test)]
+        let timer = std::time::Instant::now();
         let start = old.offset_to_point(replaced.start).row;
         let last = old.offset_to_point(replaced.end);
         let inserted_end = new.len() - (old.len() - replaced.end);
@@ -168,6 +178,8 @@ impl RowTree {
         let suffix = old.lines_len() - end;
         let replacement = self.estimate(new, start..new.lines_len() - suffix);
         self.splice(old, start..end, replacement);
+        #[cfg(test)]
+        self.edits.push(timer.elapsed());
         start..end
     }
 

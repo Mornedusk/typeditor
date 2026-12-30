@@ -22,22 +22,15 @@ impl Review {
     }
 
     // Drop proposals that conflict with edits and translate unaffected suffixes.
-    pub fn edit(&mut self, old: Range<usize>, len: usize, mut removed: impl FnMut(usize)) {
+    pub fn edit(&mut self, edit: &buffer::EditShift, mut removed: impl FnMut(usize)) {
         self.0.retain_mut(|h| {
             let r = &mut h.replace_utf8;
-            if r.start == r.end && r.start == old.start {
-                removed(r.start);
+            let insertion = r.start == r.end;
+            let at = r.end - usize::from(!insertion);
+            if (insertion && r.start == edit.removed.start) || !edit.range(r) {
+                removed(at);
                 return false;
             }
-            if r.end <= old.start {
-                return true;
-            }
-            if r.start < old.end {
-                removed(r.end - usize::from(r.start != r.end));
-                return false;
-            }
-            r.start = r.start - old.len() + len;
-            r.end = r.end - old.len() + len;
             true
         });
     }

@@ -316,7 +316,7 @@ impl EditorView {
         );
         cx.stop_propagation();
     }
-    fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         if self.composing {
             if key == "escape" {

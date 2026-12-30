@@ -5,21 +5,47 @@ use std::collections::VecDeque;
 
 type Ends = (usize, usize);
 
+/// A copied interval between replacements. The VFS sees one bounding
+/// transaction, while decoration positions survive in both directions.
+#[derive(Clone, Copy)]
+pub(super) struct Gap {
+    pub before: usize,
+    pub after: usize,
+    pub len: usize,
+}
+
 /// Translate source-backed decorations through a half-open replacement.
 /// An insertion at a start belongs before the item, at its end after it.
 /// Zero-width anchors follow the text immediately to their right.
-pub(super) struct EditShift {
+#[derive(Default)]
+pub(super) struct EditShift<'a> {
     pub removed: Range<usize>,
     pub inserted: usize,
+    pub gaps: &'a [Gap],
+    pub undo: bool,
 }
 
-impl EditShift {
+impl EditShift<'_> {
+    fn gap(&self, span: Range<usize>) -> Option<usize> {
+        let source = |g: &Gap| if self.undo { g.after } else { g.before };
+        let i = self.gaps.partition_point(|g| source(g) <= span.start);
+        let gap = self.gaps.get(i.checked_sub(1)?)?;
+        let base = source(gap);
+        let target = if self.undo { gap.before } else { gap.after };
+        (span.end <= base + gap.len && span.start < base + gap.len)
+            .then_some(target + (span.start - base))
+    }
     pub fn anchor(&self, at: &mut usize) -> bool {
         if *at >= self.removed.end {
             *at = *at - self.removed.len() + self.inserted;
             true
+        } else if *at < self.removed.start {
+            true
+        } else if let Some(mapped) = self.gap(*at..*at) {
+            *at = mapped;
+            true
         } else {
-            *at < self.removed.start
+            false
         }
     }
 
@@ -28,8 +54,13 @@ impl EditShift {
             span.start = span.start - self.removed.len() + self.inserted;
             span.end = span.end - self.removed.len() + self.inserted;
             true
+        } else if span.end <= self.removed.start {
+            true
+        } else if let Some(mapped) = self.gap(span.clone()) {
+            *span = mapped..mapped + span.len();
+            true
         } else {
-            span.end <= self.removed.start
+            false
         }
     }
     /// A fold spans half-open rows. Its body may change without touching
@@ -63,10 +94,13 @@ struct Change {
     inserted: Arc<str>,
     before: Ends,
     after: Ends,
+    gaps: Option<Arc<[Gap]>>,
 }
 impl Change {
     fn weight(&self) -> usize {
-        self.inserted.len() + self.removed.len()
+        self.inserted.len()
+            + self.removed.len()
+            + self.gaps.as_deref().map_or(0, std::mem::size_of_val)
     }
     fn range(&self, undo: bool) -> Range<usize> {
         self.start
@@ -129,6 +163,21 @@ pub(super) struct Preedit {
     unchanged: text::Unchanged,
 }
 impl Preedit {
+    /// A conservative inverse window for source decorations. Projection
+    /// below discards the few hits overlapping the composition itself.
+    pub fn source_window(&self, len: usize, range: Range<usize>) -> Range<usize> {
+        let (old, new) = self.unchanged.ranges(len, self.text.len());
+        let map = |b: usize, edge: usize| {
+            if b < new.start {
+                b
+            } else if b > new.end {
+                b - new.len() + old.len()
+            } else {
+                edge
+            }
+        };
+        map(range.start, old.start)..map(range.end, old.end)
+    }
     fn new(source: &Rope, original: Ends) -> Self {
         Self {
             text: source.clone(),
@@ -198,6 +247,19 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.apply_replacement(range, text, selection, Some(window), Vec::new(), cx)
+    }
+    /// Search commands run from a different focus owner. They share the
+    /// transaction and undo path but must not open a completion popup.
+    pub(super) fn apply_replacement(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Option<Ends>,
+        window: Option<&mut Window>,
+        gaps: Vec<Gap>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.composing
             || range.start > range.end
             || !text::valid(&self.committed, range.start)
@@ -209,7 +271,7 @@ impl EditorView {
         let after = selection.unwrap_or((end, end));
         let removed = self.committed.slice(range.clone());
         if removed == text {
-            self.select(after.0, after.1, !self.format.applying, window, cx);
+            self.select_source(after.0, after.1, !self.format.applying, window, cx);
             return true;
         }
         let change = Change {
@@ -218,6 +280,7 @@ impl EditorView {
             inserted: text.into(),
             before: self.ends(),
             after,
+            gaps: (!gaps.is_empty()).then(|| gaps.into()),
         };
         if !self.commit(&change, false, window, cx) {
             return false;
@@ -229,14 +292,14 @@ impl EditorView {
         if !self.composing
             && let Some(change) = self.history.step(undo)
         {
-            self.commit(&change, undo, window, cx);
+            self.commit(&change, undo, Some(window), cx);
         }
     }
     fn commit(
         &mut self,
         c: &Change,
         undo: bool,
-        window: &mut Window,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(rev) = self.rev.0.checked_add(1) else {
@@ -264,19 +327,21 @@ impl EditorView {
         };
         self.dirty
             .merge(range.start, self.committed.len() - range.end);
+        let edit = EditShift {
+            removed: range.clone(),
+            inserted: inserted.len(),
+            gaps: c.gaps.as_deref().unwrap_or_default(),
+            undo,
+        };
         if !self.review.0.is_empty() {
             self.chrome.action_hover = None;
-            self.review.edit(range.clone(), inserted.len(), |at| {
+            self.review.edit(&edit, |at| {
                 self.projection.forget_proposal(&self.committed, at);
             });
         }
         self.chrome.map.edit(&self.committed, range.clone(), &next);
         self.clusters.edit(range.clone(), inserted.len(), &next);
-        self.projection.edit(&self.committed, range.clone(), &next);
-        let edit = EditShift {
-            removed: range,
-            inserted: inserted.len(),
-        };
+        self.projection.edit(&self.committed, range, &next);
         self.folded.retain_mut(|r| edit.range(r));
         self.spans.retain_mut(|s| edit.range(&mut s.range_utf8));
         self.pair = self
@@ -286,18 +351,23 @@ impl EditorView {
         let delta = next.lines_len() as isize - self.committed.lines_len() as isize;
         edit.folds(&mut self.folds, &self.committed, delta);
         self.diagnostics_serial += 1;
-        Arc::make_mut(&mut self.diagnostics).edit(&edit, delta, next.lines_len());
+        Arc::make_mut(&mut self.diagnostics).edit(&edit, delta, &next);
         self.analysis.edit(&edit, cx);
+        self.find.edit(&edit, &next, h);
         self.rev = tx.new_rev;
         self.committed = next;
         cx.emit(EditorEvent::Committed(tx));
         self.ide.lease = Default::default();
         self.pulse = None;
         self.goal_x = None;
-        self.select(a, h, !self.format.applying, window, cx);
-        window.notify_text_input_changed(&self.focus);
-        if !undo && !self.format.applying {
-            self.schedule_completion(false, window, cx);
+        self.select_source(a, h, !self.format.applying, window.as_deref_mut(), cx);
+        if let Some(window) = window {
+            window.notify_text_input_changed(&self.focus);
+            if !undo && !self.format.applying {
+                self.schedule_completion(false, window, cx);
+            }
+        } else {
+            self.pending_input = true;
         }
         true
     }
@@ -307,6 +377,16 @@ impl EditorView {
         h: usize,
         user: bool,
         window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_source(a, h, user, Some(window), cx);
+    }
+    pub(super) fn select_source(
+        &mut self,
+        a: usize,
+        h: usize,
+        user: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if !text::valid(self.text(), a) || !text::valid(self.text(), h) {
@@ -320,7 +400,11 @@ impl EditorView {
         self.ide.dismiss();
         self.follow = None;
         self.projection.reveal(h, false);
-        window.notify_text_selection_changed(&self.focus);
+        if let Some(window) = window {
+            window.notify_text_selection_changed(&self.focus);
+        } else {
+            self.pending_selection = true;
+        }
         if !self.composing {
             let count = self.folded.len();
             self.folded.retain(|r| !intersects(&self.selection, r));
@@ -442,6 +526,7 @@ mod tests {
             inserted: s.into(),
             before,
             after: (6, 6),
+            gaps: None,
         };
         let (next, sel) = c.apply(&initial, false).unwrap();
         history.push(c);

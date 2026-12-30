@@ -60,15 +60,53 @@ fn snippets_markup_and_label_offsets() {
     let docs = HashMap::new();
     let items=completion(reply(json!({"items":[{
         "label":"text","documentation":{"kind":"markdown","value":"**text**"},
-        "insertTextFormat":2,"textEdit":{"newText":"text($0)","replace":replacement(2,4)["range"]},
+        "insertTextFormat":2,"textEdit":{"newText":"text($0)","range":replacement(2,4)["range"]},
         "additionalTextEdits":[replacement(0,0)],"commitCharacters":["("]
     }]}),&text,&docs,&config)).unwrap();
     let item = &items[0];
     assert!(item.is_snippet);
+    assert!(item.insert_range_utf8.is_none());
     assert_eq!(item.insert_text, "text($0)");
     assert_eq!(item.text_edit.as_ref().unwrap().range_utf8, 4..6);
     assert_eq!(item.additional_text_edits[0].range_utf8, 0..0);
     assert_eq!(item.documentation_markdown.as_deref(), Some("**text**"));
     assert_eq!(parameter("🙂(变量)", &json!([3, 5])).unwrap(), "变量");
     assert!(parameter("🙂(变量)", &json!([1, 2])).is_err());
+}
+
+#[test]
+fn completion_preserves_only_valid_single_line_insert_replace_pairs() {
+    let text = Rope::from("teXY\n🙂");
+    let decode = |insert: Value, replace: Value| {
+        completion(reply(
+            json!([{"label":"text","textEdit":{
+                "newText":"text","insert":insert,"replace":replace
+            }}]),
+            &text,
+            &HashMap::new(),
+            &LspConfig::default(),
+        ))
+    };
+    let range = |a, b| replacement(a, b)["range"].clone();
+    let items = decode(range(0, 2), range(0, 4)).expect("valid pair");
+    let item = &items[0];
+    assert_eq!(item.insert_range_utf8, Some(0..2));
+    assert_eq!(
+        item.text_edit,
+        Some(LspTextEdit {
+            range_utf8: 0..4,
+            new_text: "text".into()
+        })
+    );
+    let mut multiline = range(0, 4);
+    multiline["end"] = json!({"line":1,"character":2});
+    for pair in [
+        (range(1, 2), range(0, 4)),
+        (range(0, 4), range(0, 2)),
+        (range(0, 2), multiline),
+        (Value::Null, range(0, 4)),
+        (range(0, 2), range(0, 6)),
+    ] {
+        assert!(decode(pair.0, pair.1).is_err());
+    }
 }

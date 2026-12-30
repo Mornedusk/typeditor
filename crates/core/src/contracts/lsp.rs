@@ -112,7 +112,10 @@ pub struct LspCompletionItem {
     pub sort_text: Option<String>,
     pub insert_text: String,
     pub is_snippet: bool,
+    /// Standard TextEdit or the replacement half of an InsertReplaceEdit.
     pub text_edit: Option<LspTextEdit>,
+    /// Optional insertion prefix of that same edit, sharing its new text.
+    pub insert_range_utf8: Option<Range<usize>>,
     pub additional_text_edits: Vec<LspTextEdit>,
     pub commit_characters: Vec<String>,
 }

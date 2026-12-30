@@ -1,7 +1,51 @@
 use super::*;
+use edits::Acceptance;
 use gpui::{ScrollStrategy, UniformListScrollHandle, uniform_list};
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
+
+gpui::actions!(typeditor, [InsertCompletion, ReplaceCompletion]);
+
+struct LookupBindings;
+impl gpui::Global for LookupBindings {}
+
+const LOOKUP: &str = "TypeditorLookup";
+
+pub(super) fn install_bindings(cx: &mut App) {
+    if !cx.has_global::<LookupBindings>() {
+        cx.set_global(LookupBindings);
+        cx.bind_keys([
+            gpui::KeyBinding::new("enter", InsertCompletion, Some(LOOKUP)),
+            gpui::KeyBinding::new("tab", ReplaceCompletion, Some(LOOKUP)),
+        ]);
+    }
+}
+
+fn lookup_context() -> gpui::KeyContext {
+    let mut context = gpui::KeyContext::default();
+    context.add("Typeditor");
+    context.add(LOOKUP);
+    context
+}
+
+fn binding_label(w: &Window, action: &dyn gpui::Action) -> Option<String> {
+    use gpui::AsKeystroke;
+    let binding = w.highest_precedence_binding_for_action_in_context(action, lookup_context())?;
+    Some(
+        binding
+            .keystrokes()
+            .iter()
+            .map(|k| gpui_component::kbd::Kbd::format(k.as_keystroke()))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn key_label(key: &'static str) -> String {
+    gpui::Keystroke::parse(key)
+        .map(|k| gpui_component::kbd::Kbd::format(&k))
+        .unwrap_or_else(|_| key.to_owned())
+}
 
 pub(super) enum Choices {
     Lookup(Vec<LspCompletionItem>),
@@ -153,6 +197,23 @@ impl Menu {
 }
 
 impl EditorView {
+    /// GPUI's root binds Tab to focus traversal. Override it only while a
+    /// visible list owns input, never for an IME or standalone QuickDoc.
+    pub(in crate::view) fn lookup_events(&self, root: Div, cx: &mut Context<Self>) -> Div {
+        if self.composing
+            || !matches!(self.ide.current(), Some(Card::Completion(m)) if m.documentation != Documentation::Standalone)
+        {
+            return root;
+        }
+        root.key_context(lookup_context())
+            .on_action(
+                cx.listener(|v, _: &InsertCompletion, w, cx| v.accept(Acceptance::Insert, w, cx)),
+            )
+            .on_action(
+                cx.listener(|v, _: &ReplaceCompletion, w, cx| v.accept(Acceptance::Replace, w, cx)),
+            )
+    }
+
     pub fn trigger_completion(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.complete(true, w, cx);
     }
@@ -183,17 +244,25 @@ impl EditorView {
                     // Large standard-library and package lists must not sort on the UI thread.
                     executor
                         .spawn(async move {
-                            if !prefix.is_empty() {
-                                items.retain(|item| {
-                                    let candidate =
-                                        item.filter_text.as_deref().unwrap_or(&item.label);
-                                    // Contextual edits may replace a different prefix (e.g. paths).
-                                    item.text_edit
+                            items.retain(|item| {
+                                // Both ranges must contain the request position. The
+                                // decoder already checked that insert prefixes replace.
+                                if item
+                                    .insert_range_utf8
+                                    .as_ref()
+                                    .is_some_and(|r| head < r.start || head > r.end)
+                                {
+                                    return false;
+                                }
+                                let candidate = item.filter_text.as_deref().unwrap_or(&item.label);
+                                // Contextual edits may replace a different prefix (e.g. paths).
+                                prefix.is_empty()
+                                    || item
+                                        .text_edit
                                         .as_ref()
                                         .is_some_and(|e| e.range_utf8.start != start)
-                                        || !matches(candidate, &prefix).is_empty()
-                                });
-                            }
+                                    || !matches(candidate, &prefix).is_empty()
+                            });
                             items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
                             Ok((prefix, items))
                         })
@@ -233,11 +302,11 @@ impl EditorView {
         {
             return false;
         }
-        self.accept(Some(ch), w, cx);
+        self.accept(Acceptance::Commit(ch), w, cx);
         true
     }
 
-    fn accept(&mut self, ch: Option<&str>, w: &mut Window, cx: &mut Context<Self>) {
+    fn accept(&mut self, mode: Acceptance<'_>, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Card::Completion(menu)) = self.ide.current() else {
             return;
         };
@@ -257,7 +326,7 @@ impl EditorView {
                 } else {
                     self.selected_range()
                 };
-                let edit = edits::insertion(&self.committed, &items[menu.selected], fallback, ch);
+                let edit = edits::insertion(&self.committed, &items[menu.selected], fallback, mode);
                 self.ide.dismiss();
                 if let Some(edit) = edit {
                     self.ide.inserting = true;
@@ -278,7 +347,7 @@ impl EditorView {
         cx.notify();
     }
 
-    pub(super) fn menu_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         if !self.ide.popup.open {
             return false;
         }
@@ -295,18 +364,25 @@ impl EditorView {
             "down" => menu.select((i + 1) % n),
             "pageup" => menu.select(i.saturating_sub(menu.rows)),
             "pagedown" => menu.select((i + menu.rows).min(n - 1)),
-            "enter" | "tab" => self.accept(None, w, cx),
             _ => return false,
         }
         true
     }
 
-    pub(super) fn menu_view(&self, menu: &Menu, width: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(super) fn menu_view(
+        &self,
+        menu: &Menu,
+        width: Pixels,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (_, row, _) = menu.metrics();
         let height = px(row * menu.rows as f32);
         let palette = self.palette;
         let ui = palette.ui;
         let surface = palette.surfaces;
+        let hover =
+            typeditor_theme::tokens::Theme::new(palette.mode).hover_surface(surface.popup_bg);
         let choices = menu.choices.clone();
         let selected = menu.selected;
         let prefix = menu.prefix.clone();
@@ -331,10 +407,15 @@ impl EditorView {
                     });
                     let owner = owner.clone();
                     let label = StyledText::new(name.to_owned()).with_highlights(highlights);
-                    let icon = if actions {
-                        icons::Icon::Bulb
-                    } else {
-                        icons::kind(kind, name)
+                    let (icon, divider) = match &*choices {
+                        Choices::Lookup(_) => (icons::kind(kind, name), false),
+                        Choices::Actions(items) => {
+                            let group = refactor::action_group(&items[i]);
+                            (
+                                group.icon(),
+                                i > 0 && group != refactor::action_group(&items[i - 1]),
+                            )
+                        }
                     };
                     div()
                         .id(("lsp-row", i))
@@ -356,7 +437,18 @@ impl EditorView {
                                         .border_color(rgb(ui.accent_brand)),
                                 )
                         })
-                        .when(!active, |d| d.hover(move |s| s.bg(rgb(ui.bg_elevated))))
+                        .when(!active, |d| d.hover(move |s| s.bg(rgb(hover))))
+                        .when(divider && !active, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(4.))
+                                    .right(px(4.))
+                                    .h(px(1.))
+                                    .bg(rgb(ui.border_subtle)),
+                            )
+                        })
                         .child(icons::draw(icon, ui.text_secondary))
                         .child(
                             div()
@@ -389,7 +481,7 @@ impl EditorView {
                                 {
                                     m.select(i);
                                     if actions || e.click_count >= 2 {
-                                        v.accept(None, w, cx);
+                                        v.accept(Acceptance::Insert, w, cx);
                                     }
                                     cx.notify();
                                 }
@@ -417,14 +509,30 @@ impl EditorView {
                     .child(list)
                     .child(menu.rail.render(base, ui.text_muted)),
             );
-        if !actions {
-            let hint = if width >= px(280.) {
-                "Enter / Tab  ·  Ctrl+Q  ·  Esc"
-            } else if width >= px(170.) {
-                "Enter / Tab  ·  Esc"
+        if let Choices::Lookup(items) = &*menu.choices {
+            let enter = binding_label(w, &InsertCompletion);
+            let tab = binding_label(w, &ReplaceCompletion);
+            let mut hint = if items[selected].insert_range_utf8.is_some() {
+                [
+                    enter.map(|key| format!("{key} {}", self.localized("插入", "Insert"))),
+                    tab.map(|key| format!("{key} {}", self.localized("替换", "Replace"))),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
             } else {
-                "Enter / Tab"
+                let keys = enter.into_iter().chain(tab).collect::<Vec<_>>().join(" / ");
+                format!("{keys} {}", self.strings.text(TextKey::Confirm))
             };
+            if width >= px(280.) && menu.preview.is_some() {
+                hint.push_str(" · ");
+                hint.push_str(&key_label("ctrl-q"));
+            }
+            if width >= px(220.) {
+                hint.push_str(" · ");
+                hint.push_str(&key_label("escape"));
+            }
             column = column.child(
                 div()
                     .mt(px(3.))

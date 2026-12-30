@@ -147,12 +147,12 @@ impl EditorView {
         let count = help.signatures.len();
         let counter = (count > 1).then(|| format!("[{}/{}]", index + 1, count));
         let extra = counter.as_ref().map_or(px(0.), |s| {
-            self.measure(s, 11.5, FontWeight::NORMAL, w, cx) + px(8.)
+            self.measure(s, 11.5, FontWeight::NORMAL, w, cx).ceil() + px(8.)
         });
-        let mut label = signature.label.replace(['\r', '\n'], " ");
+        let mut label = signature.label.clone();
         let mut active = active_range(signature, help.active_parameter);
         let measure = |s: &str| self.measure(s, 12., FontWeight::BOLD, w, cx);
-        let available = safe.size.width - px(18.) - extra;
+        let available = (safe.size.width - px(18.) - extra).floor();
         if available < px(24.) {
             return None;
         }
@@ -164,11 +164,32 @@ impl EditorView {
             label = format!("…{focus}…");
             active = Some("…".len()..end);
         }
-        let width = measure(&label);
-        let lines = (width / available).ceil().max(1.);
+        let mono = self.mono(cx);
+        let run = |len, color, weight| {
+            let mut run = w.text_style().to_run(len);
+            run.font.family = mono.clone();
+            run.font.weight = weight;
+            run.color = rgb(color).into();
+            run
+        };
+        let mut runs = Vec::new();
+        let mut at = 0;
+        if let Some(r) = active {
+            if let Some(end) = label.find('(').filter(|end| *end <= r.start) {
+                runs.push(run(end, ui.text_primary, FontWeight::NORMAL));
+                at = end;
+            }
+            runs.push(run(r.start - at, ui.text_secondary, FontWeight::NORMAL));
+            runs.push(run(r.len(), ui.accent_brand, FontWeight::BOLD));
+            at = r.end;
+        }
+        runs.push(run(label.len() - at, ui.text_secondary, FontWeight::NORMAL));
+        let label = SharedString::from(label);
+        let measured =
+            layout::wrapped_extent(w, label.clone(), &runs, px(12.), px(16.), available)?;
         let extent = size(
-            width.min(available) + px(18.) + extra,
-            px(10. + 16. * lines),
+            measured.width.ceil() + px(18.) + extra,
+            measured.height + px(10.),
         );
         let x = self
             .call_start()
@@ -177,29 +198,6 @@ impl EditorView {
             .left()
             - px(9.);
         let rect = strip_bounds(safe, caret, occupied, x, extent)?;
-        let mut spans = Vec::new();
-        if let Some(range) = &active
-            && let Some(end) = label.find('(')
-            && end <= range.start
-        {
-            spans.push((
-                0..end,
-                HighlightStyle {
-                    color: Some(rgb(ui.text_primary).into()),
-                    ..Default::default()
-                },
-            ));
-        }
-        if let Some(r) = active {
-            spans.push((
-                r,
-                HighlightStyle {
-                    color: Some(rgb(ui.accent_brand).into()),
-                    font_weight: Some(FontWeight::BOLD),
-                    ..Default::default()
-                },
-            ));
-        }
         let body = self
             .frame()
             .flex()
@@ -207,7 +205,7 @@ impl EditorView {
             .rounded(px(6.))
             .px(px(8.))
             .py(px(4.))
-            .font_family(self.mono(cx))
+            .font_family(mono)
             .text_size(px(12.))
             .line_height(px(16.))
             .text_color(rgb(ui.text_secondary))
@@ -216,12 +214,17 @@ impl EditorView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(StyledText::new(label).with_highlights(spans)),
+                    .debug_selector(|| "lsp-signature-text".into())
+                    .child(StyledText::new(label).with_runs(runs)),
             )
             .when_some(counter, |d, c| {
                 d.child(
                     div()
                         .ml(px(8.))
+                        .debug_selector(|| "lsp-signature-count".into())
+                        .w(extra - px(8.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(px(11.5))
                         .text_color(rgb(ui.text_muted))
                         .child(c),

@@ -54,14 +54,27 @@ pub(super) struct Insertion {
     pub gaps: Vec<buffer::Gap>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Acceptance<'a> {
+    Insert,
+    Replace,
+    Commit(&'a str),
+}
+
 pub(super) fn insertion(
     source: &Rope,
     item: &LspCompletionItem,
     fallback: Range<usize>,
-    commit: Option<&str>,
+    mode: Acceptance<'_>,
 ) -> Option<Insertion> {
     let (range, value) = match &item.text_edit {
-        Some(edit) => (edit.range_utf8.clone(), edit.new_text.as_str()),
+        Some(edit) => {
+            let range = match (&item.insert_range_utf8, mode) {
+                (Some(insert), Acceptance::Insert | Acceptance::Commit(_)) => insert,
+                _ => &edit.range_utf8,
+            };
+            (range.clone(), edit.new_text.as_str())
+        }
         None => (fallback, item.insert_text.as_str()),
     };
     let (mut value, mut focus) = if item.is_snippet {
@@ -69,7 +82,7 @@ pub(super) fn insertion(
     } else {
         (value.to_owned(), value.len()..value.len())
     };
-    if let Some(ch) = commit
+    if let Acceptance::Commit(ch) = mode
         && !value.ends_with(ch)
         && !(ch == "(" && value.contains('('))
     {

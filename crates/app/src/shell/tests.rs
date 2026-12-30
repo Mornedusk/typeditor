@@ -412,11 +412,11 @@ fn assert_settings_split(visual: &mut gpui::VisualTestContext) {
     let nav = visual.debug_bounds("settings-nav").unwrap();
     let content = visual.debug_bounds("settings-content").unwrap();
     // The only inset around the header and split is the dialog's 1px border.
-    assert_eq!(dialog.size, gpui::size(px(980.), px(720.)));
+    assert_eq!(dialog.size, gpui::size(px(920.), px(660.)));
     assert_eq!(header.top(), dialog.top() + px(1.));
     assert_eq!(header.left(), dialog.left() + px(1.));
     assert_eq!(header.right(), dialog.right() - px(1.));
-    assert_eq!(header.size.height, px(44.));
+    assert_eq!(header.size.height, px(40.));
     assert_eq!(columns.top(), header.bottom());
     assert_eq!(columns.bottom(), dialog.bottom() - px(1.));
     assert_eq!(nav.left(), header.left());
@@ -429,12 +429,12 @@ fn assert_settings_split(visual: &mut gpui::VisualTestContext) {
     let first = visual.debug_bounds("settings-tab-0").unwrap();
     let second = visual.debug_bounds("settings-tab-1").unwrap();
     assert_eq!(first.left() - nav.left(), px(8.));
-    assert_eq!(first.top() - nav.top(), px(10.));
-    assert_eq!(first.size.height, px(30.));
+    assert_eq!(first.top() - nav.top(), px(44.));
+    assert_eq!(first.size.height, px(26.));
     assert_eq!(second.top() - first.bottom(), px(2.));
     let mark = visual.debug_bounds("settings-indicator-0").unwrap();
-    assert_eq!(mark.origin - first.origin, gpui::point(px(4.), px(7.)));
-    assert_eq!(mark.size, gpui::size(px(2.), px(16.)));
+    assert_eq!(mark.origin - first.origin, gpui::point(px(3.), px(6.)));
+    assert_eq!(mark.size, gpui::size(px(2.), px(14.)));
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]

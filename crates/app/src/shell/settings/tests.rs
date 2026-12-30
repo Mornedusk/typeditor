@@ -440,14 +440,14 @@ fn capabilities_remove_controls_and_argument_rows_are_editable() {
     ] {
         let control = v.debug_bounds(selector).unwrap();
         assert_eq!(control.left(), name.left());
-        assert_eq!(control.size.height, gpui::px(34.));
+        assert_eq!(control.size.height, gpui::px(28.));
     }
     let add = add_button.center();
     v.simulate_click(add, Default::default());
     v.run_until_parked();
     let argument = v.debug_bounds("harness-input-AgentArg(0)").unwrap();
     assert_eq!(argument.left(), name.left());
-    assert_eq!(argument.size.height, gpui::px(34.));
+    assert_eq!(argument.size.height, gpui::px(28.));
     v.simulate_keystrokes("a space b");
     v.run_until_parked();
     v.update(|_, cx| {
@@ -518,4 +518,276 @@ fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
     }
     assert!(widths[0] < widths[1], "{widths:?}");
     app.quit();
+}
+
+#[test]
+fn sheet_breakpoints_reserve_one_value_rail_and_keep_the_scroll_gutter() {
+    use super::ui::SheetLayout;
+    for (window, nav, width) in [
+        (1440., 216., 640.),
+        (832., 216., 532.),
+        (831., 184., 563.),
+        (712., 184., 444.),
+        (711., 0., 627.),
+        (436., 0., 352.),
+        (435., 0., 351.),
+    ] {
+        let l = SheetLayout::new(window);
+        assert_eq!((l.nav, l.width), (nav, width));
+        assert_eq!(l.stacked(), width < 352.);
+        assert_eq!(
+            width - l.value_width(),
+            if width >= 480. {
+                158.
+            } else if l.stacked() {
+                0.
+            } else {
+                150.
+            }
+        );
+    }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+mod sheet {
+    use crate::shell::{
+        Modal,
+        tests::{WORKFLOW, project_window},
+    };
+    use gpui::{
+        Bounds, InputEvent as _, KeyUpEvent, Keystroke, Pixels, VisualTestContext, px, size,
+    };
+
+    fn bounds(v: &mut VisualTestContext, id: &'static str) -> Bounds<Pixels> {
+        v.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"))
+    }
+    fn click(v: &mut VisualTestContext, id: &'static str) {
+        let position = bounds(v, id).center();
+        v.simulate_click(position, Default::default());
+        v.run_until_parked();
+    }
+    fn keys(v: &mut VisualTestContext, keys: &str) {
+        v.simulate_keystrokes(keys);
+        v.run_until_parked();
+    }
+    fn find(v: &mut VisualTestContext, query: &str) {
+        keys(
+            v,
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+        );
+        v.simulate_input(query);
+        v.run_until_parked();
+    }
+    fn space(v: &mut VisualTestContext) {
+        keys(v, "space");
+        v.update(|w, cx| {
+            w.dispatch_event(
+                KeyUpEvent {
+                    keystroke: Keystroke::parse("space").unwrap(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        v.run_until_parked();
+    }
+
+    #[test]
+    fn six_pages_share_the_sheet_and_all_booleans_are_square() {
+        use super::super::catalog::Field;
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.show(Modal::Settings, w, cx);
+                assert_eq!(
+                    s.settings_catalog()
+                        .iter()
+                        .filter(|r| matches!(r.field, Field::Check(_)))
+                        .count(),
+                    17
+                );
+            })
+        });
+        v.run_until_parked();
+        let dialog = bounds(&mut v, "settings-dialog");
+        assert_eq!(dialog.size, size(px(920.), px(660.)));
+        let nav = bounds(&mut v, "settings-nav");
+        assert_eq!(nav.size.width, px(216.));
+        assert_eq!(bounds(&mut v, "settings-header").size.height, px(40.));
+        assert_eq!(bounds(&mut v, "settings-breadcrumb").size.height, px(36.));
+        assert_eq!(bounds(&mut v, "settings-search").size.height, px(28.));
+        let first = bounds(&mut v, "settings-tab-0");
+        assert_eq!(first.top() - nav.top(), px(44.));
+        assert_eq!(first.size.height, px(26.));
+        let indicator = bounds(&mut v, "settings-indicator-0");
+        assert_eq!(indicator.size, size(px(2.), px(14.)));
+        assert_eq!(indicator.left() - first.left(), px(3.));
+        let form = bounds(&mut v, "property-sheet");
+        assert_eq!(form.size.width, px(640.));
+        assert_eq!(form.left() - nav.right(), px(20.));
+        let value = form.left() + px(158.);
+        for id in ["language-select", "theme-select", "sidebar-select"] {
+            assert_eq!(bounds(&mut v, id).left(), value, "{id}");
+        }
+        let mut squares = 0;
+        for (tab, checks) in [
+            ("settings-tab-0", &["square-Motion"][..]),
+            (
+                "settings-tab-1",
+                &[
+                    "square-Ligatures",
+                    "square-Wrap",
+                    "square-Minimap",
+                    "square-Inlay",
+                    "square-Parameters",
+                    "square-Types",
+                    "square-AutoSave",
+                    "square-Format",
+                    "square-References",
+                    "square-Footnotes",
+                    "square-Images",
+                ][..],
+            ),
+            ("settings-tab-2", &["square-SystemFonts"][..]),
+            (
+                "settings-tab-3",
+                &["square-Spread", "square-Paper", "square-Hud"][..],
+            ),
+            ("settings-tab-4", &["square-Selection"][..]),
+            ("settings-tab-5", &[][..]),
+        ] {
+            click(&mut v, tab);
+            for id in checks {
+                let square = bounds(&mut v, id);
+                assert_eq!(square.size, size(px(15.), px(15.)), "{id}");
+                let indent = if matches!(*id, "square-Parameters" | "square-Types") {
+                    22.
+                } else {
+                    0.
+                };
+                assert_eq!(square.left() - form.left(), px(indent), "{id}");
+                squares += 1;
+            }
+        }
+        assert_eq!(squares, 17);
+        click(&mut v, "settings-tab-1");
+        let size_field = bounds(&mut v, "font-size");
+        let leading = bounds(&mut v, "line-height");
+        assert_eq!(size_field.left(), value);
+        assert_eq!(leading.size, size(px(76.), px(26.)));
+        assert_eq!(size_field.size, leading.size);
+        assert_eq!(leading.top(), size_field.top());
+        assert_eq!(
+            leading.center().y,
+            bounds(&mut v, "height-default").center().y
+        );
+        assert_eq!(
+            bounds(&mut v, "primary-font").top(),
+            bounds(&mut v, "other-Primary").top()
+        );
+        assert_eq!(bounds(&mut v, "font-sample").size.height, px(60.));
+        click(&mut v, "settings-tab-4");
+        let mut previous = None;
+        for id in ["harness-detect", "harness-add", "harness-remove"] {
+            let button = bounds(&mut v, id);
+            assert_eq!(button.size.height, px(26.));
+            assert!(button.size.width > px(35.));
+            if let Some(right) = previous {
+                assert_eq!(button.left() - right, px(6.));
+            }
+            previous = Some(button.right());
+        }
+        assert_eq!(bounds(&mut v, "harness-input-AgentName").left(), value);
+        assert_eq!(bounds(&mut v, "protocol").left(), value);
+        assert!(bounds(&mut v, "harness-profiles").size.width <= px(440.));
+        assert_eq!(bounds(&mut v, "harness-profile-0").size.height, px(26.));
+        app.quit();
+    }
+
+    #[test]
+    fn search_navigates_all_pages_keeps_dependencies_and_clears_before_dismiss() {
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        v.update(|w, cx| shell.update(cx, |s, cx| s.show(Modal::Settings, w, cx)));
+        v.run_until_parked();
+        for (query, id) in [
+            ("locale", "language-select"),
+            ("parameter", "check-Parameters"),
+            ("debounce", "debounce-mode"),
+            ("workers", "raster-workers"),
+            ("executable", "harness-input-AgentCommand"),
+            ("ctrl+n", "settings-tab-5"),
+        ] {
+            find(&mut v, query);
+            assert!(v.debug_bounds("settings-count").is_some(), "{query}");
+            assert!(v.debug_bounds(id).is_some(), "{query}");
+            if query == "parameter" {
+                assert!(v.debug_bounds("check-Inlay").is_some());
+                assert!(v.debug_bounds("check-Wrap").is_none());
+                click(&mut v, "check-Inlay");
+                click(&mut v, "check-Parameters");
+                v.update(|_, cx| {
+                    let c = &shell.read(cx).settings;
+                    assert!(!c.inlay && c.parameters);
+                });
+            }
+            keys(&mut v, "escape");
+            assert!(v.debug_bounds("language-select").is_some());
+            assert!(v.debug_bounds("clear-settings").is_none());
+        }
+        find(&mut v, "notfoundxyz");
+        click(&mut v, "clear-empty");
+        assert!(v.debug_bounds("language-select").is_some());
+        find(&mut v, "wrap");
+        keys(&mut v, "enter");
+        space(&mut v);
+        v.update(|_, cx| assert!(!shell.read(cx).settings.soft_wrap));
+        keys(&mut v, "escape");
+        assert!(v.debug_bounds("settings-dialog").is_some());
+        keys(&mut v, "escape");
+        assert!(v.debug_bounds("settings-dialog").is_none());
+        app.quit();
+    }
+
+    #[test]
+    fn tab_exposes_last_ring_and_narrow_category_picker_keeps_search() {
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        v.update(|w, cx| shell.update(cx, |s, cx| s.show(Modal::Settings, w, cx)));
+        v.run_until_parked();
+        click(&mut v, "settings-tab-1");
+        let view = bounds(&mut v, "settings-viewport");
+        assert!(bounds(&mut v, "check-Images").bottom() > view.bottom());
+        click(&mut v, "check-Wrap");
+        for _ in 0..12 {
+            keys(&mut v, "tab");
+        }
+        let last = bounds(&mut v, "check-Images");
+        assert!(last.bottom() + px(4.) <= view.bottom(), "{last:?} {view:?}");
+        find(&mut v, "locale");
+        assert!(v.debug_bounds("check-Images").is_none());
+        keys(&mut v, "escape");
+        assert_eq!(bounds(&mut v, "check-Images"), last);
+        space(&mut v);
+        v.update(|_, cx| assert!(!shell.read(cx).settings.image_hover_preview));
+        v.simulate_resize(size(px(430.), px(510.)));
+        v.run_until_parked();
+        assert!(v.debug_bounds("settings-nav").is_none());
+        assert!(v.debug_bounds("settings-search").is_some());
+        assert_eq!(
+            bounds(&mut v, "settings-dialog").size,
+            size(px(398.), px(478.))
+        );
+        click(&mut v, "category-menu");
+        assert!(v.debug_bounds("settings-tab-2").is_some());
+        keys(&mut v, "down enter");
+        assert!(v.debug_bounds("compile-mode").is_some());
+        assert!(v.debug_bounds("settings-tab-2").is_none());
+        app.quit();
+    }
 }

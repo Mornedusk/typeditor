@@ -385,232 +385,305 @@ impl Workbench {
     fn harness_status(&self, id: &str) -> Div {
         let c = &self.settings;
         let ui = self.ui();
-        let (status, color) = match c.agent.detection.get(id) {
-            Some(Some(v)) => (
-                format!("{} {v}", self.t(K::HarnessDetected)),
-                if id == c.agent.active {
-                    self.theme.success_on_selection()
-                } else {
-                    ui.diagnostic_success
-                },
-            ),
+        let status = |text: String, color| {
+            row()
+                .gap(px(5.))
+                .text_size(px(12.))
+                .text_color(rgb(color))
+                .child(div().size(px(6.)).rounded(px(3.)).bg(rgb(color)))
+                .child(text)
+        };
+        let (label, ink) = match c.agent.detection.get(id) {
+            Some(Some(_)) => (self.t(K::HarnessDetected), ui.diagnostic_success),
             None if c.agent.busy => (c.label(L::HarnessDetecting), ui.text_secondary),
             _ => (self.t(K::HarnessNotFound), ui.text_secondary),
         };
         row()
+            .gap(px(12.))
             .flex_shrink_0()
-            .text_size(px(12.))
-            .text_color(rgb(color))
-            .child(chrome::icon("dirty", 16., color))
-            .child(status)
+            .child(status(label, ink))
+            .when(id == c.agent.active, |d| {
+                let (label, ink) = if self.live.connected() {
+                    (L::Connected, ui.diagnostic_info)
+                } else if self.live.connecting {
+                    (L::Connecting, ui.diagnostic_info)
+                } else {
+                    (L::Disconnected, ui.text_muted)
+                };
+                d.child(status(c.label(label), ink))
+            })
     }
+
     fn harness_profiles(&self, cx: &mut Cx) -> Stateful<Div> {
         let c = &self.settings;
-        let a = &c.agent;
         let ui = self.ui();
+        let s = self.theme.mode().surfaces();
         col()
             .id("harness-profiles")
-            .gap_1()
+            .debug_selector(|| "harness-profiles".into())
+            .max_w(px(440.))
+            .gap(px(2.))
             .aria_label(c.label(L::AgentBackend))
-            .children(a.profiles.iter().enumerate().map(|(i, profile)| {
+            .children(c.profiles().iter().enumerate().map(|(i, profile)| {
                 let id = profile.id.clone();
-                self.setting(("profile", i), "", a.active == id, cx, move |c| {
-                    c.reset_input();
-                    if c.profiles().iter().any(|p| p.enabled && p.id == id) {
-                        c.agent.active.clone_from(&id)
-                    }
-                })
-                .when(!profile.enabled, |d| d.opacity(0.5).cursor_default())
-                .debug_selector(move || format!("harness-profile-{i}"))
-                .aria_label(profile.display_name.clone())
-                .w_full()
-                .gap(px(6.))
-                .child(chrome::icon(icon(profile), 16., ui.text_primary))
-                .child(div().truncate().child(profile.display_name.clone()))
-                .child(spacer())
-                .child(self.harness_status(&profile.id))
+                let active = c.agent.active == id;
+                let version = c
+                    .agent
+                    .detection
+                    .get(&id)
+                    .and_then(Option::as_deref)
+                    .unwrap_or_default();
+                let hint = format!("{} {version}", profile.display_name);
+                row()
+                    .id(("profile", i))
+                    .debug_selector(move || format!("harness-profile-{i}"))
+                    .role(Role::ListBoxOption)
+                    .aria_selected(active)
+                    .aria_label(profile.display_name.clone())
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                    .relative()
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .rounded(px(ROW_RADIUS))
+                    .gap(px(6.))
+                    .when(active, |d| {
+                        d.bg(rgb(s.active_bg(ui.bg_editor))).child(
+                            div()
+                                .absolute()
+                                .left(px(3.))
+                                .top(px(6.))
+                                .w(px(2.))
+                                .h(px(14.))
+                                .rounded(px(1.))
+                                .bg(rgb(s.blue)),
+                        )
+                    })
+                    .when(!active, |d| d.hover(move |d| d.bg(rgb(ui.bg_elevated))))
+                    .when(profile.enabled, |d| {
+                        d.tab_index(0)
+                            .cursor_pointer()
+                            .focus_visible(move |d| {
+                                d.border_2().border_color(rgb(s.blue)).px(px(6.))
+                            })
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.change_settings(w, cx, |c| {
+                                    if c.profiles().iter().any(|p| p.enabled && p.id == id) {
+                                        c.reset_input();
+                                        c.agent.active.clone_from(&id);
+                                    }
+                                })
+                            }))
+                    })
+                    .child(chrome::icon(icon(profile), 16., s.violet).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .mr(px(6.))
+                            .truncate()
+                            .child(profile.display_name.clone()),
+                    )
+                    .child(self.harness_status(&profile.id))
             }))
     }
-    fn harness_browser(&self, cx: &mut Cx) -> Div {
+
+    pub(super) fn harness_browser(&self, layout: ui::SheetLayout, w: &Window, cx: &mut Cx) -> Div {
         let c = &self.settings;
-        let a = &c.agent;
-        let p = a.current();
+        let builtin = c.agent.current().is_some_and(|p| p.builtin);
+        let labels = [
+            self.t(K::HarnessAutoDetect),
+            self.t(K::HarnessAdd),
+            if builtin {
+                c.label(L::HarnessReset)
+            } else {
+                self.t(K::HarnessDelete)
+            },
+        ];
+        let needed = labels.iter().fold(px(12.), |total, label| {
+            total + px(35.) + surface::advance(w, label, 12.)
+        });
+        let labelled = needed <= px(layout.width);
+        let [detect, add, remove] = labels;
         col()
             .debug_selector(|| "agent-settings".into())
-            .gap_1()
+            .gap(px(6.))
             .child(
                 row()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(self.icon_action(
-                        "detect",
-                        "retry",
-                        self.t(K::HarnessAutoDetect),
-                        a.busy,
-                        cx,
-                        |s, w, cx| s.detect_harnesses(true, w, cx),
-                    ))
-                    .child(self.setting("add", self.t(K::HarnessAdd), false, cx, |c| {
-                        c.reset_input();
-                        c.agent.add(c.label(L::HarnessNew))
-                    }))
-                    .when_some(p, |d, p| {
-                        d.child(self.setting(
-                            "remove",
-                            if p.builtin {
-                                c.label(L::HarnessReset)
-                            } else {
-                                self.t(K::HarnessDelete)
-                            },
-                            false,
-                            cx,
-                            |c| {
+                    .gap(px(6.))
+                    .debug_selector(|| "harness-actions".into())
+                    .child(
+                        self.form_button("detect", "retry", detect, labelled, cx, |s, w, cx| {
+                            s.detect_harnesses(true, w, cx)
+                        })
+                        .debug_selector(|| "harness-detect".into()),
+                    )
+                    .child(
+                        self.form_button("add", "plus", add, labelled, cx, |s, w, cx| {
+                            s.change_settings(w, cx, |c| {
                                 c.reset_input();
-                                c.agent.reset_or_remove()
-                            },
-                        ))
+                                c.agent.add(c.label(L::HarnessNew))
+                            })
+                        })
+                        .debug_selector(|| "harness-add".into()),
+                    )
+                    .when(c.agent.current().is_some(), |d| {
+                        d.child(
+                            self.form_button(
+                                "remove",
+                                if builtin { "restore" } else { "clear-log" },
+                                remove,
+                                labelled,
+                                cx,
+                                |s, w, cx| {
+                                    s.change_settings(w, cx, |c| {
+                                        c.reset_input();
+                                        c.agent.reset_or_remove()
+                                    })
+                                },
+                            )
+                            .debug_selector(|| "harness-remove".into()),
+                        )
                     }),
             )
             .child(self.harness_profiles(cx))
     }
-    fn harness_column(narrow: bool) -> Pixels {
-        px(if narrow { 226. } else { 280. })
-    }
-
-    fn live_fields(&self, narrow: bool, cx: &mut Cx) -> Div {
+    fn live_field(&self, o: &typeditor_ai::ConfigOption, cx: &mut Cx) -> Div {
         use typeditor_ai::ConfigCategory::*;
         let c = &self.settings;
-
-        col().children(
-            self.live
-                .snapshot
-                .options
-                .iter()
-                .filter(|o| !o.choices.is_empty())
-                .map(|o| {
-                    let key = o.id.clone();
-                    let id = match o.category {
-                        Model => "agent-model",
-                        ThoughtLevel => "agent-effort",
-                        Mode => "agent-mode",
-                        FastMode => "agent-fast",
-                        Other(_) => "agent-option",
-                    };
-                    let current = o
-                        .choices
-                        .iter()
-                        .find(|v| v.value == o.current_value)
-                        .map_or(&o.current_value, |v| &v.label);
-                    let label = format!("{} · {} {}", o.name, c.label(L::CurrentValue), current);
-                    let choices = std::iter::once((String::new(), c.label(L::SystemDefault)))
-                        .chain(o.choices.iter().map(|v| (v.value.clone(), v.label.clone())));
-                    self.field(
-                        label,
-                        L::OptionDefault,
-                        div()
-                            .id(SharedString::from(format!(
-                                "live-{}-{}-{}",
-                                self.live.generation, key, self.live.snapshot.revision
-                            )))
-                            .child(self.select(
-                                id,
-                                c.live_default(o).unwrap_or_default().to_owned(),
-                                choices,
-                                cx,
-                                move |cfg, v| {
-                                    let map = cfg
-                                        .agent
-                                        .defaults
-                                        .entry(cfg.agent.active.clone())
-                                        .or_default();
-                                    map.insert(key.clone(), v);
-                                },
-                            )),
-                        narrow,
-                    )
-                }),
-        )
+        let key = o.id.clone();
+        let id = match o.category {
+            Model => "agent-model",
+            ThoughtLevel => "agent-effort",
+            Mode => "agent-mode",
+            FastMode => "agent-fast",
+            Other(_) => "agent-option",
+        };
+        let current = o
+            .choices
+            .iter()
+            .find(|v| v.value == o.current_value)
+            .map_or(&o.current_value, |v| &v.label);
+        let options = std::iter::once((String::new(), c.label(L::SystemDefault)))
+            .chain(o.choices.iter().map(|v| (v.value.clone(), v.label.clone())));
+        col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "live-{}-{key}-{}",
+                        self.live.generation, self.live.snapshot.revision
+                    )))
+                    .child(self.select(
+                        id,
+                        c.live_default(o).unwrap_or_default().to_owned(),
+                        options,
+                        cx,
+                        move |cfg, v| {
+                            cfg.agent
+                                .defaults
+                                .entry(cfg.agent.active.clone())
+                                .or_default()
+                                .insert(key.clone(), v);
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(rgb(self.ui().text_secondary))
+                    .child(format!("{} {current}", c.label(L::CurrentValue))),
+            )
     }
-    fn harness_fields(&self, narrow: bool, cx: &mut Cx) -> Div {
+    pub(super) fn harness_control(&self, entry: &catalog::Entry, cx: &mut Cx) -> Div {
+        use catalog::Field as F;
         let c = &self.settings;
-        let mut panel = col().gap_1();
-        for (f, title, hint) in [
-            (EditField::AgentName, c.label(L::HarnessName), L::NameHint),
-            (
-                EditField::AgentCommand,
-                self.t(K::HarnessExecutablePath),
-                L::PathHint,
-            ),
-            (
-                EditField::AgentWorkDir,
-                self.t(K::HarnessWorkDir),
-                L::PathHint,
-            ),
-            (
-                EditField::AgentModel,
-                c.label(L::HarnessModel),
-                L::ModelHint,
-            ),
-            (
-                EditField::AgentReasoning,
-                c.label(L::Reasoning),
-                L::OptionDefault,
-            ),
-            (
-                EditField::AgentMode,
-                self.t(K::ExecutionMode),
-                L::OptionDefault,
-            ),
-        ] {
-            let raw = matches!(
-                f,
-                EditField::AgentModel | EditField::AgentMode | EditField::AgentReasoning
-            );
-            if raw && self.live.connected() {
-                continue;
+        let Some(p) = c.agent.current() else {
+            return div();
+        };
+        let field = match entry.field {
+            F::Name => EditField::AgentName,
+            F::Command => EditField::AgentCommand,
+            F::Directory => EditField::AgentWorkDir,
+            F::Model => EditField::AgentModel,
+            F::Reasoning => EditField::AgentReasoning,
+            F::Mode => EditField::AgentMode,
+            F::Args => return self.argument_rows(p, cx),
+            F::Live(i) => return self.live_field(&self.live.snapshot.options[i], cx),
+            F::Protocol => {
+                let mut protocols = protocols(p);
+                if capabilities(p).is_some_and(|c| c.supported_protocols.len() > 1) {
+                    return self.select("protocol", p.protocol, protocols, cx, |c, v| {
+                        if let Some(p) = c.agent.current_mut() {
+                            p.protocol = v
+                        }
+                    });
+                }
+                return row().child(
+                    row()
+                        .debug_selector(|| "protocol".into())
+                        .h(px(20.))
+                        .px(px(6.))
+                        .rounded(px(ROW_RADIUS))
+                        .text_size(px(12.))
+                        .bg(rgb(self.ui().bg_elevated))
+                        .child(
+                            protocols
+                                .next()
+                                .map_or_else(|| c.label(L::Undeclared), |(_, label)| label),
+                        ),
+                );
             }
-            let path = matches!(f, EditField::AgentCommand | EditField::AgentWorkDir);
-            let controls = row()
-                .w(Self::harness_column(narrow))
-                .gap_2()
-                .child(controls::HarnessInput {
-                    profile: c.agent.active.clone(),
-                    field: f,
-                    value: c.agent.field_value(f),
-                    label: title.clone(),
-                    shell: cx.weak_entity(),
-                    key: format!("harness-{}-{f:?}", c.agent.active).into(),
-                    focus: false,
-                })
-                .when(path, |d| {
-                    d.child(
-                        self.icon_action(
-                            SharedString::from(format!("browse-{f:?}")),
+            _ => unreachable!(),
+        };
+        let path = matches!(field, EditField::AgentCommand | EditField::AgentWorkDir);
+        let raw = matches!(
+            field,
+            EditField::AgentModel | EditField::AgentMode | EditField::AgentReasoning
+        );
+        col()
+            .max_w(px(400.))
+            .gap(px(4.))
+            .when(field == EditField::AgentModel, |d| {
+                d.debug_selector(|| "agent-model".into())
+            })
+            .child(
+                row()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .child(div().flex_1().min_w(px(120.)).child(row().child(
+                        controls::HarnessInput {
+                            profile: p.id.clone(),
+                            field,
+                            value: c.agent.field_value(field),
+                            label: entry.title.clone(),
+                            shell: cx.weak_entity(),
+                            key: format!("harness-{}-{field:?}", p.id).into(),
+                            focus: false,
+                            background: self.ui().bg_elevated,
+                        },
+                    )))
+                    .when(path, |d| {
+                        d.child(self.form_button(
+                            SharedString::from(format!("browse-{field:?}")),
                             "folder",
                             self.t(K::Browse),
-                            false,
+                            true,
                             cx,
-                            move |s, w, cx| s.browse_harness_path(f, w, cx),
-                        )
-                        .h(px(30.))
-                        .flex_shrink_0(),
-                    )
-                });
-            let title = if raw {
-                format!("{} · {}", title, c.label(L::Unverified))
-            } else {
-                title
-            };
-            panel = panel.child(self.field(
-                title,
-                hint,
-                controls.when(f == EditField::AgentModel, |d| {
-                    d.debug_selector(|| "agent-model".into())
-                }),
-                narrow,
-            ));
-        }
-        panel
+                            move |s, w, cx| s.browse_harness_path(field, w, cx),
+                        ))
+                    }),
+            )
+            .when(raw, |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(self.ui().text_secondary))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .child(c.label(L::Unverified)),
+                )
+            })
     }
     fn browse_harness_path(&mut self, field: EditField, w: &Window, cx: &mut Cx) {
         let id = self.settings.agent.active.clone();
@@ -645,60 +718,49 @@ impl Workbench {
             },
         );
     }
-    fn argument_rows(&self, p: &HarnessProfile, narrow: bool, cx: &mut Cx) -> Div {
-        let mut list = col().gap_1().w(Self::harness_column(narrow));
+    fn argument_rows(&self, p: &HarnessProfile, cx: &mut Cx) -> Div {
         let state = &self.settings.dialog;
-        for (i, value) in p.extra_args.iter().enumerate() {
-            let key = state.arg_keys[i].clone();
-            let label = self.t(K::RemoveArg);
-            list = list.child(
+        col()
+            .gap(px(6.))
+            .max_w(px(400.))
+            .children(p.extra_args.iter().enumerate().map(|(i, value)| {
                 row()
                     .gap(px(6.))
                     .child(controls::HarnessInput {
+                        background: self.ui().bg_elevated,
                         profile: p.id.clone(),
                         field: EditField::AgentArg(i),
                         value: value.clone(),
                         label: format!("{} {}", self.settings.label(L::HarnessArgs), i + 1),
                         shell: cx.weak_entity(),
-                        key,
+                        key: state.arg_keys[i].clone(),
                         focus: state.focus_arg == Some(i),
                     })
                     .child(
-                        self.icon_action(
+                        self.form_button(
                             ("remove-arg", i),
                             "minus",
-                            "",
+                            self.t(K::RemoveArg),
                             false,
                             cx,
                             move |s, w, cx| s.modify_args(Some(i), w, cx),
                         )
-                        .debug_selector(move || format!("remove-arg-{i}"))
-                        .size(px(24.))
-                        .px_0()
-                        .aria_label(label.clone())
-                        .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx)),
-                    ),
-            );
-        }
-        let controls = list.child(
-            row().child(
-                self.icon_action(
-                    "add-arg",
-                    "plus",
-                    self.t(K::AddArg),
-                    false,
-                    cx,
-                    |s, w, cx| s.modify_args(None, w, cx),
-                )
-                .debug_selector(|| "add-arg".into()),
-            ),
-        );
-        self.field(
-            self.settings.label(L::HarnessArgs),
-            L::ArgsHint,
-            controls,
-            narrow,
-        )
+                        .debug_selector(move || format!("remove-arg-{i}")),
+                    )
+            }))
+            .child(
+                row().child(
+                    self.form_button(
+                        "add-arg",
+                        "plus",
+                        self.t(K::AddArg),
+                        true,
+                        cx,
+                        |s, w, cx| s.modify_args(None, w, cx),
+                    )
+                    .debug_selector(|| "add-arg".into()),
+                ),
+            )
     }
     fn modify_args(&mut self, remove: Option<usize>, w: &mut Window, cx: &mut Cx) {
         self.change_settings(w, cx, |c| {
@@ -723,58 +785,6 @@ impl Workbench {
 
             c.agent.detection.remove(&c.agent.active);
         });
-    }
-    pub(super) fn agent_panel(&self, narrow: bool, cx: &mut Cx) -> Div {
-        let c = &self.settings;
-        let a = &c.agent;
-        let p = a.current();
-        col()
-            .child(self.harness_browser(cx))
-            .when_some(p, |d, p| {
-                let Some(caps) = capabilities(p) else {
-                    return d;
-                };
-                d.child(self.harness_fields(narrow, cx))
-                    .child(self.argument_rows(p, narrow, cx))
-                    .child(self.field(
-                        c.label(L::HarnessProtocol),
-                        L::ProtocolHint,
-                        if caps.supported_protocols.len() <= 1 {
-                            row()
-                                .h(px(22.))
-                                .debug_selector(|| "protocol".into())
-                                .px_2()
-                                .rounded(px(ROW_RADIUS))
-                                .bg(rgb(self.ui().bg_elevated))
-                                .child(
-                                    protocols(p)
-                                        .next()
-                                        .map(|(_, label)| label)
-                                        .unwrap_or_else(|| c.label(L::Undeclared)),
-                                )
-                        } else {
-                            self.select("protocol", p.protocol, protocols(p), cx, |c, v| {
-                                if let Some(p) = c.agent.current_mut() {
-                                    p.protocol = v
-                                }
-                            })
-                        },
-                        narrow,
-                    ))
-                    .child(self.live_fields(narrow, cx))
-            })
-            .child(self.toggle(
-                c.label(L::AutoSelection),
-                L::AutoHint,
-                a.implicit_selection,
-                narrow,
-                cx,
-                |s, w, cx| {
-                    s.change_settings(w, cx, |c| {
-                        c.agent.implicit_selection = !c.agent.implicit_selection
-                    })
-                },
-            ))
     }
 }
 #[cfg(test)]

@@ -4,7 +4,7 @@ use Label as L;
 use std::hash::{Hash, Hasher};
 
 use gpui_component::{
-    IndexPath,
+    ActiveTheme, FocusableExt, IndexPath, Sizable,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
 };
 
@@ -63,6 +63,7 @@ struct FormInput {
 }
 #[derive(IntoElement)]
 pub(super) struct HarnessInput {
+    pub background: u32,
     pub profile: String,
     pub field: EditField,
     pub value: String,
@@ -121,10 +122,10 @@ impl RenderOnce for HarnessInput {
         }
         div()
             .debug_selector(move || format!("harness-input-{field:?}"))
-            .p(px(2.))
+            .h(px(28.))
             .min_w_0()
             .flex_1()
-            .child(typeditor_theme::tokens::input_frame(Input::new(&state)).aria_label(self.label))
+            .child(input_frame(&state, self.background, 28.).aria_label(self.label))
     }
 }
 struct Binding {
@@ -141,6 +142,8 @@ struct Picker {
     search: String,
     empty: String,
     apply: ApplyChoice,
+    disabled: bool,
+    background: u32,
 }
 
 impl RenderOnce for Picker {
@@ -185,6 +188,19 @@ impl RenderOnce for Picker {
             });
         }
         Select::new(&state)
+            .focus_ring(false)
+            .when(
+                !self.disabled && state.focus_handle(cx).contains_focused(w, cx),
+                |d| d.shadow(focus_ring_color(cx.theme().ring)),
+            )
+            .small()
+            .disabled(self.disabled)
+            .h(px(26.))
+            .rounded(px(ROW_RADIUS))
+            .px(px(7.))
+            .bg(rgb(self.background))
+            .text_size(px(12.))
+            .line_height(px(18.))
             .id(id)
             .w_full()
             .placeholder(self.placeholder)
@@ -195,7 +211,7 @@ impl RenderOnce for Picker {
 }
 
 pub(super) fn choices() -> Div {
-    hbox().flex_wrap().items_center().gap(px(4.))
+    hbox().flex_wrap().items_center().gap(px(6.))
 }
 
 impl AppSettings {
@@ -236,40 +252,6 @@ impl AppSettings {
 }
 
 impl Workbench {
-    pub(super) fn field(
-        &self,
-        title: String,
-        hint: L,
-        controls: impl IntoElement,
-        narrow: bool,
-    ) -> Div {
-        let ui = self.ui();
-        let info = col()
-            .gap(px(3.))
-            .flex_1()
-            .child(div().font_weight(FontWeight::MEDIUM).child(title))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(rgb(ui.text_muted))
-                    .child(self.settings.label(hint)),
-            );
-        let group = if narrow {
-            col().gap_2().child(info.flex_none())
-        } else {
-            row().gap_3().child(info)
-        };
-        group
-            .flex_shrink_0()
-            .min_h(px(28.))
-            .pl(px(22.))
-            .py(px(2.))
-            .border_b_1()
-            .border_color(rgb(ui.border_subtle))
-            .child(controls)
-    }
-
     pub(super) fn dropdown<T: Clone + Eq + 'static>(
         &self,
         id: &'static str,
@@ -290,8 +272,6 @@ impl Workbench {
                 change(s, value.clone(), w, cx);
             }
         })
-        .w(px(220.))
-        .flex_shrink_0()
     }
 
     pub(super) fn picker(
@@ -303,17 +283,31 @@ impl Workbench {
         change: impl Fn(&mut Workbench, usize, &mut Window, &mut Cx) + 'static,
     ) -> Div {
         let view = cx.weak_entity();
-        col().w_full().debug_selector(|| id.into()).child(Picker {
-            id,
-            options,
-            selected,
-            placeholder: self.settings.label(L::SystemDefault),
-            search: self.t(K::Search),
-            empty: self.t(K::NoResults),
-            apply: Box::new(move |i, w, cx| {
-                let _ = view.update(cx, |s, cx| change(s, i, w, cx));
-            }),
-        })
+        let width = match id {
+            "font-size" | "line-height" | "tab-width" | "minimap-width" | "raster-workers" => 76.,
+            "sidebar-select" | "default-zoom" | "preview-budget" | "pdf-standard" | "png-dpi" => {
+                144.
+            }
+            _ => 216.,
+        };
+        col()
+            .w(px(width))
+            .max_w_full()
+            .h(px(26.))
+            .debug_selector(|| id.into())
+            .child(Picker {
+                disabled: id == "minimap-width" && !self.settings.minimap_enabled,
+                background: self.ui().bg_elevated,
+                id,
+                options,
+                selected,
+                placeholder: self.settings.label(L::SystemDefault),
+                search: self.t(K::Search),
+                empty: self.t(K::NoResults),
+                apply: Box::new(move |i, w, cx| {
+                    let _ = view.update(cx, |s, cx| change(s, i, w, cx));
+                }),
+            })
     }
 
     pub(super) fn select<T: Clone + Eq + 'static>(
@@ -329,46 +323,6 @@ impl Workbench {
         })
     }
 
-    pub(super) fn toggle(
-        &self,
-        title: String,
-        hint: L,
-        on: bool,
-        narrow: bool,
-        cx: &mut Cx,
-        apply: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
-    ) -> Div {
-        use gpui_component::switch::Switch;
-        let control = Switch::new(("switch", hint as usize))
-            .accessibility_label(title.clone())
-            .checked(on)
-            .on_change(cx.listener(move |s, _, w, cx| apply(s, w, cx)));
-        self.field(title, hint, control, narrow)
-    }
-
-    pub(super) fn setting(
-        &self,
-        id: impl Into<ElementId>,
-        name: impl Into<SharedString>,
-        active: bool,
-        cx: &mut Cx,
-        update: impl Fn(&mut AppSettings) + 'static,
-    ) -> Stateful<Div> {
-        self.action(id, name, active, cx, move |s, w, cx| {
-            s.change_settings(w, cx, &update)
-        })
-    }
-
-    pub(super) fn edit_field(&self, which: EditField, label: String, cx: &mut Cx) -> Stateful<Div> {
-        self.icon_action(
-            SharedString::from(format!("edit-{which:?}")),
-            "write",
-            label,
-            self.settings.dialog.editing == which,
-            cx,
-            move |s, w, cx| s.start_edit(which, w, cx),
-        )
-    }
     pub(super) fn start_edit(&mut self, which: EditField, w: &mut Window, cx: &mut Cx) {
         self.settings.dialog.editing = which;
         self.settings.dialog.invalid = false;
@@ -390,20 +344,24 @@ impl Workbench {
             .gap_1()
             .child(
                 choices()
-                    .child(div().min_w(px(94.)).flex_1().p(px(2.)).child(
-                        typeditor_theme::tokens::input_frame(Input::new(&self.overlay.input)),
-                    ))
-                    .child(self.primary_action(
+                    .child(div().min_w(px(94.)).flex_1().child(input_frame(
+                        &self.overlay.input,
+                        self.ui().bg_elevated,
+                        28.,
+                    )))
+                    .child(self.form_button(
                         "setting-commit",
-                        self.t(K::Confirm),
                         "check",
+                        self.t(K::Confirm),
+                        true,
                         cx,
                         Self::confirm_setting,
                     ))
-                    .child(self.action(
+                    .child(self.form_button(
                         "setting-cancel",
+                        "x",
                         self.t(K::Cancel),
-                        false,
+                        true,
                         cx,
                         |s, w, cx| {
                             s.settings.reset_input();
@@ -430,5 +388,283 @@ impl Workbench {
         if !self.settings.dialog.invalid {
             w.focus(&self.focus, cx)
         }
+    }
+}
+
+use catalog::{Check, Entry, Field};
+use typeditor_theme::contracts::CHECKBOX_RADIUS;
+use ui::SheetLayout;
+
+const INDENT: f32 = 22.;
+const CHECK_MARK:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13" width="13" height="13"><path d="M2 6.5 5 9.5 11 3.5" fill="none" stroke="black" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>"#;
+const RESTORE:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="M2 3v4h4M2 7a6 6 0 1 1 1 5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
+
+pub(super) fn focus_ring(color: u32) -> Vec<BoxShadow> {
+    focus_ring_color(rgb(color).into())
+}
+fn focus_ring_color(color: Hsla) -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(0.), px(0.), color).spread_radius(px(METRICS.focus_ring_width))]
+}
+
+impl Check {
+    pub(super) fn value(self, c: &AppSettings) -> bool {
+        match self {
+            Self::Motion => c.reduce,
+            Self::Ligatures => c.ligatures,
+            Self::Wrap => c.soft_wrap,
+            Self::Minimap => c.minimap_enabled,
+            Self::Inlay => c.inlay,
+            Self::Parameters => c.parameters,
+            Self::Types => c.inferred,
+            Self::AutoSave => c.auto_save,
+            Self::Format => c.format,
+            Self::References => c.inline_refs_citations,
+            Self::Footnotes => c.inline_footnotes,
+            Self::Images => c.image_hover_preview,
+            Self::SystemFonts => c.scan_system_fonts,
+            Self::Spread => c.spread,
+            Self::Paper => c.dark_paper,
+            Self::Hud => c.hud_details,
+            Self::Selection => c.agent.implicit_selection,
+        }
+    }
+    pub(super) fn enabled(self, c: &AppSettings) -> bool {
+        Field::Check(self)
+            .parent()
+            .is_none_or(|parent| parent.value(c))
+    }
+    fn change(self, s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
+        if !self.enabled(&s.settings) {
+            return;
+        }
+        let next = !self.value(&s.settings);
+        match self {
+            Self::Motion => s.command(K::ReduceMotion, w, cx),
+            Self::Format => s.command(K::FormatOnSave, w, cx),
+            Self::Paper => s.command(K::ToggleDarkPaper, w, cx),
+            _ => s.change_settings(w, cx, |c| match self {
+                Self::Ligatures => c.ligatures = next,
+                Self::Wrap => c.soft_wrap = next,
+                Self::Minimap => c.minimap_enabled = next,
+                Self::Inlay => c.inlay = next,
+                Self::Parameters => c.parameters = next,
+                Self::Types => c.inferred = next,
+                Self::AutoSave => c.auto_save = next,
+                Self::References => c.inline_refs_citations = next,
+                Self::Footnotes => c.inline_footnotes = next,
+                Self::Images => c.image_hover_preview = next,
+                Self::SystemFonts => c.scan_system_fonts = next,
+                Self::Spread => c.spread = next,
+                Self::Hud => c.hud_details = next,
+                Self::Selection => c.agent.implicit_selection = next,
+                Self::Motion | Self::Format | Self::Paper => unreachable!(),
+            }),
+        }
+    }
+}
+
+impl Workbench {
+    pub(super) fn form_button(
+        &self,
+        id: impl Into<ElementId>,
+        glyph: &'static str,
+        title: String,
+        labelled: bool,
+        cx: &mut Cx,
+        run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        let ui = self.ui();
+        let icon = if glyph == "restore" {
+            svg()
+                .data(RESTORE)
+                .size(px(14.))
+                .text_color(rgb(ui.text_secondary))
+        } else {
+            chrome::icon(glyph, 14., ui.text_secondary)
+        };
+        self.action(id, "", false, cx, run)
+            .tab_index(0)
+            .icon_hint(title.clone())
+            .h(px(26.))
+            .px(px(8.))
+            .gap(px(5.))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .focus_visible(move |d| d.shadow(focus_ring(ui.accent_brand)))
+            .child(icon.flex_shrink_0())
+            .map(|d| {
+                if labelled {
+                    d.child(title)
+                } else {
+                    d.size(px(24.)).p_0()
+                }
+            })
+    }
+
+    pub(super) fn property_row(
+        &self,
+        layout: SheetLayout,
+        entry: &Entry,
+        control: impl IntoElement,
+    ) -> Div {
+        let nested = entry.field.parent().is_some();
+        let inset = if nested { INDENT } else { 0. };
+        let field = entry.field;
+        let hint = entry.hint.clone();
+        let label = div()
+            .id(SharedString::from(format!("label-{field:?}")))
+            .aria_description(hint.clone())
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .flex_shrink_0()
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .when(!layout.stacked(), |d| {
+                d.text_right()
+                    .w(px(layout.label_width() - inset))
+                    .pt(px(4.))
+            })
+            .when(nested && !self.settings.minimap_enabled, |d| {
+                d.text_color(rgb(self.ui().text_muted))
+            })
+            .child(entry.title.clone());
+        let group = if layout.stacked() {
+            col().gap(px(4.))
+        } else {
+            hbox().items_start().gap(px(10.))
+        };
+        group
+            .pl(px(inset))
+            .w_full()
+            .flex_shrink_0()
+            .child(label)
+            .child(
+                col()
+                    .debug_selector(move || format!("value-{field:?}"))
+                    .max_w(px(layout.value_width()))
+                    .when(!layout.stacked(), |d| d.flex_1())
+                    .min_h(px(26.))
+                    .justify_center()
+                    .child(control),
+            )
+    }
+
+    pub(super) fn check_row(&self, check: Check, entry: &Entry, cx: &mut Cx) -> Div {
+        let ui = self.ui();
+        let s = self.theme.mode().surfaces();
+        let enabled = check.enabled(&self.settings);
+        let checked = check.value(&self.settings);
+        let hint = if enabled {
+            entry.hint.clone()
+        } else {
+            self.settings.label(L::DisabledOption)
+        };
+        let square = row()
+            .debug_selector(move || format!("square-{check:?}"))
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(15.))
+            .rounded(px(CHECKBOX_RADIUS))
+            .border_1()
+            .border_color(rgb(if checked && enabled {
+                s.primary_border.unwrap_or(s.primary)
+            } else {
+                s.control_border
+            }))
+            .bg(rgb(if checked && enabled {
+                s.primary
+            } else {
+                ui.bg_elevated
+            }))
+            .when(checked, |d| {
+                d.child(
+                    svg()
+                        .data(CHECK_MARK)
+                        .size(px(13.))
+                        .text_color(rgb(if enabled {
+                            s.primary_button_fg
+                        } else {
+                            ui.text_muted
+                        })),
+                )
+            });
+        div()
+            .when(entry.field.parent().is_some(), |d| d.pl(px(INDENT)))
+            .child(
+                row()
+                    .id(("settings-check", check as usize))
+                    .debug_selector(move || format!("check-{check:?}"))
+                    .role(Role::CheckBox)
+                    .aria_label(entry.title.clone())
+                    .aria_description(hint.clone())
+                    .aria_toggled(if checked {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                    .min_h(px(26.))
+                    .w_full()
+                    .gap(px(7.))
+                    .rounded(px(ROW_RADIUS))
+                    .text_color(rgb(if enabled {
+                        ui.text_primary
+                    } else {
+                        ui.text_muted
+                    }))
+                    .when(enabled, |d| {
+                        d.tab_index(0)
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(rgb(ui.bg_elevated)))
+                            .focus_visible(move |d| d.shadow(focus_ring(s.blue)))
+                            .on_click(cx.listener(move |s, _, w, cx| check.change(s, w, cx)))
+                    })
+                    .child(square)
+                    .child(div().min_w_0().flex_1().child(entry.title.clone())),
+            )
+    }
+}
+/// GPUI's component ring is 3px and translucent. Settings reserves an
+/// opaque 2px band around each actual input, outside the R4 border.
+pub(super) fn input_frame(state: &Entity<InputState>, background: u32, height: f32) -> InputFrame {
+    let input = Input::new(state)
+        .small()
+        .focus_bordered(false)
+        .bg(rgb(background))
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .px(px(7.))
+        .gap(px(6.))
+        .rounded(px(ROW_RADIUS));
+    InputFrame {
+        state: state.clone(),
+        input: Styled::h(input, px(height)),
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct InputFrame {
+    state: Entity<InputState>,
+    input: Input,
+}
+impl InputFrame {
+    pub(super) fn aria_label(self, title: String) -> Self {
+        Self {
+            input: self.input.aria_label(title),
+            ..self
+        }
+    }
+    pub(super) fn with_parts(self, apply: impl FnOnce(Input) -> Input) -> Self {
+        Self {
+            input: apply(self.input),
+            ..self
+        }
+    }
+}
+impl RenderOnce for InputFrame {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.input
+            .when(self.state.focus_handle(cx).is_focused(w), |d| {
+                d.shadow(focus_ring_color(cx.theme().ring))
+            })
     }
 }

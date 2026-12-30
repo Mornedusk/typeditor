@@ -24,6 +24,24 @@ macro_rules! settings_text {
     };
 }
 settings_text! {
+    SearchSettings=>("搜索设置…","Search settings…"),
+    SettingsMatches=>("匹配项","Matches"),
+    Interface=>("界面","Interface"),
+    Animations=>("动效","Motion"),
+    FontGroup=>("字体","Font"),
+    EditorBehavior=>("编辑行为","Editing"),
+    SaveGroup=>("保存","Saving"),
+    CompilerGroup=>("编译","Compilation"),
+    SourcesGroup=>("字体与宏包","Fonts and packages"),
+    ExportGroup=>("导出默认值","Export defaults"),
+    PreviewGroup=>("预览","Preview"),
+    PerformanceGroup=>("性能","Performance"),
+    ConnectionGroup=>("连接","Connection"),
+    SessionGroup=>("会话默认值","Session defaults"),
+    ContextGroup=>("上下文","Context"),
+    DisabledOption=>("请先启用父选项","Enable the parent option first"),
+    ResetHeight=>("重置行高","Reset line height"),
+
 Connected=>("已连接","Connected"),
 Connecting=>("正在连接…","Connecting…"),
 Disconnected=>("连接断开","Disconnected"),
@@ -131,13 +149,13 @@ TypeHint=>("在声明旁显示推断类型。","Show inferred declaration types.
     SidebarDefault=>("侧栏默认模式","Default Sidebar Mode"),
     Docked=>("固定停靠","Docked"),
     Floating=>("浮动浮层","Floating Overlay"),
-    PrimaryFont=>("主字体 / 拉丁代码字体","Primary Code Font"),
-    FallbackFonts=>("回退字体 / 中日韩字体","Fallback Fonts / CJK"),
+    PrimaryFont=>("主字体","Primary Code Font"),
+    FallbackFonts=>("回退字体","Fallback Fonts"),
     FontPriority=>("优先使用所选字体补全缺失字形。","Try this font first for missing glyphs."),
     OtherFont=>("其他字体…","Other Font…"),
     RemoveFont=>("移除回退字体","Remove Fallback Font"),
     FontSample=>("中文排版 · かな · 한글 · ∫ α → β","Typography · 中文 · かな · 한글 · ∫ α → β"),
-    LineHeight=>("行高倍率","Line Height"),
+    LineHeight=>("行高","Line Height"),
     Ligatures=>("字体连字","Font Ligatures"),
     TabWidth=>("Tab 宽度","Tab Width"),
     InlineRendering=>("行内折叠渲染","Inline Rendering"),
@@ -272,5 +290,461 @@ impl AppSettings {
             return value.clone();
         }
         k.builtin(self.english).into()
+    }
+}
+
+// Rows are indexed before layout. Search and the property sheet consume the
+// same titles, hints, section order and live capability list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Check {
+    Motion,
+    Ligatures,
+    Wrap,
+    Minimap,
+    Inlay,
+    Parameters,
+    Types,
+    AutoSave,
+    Format,
+    References,
+    Footnotes,
+    Images,
+    SystemFonts,
+    Spread,
+    Paper,
+    Hud,
+    Selection,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Field {
+    Language,
+    Theme,
+    Sidebar,
+    Primary,
+    Fallback,
+    Typography,
+    Tab,
+    Math,
+    MinimapWidth,
+    Trigger,
+    Delay,
+    Fonts,
+    Cache,
+    Pdf,
+    Png,
+    Sync,
+    Zoom,
+    Resources,
+    Profiles,
+    Name,
+    Command,
+    Directory,
+    Args,
+    Protocol,
+    Model,
+    Reasoning,
+    Mode,
+    Live(usize),
+    Check(Check),
+    Shortcut(usize),
+}
+impl Field {
+    pub(super) fn parent(self) -> Option<Check> {
+        match self {
+            Self::MinimapWidth => Some(Check::Minimap),
+            Self::Check(Check::Parameters | Check::Types) => Some(Check::Inlay),
+            _ => None,
+        }
+    }
+}
+pub(super) struct Entry {
+    pub page: Category,
+    pub section: Option<Label>,
+    pub field: Field,
+    pub title: String,
+    pub hint: String,
+    pub aliases: String,
+}
+
+impl Workbench {
+    pub(super) fn settings_catalog(&self) -> Vec<Entry> {
+        use Category::*;
+        use Field as F;
+        use Label as L;
+        let c = &self.settings;
+        let l = |k| c.label(k);
+        let t = |k| self.t(k);
+        let mut rows = Vec::new();
+        let mut group = |page, section, items: &[(Field, String, L, &str)]| {
+            rows.extend(items.iter().map(|(field, title, hint, aliases)| Entry {
+                page,
+                section: Some(section),
+                field: *field,
+                title: title.clone(),
+                hint: l(*hint),
+                aliases: (*aliases).into(),
+            }));
+        };
+        group(
+            General,
+            L::Interface,
+            &[
+                (
+                    F::Language,
+                    t(K::Language),
+                    L::LanguageHint,
+                    "language locale json 中文 English",
+                ),
+                (
+                    F::Theme,
+                    t(K::Appearance),
+                    L::ThemeHint,
+                    "theme light dark 深色 浅色",
+                ),
+                (
+                    F::Sidebar,
+                    l(L::SidebarDefault),
+                    L::SidebarHint,
+                    "sidebar dock float",
+                ),
+            ],
+        );
+        group(
+            General,
+            L::Animations,
+            &[(
+                F::Check(Check::Motion),
+                t(K::ReduceMotion),
+                L::MotionHint,
+                "motion animation",
+            )],
+        );
+        group(
+            Editor,
+            L::FontGroup,
+            &[
+                (
+                    F::Primary,
+                    l(L::PrimaryFont),
+                    L::FontHint,
+                    "font latin 字体 拉丁",
+                ),
+                (
+                    F::Fallback,
+                    l(L::FallbackFonts),
+                    L::FontPriority,
+                    "fallback font cjk 中日韩",
+                ),
+                (
+                    F::Typography,
+                    t(K::FontSize),
+                    L::SizeHint,
+                    &format!(
+                        "font size line height 行高 倍率 {} {}",
+                        l(L::LineHeight),
+                        l(L::LeadingHint)
+                    ),
+                ),
+                (
+                    F::Check(Check::Ligatures),
+                    l(L::Ligatures),
+                    L::LigatureHint,
+                    "ligatures",
+                ),
+            ],
+        );
+        group(
+            Editor,
+            L::EditorBehavior,
+            &[
+                (
+                    F::Check(Check::Wrap),
+                    t(K::WordWrap),
+                    L::WrapHint,
+                    "word wrap",
+                ),
+                (
+                    F::Check(Check::Minimap),
+                    l(L::Minimap),
+                    L::MinimapHint,
+                    "minimap",
+                ),
+                (
+                    F::MinimapWidth,
+                    l(L::MinimapWidth),
+                    L::MinimapWidthHint,
+                    "minimap width",
+                ),
+                (
+                    F::Check(Check::Inlay),
+                    t(K::InlayHints),
+                    L::InlayHint,
+                    "inlay hints",
+                ),
+                (
+                    F::Check(Check::Parameters),
+                    t(K::InlayParameterHints),
+                    L::ParamHint,
+                    "parameter hints",
+                ),
+                (
+                    F::Check(Check::Types),
+                    t(K::InlayTypeHints),
+                    L::TypeHint,
+                    "type hints",
+                ),
+                (F::Tab, l(L::TabWidth), L::TabHint, "tab indent 缩进"),
+            ],
+        );
+        group(
+            Editor,
+            L::SaveGroup,
+            &[
+                (
+                    F::Check(Check::AutoSave),
+                    l(L::AutoSave),
+                    L::AutoSaveHint,
+                    "autosave",
+                ),
+                (
+                    F::Check(Check::Format),
+                    t(K::FormatOnSave),
+                    L::FormatHint,
+                    "format typstyle",
+                ),
+            ],
+        );
+        group(
+            Editor,
+            L::InlineRendering,
+            &[
+                (F::Math, l(L::MathRendering), L::MathHint, "math 数学"),
+                (
+                    F::Check(Check::References),
+                    l(L::InlineReferences),
+                    L::RefHint,
+                    "references citation bib",
+                ),
+                (
+                    F::Check(Check::Footnotes),
+                    l(L::InlineFootnotes),
+                    L::FootnoteHint,
+                    "footnote",
+                ),
+                (
+                    F::Check(Check::Images),
+                    l(L::ImageHover),
+                    L::ImageHint,
+                    "image hover",
+                ),
+            ],
+        );
+        group(
+            Compiler,
+            L::CompilerGroup,
+            &[
+                (
+                    F::Trigger,
+                    l(L::CompileMode),
+                    L::CompileHint,
+                    "compile live watch manual",
+                ),
+                (
+                    F::Delay,
+                    l(L::Debounce),
+                    L::DelayHint,
+                    "debounce delay ewma",
+                ),
+            ],
+        );
+        group(
+            Compiler,
+            L::SourcesGroup,
+            &[
+                (F::Fonts, l(L::FontPaths), L::FontsHint, "font paths"),
+                (
+                    F::Check(Check::SystemFonts),
+                    l(L::SystemFonts),
+                    L::ScanHint,
+                    "system fonts",
+                ),
+                (F::Cache, l(L::PackageCache), L::CacheHint, "package cache"),
+            ],
+        );
+        group(
+            Compiler,
+            L::ExportGroup,
+            &[
+                (F::Pdf, l(L::DefaultPdf), L::PdfHint, "pdf"),
+                (F::Png, l(L::DefaultDpi), L::PngHint, "png dpi"),
+            ],
+        );
+        group(
+            Preview,
+            L::PreviewGroup,
+            &[
+                (F::Sync, t(K::SyncLockDefault), L::SyncHint, "sync lock"),
+                (F::Zoom, l(L::DefaultZoom), L::ZoomHint, "zoom"),
+                (
+                    F::Check(Check::Spread),
+                    t(K::TwoPageSpread),
+                    L::SpreadHint,
+                    "spread",
+                ),
+                (
+                    F::Check(Check::Paper),
+                    t(K::ToggleDarkPaper),
+                    L::PaperHint,
+                    "dark paper",
+                ),
+            ],
+        );
+        group(
+            Preview,
+            L::PerformanceGroup,
+            &[
+                (
+                    F::Resources,
+                    t(K::CacheBudget),
+                    L::MemoryHint,
+                    &format!(
+                        "cache render workers threads 线程 {} {}",
+                        l(L::RasterThreads),
+                        l(L::WorkerHint)
+                    ),
+                ),
+                (F::Check(Check::Hud), l(L::DetailedHud), L::HudHint, "hud"),
+            ],
+        );
+        if c.current_profile()
+            .and_then(harnesses::capabilities)
+            .is_some()
+        {
+            group(
+                Agent,
+                L::ConnectionGroup,
+                &[
+                    (F::Name, l(L::HarnessName), L::NameHint, "display name"),
+                    (
+                        F::Command,
+                        t(K::HarnessExecutablePath),
+                        L::PathHint,
+                        "executable command",
+                    ),
+                    (
+                        F::Directory,
+                        t(K::HarnessWorkDir),
+                        L::PathHint,
+                        "working directory cwd",
+                    ),
+                    (F::Args, l(L::HarnessArgs), L::ArgsHint, "args arguments"),
+                    (
+                        F::Protocol,
+                        l(L::HarnessProtocol),
+                        L::ProtocolHint,
+                        "protocol acp json rpc",
+                    ),
+                ],
+            );
+            if self.live.connected() {
+                for (i, o) in self
+                    .live
+                    .snapshot
+                    .options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| !o.choices.is_empty())
+                {
+                    group(
+                        Agent,
+                        L::SessionGroup,
+                        &[(F::Live(i), o.name.clone(), L::OptionDefault, &o.id)],
+                    );
+                }
+            } else {
+                group(
+                    Agent,
+                    L::SessionGroup,
+                    &[
+                        (F::Model, l(L::HarnessModel), L::ModelHint, "model"),
+                        (
+                            F::Reasoning,
+                            l(L::Reasoning),
+                            L::OptionDefault,
+                            "reasoning effort",
+                        ),
+                        (F::Mode, t(K::ExecutionMode), L::OptionDefault, "mode"),
+                    ],
+                );
+            }
+        }
+        group(
+            Agent,
+            L::ContextGroup,
+            &[(
+                F::Check(Check::Selection),
+                l(L::AutoSelection),
+                L::AutoHint,
+                "selection context",
+            )],
+        );
+        let profiles = c
+            .profiles()
+            .iter()
+            .map(|p| p.display_name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let first = rows
+            .iter()
+            .position(|r| r.page == Agent)
+            .unwrap_or(rows.len());
+        rows.insert(
+            first,
+            Entry {
+                page: Agent,
+                section: None,
+                field: F::Profiles,
+                title: l(L::AgentBackend),
+                hint: t(K::HarnessAutoDetect),
+                aliases: format!(
+                    "harness {profiles} {} {} {}",
+                    t(K::HarnessAdd),
+                    l(L::HarnessReset),
+                    t(K::HarnessDelete)
+                ),
+            },
+        );
+        for section in [
+            L::MenuFile,
+            L::MenuEdit,
+            L::MenuView,
+            L::MenuGo,
+            L::MenuBuild,
+        ] {
+            for (i, &(key, binding)) in dialogs::SHORTCUTS.iter().enumerate() {
+                let group = match key {
+                    K::NewFile | K::OpenFile | K::Save | K::Close | K::ExportPdf => L::MenuFile,
+                    K::FormatDocument | K::InsertSymbol => L::MenuEdit,
+                    K::ToggleSidebar
+                    | K::SidebarFiles
+                    | K::SidebarOutline
+                    | K::ToggleDrawer
+                    | K::DrawerProblems => L::MenuView,
+                    K::Compile | K::StopCompile => L::MenuBuild,
+                    _ => L::MenuGo,
+                };
+                if section == group {
+                    rows.push(Entry {
+                        page: Shortcuts,
+                        section: Some(group),
+                        field: F::Shortcut(i),
+                        title: t(key),
+                        hint: binding.into(),
+                        aliases: format!("shortcut keybinding {key:?}"),
+                    });
+                }
+            }
+        }
+        rows
     }
 }

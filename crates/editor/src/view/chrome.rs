@@ -87,7 +87,7 @@ impl EditorView {
     fn find_ticks(&self, travel: usize, mut emit: impl FnMut(usize, bool)) {
         let hits = &self.find.result;
         let rows = self.projection.minimap_rows();
-        if rows == 0 || hits.matches.is_empty() {
+        if rows == 0 || hits.matches.len() == 0 {
             return;
         }
         let last = rows.saturating_sub(1).max(1);
@@ -121,7 +121,7 @@ impl EditorView {
                 hits.matches.len()
             } else {
                 let limit = source(high);
-                i + 1 + hits.matches[i + 1..].partition_point(|r| r.start < limit)
+                hits.matches.partition_point(|r| r.start < limit).max(i + 1)
             };
             if hits.active.is_some_and(|index| (i..next).contains(&index)) {
                 active = Some(y);

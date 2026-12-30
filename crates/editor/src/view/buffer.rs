@@ -356,6 +356,7 @@ impl EditorView {
         self.find.edit(&edit, &next, h);
         self.rev = tx.new_rev;
         self.committed = next;
+        self.schedule_find(cx);
         cx.emit(EditorEvent::Committed(tx));
         self.ide.lease = Default::default();
         self.pulse = None;

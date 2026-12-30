@@ -4,7 +4,7 @@
 //! GPUI test window. Time foreground input, projection and minimap layout,
 //! excluding initialization, background parsing, GPU upload and presentation.
 use super::*;
-use crate::view::{BuildId, EditorDocument, FileRev, Source, syntax};
+use crate::view::{BuildId, EditorDocument, FileRev, FindQuery, Source, syntax, tests::mounted};
 use gpui::{AppContext, Context, KeyDownEvent, Keystroke, TestAppContext};
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,14 @@ fn percentiles(name: &str, data: &mut [Duration]) -> Duration {
 
 fn layout(view: &mut EditorView, window: &Window) -> Range<usize> {
     let mut p = std::mem::take(&mut view.projection);
-    let pane = Bounds::new(point(px(0.), px(0.)), size(px(840.), px(540.)));
-    let visible = p.layout(view, pane, gpui::font("Consolas"), window);
+    // Mounted fixtures also run real prepaint between bursts. Keep its font
+    // and bounds so a test-induced font change cannot invalidate the tree.
+    let pane = view
+        .ide
+        .bounds
+        .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(840.), px(540.))));
+    let font = p.font.clone().unwrap_or_else(|| gpui::font("Consolas"));
+    let visible = p.layout(view, pane, font, window);
     view.projection = p;
     view.update_rail(pane);
     view.chrome
@@ -177,6 +183,91 @@ fn wrapped_paragraph_smoke() {
     assert!(run(&paragraph(10), 2).0 < 0.5);
 }
 
+/// Time real transactions and layout while the test executor holds a scan
+/// in flight. Drain it between bursts to exercise cancellation, publication
+/// and fresh dispatch as well as the coalesced foreground path.
+fn active_find(text: &str, pattern: &str, use_regex: bool) {
+    let (_app, mut visual, editor) = mounted(text);
+    let query = FindQuery {
+        pattern: pattern.into(),
+        use_regex,
+        ..Default::default()
+    };
+    let mid = text.floor_char_boundary(text.len() / 2);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.select(mid, mid, false, w, cx);
+            v.set_find_query(Some(query.clone()), cx);
+            assert!(v.find_status().pending);
+        })
+    });
+    visual.run_until_parked();
+    let (hits, resets) = visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            let status = v.find_status();
+            assert!(!status.pending);
+            assert_eq!(status.total, query.search(&v.committed).matches.len());
+            assert!(status.total > 8_000);
+            v.select(mid, mid, false, w, cx);
+            v.projection.reveal(mid, true);
+            layout(v, w);
+            assert!(v.projection.scroll_y > 0.);
+            (status.total, v.projection.tree.resets)
+        })
+    });
+    let mut drift = 0f64;
+    let mut samples = [Vec::new(), Vec::new()];
+    let backspace = KeyDownEvent {
+        keystroke: Keystroke::parse("backspace").expect("key"),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    for _ in 0..20 {
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                assert!(!v.find_status().pending);
+                assert_eq!(v.find_status().total, hits);
+                for _ in 0..12 {
+                    for (i, times) in samples.iter_mut().enumerate() {
+                        let before = v.projection.scroll_y;
+                        let start = Instant::now();
+                        if i == 0 {
+                            assert!(v.replace(mid..mid, "新", None, w, cx));
+                        } else {
+                            v.key_down(&backspace, w, cx);
+                        }
+                        layout(v, w);
+                        times.push(start.elapsed());
+                        drift = drift.max((v.projection.scroll_y - before).abs());
+                        assert_eq!(v.find_status().pending, use_regex);
+                        assert!(v.find_status().total >= hits - 1);
+                    }
+                    assert_eq!(v.selection.head_utf8, mid);
+                }
+            })
+        });
+        visual.run_until_parked();
+    }
+    visual.update(|_, cx| {
+        let view = editor.read(cx);
+        assert!(!view.find_status().pending);
+        assert_eq!(view.find_status().total, hits);
+        assert_eq!(view.projection.tree.resets, resets);
+    });
+    println!(
+        "active find {pattern:?} regex={use_regex} bytes={} hits={hits} resets=0 max |Δscroll_y|={drift:.3}px n=240\n             P50 (us)  P95 (us)  P99 (us)",
+        text.len()
+    );
+    assert!(drift < 0.5);
+    for (op, times) in ["insert", "backspace"].into_iter().zip(&mut samples) {
+        let p99 = percentiles(op, times);
+        assert!(
+            p99 < Duration::from_millis(1),
+            "active find {pattern} {op} P99 {p99:?}"
+        );
+    }
+}
+
 /// One long paragraph occupies a single treap node regardless of byte size.
 /// Also vary measured node count, so a linear walk cannot hide behind that.
 fn check_edit_scaling() {
@@ -223,6 +314,11 @@ fn check_edit_scaling() {
 #[ignore = "release foreground latency suite"]
 fn stress() {
     check_edit_scaling();
+    let wrapped = paragraph(1024);
+    active_find(&wrapped, "位移|能量", true);
+    active_find(&wrapped, r"\p{Han}", true);
+    let dense = "新".repeat(1024 * 1024 / 3) + " ";
+    active_find(&dense, "新", false);
     let mut worst = Duration::ZERO;
     let mut drift = 0f64;
     for kib in [10, 100, 512, 1024, 0] {

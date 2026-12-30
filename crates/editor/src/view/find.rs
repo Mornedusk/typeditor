@@ -1,7 +1,17 @@
 //! Search operates on committed UTF-8 coordinates. Selection and rendering
 //! consume the same ordered, non-overlapping ranges. No widget owns them.
 use super::*;
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 use typst::foundations::Regex;
+
+mod index;
+
+// Bound immediate query installation and local literal repairs. Regex edits
+// always go to the worker, even when the document is small.
+const INLINE_BYTES: usize = 32 * 1024;
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +40,8 @@ pub struct FindMatches {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FindStatus {
+    /// Highlights are for display only while a newer scan is pending.
+    pub pending: bool,
     pub total: usize,
     /// Zero when there is no active match.
     pub active_1based: usize,
@@ -62,62 +74,145 @@ impl FindQuery {
         Regex::new(&expr).map_err(|error| error.to_string())
     }
 
-    fn collect(&self, matcher: &Regex, text: &Rope) -> Vec<Range<usize>> {
-        let scope = self.in_selection.clone().unwrap_or(0..text.len());
-        if self.use_regex || self.in_selection.is_none() {
-            // Keep document anchors, captures and empty-match progression
-            // consistent even for mixed empty and consuming alternatives.
-            let s = std::borrow::Cow::<str>::from(text.slice(..));
-            return matcher
-                .find_iter(&s)
-                .map(|m| m.range())
-                .take_while(|r| r.start <= scope.end)
-                .filter(|r| r.start >= scope.start && r.end <= scope.end)
-                .collect();
+    fn matcher(
+        &self,
+        text: &Rope,
+        compile: impl FnOnce(&FindQuery) -> Result<Regex, String>,
+    ) -> Result<Option<Regex>, String> {
+        if self.in_selection.as_ref().is_some_and(|r| {
+            r.start > r.end || !text::valid(text, r.start) || !text::valid(text, r.end)
+        }) {
+            return Err("无效的查找范围".into());
         }
-        scan(matcher, text, scope)
+        (!self.pattern.is_empty())
+            .then(|| compile(self))
+            .transpose()
     }
 
     /// Pure search for consumers that don't own a GPUI entity.
     pub fn search(&self, text: &Rope) -> FindMatches {
-        State::new(self.clone(), text, 0, Self::compile).result
+        let mut result = FindMatches::default();
+        match self.matcher(text, Self::compile) {
+            Ok(Some(matcher)) => {
+                result.matches = collect(
+                    &matcher,
+                    text,
+                    self.in_selection.clone(),
+                    self.use_regex,
+                    &AtomicBool::new(false),
+                );
+                result.active = (!result.matches.is_empty()).then_some(0);
+            }
+            Err(error) => result.error = Some(error),
+            Ok(None) => {}
+        }
+        result
     }
+}
+
+// Keep document anchors and empty-match progression intact for regexes.
+// A cancelled partial vector is discarded on the worker.
+fn collect(
+    matcher: &Regex,
+    text: &Rope,
+    selection: Option<Range<usize>>,
+    regex: bool,
+    cancel: &AtomicBool,
+) -> Vec<Range<usize>> {
+    if cancel.load(Relaxed) {
+        return Vec::new();
+    }
+    if !regex && let Some(scope) = selection {
+        return scan(matcher, text, scope, cancel);
+    }
+    let scope = selection.unwrap_or(0..text.len());
+    let s = Cow::<str>::from(text.slice(..));
+    matcher
+        .find_iter(&s)
+        .map(|m| m.range())
+        .take_while(|r| !cancel.load(Relaxed) && r.start <= scope.end)
+        .filter(|r| r.start >= scope.start && r.end <= scope.end)
+        .collect()
 }
 
 #[derive(Default)]
 pub(super) struct State {
     query: Option<FindQuery>,
     matcher: Option<Regex>,
-    pub result: FindMatches,
+    pub result: Highlights,
+    generation: u64,
+    running: Option<Arc<AtomicBool>>,
+    pending: Option<Activation>,
+}
+
+struct Activation {
+    at: usize,
+    // A completed search must not steal the cursor after a manual move.
+    select_serial: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Highlights {
+    pub matches: index::Index,
+    pub active: Option<usize>,
+    error: Option<String>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 impl State {
-    fn new(
-        query: FindQuery,
+    fn cancel(&self) {
+        if let Some(cancel) = &self.running {
+            cancel.store(true, Relaxed);
+        }
+    }
+
+    fn install(
+        &mut self,
+        query: Option<FindQuery>,
         text: &Rope,
         at: usize,
+        serial: u64,
         compile: impl FnOnce(&FindQuery) -> Result<Regex, String>,
-    ) -> Self {
-        let mut state = Self::default();
-        if query.in_selection.as_ref().is_some_and(|r| {
-            r.start > r.end || !text::valid(text, r.start) || !text::valid(text, r.end)
-        }) {
-            state.result.error = Some("无效的查找范围".into());
-        } else if !query.pattern.is_empty() {
-            match compile(&query) {
-                Ok(matcher) => {
-                    state.result.matches = query.collect(&matcher, text);
-                    state.matcher = Some(matcher);
-                    state.result.activate(at);
+    ) {
+        self.cancel();
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+        self.matcher = None;
+        self.result = Highlights::default();
+        self.query = query;
+        let Some(query) = &self.query else { return };
+        match query.matcher(text, compile) {
+            Ok(Some(matcher)) => {
+                if text.len() >= INLINE_BYTES {
+                    self.pending = Some(Activation {
+                        at,
+                        select_serial: Some(serial),
+                    });
+                } else {
+                    self.result.matches = collect(
+                        &matcher,
+                        text,
+                        query.in_selection.clone(),
+                        query.use_regex,
+                        &AtomicBool::new(false),
+                    )
+                    .into();
+                    self.result.activate(at);
                 }
-                Err(error) => state.result.error = Some(error),
+                self.matcher = Some(matcher);
             }
+            Err(error) => self.result.error = Some(error),
+            Ok(None) => {}
         }
-        state.query = Some(query);
-        state
     }
 
     pub fn edit(&mut self, edit: &buffer::EditShift, text: &Rope, head: usize) {
+        self.cancel();
         let Some(query) = &mut self.query else { return };
         let Some(matcher) = &self.matcher else { return };
         if let Some(scope) = &mut query.in_selection {
@@ -139,63 +234,109 @@ impl State {
             scope.start = map(scope.start, false);
             scope.end = map(scope.end, true);
         }
-        let scope = query.in_selection.clone().unwrap_or(0..text.len());
-        if query.use_regex {
-            // Anchors and unbounded repetitions can change remote results.
-            self.result.matches = query.collect(matcher, text);
-        } else {
-            // A Unicode case-insensitive literal consumes one scalar per
-            // pattern scalar. Include an extra scalar for word boundaries.
-            let radius = query.pattern.len().saturating_mul(4) + 4;
-            let ranges = &mut self.result.matches;
-            let left = edit.removed.start.saturating_sub(radius);
-            let first = ranges.partition_point(|r| r.end <= left);
-            let mut start = text.floor_char_boundary(left);
-            if let Some(r) = ranges.get(first) {
-                start = start.min(r.start);
-            }
-            let last = ranges.partition_point(|r| r.start < edit.removed.end + 4);
-            for range in &mut ranges[last..] {
-                edit.range(range);
-            }
-            let end =
-                text.ceil_char_boundary((edit.removed.start + edit.inserted + 4).min(text.len()));
-            let mut fresh = scan(
-                matcher,
-                text,
-                start.max(scope.start)..(end + 2 * radius).min(scope.end),
-            );
-            let split = fresh.partition_point(|r| r.start < end);
-            let following = ranges.get(last);
-            let stable = fresh.get(split) == following
-                || fresh.get(split).is_none() && following.is_some_and(|r| r.start >= end + radius);
-            fresh.truncate(split);
-            let mut stop = last;
-            // Overlap can propagate arbitrarily far ("aa" in "aaaa…").
-            // Only then continue the non-overlapping scan into the suffix.
-            if !stable {
-                let resume = fresh.last().map_or(end, |r| r.end.max(end));
-                fresh.extend(scan(matcher, text, resume.max(scope.start)..scope.end));
-                stop = ranges.len();
-            }
-            ranges.splice(first..stop, fresh);
+
+        let delta = edit.inserted as isize - edit.removed.len() as isize;
+        if !query.use_regex
+            && self.pending.is_none()
+            && self
+                .result
+                .repair_literal(query, matcher, edit, text, delta)
+        {
+            self.result.activate(head);
+            return;
         }
+
+        // Drop hits crossing the edit, keep both untouched sides visible.
+        // Zero-width anchors attach to the character on their right.
+        let ranges = &mut self.result.matches;
+        let first =
+            ranges.partition_point(|r| r.end <= edit.removed.start && r.start < edit.removed.start);
+        let last = ranges.partition_point(|r| r.start < edit.removed.end);
+        ranges.splice(first..last, Vec::new(), delta);
         self.result.activate(head);
+        self.pending = Some(Activation {
+            at: head,
+            select_serial: None,
+        });
     }
 }
 
-fn scan(matcher: &Regex, text: &Rope, range: Range<usize>) -> Vec<Range<usize>> {
+impl Highlights {
+    /// Only repair a bounded neighborhood on the foreground. If overlapping
+    /// literals change phase ("aa" in "aaaa…"), defer the unbounded suffix.
+    fn repair_literal(
+        &mut self,
+        query: &FindQuery,
+        matcher: &Regex,
+        edit: &buffer::EditShift,
+        text: &Rope,
+        delta: isize,
+    ) -> bool {
+        let scope = query.in_selection.clone().unwrap_or(0..text.len());
+        let radius = query.pattern.len().saturating_mul(4) + 4;
+        if edit.inserted + 3 * radius > INLINE_BYTES {
+            return false;
+        }
+        let ranges = &mut self.matches;
+        let left = edit.removed.start.saturating_sub(radius);
+        let first = ranges.partition_point(|r| r.end <= left);
+        let mut start = text.floor_char_boundary(left);
+        if let Some(r) = ranges.get(first) {
+            start = start.min(r.start);
+        }
+        let last = ranges.partition_point(|r| r.start < edit.removed.end + 4);
+
+        let mut following = ranges.get(last);
+        if let Some(r) = &mut following {
+            edit.range(r);
+        }
+        let end = text.ceil_char_boundary((edit.removed.start + edit.inserted + 4).min(text.len()));
+        let mut fresh = scan(
+            matcher,
+            text,
+            start.max(scope.start)..(end + 2 * radius).min(scope.end),
+            &AtomicBool::new(false),
+        );
+        let split = fresh.partition_point(|r| r.start < end);
+        let stable = fresh.get(split) == following.as_ref()
+            || fresh.get(split).is_none() && following.is_some_and(|r| r.start >= end + radius);
+        fresh.truncate(split);
+        let stop = if stable {
+            last
+        } else if scope.end.saturating_sub(end) <= INLINE_BYTES {
+            let resume = fresh.last().map_or(end, |r| r.end.max(end));
+            fresh.extend(scan(
+                matcher,
+                text,
+                resume.max(scope.start)..scope.end,
+                &AtomicBool::new(false),
+            ));
+            ranges.len()
+        } else {
+            return false;
+        };
+        ranges.splice(first..stop, fresh, delta);
+        true
+    }
+}
+
+fn scan(
+    matcher: &Regex,
+    text: &Rope,
+    range: Range<usize>,
+    cancel: &AtomicBool,
+) -> Vec<Range<usize>> {
     if range.start > range.end {
         return vec![];
     }
     // Keep real word boundaries even when a selection bisects a word.
     let start = text.floor_char_boundary(range.start.saturating_sub(1));
     let end = text.ceil_char_boundary((range.end + 1).min(text.len()));
-    let s = std::borrow::Cow::<str>::from(text.slice(start..end));
+    let s = Cow::<str>::from(text.slice(start..end));
     let mut matches = vec![];
     let mut at = range.start - start;
     while let Some(m) = matcher.find_at(&s, at) {
-        if start + m.end() > range.end {
+        if cancel.load(Relaxed) || start + m.end() > range.end {
             break;
         }
         matches.push(start + m.start()..start + m.end());
@@ -205,46 +346,84 @@ fn scan(matcher: &Regex, text: &Rope, range: Range<usize>) -> Vec<Range<usize>> 
     matches
 }
 
-impl FindMatches {
+impl Highlights {
     fn activate(&mut self, at: usize) {
         let i = self.matches.partition_point(|r| r.start < at);
         self.active =
-            (!self.matches.is_empty()).then_some(if i == self.matches.len() { 0 } else { i });
+            (self.matches.len() != 0).then_some(if i == self.matches.len() { 0 } else { i });
     }
 
     pub(super) fn touching(
         &self,
         range: Range<usize>,
-    ) -> impl Iterator<Item = (&Range<usize>, bool)> {
+    ) -> impl Iterator<Item = (Range<usize>, bool)> {
         let first = self.matches.partition_point(|r| r.end < range.start);
-        self.matches[first..]
-            .iter()
-            .take_while(move |r| r.start <= range.end)
-            .enumerate()
-            .map(move |(i, r)| (r, self.active == Some(first + i)))
+        (first..self.matches.len()).map_while(move |i| {
+            let r = self.matches.get(i)?;
+            (r.start <= range.end).then_some((r, self.active == Some(i)))
+        })
     }
 }
 
-fn preserve_case(source: &str, replacement: &str) -> String {
-    let mut cased = source
+// Keep in sync with typeditor_core::search::replace. Its helpers are private,
+// and editor matches can come from a custom Typst matcher.
+// Delimit numeric references so that "$1suffix" retains the literal suffix.
+fn template(source: &str) -> String {
+    let mut result = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.peek() {
+                Some('n') => {
+                    chars.next();
+                    result.push('\n');
+                }
+                Some('t') => {
+                    chars.next();
+                    result.push('\t');
+                }
+                Some('\\') => {
+                    chars.next();
+                    result.push('\\');
+                }
+                _ => result.push(c),
+            },
+            '$' if chars.next_if_eq(&'$').is_some() => result.push_str("$$"),
+            '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                result.push_str("${");
+                while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                    result.push(digit);
+                }
+                result.push('}');
+            }
+            _ => result.push(c),
+        }
+    }
+    result
+}
+
+fn preserve<'a>(matched: &str, replacement: &'a str) -> Cow<'a, str> {
+    let mut letters = matched
         .chars()
         .filter(|c| c.is_uppercase() || c.is_lowercase());
-    let Some(first) = cased.next() else {
-        return replacement.into();
+    let Some(first) = letters.next() else {
+        return Cow::Borrowed(replacement);
     };
-    if first.is_uppercase() && cased.clone().all(char::is_uppercase) {
-        replacement.to_uppercase()
-    } else if cased.all(char::is_lowercase) {
-        let mut lower = replacement.to_lowercase();
-        if first.is_uppercase()
-            && let Some((i, c)) = lower.char_indices().find(|(_, c)| c.is_lowercase())
-        {
-            lower.replace_range(i..i + c.len_utf8(), &c.to_uppercase().to_string());
-        }
-        lower
-    } else {
-        replacement.into()
+    if first.is_uppercase() && letters.clone().all(char::is_uppercase) {
+        return Cow::Owned(replacement.to_uppercase());
     }
+    if letters.all(char::is_lowercase) {
+        if first.is_lowercase() {
+            return Cow::Owned(replacement.to_lowercase());
+        }
+        let mut chars = replacement.chars();
+        if let Some(initial) = chars.next() {
+            let mut output = initial.to_uppercase().to_string();
+            output.push_str(&chars.as_str().to_lowercase());
+            return Cow::Owned(output);
+        }
+    }
+    Cow::Borrowed(replacement)
 }
 
 impl EditorView {
@@ -273,17 +452,75 @@ impl EditorView {
         compile: impl FnOnce(&FindQuery) -> Result<Regex, String>,
         cx: &mut Context<Self>,
     ) {
-        self.find = query
-            .map(|q| State::new(q, &self.committed, self.selected_range().start, compile))
-            .unwrap_or_default();
+        self.find.install(
+            query,
+            &self.committed,
+            self.selected_range().start,
+            self.cursor_serial,
+            compile,
+        );
+        self.schedule_find(cx);
         if !self.select_match(cx) {
             cx.notify();
         }
     }
 
+    /// At most one scan runs per view. Edits replace the pending activation
+    /// and cancel the current scan. Its completion always drains the latest
+    /// request, including when cancellation races a completed result.
+    pub(super) fn schedule_find(&mut self, cx: &mut Context<Self>) {
+        if self.find.pending.is_none() || self.find.running.is_some() {
+            return;
+        }
+        let (Some(query), Some(matcher)) = (&self.find.query, self.find.matcher.clone()) else {
+            return;
+        };
+        let selection = query.in_selection.clone();
+        let regex = query.use_regex;
+        let revision = self.rev;
+        let generation = self.find.generation;
+        let text = self.committed.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.find.running = Some(cancel.clone());
+        let token = cancel.clone();
+        let work = cx.background_spawn(async move {
+            let hits = collect(&matcher, &text, selection, regex, &token);
+            (!token.load(Relaxed)).then_some(hits)
+        });
+        cx.spawn(async move |view, cx| {
+            let hits = work.await;
+            let _ = view.update(cx, move |this, cx| {
+                let state = &mut this.find;
+                // A reload may reuse both the revision and the generation.
+                if !state
+                    .running
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(t, &cancel))
+                {
+                    return;
+                }
+                state.running = None;
+                if this.rev == revision
+                    && state.generation == generation
+                    && let Some(hits) = hits
+                    && let Some(pending) = state.pending.take()
+                {
+                    state.result.matches = hits.into();
+                    state.result.activate(pending.at);
+                    if pending.select_serial != Some(this.cursor_serial) || !this.select_match(cx) {
+                        cx.notify();
+                    }
+                }
+                this.schedule_find(cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn find_status(&self) -> FindStatus {
         let result = &self.find.result;
         FindStatus {
+            pending: self.find.pending.is_some(),
             total: result.matches.len(),
             active_1based: result.active.map_or(0, |i| i + 1),
             error: result.error.clone(),
@@ -298,10 +535,12 @@ impl EditorView {
     fn select_match(&mut self, cx: &mut Context<Self>) -> bool {
         let result = &self.find.result;
         let Some(i) = result.active else { return false };
-        if self.composing {
+        if self.composing || self.find.pending.is_some() {
             return false;
         }
-        let r = result.matches[i].clone();
+        let Some(r) = result.matches.get(i) else {
+            return false;
+        };
         self.goal_x = None;
         self.pulse = None;
         self.select_source(r.end, r.start, false, None, cx);
@@ -309,7 +548,7 @@ impl EditorView {
     }
 
     fn move_match(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
-        if self.composing {
+        if self.composing || self.find.pending.is_some() {
             return false;
         }
         let result = &mut self.find.result;
@@ -353,18 +592,30 @@ impl EditorView {
         advance: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.composing {
+        if self.composing || self.find.pending.is_some() {
             return false;
         }
-        let ranges = &self.find.result.matches[indices];
-        let range = ranges[0].start..ranges[ranges.len() - 1].end;
+        let ranges = &self.find.result.matches;
+        let (Some(first), Some(last)) = (ranges.get(indices.start), ranges.get(indices.end - 1))
+        else {
+            return false;
+        };
+        let range = first.start..last.end;
         let mut out = String::new();
         let mut gaps = Vec::new();
         let mut at = range.start;
-        let captures =
-            self.find.query.as_ref().is_some_and(|q| q.use_regex) && opts.replacement.contains('$');
-        let haystack = captures.then(|| self.committed.to_string());
-        for r in ranges {
+        let template = self
+            .find
+            .query
+            .as_ref()
+            .filter(|q| q.use_regex)
+            .map(|_| template(&opts.replacement));
+        let replacement = template.as_deref().unwrap_or(&opts.replacement);
+        let haystack =
+            (template.is_some() && replacement.contains('$')).then(|| self.committed.to_string());
+        let mut expansion = String::new();
+        for i in indices {
+            let Some(r) = ranges.get(i) else { return false };
             if at < r.start {
                 gaps.push(buffer::Gap {
                     before: at,
@@ -373,18 +624,18 @@ impl EditorView {
                 });
                 out.extend(self.committed.slice(at..r.start).chunks());
             }
-            let mut expansion = String::new();
             let replacement = if let (Some(s), Some(re)) = (&haystack, &self.find.matcher) {
                 let Some(caps) = re.captures_at(s, r.start) else {
                     return false;
                 };
-                caps.expand(&opts.replacement, &mut expansion);
+                expansion.clear();
+                caps.expand(replacement, &mut expansion);
                 &expansion
             } else {
-                &opts.replacement
+                replacement
             };
             if opts.preserve_case {
-                out.push_str(&preserve_case(
+                out.push_str(&preserve(
                     &self.committed.slice(r.clone()).to_string(),
                     replacement,
                 ));
@@ -399,8 +650,13 @@ impl EditorView {
             return false;
         }
         if advance {
-            self.find.result.activate(end + skip);
-            self.select_match(cx);
+            if let Some(pending) = &mut self.find.pending {
+                pending.at = end + skip;
+                pending.select_serial = Some(self.cursor_serial);
+            } else {
+                self.find.result.activate(end + skip);
+                self.select_match(cx);
+            }
         }
         true
     }

@@ -81,7 +81,25 @@ impl EntityInputHandler for EditorView {
         if range.is_none() && s.is_empty() && self.composing {
             self.cancel_preedit(w, cx);
         } else if let Some(r) = self.replacement(range) {
-            self.ime_commit(r, s, w, cx);
+            // Only native typing at the current selection can pair. Preedit
+            // commits and replacements elsewhere must stay byte-for-byte exact.
+            if self.auto_pair
+                && !self.composing
+                && s.len() == 1
+                && r == self.selected_range()
+                && let Some(action) = autopair::typed(
+                    &self.committed,
+                    r.clone(),
+                    s,
+                    &self.spans,
+                    self.selection.mode,
+                    self.pair.as_ref(),
+                )
+            {
+                self.apply_pair(action, r, w, cx);
+            } else {
+                self.ime_commit(r, s, w, cx);
+            }
         }
     }
     fn replace_and_mark_text_in_range(
@@ -161,6 +179,38 @@ impl EntityInputHandler for EditorView {
 }
 
 impl EditorView {
+    fn apply_pair(
+        &mut self,
+        action: autopair::Action,
+        r: Range<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mid = r.start + 1;
+        match action {
+            autopair::Action::Skip => {
+                self.goal_x = None;
+                self.select(mid, mid, true, w, cx);
+            }
+            autopair::Action::Pair(pair) if r.is_empty() => {
+                self.replace(r, pair, Some((mid, mid)), w, cx);
+            }
+            autopair::Action::Pair(pair) => {
+                let (open, close) = pair.split_at(1);
+                let wrapped = format!("{open}{}{close}", self.committed.slice(r.clone()));
+                // Preserve both selection direction and source decorations
+                // on the untouched inner bytes across undo and redo.
+                let inner = (self.selection.anchor_utf8 + 1, self.selection.head_utf8 + 1);
+                let gap = buffer::Gap {
+                    before: r.start,
+                    after: mid,
+                    len: r.len(),
+                };
+                self.apply_replacement(r, &wrapped, Some(inner), Some(w), vec![gap], cx);
+            }
+        }
+    }
+
     fn replacement(&self, r: Option<Range<usize>>) -> Option<Range<usize>> {
         match r {
             Some(r) => byte_range(self.text(), r),
@@ -346,7 +396,15 @@ impl EditorView {
             "x" if cmd => self.cut(w, cx),
             "v" if cmd => self.paste(w, cx),
             "backspace" | "delete" => {
-                let r = if r.is_empty() {
+                let r = if r.is_empty()
+                    && self.auto_pair
+                    && key == "backspace"
+                    && !cmd
+                    && !mods.alt
+                    && autopair::empty_pair(&self.committed, h).is_some()
+                {
+                    h - 1..h + 1
+                } else if r.is_empty() {
                     let p = self.horizontal(h, key == "delete", cmd || mods.alt);
                     h.min(p)..h.max(p)
                 } else {
@@ -371,10 +429,25 @@ impl EditorView {
                 } else {
                     "\n"
                 };
-                self.replace(r, &format!("{newline}{indent}"), None, w, cx);
+                let mut insert = format!("{newline}{indent}");
+                let mut selection = None;
+                if self.auto_pair
+                    && r.is_empty()
+                    && matches!(
+                        autopair::empty_pair(&self.committed, h),
+                        Some(b'(' | b'[' | b'{')
+                    )
+                {
+                    insert.push_str(&" ".repeat(self.tab_width()));
+                    let mid = h + insert.len();
+                    selection = Some((mid, mid));
+                    insert.push_str(newline);
+                    insert.push_str(&indent);
+                }
+                self.replace(r, &insert, selection, w, cx);
             }
             "tab" if !cmd => {
-                let n = self.typography.as_ref().map_or(2, |t| t.tab_width);
+                let n = self.tab_width();
                 let p = self.committed.offset_to_point(h);
                 if mods.shift {
                     let start = self.committed.line_start_offset(p.row);
@@ -433,6 +506,9 @@ impl EditorView {
         }
         w.prevent_default();
         cx.stop_propagation();
+    }
+    fn tab_width(&self) -> usize {
+        self.typography.as_ref().map_or(2, |t| t.tab_width)
     }
     pub(super) fn horizontal(&self, h: usize, right: bool, word: bool) -> usize {
         let edge = self

@@ -16,6 +16,7 @@
 //! or provide an explicit UTF-8 destination for imports.
 
 mod analysis;
+mod autopair;
 mod buffer;
 mod chrome;
 mod diagnostics;
@@ -264,6 +265,7 @@ pub struct EditorView {
     preedit: Option<buffer::Preedit>,
     marked: Option<Range<usize>>,
     composing: bool,
+    auto_pair: bool,
     palette: Palette,
     strings: Arc<dyn Translator>,
     font: Option<SharedString>,
@@ -402,6 +404,7 @@ impl EditorView {
             preedit: None,
             marked: None,
             composing: false,
+            auto_pair: true,
             projection: Default::default(),
             scale: window.scale_factor(),
             spans: vec![],
@@ -527,6 +530,16 @@ impl EditorView {
         self.typography = Some(typography);
         self.projection.invalidate();
         cx.notify();
+    }
+    /// Enable paired typing, selection wrapping and matching Backspace/Enter.
+    pub fn set_auto_pair(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.auto_pair != enabled {
+            self.auto_pair = enabled;
+            cx.notify();
+        }
+    }
+    pub fn auto_pair(&self) -> bool {
+        self.auto_pair
     }
     pub fn set_soft_wrap(&mut self, enabled: bool, _: &mut Window, cx: &mut Context<Self>) {
         if enabled != self.soft_wrap {

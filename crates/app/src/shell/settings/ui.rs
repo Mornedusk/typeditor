@@ -1,44 +1,48 @@
 //! Settings navigation, category layout and general preferences.
 use super::*;
 use Label as L;
-use catalog::{Entry, Field};
+use catalog::{Check, Entry, Field};
 
-const ROW_HEIGHT: f32 = 26.;
-const ROW_GAP: f32 = 2.;
-const NAV_PADDING: f32 = 8.;
-const TABS: [Category; 6] = [
-    Category::General,
-    Category::Editor,
-    Category::Compiler,
-    Category::Preview,
-    Category::Agent,
-    Category::Shortcuts,
+use Category::*;
+const GROUPS: [(L, &[Category]); 4] = [
+    (L::GeneralAppearance, &[General, Interface]),
+    (L::EditorFonts, &[Editor, Typography, Hints]),
+    (L::TypstEngine, &[Compiler, Sources, Preview]),
+    (L::AgentGroup, &[Agent]),
+];
+const PAGES: [Category; 10] = [
+    General, Interface, Editor, Typography, Hints, Compiler, Sources, Preview, Agent, Shortcuts,
 ];
 
-impl AppSettings {
-    fn category_name(&self, tab: Category, tr: &I18nBundle) -> String {
-        match tab {
-            Category::General => self.label(L::GeneralAppearance),
-            Category::Editor => self.label(L::EditorFonts),
-            Category::Compiler => self.label(L::TypstEngine),
-            Category::Preview => tr.text(K::PreviewPerformance).into(),
-            Category::Agent => self.label(L::Agent),
-            Category::Shortcuts => tr.text(K::Shortcuts).into(),
-        }
+impl Category {
+    fn parent(self) -> Option<usize> {
+        GROUPS
+            .iter()
+            .position(|(_, children)| children.contains(&self))
     }
 }
 
-impl Category {
-    fn icon(self) -> &'static str {
-        match self {
-            Self::General => "appearance",
-            Self::Editor => "editor",
-            Self::Compiler => "compiler",
-            Self::Preview => "preview",
-            Self::Agent => "agent",
-            Self::Shortcuts => "keybindings",
-        }
+impl AppSettings {
+    fn category_name(&self, tab: Category, tr: &I18nBundle) -> String {
+        self.label(match tab {
+            General => L::Themes,
+            Interface => L::UiLanguage,
+            Editor => L::GeneralEditing,
+            Typography => L::Typography,
+            Hints => L::InlineHints,
+            Compiler => L::Tools,
+            Sources => L::SourcesGroup,
+            Preview => L::Output,
+            Agent => L::ConfigureAgent,
+            Shortcuts => return tr.text(K::Shortcuts).into(),
+        })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Node {
+    Group(usize),
+    Page(Category),
 }
 
 #[derive(Clone, Copy)]
@@ -48,24 +52,32 @@ pub(super) struct SheetLayout {
 }
 impl SheetLayout {
     pub(super) fn new(window: f32) -> Self {
-        let outer = (window - 32.).min(920.);
+        let outer = (window - 32.).min(968.);
         let nav = if outer < 680. {
             0.
-        } else if outer < 800. {
-            184.
         } else {
-            216.
+            (outer * 0.24).round().clamp(220., 240.)
         };
         Self {
             nav,
-            width: (outer - 2. - nav - 50.).clamp(0., 640.),
+            width: (outer - 2. - nav - 50.).max(0.),
+        }
+    }
+    pub(super) fn detail(self) -> Self {
+        Self {
+            width: if self.width < 560. {
+                self.width
+            } else {
+                self.width - 173.
+            },
+            ..self
         }
     }
     pub(super) fn stacked(self) -> bool {
         self.width < 352.
     }
     pub(super) fn label_width(self) -> f32 {
-        if self.width < 480. { 140. } else { 148. }
+        136.
     }
     pub(super) fn value_width(self) -> f32 {
         if self.stacked() {
@@ -86,7 +98,13 @@ impl Matches {
         let mut rows = s.settings_catalog();
         let mut count = rows.len();
         if !query.is_empty() {
-            let names = TABS.map(|p| s.settings.category_name(p, &s.tr));
+            let names = PAGES.map(|p| {
+                let group = p
+                    .parent()
+                    .map(|i| s.settings.label(GROUPS[i].0))
+                    .unwrap_or_default();
+                format!("{group} {}", s.settings.category_name(p, &s.tr))
+            });
             let query = query.to_lowercase();
             let hits = rows
                 .iter()
@@ -102,15 +120,22 @@ impl Matches {
                 .map(|r| r.field)
                 .collect::<Vec<_>>();
             count = hits.len();
+            let agents = rows
+                .iter()
+                .any(|r| r.page == Agent && hits.contains(&r.field));
             rows.retain(|r| {
-                hits.contains(&r.field)
+                agents && r.page == Agent
+                    || matches!(r.field, Field::Check(Check::Service) | Field::Tinymist)
+                        && (hits.contains(&Field::Tinymist)
+                            || hits.contains(&Field::Check(Check::Service)))
+                    || hits.contains(&r.field)
                     || r.field
                         .parent()
                         .is_some_and(|p| hits.contains(&Field::Check(p)))
                     || matches!(r.field,Field::Check(p) if hits.iter().any(|f|f.parent()==Some(p)))
             });
         }
-        let pages = TABS
+        let pages = PAGES
             .into_iter()
             .filter(|p| rows.iter().any(|r| r.page == *p))
             .collect();
@@ -133,7 +158,15 @@ struct Filter {
     mac: bool,
     root: FocusHandle,
     sheet: FocusHandle,
-    pages: [ScrollHandle; 6],
+    pages: [ScrollHandle; PAGES.len()],
+    back: Vec<Category>,
+    forward: Vec<Category>,
+    last: [Option<Category>; GROUPS.len()],
+    folded: [bool; GROUPS.len()],
+    cursor: Option<Node>,
+    saved_cursor: Option<Node>,
+    slots: [Option<SharedString>; PAGES.len()],
+    filtered_tree: ScrollHandle,
     results: ScrollHandle,
     tree: ScrollHandle,
     _events: Subscription,
@@ -180,6 +213,14 @@ impl Filter {
             root: cx.focus_handle(),
             sheet: cx.focus_handle(),
             pages: Default::default(),
+            back: vec![],
+            forward: vec![],
+            last: Default::default(),
+            folded: Default::default(),
+            cursor: None,
+            saved_cursor: None,
+            slots: Default::default(),
+            filtered_tree: Default::default(),
             results: Default::default(),
             tree: Default::default(),
             _events: events,
@@ -194,14 +235,111 @@ impl Filter {
             hits.pages.first().copied().unwrap_or(page)
         }
     }
+    fn nodes(&self, hits: &Matches) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        for (i, (_, pages)) in GROUPS.iter().enumerate() {
+            if pages.iter().any(|p| hits.pages.contains(p)) {
+                nodes.push(Node::Group(i));
+                if !self.folded[i] || !self.query.is_empty() {
+                    nodes.extend(
+                        pages
+                            .iter()
+                            .filter(|p| hits.pages.contains(p))
+                            .copied()
+                            .map(Node::Page),
+                    );
+                }
+            }
+        }
+        if hits.pages.contains(&Shortcuts) {
+            nodes.push(Node::Page(Shortcuts))
+        }
+        nodes
+    }
+    fn scroll(&self) -> &ScrollHandle {
+        if self.query.is_empty() {
+            &self.tree
+        } else {
+            &self.filtered_tree
+        }
+    }
+    fn remember(&mut self, c: &AppSettings, w: &Window) {
+        if self.query.is_empty()
+            && let Some(slot) = w
+                .context_stack()
+                .iter()
+                .find_map(|k| k.get("settings-field").cloned())
+        {
+            self.slots[c.dialog.category as usize] = Some(slot);
+        }
+    }
+    fn open(&mut self, c: &mut AppSettings, page: Category) {
+        if let Some(i) = page.parent() {
+            self.last[i] = Some(page);
+            self.folded[i] = false;
+        }
+        self.cursor = Some(Node::Page(page));
+        self.menu = false;
+        c.dialog.category = page;
+        c.reset_input();
+        c.dialog.source_menu = None;
+    }
     fn choose(&mut self, c: &mut AppSettings, page: Category) {
         if self.query.is_empty() {
-            c.dialog.category = page;
+            if page != c.dialog.category {
+                self.back.push(c.dialog.category);
+                self.forward.clear();
+            }
+            self.open(c, page);
         } else {
             self.selected = Some(page);
+            self.cursor = Some(Node::Page(page));
+            self.menu = false;
             self.results.set_offset(Default::default());
         }
-        c.reset_input();
+    }
+    fn history(&mut self, s: &mut Workbench, forward: bool, w: &mut Window, cx: &mut App) {
+        self.remember(&s.settings, w);
+        let (from, to) = if forward {
+            (&mut self.forward, &mut self.back)
+        } else {
+            (&mut self.back, &mut self.forward)
+        };
+        if let Some(page) = from.pop() {
+            to.push(s.settings.dialog.category);
+            if !self.query.is_empty() {
+                self.clear(w, cx)
+            }
+            self.open(&mut s.settings, page);
+            self.remount.set(self.slots[page as usize].clone());
+            w.focus(&self.root, cx);
+            self.reveal(s, Node::Page(page));
+        }
+    }
+    fn reveal(&self, s: &Workbench, node: Node) {
+        if let Some(i) = self
+            .nodes(&Matches::new(s, &self.query))
+            .iter()
+            .position(|n| *n == node)
+        {
+            self.scroll().scroll_to_item(i)
+        }
+    }
+    fn activate(&mut self, s: &mut Workbench, node: Node, w: &mut Window, cx: &mut App) {
+        self.remember(&s.settings, w);
+        let target = match node {
+            Node::Page(p) => Some(p),
+            Node::Group(i) => {
+                let hits = Matches::new(s, &self.query);
+                self.last[i]
+                    .filter(|p| hits.pages.contains(p))
+                    .or_else(|| GROUPS[i].1.iter().find(|p| hits.pages.contains(p)).copied())
+            }
+        };
+        if let Some(p) = target {
+            self.choose(&mut s.settings, p);
+            w.focus(&self.root, cx);
+        }
     }
     fn bookmark(&mut self, w: &Window, cx: &App) {
         if self.query.is_empty() && !self.input.focus_handle(cx).is_focused(w) {
@@ -213,7 +351,16 @@ impl Filter {
         }
     }
     fn refresh_query(&mut self, w: &mut Window, cx: &mut App) {
-        self.query = self.input.read(cx).value().to_string();
+        if self.query.is_empty() {
+            self.saved_cursor = self.cursor
+        }
+        self.query = self.input.read(cx).value().trim().to_owned();
+        self.cursor = if self.query.is_empty() {
+            self.saved_cursor.take()
+        } else {
+            None
+        };
+        self.filtered_tree.set_offset(Default::default());
         self.results.set_offset(Default::default());
         self.selected = None;
         if self.query.is_empty()
@@ -243,6 +390,9 @@ impl Filter {
             || e.context_stack.iter().any(|c| c.contains("SettingsTree"));
         match k.key.as_str() {
             "f" if k.modifiers.secondary(cx) && !k.modifiers.alt => {
+                if !s.commit_pending(w, cx) {
+                    return;
+                }
                 self.bookmark(w, cx);
                 self.menu = false;
                 self.input.update(cx, |i, cx| {
@@ -250,36 +400,62 @@ impl Filter {
                     i.select_all(w, cx)
                 });
             }
+            "escape" if s.settings.dialog.source_menu.take().is_some() => {}
+            "escape" if !self.query.is_empty() => self.clear(w, cx),
             "escape" if self.menu => {
                 self.menu = false;
                 w.focus(&self.root, cx);
             }
-            "escape" if !self.query.is_empty() => self.clear(w, cx),
             "escape" if self.root.contains_focused(w, cx) || self.root.is_focused(w) => {
-                s.dismiss(w, cx);
+                s.finish_settings(w, cx)
             }
-            "up" | "down" if navigation => {
-                let hits = Matches::new(s, &self.query);
-                if hits.pages.is_empty() {
+            "left" | "right" if k.modifiers.alt && s.commit_pending(w, cx) => {
+                self.history(s, k.key == "right", w, cx)
+            }
+            "up" | "down" | "left" | "right" | "enter" if navigation => {
+                if search && matches!(k.key.as_str(), "left" | "right") {
                     return;
                 }
-                let index = hits
-                    .pages
-                    .iter()
-                    .position(|p| *p == self.page(&s.settings, &hits))
-                    .unwrap_or(0);
-                let next = if k.key == "up" {
-                    index.saturating_sub(1)
-                } else {
-                    (index + 1).min(hits.pages.len() - 1)
+                let hits = Matches::new(s, &self.query);
+                let nodes = self.nodes(&hits);
+                if nodes.is_empty() {
+                    return;
+                }
+                let current = self
+                    .cursor
+                    .unwrap_or(Node::Page(self.page(&s.settings, &hits)));
+                let index = nodes.iter().position(|n| *n == current).unwrap_or(0);
+                let current = nodes[index];
+                let next = match (k.key.as_str(), current) {
+                    ("up", _) => nodes[index.saturating_sub(1)],
+                    ("down", _) => nodes[(index + 1).min(nodes.len() - 1)],
+                    ("left", Node::Page(p)) => p.parent().map(Node::Group).unwrap_or(current),
+                    ("left", Node::Group(i)) => {
+                        if self.query.is_empty() {
+                            self.folded[i] = true
+                        }
+                        current
+                    }
+                    ("right", Node::Group(i)) if self.folded[i] && self.query.is_empty() => {
+                        self.folded[i] = false;
+                        current
+                    }
+                    ("right", Node::Group(_)) => nodes[(index + 1).min(nodes.len() - 1)],
+                    ("enter", _) => {
+                        if !s.commit_pending(w, cx) {
+                            return;
+                        }
+                        self.activate(s, current, w, cx);
+                        if !s.settings.dialog.invalid {
+                            w.focus(&self.sheet, cx);
+                            w.focus_next(cx);
+                        }
+                        self.cursor.unwrap_or(current)
+                    }
+                    _ => current,
                 };
-                self.choose(&mut s.settings, hits.pages[next]);
-                self.tree.scroll_to_item(next);
-            }
-            "enter" if navigation => {
-                self.menu = false;
-                w.focus(&self.sheet, cx);
-                w.focus_next(cx);
+                self.cursor = Some(next);
+                self.reveal(s, next);
             }
             "tab" => {
                 if k.modifiers.shift {
@@ -313,9 +489,9 @@ impl Workbench {
             .capture_any_mouse_down(move |_, w, cx| bookmark.update(cx, |f, cx| f.bookmark(w, cx)))
             .min_w_0()
             .flex_1()
-            .h(px(28.))
+            .h(px(26.))
             .child(
-                controls::input_frame(&input, ui.bg_elevated, 28.)
+                controls::input_frame(&input, self.well(), 26.)
                     .aria_label(label)
                     .with_parts(|input| {
                         input
@@ -343,93 +519,208 @@ impl Workbench {
         filter: &Entity<Filter>,
         hits: &Matches,
         page: Category,
-        popup: bool,
         cx: &mut Cx,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let ui = self.ui();
-        let s = self.theme.mode().surfaces();
-        let base = if popup { s.popup_bg } else { ui.bg_sidebar };
-        let tree = filter.read(cx).tree.clone();
-        let filtered = !filter.read(cx).query.is_empty();
+        let colors = self.theme.mode().surfaces();
+        let f = filter.read(cx);
+        let tree = f.scroll().clone();
+        let nodes = f.nodes(hits);
+        let filtered = !f.query.is_empty();
+        let scrollable = tree.max_offset().y > px(0.);
         col()
-            .id("settings-tree")
-            .key_context("SettingsTree")
-            .min_h_0()
-            .gap(px(ROW_GAP))
-            .track_scroll(&tree)
-            .overflow_y_scroll()
-            .children(hits.pages.iter().map(|&category| {
-                let i = category as usize;
-                let active = page == category;
-                let label = self.settings.category_name(category, &self.tr);
-                let state = filter.clone();
-                let offset = if filtered || popup {
-                    0.
-                } else {
-                    (self.motion.settings_indicator.value() - i as f32) * (ROW_HEIGHT + ROW_GAP)
-                };
-                row()
-                    .id(("settings-category", i))
-                    .debug_selector(move || format!("settings-tab-{i}"))
-                    .role(Role::Tab)
-                    .aria_selected(active)
-                    .aria_label(label.clone())
-                    .tab_index(0)
-                    .relative()
-                    .min_h(px(ROW_HEIGHT))
-                    .flex_shrink_0()
-                    .px(px(8.))
-                    .gap(px(6.))
-                    .rounded(px(ROW_RADIUS))
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .text_color(rgb(if active {
-                        ui.text_primary
-                    } else {
-                        ui.text_secondary
-                    }))
-                    .when(active, |d| {
-                        d.bg(rgb(s.active_bg(base)))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(
-                                div()
-                                    .debug_selector(move || format!("settings-indicator-{i}"))
-                                    .absolute()
-                                    .left(px(3.))
-                                    .top(px(6. + offset))
-                                    .w(px(2.))
-                                    .h(px(14.))
-                                    .rounded(px(1.))
-                                    .bg(rgb(s.blue)),
-                            )
-                    })
-                    .when(!active, |d| {
-                        d.hover(move |d| {
-                            d.bg(rgb(if popup { ui.bg_editor } else { ui.bg_elevated }))
+            .relative()
+            .flex_1()
+            .child(
+                col()
+                    .id("settings-tree")
+                    .role(Role::Tree)
+                    .key_context("SettingsTree")
+                    .size_full()
+                    .track_scroll(&tree)
+                    .overflow_y_scroll()
+                    .pl(px(6.))
+                    .pr(px(if scrollable { 16. } else { 6. }))
+                    .children(nodes.into_iter().map(|node| {
+                        let (id, label, active, indent) = match node {
+                            Node::Group(i) => (
+                                format!("settings-group-{i}"),
+                                self.settings.label(GROUPS[i].0),
+                                !filtered && f.folded[i] && page.parent() == Some(i),
+                                0.,
+                            ),
+                            Node::Page(p) => (
+                                format!("settings-tab-{}", p as usize),
+                                self.settings.category_name(p, &self.tr),
+                                page == p,
+                                if p.parent().is_some() { 14. } else { 0. },
+                            ),
+                        };
+                        let selected = f.cursor == Some(node);
+                        let state = filter.clone();
+                        let item = row()
+                            .id(SharedString::from(id.clone()))
+                            .debug_selector(move || id)
+                            .role(Role::TreeItem)
+                            .aria_selected(active)
+                            .aria_label(label.clone())
+                            .h(px(24.))
+                            .flex_shrink_0()
+                            .pl(px(6. + indent))
+                            .pr(px(6.))
+                            .gap(px(2.))
+                            .rounded(px(ROW_RADIUS))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .text_color(rgb(ui.text_primary))
+                            .when(!active, |d| d.hover(move |d| d.bg(rgb(ui.bg_elevated))))
+                            .when(selected && !active, |d| d.bg(rgb(ui.bg_elevated)))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if !s.commit_pending(w, cx) {
+                                    return;
+                                }
+                                state.update(cx, |f, cx| {
+                                    f.activate(s, node, w, cx);
+                                    cx.notify()
+                                });
+                                cx.notify()
+                            }));
+                        let item = if let Node::Group(i) = node {
+                            let state = filter.clone();
+                            let expanded = filtered || !f.folded[i];
+                            item.aria_expanded(expanded)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(
+                                    row()
+                                        .id(("disclosure", i))
+                                        .debug_selector(move || format!("settings-toggle-{i}"))
+                                        .w(px(12.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .child(chrome::icon(
+                                            if expanded {
+                                                "chevron-down"
+                                            } else {
+                                                "chevron-right"
+                                            },
+                                            12.,
+                                            ui.text_secondary,
+                                        ))
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            cx.stop_propagation();
+                                            state.update(cx, |f, cx| {
+                                                if !filtered {
+                                                    f.folded[i] = !f.folded[i]
+                                                }
+                                                f.cursor = Some(node);
+                                                w.focus(&f.root, cx);
+                                                cx.notify()
+                                            });
+                                            cx.notify()
+                                        })),
+                                )
+                        } else {
+                            item
+                        };
+                        item.when(active, |d| {
+                            d.bg(rgb(colors.active_bg(ui.bg_sidebar)))
+                                .font_weight(FontWeight::BOLD)
                         })
-                    })
-                    .focus_visible(move |d| d.border_2().border_color(rgb(s.blue)).px(px(6.)))
-                    .child(chrome::icon(category.icon(), 16., ui.text_secondary).flex_shrink_0())
-                    .child(
-                        div()
-                            .debug_selector(move || format!("settings-label-{i}"))
-                            .min_w_0()
-                            .flex_1()
-                            .child(label),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        state.update(cx, |f, cx| {
-                            f.choose(&mut s.settings, category);
-                            f.menu = false;
-                            w.focus(&f.root, cx);
-                            cx.notify()
-                        });
-                        cx.notify()
-                    }))
-            }))
+                        .child(div().min_w_0().truncate().child(label))
+                    })),
+            )
+            .child(typeditor_theme::vertical_scrollbar!(
+                "settings-tree-bar",
+                &tree,
+                ui.text_muted
+            ))
     }
 
+    fn history_button(&self, filter: &Entity<Filter>, forward: bool, cx: &mut Cx) -> Stateful<Div> {
+        let f = filter.read(cx);
+        let enabled = if forward {
+            !f.forward.is_empty()
+        } else {
+            !f.back.is_empty()
+        };
+        let label = self.settings.label(if forward {
+            L::HistoryForward
+        } else {
+            L::HistoryBack
+        });
+        let id = if forward {
+            "settings-forward"
+        } else {
+            "settings-back"
+        };
+        let state = filter.clone();
+        self.action(id, "", false, cx, move |s, w, cx| {
+            if enabled && s.commit_pending(w, cx) {
+                state.update(cx, |f, cx| {
+                    f.history(s, forward, w, cx);
+                    cx.notify()
+                });
+                cx.notify()
+            }
+        })
+        .debug_selector(move || id.into())
+        .icon_hint(label)
+        .size(px(24.))
+        .p_0()
+        .when(enabled, |d| d.tab_index(0))
+        .when(!enabled, |d| {
+            d.cursor_default().text_color(rgb(self.ui().text_muted))
+        })
+        .text_size(px(16.))
+        .child(if forward { "→" } else { "←" })
+    }
+    fn settings_footer(&self, page: Category, cx: &mut Cx) -> Div {
+        let ui = self.ui();
+        let s = self.theme.mode().surfaces();
+        row()
+            .debug_selector(|| "settings-footer".into())
+            .h(px(50.))
+            .flex_shrink_0()
+            .bg(rgb(ui.bg_sidebar))
+            .border_t_1()
+            .border_color(rgb(ui.border_strong))
+            .px(px(16.))
+            .child(
+                self.action(
+                    "reset-settings",
+                    self.settings.label(L::RestorePage),
+                    false,
+                    cx,
+                    move |s, w, cx| s.reset_page(page, w, cx),
+                )
+                .debug_selector(|| "reset-settings".into())
+                .tab_index(0)
+                .px(px(12.)),
+            )
+            .child(spacer())
+            .child(
+                row()
+                    .id("settings-done")
+                    .role(Role::Button)
+                    .aria_label(self.settings.label(L::Done))
+                    .h(px(28.))
+                    .rounded(px(BUTTON_RADIUS))
+                    .cursor_pointer()
+                    .justify_center()
+                    .child(self.settings.label(L::Done))
+                    .on_click(cx.listener(|s, _, w, cx| s.finish_settings(w, cx)))
+                    .focus_visible(move |d| d.shadow(controls::focus_ring(s.blue)))
+                    .debug_selector(|| "settings-done".into())
+                    .tab_index(0)
+                    .px(px(12.))
+                    .bg(rgb(s.primary))
+                    .text_color(rgb(s.primary_button_fg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(move |d| d.bg(rgb(s.primary_hover)))
+                    .active(move |d| d.bg(rgb(s.primary_pressed))),
+            )
+    }
     pub(in crate::shell) fn settings_body(&self, w: &mut Window, cx: &mut Cx) -> Div {
         let shell = cx.weak_entity();
         let label = self.settings.label(L::SearchSettings);
@@ -461,11 +752,12 @@ impl Workbench {
         let ui = self.ui();
         let name = self.settings.category_name(page, &self.tr);
         let search = self.settings_search(&filter, cx);
+        let ancestor = page.parent().map(|i| self.settings.label(GROUPS[i].0));
         let state = filter.clone();
         let mut split = if compact {
             col().child(
                 row()
-                    .p(px(NAV_PADDING))
+                    .p(px(8.))
                     .gap(px(6.))
                     .bg(rgb(ui.bg_sidebar))
                     .child(search)
@@ -498,11 +790,8 @@ impl Workbench {
                     .bg(rgb(ui.bg_sidebar))
                     .border_r_1()
                     .border_color(rgb(ui.border_subtle))
-                    .p(px(NAV_PADDING))
-                    .gap(px(8.))
-                    .rounded_bl(px(DIALOG_RADIUS))
-                    .child(row().flex_shrink_0().child(search))
-                    .child(self.category_tree(&filter, &hits, page, false, cx)),
+                    .child(row().flex_shrink_0().p(px(8.)).child(search))
+                    .child(self.category_tree(&filter, &hits, page, cx)),
             )
         };
         let count = hits.count;
@@ -530,16 +819,20 @@ impl Workbench {
             .debug_selector(|| "settings-breadcrumb".into())
             .h(px(36.))
             .flex_shrink_0()
-            .pl(px(20.))
-            .pr(px(30.))
+            .px(px(16.))
             .gap(px(6.))
             .text_size(px(12.))
             .text_color(rgb(ui.text_secondary))
-            .child(self.t(K::Settings))
-            .child(chrome::icon("chevron-right", 12., ui.text_secondary))
+            .when_some(ancestor, |d, group| {
+                d.child(div().min_w_0().truncate().child(group))
+                    .child(chrome::icon("chevron-right", 12., ui.text_secondary).flex_shrink_0())
+            })
             .child(
                 div()
+                    .debug_selector(move || format!("breadcrumb-{page:?}"))
                     .truncate()
+                    .flex_shrink_0()
+                    .max_w(px((layout.width - 96.).max(32.)))
                     .min_w_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(14.))
@@ -556,14 +849,21 @@ impl Workbench {
                             self.settings.label(L::SettingsMatches)
                         )),
                 )
-            });
+            })
+            .child(spacer())
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(2.))
+                    .child(self.history_button(&filter, false, cx))
+                    .child(self.history_button(&filter, true, cx)),
+            );
         split = split.child(
             col()
                 .debug_selector(|| "settings-content".into())
                 .flex_1()
                 .bg(rgb(ui.bg_editor))
                 .when(!compact, |d| d.h_full())
-                .rounded_br(px(DIALOG_RADIUS))
                 .child(path)
                 .child(
                     col()
@@ -601,7 +901,10 @@ impl Workbench {
                     .absolute()
                     .right(px(8.))
                     .top(px(40.))
-                    .w(px(216.))
+                    .w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .h(px(360.))
                     .max_w_full()
                     .max_h(px(
                         (f32::from(w.viewport_size().height) - 132.).clamp(36., 240.)
@@ -614,11 +917,11 @@ impl Workbench {
                             cx.notify()
                         })
                     })
-                    .child(self.category_tree(&filter, &hits, page, true, cx)),
+                    .child(self.category_tree(&filter, &hits, page, cx)),
             );
         }
         div().flex_1().min_h_0().w_full().child(
-            div()
+            col()
                 .id("settings-root")
                 .size_full()
                 .track_focus(&root)
@@ -629,12 +932,14 @@ impl Workbench {
                 .child(
                     split
                         .relative()
-                        .size_full()
+                        .flex_1()
+                        .w_full()
                         .debug_selector(|| "settings-columns".into())
                         .overflow_hidden()
                         .text_size(px(13.))
                         .line_height(px(18.)),
-                ),
+                )
+                .child(self.settings_footer(page, cx)),
         )
     }
 
@@ -655,12 +960,23 @@ impl Workbench {
             f.results.clone()
         };
         let remount = f.remount.take();
+        let master = layout;
+        let layout = if page == Agent {
+            layout.detail()
+        } else {
+            layout
+        };
         let mut sheet = col();
         let mut previous = None;
         if page == Category::Shortcuts {
             sheet = sheet.child(self.shortcut_columns(layout, filter, cx));
         }
-        for (index, entry) in hits.rows.iter().filter(|r| r.page == page).enumerate() {
+        for (index, entry) in hits
+            .rows
+            .iter()
+            .filter(|r| r.page == page && r.field != Field::Profiles)
+            .enumerate()
+        {
             let heading = entry.section != previous;
             previous = entry.section;
             if heading && let Some(section) = entry.section {
@@ -678,7 +994,7 @@ impl Workbench {
             }
             let content = match entry.field {
                 Field::Check(c) => self.check_row(c, entry, cx),
-                Field::Profiles => self.harness_browser(layout, w, cx),
+                Field::Fonts => self.font_directories(layout, w, cx),
                 Field::Shortcut(i) => self.shortcut_line(
                     layout,
                     filter.read(cx).mac,
@@ -687,9 +1003,18 @@ impl Workbench {
                 ),
                 field => {
                     let control = match page {
-                        Category::General => self.appearance_control(field, cx),
-                        Category::Editor => self.editor_control(field, w, cx),
-                        Category::Compiler => self.compiler_control(field, cx),
+                        Category::General | Category::Interface => {
+                            self.appearance_control(field, cx)
+                        }
+                        Category::Editor | Category::Typography | Category::Hints => {
+                            self.editor_control(field, w, cx)
+                        }
+                        Category::Compiler | Category::Sources => {
+                            self.compiler_control(field, w, cx)
+                        }
+                        Category::Preview if matches!(field, Field::Pdf | Field::Png) => {
+                            self.compiler_control(field, w, cx)
+                        }
                         Category::Preview => self.preview_control(field, cx),
                         Category::Agent => self.harness_control(entry, cx),
                         Category::Shortcuts => unreachable!(),
@@ -711,7 +1036,11 @@ impl Workbench {
                 sheet = sheet.child(self.font_sample().mt(px(6.)));
             }
         }
-        sheet
+        if page == Agent {
+            self.harness_browser(master, sheet, cx)
+        } else {
+            sheet
+        }
     }
     fn appearance_control(&self, field: Field, cx: &mut Cx) -> Div {
         let c = &self.settings;

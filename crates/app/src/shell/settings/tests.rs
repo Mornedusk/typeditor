@@ -440,14 +440,14 @@ fn capabilities_remove_controls_and_argument_rows_are_editable() {
     ] {
         let control = v.debug_bounds(selector).unwrap();
         assert_eq!(control.left(), name.left());
-        assert_eq!(control.size.height, gpui::px(28.));
+        assert_eq!(control.size.height, gpui::px(26.));
     }
     let add = add_button.center();
     v.simulate_click(add, Default::default());
     v.run_until_parked();
     let argument = v.debug_bounds("harness-input-AgentArg(0)").unwrap();
     assert_eq!(argument.left(), name.left());
-    assert_eq!(argument.size.height, gpui::px(28.));
+    assert_eq!(argument.size.height, gpui::px(26.));
     v.simulate_keystrokes("a space b");
     v.run_until_parked();
     v.update(|_, cx| {
@@ -477,9 +477,8 @@ fn capabilities_remove_controls_and_argument_rows_are_editable() {
     });
     v.simulate_scale_factor_change(1.25);
     v.run_until_parked();
-    let row = v.debug_bounds("settings-tab-4").unwrap();
-    let mark = v.debug_bounds("settings-indicator-4").unwrap();
-    assert!((row.center().y - mark.center().y).abs() <= gpui::px(0.5));
+    let row = v.debug_bounds("settings-tab-8").unwrap();
+    assert!((row.size.height - gpui::px(24.)).abs() <= gpui::px(0.5));
     app.quit();
 }
 
@@ -524,10 +523,10 @@ fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
 fn sheet_breakpoints_reserve_one_value_rail_and_keep_the_scroll_gutter() {
     use super::ui::SheetLayout;
     for (window, nav, width) in [
-        (1440., 216., 640.),
-        (832., 216., 532.),
-        (831., 184., 563.),
-        (712., 184., 444.),
+        (1440., 232., 684.),
+        (832., 220., 528.),
+        (831., 220., 527.),
+        (712., 220., 408.),
         (711., 0., 627.),
         (436., 0., 352.),
         (435., 0., 351.),
@@ -535,16 +534,7 @@ fn sheet_breakpoints_reserve_one_value_rail_and_keep_the_scroll_gutter() {
         let l = SheetLayout::new(window);
         assert_eq!((l.nav, l.width), (nav, width));
         assert_eq!(l.stacked(), width < 352.);
-        assert_eq!(
-            width - l.value_width(),
-            if width >= 480. {
-                158.
-            } else if l.stacked() {
-                0.
-            } else {
-                150.
-            }
-        );
+        assert_eq!(width - l.value_width(), if l.stacked() { 0. } else { 146. });
     }
 }
 
@@ -597,7 +587,7 @@ mod sheet {
     }
 
     #[test]
-    fn six_pages_share_the_sheet_and_all_booleans_are_square() {
+    fn ten_pages_share_the_sheet_and_all_booleans_are_square() {
         use super::super::catalog::Field;
         let _lane = WORKFLOW.lock();
         let (_tmp, app, mut v, shell) = project_window("Hello");
@@ -609,57 +599,68 @@ mod sheet {
                         .iter()
                         .filter(|r| matches!(r.field, Field::Check(_)))
                         .count(),
-                    17
+                    20
                 );
             })
         });
         v.run_until_parked();
         let dialog = bounds(&mut v, "settings-dialog");
-        assert_eq!(dialog.size, size(px(920.), px(660.)));
+        assert_eq!(dialog.size, size(px(968.), px(688.)));
         let nav = bounds(&mut v, "settings-nav");
-        assert_eq!(nav.size.width, px(216.));
+        assert_eq!(nav.size.width, px(232.));
         assert_eq!(bounds(&mut v, "settings-header").size.height, px(40.));
         assert_eq!(bounds(&mut v, "settings-breadcrumb").size.height, px(36.));
-        assert_eq!(bounds(&mut v, "settings-search").size.height, px(28.));
+        assert_eq!(bounds(&mut v, "settings-search").size.height, px(26.));
         let first = bounds(&mut v, "settings-tab-0");
-        assert_eq!(first.top() - nav.top(), px(44.));
-        assert_eq!(first.size.height, px(26.));
-        let indicator = bounds(&mut v, "settings-indicator-0");
-        assert_eq!(indicator.size, size(px(2.), px(14.)));
-        assert_eq!(indicator.left() - first.left(), px(3.));
+        assert_eq!(first.top() - nav.top(), px(66.));
+        assert_eq!(first.size.height, px(24.));
+        assert_eq!(bounds(&mut v, "settings-footer").size.height, px(50.));
         let form = bounds(&mut v, "property-sheet");
-        assert_eq!(form.size.width, px(640.));
+        assert_eq!(form.size.width, px(684.));
         assert_eq!(form.left() - nav.right(), px(20.));
-        let value = form.left() + px(158.);
-        for id in ["language-select", "theme-select", "sidebar-select"] {
+        let value = form.left() + px(146.);
+        assert_eq!(bounds(&mut v, "theme-select").left(), value);
+        click(&mut v, "settings-tab-1");
+        for id in ["language-select", "sidebar-select"] {
             assert_eq!(bounds(&mut v, id).left(), value, "{id}");
         }
         let mut squares = 0;
         for (tab, checks) in [
             ("settings-tab-0", &["square-Motion"][..]),
+            ("settings-tab-1", &[][..]),
             (
-                "settings-tab-1",
+                "settings-tab-2",
                 &[
-                    "square-Ligatures",
                     "square-Wrap",
+                    "square-Pair",
                     "square-Minimap",
+                    "square-AutoSave",
+                    "square-Format",
+                ][..],
+            ),
+            ("settings-tab-3", &["square-Ligatures"][..]),
+            (
+                "settings-tab-4",
+                &[
                     "square-Inlay",
                     "square-Parameters",
                     "square-Types",
-                    "square-AutoSave",
-                    "square-Format",
                     "square-References",
                     "square-Footnotes",
                     "square-Images",
                 ][..],
             ),
-            ("settings-tab-2", &["square-SystemFonts"][..]),
+            ("settings-tab-5", &["square-Service"][..]),
+            ("settings-tab-6", &["square-SystemFonts"][..]),
             (
-                "settings-tab-3",
+                "settings-tab-7",
                 &["square-Spread", "square-Paper", "square-Hud"][..],
             ),
-            ("settings-tab-4", &["square-Selection"][..]),
-            ("settings-tab-5", &[][..]),
+            (
+                "settings-tab-8",
+                &["square-Harness", "square-Selection"][..],
+            ),
+            ("settings-tab-9", &[][..]),
         ] {
             click(&mut v, tab);
             for id in checks {
@@ -670,12 +671,20 @@ mod sheet {
                 } else {
                     0.
                 };
-                assert_eq!(square.left() - form.left(), px(indent), "{id}");
+                assert_eq!(
+                    square.left() - form.left(),
+                    px(if tab == "settings-tab-8" {
+                        173.
+                    } else {
+                        indent
+                    }),
+                    "{id}"
+                );
                 squares += 1;
             }
         }
-        assert_eq!(squares, 17);
-        click(&mut v, "settings-tab-1");
+        assert_eq!(squares, 20);
+        click(&mut v, "settings-tab-3");
         let size_field = bounds(&mut v, "font-size");
         let leading = bounds(&mut v, "line-height");
         assert_eq!(size_field.left(), value);
@@ -691,21 +700,21 @@ mod sheet {
             bounds(&mut v, "other-Primary").top()
         );
         assert_eq!(bounds(&mut v, "font-sample").size.height, px(60.));
-        click(&mut v, "settings-tab-4");
+        click(&mut v, "settings-tab-8");
+        let value = value + px(173.);
         let mut previous = None;
-        for id in ["harness-detect", "harness-add", "harness-remove"] {
+        for id in ["harness-add", "harness-remove", "harness-detect"] {
             let button = bounds(&mut v, id);
-            assert_eq!(button.size.height, px(26.));
-            assert!(button.size.width > px(35.));
+            assert_eq!(button.size, size(px(24.), px(24.)));
             if let Some(right) = previous {
-                assert_eq!(button.left() - right, px(6.));
+                assert_eq!(button.left() - right, px(2.));
             }
             previous = Some(button.right());
         }
         assert_eq!(bounds(&mut v, "harness-input-AgentName").left(), value);
         assert_eq!(bounds(&mut v, "protocol").left(), value);
-        assert!(bounds(&mut v, "harness-profiles").size.width <= px(440.));
-        assert_eq!(bounds(&mut v, "harness-profile-0").size.height, px(26.));
+        assert!(bounds(&mut v, "harness-profiles").size.width <= px(160.));
+        assert_eq!(bounds(&mut v, "harness-profile-0").size.height, px(24.));
         app.quit();
     }
 
@@ -721,7 +730,7 @@ mod sheet {
             ("debounce", "debounce-mode"),
             ("workers", "raster-workers"),
             ("executable", "harness-input-AgentCommand"),
-            ("ctrl+n", "settings-tab-5"),
+            ("ctrl+n", "settings-tab-9"),
         ] {
             find(&mut v, query);
             assert!(v.debug_bounds("settings-count").is_some(), "{query}");
@@ -737,12 +746,12 @@ mod sheet {
                 });
             }
             keys(&mut v, "escape");
-            assert!(v.debug_bounds("language-select").is_some());
+            assert!(v.debug_bounds("theme-select").is_some());
             assert!(v.debug_bounds("clear-settings").is_none());
         }
         find(&mut v, "notfoundxyz");
         click(&mut v, "clear-empty");
-        assert!(v.debug_bounds("language-select").is_some());
+        assert!(v.debug_bounds("theme-select").is_some());
         find(&mut v, "wrap");
         keys(&mut v, "enter");
         space(&mut v);
@@ -760,11 +769,13 @@ mod sheet {
         let (_tmp, app, mut v, shell) = project_window("Hello");
         v.update(|w, cx| shell.update(cx, |s, cx| s.show(Modal::Settings, w, cx)));
         v.run_until_parked();
-        click(&mut v, "settings-tab-1");
+        click(&mut v, "settings-tab-4");
+        v.simulate_resize(size(px(1200.), px(380.)));
+        v.run_until_parked();
         let view = bounds(&mut v, "settings-viewport");
         assert!(bounds(&mut v, "check-Images").bottom() > view.bottom());
-        click(&mut v, "check-Wrap");
-        for _ in 0..12 {
+        click(&mut v, "check-Parameters");
+        for _ in 0..5 {
             keys(&mut v, "tab");
         }
         let last = bounds(&mut v, "check-Images");
@@ -784,10 +795,191 @@ mod sheet {
             size(px(398.), px(478.))
         );
         click(&mut v, "category-menu");
-        assert!(v.debug_bounds("settings-tab-2").is_some());
+        assert!(v.debug_bounds("settings-tab-5").is_some());
         keys(&mut v, "down enter");
         assert!(v.debug_bounds("compile-mode").is_some());
-        assert!(v.debug_bounds("settings-tab-2").is_none());
+        assert!(v.debug_bounds("settings-tab-5").is_none());
         app.quit();
     }
+
+    #[test]
+    fn tree_search_history_and_breadcrumbs_in_both_themes() {
+        let _lane = WORKFLOW.lock();
+        for light in [false, true] {
+            let (_tmp, app, mut v, shell) = project_window("Hello");
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.settings.light = light;
+                    s.settings.english = light;
+                    s.apply_settings(w, cx);
+                    s.show(Modal::Settings, w, cx)
+                })
+            });
+            v.run_until_parked();
+            click(&mut v, "settings-tab-3");
+            assert!(v.debug_bounds("breadcrumb-Typography").is_some());
+            click(&mut v, "settings-toggle-1");
+            assert!(v.debug_bounds("settings-tab-3").is_none());
+            assert!(v.debug_bounds("breadcrumb-Typography").is_some());
+            find(&mut v, "auto pair");
+            assert!(v.debug_bounds("settings-tab-2").is_some());
+            assert!(v.debug_bounds("settings-tab-3").is_none());
+            assert!(v.debug_bounds("breadcrumb-Editor").is_some());
+            keys(&mut v, "escape");
+            assert!(v.debug_bounds("settings-tab-2").is_none());
+            click(&mut v, "settings-group-1");
+            assert!(v.debug_bounds("breadcrumb-Typography").is_some());
+            click(&mut v, "settings-tab-5");
+            assert!(v.debug_bounds("breadcrumb-Compiler").is_some());
+            assert!(v.debug_bounds("tinymist-status").is_some());
+            click(&mut v, "settings-back");
+            assert!(v.debug_bounds("breadcrumb-Typography").is_some());
+            click(&mut v, "settings-back");
+            assert!(v.debug_bounds("breadcrumb-General").is_some());
+            click(&mut v, "settings-forward");
+            assert!(v.debug_bounds("breadcrumb-Typography").is_some());
+            keys(&mut v, "left left");
+            assert!(v.debug_bounds("settings-tab-2").is_none());
+            keys(&mut v, "right right enter");
+            assert!(v.debug_bounds("breadcrumb-Editor").is_some());
+            click(&mut v, "check-Pair");
+            v.update(|_, cx| {
+                let s = shell.read(cx);
+                assert!(!s.settings.auto_pair);
+                assert!(!s.session.tabs.is_empty());
+                assert!(s.session.tabs.iter().all(|t| !t.view.read(cx).auto_pair()));
+            });
+            click(&mut v, "reset-settings");
+            v.update(|_, cx| {
+                let c = &shell.read(cx).settings;
+                assert!(c.auto_pair);
+                assert_eq!(c.light, light)
+            });
+            click(&mut v, "settings-done");
+            assert!(v.debug_bounds("settings-dialog").is_none());
+            app.quit();
+        }
+    }
+    #[test]
+    fn done_validates_the_current_path_before_dismissal() {
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        v.update(|w, cx| shell.update(cx, |s, cx| s.show(Modal::Settings, w, cx)));
+        v.run_until_parked();
+        click(&mut v, "settings-tab-5");
+        click(&mut v, "path-Tinymist");
+        v.simulate_input("relative");
+        v.run_until_parked();
+        click(&mut v, "settings-done");
+        assert!(v.debug_bounds("path-error").is_some());
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(s.settings.lsp_override_path.is_none());
+                s.overlay.input.update(cx, |i, cx| i.set_value("", w, cx));
+            })
+        });
+        v.run_until_parked();
+        click(&mut v, "settings-done");
+        assert!(v.debug_bounds("settings-dialog").is_none());
+        app.quit();
+    }
+    #[test]
+    fn harness_master_detail_edits_disabled_profiles_and_removes_nearest() {
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        v.update(|w, cx| shell.update(cx, |s, cx| s.configure_harness(w, cx)));
+        v.run_until_parked();
+        click(&mut v, "harness-profile-1");
+        v.update(|_, cx| {
+            let c = &shell.read(cx).settings;
+            assert_eq!(c.agent.detail_id(), c.profiles()[1].id)
+        });
+        click(&mut v, "check-Harness");
+        v.update(|_, cx| {
+            let c = &shell.read(cx).settings;
+            assert!(!c.profiles()[1].enabled);
+            assert!(c.agent.current().is_some_and(|p| p.enabled))
+        });
+        click(&mut v, "reset-harness");
+        v.update(|_, cx| assert!(shell.read(cx).settings.profiles()[1].enabled));
+        click(&mut v, "harness-add");
+        v.update(|_, cx| {
+            let c = &shell.read(cx).settings;
+            assert_eq!(c.profiles().len(), 5);
+            assert_eq!(c.agent.detail_id(), c.profiles()[4].id)
+        });
+        click(&mut v, "harness-remove");
+        v.update(|_, cx| {
+            let c = &shell.read(cx).settings;
+            assert_eq!(c.profiles().len(), 4);
+            assert_eq!(c.agent.detail_id(), c.profiles()[3].id)
+        });
+        app.quit();
+    }
+}
+
+#[test]
+fn legacy_and_new_language_settings_share_one_value() -> serde_json::Result<()> {
+    let defaults: AppSettings = serde_json::from_str("{}")?;
+    assert!(defaults.auto_pair && defaults.inlay_type_hints && defaults.lsp_enabled);
+    assert_eq!(
+        defaults.lsp_config(),
+        typeditor_core::contracts::LspConfig::default()
+    );
+    let mut c: AppSettings = serde_json::from_str(r#"{"inferred":false}"#)?;
+    assert!(!c.inlay_type_hints);
+    c.lsp_override_path = Some(std::env::temp_dir().join("tinymist"));
+    c.lsp_enabled = false;
+    c.auto_pair = false;
+    c.parameters = false;
+    c.font_paths = vec![std::env::temp_dir()];
+    c.scan_system_fonts = false;
+    let json = serde_json::to_value(&c)?;
+    assert!(json.get("inferred").is_none());
+    let restored: AppSettings = serde_json::from_value(json)?;
+    assert!(!restored.auto_pair && !restored.inlay_type_hints);
+    let live = restored.lsp_config();
+    assert!(
+        !live.enabled
+            && !live.inlay_parameter_hints
+            && !live.inlay_type_hints
+            && !live.system_fonts
+    );
+    assert_eq!(live.override_path, c.lsp_override_path);
+    assert_eq!(live.font_paths, c.font_paths);
+    Ok(())
+}
+#[test]
+fn every_settings_label_has_a_production_reference() -> std::io::Result<()> {
+    let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/shell")];
+    let mut used = std::collections::HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        for file in fs::read_dir(dir)? {
+            let path = file?.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.file_name().is_some_and(|n| n == "tests.rs")
+                || path.extension().is_none_or(|e| e != "rs")
+            {
+                continue;
+            }
+            let src = fs::read_to_string(path)?;
+            for token in src.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != ':' && ch != '_')
+            {
+                if let Some((prefix, name)) = token.rsplit_once("::")
+                    && (prefix == "L" || prefix.ends_with("Label"))
+                {
+                    used.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    let unused = Label::ALL
+        .iter()
+        .filter(|l| !used.contains(&format!("{l:?}")))
+        .collect::<Vec<_>>();
+    assert!(unused.is_empty(), "{unused:?}");
+    Ok(())
 }

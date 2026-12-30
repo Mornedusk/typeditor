@@ -402,7 +402,7 @@ fn open_project_stretches_workspace_to_window_height() {
         visual.simulate_click(b.center(), Default::default());
         visual.run_until_parked();
     };
-    click(&mut visual, "settings-tab-4");
+    click(&mut visual, "settings-tab-8");
     assert!(visual.debug_bounds("agent-backend").is_none());
     assert!(visual.debug_bounds("harness-profile-0").is_some());
     assert!(visual.debug_bounds("harness-profile-3").is_some());
@@ -410,7 +410,7 @@ fn open_project_stretches_workspace_to_window_height() {
     click(&mut visual, "agent-effort");
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
-    click(&mut visual, "settings-tab-1");
+    click(&mut visual, "settings-tab-3");
     assert!(visual.debug_bounds("primary-font").is_some());
     app.quit();
 }
@@ -424,13 +424,16 @@ fn assert_settings_split(visual: &mut gpui::VisualTestContext) {
     let nav = visual.debug_bounds("settings-nav").unwrap();
     let content = visual.debug_bounds("settings-content").unwrap();
     // The only inset around the header and split is the dialog's 1px border.
-    assert_eq!(dialog.size, gpui::size(px(920.), px(660.)));
+    assert_eq!(dialog.size, gpui::size(px(968.), px(688.)));
     assert_eq!(header.top(), dialog.top() + px(1.));
     assert_eq!(header.left(), dialog.left() + px(1.));
     assert_eq!(header.right(), dialog.right() - px(1.));
     assert_eq!(header.size.height, px(40.));
     assert_eq!(columns.top(), header.bottom());
-    assert_eq!(columns.bottom(), dialog.bottom() - px(1.));
+    let footer = visual.debug_bounds("settings-footer").unwrap();
+    assert_eq!(columns.bottom(), footer.top());
+    assert_eq!(footer.size.height, px(50.));
+    assert_eq!(footer.bottom(), dialog.bottom() - px(1.));
     assert_eq!(nav.left(), header.left());
     assert_eq!(nav.right(), content.left());
     assert_eq!(content.right(), header.right());
@@ -440,13 +443,10 @@ fn assert_settings_split(visual: &mut gpui::VisualTestContext) {
     }
     let first = visual.debug_bounds("settings-tab-0").unwrap();
     let second = visual.debug_bounds("settings-tab-1").unwrap();
-    assert_eq!(first.left() - nav.left(), px(8.));
-    assert_eq!(first.top() - nav.top(), px(44.));
-    assert_eq!(first.size.height, px(26.));
-    assert_eq!(second.top() - first.bottom(), px(2.));
-    let mark = visual.debug_bounds("settings-indicator-0").unwrap();
-    assert_eq!(mark.origin - first.origin, gpui::point(px(3.), px(6.)));
-    assert_eq!(mark.size, gpui::size(px(2.), px(14.)));
+    assert_eq!(first.left() - nav.left(), px(6.));
+    assert_eq!(first.top() - nav.top(), px(66.));
+    assert_eq!(first.size.height, px(24.));
+    assert_eq!(second.top(), first.bottom());
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]
@@ -2718,7 +2718,7 @@ mod motion_tests {
     }
 
     #[test]
-    fn modal_exit_reverses_and_settings_indicator_glides_without_idle_frames() {
+    fn modal_exit_reverses_and_tree_selection_settles_without_idle_frames() {
         let _lane = WORKFLOW.lock();
         let (_temp, app, mut v, shell) = project_window("Hello");
         change(&mut v, &shell, |s, w, cx| {
@@ -2747,17 +2747,12 @@ mod motion_tests {
         frame(&mut v, 12);
         v.update(|_, cx| assert!(shell.read(cx).motion.modal.value() > exiting));
         settle(&mut v, &shell);
-        let first = v.debug_bounds("settings-indicator-0").unwrap();
-        let tab = v.debug_bounds("settings-tab-5").unwrap();
+        let tab = v.debug_bounds("settings-tab-9").unwrap();
         v.simulate_click(tab.center(), Default::default());
         frame(&mut v, 16);
-        let y = v.debug_bounds("settings-indicator-5").unwrap().center().y;
-        assert!(y > first.center().y && y < tab.center().y);
+        assert!(v.debug_bounds("breadcrumb-Shortcuts").is_some());
         settle(&mut v, &shell);
-        assert_eq!(
-            v.debug_bounds("settings-indicator-5").unwrap().center().y,
-            tab.center().y
-        );
+        assert_eq!(v.debug_bounds("settings-tab-9").unwrap(), tab);
         change(&mut v, &shell, |s, w, cx| s.dismiss(w, cx));
         settle(&mut v, &shell);
         assert!(v.debug_bounds("settings-dialog").is_none());

@@ -89,7 +89,7 @@ impl RenderOnce for HarnessInput {
                 }
                 let value = input.read(cx).value();
                 let _ = shell.update(cx, |s, cx| {
-                    if s.settings.agent.active != profile {
+                    if s.settings.agent.detail_id() != profile {
                         return;
                     }
                     let f = if matches!(field, EditField::AgentArg(_)) {
@@ -101,7 +101,9 @@ impl RenderOnce for HarnessInput {
                     } else {
                         field
                     };
-                    if s.settings.agent.field_value(f) != value.as_ref() {
+                    if s.settings.agent.field_value(f) != value.as_ref()
+                        || s.settings.dialog.invalid
+                    {
                         s.change_settings(w, cx, |c| {
                             c.dialog.invalid = !c.agent.edit_field(f, &value);
                         });
@@ -122,10 +124,19 @@ impl RenderOnce for HarnessInput {
         }
         div()
             .debug_selector(move || format!("harness-input-{field:?}"))
-            .h(px(28.))
+            .h(px(26.))
             .min_w_0()
             .flex_1()
-            .child(input_frame(&state, self.background, 28.).aria_label(self.label))
+            .child(
+                input_frame(&state, self.background, 26.)
+                    .aria_label(self.label)
+                    .with_parts(|input| {
+                        input.when(
+                            matches!(field, EditField::AgentCommand | EditField::AgentWorkDir),
+                            |d| d.rounded_r_none(),
+                        )
+                    }),
+            )
     }
 }
 struct Binding {
@@ -187,7 +198,8 @@ impl RenderOnce for Picker {
                 s.set_selected_index(self.selected.map(IndexPath::new), w, cx)
             });
         }
-        Select::new(&state)
+        let divider = cx.theme().input;
+        let select = Select::new(&state)
             .focus_ring(false)
             .when(
                 !self.disabled && state.focus_handle(cx).contains_focused(w, cx),
@@ -197,7 +209,8 @@ impl RenderOnce for Picker {
             .disabled(self.disabled)
             .h(px(26.))
             .rounded(px(ROW_RADIUS))
-            .px(px(7.))
+            .pl(px(8.))
+            .pr(px(6.))
             .bg(rgb(self.background))
             .text_size(px(12.))
             .line_height(px(18.))
@@ -206,7 +219,16 @@ impl RenderOnce for Picker {
             .placeholder(self.placeholder)
             .search_placeholder(self.search)
             .menu_max_h(px(250.))
-            .empty(move |_, _| div().p_2().child(self.empty.clone()))
+            .empty(move |_, _| div().p_2().child(self.empty.clone()));
+        div().relative().size_full().child(select).child(
+            div()
+                .absolute()
+                .right(px(24.))
+                .top(px(1.))
+                .bottom(px(1.))
+                .w(px(1.))
+                .bg(divider),
+        )
     }
 }
 
@@ -232,6 +254,23 @@ impl AppSettings {
                 if valid_font(value) && !self.primary_font.eq_ignore_ascii_case(value) =>
             {
                 self.fallback_fonts.insert(0, value.into());
+            }
+            EditField::Tinymist | EditField::Cache | EditField::FontPath(_) => {
+                if !value.is_empty() && !Path::new(value).is_absolute() {
+                    return false;
+                }
+                let path = (!value.is_empty()).then(|| PathBuf::from(value));
+                match self.dialog.editing {
+                    EditField::Tinymist => self.lsp_override_path = path,
+                    EditField::Cache => self.package_cache_path = path,
+                    EditField::FontPath(i) => {
+                        let Some(path) = path else { return false };
+                        if !self.replace_font_dir(i, path) {
+                            return false;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
             EditField::Delay => {
                 let Ok(ms @ 0..=400) = value.parse::<u64>() else {
@@ -285,9 +324,6 @@ impl Workbench {
         let view = cx.weak_entity();
         let width = match id {
             "font-size" | "line-height" | "tab-width" | "minimap-width" | "raster-workers" => 76.,
-            "sidebar-select" | "default-zoom" | "preview-budget" | "pdf-standard" | "png-dpi" => {
-                144.
-            }
             _ => 216.,
         };
         col()
@@ -297,7 +333,7 @@ impl Workbench {
             .debug_selector(|| id.into())
             .child(Picker {
                 disabled: id == "minimap-width" && !self.settings.minimap_enabled,
-                background: self.ui().bg_elevated,
+                background: self.well(),
                 id,
                 options,
                 selected,
@@ -324,10 +360,29 @@ impl Workbench {
     }
 
     pub(super) fn start_edit(&mut self, which: EditField, w: &mut Window, cx: &mut Cx) {
+        if !self.commit_pending(w, cx) {
+            return;
+        }
+        self.settings.dialog.source_menu = None;
         self.settings.dialog.editing = which;
         self.settings.dialog.invalid = false;
         let value = match which {
             EditField::Primary => self.settings.primary_font.clone(),
+            EditField::Tinymist => self
+                .settings
+                .lsp_override_path
+                .as_deref()
+                .map_or_else(String::new, |p| p.display().to_string()),
+            EditField::Cache => self
+                .settings
+                .package_cache_path
+                .as_deref()
+                .map_or_else(String::new, |p| p.display().to_string()),
+            EditField::FontPath(i) => self
+                .settings
+                .font_paths
+                .get(i)
+                .map_or_else(String::new, |p| p.display().to_string()),
             EditField::Delay => self.settings.debounce_ms.unwrap_or(100).to_string(),
             _ => String::new(),
         };
@@ -346,8 +401,8 @@ impl Workbench {
                 choices()
                     .child(div().min_w(px(94.)).flex_1().child(input_frame(
                         &self.overlay.input,
-                        self.ui().bg_elevated,
-                        28.,
+                        self.well(),
+                        26.,
                     )))
                     .child(self.form_button(
                         "setting-commit",
@@ -412,10 +467,17 @@ impl Check {
             Self::Motion => c.reduce,
             Self::Ligatures => c.ligatures,
             Self::Wrap => c.soft_wrap,
+            Self::Pair => c.auto_pair,
+            Self::Service => c.lsp_enabled,
+            Self::Harness => c.agent.detail().is_some_and(|p| p.enabled),
+            Self::FontPath => c
+                .font_paths
+                .get(c.dialog.font_index)
+                .is_some_and(|p| !c.disabled_font_paths.contains(p)),
             Self::Minimap => c.minimap_enabled,
             Self::Inlay => c.inlay,
             Self::Parameters => c.parameters,
-            Self::Types => c.inferred,
+            Self::Types => c.inlay_type_hints,
             Self::AutoSave => c.auto_save,
             Self::Format => c.format,
             Self::References => c.inline_refs_citations,
@@ -429,12 +491,15 @@ impl Check {
         }
     }
     pub(super) fn enabled(self, c: &AppSettings) -> bool {
+        if matches!(self, Self::Inlay | Self::Parameters | Self::Types) && !c.lsp_enabled {
+            return false;
+        }
         Field::Check(self)
             .parent()
             .is_none_or(|parent| parent.value(c))
     }
     fn change(self, s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
-        if !self.enabled(&s.settings) {
+        if !self.enabled(&s.settings) || !s.commit_pending(w, cx) {
             return;
         }
         let next = !self.value(&s.settings);
@@ -445,10 +510,22 @@ impl Check {
             _ => s.change_settings(w, cx, |c| match self {
                 Self::Ligatures => c.ligatures = next,
                 Self::Wrap => c.soft_wrap = next,
+                Self::Pair => c.auto_pair = next,
+                Self::Service => c.lsp_enabled = next,
+                Self::Harness => c.agent.toggle_detail(),
+                Self::FontPath => {
+                    if let Some(path) = c.font_paths.get(c.dialog.font_index) {
+                        if next {
+                            c.disabled_font_paths.retain(|p| p != path)
+                        } else {
+                            c.disabled_font_paths.push(path.clone())
+                        }
+                    }
+                }
                 Self::Minimap => c.minimap_enabled = next,
                 Self::Inlay => c.inlay = next,
                 Self::Parameters => c.parameters = next,
-                Self::Types => c.inferred = next,
+                Self::Types => c.inlay_type_hints = next,
                 Self::AutoSave => c.auto_save = next,
                 Self::References => c.inline_refs_citations = next,
                 Self::Footnotes => c.inline_footnotes = next,
@@ -516,7 +593,7 @@ impl Workbench {
             .aria_description(hint.clone())
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
             .flex_shrink_0()
-            .text_size(px(13.))
+            .text_size(px(12.5))
             .line_height(px(18.))
             .when(!layout.stacked(), |d| {
                 d.text_right()
@@ -526,7 +603,11 @@ impl Workbench {
             .when(nested && !self.settings.minimap_enabled, |d| {
                 d.text_color(rgb(self.ui().text_muted))
             })
-            .child(entry.title.clone());
+            .child(format!(
+                "{}{}",
+                entry.title,
+                if self.settings.english { ":" } else { "：" }
+            ));
         let group = if layout.stacked() {
             col().gap(px(4.))
         } else {
@@ -573,7 +654,7 @@ impl Workbench {
             .bg(rgb(if checked && enabled {
                 s.primary
             } else {
-                ui.bg_elevated
+                self.well()
             }))
             .when(checked, |d| {
                 d.child(
@@ -666,5 +747,207 @@ impl RenderOnce for InputFrame {
             .when(self.state.focus_handle(cx).is_focused(w), |d| {
                 d.shadow(focus_ring_color(cx.theme().ring))
             })
+    }
+}
+
+impl Workbench {
+    pub(super) fn well(&self) -> u32 {
+        if self.settings.light {
+            self.ui().bg_window
+        } else {
+            self.ui().bg_sidebar
+        }
+    }
+    pub(super) fn master_item(
+        &self,
+        prefix: &'static str,
+        i: usize,
+        title: String,
+        active: bool,
+    ) -> Stateful<Div> {
+        let ui = self.ui();
+        let colors = self.theme.mode().surfaces();
+        let hint = title.clone();
+        row()
+            .id((prefix, i))
+            .debug_selector(move || format!("{prefix}-{i}"))
+            .role(Role::ListBoxOption)
+            .aria_selected(active)
+            .aria_label(title.clone())
+            .tab_index(0)
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .h(px(24.))
+            .flex_shrink_0()
+            .px(px(6.))
+            .cursor_pointer()
+            .rounded(px(ROW_RADIUS))
+            .text_size(px(12.))
+            .when(active, |d| {
+                d.bg(rgb(colors.active_bg(ui.bg_editor)))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |d| d.hover(move |d| d.bg(rgb(ui.bg_elevated))))
+            .focus_visible(move |d| d.border_2().border_color(rgb(colors.blue)).px(px(4.)))
+            .child(div().min_w_0().truncate().child(title))
+    }
+    pub(super) fn master_detail(
+        &self,
+        layout: SheetLayout,
+        actions: Div,
+        rows: Stateful<Div>,
+        detail: Div,
+    ) -> Div {
+        let ui = self.ui();
+        let narrow = layout.width < 560.;
+        let master = col()
+            .flex_shrink_0()
+            .border_1()
+            .border_color(rgb(ui.border_strong))
+            .bg(rgb(self.well()))
+            .rounded(px(ROW_RADIUS))
+            .overflow_hidden()
+            .child(
+                row()
+                    .h(px(30.))
+                    .pl(px(4.))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(ui.border_subtle))
+                    .child(actions),
+            )
+            .child(rows);
+        if narrow {
+            col().gap(px(12.)).child(master.h(px(126.))).child(detail)
+        } else {
+            hbox()
+                .items_start()
+                .child(master.w(px(160.)).h(px(246.)))
+                .child(
+                    div()
+                        .ml(px(6.))
+                        .mr(px(6.))
+                        .w(px(1.))
+                        .flex_shrink_0()
+                        .self_stretch()
+                        .bg(rgb(ui.border_subtle)),
+                )
+                .child(detail.flex_1())
+        }
+    }
+    pub(super) fn verification_row(&self, ok: Option<bool>, text: String) -> Div {
+        let ui = self.ui();
+        let colors = self.theme.mode().surfaces();
+        hbox()
+            .min_h(px(18.))
+            .gap(px(4.))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(rgb(if ok == Some(false) {
+                ui.diagnostic_error
+            } else {
+                ui.text_secondary
+            }))
+            .when_some(ok, |d, success| {
+                d.child(
+                    chrome::icon(
+                        if success { "check" } else { "x" },
+                        12.,
+                        if success {
+                            colors.emerald
+                        } else {
+                            ui.diagnostic_error
+                        },
+                    )
+                    .flex_shrink_0()
+                    .mt(px(3.)),
+                )
+            })
+            .child(div().flex_1().min_w_0().child(text))
+    }
+    pub(super) fn path_suffix(
+        &self,
+        field: EditField,
+        available: bool,
+        cx: &mut Cx,
+        browse: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Div {
+        let ui = self.ui();
+        let button = |id: &str| SharedString::from(format!("{id}-{field:?}"));
+        let hint = self.settings.label(if available {
+            L::SourceList
+        } else {
+            L::NoSources
+        });
+        row()
+            .flex_shrink_0()
+            .h(px(26.))
+            .border_y_1()
+            .border_r_1()
+            .border_color(rgb(ui.border_strong))
+            .rounded_r(px(ROW_RADIUS))
+            .bg(rgb(self.well()))
+            .child(
+                self.form_button(
+                    button("browse"),
+                    "folder",
+                    self.t(K::Browse),
+                    false,
+                    cx,
+                    browse,
+                )
+                .rounded_none(),
+            )
+            .child(
+                self.action(button("sources"), "", false, cx, move |s, _, cx| {
+                    if available {
+                        let menu = &mut s.settings.dialog.source_menu;
+                        *menu = (*menu != Some(field)).then_some(field);
+                        cx.notify()
+                    }
+                })
+                .icon_hint(hint)
+                .size(px(24.))
+                .p_0()
+                .rounded_l_none()
+                .border_l_1()
+                .border_color(rgb(ui.border_strong))
+                .when(available, |d| d.tab_index(0))
+                .when(!available, |d| d.cursor_default().opacity(0.55))
+                .child(chrome::icon("chevron-down", 12., ui.text_secondary)),
+            )
+    }
+    pub(super) fn source_choices(&self, field: EditField, cx: &mut Cx) -> Div {
+        if self.settings.dialog.source_menu != Some(field) {
+            return div();
+        }
+        let label = self.settings.label(if field == EditField::Tinymist {
+            L::Bundled
+        } else {
+            L::SystemDefault
+        });
+        row().child(
+            self.action(
+                SharedString::from(format!("source-{field:?}")),
+                label,
+                false,
+                cx,
+                move |s, w, cx| {
+                    s.change_settings(w, cx, |c| {
+                        c.dialog.source_menu = None;
+                        if c.dialog.editing == field {
+                            c.reset_input()
+                        }
+                        match field {
+                            EditField::Tinymist => c.lsp_override_path = None,
+                            EditField::Cache => c.package_cache_path = None,
+                            _ => {
+                                c.agent.edit_field(field, "");
+                            }
+                        }
+                    })
+                },
+            )
+            .tab_index(0),
+        )
     }
 }

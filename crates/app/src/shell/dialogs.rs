@@ -203,7 +203,11 @@ impl Workbench {
                     // Give the focused Select first refusal on Escape.
                     return;
                 }
-                self.dismiss(w, cx)
+                if matches!(self.overlay.modal, Some(Modal::Settings)) {
+                    self.finish_settings(w, cx)
+                } else {
+                    self.dismiss(w, cx)
+                }
             } else if matches!(self.overlay.modal, Some(Modal::About)) {
                 if !self.overlay.about.scroll_key(key) {
                     return;
@@ -546,6 +550,7 @@ impl Workbench {
                 self.detect_harnesses(false, w, cx);
             }
             self.settings.reset_input();
+            self.settings.begin_dialog();
             let fonts: Arc<gpui::TextSystem> = Arc::clone(w.text_system());
             work(
                 w,
@@ -966,7 +971,7 @@ impl Workbench {
             }
         };
         let panel = match modal {
-            Modal::Settings => Some(("settings", 920., 660.)),
+            Modal::Settings => Some(("settings", 968., 688.)),
             Modal::About => Some(("about", 620., 540.)),
             _ => None,
         };
@@ -979,10 +984,14 @@ impl Workbench {
             )
             .child(spacer())
             .child(
-                self.button(K::Close, "", false, cx)
-                    .when(panel.is_some(), |d| d.size(px(24.)).p_0().tab_index(0))
-                    .icon_hint(self.t(K::Close))
-                    .child(chrome::icon("x", 14., ui.text_primary)),
+                (if matches!(modal, Modal::Settings) {
+                    self.action("settings-close", "", false, cx, Self::finish_settings)
+                } else {
+                    self.button(K::Close, "", false, cx)
+                })
+                .when(panel.is_some(), |d| d.size(px(24.)).p_0().tab_index(0))
+                .icon_hint(self.t(K::Close))
+                .child(chrome::icon("x", 14., ui.text_primary)),
             );
         let frame = col()
             .id("workbench-dialog")
@@ -1019,7 +1028,11 @@ impl Workbench {
                         .line_height(px(20.))
                         .flex_shrink_0()
                         .pl(px(16.))
-                        .pr(px(8.))
+                        .pr(px(if matches!(modal, Modal::Settings) {
+                            16.
+                        } else {
+                            8.
+                        }))
                         .border_b_1()
                         .border_color(rgb(ui.border_subtle)),
                 )

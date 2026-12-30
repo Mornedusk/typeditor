@@ -143,8 +143,33 @@ TypeHint=>("在声明旁显示推断类型。","Show inferred declaration types.
     WorkerHint=>("并行渲染可见页面。","Render visible pages in parallel."),
     HudHint=>("显示缓存、线程和渲染指标。","Show cache and rendering metrics."),
     GeneralAppearance=>("外观与行为","Appearance & Behavior"),
-    EditorFonts=>("编辑器与字体","Editor & Fonts"),
-    TypstEngine=>("Typst 编译引擎","Typst Compiler"),
+    EditorFonts=>("编辑器","Editor"),
+    TypstEngine=>("构建、编译与语言服务","Build & Language Services"),
+    Themes=>("外观与主题","Appearance & Theme"),
+    UiLanguage=>("界面与语言","Interface & Language"),
+    GeneralEditing=>("常规与编辑","General & Editing"),
+    Typography=>("字体与排版","Fonts & Typography"),
+    InlineHints=>("内联提示与遮罩","Hints & Concealment"),
+    Tools=>("工具链与 Tinymist LSP","Toolchains & Tinymist LSP"),
+    Output=>("预览与导出","Preview & Export"),
+    AgentGroup=>("AI 智能体","AI Agents"),
+    ConfigureAgent=>("智能体配置","Agent Configuration"),
+    Pair=>("自动补全成对符号（含 $|$）","Auto-pair delimiters (including $|$)"),
+    PairHint=>("输入起始符号时插入配对符号。","Insert a closing delimiter as you type."),
+    Service=>("启用 Tinymist 语言服务","Enable Tinymist language server"),
+    ServiceHint=>("提供补全、诊断与内联提示。","Provide completions, diagnostics and hints."),
+    Bundled=>("内置","Bundled"),
+    Override=>("留空使用内置 Tinymist，或选择绝对路径。","Leave empty for bundled Tinymist or select an absolute path."),
+    Restart=>("重启服务","Restart service"),
+    CheckVersion=>("正在验证…","Verifying…"),
+    NoSources=>("无其他可选来源","No other sources available"),
+    SourceList=>("选择来源","Select source"),
+    Incompatible=>("内置版本不匹配","Unexpected bundled version"),
+    Enabled=>("启用","Enabled"),
+    Scan=>("重新扫描","Rescan"),
+    FileCount=>("字体文件数","Font files"),
+    RestorePage=>("恢复本页默认","Restore page defaults"),
+    Done=>("完成","Done"),
     CustomJson=>("自定义 JSON","Custom JSON"),
     SidebarDefault=>("侧栏默认模式","Default Sidebar Mode"),
     Docked=>("固定停靠","Docked"),
@@ -326,6 +351,10 @@ impl AppSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Check {
     Motion,
+    Pair,
+    Service,
+    Harness,
+    FontPath,
     Ligatures,
     Wrap,
     Minimap,
@@ -354,6 +383,9 @@ pub(super) enum Field {
     Tab,
     Math,
     MinimapWidth,
+    Typst,
+    Tinymist,
+    Typstyle,
     Trigger,
     Delay,
     Fonts,
@@ -364,6 +396,7 @@ pub(super) enum Field {
     Zoom,
     Resources,
     Profiles,
+    Detection,
     Name,
     Command,
     Directory,
@@ -415,6 +448,16 @@ impl Workbench {
         };
         group(
             General,
+            L::Themes,
+            &[(
+                F::Theme,
+                t(K::Appearance),
+                L::ThemeHint,
+                "theme light dark 深色 浅色",
+            )],
+        );
+        group(
+            Interface,
             L::Interface,
             &[
                 (
@@ -422,12 +465,6 @@ impl Workbench {
                     t(K::Language),
                     L::LanguageHint,
                     "language locale json 中文 English",
-                ),
-                (
-                    F::Theme,
-                    t(K::Appearance),
-                    L::ThemeHint,
-                    "theme light dark 深色 浅色",
                 ),
                 (
                     F::Sidebar,
@@ -448,7 +485,7 @@ impl Workbench {
             )],
         );
         group(
-            Editor,
+            Typography,
             L::FontGroup,
             &[
                 (
@@ -492,6 +529,12 @@ impl Workbench {
                     "word wrap",
                 ),
                 (
+                    F::Check(Check::Pair),
+                    l(L::Pair),
+                    L::PairHint,
+                    "auto pair brackets $|$",
+                ),
+                (
                     F::Check(Check::Minimap),
                     l(L::Minimap),
                     L::MinimapHint,
@@ -503,6 +546,13 @@ impl Workbench {
                     L::MinimapWidthHint,
                     "minimap width",
                 ),
+                (F::Tab, l(L::TabWidth), L::TabHint, "tab indent 缩进"),
+            ],
+        );
+        group(
+            Hints,
+            L::InlineHints,
+            &[
                 (
                     F::Check(Check::Inlay),
                     t(K::InlayHints),
@@ -521,7 +571,6 @@ impl Workbench {
                     L::TypeHint,
                     "type hints",
                 ),
-                (F::Tab, l(L::TabWidth), L::TabHint, "tab indent 缩进"),
             ],
         );
         group(
@@ -543,7 +592,7 @@ impl Workbench {
             ],
         );
         group(
-            Editor,
+            Hints,
             L::InlineRendering,
             &[
                 (F::Math, l(L::MathRendering), L::MathHint, "math 数学"),
@@ -569,6 +618,31 @@ impl Workbench {
         );
         group(
             Compiler,
+            L::Tools,
+            &[
+                (F::Typst, "Typst".into(), L::CreditTypst, "typst engine"),
+                (
+                    F::Typstyle,
+                    "typstyle".into(),
+                    L::CreditTypstyle,
+                    "formatter",
+                ),
+                (
+                    F::Check(Check::Service),
+                    l(L::Service),
+                    L::ServiceHint,
+                    "lsp",
+                ),
+                (
+                    F::Tinymist,
+                    "Tinymist LSP".into(),
+                    L::Override,
+                    &format!("tinymist override path restart {}", l(L::Restart)),
+                ),
+            ],
+        );
+        group(
+            Compiler,
             L::CompilerGroup,
             &[
                 (
@@ -586,7 +660,7 @@ impl Workbench {
             ],
         );
         group(
-            Compiler,
+            Sources,
             L::SourcesGroup,
             &[
                 (F::Fonts, l(L::FontPaths), L::FontsHint, "font paths"),
@@ -600,7 +674,7 @@ impl Workbench {
             ],
         );
         group(
-            Compiler,
+            Preview,
             L::ExportGroup,
             &[
                 (F::Pdf, l(L::DefaultPdf), L::PdfHint, "pdf"),
@@ -644,15 +718,18 @@ impl Workbench {
                 (F::Check(Check::Hud), l(L::DetailedHud), L::HudHint, "hud"),
             ],
         );
-        if c.current_profile()
-            .and_then(harnesses::capabilities)
-            .is_some()
-        {
+        if c.agent.detail().and_then(harnesses::capabilities).is_some() {
             group(
                 Agent,
                 L::ConnectionGroup,
                 &[
                     (F::Name, l(L::HarnessName), L::NameHint, "display name"),
+                    (
+                        F::Protocol,
+                        l(L::HarnessProtocol),
+                        L::ProtocolHint,
+                        "protocol acp json rpc",
+                    ),
                     (
                         F::Command,
                         t(K::HarnessExecutablePath),
@@ -667,14 +744,20 @@ impl Workbench {
                     ),
                     (F::Args, l(L::HarnessArgs), L::ArgsHint, "args arguments"),
                     (
-                        F::Protocol,
-                        l(L::HarnessProtocol),
-                        L::ProtocolHint,
-                        "protocol acp json rpc",
+                        F::Check(Check::Harness),
+                        l(L::Enabled),
+                        L::AgentBackend,
+                        "enable",
+                    ),
+                    (
+                        F::Detection,
+                        t(K::HarnessAutoDetect),
+                        L::HarnessReset,
+                        "detected version reset",
                     ),
                 ],
             );
-            if self.live.connected() {
+            if self.live.connected() && c.agent.detail_id() == c.agent.active {
                 for (i, o) in self
                     .live
                     .snapshot

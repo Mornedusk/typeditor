@@ -1,0 +1,1260 @@
+//! Workspace search owns its inputs and a virtual projection of the reviewed
+//! matches. Only the shell knows about projects, editors and background jobs.
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Sizable,
+    input::{self, Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+};
+use typeditor_core::search::{
+    FileSearchResult, ReplaceSpec, SearchEvent, SearchMatch, SearchQuery,
+};
+use typeditor_theme::{
+    contracts::{
+        BUTTON_RADIUS, I18nBundle, Locale, PANE_PADDING_X, ROW_RADIUS, TextKey as K, ThemeMode,
+        ThemeProvider, Translator,
+    },
+    tokens::{METRICS, PANE_TITLE_X, Theme},
+};
+
+type Cx<'a> = Context<'a, SearchPanel>;
+type File = Arc<FileSearchResult>;
+
+#[derive(Clone)]
+pub struct Replacement {
+    pub files: Vec<File>,
+    pub query: SearchQuery,
+    pub spec: ReplaceSpec,
+}
+
+pub enum Request {
+    Run { immediate: bool },
+    Open(PathBuf, SearchMatch),
+    Replace(Replacement),
+    FocusEditor,
+}
+
+// Missing search-specific catalog entries fall back like the built-in bundle.
+pub fn label(tr: &I18nBundle, zh: &str, en: &str) -> String {
+    if matches!(tr.locale(), Locale::EnUs) {
+        en
+    } else {
+        zh
+    }
+    .into()
+}
+
+fn strip() -> Div {
+    div().flex().items_center().min_w_0().flex_shrink_0()
+}
+
+/// Both search surfaces use the same input geometry and pressed states.
+pub fn field(input: &Entity<InputState>, mode: ThemeMode, focused: bool) -> Div {
+    let theme = Theme::new(mode);
+    let stroke = if focused {
+        theme.ui().accent_brand
+    } else {
+        mode.surfaces().control_border
+    };
+    strip()
+        .flex_1()
+        .h(px(28.))
+        .rounded(px(BUTTON_RADIUS))
+        .bg(rgb(theme.ui().bg_editor))
+        .when(focused, |d| d.border_2().px(px(1.)))
+        .when(!focused, |d| d.border_1().px(px(2.)))
+        .border_color(rgb(stroke))
+        .child(
+            div().min_w_0().flex_1().overflow_hidden().child(
+                Input::new(input)
+                    .small()
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .px(px(3.))
+                    .py_0(),
+            ),
+        )
+}
+
+fn glyph(name: &'static str) -> AnyElement {
+    // Match the shell's 16-unit stroke grid for search-specific commands.
+    let path = match name {
+        "Aa" | "ab" | ".*" | "AB" => {
+            return div()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(name == "ab", |d| d.underline())
+                .child(name)
+                .into_any_element();
+        }
+        "replace" => "M2 2h6v4H2zM8 10h6v4H8zM2 8v4h3m-2-2 2 2-2 2",
+        "replace-all" => "M1 2h5v4H1zM9 2h5v4H9zM8 10h6v4H8zM2 8v4h3m-2-2 2 2-2 2",
+        "selection" => "M2 3h8M2 8h12M2 13h8M1 6v4M15 6v4",
+        "tree" => "M2 2h5v4H2zM9 10h5v4H9zM4 6v6h5",
+        "list" => "M2 3h1m3 0h8M2 8h1m3 0h8M2 13h1m3 0h8",
+        "up" => "M8 14V2M3 7l5-5 5 5",
+        "down" => "M8 2v12M3 9l5 5 5-5",
+        "ignore" => "M2 3h12L9 8v5l-2 1V8zM2 14 14 2",
+        _ => {
+            return svg()
+                .path(format!("icons/{name}.svg"))
+                .size(px(14.))
+                .into_any_element();
+        }
+    };
+    svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="{path}" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4"/></svg>"#).as_bytes())
+        .size(px(14.)).into_any_element()
+}
+
+pub fn button(
+    id: &'static str,
+    icon: &'static str,
+    hint: String,
+    active: bool,
+    mode: ThemeMode,
+) -> Stateful<Div> {
+    let theme = Theme::new(mode);
+    let colors = mode.surfaces();
+    strip()
+        .id(id)
+        .role(Role::Button)
+        .tab_index(0)
+        .aria_label(hint.clone())
+        .debug_selector(move || id.into())
+        .size(px(22.))
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+        .rounded(px(BUTTON_RADIUS))
+        .focus_visible(move |d| d.border_2().border_color(rgb(theme.ui().accent_fg)))
+        .text_color(rgb(theme.ui().text_primary))
+        .when(active, |d| {
+            d.bg(rgb(colors.toolbar_selected))
+                .border_1()
+                .border_color(rgb(colors.control_border))
+        })
+        .hover(move |d| {
+            d.bg(if active {
+                rgb(colors.toolbar_selected_hover)
+            } else {
+                rgba(colors.toolbar_hover_rgba)
+            })
+        })
+        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+        .child(glyph(icon))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Item {
+    Folder(String, usize),
+    File(usize),
+    Hit(usize, usize),
+}
+
+#[derive(Debug)]
+struct Row {
+    depth: usize,
+    item: Item,
+}
+
+#[derive(Default)]
+struct Folder<'a> {
+    children: BTreeMap<&'a str, Folder<'a>>,
+    files: Vec<usize>,
+}
+
+impl Folder<'_> {
+    fn flatten(
+        &self,
+        prefix: &str,
+        depth: usize,
+        files: &[File],
+        closed: &HashSet<String>,
+        rows: &mut Vec<Row>,
+    ) {
+        for (name, child) in &self.children {
+            let mut path = format!("{prefix}{name}/");
+            let mut child = child;
+            while child.files.is_empty() && child.children.len() == 1 {
+                let Some((name, next)) = child.children.first_key_value() else {
+                    break;
+                };
+                path.push_str(name);
+                path.push('/');
+                child = next;
+            }
+            rows.push(Row {
+                depth,
+                item: Item::Folder(path.clone(), prefix.len()),
+            });
+            if !closed.contains(&path) {
+                child.flatten(&path, depth + 1, files, closed, rows);
+            }
+        }
+        for &i in &self.files {
+            rows.push(Row {
+                depth,
+                item: Item::File(i),
+            });
+            if !closed.contains(&files[i].rel_path) {
+                rows.extend((0..files[i].matches.len()).map(|j| Row {
+                    depth: depth + 1,
+                    item: Item::Hit(i, j),
+                }));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Results {
+    files: Vec<File>,
+    rows: Vec<Row>,
+    closed: HashSet<String>,
+    selected: Option<usize>,
+    tree: bool,
+    total: usize,
+    truncated: bool,
+}
+
+impl Results {
+    fn path<'a>(&'a self, item: &'a Item) -> &'a str {
+        match item {
+            Item::Folder(path, _) => path,
+            Item::File(i) | Item::Hit(i, _) => &self.files[*i].rel_path,
+        }
+    }
+
+    fn project(&mut self) {
+        let selected = self
+            .selected
+            .and_then(|i| self.rows.get(i))
+            .map(|r| r.item.clone());
+        self.rows.clear();
+        let mut root = Folder::default();
+        for (index, file) in self.files.iter().enumerate() {
+            let mut folder = &mut root;
+            if self.tree
+                && let Some((dir, _)) = file.rel_path.rsplit_once('/')
+            {
+                for part in dir.split('/') {
+                    folder = folder.children.entry(part).or_default();
+                }
+            }
+            folder.files.push(index);
+        }
+        root.flatten("", 0, &self.files, &self.closed, &mut self.rows);
+        self.selected = selected
+            .and_then(|id| self.rows.iter().position(|r| r.item == id))
+            .or_else(|| {
+                self.selected
+                    .and_then(|i| self.rows.len().checked_sub(1).map(|last| i.min(last)))
+            });
+    }
+
+    fn append(&mut self, files: impl Iterator<Item = FileSearchResult>) {
+        let first = self.files.len();
+        self.files.extend(files.map(Arc::new));
+        if self.files.len() == first {
+            return;
+        }
+        self.total += self.files[first..]
+            .iter()
+            .map(|f| f.matches.len())
+            .sum::<usize>();
+        // Preserve the keyboard cursor as parallel workers finish out of order.
+        let cursor = self
+            .selected
+            .and_then(|i| self.rows.get(i))
+            .and_then(|r| match r.item {
+                Item::File(i) | Item::Hit(i, _) => Some(self.files[i].clone()),
+                _ => None,
+            });
+        self.files
+            .sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        if let (Some(file), Some(index)) = (cursor, self.selected)
+            && let Ok(new) = self
+                .files
+                .binary_search_by(|f| f.rel_path.cmp(&file.rel_path))
+            && let Item::File(i) | Item::Hit(i, _) = &mut self.rows[index].item
+        {
+            *i = new;
+        }
+        self.project();
+    }
+
+    fn toggle(&mut self, index: usize) {
+        let key = match &self.rows[index].item {
+            Item::Folder(k, _) => k.clone(),
+            Item::File(i) => self.files[*i].rel_path.clone(),
+            Item::Hit(..) => return,
+        };
+        if !self.closed.remove(&key) {
+            self.closed.insert(key);
+        }
+        self.project();
+    }
+
+    fn toggle_all(&mut self) {
+        if self.closed.is_empty() {
+            self.closed
+                .extend(self.files.iter().map(|f| f.rel_path.clone()));
+            self.closed
+                .extend(self.rows.iter().filter_map(|r| match &r.item {
+                    Item::Folder(k, _) => Some(k.clone()),
+                    _ => None,
+                }));
+        } else {
+            self.closed.clear();
+        }
+        self.project();
+    }
+
+    // The remaining file batches are the replacement allowlist. Collapsing
+    // changes only rows. Dismissing removes the exact original byte range.
+    fn dismiss(&mut self, index: usize) {
+        let Some(row) = self.rows.get(index) else {
+            return;
+        };
+        let i = match row.item {
+            Item::Folder(..) => return,
+            Item::File(i) => i,
+            Item::Hit(i, j) => {
+                Arc::make_mut(&mut self.files[i]).matches.remove(j);
+                self.total -= 1;
+                if !self.files[i].matches.is_empty() {
+                    self.project();
+                    return;
+                }
+                i
+            }
+        };
+        self.total -= self.files.remove(i).matches.len();
+        self.rows.clear();
+        self.project();
+    }
+
+    fn targets(&self, index: Option<usize>) -> Vec<File> {
+        match index.map(|i| self.rows.get(i).map(|row| &row.item)) {
+            None => self.files.clone(),
+            Some(Some(Item::File(i))) => vec![self.files[*i].clone()],
+            Some(Some(Item::Hit(i, j))) => {
+                let file = &self.files[*i];
+                vec![Arc::new(FileSearchResult {
+                    path: file.path.clone(),
+                    rel_path: file.rel_path.clone(),
+                    matches: vec![file.matches[*j].clone()],
+                })]
+            }
+            _ => vec![],
+        }
+    }
+}
+
+pub struct SearchPanel {
+    mode: ThemeMode,
+    tr: I18nBundle,
+    inputs: [Entity<InputState>; 4],
+    _subscriptions: Vec<Subscription>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    query: SearchQuery,
+    results: Results,
+    expanded: bool,
+    details: bool,
+    preserve: bool,
+    running: bool,
+    replacing: bool,
+    confirm: bool,
+    error: Option<String>,
+    summary: Option<String>,
+}
+
+impl EventEmitter<Request> for SearchPanel {}
+
+impl SearchPanel {
+    pub(super) fn new(
+        input: Entity<InputState>,
+        mode: ThemeMode,
+        tr: I18nBundle,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Self {
+        let make = |key: K, w: &mut Window, cx: &mut Cx| {
+            cx.new(|cx| InputState::new(w, cx).placeholder(tr.text(key).to_owned()))
+        };
+        let inputs = [
+            input,
+            make(K::ReplaceInFiles, w, cx),
+            make(K::FilesToInclude, w, cx),
+            make(K::FilesToExclude, w, cx),
+        ];
+        let subscriptions = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                cx.subscribe_in(input, w, move |s, field, e: &InputEvent, _, cx| {
+                    match e {
+                        InputEvent::Change => {
+                            s.confirm = false;
+                            if i != 1 {
+                                let value = field.read(cx).value().to_string();
+                                let slot = match i {
+                                    0 => &mut s.query.pattern,
+                                    2 => &mut s.query.files_to_include,
+                                    _ => &mut s.query.files_to_exclude,
+                                };
+                                if *slot != value {
+                                    *slot = value;
+                                    s.request(false, cx);
+                                }
+                            }
+                        }
+                        InputEvent::PressEnter { .. } if !field.read(cx).is_composing() => {
+                            s.request(true, cx)
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                })
+            })
+            .collect();
+        Self {
+            mode,
+            tr,
+            inputs,
+            _subscriptions: subscriptions,
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            query: SearchQuery::default(),
+            results: Results::default(),
+            expanded: false,
+            details: false,
+            preserve: false,
+            running: false,
+            replacing: false,
+            confirm: false,
+            error: None,
+            summary: None,
+        }
+    }
+
+    pub(super) fn set_style(
+        &mut self,
+        mode: ThemeMode,
+        tr: I18nBundle,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        self.mode = mode;
+        self.tr = tr;
+        for (field, k) in
+            self.inputs[1..]
+                .iter()
+                .zip([K::ReplaceInFiles, K::FilesToInclude, K::FilesToExclude])
+        {
+            field.update(cx, |s, cx| s.set_placeholder(self.text(k), w, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn focus_query(&mut self, expanded: Option<bool>, w: &mut Window, cx: &mut Cx) {
+        if let Some(expanded) = expanded {
+            self.expanded = expanded;
+            self.confirm = false;
+        }
+        self.inputs[0].update(cx, |s, cx| {
+            s.focus(w, cx);
+            s.select_all(w, cx);
+        });
+        cx.notify();
+    }
+
+    fn text(&self, k: K) -> String {
+        self.tr.text(k).to_owned()
+    }
+    fn local(&self, zh: &str, en: &str) -> String {
+        label(&self.tr, zh, en)
+    }
+
+    pub fn query(&self) -> &SearchQuery {
+        &self.query
+    }
+
+    fn request(&mut self, immediate: bool, cx: &mut Cx) {
+        self.summary = None;
+        self.confirm = false;
+        cx.emit(Request::Run { immediate });
+    }
+
+    pub fn begin(&mut self, cx: &mut Cx) {
+        self.confirm = false;
+        self.error = None;
+        self.running = !self.query.pattern.is_empty();
+        let old = std::mem::take(&mut self.results.files);
+        cx.background_spawn(async move { drop(old) }).detach();
+        self.results.rows.clear();
+        self.results.selected = None;
+        self.results.total = 0;
+        self.results.truncated = false;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    pub fn receive(&mut self, events: Vec<SearchEvent>, cx: &mut Cx) {
+        let mut files = vec![];
+        for event in events {
+            match event {
+                SearchEvent::File(file) => files.push(file),
+                SearchEvent::Error(error) => self.error = Some(error),
+                SearchEvent::Completed { truncated, .. } => {
+                    self.running = false;
+                    self.results.truncated = truncated;
+                }
+                SearchEvent::InvalidPattern(error) => {
+                    self.running = false;
+                    self.error = Some(error);
+                }
+                SearchEvent::Cancelled => self.running = false,
+            }
+        }
+        self.results.append(files.into_iter());
+        cx.notify();
+    }
+
+    pub fn finish_replace(&mut self, result: Result<(usize, usize), String>, cx: &mut Cx) {
+        self.replacing = false;
+        self.summary = Some(match result {
+            Ok((n, m)) => self.local(
+                &format!("已替换 {m} 个文件中的 {n} 处匹配"),
+                &format!("Replaced {n} matches in {m} files"),
+            ),
+            Err(error) => error,
+        });
+        cx.notify();
+    }
+
+    fn replace(&mut self, index: Option<usize>, cx: &mut Cx) {
+        if self.replacing || self.running || self.results.total == 0 {
+            return;
+        }
+        if index.is_none() && !self.confirm {
+            self.confirm = true;
+            cx.notify();
+            return;
+        }
+        let files = self.results.targets(index);
+        if files.is_empty() {
+            return;
+        }
+        self.confirm = false;
+        self.replacing = true;
+        self.summary = None;
+        cx.emit(Request::Replace(Replacement {
+            files,
+            query: self.query.clone(),
+            spec: ReplaceSpec {
+                replacement: self.inputs[1].read(cx).value().to_string(),
+                preserve_case: self.preserve,
+            },
+        }));
+        cx.notify();
+    }
+
+    fn choose(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
+        let Some(row) = self.results.rows.get(index) else {
+            return;
+        };
+        self.results.selected = Some(index);
+        w.focus(&self.focus, cx);
+        if let Item::Hit(i, j) = row.item {
+            let f = &self.results.files[i];
+            cx.emit(Request::Open(f.path.clone(), f.matches[j].clone()));
+        } else {
+            self.results.toggle(index);
+        }
+        cx.notify();
+    }
+
+    fn escape(&mut self, cx: &mut Cx) {
+        if self.confirm {
+            self.confirm = false;
+            cx.notify();
+        } else {
+            cx.emit(Request::FocusEditor);
+        }
+    }
+
+    fn move_to(&mut self, i: usize, w: &mut Window, cx: &mut Cx) {
+        if self.results.rows.is_empty() {
+            return;
+        }
+        let i = i.min(self.results.rows.len() - 1);
+        self.results.selected = Some(i);
+        self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        w.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {
+        if !self.focus.is_focused(w) {
+            return;
+        }
+        let i = self.results.selected.unwrap_or(0);
+        let key = e.keystroke.key.as_str();
+        if key == "escape" {
+            self.escape(cx);
+            return;
+        }
+        let Some(row) = self.results.rows.get(i) else {
+            return;
+        };
+        let depth = row.depth;
+        match key {
+            "up" if i == 0 => self.focus_query(None, w, cx),
+            "up" => self.move_to(i - 1, w, cx),
+            "down" => self.move_to(i + 1, w, cx),
+            "home" => self.move_to(0, w, cx),
+            "end" => self.move_to(self.results.rows.len() - 1, w, cx),
+            "enter" => self.choose(i, w, cx),
+            "delete" | "backspace" => {
+                self.confirm = false;
+                self.results.dismiss(i);
+            }
+            "left" | "right" => {
+                let closed = self.results.closed.contains(self.results.path(&row.item));
+                if !matches!(row.item, Item::Hit(..)) && (key == "right") == closed {
+                    self.results.toggle(i);
+                } else if key == "left"
+                    && let Some(parent) =
+                        self.results.rows[..i].iter().rposition(|r| r.depth < depth)
+                {
+                    self.move_to(parent, w, cx);
+                } else if key == "right"
+                    && self
+                        .results
+                        .rows
+                        .get(i + 1)
+                        .is_some_and(|r| r.depth > depth)
+                {
+                    self.move_to(i + 1, w, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn tool(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        hint: String,
+        active: bool,
+    ) -> Stateful<Div> {
+        button(id, icon, hint, active, self.mode)
+    }
+    fn header(&self, cx: &Cx) -> Div {
+        let ui = *Theme::new(self.mode).ui();
+        let tree = self.results.tree;
+        let expand = !self.results.closed.is_empty();
+        strip()
+            .h(px(METRICS.toolbar_height))
+            .pl(px(PANE_TITLE_X))
+            .pr(px(PANE_PADDING_X))
+            .gap(px(2.))
+            .debug_selector(|| "sidebar-header".into())
+            .border_b_1()
+            .border_color(rgb(ui.border_subtle))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .debug_selector(|| "sidebar-title".into())
+                    .child(self.text(K::SidebarSearch)),
+            )
+            .child(
+                self.tool("search-refresh", "retry", self.text(K::Refresh), false)
+                    .size(px(24.))
+                    .on_click(cx.listener(|s, _, _, cx| s.request(true, cx))),
+            )
+            .child(
+                self.tool(
+                    "search-clear",
+                    "clear-log",
+                    self.text(K::ClearSearch),
+                    false,
+                )
+                .size(px(24.))
+                .on_click(cx.listener(|s, _, w, cx| {
+                    s.query.pattern.clear();
+                    s.inputs[0].update(cx, |i, cx| i.set_value("", w, cx));
+                    s.request(true, cx);
+                    s.focus_query(None, w, cx);
+                })),
+            )
+            .child(
+                self.tool(
+                    "search-layout",
+                    if tree { "list" } else { "tree" },
+                    if tree {
+                        self.local("列表视图", "List View")
+                    } else {
+                        self.local("树状视图", "Tree View")
+                    },
+                    false,
+                )
+                .size(px(24.))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.results.tree = !s.results.tree;
+                    s.results.project();
+                    cx.notify();
+                })),
+            )
+            .child(
+                self.tool(
+                    "search-fold",
+                    if expand {
+                        "expand-selected"
+                    } else {
+                        "collapse-all"
+                    },
+                    self.text(if expand { K::ExpandAll } else { K::CollapseAll }),
+                    false,
+                )
+                .size(px(24.))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.results.toggle_all();
+                    cx.notify();
+                })),
+            )
+    }
+
+    fn controls(&self, w: &Window, cx: &Cx) -> Div {
+        let field_at = |i: usize| {
+            field(
+                &self.inputs[i],
+                self.mode,
+                self.inputs[i].focus_handle(cx).is_focused(w),
+            )
+            .debug_selector(move || {
+                [
+                    "search-query",
+                    "search-replacement",
+                    "search-include",
+                    "search-exclude",
+                ][i]
+                    .into()
+            })
+        };
+        let mut query = field_at(0);
+        for (id, mark, k, on) in [
+            ("search-case", "Aa", K::MatchCase, self.query.case_sensitive),
+            ("search-word", "ab", K::WholeWord, self.query.whole_word),
+            ("search-regex", ".*", K::UseRegex, self.query.use_regex),
+        ] {
+            query = query.child(self.tool(id, mark, self.text(k), on).on_click(cx.listener(
+                move |s, _, _, cx| {
+                    let flag = match k {
+                        K::MatchCase => &mut s.query.case_sensitive,
+                        K::WholeWord => &mut s.query.whole_word,
+                        _ => &mut s.query.use_regex,
+                    };
+                    *flag = !*flag;
+                    s.request(true, cx);
+                },
+            )));
+        }
+        let ui = *Theme::new(self.mode).ui();
+        let mut controls = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .mx(px(PANE_PADDING_X))
+            .child(
+                strip()
+                    .child(
+                        self.tool(
+                            "search-expand",
+                            if self.expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            self.text(K::ReplaceInFiles),
+                            false,
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.expanded = !s.expanded;
+                            s.confirm = false;
+                            if !s.expanded && s.inputs[1].focus_handle(cx).is_focused(w) {
+                                s.focus_query(None, w, cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(query),
+            );
+        if self.expanded {
+            controls = controls.child(
+                strip()
+                    .pl(px(22.))
+                    .gap(px(2.))
+                    .child(
+                        field_at(1).child(
+                            self.tool(
+                                "search-preserve",
+                                "AB",
+                                self.text(K::PreserveCase),
+                                self.preserve,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.preserve = !s.preserve;
+                                s.confirm = false;
+                                cx.notify();
+                            })),
+                        ),
+                    )
+                    .child(
+                        self.tool(
+                            "search-replace-all",
+                            "replace-all",
+                            self.text(K::ReplaceAll),
+                            false,
+                        )
+                        .when(
+                            self.running || self.replacing || self.results.total == 0,
+                            |d| d.opacity(0.5),
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| s.replace(None, cx))),
+                    ),
+            );
+        }
+        let details = self
+            .tool(
+                "search-details",
+                "more-horizontal",
+                self.local("搜索详细信息", "Search Details"),
+                self.details,
+            )
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.details = !s.details;
+                if !s.details
+                    && s.inputs[2..]
+                        .iter()
+                        .any(|i| i.focus_handle(cx).is_focused(w))
+                {
+                    s.focus_query(None, w, cx);
+                }
+                cx.notify();
+            }));
+        let n = self.results.total;
+        let m = self.results.files.len();
+        let summary = if self.running || self.replacing {
+            format!("{n} …")
+        } else if n > 0 {
+            self.local(
+                &format!("{n} 个结果，分布在 {m} 个文件中"),
+                &format!("{n} results in {m} files"),
+            )
+        } else if self.query.pattern.is_empty() || self.error.is_some() {
+            String::new()
+        } else {
+            self.text(K::NoSearchResults)
+        };
+        controls = controls.child(
+            strip()
+                .gap(px(4.))
+                .text_size(px(12.))
+                .text_color(rgb(ui.text_secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| "search-count".into())
+                        .child(summary),
+                )
+                .when(self.results.truncated, |d| {
+                    d.child(
+                        div()
+                            .rounded(px(ROW_RADIUS))
+                            .px(px(4.))
+                            .bg(rgb(ui.bg_elevated))
+                            .child(self.local("已截断", "Limited")),
+                    )
+                })
+                .child(details),
+        );
+        if self.details {
+            let caption = |k| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(ui.text_secondary))
+                    .child(self.text(k))
+            };
+            controls = controls
+                .child(caption(K::FilesToInclude))
+                .child(strip().child(field_at(2)))
+                .child(caption(K::FilesToExclude))
+                .child(
+                    strip().child(
+                        field_at(3)
+                            .child(
+                                self.tool(
+                                    "search-ignore",
+                                    "ignore",
+                                    self.local(
+                                        "使用排除设置和忽略文件 (.gitignore)",
+                                        "Use Exclude Settings and Ignore Files (.gitignore)",
+                                    ),
+                                    self.query.use_ignore_files,
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        s.query.use_ignore_files = !s.query.use_ignore_files;
+                                        s.request(true, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.tool(
+                                    "search-open",
+                                    "files",
+                                    self.text(K::OnlyOpenEditors),
+                                    self.query.only_open_files,
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        s.query.only_open_files = !s.query.only_open_files;
+                                        s.request(true, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+                );
+        }
+        if self.confirm {
+            controls = controls.child(
+                strip()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .child(div().min_w_0().flex_1().child(self.local(
+                        &format!("替换 {m} 个文件中的 {n} 处匹配？"),
+                        &format!("Replace {n} matches in {m} files?"),
+                    )))
+                    .child(
+                        self.tool("search-confirm", "check", self.text(K::Confirm), true)
+                            .on_click(cx.listener(|s, _, _, cx| s.replace(None, cx))),
+                    )
+                    .child(
+                        self.tool("search-cancel", "close", self.text(K::Cancel), false)
+                            .on_click(cx.listener(|s, _, _, cx| s.escape(cx))),
+                    ),
+            );
+        }
+        for (message, color) in [
+            (&self.summary, ui.text_secondary),
+            (&self.error, ui.diagnostic_error),
+        ] {
+            if let Some(message) = message {
+                let hint = message.clone();
+                controls = controls.child(
+                    div()
+                        .id(("search-message", color as usize))
+                        .text_size(px(12.))
+                        .truncate()
+                        .text_color(rgb(color))
+                        .child(message.lines().last().unwrap_or_default().to_owned())
+                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+                );
+            }
+        }
+        controls
+    }
+
+    fn visible(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Cx) -> Vec<AnyElement> {
+        let ui = *Theme::new(self.mode).ui();
+        let palette = self.mode.surfaces();
+        range
+            .filter_map(|index| {
+                let row = self.results.rows.get(index)?;
+                let selected = self.results.selected == Some(index);
+                let hit = matches!(row.item, Item::Hit(..));
+                let path = self.results.path(&row.item);
+                let mut line = strip()
+                    .id(("workspace-result", index))
+                    .group("workspace-result")
+                    .debug_selector(move || format!("workspace-result-{index}"))
+                    .w_full()
+                    .h(px(26.))
+                    .gap(px(4.))
+                    .rounded(px(ROW_RADIUS))
+                    .cursor_pointer()
+                    .pl(px(4. + 14. * row.depth.min(5) as f32))
+                    .pr(px(4.))
+                    .when(selected, |d| d.bg(rgb(palette.active_bg(ui.bg_sidebar))))
+                    .when(!selected, |d| d.hover(move |d| d.bg(rgb(ui.bg_elevated))))
+                    .on_click(cx.listener(move |s, _, w, cx| s.choose(index, w, cx)));
+                if !hit {
+                    let closed = self.results.closed.contains(path);
+                    line = line.aria_expanded(!closed).child(glyph(if closed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    }));
+                }
+                let muted = || div().text_color(rgb(ui.text_secondary)).text_size(px(11.5));
+                let hint = match &row.item {
+                    Item::Folder(dir, start) => {
+                        line = line.child(glyph("folder")).child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(dir[*start..].trim_end_matches('/').to_owned()),
+                        );
+                        path.to_owned()
+                    }
+                    Item::File(i) => {
+                        let file = &self.results.files[*i];
+                        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+                        line = line
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_ellipsis_middle()
+                                    .child(name.to_owned()),
+                            )
+                            .when(!self.results.tree && !folder.is_empty(), |d| {
+                                d.child(muted().min_w_0().truncate().child(folder.to_owned()))
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                muted()
+                                    .flex_shrink_0()
+                                    .px(px(4.))
+                                    .rounded(px(ROW_RADIUS))
+                                    .bg(rgb(ui.bg_editor))
+                                    .child(file.matches.len().to_string()),
+                            );
+                        path.to_owned()
+                    }
+                    Item::Hit(i, j) => {
+                        let m = &self.results.files[*i].matches[*j];
+                        let r = m.match_in_preview.clone();
+                        let start = m.line_text[..r.start]
+                            .char_indices()
+                            .rev()
+                            .nth(4)
+                            .map_or(0, |(i, _)| i);
+                        let start = start
+                            + (m.line_text[start..r.start].len()
+                                - m.line_text[start..r.start].trim_start().len());
+                        let highlight = HighlightStyle {
+                            background_color: Some(rgb(palette.selection_bg).into()),
+                            color: Some(rgb(palette.selection_fg).into()),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        };
+                        let text = StyledText::new(m.line_text[start..].to_owned())
+                            .with_highlights([(r.start - start..r.end - start, highlight)]);
+                        line = line
+                            .child(muted().flex_shrink_0().child(m.line_number.to_string()))
+                            .child(div().min_w_0().flex_1().truncate().child(text));
+                        m.line_text.clone()
+                    }
+                };
+                if !matches!(row.item, Item::Folder(..)) {
+                    let actions = strip()
+                        .when(!selected, |d| {
+                            d.invisible()
+                                .group_hover("workspace-result", |d| d.visible())
+                        })
+                        .when(self.expanded && !self.running && !self.replacing, |d| {
+                            d.child(
+                                self.tool(
+                                    "search-replace-row",
+                                    if hit { "replace" } else { "replace-all" },
+                                    if hit {
+                                        self.local("替换匹配项", "Replace Match")
+                                    } else {
+                                        self.local("在文件中替换", "Replace in File")
+                                    },
+                                    false,
+                                )
+                                .debug_selector(move || format!("search-replace-{index}"))
+                                .on_click(cx.listener(
+                                    move |s, _, _, cx| {
+                                        cx.stop_propagation();
+                                        s.replace(Some(index), cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            self.tool(
+                                "search-dismiss",
+                                "close",
+                                if hit {
+                                    self.local("忽略匹配项", "Dismiss Match")
+                                } else {
+                                    self.local("忽略文件", "Dismiss File")
+                                },
+                                false,
+                            )
+                            .debug_selector(move || format!("search-dismiss-{index}"))
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    cx.stop_propagation();
+                                    s.confirm = false;
+                                    s.results.dismiss(index);
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    line = line.child(actions);
+                }
+                Some(
+                    line.tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl Render for SearchPanel {
+    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let ui = *Theme::new(self.mode).ui();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(px(6.))
+            .pb(px(PANE_PADDING_X))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .text_color(rgb(ui.text_primary))
+            .track_focus(&self.focus)
+            .tab_group()
+            .on_key_down(cx.listener(Self::key))
+            .capture_action(cx.listener(|s, _: &input::MoveDown, w, cx| {
+                if s.inputs.iter().any(|i| i.read(cx).is_composing()) {
+                    cx.propagate();
+                    return;
+                }
+                s.move_to(s.results.selected.unwrap_or_default(), w, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|s, _: &input::Escape, _, cx| {
+                if s.inputs.iter().any(|i| i.read(cx).is_composing()) {
+                    cx.propagate();
+                    return;
+                }
+                s.escape(cx);
+                cx.stop_propagation();
+            }))
+            .child(self.header(cx))
+            .child(self.controls(w, cx))
+            .when(!self.results.rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .ml(px(4.))
+                        .mr(px(PANE_PADDING_X))
+                        .child(
+                            uniform_list(
+                                "search-results",
+                                self.results.rows.len(),
+                                cx.processor(Self::visible),
+                            )
+                            .track_scroll(&self.scroll)
+                            .size_full(),
+                        )
+                        .child(typeditor_theme::vertical_scrollbar!(
+                            "search-scroll",
+                            &self.scroll,
+                            ui.text_muted
+                        )),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileSearchResult, Item, Results, SearchQuery};
+    fn file(path: &str) -> FileSearchResult {
+        let query = SearchQuery {
+            pattern: "项".into(),
+            ..Default::default()
+        };
+        FileSearchResult {
+            path: path.into(),
+            rel_path: path.into(),
+            matches: typeditor_core::search::search_in_text("项目 项目", &query).unwrap(),
+        }
+    }
+
+    #[test]
+    fn compact_chains_and_file_state_survive_view_changes_and_streaming() {
+        let mut model = Results {
+            tree: true,
+            ..Default::default()
+        };
+        model.append([file("src/ch/one.typ"), file("src/ch/two.typ")].into_iter());
+        assert_eq!(model.rows[0].item, Item::Folder("src/ch/".into(), 0));
+        assert_eq!(model.rows[2].depth, 2);
+        model.toggle(1);
+        model.tree = false;
+        model.project();
+        assert_eq!(model.rows.len(), 4);
+        model.selected = Some(2);
+        model.append([file("a.typ")].into_iter());
+        let row = &model.rows[model.selected.unwrap()];
+        assert_eq!(model.path(&row.item), "src/ch/two.typ");
+        assert_eq!(row.item, Item::Hit(2, 0));
+        model.tree = true;
+        model.project();
+        assert!(model.closed.contains("src/ch/one.typ"));
+        model.toggle_all();
+        model.toggle_all();
+        assert_eq!(model.rows.len(), 2);
+        model.toggle_all();
+        assert_eq!(model.rows.len(), 10);
+    }
+
+    #[test]
+    fn dismissals_filter_targets_by_exact_offset_even_in_collapsed_files() {
+        let mut model = Results::default();
+        model.append([file("b.typ"), file("a.typ")].into_iter());
+        assert_eq!(model.targets(Some(1))[0].matches[0].byte_range, 0..3);
+        assert_eq!(model.targets(Some(0))[0].matches.len(), 2);
+        model.dismiss(1);
+        model.dismiss(2);
+        assert_eq!(model.total, 1);
+        model.toggle_all();
+        let files = model.targets(None);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, "a.typ");
+        assert_eq!(files[0].matches[0].byte_range, 7..10);
+        model.toggle_all();
+        model.dismiss(1);
+        assert_eq!(model.total, 0);
+        assert!(model.rows.is_empty());
+    }
+}

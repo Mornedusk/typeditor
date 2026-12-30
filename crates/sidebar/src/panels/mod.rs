@@ -8,6 +8,7 @@ mod index;
 mod outline;
 mod packages;
 mod queue;
+pub mod search;
 mod tree;
 pub use tree::{FileScope, TreeData};
 mod view;

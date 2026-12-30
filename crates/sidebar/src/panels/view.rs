@@ -105,6 +105,7 @@ fn inset_padding(scale: f32) -> f32 {
 }
 
 pub struct Sidebar {
+    pub workspace_search: Entity<search::SearchPanel>,
     pub(super) model: SidebarModel,
     ui: UiColorTokens,
     pub(super) scope: FileScope,
@@ -149,6 +150,7 @@ impl Sidebar {
         let subscriptions = inputs
             .iter()
             .enumerate()
+            .filter(|(i, _)| TABS[*i] != SidebarTab::Search)
             .map(|(i, input)| {
                 cx.subscribe_in(
                     input,
@@ -168,6 +170,15 @@ impl Sidebar {
             })
             .collect();
         Self {
+            workspace_search: cx.new(|cx| {
+                search::SearchPanel::new(
+                    inputs[SidebarTab::Search as usize].clone(),
+                    theme.mode(),
+                    i18n.clone(),
+                    window,
+                    cx,
+                )
+            }),
             model: SidebarModel {
                 recycler: Some(cx.background_executor().clone()),
                 ..SidebarModel::default()
@@ -212,6 +223,9 @@ impl Sidebar {
         self.mode = theme.mode();
         self.indicator = theme.syntax().link;
         self.i18n = i18n;
+        self.workspace_search.update(cx, |panel, cx| {
+            panel.set_style(self.mode, self.i18n.clone(), window, cx)
+        });
         for (tab, input) in TABS.into_iter().zip(&self.inputs) {
             let placeholder = self.text(labels(tab).1);
             input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
@@ -219,6 +233,11 @@ impl Sidebar {
         cx.notify();
     }
     pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.active == SidebarTab::Search {
+            self.workspace_search
+                .update(cx, |panel, cx| panel.focus_query(None, window, cx));
+            return;
+        }
         window.focus(
             &self.inputs[self.model.active as usize].focus_handle(cx),
             cx,
@@ -914,6 +933,15 @@ impl Sidebar {
     fn panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let ui = self.ui;
         let tab = self.model.active;
+        if tab == SidebarTab::Search {
+            return div()
+                .size_full()
+                .bg(rgb(ui.bg_sidebar))
+                .rounded(px(ISLAND_RADIUS))
+                .overflow_hidden()
+                .track_focus(&self.focus)
+                .child(self.workspace_search.clone());
+        }
         let content = div()
             .flex()
             .flex_col()
@@ -991,8 +1019,6 @@ impl Sidebar {
             let message = if self.model.has_more() || indexing {
                 self.continue_search(window, cx);
                 Key::Indexing
-            } else if tab == SidebarTab::Search {
-                Key::NoSearchResults
             } else {
                 Key::NoResults
             };

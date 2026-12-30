@@ -7,6 +7,7 @@ mod chrome;
 use chrome::IconHint;
 mod dialogs;
 mod drawer;
+mod find_replace;
 mod menus;
 mod motion;
 mod pane_grid;
@@ -14,6 +15,7 @@ mod perf_hud;
 mod status_bar;
 mod surface;
 mod units;
+mod workspace_search;
 use units::{format_bytes, format_mib};
 mod explorer;
 mod export;
@@ -257,6 +259,8 @@ struct ActivityState {
 }
 
 pub struct Workbench {
+    find: find_replace::FindBar,
+    workspace_search: workspace_search::Controller,
     motion: motion::WorkbenchMotion,
     focus: FocusHandle,
     settings: Settings,
@@ -358,6 +362,8 @@ impl Workbench {
         cx.on_release(|s, cx| s.assistant.chat.math.retire(None, cx))
             .detach();
         let mut shell = Self {
+            find: find_replace::FindBar::new(w, cx),
+            workspace_search: workspace_search::Controller::default(),
             motion: motion::WorkbenchMotion::new(),
             session: WorkspaceSession::new(theme, &tr, &settings, w, cx),
             layout: LayoutState::new(w),
@@ -394,6 +400,7 @@ impl Workbench {
     fn bind_inputs(&self, w: &mut Window, cx: &mut Cx) -> Vec<Subscription> {
         let weak = cx.weak_entity();
         vec![
+            self.bind_workspace_search(w, cx),
             cx.observe_window_activation(w, |s, w, cx| {
                 if !w.is_window_active() {
                     s.finish_resize(w, cx);

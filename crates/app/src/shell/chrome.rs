@@ -289,9 +289,10 @@ impl Workbench {
             .flex_shrink_0()
             .px(px(5.))
             .py(px(6.))
-            .gap(px(10.));
+            .gap(px(6.));
         for (tab, key, glyph) in [
             (Some(SidebarTab::Files), K::SidebarFiles, "files"),
+            (Some(SidebarTab::Search), K::SearchInFiles, "search"),
             (Some(SidebarTab::Outline), K::SidebarOutline, "outline"),
             (Some(SidebarTab::Packages), K::SidebarPackages, "packages"),
             (Some(SidebarTab::Symbols), K::SidebarSymbols, "symbols"),
@@ -456,11 +457,13 @@ impl Workbench {
             panel = panel.child(
                 col()
                     .debug_selector(|| "editor-viewport".into())
+                    .relative()
                     .flex_1()
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(editor),
+                    .child(editor)
+                    .children(self.find_widget(cx)),
             )
         } else {
             panel = panel.child(
@@ -934,6 +937,7 @@ impl Render for Workbench {
         self.sync_chat(w, cx);
         self.solve_grid(w, cx);
         self.refresh_tabs(w, cx);
+        self.sync_search(w, cx);
         let pane_grid::PaneGrid {
             assistant_docked: dock_assistant,
             assistant_slot,

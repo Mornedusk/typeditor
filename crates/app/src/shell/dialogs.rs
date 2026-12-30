@@ -15,6 +15,9 @@ pub(super) const SHORTCUTS: &[(K, &str)] = &[
     (K::OpenFile, "Ctrl+O"),
     (K::CommandPalette, "Ctrl+K"),
     (K::QuickOpen, "Ctrl+P"),
+    (K::Search, "Ctrl+F"),
+    (K::SearchInFiles, "Ctrl+Shift+F"),
+    (K::ReplaceInFiles, "Ctrl+Shift+H"),
     (K::ToggleSidebar, "Ctrl+B"),
     (K::SidebarFiles, "Ctrl+Shift+E"),
     (K::SidebarOutline, "Ctrl+Shift+O"),
@@ -53,6 +56,7 @@ pub(super) enum Modal {
 
 #[derive(Clone)]
 enum Hit {
+    Replace,
     File(PathBuf),
     Source(PathBuf, usize, BuildId),
     Command(K),
@@ -93,6 +97,9 @@ fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, q: &str) {
         K::Settings,
         K::ToggleDrawer,
         K::ToggleSidebar,
+        K::Search,
+        K::SearchInFiles,
+        K::ReplaceInFiles,
     ] {
         if fuzzy(tr.text(k), q) {
             let hint = SHORTCUTS
@@ -101,6 +108,10 @@ fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, q: &str) {
                 .map_or_else(|| tr.text(K::Commands).into(), |(_, s)| keys(s));
             rows.push((tr.text(k).into(), hint, Hit::Command(k)));
         }
+    }
+    let replace = typeditor_sidebar::panels::search::label(tr, "替换", "Replace");
+    if fuzzy(&replace, q) {
+        rows.push((replace, keys("Ctrl+H"), Hit::Replace));
     }
 }
 fn index_hit(
@@ -204,6 +215,11 @@ impl Workbench {
                 return;
             }
         } else {
+            if self.find_key(key, k.modifiers, w, cx) {
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             if key == "escape" && self.motion.selection_pill.effectively_open() {
                 self.motion.dismissed_selection = self.selection_key(cx);
                 w.prevent_default();
@@ -253,6 +269,15 @@ impl Workbench {
                         return;
                     }
                     (false, "k") => K::CommandPalette,
+                    (false, "f") => K::Search,
+                    (false, "h") => {
+                        self.show_find(true, w, cx);
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    (true, "f") => K::SearchInFiles,
+                    (true, "h") => K::ReplaceInFiles,
                     (false, "p") => K::QuickOpen,
                     (false, "b") => K::ToggleSidebar,
                     (false, "j") => K::ToggleDrawer,
@@ -307,6 +332,10 @@ impl Workbench {
 
     pub(super) fn command(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         match key {
+            K::Search => self.show_find(false, w, cx),
+            K::SearchInFiles | K::ReplaceInFiles => {
+                self.show_workspace_search(key == K::ReplaceInFiles, w, cx)
+            }
             K::NewFile => self.new_document(w, cx),
             K::JumpToPreview => self.jump_to_preview(w, cx),
             K::SaveAs => self.save_copy(w, cx),
@@ -684,6 +713,7 @@ impl Workbench {
             Hit::Source(..) => self.notify_error(K::WaitingForLayout, "", cx),
             Hit::Reference(key) => self.intent(AppIntent::InsertText(format!("@{key}")), w, cx),
             Hit::Command(k) => self.command(k, w, cx),
+            Hit::Replace => self.show_find(true, w, cx),
         }
     }
     pub(super) fn confirm(&mut self, w: &mut Window, cx: &mut Cx) {

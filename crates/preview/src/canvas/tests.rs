@@ -399,10 +399,13 @@ pub(super) mod compile_status {
     }
 
     #[test]
-    fn explicit_jumps_mark_the_published_page_while_follow_and_stale_targets_stay_quiet() {
+    fn explicit_beacons_paint_on_current_pending_and_failed_pages_while_follow_stays_quiet() {
         let (mut app, mut visual, canvas) = pending();
         let doc = sized_snapshot(&[(595., 842.); 2]);
         canvas.update(&mut app, |view, cx| {
+            view.command(PreviewCommand::Beacon(mark(1)));
+            assert!(!view.beacon_active());
+            assert!(matches!(view.notice, Some((TextKey::WaitingForLayout, _))));
             view.publish(Some(doc.clone()));
             cx.notify();
         });
@@ -420,28 +423,18 @@ pub(super) mod compile_status {
             ..mark(2)
         };
         canvas.update(&mut app, |view, cx| {
-            view.follow(doc.id, Some(target));
-            assert!(!view.beacon_active());
+            view.nav.reduced = true;
             view.command(PreviewCommand::Jump(page));
             assert!(view.beacon_active());
             cx.notify();
         });
         visual.run_until_parked();
-        canvas.update(&mut app, |view, cx| {
-            assert!(view.beacon_active());
-            view.follow(doc.id, Some(target));
-            assert!(!view.beacon_active());
-            view.command(PreviewCommand::Beacon(target));
-            assert!(view.beacon_active());
-            cx.notify();
-        });
-        visual.run_until_parked();
-        canvas.update(&mut app, |view, _| {
-            assert!(view.beacon_active());
-            let id = BuildId::new(4, 2);
-            view.expect_build(id, true);
-            for failed in [false, true] {
-                if failed {
+        let id = BuildId::new(4, 2);
+        for state in ["current", "pending", "failed"] {
+            canvas.update(&mut app, |view, cx| {
+                if state == "pending" {
+                    view.expect_build(id, true);
+                } else if state == "failed" {
                     assert!(view.publish_build(&BuildPublication {
                         sequence: 2,
                         id,
@@ -452,12 +445,28 @@ pub(super) mod compile_status {
                         compile_ms: 0.,
                     }));
                 }
-                for cmd in [PreviewCommand::Jump(page), PreviewCommand::Beacon(target)] {
-                    view.command(cmd);
+                if state != "current" {
+                    view.command(PreviewCommand::Jump(position(1)));
                     assert!(!view.beacon_active());
                 }
-            }
-        });
+                let before = view.nav.epoch;
+                view.follow(doc.id, Some(mark(1)));
+                assert!(!view.beacon_active());
+                assert_eq!(view.nav.epoch == before, state != "current");
+                assert_eq!(view.nav.target, Some(1));
+                view.command(PreviewCommand::Beacon(target));
+                assert!(view.beacon_active());
+                assert_eq!(view.nav.target, Some(2));
+                cx.notify();
+            });
+            // Only the first paint of a matched raster schedules the static hold.
+            wait_for(&mut visual, &canvas, |view| {
+                view.nav.beacon.is_some_and(|mark| {
+                    view.nav.next_wake(mark.started_at_ms) == Some(mark.started_at_ms + 950)
+                        && view.images.matches(2, doc.id, Some(doc.sequence))
+                })
+            });
+        }
     }
 
     fn wait_for(
@@ -998,17 +1007,20 @@ fn automatic_follow_stays_quiet_and_only_explicit_jump_starts_a_beacon() {
     nav.request(Destination::Beacon(b), &published(id), Some(id), 40);
     assert!(nav.beacon.is_some());
     assert!(nav.begin_beacon(40));
-    nav.tick(415);
-    assert_eq!(nav.beacon_alpha(415), 0.25);
-    nav.tick(790);
+    assert_eq!(nav.beacon_alpha(40), 1.);
+    assert!(nav.tick(515));
+    assert_eq!(nav.beacon_alpha(515), 0.5);
+    assert!(nav.tick(989));
+    assert_eq!(nav.beacon_alpha(990), 0.);
+    nav.tick(990);
     assert!(nav.beacon.is_none());
     nav.show_beacon(
         BeaconTarget {
             page_1based: 2,
-            started_at_ms: 800,
+            started_at_ms: 1000,
             ..b
         },
-        800,
+        1000,
     );
     assert_eq!(nav.current(), Some(2));
 }
@@ -1116,8 +1128,8 @@ fn click_only_keeps_explicit_beacon_and_fade_waits_for_visible_raster() {
     nav.tick(3000);
     assert!(nav.begin_beacon(3000));
     assert!(!nav.begin_beacon(3450));
-    assert_eq!(nav.beacon_alpha(3375), 0.25);
-    nav.tick(3750);
+    assert_eq!(nav.beacon_alpha(3475), 0.5);
+    nav.tick(3950);
     assert!(nav.beacon.is_none());
 }
 
@@ -1178,8 +1190,8 @@ fn static_holds_request_one_deadline_instead_of_continuous_frames() {
     nav.show_beacon(mark(2), 1100);
     assert!(nav.begin_beacon(1120));
     assert!(!nav.tick(1121));
-    assert_eq!(nav.next_wake(1121), Some(1870));
-    assert!(!nav.tick(1870));
+    assert_eq!(nav.next_wake(1121), Some(2070));
+    assert!(!nav.tick(2070));
     assert!(nav.beacon.is_none());
 }
 

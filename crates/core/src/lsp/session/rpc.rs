@@ -9,10 +9,16 @@ impl Transport {
     pub(super) fn notify(&self, method: &str, params: Value) -> Result<()> {
         self.send(json!({"jsonrpc":"2.0","method":method,"params": params}))
     }
-    pub(super) fn open(&self, doc: &Document) -> Result<()> {
+    pub(super) fn open(&self, doc: &Document, state: &State) -> Result<()> {
         self.notify("textDocument/didOpen", json!({"textDocument":{
             "uri":uri(&doc.path)?,"languageId":"typst","version":doc.version,"text":doc.text.to_string()
-        }}))
+        }}))?;
+        state.log(
+            LspLogLevel::Notification,
+            "textDocument/didOpen",
+            &doc.path.to_string_lossy(),
+        );
+        Ok(())
     }
 }
 
@@ -28,6 +34,15 @@ impl Session {
             "workspace/executeCommand",
             json!({"command":"tinymist.pinMain","arguments":[self.main]}),
         )?;
+        self.state.log(
+            LspLogLevel::Request,
+            "setMain",
+            &self
+                .main
+                .as_deref()
+                .map(|p| p.to_string_lossy())
+                .unwrap_or("unpin".into()),
+        );
         Ok(())
     }
 
@@ -72,6 +87,18 @@ impl Session {
     /// execute commands on behalf of the server.
     pub(super) fn response_id(&self, io: &Transport, msg: &Value) -> Result<Option<u64>> {
         let Some(id) = msg.get("id") else {
+            if msg["method"] == "window/logMessage"
+                && let Some(message) = msg["params"]["message"].as_str()
+            {
+                let level = match msg["params"]["type"].as_u64() {
+                    Some(1) => LspLogLevel::Error,
+                    Some(2) => LspLogLevel::Warning,
+                    _ => LspLogLevel::Notification,
+                };
+                for line in message.lines().take(telemetry::HISTORY) {
+                    self.state.log(level, "window/logMessage", line);
+                }
+            }
             return Ok(None);
         };
         let Some(method) = msg["method"].as_str() else {

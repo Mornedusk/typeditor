@@ -101,10 +101,7 @@ fn live_tinymist() {
     let rename = get(client.rename(&main, calc, "sum"));
     for (path, text) in [(&main, source), (&utils, lib)] {
         let changed = rename.changes.iter().find(|f| &f.path == path).unwrap();
-        let mut edited = text.to_string();
-        for edit in changed.edits.iter().rev() {
-            edited.replace_range(edit.range_utf8.clone(), &edit.new_text);
-        }
+        let edited = apply_text_edits(text, &changed.edits).unwrap();
         assert_eq!(edited, text.replace("calc", "sum"));
     }
     let _ = get(client.code_actions(&main, calc..calc + 1));
@@ -138,12 +135,118 @@ fn live_tinymist() {
     let sig = get(client.signature_help(&main, text.len() - 1)).unwrap();
     assert!(sig.signatures[0].label.starts_with("text("));
     assert!(!sig.signatures[0].parameters.is_empty());
+    let entries = client.logs_since(0);
+    for method in [
+        "completion",
+        "hover",
+        "signatureHelp",
+        "inlayHint",
+        "definition",
+        "references",
+        "prepareRename",
+        "rename",
+        "codeAction",
+    ] {
+        let name = format!("textDocument/{method}");
+        assert!(
+            entries.iter().any(|entry| entry.method == name
+                && entry.level == LspLogLevel::Response
+                && entry.elapsed_ms.is_some()
+                && entry.detail.ends_with(" results")),
+            "{name}"
+        );
+    }
+    assert_eq!(client.telemetry().requests_failed, 0);
     client.save_document(&main).unwrap();
     client.close_document(&main).unwrap();
     client.close_document(&utils).unwrap();
     client.shutdown();
     wait_for(&client, |s| *s == LspStatus::Stopped);
     assert!(!alive(pid));
+}
+
+#[test]
+#[ignore = "requires the pinned sidecar"]
+fn live_telemetry_and_restart_replay_unsaved_documents() {
+    let root = tempdir().unwrap();
+    let main = root.path().join("main.typ");
+    let child = root.path().join("unsaved.typ");
+    let client = LspClient::start(root.path(), LspConfig::default());
+    let events = client.subscribe_events();
+    fs::write(&main, "= Saved").unwrap();
+    client.open_document(&child, "#let x = 1").unwrap();
+    client.open_document(&main, "= Saved").unwrap();
+    let buffer = "#let replay_me = 42\n#repl";
+    client.change_document(&main, buffer).unwrap();
+    client.set_main_file(Some(main.clone())).unwrap();
+    let complete = || {
+        assert!(
+            get(client.complete(&main, buffer.len()))
+                .iter()
+                .any(|item| item.label == "replay_me"),
+            "{:?}",
+            client
+                .logs_since(0)
+                .into_iter()
+                .filter(|e| e.method != "stderr")
+                .collect::<Vec<_>>()
+        )
+    };
+    complete();
+    events.try_recv().unwrap();
+    let before = client.telemetry();
+    let pid = before.pid.unwrap();
+    assert_eq!(before.open_documents, 2);
+    assert_eq!(before.main_file.as_ref(), Some(&main));
+    assert_eq!(before.requests_completed, 1);
+    assert!(alive(pid));
+    let cursor = client.logs_since(0).last().unwrap().id;
+    client.restart().unwrap();
+    // The next queued query can succeed only after replaying the changed buffer.
+    complete();
+    events.try_recv().unwrap();
+    let after = client.telemetry();
+    let new_pid = after.pid.unwrap();
+    assert_ne!(new_pid, pid);
+    assert!(!alive(pid) && alive(new_pid));
+    assert_eq!(
+        after,
+        LspTelemetry {
+            pid: Some(new_pid),
+            requests_completed: 2,
+            ..before
+        }
+    );
+    let entries = client.logs_since(cursor);
+    assert!(entries.iter().any(|e| e.method == "stderr"));
+    assert!(entries.iter().any(|e| e.method == "restart"));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.method == "initialize" && e.detail == "tinymist v0.15.14")
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.method == "textDocument/didOpen")
+            .count(),
+        2
+    );
+    assert!(entries.iter().any(|e| e.method == "setMain"));
+    client.save_document(&child).unwrap();
+    client.close_document(&child).unwrap();
+    assert!(matches!(
+        client.hover(&child, 0).recv_timeout(Duration::from_secs(2)),
+        Err(LspError::Protocol(_))
+    ));
+    assert_eq!(client.telemetry().open_documents, 1);
+    assert_eq!(client.telemetry().requests_failed, 1);
+    for method in ["textDocument/didSave", "textDocument/didClose"] {
+        assert!(client.logs_since(cursor).iter().any(|e| e.method == method));
+    }
+    client.shutdown();
+    wait_for(&client, |s| *s == LspStatus::Stopped);
+    assert!(!alive(new_pid));
 }
 
 #[test]

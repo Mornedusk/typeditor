@@ -72,15 +72,18 @@ impl Session {
                 LspStatus::Stopped
             };
             self.state.set(status);
-            // Keep snapshots while disabled or failed. A config update explicitly
-            // retries startup, avoiding a crash/relaunch loop on broken installs.
+            // Keep snapshots while disabled or failed until an explicit retry.
             loop {
                 select_biased! {
                     recv(self.stop) -> _ => return self.state.set(LspStatus::Stopped),
                     recv(self.commands) -> cmd => match cmd {
                         Err(_) => return,
                         Ok(Command::Config(config)) => {
-                            self.config = config;
+                            self.configure(config);
+                            break;
+                        }
+                        Ok(Command::Restart) => {
+                            self.restart();
                             break;
                         }
                         Ok(Command::Query(q)) => (q.finish)(Err(LspError::Stopped)),
@@ -92,16 +95,42 @@ impl Session {
         self.state.set(LspStatus::Stopped);
     }
 
+    fn configure(&mut self, config: LspConfig) {
+        self.config = config;
+        self.state.log(
+            LspLogLevel::Notification,
+            "workspace/didChangeConfiguration",
+            &format!(
+                "enabled={}, systemFonts={}, fontPaths={}",
+                self.config.enabled,
+                self.config.system_fonts,
+                self.config.font_paths.len()
+            ),
+        );
+    }
+
+    fn restart(&self) {
+        let detail = if self.config.enabled {
+            self.state.set(LspStatus::Starting);
+            "Restarting Tinymist"
+        } else {
+            "Tinymist disabled"
+        };
+        self.state.log(LspLogLevel::Lifecycle, "restart", detail);
+    }
+
     fn connect(&mut self) -> std::result::Result<bool, LspStatus> {
         let path = locate::locate(&self.config)?;
         let (process, io) =
-            transport::start(&path, &self.root).map_err(|e| LspStatus::Unavailable {
-                reason: format!("{}: {e}", path.display()),
+            transport::start(&path, &self.root, self.state.clone()).map_err(|e| {
+                LspStatus::Unavailable {
+                    reason: format!("{}: {e}", path.display()),
+                }
             })?;
-        self.state.pid.store(process.child.id(), Ordering::Release);
+        self.state.process(Some(process.child.id()));
         let result = self.serve(&io);
         drop(process);
-        self.state.pid.store(0, Ordering::Release);
+        self.state.process(None);
         for f in self.pending.drain(..) {
             (f.query.finish)(Err(LspError::Stopped));
         }
@@ -138,8 +167,17 @@ impl Session {
             }
         };
         io.notify("initialized", json!({})).map_err(failed)?;
-        for doc in self.docs.values() {
-            io.open(doc).map_err(failed)?;
+        // Tinymist may resolve imports as soon as it sees the main file.
+        // Install unsaved dependencies first, independent of HashMap order.
+        let main = self.main.as_deref().map(key);
+        for (path, doc) in &self.docs {
+            if Some(path) == main.as_ref() {
+                continue;
+            }
+            io.open(doc, &self.state).map_err(failed)?;
+        }
+        if let Some(doc) = main.as_ref().and_then(|path| self.docs.get(path)) {
+            io.open(doc, &self.state).map_err(failed)?;
         }
         if self.main.is_some() {
             self.pin(io).map_err(failed)?;
@@ -169,9 +207,13 @@ impl Session {
                 recv(self.commands) -> cmd => match cmd {
                     Err(_) => return Ok(true),
                     Ok(Command::Query(q)) => self.submit(io, q)?,
+                    Ok(Command::Restart) => {
+                        self.restart();
+                        return Ok(false);
+                    }
                     Ok(Command::Config(config)) => {
                         let restart = !config.enabled || self.config.override_path != config.override_path;
-                        self.config = config;
+                        self.configure(config);
                         if restart { return Ok(false); }
                         self.cancel(io, |_| true)?;
                         io.notify("workspace/didChangeConfiguration",
@@ -209,25 +251,31 @@ impl Session {
                         )?;
                     }
                 } else {
-                    let doc = Document {
+                    let count = self.docs.len() + 1;
+                    let doc = self.docs.entry(k).or_insert(Document {
                         path: crate::paths::normal(&path),
                         text,
                         version: 1,
-                    };
+                    });
+                    self.state.documents(count, &self.main);
                     if let Some(io) = io {
-                        io.open(&doc)?;
+                        io.open(doc, &self.state)?;
                     }
-                    self.docs.insert(k, doc);
                 }
             }
             Command::Close(path) => {
-                if let Some(doc) = self.docs.remove(&key(&path))
-                    && let Some(io) = io
-                {
+                if let Some(doc) = self.docs.remove(&key(&path)) {
+                    self.state.documents(self.docs.len(), &self.main);
+                    let Some(io) = io else { return Ok(()) };
                     io.notify(
                         "textDocument/didClose",
                         json!({"textDocument":{"uri":uri(&doc.path)?}}),
                     )?;
+                    self.state.log(
+                        LspLogLevel::Notification,
+                        "textDocument/didClose",
+                        &doc.path.to_string_lossy(),
+                    );
                 }
             }
             Command::Save(path) => {
@@ -238,15 +286,21 @@ impl Session {
                         "textDocument/didSave",
                         json!({"textDocument":{"uri":uri(&doc.path)?}}),
                     )?;
+                    self.state.log(
+                        LspLogLevel::Notification,
+                        "textDocument/didSave",
+                        &doc.path.to_string_lossy(),
+                    );
                 }
             }
             Command::Main(path) => {
                 self.main = path.as_deref().map(crate::paths::normal);
+                self.state.documents(self.docs.len(), &self.main);
                 if let Some(io) = io {
                     self.pin(io)?;
                 }
             }
-            Command::Config(_) | Command::Query(_) => unreachable!(),
+            Command::Config(_) | Command::Query(_) | Command::Restart => unreachable!(),
         }
         Ok(())
     }

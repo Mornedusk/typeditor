@@ -670,7 +670,7 @@ impl PreviewCanvas {
             return;
         };
         if !self.active_build().is_some_and(|id| {
-            self.builds.current(id)
+            self.builds.success == Some(id)
                 && self
                     .images
                     .matches(b.page_1based, id, self.builds.success_sequence)
@@ -701,11 +701,16 @@ impl PreviewCanvas {
         window.paint_quad(quad(
             band,
             px(ROW_RADIUS),
-            color.opacity(alpha * 0.22),
-            px(1.),
-            color.opacity(alpha * 0.65),
+            color.opacity(alpha * 0.30),
+            px(1.5),
+            color.opacity(alpha * 0.85),
             Default::default(),
         ));
+        let accent = Bounds::new(
+            band.origin,
+            size(px(3.).min(band.size.width), band.size.height),
+        );
+        window.paint_quad(fill(accent, color.opacity(alpha)));
     }
 }
 

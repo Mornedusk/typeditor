@@ -112,15 +112,7 @@ fn workspace(r: &Reply<'_>, v: &Value) -> Result<LspWorkspaceEdit> {
         add(name, target["version"].as_i64(), &doc["edits"])?;
     }
     for file in changes.values_mut() {
-        file.edits
-            .sort_by_key(|e| (e.range_utf8.start, e.range_utf8.end));
-        if file
-            .edits
-            .windows(2)
-            .any(|pair| pair[0].range_utf8.end > pair[1].range_utf8.start)
-        {
-            return Err(protocol("Overlapping workspace edits"));
-        }
+        edits::sort_and_validate(&mut file.edits)?;
     }
     Ok(LspWorkspaceEdit {
         changes: changes.into_values().collect(),

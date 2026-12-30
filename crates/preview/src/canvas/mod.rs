@@ -678,7 +678,9 @@ impl PreviewController for PreviewCanvas {
             }
             PreviewCommand::Zoom(value) => self.nav.zoom(value, v.width / 2., v.height / 2., now),
             PreviewCommand::Beacon(_)
-                if self.builds.wanted != self.builds.success || self.builds.failure.is_some() =>
+                if !self.builds.success.is_some_and(|id| {
+                    self.builds.current(id) || self.active_build() == Some(id)
+                }) =>
             {
                 self.waiting()
             }

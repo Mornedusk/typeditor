@@ -1,5 +1,17 @@
 use super::*;
 
+impl Query {
+    fn cancellation(&self, now: Instant, replaced: bool) -> Option<LspError> {
+        if replaced || self.cancelled.load(Ordering::Acquire) {
+            Some(LspError::Cancelled)
+        } else if self.deadline <= now {
+            Some(LspError::Timeout)
+        } else {
+            None
+        }
+    }
+}
+
 impl Session {
     pub(super) fn cancel(
         &mut self,
@@ -9,11 +21,7 @@ impl Session {
         let now = Instant::now();
         for i in (0..self.pending.len()).rev() {
             let query = &self.pending[i].query;
-            let reason = if query.cancelled.load(Ordering::Acquire) || replace(query) {
-                LspError::Cancelled
-            } else if query.deadline <= now {
-                LspError::Timeout
-            } else {
+            let Some(reason) = query.cancellation(now, replace(query)) else {
                 continue;
             };
             let f = self.pending.swap_remove(i);
@@ -30,11 +38,10 @@ impl Session {
     }
 
     pub(super) fn submit(&mut self, io: &Transport, query: Query) -> Result<()> {
-        if query.cancelled.load(Ordering::Acquire) {
-            (query.finish)(Err(LspError::Cancelled));
+        if let Some(reason) = query.cancellation(Instant::now(), false) {
+            (query.finish)(Err(reason));
             return Ok(());
         }
-        self.cancel(io, |q| q.method == query.method)?;
         let (params, targets) = match self.params(&query) {
             Ok(p) => p,
             Err(e) => {
@@ -42,12 +49,28 @@ impl Session {
                 return Ok(());
             }
         };
-        let id = self.request(io, query.method, params)?;
         let mut types = HashMap::new();
-        for (offset, name, params) in targets {
-            let child = self.request(io, "textDocument/hover", params)?;
-            types.insert(child, (offset, name));
-        }
+        let sent = (|| {
+            self.cancel(io, |q| q.method == query.method)?;
+            let id = self.request(io, query.method, params)?;
+            for (offset, name, params) in targets {
+                let child = self.request(io, "textDocument/hover", params)?;
+                types.insert(child, (offset, name));
+            }
+            Ok::<_, LspError>(id)
+        })();
+        let id = match sent {
+            Ok(id) => id,
+            Err(e) => {
+                (query.finish)(Err(e.clone()));
+                return Err(e);
+            }
+        };
+        self.state.log(
+            LspLogLevel::Request,
+            query.method,
+            &query.path.to_string_lossy(),
+        );
         self.pending.push(Flight {
             query,
             id,
@@ -130,8 +153,8 @@ impl Session {
         }
         let Some(value) = f.result.take() else { return };
         let f = self.pending.swap_remove(i);
-        let result = if f.query.cancelled.load(Ordering::Acquire) {
-            Err(LspError::Cancelled)
+        let result = if let Some(reason) = f.query.cancellation(Instant::now(), false) {
+            Err(reason)
         } else if let Some(doc) = self.docs.get(&key(&f.query.path)) {
             Ok(decode::Reply {
                 value,

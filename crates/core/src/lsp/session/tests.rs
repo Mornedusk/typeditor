@@ -58,6 +58,49 @@ impl Peer {
 }
 
 #[test]
+fn event_subscribers_coalesce_independently_and_cursors_survive_clear() {
+    let peer = Peer::new();
+    let a = peer.client.subscribe_events();
+    let b = peer.client.subscribe_events();
+    assert_eq!(a.capacity(), Some(1));
+    peer.init("0.15.14");
+    assert_eq!(peer.next()["method"], "initialized");
+    a.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        peer.client.telemetry().status,
+        LspStatus::Ready { .. }
+    ));
+    peer.send(json!({"method":"window/logMessage","params":{"type":2,"message":"first\nsecond"}}));
+    peer.send(json!({"id":8,"method":"client/registerCapability"}));
+    assert_eq!(peer.next()["id"], 8);
+    a.try_recv().unwrap();
+    b.try_recv().unwrap();
+    assert!(a.is_empty() && b.is_empty());
+    let entries = peer.client.logs_since(0);
+    assert_eq!(entries[1].level, LspLogLevel::Warning);
+    assert_eq!(entries[1].detail, "first");
+    assert_eq!(entries[2].detail, "second");
+    assert_eq!(entries[2].method, "window/logMessage");
+    let cursor = entries[2].id;
+    peer.client.clear_logs();
+    assert!(peer.client.logs_since(0).is_empty());
+    a.try_recv().unwrap();
+    drop(b);
+    for _ in 0..1005 {
+        peer.client
+            .state
+            .log(LspLogLevel::Notification, "test", "event");
+    }
+    let recent = peer.client.logs_since(cursor);
+    assert_eq!(recent.len(), 1000);
+    assert_eq!(recent[0].id, cursor + 6);
+    assert_eq!(peer.client.logs_since(cursor + 1004), recent[999..]);
+    assert_eq!(a.len(), 1);
+    drop(peer.to_client);
+    assert!(peer.join.join().unwrap().is_err());
+}
+
+#[test]
 fn configuration_supersession_explicit_cancel_and_shutdown() {
     let peer = Peer::new();
     peer.init("0.15.14");
@@ -105,6 +148,17 @@ fn configuration_supersession_explicit_cancel_and_shutdown() {
     assert_eq!(
         stale.recv_timeout(Duration::from_secs(1)),
         Err(LspError::Cancelled)
+    );
+    assert_eq!(peer.client.telemetry().requests_failed, 3);
+    assert_eq!(
+        peer.client
+            .logs_since(0)
+            .iter()
+            .filter(|e| e.level == LspLogLevel::Warning
+                && e.elapsed_ms.is_some()
+                && e.detail.contains("cancelled"))
+            .count(),
+        3
     );
     peer.client.shutdown();
     let shutdown = peer.next();

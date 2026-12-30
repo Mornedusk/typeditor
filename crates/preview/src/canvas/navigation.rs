@@ -3,7 +3,7 @@ use crate::layout::Anchor;
 use typeditor_core::contracts::{OutlineEntry, OutlineKind, PageIndex};
 use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
 
-const BEACON_MS: u64 = 750;
+const BEACON_MS: u64 = 950;
 
 /// Built once on the background executor. Keep only heading indices so a
 /// scrub does not allocate copies of the outline or scan labels and figures.
@@ -255,7 +255,7 @@ impl Navigation {
                     self.mark_point(pos, now);
                 }
             }
-            Destination::Beacon(_) | Destination::Follow(_) if !current => {}
+            Destination::Follow(_) if !current => {}
             Destination::Beacon(mark) => self.show_beacon(mark, now),
             Destination::Follow(mark) => self.navigate(position(mark), None, now, true),
             Destination::Fit { whole_page } => {
@@ -538,7 +538,7 @@ impl Navigation {
         if self.reduced {
             return 1.;
         }
-        (1. - age as f32 / BEACON_MS as f32).powi(2)
+        1. - age as f32 / BEACON_MS as f32
     }
 
     pub fn tick(&mut self, now: u64) -> bool {

@@ -3,11 +3,13 @@
 //! requests. Dropping a request cancels it. Dropping the last handle stops
 //! the session. Check status() for startup and asynchronous transport errors.
 mod decode;
+mod edits;
 mod locate;
 mod position;
 mod process;
 mod request;
 mod session;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -15,6 +17,7 @@ mod uri;
 
 pub use crate::contracts::lsp::*;
 use crossbeam_channel::{Receiver, Sender, bounded};
+pub use edits::apply_text_edits;
 use position::Encoding;
 pub use request::LspRequest;
 use ropey::Rope;
@@ -24,10 +27,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+use telemetry::State;
 use uri::uri;
 
 type Result<T> = std::result::Result<T, LspError>;
@@ -36,17 +40,6 @@ fn protocol(err: impl ToString) -> LspError {
 }
 fn index(v: &Value) -> Option<usize> {
     v.as_u64()?.try_into().ok()
-}
-
-#[derive(Default)]
-struct State {
-    status: Mutex<LspStatus>,
-    pid: AtomicU32,
-}
-impl State {
-    fn set(&self, status: LspStatus) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
-    }
 }
 
 #[derive(Clone)]
@@ -64,6 +57,7 @@ enum Command {
     Close(PathBuf),
     Main(Option<PathBuf>),
     Config(LspConfig),
+    Restart,
     Query(Query),
 }
 
@@ -113,19 +107,6 @@ impl LspClient {
         }
     }
 
-    pub fn status(&self) -> LspStatus {
-        self.state
-            .status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn process_id(&self) -> Option<u32> {
-        let pid = self.state.pid.load(Ordering::Acquire);
-        (pid != 0).then_some(pid)
-    }
-
     fn send(&self, cmd: Command) -> Result<()> {
         self.commands.try_send(cmd).map_err(|e| {
             if e.is_full() {
@@ -156,6 +137,11 @@ impl LspClient {
     pub fn update_config(&self, config: LspConfig) -> Result<()> {
         self.send(Command::Config(config))
     }
+    /// Queue a clean restart with the latest configuration and snapshots.
+    /// A disabled service stays disabled. Observe telemetry for readiness.
+    pub fn restart(&self) -> Result<()> {
+        self.send(Command::Restart)
+    }
     /// Request a bounded graceful shutdown. Stopped is published after reaping.
     pub fn shutdown(&self) {
         let _ = self.stop.try_send(());
@@ -167,15 +153,22 @@ impl LspClient {
         path: &Path,
         scope: Scope,
         decode: fn(decode::Reply<'_>) -> Result<T>,
+        count: fn(&T) -> usize,
     ) -> LspRequest<T> {
         let (request, reply) = request::pair(self.wake.clone());
+        let state = self.state.clone();
+        let started = Instant::now();
         let query = Query {
             method,
             path: path.into(),
             scope,
             cancelled: request.cancelled.clone(),
-            deadline: Instant::now() + Duration::from_secs(10),
-            finish: Box::new(move |result| reply.send(result.and_then(decode))),
+            deadline: started + Duration::from_secs(10),
+            finish: Box::new(move |result| {
+                let result = result.and_then(decode);
+                state.finish(method, started, result.as_ref().map(count));
+                reply.send(result);
+            }),
         };
         if let Err(error) = self.commands.try_send(Command::Query(query)) {
             let reason = if error.is_full() {
@@ -195,6 +188,7 @@ impl LspClient {
             path,
             Scope::Cursor(byte),
             decode::completion,
+            Vec::len,
         )
     }
     pub fn hover(&self, path: &Path, byte: usize) -> LspRequest<Option<LspHover>> {
@@ -203,6 +197,7 @@ impl LspClient {
             path,
             Scope::Cursor(byte),
             decode::hover,
+            |item| usize::from(item.is_some()),
         )
     }
     pub fn signature_help(&self, path: &Path, byte: usize) -> LspRequest<Option<LspSignatureHelp>> {
@@ -211,6 +206,7 @@ impl LspClient {
             path,
             Scope::Cursor(byte),
             decode::signature,
+            |help| help.as_ref().map_or(0, |h| h.signatures.len()),
         )
     }
     /// Request only the visible range. Hints are sorted by byte offset.
@@ -220,6 +216,7 @@ impl LspClient {
             path,
             Scope::Range(range),
             decode::hints,
+            Vec::len,
         )
     }
     pub fn goto_definition(&self, path: &Path, byte: usize) -> LspRequest<Vec<LspLocation>> {
@@ -228,6 +225,7 @@ impl LspClient {
             path,
             Scope::Cursor(byte),
             decode::locations,
+            Vec::len,
         )
     }
     pub fn find_references(&self, path: &Path, byte: usize) -> LspRequest<Vec<LspLocation>> {
@@ -236,6 +234,7 @@ impl LspClient {
             path,
             Scope::Cursor(byte),
             decode::locations,
+            Vec::len,
         )
     }
     pub fn prepare_rename(&self, path: &Path, byte: usize) -> LspRequest<Option<Range<usize>>> {
@@ -244,6 +243,7 @@ impl LspClient {
             path,
             Scope::Cursor(byte),
             decode::prepare,
+            |range| usize::from(range.is_some()),
         )
     }
     pub fn rename(
@@ -257,6 +257,7 @@ impl LspClient {
             path,
             Scope::Rename(byte, name.into()),
             decode::rename,
+            |edit| edit.changes.iter().map(|f| f.edits.len()).sum(),
         )
     }
     pub fn code_actions(&self, path: &Path, range: Range<usize>) -> LspRequest<Vec<LspCodeAction>> {
@@ -265,6 +266,7 @@ impl LspClient {
             path,
             Scope::Range(range),
             decode::actions,
+            Vec::len,
         )
     }
 }

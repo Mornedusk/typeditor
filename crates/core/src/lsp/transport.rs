@@ -1,10 +1,15 @@
-use super::process::{self, Process};
+use super::{
+    LspLogLevel, State,
+    process::{self, Process},
+    telemetry::MAX_DETAIL,
+};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde_json::Value;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     process::{Command, Stdio},
+    sync::Arc,
     thread,
 };
 
@@ -60,15 +65,53 @@ pub(super) struct Transport {
     pub outgoing: Sender<Value>,
 }
 
-pub(super) fn start(path: &Path, root: &Path) -> io::Result<(Process, Transport)> {
+// Drain independently of the protocol queue so a noisy server cannot block
+// its own responses. Limit even an unterminated line before UTF-8 decoding.
+fn stderr_lines(mut reader: impl BufRead, state: &State) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        if reader
+            .by_ref()
+            .take(MAX_DETAIL as u64)
+            .read_until(b'\n', &mut bytes)?
+            == 0
+        {
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        state.log(LspLogLevel::Notification, "stderr", line.trim_end());
+        if !bytes.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+        }
+    }
+}
+
+pub(super) fn start(
+    path: &Path,
+    root: &Path,
+    state: Arc<State>,
+) -> io::Result<(Process, Transport)> {
     let mut process = process::spawn(
         Command::new(path)
             .arg("lsp")
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
+            .stderr(Stdio::piped()),
     )?;
+    let stderr = process
+        .child
+        .stderr
+        .take()
+        .ok_or(io::ErrorKind::BrokenPipe)?;
+    thread::Builder::new()
+        .name("tinymist-stderr".into())
+        .spawn(move || {
+            if let Err(e) = stderr_lines(BufReader::new(stderr), &state) {
+                state.log(LspLogLevel::Warning, "stderr", &e.to_string());
+            }
+        })?;
     let stdout = process
         .child
         .stdout
@@ -111,6 +154,27 @@ pub(super) fn start(path: &Path, root: &Path) -> io::Result<(Process, Transport)
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn stderr_truncates_long_lines_and_keeps_reading_after_invalid_utf8() {
+        use crate::lsp::{LspClient, LspConfig};
+        let client = LspClient::start(
+            std::env::temp_dir(),
+            LspConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let mut bytes = vec![b'x'; 2 * MAX_DETAIL];
+        bytes.extend_from_slice(b"\n\xff\r\nlast");
+        stderr_lines(bytes.as_slice(), &client.state).unwrap();
+        let logs = client.logs_since(0);
+        assert_eq!(logs.len(), 3);
+        assert!(logs.iter().all(|entry| entry.method == "stderr"));
+        assert_eq!(logs[0].detail.len(), MAX_DETAIL);
+        assert_eq!(logs[1].detail, "�");
+        assert_eq!(logs[2].detail, "last");
+    }
+
     #[test]
     fn split_frames_and_bounded_header() {
         let mut bytes = vec![];

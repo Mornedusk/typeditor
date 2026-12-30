@@ -43,6 +43,40 @@ pub enum LspStatus {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspLogLevel {
+    Lifecycle,
+    Request,
+    Response,
+    Notification,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspLogEntry {
+    /// Monotonic across restarts and log clears within one client.
+    pub id: u64,
+    /// Milliseconds since the Unix epoch.
+    pub timestamp_ms: u64,
+    pub level: LspLogLevel,
+    pub method: String,
+    pub detail: String,
+    pub elapsed_ms: Option<f64>,
+}
+
+/// Counters cover user queries, including any auxiliary requests as one query.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LspTelemetry {
+    pub status: LspStatus,
+    pub pid: Option<u32>,
+    pub main_file: Option<PathBuf>,
+    pub open_documents: usize,
+    pub requests_completed: u64,
+    /// Includes cancellations, timeouts and rejected requests.
+    pub requests_failed: u64,
+}
+
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum LspError {
     #[error("Tinymist stopped")]

@@ -1,8 +1,10 @@
 //! No-project view. Search and navigation live outside the workbench modals.
 use super::*;
 use chrome::icon;
+use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
 use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
+use unicode_segmentation::UnicodeSegmentation;
 
 const ACTIONS: [(K, &str); 4] = [
     (K::NewTypstProject, "new-folder"),
@@ -11,14 +13,83 @@ const ACTIONS: [(K, &str); 4] = [
     (K::WelcomeTemplates, "academic"),
 ];
 
-const HOME_TABS: [(K, &str); 3] = [
-    (K::WelcomeProjects, "folder-open"),
-    (K::WelcomeTemplates, "academic"),
-    (K::WelcomeCustomize, "appearance"),
-];
+const HOME_TABS: [K; 3] = [K::WelcomeProjects, K::WelcomeTemplates, K::WelcomeCustomize];
+
+fn initials(name: &str) -> String {
+    let mut words = name
+        .split(|c: char| c.is_whitespace() || "-_./\\".contains(c))
+        .filter(|s| !s.is_empty());
+    let first = words.next().unwrap_or(name);
+    let mut letters = first.graphemes(true);
+    let next = words.next().and_then(|w| w.graphemes(true).next());
+    [letters.next(), next.or_else(|| letters.next())]
+        .into_iter()
+        .flatten()
+        .map(|g| g.to_uppercase())
+        .collect()
+}
+
+pub(super) fn project_badge(name: &str, compact: bool, theme: Theme, w: &Window) -> Div {
+    let (edge, radius, font) = if compact {
+        (20., 4., 10.5)
+    } else {
+        (28., 6., 12.)
+    };
+    let ui = theme.ui();
+    let letters = initials(name);
+    let mut run = w.text_style().to_run(letters.len());
+    run.font.weight = FontWeight::SEMIBOLD;
+    let advance = w
+        .text_system()
+        .shape_line(letters.clone().into(), px(font), &[run], None)
+        .width;
+    // Two full-width CJK graphemes can exceed a 20 px badge even at 10.5 px.
+    let font = font * ((edge - 1.) / f32::from(advance).max(1.)).min(1.);
+    let facets: &[u8] = if name.bytes().fold(0u8, u8::wrapping_add) & 1 != 0 {
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M0 4Q0 0 4 0H14L10 2H4L0 5ZM20 16Q20 20 16 20H6L10 18H16L20 15Z"/></svg>"#
+    } else {
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M20 4Q20 0 16 0H6L10 2H16L20 5ZM0 16Q0 20 4 20H14L10 18H4L0 15Z"/></svg>"#
+    };
+    row()
+        .relative()
+        .flex_shrink_0()
+        .size(px(edge))
+        .rounded(px(radius))
+        .overflow_hidden()
+        .justify_center()
+        .bg(rgb(ui.bg_elevated))
+        .text_size(px(font))
+        .line_height(px(edge))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(ui.text_primary))
+        .whitespace_nowrap()
+        .child(
+            svg()
+                .data(facets)
+                .absolute()
+                .inset_0()
+                .size(px(edge))
+                .text_color(rgb(ui.border_strong)),
+        )
+        .child(letters)
+}
 
 impl Workbench {
-    fn home_action(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
+    fn home_label(&self, key: K) -> String {
+        match key {
+            K::NewTypstProject => if self.settings.english {
+                "New Project"
+            } else {
+                "新建项目"
+            }
+            .into(),
+            K::WelcomeCustomize if !self.settings.english => "自定义".into(),
+            K::Welcome if !self.settings.english => "欢迎访问 Typeditor".into(),
+            _ => self.t(key),
+        }
+    }
+
+    pub(super) fn home_action(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         match key {
             K::NewTypstProject | K::WelcomeTemplates => self.home.tab = K::WelcomeTemplates,
             K::WelcomeProjects | K::WelcomeCustomize => self.home.tab = key,
@@ -27,11 +98,11 @@ impl Workbench {
         cx.notify()
     }
 
-    fn home_tab(&self, key: K, glyph: &'static str, cx: &mut Cx) -> Stateful<Div> {
+    fn home_tab(&self, key: K, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
         let palette = self.theme.mode().surfaces();
         let active = self.home.tab == key;
-        let label = self.t(key);
+        let label = self.home_label(key);
         self.panel_toggle(
             ("home-tab", key as usize),
             active,
@@ -39,104 +110,141 @@ impl Workbench {
             cx,
             move |s, w, cx| s.home_action(key, w, cx),
         )
-        .debug_selector(move || format!("home-tab-{glyph}"))
+        .debug_selector(move || format!("home-tab-{key:?}"))
         .aria_label(label.clone())
         .tab_index(0)
         .w_full()
         .justify_start()
         .h(px(30.))
         .rounded(px(ROW_RADIUS))
-        .px(px(10.))
-        .gap(px(8.))
+        .px(px(14.))
+        .text_size(px(13.))
+        .line_height(px(18.))
         .when(active, |d| {
             d.text_color(rgb(ui.text_primary))
                 .font_weight(FontWeight::SEMIBOLD)
         })
-        .focus_visible(move |d| d.border_2().border_color(rgb(palette.blue)).px(px(8.)))
-        .child(icon(glyph, 16., ui.text_secondary).flex_shrink_0())
+        .focus_visible(move |d| d.border_2().border_color(rgb(palette.blue)).px(px(12.)))
         .child(
             div()
-                .debug_selector(move || format!("home-label-{glyph}"))
+                .debug_selector(move || format!("home-label-{key:?}"))
                 .child(label),
         )
     }
 
     pub(super) fn welcome(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let nav_width = if width <= 560. { 160. } else { 240. };
+        let compact = width < 640.;
+        let nav_width = if compact {
+            0.
+        } else {
+            (width * 0.28).round().clamp(220., 240.)
+        };
         let language = if self.settings.english {
             K::LanguageZhCn
         } else {
             K::LanguageEnUs
         };
-        let nav = col()
-            .debug_selector(|| "welcome-nav".into())
-            .w(px(nav_width))
-            .flex_shrink_0()
-            .h_full()
-            .px(px(10.))
-            .pt(px(28.))
-            .pb(px(14.))
-            .border_r_1()
-            .border_color(rgb(ui.border_strong))
-            .bg(rgb(ui.bg_sidebar))
-            .child(
-                row()
-                    .px(px(4.))
-                    .gap(px(10.))
-                    .mb(px(20.))
-                    .child(assets::BrandMark(40.))
-                    .child(
-                        col()
-                            .line_height(px(18.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.t(K::AppName)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(ui.text_muted))
-                                    .child(env!("CARGO_PKG_VERSION")),
-                            ),
-                    ),
-            )
-            .child(
-                col()
-                    .gap(px(4.))
-                    .children(HOME_TABS.map(|(key, glyph)| self.home_tab(key, glyph, cx))),
-            )
-            .child(spacer())
-            .child(
-                row()
-                    .gap(px(4.))
-                    .flex_wrap()
-                    .child(self.icon_button(
-                        "home-settings",
-                        "settings",
-                        self.t(K::Settings),
+        let utilities = row().flex_shrink_0().gap(px(4.)).children(
+            [
+                (K::Settings, "settings"),
+                (K::SwitchTheme, "theme"),
+                (language, "language"),
+            ]
+            .map(|(key, glyph)| {
+                self.action(
+                    ("home-utility", key as usize),
+                    "",
+                    false,
+                    cx,
+                    move |s, w, cx| s.command(key, w, cx),
+                )
+                .debug_selector(move || format!("home-{glyph}"))
+                .icon_hint(self.t(key))
+                .tab_index(0)
+                .size(px(28.))
+                .p_0()
+                .rounded(px(TAB_RADIUS))
+                .focus_visible(move |d| d.border_2().border_color(rgb(ui.accent_brand)))
+                .child(icon(glyph, 16., ui.text_secondary))
+            }),
+        );
+        let nav = if compact {
+            row()
+                .h(px(36.))
+                .flex_shrink_0()
+                .px(px(10.))
+                .bg(rgb(ui.bg_sidebar))
+                .child(
+                    self.action(
+                        "welcome-navigation",
+                        self.home_label(self.home.tab),
                         false,
                         cx,
-                        |s, w, cx| s.command(K::Settings, w, cx),
-                    ))
-                    .child(self.icon_button(
-                        "home-appearance",
-                        "appearance",
-                        self.t(K::SwitchTheme),
-                        false,
-                        cx,
-                        |s, w, cx| s.command(K::SwitchTheme, w, cx),
-                    ))
-                    .child(self.icon_button(
-                        "home-language",
-                        "language",
-                        self.t(language),
-                        false,
-                        cx,
-                        move |s, w, cx| s.command(language, w, cx),
-                    )),
-            );
+                        |s, w, cx| {
+                            let rows = HOME_TABS.map(|key| {
+                                MenuRow::new(s.home_label(key), None, Command::Welcome(key))
+                                    .checked(s.home.tab == key)
+                            });
+                            s.open_menu(ContextMenu::new(w.mouse_position(), rows), w, cx);
+                        },
+                    )
+                    .debug_selector(|| "compact-navigation".into())
+                    .tab_index(0)
+                    .gap(px(6.))
+                    .child(icon("chevron-down", 12., ui.text_muted)),
+                )
+                .child(spacer())
+                .child(utilities)
+        } else {
+            col()
+                .debug_selector(|| "welcome-nav".into())
+                .w(px(nav_width))
+                .flex_shrink_0()
+                .h_full()
+                .px(px(10.))
+                .pb(px(12.))
+                .bg(rgb(ui.bg_sidebar))
+                .child(
+                    col()
+                        .id("welcome-tabs")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .pt(px(20.))
+                        .gap(px(2.))
+                        .child(
+                            row()
+                                .flex_shrink_0()
+                                .pl(px(6.))
+                                .gap(px(10.))
+                                .mb(px(if w.viewport_size().height < px(400.) {
+                                    10.
+                                } else {
+                                    18.
+                                }))
+                                .child(assets::BrandMark(36.))
+                                .child(
+                                    col()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .line_height(px(18.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(self.t(K::AppName)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .line_height(px(16.))
+                                                .text_color(rgb(ui.text_muted))
+                                                .child(env!("CARGO_PKG_VERSION")),
+                                        ),
+                                ),
+                        )
+                        .children(HOME_TABS.map(|key| self.home_tab(key, cx))),
+                )
+                .child(utilities)
+        };
         let body =
             match self.home.tab {
                 K::WelcomeTemplates => self.templates(cx),
@@ -163,10 +271,11 @@ impl Workbench {
                             }))
                     }),
                 ),
-                _ if self.settings.recent.is_empty() => self.first_launch(cx),
+                _ if self.settings.recent.is_empty() => self.first_launch(width - nav_width, w, cx),
                 _ => self.recents(width - nav_width, w, cx),
             };
         hbox()
+            .when(compact, |d| d.flex_col())
             .debug_selector(|| "welcome-body".into())
             .flex_1()
             .w_full()
@@ -177,65 +286,107 @@ impl Workbench {
                     .id("welcome")
                     .flex_1()
                     .min_w_0()
-                    .h_full()
+                    .min_h_0()
+                    .when(!compact, |d| d.h_full())
                     .overflow_y_scroll()
                     .child(body),
             )
     }
-    fn first_launch(&self, cx: &mut Cx) -> Div {
+    fn first_launch(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
+        let slot = ACTIONS
+            .iter()
+            .map(|(key, _)| surface::advance(w, &self.home_label(*key), 12.))
+            .fold(px(96.), Pixels::max)
+            .min(px(width.max(0.)));
+        let columns = if slot * 4. + px(36.) <= px(width) {
+            4
+        } else if slot * 2. + px(12.) <= px(width) {
+            2
+        } else {
+            1
+        };
+        let subtitle = if self.settings.english {
+            "Create a project or open an existing one."
+        } else {
+            "新建项目或打开已有项目。"
+        };
         col()
             .w_full()
             .min_h_full()
             .items_center()
             .justify_center()
-            .gap(px(12.))
-            .px(px(16.))
-            .pb(px(40.))
+            .text_center()
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(18.))
-                    .child(self.t(K::Welcome)),
+                    .text_size(px(22.))
+                    .line_height(px(30.))
+                    .child(self.home_label(K::Welcome)),
             )
             .child(
                 div()
-                    .line_height(px(20.))
+                    .mt(px(8.))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
                     .text_color(rgb(ui.text_secondary))
-                    .child(self.t(K::RecentProjectsEmpty)),
+                    .child(subtitle),
             )
             .child(
-                row()
-                    .mt(px(16.))
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_x(px(24.))
-                    .gap_y(px(16.))
-                    .children(ACTIONS.map(|(key, g)| {
-                        col()
-                            .id(("first-launch", key as usize))
-                            .group("home-card")
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .min_w(px(104.))
-                            .px(px(6.))
-                            .justify_center()
-                            .gap(px(8.))
-                            .items_center()
-                            .aria_label(self.t(key))
-                            .child(
-                                row()
-                                    .justify_center()
-                                    .size(px(48.))
-                                    .rounded(px(ISLAND_RADIUS))
-                                    .border_1()
-                                    .border_color(rgb(ui.border_strong))
-                                    .bg(rgb(ui.bg_elevated))
-                                    .group_hover("home-card", move |d| d.bg(rgb(ui.bg_editor)))
-                                    .child(icon(g, 20., ui.text_secondary)),
-                            )
-                            .child(self.t(key))
-                            .on_click(cx.listener(move |s, _, w, cx| s.home_action(key, w, cx)))
+                col()
+                    .mt(px(28.))
+                    .gap(px(16.))
+                    .children(ACTIONS.chunks(columns).map(|group| {
+                        row()
+                            .items_start()
+                            .gap(px(12.))
+                            .children(group.iter().map(|&(key, g)| {
+                                let label = self.home_label(key);
+                                col()
+                                    .id(("first-launch", key as usize))
+                                    .group("home-card")
+                                    .role(Role::Button)
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .w(slot)
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .aria_label(label.clone())
+                                    .rounded(px(TAB_RADIUS))
+                                    .focus_visible(move |d| {
+                                        d.shadow(vec![
+                                            BoxShadow::new(
+                                                px(0.),
+                                                px(0.),
+                                                rgb(ui.accent_brand).into(),
+                                            )
+                                            .spread_radius(px(2.)),
+                                        ])
+                                    })
+                                    .child(
+                                        row()
+                                            .debug_selector(move || format!("welcome-tile-{g}"))
+                                            .justify_center()
+                                            .size(px(52.))
+                                            .rounded(px(ISLAND_RADIUS))
+                                            .border_1()
+                                            .border_color(rgb(ui.border_strong))
+                                            .when(key == K::NewTypstProject, |d| {
+                                                d.border_2().border_color(rgb(ui.accent_brand))
+                                            })
+                                            .bg(rgb(ui.bg_elevated))
+                                            .group_hover("home-card", move |d| {
+                                                d.bg(rgb(ui.bg_editor))
+                                            })
+                                            .child(icon(g, 22., ui.text_secondary)),
+                                    )
+                                    .child(
+                                        div().text_size(px(12.)).line_height(px(18.)).child(label),
+                                    )
+                                    .on_click(
+                                        cx.listener(move |s, _, w, cx| s.home_action(key, w, cx)),
+                                    )
+                            }))
                     })),
             )
     }
@@ -288,16 +439,16 @@ impl Workbench {
             .iter()
             .map(|(key, _)| {
                 // Icon, label gap, insets, border and gap before the next control.
-                surface::advance(w, &self.t(*key), 13.) + px(16. + 6. + 12. + 2. + 4.)
+                surface::advance(w, &self.home_label(*key), 13.) + px(16. + 6. + 12. + 2. + 4.)
             })
             .sum::<Pixels>();
-        let labels = px(width) >= action_width + px(90. + 32. + 4.);
+        let labels = px(width) >= action_width + px(90. + 48. + 4.);
         let header = row()
             .text_size(px(13.))
             .flex_wrap()
-            .mx(px(12.))
-            .py(px(12.))
-            .px(px(4.))
+            .mx(px(24.))
+            .mt(px(16.))
+            .min_h(px(36.))
             .gap(px(4.))
             .border_b_1()
             .border_color(rgb(ui.border_strong))
@@ -306,7 +457,7 @@ impl Workbench {
                     .mr(px(4.))
                     .flex_1()
                     .min_w(px(90.))
-                    .when(width <= 218., |d| d.min_w_full())
+                    .when(width <= 292., |d| d.min_w_full())
                     .child(typeditor_sidebar::panels::search_field(
                         &self.home.search,
                         self.tr.clone(),
@@ -315,7 +466,7 @@ impl Workbench {
                     )),
             )
             .children(ACTIONS.map(|(key, g)| {
-                let caption = self.t(key);
+                let caption = self.home_label(key);
                 let id = ("home-action", key as usize);
                 let label = if labels {
                     caption.clone()
@@ -324,19 +475,20 @@ impl Workbench {
                 };
                 let run =
                     move |s: &mut Self, w: &mut Window, cx: &mut Cx| s.home_action(key, w, cx);
-                let action = if key == K::NewTypstProject {
-                    self.primary_action(id, label, g, cx, run)
-                        .debug_selector(|| "welcome-new".into())
-                } else {
-                    self.icon_action(id, g, label, false, cx, run)
-                        .when(key == K::OpenFolder, |d| {
-                            d.debug_selector(|| "welcome-open".into())
-                        })
-                        .border_1()
-                        .border_color(rgb(ui.border_strong))
-                        .text_color(rgb(ui.text_primary))
-                };
-                action
+                self.icon_action(id, g, label, false, cx, run)
+                    .when(key == K::NewTypstProject, |d| {
+                        d.debug_selector(|| "welcome-new".into())
+                    })
+                    .when(key == K::OpenFolder, |d| {
+                        d.debug_selector(|| "welcome-open".into())
+                    })
+                    .border_1()
+                    .border_color(rgb(ui.border_strong))
+                    .text_color(rgb(ui.text_primary))
+                    .tab_index(0)
+                    .focus_visible(move |d| {
+                        d.border_2().border_color(rgb(ui.accent_brand)).px(px(5.))
+                    })
                     .h(px(26.))
                     .px(px(6.))
                     .aria_label(caption.clone())
@@ -345,7 +497,7 @@ impl Workbench {
         col().child(header).child(
             col()
                 .pt(px(8.))
-                .px(px(12.))
+                .px(px(24.))
                 .pb(px(12.))
                 .when(matches.is_empty(), |d| {
                     d.child(div().p_2().child(self.t(K::NoResults)))
@@ -353,79 +505,100 @@ impl Workbench {
                 .children(matches.into_iter().map(|(i, path)| {
                     let open = path.clone();
                     let reveal = path.clone();
+                    let remove = path.clone();
                     row()
                         .id(("recent", i))
                         .group("recent")
-                        .h(px(34.))
+                        .h(px(52.))
+                        .flex_shrink_0()
+                        .tab_index(0)
+                        .role(Role::Button)
+                        .aria_label(path.display().to_string())
+                        .debug_selector(move || format!("recent-row-{i}"))
+                        .focus_visible(move |d| {
+                            d.border_2().border_color(rgb(ui.accent_brand)).px(px(6.))
+                        })
                         .rounded(px(ROW_RADIUS))
                         .px(px(8.))
-                        .gap(px(6.))
+                        .gap(px(10.))
                         .cursor_pointer()
                         .hover(move |d| d.bg(rgb(ui.bg_elevated)))
                         .on_click(cx.listener(move |s, _, w, cx| s.open(open.clone(), w, cx)))
-                        .child(if path.extension().is_some() {
-                            typeditor_sidebar::panels::FileKind::document_icon(
-                                path,
-                                false,
-                                self.theme.mode(),
-                            )
-                        } else {
-                            div()
-                                .size(px(16.))
-                                .child(icon("folder", 16., ui.text_secondary))
-                        })
+                        .child(
+                            project_badge(&name(path), false, self.theme, w)
+                                .debug_selector(move || format!("recent-badge-{i}")),
+                        )
                         .child(
                             col()
                                 .flex_1()
                                 .min_w_0()
-                                .line_height(px(16.))
+                                .line_height(px(18.))
                                 .text_size(px(13.))
-                                .child(div().truncate().text_ellipsis_middle().child(name(path)))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .text_ellipsis_middle()
+                                        .child(name(path)),
+                                )
                                 .child(
                                     div()
                                         .truncate()
                                         .text_ellipsis_middle()
-                                        .text_size(px(11.5))
-                                        .line_height(px(14.))
-                                        .text_color(rgb(ui.text_secondary))
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(rgb(ui.text_muted))
                                         .child(path.display().to_string()),
                                 ),
                         )
                         .child(
-                            self.action(("reveal", i), "", false, cx, move |_, w, cx| {
-                                let path = reveal.clone();
-                                work(
-                                    w,
-                                    cx,
-                                    move || typeditor_sidebar::panels::reveal(&path),
-                                    |s, r, _, cx| {
-                                        if let Err(e) = r {
-                                            s.notify_error(K::OpenFailed, e, cx)
-                                        }
-                                    },
+                            row()
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .child(
+                                    self.action(("reveal", i), "", false, cx, move |_, w, cx| {
+                                        let path = reveal.clone();
+                                        work(
+                                            w,
+                                            cx,
+                                            move || typeditor_sidebar::panels::reveal(&path),
+                                            |s, r, _, cx| {
+                                                if let Err(e) = r {
+                                                    s.notify_error(K::OpenFailed, e, cx)
+                                                }
+                                            },
+                                        )
+                                    })
+                                    .size(px(24.))
+                                    .p_0()
+                                    .icon_hint(self.t(K::RevealInFileManager))
+                                    .child(icon("external", 14., ui.text_secondary))
+                                    .tab_index(0)
+                                    .invisible()
+                                    .focus_visible(move |d| {
+                                        d.visible().border_2().border_color(rgb(ui.accent_brand))
+                                    })
+                                    .group_hover("recent", |d| d.visible()),
                                 )
-                            })
-                            .size(px(24.))
-                            .p_0()
-                            .icon_hint(self.t(K::RevealInFileManager))
-                            .child(icon("external", 14., ui.text_secondary))
-                            .invisible()
-                            .group_hover("recent", |d| d.visible()),
-                        )
-                        .child(
-                            self.action(("remove", i), "", false, cx, move |s, _, cx| {
-                                if i < s.settings.recent.len() {
-                                    s.settings.recent.remove(i);
-                                    s.settings.persist(cx);
-                                    cx.notify()
-                                }
-                            })
-                            .size(px(24.))
-                            .p_0()
-                            .icon_hint(self.t(K::RemoveRecent))
-                            .child(icon("x", 14., ui.text_secondary))
-                            .invisible()
-                            .group_hover("recent", |d| d.visible()),
+                                .child(
+                                    self.action(("remove", i), "", false, cx, move |s, _, cx| {
+                                        if s.settings.recent.get(i) == Some(&remove) {
+                                            s.settings.recent.remove(i);
+                                            s.settings.persist(cx);
+                                            cx.notify()
+                                        }
+                                    })
+                                    .size(px(24.))
+                                    .p_0()
+                                    .icon_hint(self.t(K::RemoveRecent))
+                                    .child(icon("x", 14., ui.text_secondary))
+                                    .tab_index(0)
+                                    .invisible()
+                                    .focus_visible(move |d| {
+                                        d.visible().border_2().border_color(rgb(ui.accent_brand))
+                                    })
+                                    .group_hover("recent", |d| d.visible()),
+                                ),
                         )
                 })),
         )
@@ -466,40 +639,98 @@ mod tests {
     }
 
     #[test]
+    fn stable_monograms_use_words_or_whole_graphemes() {
+        for (name, badge) in [
+            ("project-alpha", "PA"),
+            ("my project", "MP"),
+            ("single", "SI"),
+            ("一", "一"),
+            ("论文集", "论文"),
+            ("a\u{301}bc", "A\u{301}B"),
+        ] {
+            assert_eq!(initials(name), badge);
+        }
+    }
+
+    #[test]
+    fn welcome_tiles_reflow_and_recent_badges_keep_the_sidebar_rail() {
+        for light in [false, true] {
+            let (app, mut v, shell) = welcome_window(light, light);
+            for (width, columns) in [(1200., 4), (640., 4), (560., 4), (419., 2), (203., 1)] {
+                v.simulate_resize(size(px(width), px(720.)));
+                v.run_until_parked();
+                assert_eq!(v.debug_bounds("compact-navigation").is_some(), width < 640.);
+                let tiles = [
+                    "welcome-tile-new-folder",
+                    "welcome-tile-folder-open",
+                    "welcome-tile-document",
+                    "welcome-tile-academic",
+                ]
+                .map(|id| v.debug_bounds(id).expect(id));
+                for (i, tile) in tiles.iter().enumerate() {
+                    assert_eq!(tile.size, size(px(52.), px(52.)));
+                    assert_eq!(
+                        tile.top() == tiles[0].top(),
+                        i < columns,
+                        "{width} {tiles:?}"
+                    );
+                    assert!(tile.left() >= px(0.) && tile.right() <= px(width));
+                }
+            }
+            v.simulate_resize(size(px(1200.), px(720.)));
+            v.update(|_, cx| {
+                shell.update(cx, |s, cx| {
+                    s.settings.recent.push(PathBuf::from("Project Alpha"));
+                    cx.notify();
+                })
+            });
+            v.run_until_parked();
+            let badge = v.debug_bounds("recent-badge-0").expect("project initials");
+            let row = v.debug_bounds("recent-row-0").expect("recent project");
+            assert_eq!(badge.size, size(px(28.), px(28.)));
+            assert_eq!(row.size.height, px(52.));
+            assert_eq!(badge.center().y, row.center().y);
+            assert_eq!(row.left(), px(240. + 24.));
+            assert_eq!(badge.left(), row.left() + px(8.));
+            app.quit();
+        }
+    }
+
+    #[test]
     fn welcome_rows_share_a_rail_and_move_the_selection_on_click() {
         for (light, english) in [(false, false), (false, true), (true, false), (true, true)] {
             let (app, mut v, shell) = welcome_window(light, english);
             let theme = v.update(|_, cx| shell.read(cx).theme);
             let wash = theme.active_surface(theme.ui().bg_sidebar);
-            for (width, rail) in [(560., 160.), (1200., 240.), (1440., 240.)] {
+            for (width, rail) in [(640., 220.), (820., 230.), (1200., 240.), (1440., 240.)] {
                 v.simulate_resize(size(px(width), px(720.)));
                 v.run_until_parked();
                 let nav = v.debug_bounds("welcome-nav").expect("navigation rail");
                 assert_eq!(nav.size.width, px(rail));
                 let rows = [
-                    "home-tab-folder-open",
-                    "home-tab-academic",
-                    "home-tab-appearance",
+                    "home-tab-WelcomeProjects",
+                    "home-tab-WelcomeTemplates",
+                    "home-tab-WelcomeCustomize",
                 ]
                 .map(|id| v.debug_bounds(id).expect(id));
                 let labels = [
-                    "home-label-folder-open",
-                    "home-label-academic",
-                    "home-label-appearance",
+                    "home-label-WelcomeProjects",
+                    "home-label-WelcomeTemplates",
+                    "home-label-WelcomeCustomize",
                 ]
                 .map(|id| v.debug_bounds(id).expect(id));
                 for (row, label) in rows.into_iter().zip(labels) {
                     assert_eq!(row.left(), nav.left() + px(10.));
-                    assert!(row.size.width >= nav.size.width - px(32.));
+                    assert_eq!(row.size.width, nav.size.width - px(20.));
                     assert_eq!(row.size, size(rows[0].size.width, px(30.)));
-                    assert_eq!(label.left(), row.left() + px(10. + 16. + 8.));
+                    assert_eq!(label.left(), row.left() + px(14.));
                     assert!(label.right() <= row.right() - px(10.));
                 }
                 for (active, target) in rows.iter().enumerate() {
                     v.simulate_click(target.center(), Default::default());
                     v.run_until_parked();
                     v.update(|w, cx| {
-                        assert_eq!(shell.read(cx).home.tab, HOME_TABS[active].0);
+                        assert_eq!(shell.read(cx).home.tab, HOME_TABS[active]);
                         let quads = w.painted_quads();
                         for (i, row) in rows.iter().enumerate() {
                             let selected = quads.iter().any(|q| {

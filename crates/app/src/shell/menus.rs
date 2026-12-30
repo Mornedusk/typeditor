@@ -1,6 +1,7 @@
 //! Native menu commands and tab operations share one floating menu.
 //! Commands are typed values, so dispatch never holds a stale view or file path.
 use super::*;
+use typeditor_editor::contracts::EditorSelection;
 use typeditor_sidebar::{
     contracts::RowId,
     panels::{Command as FileCommand, FileKind, FileScope},
@@ -8,7 +9,9 @@ use typeditor_sidebar::{
 
 #[derive(Clone)]
 pub(super) enum Command {
-    Editor(EntityId, K),
+    Editor(EntityId, EditorSelection, EditorAction),
+    MainEntry(PathBuf, PathBuf),
+    Welcome(K),
     File(RowId, FileCommand),
     Recent(PathBuf),
     Scope(FileScope),
@@ -32,12 +35,54 @@ struct Columns {
 
 // Keep the measured and rendered menu columns in logical pixels.
 const ROW_PADDING: f32 = 8.;
-const COLUMN_GAP: f32 = 8.;
+const MENU_INSET: f32 = 6.;
+const MENU_MARGIN: f32 = 8.;
+const ROW_HEIGHT: f32 = 26.;
+const ICON_COLUMN: f32 = 20.;
+const COLUMN_GAP: f32 = 6.;
 const SHORTCUT_GAP: f32 = 16.;
 const ICON_SIZE: f32 = 16.;
 const CHECK_SIZE: f32 = 14.;
 const LABEL_SIZE: f32 = 13.;
 const DETAIL_SIZE: f32 = 12.;
+
+// GPUI's snap margin only applies after an edge crosses the viewport.
+// Flip inside the safe rectangle first, then clamp even a near-edge anchor.
+fn menu_origin(at: Pixels, extent: Pixels, limit: Pixels, prefer_before: bool) -> Pixels {
+    let start = px(MENU_MARGIN);
+    let end = limit - start;
+    let before = at - start;
+    let after = end - at;
+    let flip = if prefer_before {
+        before >= extent || before >= after
+    } else {
+        after < extent && before > after
+    };
+    let origin = if flip { at - extent } else { at };
+    origin.clamp(start, (end - extent).max(start))
+}
+
+fn label_width(w: &Window, label: &str) -> Pixels {
+    let mut run = w.text_style().to_run(label.len());
+    run.font.weight = FontWeight::SEMIBOLD;
+    w.text_system()
+        .shape_line(label.to_owned().into(), px(LABEL_SIZE), &[run], None)
+        .width
+        .ceil()
+        .max(surface::advance(w, label, LABEL_SIZE))
+}
+
+// The shell asset set has no lightbulb yet. Use the same monochrome 16 px mask grammar.
+fn menu_icon(glyph: &'static str, ink: u32) -> Div {
+    if glyph == "lightbulb" {
+        const BULB: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M6 11c0-2-2.5-2.5-2.5-5.5a4.5 4.5 0 0 1 9 0C12.5 8.5 10 9 10 11zM6.5 13h3M7.5 15h1"/></svg>"#;
+        div()
+            .size(px(ICON_SIZE))
+            .child(svg().data(BULB).size(px(ICON_SIZE)).text_color(rgb(ink)))
+    } else {
+        chrome::command_icon(glyph, ICON_SIZE, ink)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct MenuRow {
@@ -69,6 +114,10 @@ impl MenuRow {
             divider: false,
             checked: false,
         }
+    }
+    pub(super) fn shortcut(mut self, key: &str) -> Self {
+        self.shortcut = Some(dialogs::keys(key));
+        self
     }
     pub fn description(mut self, description: Option<String>) -> Self {
         self.description = description;
@@ -104,7 +153,7 @@ impl MenuRow {
     }
 
     fn measured_width(&self, w: &Window, columns: Columns) -> Pixels {
-        let inset = px(2. * (ROW_INSET + ROW_PADDING));
+        let inset = px(2. * (MENU_INSET + ROW_PADDING));
         if self.is_heading() {
             let mut run = w.text_style().to_run(self.label.len());
             run.font.weight = FontWeight::SEMIBOLD;
@@ -115,13 +164,13 @@ impl MenuRow {
                     .ceil();
         }
         // advance shapes the full run with the window font and rounds up.
-        let mut text = surface::advance(w, &self.label, LABEL_SIZE);
+        let mut text = label_width(w, &self.label);
         if let Some(desc) = &self.description {
             text = text.max(surface::advance(w, desc, DETAIL_SIZE));
         }
         let mut width = text + inset;
         if columns.icons {
-            width += px(ICON_SIZE + COLUMN_GAP);
+            width += px(ICON_COLUMN + COLUMN_GAP);
         }
         if columns.checks {
             width += px(CHECK_SIZE + COLUMN_GAP);
@@ -132,7 +181,9 @@ impl MenuRow {
         width
     }
     pub fn frame(id: impl Into<ElementId>, theme: Theme, active: bool) -> Stateful<Div> {
-        Self::item_frame(id, theme, active, true)
+        Self::item_frame(id, theme, active, true).when(!active, |d| {
+            d.hover(move |d| d.bg(rgb(theme.active_surface(theme.popup_bg()))))
+        })
     }
 
     fn item_frame(
@@ -141,19 +192,17 @@ impl MenuRow {
         active: bool,
         enabled: bool,
     ) -> Stateful<Div> {
-        let hover = theme.hover_surface(theme.popup_bg());
+        let selected = theme.active_surface(theme.popup_bg());
         row()
             .id(id)
-            .h(px(24.))
+            .h(px(ROW_HEIGHT))
             .flex_shrink_0()
             .rounded(px(ROW_RADIUS))
             .px_2()
             .gap_2()
             .when(enabled && active, |d| {
-                d.bg(rgb(theme.selected_bg()))
-                    .font_weight(FontWeight::SEMIBOLD)
+                d.bg(rgb(selected)).font_weight(FontWeight::SEMIBOLD)
             })
-            .when(enabled && !active, |d| d.hover(move |d| d.bg(rgb(hover))))
     }
 
     fn render(
@@ -184,7 +233,8 @@ impl MenuRow {
         }
         let ink = self.leading_ink(theme);
         Self::item_frame(("menu-row", i), theme, active, self.enabled)
-            .h(px(26.))
+            .line_height(px(18.))
+            .text_color(rgb(theme.ui().text_primary))
             .px(px(ROW_PADDING))
             .gap(px(COLUMN_GAP))
             .text_size(px(LABEL_SIZE))
@@ -204,19 +254,30 @@ impl MenuRow {
             })
             .when(self.enabled && interactive, |d| {
                 let command = self.command.clone();
-                d.cursor_pointer().on_click(cx.listener(move |s, _, w, cx| {
-                    cx.stop_propagation();
-                    s.finish_menu(Some(command.clone()), w, cx);
-                }))
+                d.cursor_pointer()
+                    .on_mouse_move(cx.listener(move |s, _, _, cx| {
+                        if let Some(active) = s.overlay.menu.as_mut()
+                            && active.menu.selected != Some(i)
+                        {
+                            active.menu.selected = Some(i);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.finish_menu(Some(command.clone()), w, cx);
+                    }))
             })
             .when(columns.icons, |d| {
                 d.child(
-                    div()
-                        .size(px(ICON_SIZE))
+                    row()
+                        .justify_center()
+                        .w(px(ICON_COLUMN))
+                        .h(px(ICON_SIZE))
                         .flex_shrink_0()
                         .when_some(self.glyph, |d, g| {
                             d.debug_selector(move || format!("menu-icon-{i}"))
-                                .child(chrome::command_icon(g, ICON_SIZE, ink))
+                                .child(menu_icon(g, ink))
                         }),
                 )
             })
@@ -228,6 +289,7 @@ impl MenuRow {
                         div()
                             .debug_selector(move || format!("menu-option-label-{i}"))
                             .truncate()
+                            .text_ellipsis_middle()
                             .child(self.label.clone()),
                     )
                     .when_some(self.description.clone(), |d, text| {
@@ -247,10 +309,11 @@ impl MenuRow {
                     div()
                         .debug_selector(move || format!("menu-shortcut-{i}"))
                         .ml(px(SHORTCUT_GAP - COLUMN_GAP))
-                        .min_w_0()
-                        .truncate()
+                        .flex_shrink_0()
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::NORMAL)
                         .text_size(px(DETAIL_SIZE))
-                        .text_color(rgb(ink))
+                        .text_color(rgb(theme.ui().text_muted))
                         .child(keys),
                 )
             })
@@ -338,16 +401,61 @@ impl ContextMenu {
         } else {
             px(0.)
         };
-        let width = self
+        let height = self
             .items
             .iter()
-            .map(|item| item.measured_width(w, columns) + rounding)
-            .fold(px(176.), Pixels::max)
-            .min((w.viewport_size().width - px(12.)).max(px(0.)));
+            .map(|item| {
+                let row = if item.description.is_some() {
+                    42.
+                } else {
+                    ROW_HEIGHT
+                };
+                row + if item.divider { 9. } else { 0. }
+            })
+            .sum::<f32>()
+            + 2. * MENU_INSET;
+        let limit = w.viewport_size();
+        let max_height = (limit.height - px(2. * MENU_MARGIN)).max(px(0.));
+        let gutter = if px(height) > max_height {
+            px(10.)
+        } else {
+            px(0.)
+        };
+        let editor = self
+            .items
+            .first()
+            .is_some_and(|row| matches!(row.command, Command::Editor(..)));
+        let desired = if editor {
+            let labels = self
+                .items
+                .iter()
+                .map(|r| label_width(w, &r.label))
+                .max()
+                .unwrap_or_default();
+            let keys = self
+                .items
+                .iter()
+                .filter_map(|r| r.shortcut.as_deref())
+                .map(|k| surface::advance(w, k, DETAIL_SIZE))
+                .max()
+                .unwrap_or_default();
+            (px(70.) + labels + keys).max(px(248.))
+        } else {
+            self.items
+                .iter()
+                .map(|item| item.measured_width(w, columns) + rounding)
+                .fold(px(176.), Pixels::max)
+        };
+        let width = (desired + gutter).min((limit.width - px(2. * MENU_MARGIN)).max(px(0.)));
+        let (ambient, contact) = match theme.mode() {
+            ThemeMode::Dark => (0.32, 0.18),
+            ThemeMode::Light => (0.10, 0.06),
+        };
         let body = col()
             .id("menu-body")
             .min_h_0()
             .overflow_y_scroll()
+            .pr(gutter)
             .track_scroll(&self.scroll)
             .children(self.items.iter().enumerate().map(|(i, item)| {
                 col()
@@ -362,19 +470,37 @@ impl ContextMenu {
                                 .bg(rgb(theme.mode().surfaces().control_border)),
                         )
                     })
-                    .child(item.render(
-                        i,
-                        self.selected == Some(i),
-                        focus.is_some(),
-                        columns,
-                        theme,
-                        cx,
-                    ))
+                    .child(
+                        item.render(
+                            i,
+                            self.selected == Some(i),
+                            focus.is_some(),
+                            columns,
+                            theme,
+                            cx,
+                        )
+                        .when(
+                            width < desired + gutter && item.enabled && item.description.is_none(),
+                            |row| {
+                                let label = item.label.clone();
+                                row.tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                            },
+                        ),
+                    )
             }));
+        let position = point(
+            menu_origin(self.anchor.x, width, limit.width, false),
+            menu_origin(
+                self.anchor.y,
+                px(height).min(max_height),
+                limit.height,
+                self.corner == Anchor::BottomLeft,
+            ),
+        );
         let card = surface::popover(
             theme,
             motion,
-            if self.corner == Anchor::BottomLeft {
+            if position.y < self.anchor.y {
                 surface::PopoverOrigin::Bottom
             } else {
                 surface::PopoverOrigin::Top
@@ -385,17 +511,20 @@ impl ContextMenu {
         .debug_selector(|| "workbench-menu".into())
         .occlude()
         .w(width)
-        .max_h(w.viewport_size().height - px(12.))
-        .p(px(ROW_INSET - 1.)) // popup_frame already contributes a 1 px border.
+        .max_h(max_height)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(8.), black().opacity(ambient)).blur_radius(px(24.)),
+            BoxShadow::new(px(0.), px(2.), black().opacity(contact)).blur_radius(px(6.)),
+        ])
+        .p(px(MENU_INSET - 1.)) // popup_frame already contributes a 1 px border.
         .when(focus.is_some(), |d| {
             d.on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss_menu(w, cx)))
         })
         .child(body);
         deferred(
             anchored()
-                .anchor(self.corner)
-                .position(self.anchor)
-                .snap_to_window_with_margin(px(6.))
+                .position(position)
+                .snap_to_window_with_margin(px(MENU_MARGIN))
                 .child(surface::interactive(card, focus.is_some())),
         )
         .with_priority(3)
@@ -451,8 +580,9 @@ impl Workbench {
             .filter(|item| !item.enabled && !item.is_heading())
         {
             let reason = item
-                .description
-                .clone()
+                .disabled_hint
+                .take()
+                .or_else(|| item.description.clone())
                 .unwrap_or_else(|| match item.command {
                     Command::Title(title::MenuCommand::Run(K::StopCompile)) => {
                         self.t(K::WaitingForBuild)
@@ -462,7 +592,7 @@ impl Workbench {
                     {
                         self.t(K::OpenFile)
                     }
-                    Command::Editor(_, K::JumpToPreview) => self.t(K::WaitingForLayout),
+                    Command::Editor(_, _, EditorAction::Preview) => self.t(K::WaitingForLayout),
                     _ => self.t(K::Disabled),
                 });
             item.disabled_hint = Some(if reason == self.t(K::Disabled) {
@@ -529,7 +659,20 @@ impl Workbench {
                 .sidebar
                 .update(cx, |s, cx| s.update_model(cx, |m| m.collapse_files())),
             Some(Command::Create(dir, folder)) => self.new_item(dir, folder, w, cx),
-            Some(Command::Editor(id, key)) => self.editor_action(id, key, w, cx),
+            Some(Command::Editor(id, selection, action)) => {
+                self.editor_action(id, selection, action, w, cx)
+            }
+            Some(Command::Welcome(key)) => self.home_action(key, w, cx),
+            Some(Command::MainEntry(root, path)) => {
+                if self
+                    .session
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.root() == root && root.join(p.main()) != path)
+                {
+                    self.intent(AppIntent::SetMainEntry(path), w, cx);
+                }
+            }
             Some(Command::Title(op)) => self.menu_command(&op, w, cx),
             Some(Command::Harness(choice)) => self.select_harness(choice, w, cx),
             Some(Command::Attach(id, path)) => self.attach_file(id, path, w, cx),
@@ -567,6 +710,90 @@ impl Workbench {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditorAction {
+    Context,
+    Cut,
+    Copy,
+    Paste,
+    Definition,
+    References,
+    Preview,
+    Rename,
+    Format,
+    Chat,
+}
+
+impl EditorAction {
+    const GROUPS: [&'static [Self]; 5] = [
+        &[Self::Context],
+        &[Self::Cut, Self::Copy, Self::Paste],
+        &[Self::Definition, Self::References, Self::Preview],
+        &[Self::Rename, Self::Format],
+        &[Self::Chat],
+    ];
+
+    fn row(
+        self,
+        s: &Workbench,
+        editor: EntityId,
+        selection: EditorSelection,
+        event: &EditorContextMenuRequested,
+    ) -> MenuRow {
+        let localized = |zh: &str, en: &str| {
+            if s.settings.english {
+                en.to_owned()
+            } else {
+                zh.to_owned()
+            }
+        };
+        let (label, icon, keys) = match self {
+            Self::Context => (
+                localized("显示快速修复", "Show Context Actions"),
+                "lightbulb",
+                "Alt+Enter",
+            ),
+            Self::Cut => (s.t(K::Cut), "cut", "Ctrl+X"),
+            Self::Copy => (s.t(K::Copy), "copy", "Ctrl+C"),
+            Self::Paste => (s.t(K::Paste), "paste", "Ctrl+V"),
+            Self::Definition => (localized("转到定义", "Go to Definition"), "external", "F12"),
+            Self::References => (
+                localized("查找引用", "Find References"),
+                "link",
+                "Shift+F12",
+            ),
+            Self::Preview => (
+                localized("跳转到预览", "Jump to Preview"),
+                "locate-current",
+                "F4",
+            ),
+            Self::Rename => (localized("重命名符号", "Rename Symbol"), "write", "F2"),
+            Self::Format => (s.t(K::FormatDocument), "format", "Alt+Shift+F"),
+            Self::Chat => (s.t(K::AddToChat), "agent", "Ctrl+L"),
+        };
+        let reason = match self {
+            Self::Cut | Self::Copy if !event.has_selection => {
+                Some(localized("请先选择文本", "Select text first"))
+            }
+            Self::Paste if !event.can_paste => {
+                Some(localized("剪贴板中没有可粘贴的文本", "No text to paste"))
+            }
+            Self::Preview if !event.has_cursor_jump => Some(s.t(K::WaitingForLayout)),
+            Self::Format | Self::Cut | Self::Paste | Self::Rename | Self::Context
+                if s.session.closing.is_some() =>
+            {
+                Some(localized("文档正在关闭", "Document is closing"))
+            }
+            _ => None,
+        };
+        let mut row = MenuRow::new(label, Some(icon), Command::Editor(editor, selection, self))
+            .shortcut(keys)
+            .enabled(reason.is_none());
+        row.disabled_hint = reason;
+        row
+    }
+}
+
 impl Workbench {
     pub(super) fn editor_menu(
         &mut self,
@@ -575,41 +802,51 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let row =
-            |key, icon| MenuRow::new(self.t(key), icon, Command::Editor(editor.entity_id(), key));
-        let items = [
-            row(K::Cut, Some("cut")).enabled(e.has_selection),
-            row(K::Copy, Some("copy")).enabled(e.has_selection),
-            row(K::Paste, Some("paste")).enabled(e.can_paste),
-            row(K::SelectAll, Some("select-all")),
-            row(K::FormatDocument, Some("format")).divider(true),
-            row(K::JumpToPreview, Some("preview")).enabled(e.has_cursor_jump),
-            row(K::ToggleInlineMath, Some("inline-math"))
-                .divider(true)
-                .checked(e.inline_math),
-            row(K::ToggleMinimap, Some("minimap")).checked(e.minimap),
-        ];
-        self.open_menu(ContextMenu::new(e.position, items), w, cx)
+        let selection = editor.read(cx).selection();
+        let items = EditorAction::GROUPS.into_iter().flat_map(|group| {
+            group.iter().enumerate().map(|(i, action)| {
+                action
+                    .row(self, editor.entity_id(), selection, e)
+                    .divider(i == 0)
+            })
+        });
+        let mut menu = ContextMenu::new(e.position, items);
+        menu.selected = menu.items.iter().position(|row| row.enabled);
+        self.open_menu(menu, w, cx)
     }
-    fn editor_action(&mut self, id: EntityId, key: K, w: &mut Window, cx: &mut Cx) {
-        let Some(editor) = self.editor().filter(|e| e.entity_id() == id) else {
+
+    fn editor_action(
+        &mut self,
+        id: EntityId,
+        selection: EditorSelection,
+        action: EditorAction,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(editor) = self
+            .editor()
+            .filter(|e| e.entity_id() == id && e.read(cx).selection() == selection)
+        else {
             return;
         };
-        if matches!(key, K::ToggleInlineMath | K::ToggleMinimap) {
-            self.toggle_editor_option(key, w, cx);
+        if self.session.closing.is_some() || editor.read(cx).is_composing(cx) {
             return;
         }
-        editor.update(cx, |v, cx| match key {
-            K::Copy => v.copy(cx),
-            K::Cut => v.cut(w, cx),
-            K::Paste => v.paste(w, cx),
-            K::SelectAll => v.select_all(w, cx),
-            K::JumpToPreview => v.request_jump_to_preview(cx),
-            K::FormatDocument => {
+        // EditorView owns the live LSP binding and its unavailable-service notice.
+        match action {
+            EditorAction::Chat => self.add_to_chat(w, cx),
+            EditorAction::Context => editor.update(cx, |v, cx| v.trigger_code_actions(w, cx)),
+            EditorAction::Copy => editor.update(cx, |v, cx| v.copy(cx)),
+            EditorAction::Cut => editor.update(cx, |v, cx| v.cut(w, cx)),
+            EditorAction::Paste => editor.update(cx, |v, cx| v.paste(w, cx)),
+            EditorAction::Definition => editor.update(cx, |v, cx| v.goto_definition(w, cx)),
+            EditorAction::References => editor.update(cx, |v, cx| v.find_references(w, cx)),
+            EditorAction::Preview => editor.update(cx, |v, cx| v.request_jump_to_preview(cx)),
+            EditorAction::Rename => editor.update(cx, |v, cx| v.start_rename(w, cx)),
+            EditorAction::Format => editor.update(cx, |v, cx| {
                 v.format_document(w, cx);
-            }
-            _ => {}
-        });
+            }),
+        }
     }
     fn creation_rows(&self, dir: &Path, divider: bool) -> [MenuRow; 2] {
         [
@@ -691,5 +928,169 @@ fn menu_commands_never_inherit_title_or_file_colors() {
                 theme.ui().text_muted
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+mod tests {
+    use super::super::tests::{WORKFLOW, project_window};
+    use super::*;
+    use std::prelude::v1::test;
+    use typeditor_editor::contracts::LspEditorEvent;
+
+    fn request(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
+        v.update(|_, cx| {
+            let editor = shell.read(cx).editor().expect("editor");
+            editor.update(cx, |_, cx| {
+                cx.emit(EditorContextMenuRequested {
+                    position: point(px(1438.), px(896.)),
+                    has_selection: false,
+                    can_paste: false,
+                    has_cursor_jump: true,
+                    inline_math: false,
+                    minimap: false,
+                })
+            });
+        });
+        v.run_until_parked();
+    }
+
+    #[test]
+    fn editor_popup_has_five_groups_and_inset_selection() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Hello");
+        for light in [false, true] {
+            v.update(|_, cx| {
+                shell.update(cx, |s, cx| {
+                    s.settings.light = light;
+                    s.settings.english = light;
+                    s.theme = s.settings.theme();
+                    s.tr = s.settings.bundle();
+                    cx.notify();
+                })
+            });
+            request(&mut v, &shell);
+            let card = v.debug_bounds("workbench-menu").expect("editor menu");
+            let row = v.debug_bounds("menu-row-0").expect("quick fix");
+            let icon = v.debug_bounds("menu-icon-0").expect("bulb");
+            let label = v
+                .debug_bounds("menu-option-label-0")
+                .expect("context actions");
+            let keys = v.debug_bounds("menu-shortcut-0").expect("shortcut");
+            assert_eq!(card.size.height, px(308.));
+            assert!(
+                card.size.width >= px(248.)
+                    && card.right() <= px(1432.)
+                    && card.bottom() <= px(892.)
+            );
+            assert_eq!(row.size.height, px(26.));
+            assert_eq!(row.left() - card.left(), px(6.));
+            assert_eq!(row.top() - card.top(), px(6.));
+            assert_eq!(icon.left() - card.left(), px(14.));
+            assert_eq!(icon.size.width, px(20.));
+            assert_eq!(label.left() - card.left(), px(40.));
+            assert_eq!(keys.right(), card.right() - px(14.));
+            assert!(keys.left() - label.right() >= px(16.));
+            v.update(|w, cx| {
+                let s = shell.read(cx);
+                let menu = &s.overlay.menu.as_ref().expect("active").menu;
+                assert_eq!(menu.items.len(), 10);
+                assert_eq!(
+                    menu.items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, item)| item.divider.then_some(i))
+                        .collect::<Vec<_>>(),
+                    [1, 4, 7, 9]
+                );
+                for (item, keys) in menu.items.iter().zip([
+                    "Alt+Enter",
+                    "Ctrl+X",
+                    "Ctrl+C",
+                    "Ctrl+V",
+                    "F12",
+                    "Shift+F12",
+                    "F4",
+                    "F2",
+                    "Alt+Shift+F",
+                    "Ctrl+L",
+                ]) {
+                    assert_eq!(item.shortcut, Some(dialogs::keys(keys)));
+                    if item.enabled {
+                        assert_eq!(item.leading_ink(s.theme), s.ui().text_secondary);
+                    }
+                }
+                let wash = s.theme.active_surface(s.theme.popup_bg());
+                assert!(
+                    w.painted_quads()
+                        .iter()
+                        .any(|q| q.bounds == row.scale(w.scale_factor())
+                            && q.corner_radii.top_left == px(4.).scale(w.scale_factor())
+                            && q.background == rgb(wash).into())
+                );
+            });
+            v.simulate_keystrokes("down");
+            v.run_until_parked();
+            v.update(|_, cx| {
+                assert_eq!(
+                    shell
+                        .read(cx)
+                        .overlay
+                        .menu
+                        .as_ref()
+                        .expect("active")
+                        .menu
+                        .selected,
+                    Some(4)
+                )
+            });
+            v.simulate_keystrokes("escape");
+            v.run_until_parked();
+        }
+        app.quit();
+    }
+
+    #[test]
+    fn editor_menu_reaches_real_lsp_methods_and_rejects_changed_selection() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Hello");
+        let notices = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _observer = v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let editor = s.editor().expect("editor");
+                editor.update(cx, |e, cx| e.set_lsp_client(None, None, cx));
+                let count = notices.clone();
+                cx.subscribe(&editor, move |_, _, event: &LspEditorEvent, _| {
+                    if matches!(event, LspEditorEvent::LspNotice(_)) {
+                        count.set(count.get() + 1);
+                    }
+                })
+            })
+        });
+        for (i, id) in ["menu-row-0", "menu-row-4", "menu-row-5", "menu-row-7"]
+            .into_iter()
+            .enumerate()
+        {
+            request(&mut v, &shell);
+            let row = v.debug_bounds(id).expect(id);
+            v.simulate_click(row.center(), Default::default());
+            v.run_until_parked();
+            assert_eq!(notices.get(), i + 1);
+        }
+        request(&mut v, &shell);
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let action = s.overlay.menu.as_ref().expect("menu").menu.items[0]
+                    .command
+                    .clone();
+                s.editor()
+                    .expect("editor")
+                    .update(cx, |v, cx| v.select_all(w, cx));
+                s.finish_menu(Some(action), w, cx);
+            })
+        });
+        v.run_until_parked();
+        assert_eq!(notices.get(), 4);
+        app.quit();
     }
 }

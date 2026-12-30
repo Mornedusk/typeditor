@@ -3,22 +3,14 @@ use super::*;
 use settings::Label as L;
 use std::collections::HashSet;
 
-pub(super) const LOG_LIMIT: usize = 2000;
-pub(super) fn push<T>(items: &mut VecDeque<T>, item: T, limit: usize) {
-    if items.len() >= limit {
-        items.pop_front();
-    }
-    items.push_back(item)
-}
-
 #[derive(Default)]
 pub(super) struct Problems {
-    items: Vec<DiagnosticItem>,
+    pub(super) items: Arc<[DiagnosticItem]>,
     rows: Vec<ProblemRow>,
     collapsed: HashSet<Option<PathBuf>>,
     counts: HashMap<Option<PathBuf>, (usize, usize)>,
-    errors: usize,
-    warnings: usize,
+    pub(super) errors: usize,
+    pub(super) warnings: usize,
 }
 #[derive(Clone, Copy)]
 enum ProblemRow {
@@ -27,12 +19,26 @@ enum ProblemRow {
     Hint(usize, usize),
 }
 impl Problems {
-    pub fn new(items: Vec<DiagnosticItem>) -> Self {
+    pub(super) fn new(diagnostics: &[DiagnosticItem]) -> Self {
+        let mut seen = HashSet::new();
+        let mut items = diagnostics
+            .iter()
+            .filter(|d| {
+                seen.insert((
+                    d.file_path.as_ref(),
+                    d.severity,
+                    d.byte_range.as_ref(),
+                    d.message.as_str(),
+                ))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        items.sort_by(|a, b| (&a.file_path, a.line, a.col).cmp(&(&b.file_path, b.line, b.col)));
         let mut out = Self {
-            items,
+            items: items.into(),
             ..Default::default()
         };
-        for item in &out.items {
+        for item in out.items.iter() {
             let count = out.counts.entry(item.file_path.clone()).or_default();
             match item.severity {
                 Severity::Error => {
@@ -67,12 +73,6 @@ impl Problems {
             }
         }
     }
-}
-#[derive(Clone, Copy)]
-struct LogEntry {
-    build: BuildId,
-    ms: f64,
-    success: bool,
 }
 
 struct DiagnosticDetail {
@@ -130,10 +130,10 @@ pub(super) struct Drawer {
     pub open: bool,
     pub(super) tab: K,
     filter: Option<Severity>,
-    build: Option<BuildId>,
-    problems: Problems,
-    logs: VecDeque<LogEntry>,
-    scroll: [UniformListScrollHandle; 2],
+    pub(super) publication: Option<(BuildId, u64)>,
+    pub(super) problems: Problems,
+    pub(super) logs: build_log::BuildLog,
+    pub(super) scroll: [UniformListScrollHandle; 2],
 }
 impl Default for Drawer {
     fn default() -> Self {
@@ -141,9 +141,9 @@ impl Default for Drawer {
             open: false,
             tab: K::DrawerProblems,
             filter: None,
-            build: None,
+            publication: None,
             problems: Problems::default(),
-            logs: VecDeque::new(),
+            logs: build_log::BuildLog::default(),
             scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
         }
     }
@@ -160,27 +160,17 @@ impl Drawer {
             _ => {}
         }
     }
-    pub fn record(&mut self, next: &BuildPublication) {
-        let sample = LogEntry {
-            build: next.id,
-            ms: next.compile_ms,
-            success: next.outcome == CompileOutcome::Success,
-        };
-        let follow = self.scroll[1].is_scrolled_to_end() != Some(false);
-        push(&mut self.logs, sample, LOG_LIMIT);
-        if follow {
-            self.scroll[1].scroll_to_bottom()
-        }
-    }
-    pub fn apply(&mut self, build: BuildId, mut problems: Problems) {
-        self.build = Some(build);
+    pub fn apply(&mut self, build: BuildId, sequence: u64, mut problems: Problems) {
+        self.publication = Some((build, sequence));
         if self.filter.is_some() {
             problems.rebuild(self.filter)
         }
         self.problems = problems;
     }
     pub fn counts(&self, build: BuildId) -> Option<(usize, usize)> {
-        (self.build == Some(build)).then_some((self.problems.errors, self.problems.warnings))
+        self.publication
+            .is_some_and(|(id, _)| id == build)
+            .then_some((self.problems.errors, self.problems.warnings))
     }
     fn index(&self) -> usize {
         usize::from(self.tab == K::DrawerBuildLog)
@@ -222,119 +212,6 @@ impl Workbench {
         cx.notify();
     }
 
-    fn log_text(tr: &I18nBundle, sample: LogEntry) -> String {
-        let k = if sample.success {
-            K::Compile
-        } else {
-            K::CompileFailed
-        };
-        format!(
-            "{} {}.{}    {}    {}",
-            tr.text(K::BuildVersion),
-            sample.build.project_epoch,
-            sample.build.r#gen,
-            tr.text(k),
-            tr.fmt_compile_ms(sample.ms)
-        )
-    }
-
-    fn share_log(&mut self, export: bool, w: &mut Window, cx: &mut Cx) {
-        let logs = self.session.drawer.logs.clone();
-        if logs.is_empty() {
-            return;
-        }
-        let tr = self.tr.clone();
-        let caption = self.settings.label(L::ExportLog);
-        work(
-            w,
-            cx,
-            move || -> std::io::Result<Option<String>> {
-                let mut text = String::new();
-                for sample in logs {
-                    text.push_str(&Self::log_text(&tr, sample));
-                    text.push('\n');
-                }
-                if !export {
-                    return Ok(Some(text));
-                }
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title(caption)
-                    .set_file_name("typeditor.log")
-                    .add_filter("LOG", &["log"])
-                    .save_file()
-                {
-                    if !path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("log"))
-                    {
-                        return Err(std::io::ErrorKind::InvalidInput.into());
-                    }
-                    std::fs::write(path, text)?;
-                }
-                Ok(None)
-            },
-            |s, result, _, cx| match result {
-                Ok(Some(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                Ok(None) => {}
-                Err(err) => s.notify_error(K::SaveFailed, err, cx),
-            },
-        );
-    }
-
-    fn prepare_fix(&mut self, index: Option<usize>, w: &mut Window, cx: &mut Cx) {
-        let mut text = Self::fix_context(
-            &self.tr,
-            &self.session.drawer,
-            index,
-            self.settings.label(L::FixPrompt),
-        );
-        self.assistant.open = true;
-        self.assistant.copied = false;
-        self.assistant.draft.update(cx, |draft, cx| {
-            let current = draft.value().to_string();
-            if !current.trim().is_empty() {
-                text = format!("{current}\n\n{text}")
-            }
-            draft.set_value(text, w, cx);
-            draft.focus(w, cx)
-        });
-        cx.notify()
-    }
-
-    fn fix_context(tr: &I18nBundle, d: &Drawer, index: Option<usize>, mut text: String) -> String {
-        let diagnostics = match index {
-            Some(i) => d
-                .problems
-                .items
-                .get(i)
-                .map_or(&[][..], std::slice::from_ref),
-            None => &d.problems.items,
-        };
-        for item in diagnostics
-            .iter()
-            .filter(|item| item.severity == Severity::Error)
-            .take(5)
-        {
-            text.push('\n');
-            if let Some(path) = &item.file_path {
-                text.push_str(&path.display().to_string());
-                if let Some(line) = item.line {
-                    text.push_str(&format!(":{}", line + 1))
-                }
-                text.push_str("  ");
-            }
-            text.extend(item.message.chars().take(1200));
-            for hint in item.hints.iter().take(2) {
-                text.push_str("\n  ");
-                text.extend(hint.message.chars().take(400));
-            }
-        }
-        for sample in d.logs.iter().rev().take(5).rev() {
-            text.push('\n');
-            text.push_str(&Self::log_text(tr, *sample));
-        }
-        text
-    }
     fn drawer_rows(
         &mut self,
         range: std::ops::Range<usize>,
@@ -354,11 +231,7 @@ impl Workbench {
                     .rounded(px(ROW_RADIUS))
                     .hover(move |d| d.bg(rgb(ui.bg_elevated)));
                 if d.tab == K::DrawerBuildLog {
-                    let log = d.logs.get(i)?;
-                    return Some(
-                        base.child(Self::log_text(&self.tr, *log))
-                            .into_any_element(),
-                    );
+                    return self.log_row(i, base, cx);
                 }
                 self.problem_row(i, base.cursor_pointer(), cx)
             })
@@ -433,7 +306,8 @@ impl Workbench {
             color,
             location,
         } = detail;
-        let build = d.build;
+        let publication = d.publication;
+        let build = publication.map(|(id, _)| id);
         Some(
             base.when(matches!(visible, ProblemRow::Item(_)), |d| {
                 d.debug_selector(move || format!("problem-item-{idx}"))
@@ -461,7 +335,7 @@ impl Workbench {
                             false,
                             cx,
                             move |s, w, cx| {
-                                if s.session.drawer.build == build {
+                                if s.session.drawer.publication == publication {
                                     s.prepare_fix(Some(idx), w, cx)
                                 }
                             },
@@ -596,11 +470,32 @@ impl Workbench {
     }
 
     fn log_actions(&self, cx: &mut Cx) -> Stateful<Div> {
+        let active = self.session.drawer.logs.filtered;
         let mut actions = row()
             .id("log-actions")
             .min_w_0()
             .gap_1()
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .child(
+                self.panel_toggle(
+                    "filter-log",
+                    active,
+                    self.ui().bg_sidebar,
+                    cx,
+                    |s, _, cx| {
+                        let drawer = &mut s.session.drawer;
+                        drawer.logs.filtered = !drawer.logs.filtered;
+                        drawer.scroll[1].scroll_to_bottom();
+                        cx.notify()
+                    },
+                )
+                .debug_selector(|| "filter-log".into())
+                .tab_index(0)
+                .icon_hint(self.settings.label(L::LogIssues))
+                .size(px(24.))
+                .p_0()
+                .child(chrome::icon("warning", 14., self.ui().diagnostic_warning)),
+            );
         for (key, glyph) in [
             (L::ExportLog, "export"),
             (L::CopyLog, "copy"),
@@ -642,7 +537,7 @@ impl Workbench {
                 .session
                 .project
                 .as_ref()
-                .is_none_or(|p| Some(p.wanted) != d.build);
+                .is_none_or(|p| Some(p.wanted) != d.publication.map(|(id, _)| id));
         col()
             .debug_selector(|| "bottom-drawer".into())
             .size_full()
@@ -681,44 +576,5 @@ impl Workbench {
                     .min_h_0(),
                 )
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Drawer, LogEntry, Problems, Workbench};
-    use typeditor_core::contracts::{BuildId, DiagnosticItem, Severity};
-    use typeditor_theme::contracts::{I18nBundle, TextKey, Translator};
-
-    #[test]
-    fn fix_context_includes_selected_diagnostic_and_latest_five_log_lines() {
-        let tr = I18nBundle::default();
-        let mut drawer = Drawer::default();
-        let errors = ["first", "second"]
-            .into_iter()
-            .map(|msg| DiagnosticItem {
-                file_path: Some("章.typ".into()),
-                severity: Severity::Error,
-                line: Some(6),
-                col: Some(9),
-                byte_range: None,
-                message: msg.into(),
-                hints: vec![],
-            })
-            .collect();
-        drawer.apply(BuildId::new(1, 6), Problems::new(errors));
-        for generation in 1..=6 {
-            drawer.logs.push_back(LogEntry {
-                build: BuildId::new(1, generation),
-                ms: 25.,
-                success: false,
-            });
-        }
-        let draft = Workbench::fix_context(&tr, &drawer, Some(1), "修复".into());
-        assert!(draft.contains("章.typ:7  second"));
-        assert!(!draft.contains("first"));
-        assert_eq!(draft.matches(tr.text(TextKey::CompileFailed)).count(), 5);
-        assert!(draft.contains("1.6"));
-        assert!(!draft.contains("1.1"));
     }
 }

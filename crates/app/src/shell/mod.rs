@@ -2,6 +2,7 @@
 //! their EditorView, while the canvas survives every layout change.
 mod assets;
 mod assistant;
+mod build_log;
 mod chat;
 mod chrome;
 use chrome::IconHint;

@@ -1,5 +1,13 @@
 use super::*;
+use build_log::ExportPhase;
 use typeditor_export::engine::{ExportEngine, ExportError, ExportHandle};
+
+struct Running {
+    handle: ExportHandle,
+    build: BuildId,
+    pages: u32,
+    started: Instant,
+}
 
 #[derive(Default)]
 pub(super) struct Export {
@@ -12,7 +20,7 @@ pub(super) struct Export {
     checking: bool,
     serial: u64,
     conflicts: Vec<PathBuf>,
-    handle: Option<ExportHandle>,
+    running: Option<Running>,
     progress: Option<ExportProgress>,
     outcome: Option<ExportOutcome>,
 }
@@ -58,7 +66,7 @@ pub(super) fn export_snapshot(
 }
 impl Export {
     pub fn busy(&self) -> bool {
-        self.waiting || self.checking || self.handle.is_some()
+        self.waiting || self.checking || self.running.is_some()
     }
     pub fn invalidate(&mut self) {
         self.serial += 1;
@@ -97,8 +105,8 @@ impl Export {
         self.path.set_extension(extension(format));
     }
     fn cancel(&mut self) {
-        if let Some(handle) = &self.handle {
-            handle.cancel()
+        if let Some(job) = &self.running {
+            job.handle.cancel()
         } else {
             self.invalidate();
             self.outcome = Some(ExportOutcome::Cancelled { completed_files: 0 })
@@ -190,7 +198,17 @@ impl Workbench {
             overwrite: Arc::from([]),
         })
     }
-    fn submit_export(&mut self, w: &mut Window, cx: &mut Cx) {
+    fn export_failure(&mut self, build: BuildId, key: K, message: String, cx: &mut Cx) {
+        let e = &self.session.export;
+        self.session.drawer.export_event(
+            build,
+            e.format,
+            &e.path,
+            ExportPhase::Failed(message.clone()),
+        );
+        self.notify_error(key, message, cx)
+    }
+    pub(super) fn submit_export(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.session.export.busy() {
             return;
         }
@@ -203,7 +221,11 @@ impl Workbench {
                 return;
             }
             Err(key) => {
-                self.notify_error(key, "", cx);
+                if let Some(build) = self.session.export.target {
+                    self.export_failure(build, key, self.t(key), cx);
+                } else {
+                    self.notify_error(key, "", cx);
+                }
                 return;
             }
         };
@@ -213,6 +235,8 @@ impl Workbench {
         self.session.export.progress = None;
         let approved = std::mem::take(&mut self.session.export.conflicts);
         let serial = self.session.export.serial;
+        let started = Instant::now();
+        let build = request.snapshot.id;
         work(
             w,
             cx,
@@ -222,14 +246,19 @@ impl Workbench {
             },
             move |s, (r, result), _, cx| {
                 let mut request = r;
-                if s.session.export.serial != serial {
+                if s.session.export.serial != serial
+                    || s.session
+                        .project
+                        .as_ref()
+                        .is_none_or(|p| p.wanted.project_epoch != build.project_epoch)
+                {
                     retire(request, cx);
                     return;
                 }
                 s.session.export.checking = false;
                 if s.export_request(cx).map(|r| r.version) != Ok(request.version) {
                     retire(request, cx);
-                    s.notify_error(K::ReconfirmExport, "", cx);
+                    s.export_failure(build, K::ReconfirmExport, s.t(K::ReconfirmExport), cx);
                     return;
                 }
                 match result {
@@ -238,20 +267,42 @@ impl Workbench {
                     {
                         s.session.export.conflicts = preview.conflicts;
                     }
-                    Ok(_) => {
+                    Ok(preview) => {
                         request.overwrite = approved.into();
+                        // Preflight resolved the range against this exact snapshot.
+                        let pages = match request.range {
+                            PageRangeSpec::All => request.snapshot.pages.len() as u32,
+                            PageRangeSpec::Current(_) => 1,
+                            PageRangeSpec::Range { start, end } => end - start + 1,
+                        };
+                        s.session.drawer.export_event(
+                            build,
+                            request.format,
+                            preview.files.first().unwrap_or(&request.output_path),
+                            ExportPhase::Started,
+                        );
                         match ExportEngine::new().submit(&request) {
-                            Ok(handle) => s.session.export.handle = Some(handle),
-                            Err(err) => s.notify_error(K::ExportFailed, err, cx),
+                            Ok(handle) => {
+                                s.session.export.running = Some(Running {
+                                    handle,
+                                    build,
+                                    pages,
+                                    started,
+                                })
+                            }
+                            Err(err) => {
+                                s.export_failure(build, K::ExportFailed, err.to_string(), cx)
+                            }
                         }
                     }
-                    Err(err) => s.notify_error(
+                    Err(err) => s.export_failure(
+                        build,
                         if matches!(err, ExportError::Pdf(_)) {
                             K::PdfComplianceFailed
                         } else {
                             K::ExportFailed
                         },
-                        err,
+                        err.to_string(),
                         cx,
                     ),
                 }
@@ -272,7 +323,8 @@ impl Workbench {
             self.session.export.waiting = false;
             self.submit_export(w, cx);
         }
-        if let Some(handle) = &self.session.export.handle {
+        if let Some(job) = &self.session.export.running {
+            let handle = &job.handle;
             if let Ok(progress) = handle.progress.try_recv() {
                 self.session.export.progress = Some(progress);
                 cx.notify()
@@ -282,14 +334,33 @@ impl Workbench {
                 Err(crossbeam_channel::TryRecvError::Empty) => return,
                 Err(_) => ExportOutcome::Failed {
                     completed_files: 0,
-                    message: String::new(),
+                    message: String::from("Export worker disconnected"),
                 },
             };
-            if let ExportOutcome::Failed { message, .. } = &result {
-                tracing::error!("{message}")
-            }
+            let phase = match &result {
+                ExportOutcome::Completed { files } => ExportPhase::Completed {
+                    files: files.len(),
+                    pages: job.pages,
+                    elapsed: job.started.elapsed(),
+                },
+                ExportOutcome::Failed { message, .. } => {
+                    tracing::error!("{message}");
+                    ExportPhase::Failed(message.clone())
+                }
+                ExportOutcome::Cancelled { completed_files } => {
+                    ExportPhase::Cancelled(*completed_files)
+                }
+            };
+            let e = &self.session.export;
+            let output = match &result {
+                ExportOutcome::Completed { files } => files.first().unwrap_or(&e.path),
+                _ => &e.path,
+            };
+            self.session
+                .drawer
+                .export_event(job.build, e.format, output, phase);
             self.session.export.outcome = Some(result);
-            self.session.export.handle = None;
+            self.session.export.running = None;
             self.session.export.progress = None;
             cx.notify()
         }

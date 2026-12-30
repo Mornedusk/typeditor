@@ -1,7 +1,6 @@
 use super::{
     K, Settings,
     dialogs::fuzzy,
-    drawer::{LOG_LIMIT, push},
     export::Export,
     navigation::coordinates,
     pane_grid::split_width,
@@ -9,7 +8,6 @@ use super::{
 };
 use crate::contracts::{ReplayAction, ReplayDriver};
 use std::{
-    collections::VecDeque,
     fs,
     path::PathBuf,
     sync::Arc,
@@ -43,7 +41,7 @@ impl Temp {
         fs::create_dir(&root).unwrap();
         Self(root)
     }
-    fn open(&self) -> Project {
+    pub(super) fn open(&self) -> Project {
         Project::open(
             ProjectConfig::new(&self.0, "main.typ"),
             vec![],
@@ -58,7 +56,7 @@ impl Drop for Temp {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn wait(p: &Project, id: BuildId) -> Arc<BuildPublication> {
+pub(super) fn wait(p: &Project, id: BuildId) -> Arc<BuildPublication> {
     wait_after(p, id, None)
 }
 fn wait_after(p: &Project, id: BuildId, after: Option<u64>) -> Arc<BuildPublication> {
@@ -1254,16 +1252,6 @@ fn split_clamps_without_changing_saved_preference() {
     assert_eq!(split_width(1000., 0.55), 550.);
     assert_eq!(split_width(720., 0.75), 400.);
     assert_eq!(split_width(800., 0.9), 480.);
-}
-#[test]
-fn drawer_storage_remains_bounded() {
-    let cap = LOG_LIMIT;
-    let mut items = VecDeque::new();
-    for i in 0..5000 {
-        push(&mut items, i, cap)
-    }
-    assert_eq!(items.len(), cap);
-    assert_eq!(items[0], 5000 - cap);
 }
 #[test]
 fn fuzzy_search_handles_cjk_and_relative_paths() {

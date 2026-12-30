@@ -9,13 +9,11 @@ publish.workspace = true
 default = []
 vfs = [
     "dep:typst-kit",
-    "dep:blake3",
     "dep:notify",
     "dep:tracing",
     "dep:parking_lot",
     "dep:time",
     "dep:rpds",
-    "dep:tempfile",
 ]
 compiler = [
     "dep:arc-swap",
@@ -32,7 +30,7 @@ typst-layout.workspace = true
 typst-ide.workspace = true
 typst-kit = { workspace = true, optional = true }
 ropey.workspace = true
-blake3 = { workspace = true, optional = true }
+blake3.workspace = true
 notify = { workspace = true, optional = true }
 arc-swap = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
@@ -44,7 +42,14 @@ crossbeam-channel.workspace = true
 sysinfo = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 rpds = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
+globset.workspace = true
+grep-matcher.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+ignore.workspace = true
+memchr.workspace = true
+regex.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

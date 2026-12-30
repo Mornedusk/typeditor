@@ -6,33 +6,11 @@ use std::time::SystemTime;
 use typst::diag::PackageError;
 use typst_syntax::{RootedPath, VirtualPath, VirtualRoot};
 
-/// Keep normal Windows paths usable by notify and by the editor. All
-/// comparisons involving actual files still use canonical paths.
-pub(super) fn normal(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(s) = path.to_str() {
-        if let Some(p) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{p}"));
-        }
-        if let Some(p) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(p);
-        }
-    }
-    path.to_path_buf()
-}
+pub(super) use crate::paths::{key, normal};
 
 /// Resolve an existing root on an I/O worker using the VFS and watcher path format.
 pub fn canonical_root(path: &Path) -> io::Result<PathBuf> {
     Ok(normal(&path.canonicalize()?))
-}
-
-pub(super) fn key(path: &Path) -> PathBuf {
-    let path = normal(path);
-    #[cfg(windows)]
-    if let Some(text) = path.to_str() {
-        return PathBuf::from(text.to_lowercase());
-    }
-    path
 }
 
 /// Preserve the lexical identity for Typst and return the checked disk target

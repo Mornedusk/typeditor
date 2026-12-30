@@ -657,13 +657,13 @@ fn charged_until_retirement_ack_and_lru_respects_pins() {
 #[test]
 fn shrinking_budget_waits_for_ack_and_rejects_admission() {
     let mut cache = cache::Cache::new(usize::MAX);
-    assert_eq!(cache.stats.budget, 1024 << 20);
+    assert_eq!(cache.stats.budget, 2048 << 20);
     for id in 0..40 {
         enter(&mut cache, charge(id, 1024, false));
     }
     cache.begin_frame();
     cache.set_budget(192);
-    assert_eq!(cache.stats.budget, 1024 << 20);
+    assert_eq!(cache.stats.budget, 2048 << 20);
     assert!(!cache.reserve(charge(41, 16, false)));
     while cache.shrinking() {
         cache.maintain();
@@ -983,7 +983,7 @@ fn oversize_embedded_draw(side: f64) -> Page {
 
 #[test]
 fn oversize_draw_is_cropped_instead_of_reducing_the_page() {
-    let doc = snapshot(1, vec![oversize_embedded_draw(1900.)]);
+    let doc = snapshot(1, vec![oversize_embedded_draw(2600.)]);
     let mut engine = RenderEngine::try_default().unwrap();
     engine.publish(Some(doc.clone()));
     engine.demand_native(demand(&doc, 1, [1]), &[], 1.);
@@ -999,7 +999,7 @@ fn oversize_draw_is_cropped_instead_of_reducing_the_page() {
 #[test]
 fn scratch_fallback_thumbnail_reports_low_resolution_and_releases_ready_charge() {
     let mut engine = RenderEngine::try_default().unwrap();
-    let doc = snapshot(1, vec![oversize_embedded_draw(1900.)]);
+    let doc = snapshot(1, vec![oversize_embedded_draw(2600.)]);
     engine.publish(Some(doc.clone()));
     engine.demand_native(demand(&doc, 1, []), &[1], 1.);
     until(&mut engine, |e| e.stats().ready_items == 1);
@@ -1091,7 +1091,7 @@ fn native_grid_renders_only_intersecting_translated_tiles_and_clips_edges() {
     let mut sheet = page(595., 842., Color::WHITE);
     // Straddle two grid seams at 300% and 2x (8 pixels/pt).
     sheet.frame.push(
-        Point::new(Abs::pt(191.), Abs::pt(191.)),
+        Point::new(Abs::pt(255.), Abs::pt(255.)),
         FrameItem::Shape(
             Geometry::Rect(Size::splat(Abs::pt(2.))).filled(Color::BLACK),
             typst::syntax::Span::detached(),
@@ -1107,8 +1107,8 @@ fn native_grid_renders_only_intersecting_translated_tiles_and_clips_edges() {
     let grid = plan.native([2; 32], dpi_bucket(3., 2.), p).unwrap();
     assert!(grid.tiled());
     let region = TileRect {
-        x: 1535,
-        y: 1535,
+        x: 2047,
+        y: 2047,
         width: 2,
         height: 2,
     };
@@ -1118,15 +1118,15 @@ fn native_grid_renders_only_intersecting_translated_tiles_and_clips_edges() {
     assert_eq!(
         key.tile_rect,
         TileRect {
-            x: 1536,
-            y: 1536,
-            width: 512,
-            height: 512
+            x: 2048,
+            y: 2048,
+            width: 1024,
+            height: 1024
         }
     );
     let (_, buffer) =
         raster::render_native(&sheet, key, PaperColorMode::Standard, p, &false.into()).unwrap();
-    assert_eq!((buffer.width(), buffer.height()), (512, 512));
+    assert_eq!((buffer.width(), buffer.height()), (1024, 1024));
     assert_eq!(&buffer.pixels()[..4], &[0, 0, 0, 255]);
     assert_eq!(&buffer.pixels()[28..32], &[0, 0, 0, 255]);
     assert_eq!(&buffer.pixels()[32..36], &[255; 4]);
@@ -1142,10 +1142,10 @@ fn native_grid_renders_only_intersecting_translated_tiles_and_clips_edges() {
     assert_eq!(
         edge.tile_rect,
         TileRect {
-            x: 4608,
-            y: 6656,
-            width: 152,
-            height: 80
+            x: 4096,
+            y: 6144,
+            width: 664,
+            height: 592
         }
     );
     assert_eq!(grid.tiles(TileRect { x: 4760, ..region }).count(), 0);
@@ -1186,7 +1186,7 @@ fn native_cache_separates_same_bucket_densities_and_reuses_viewport_overlap() {
     let moved = settle(&mut engine);
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].view_epoch, ViewEpoch(4));
-    assert_eq!(moved[0].key.tile_rect.x, 1536);
+    assert_eq!(moved[0].key.tile_rect.x, 1024);
     assert_eq!(engine.stats().raster_count, 2);
     engine.demand_native(request(5, 0), &[], 8.01);
     let changed = settle(&mut engine);
@@ -1262,7 +1262,7 @@ fn extreme_zoom_does_not_allocate_textures_for_off_tile_embedded_images() {
         .unwrap();
     let (_, pixels) =
         raster::render_native(&sheet, key, PaperColorMode::Standard, p, &false.into()).unwrap();
-    assert_eq!((pixels.width(), pixels.height()), (512, 512));
+    assert_eq!((pixels.width(), pixels.height()), (1024, 1024));
     assert_eq!(&pixels.pixels()[..4], &[0, 0, 0, 255]);
     assert_eq!(&pixels.pixels()[1024..1028], &[255; 4]);
 }
@@ -1290,7 +1290,7 @@ fn last_device_pixel_is_visible_and_clickable_at_fractional_dpi() {
         let last = grid.tiles(visible[0].region).last().unwrap().tile_rect;
         assert_eq!(last.x + last.width, device.full.width);
         assert_eq!(last.y + last.height, device.full.height);
-        assert_eq!(last.width.min(last.height), 1);
+        assert_eq!(last.width.min(last.height), 513);
         let x = (device.x + f64::from(device.full.width) - 0.25) / 1.75;
         let y = (device.y + f64::from(device.full.height) - 0.25) / 1.75;
         let hit = index.hit_device(v, 1.75, (0., 0.), x, y).unwrap();
@@ -1306,7 +1306,7 @@ fn visible_embedded_raster_at_150_percent_2x_stays_native() {
     let grid = raster::OutputPlan::new(&sheet)
         .native([1; 32], dpi_bucket(1.5, 2.), p)
         .unwrap();
-    assert!(grid.tiled());
+    assert!(!grid.tiled());
     assert!(grid.full.tile_rect.byte_len().unwrap() < raster::MAX_BYTES);
     let mut area = 0;
     for key in grid.tiles(grid.full.tile_rect) {
@@ -1554,52 +1554,59 @@ fn assert_native_probe(probe: ImageProbe, paper: PaperColorMode) {
     let doc = snapshot(1, vec![sheet]);
     let mut engine = RenderEngine::new(192).unwrap();
     engine.publish(Some(doc.clone()));
-    let mut request = demand(&doc, 1, [1]);
-    request.paper = paper;
-    request.bucket = dpi_bucket(1.5, 2.);
-    Arc::make_mut(&mut request.visible)[0].region = TileRect {
-        x: 0,
-        y: 0,
-        width: 512,
-        height: 512,
-    };
-    engine.demand_native(request.clone(), &[], 4.);
-    let results = settle(&mut engine);
-    assert!(!engine.pending());
-    assert_eq!(engine.unresolved_native_pages().count(), 0);
-    let keys = engine.visible_tiles(1).collect::<Vec<_>>();
-    assert!(!keys.is_empty());
-    assert!(engine.is_tiled(1));
-    let mut area = 0;
-    for &key in &keys {
-        assert_eq!(key.dpi_bucket, 8);
-        assert!(engine.pin(key));
-        let tile = key.tile_rect;
-        let buffer = &results.iter().find(|out| out.key == key).unwrap().buffer;
-        assert_eq!((buffer.width(), buffer.height()), (tile.width, tile.height));
-        let w = tile.width.min(512 - tile.x);
-        let h = tile.height.min(512 - tile.y);
-        area += w * h;
-        for y in [0, h / 2, h - 1] {
-            for x in [0, w / 2, w - 1] {
-                let i = 4 * (y * tile.width + x) as usize;
-                assert_eq!(&buffer.pixels()[i..i + 4], expected);
+    // Exercise both the whole-page path and genuine over-budget
+    // subdivision, including the combined scratch of all four layers.
+    for (epoch, density, tiled) in [(1, 4., false), (3, 6., true)] {
+        let mut request = demand(&doc, epoch, [1]);
+        request.paper = paper;
+        request.bucket = dpi_bucket(f64::from(density) * 0.375, 2.);
+        Arc::make_mut(&mut request.visible)[0].region = TileRect {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 512,
+        };
+        engine.demand_native(request.clone(), &[], density);
+        let results = settle(&mut engine);
+        assert!(!engine.pending());
+        assert_eq!(engine.unresolved_native_pages().count(), 0);
+        let keys = engine.visible_tiles(1).collect::<Vec<_>>();
+        assert!(!keys.is_empty());
+        assert_eq!(engine.is_tiled(1), tiled);
+        let mut area = 0;
+        for &key in &keys {
+            assert_eq!(key.dpi_bucket, request.bucket);
+            assert!(engine.pin(key));
+            let tile = key.tile_rect;
+            let buffer = &results.iter().find(|out| out.key == key).unwrap().buffer;
+            assert_eq!((buffer.width(), buffer.height()), (tile.width, tile.height));
+            let w = tile.width.min(512 - tile.x);
+            let h = tile.height.min(512 - tile.y);
+            area += w * h;
+            for y in [0, h / 2, h - 1] {
+                for x in [0, w / 2, w - 1] {
+                    let i = 4 * (y * tile.width + x) as usize;
+                    assert_eq!(&buffer.pixels()[i..i + 4], expected);
+                }
             }
         }
+        assert_eq!(area, 512 * 512);
+        if !tiled {
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].tile_rect.width, 2000);
+        } else if matches!(probe, ImageProbe::Translucent(4)) {
+            assert!(
+                keys.iter()
+                    .all(|k| k.tile_rect.width <= 512 && k.tile_rect.height <= 512)
+            );
+        }
+        let rendered = engine.stats().raster_count;
+        request.view_epoch = ViewEpoch(epoch + 1);
+        engine.demand_native(request, &[], density);
+        assert!(settle(&mut engine).is_empty());
+        assert_eq!(engine.stats().raster_count, rendered);
+        assert_eq!(engine.unresolved_native_pages().count(), 0);
     }
-    assert_eq!(area, 512 * 512);
-    if matches!(probe, ImageProbe::Translucent(4)) {
-        assert!(
-            keys.iter()
-                .all(|key| key.tile_rect.width <= 256 && key.tile_rect.height <= 256)
-        );
-    }
-    let rendered = engine.stats().raster_count;
-    request.view_epoch = ViewEpoch(2);
-    engine.demand_native(request, &[], 4.);
-    assert!(settle(&mut engine).is_empty());
-    assert_eq!(engine.stats().raster_count, rendered);
-    assert_eq!(engine.unresolved_native_pages().count(), 0);
     assert_eq!(engine.stats().budget, 192 << 20);
 }
 
@@ -1924,7 +1931,7 @@ fn idle_native_walk_populates_every_page_and_landing_needs_no_raster() {
     };
     engine.demand_native(d.clone(), &[], p);
     let results = settle(&mut engine);
-    assert!(engine.stats().used() <= 512 * 3 / 4 * (1 << 20));
+    assert!(engine.stats().used() <= (512 << 20) * 9 / 10);
     assert_eq!(engine.stats().evictions, 0);
     let count = engine.stats().raster_count;
     for number in (1..=22).rev() {
@@ -1986,11 +1993,11 @@ fn cold_jump_borrows_only_until_first_native_cell_and_matches_paper() {
     };
     d.target_page = Some(1);
     d.paper = PaperColorMode::DarkPaper;
-    engine.demand_native(d.clone(), &[], 4.);
+    engine.demand_native(d.clone(), &[], 6.);
     assert_eq!(engine.cold_placeholder(1), None);
     d.paper = PaperColorMode::Standard;
     d.view_epoch = ViewEpoch(3);
-    engine.demand_native(d, &[], 4.);
+    engine.demand_native(d, &[], 6.);
     assert_eq!(engine.cold_placeholder(1), Some(thumbnail));
     until(&mut engine, |e| e.stats().ready_items > 0);
     let first = engine.take_ready(raster::UPLOAD_LIMIT).unwrap();

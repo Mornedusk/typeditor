@@ -1,12 +1,13 @@
 use super::*;
-use crate::contracts::{BgraBuffer, RasterKey};
+use crate::contracts::{BgraBuffer, RasterKey, TileRect};
 pub(super) use crate::layout::UPLOAD_LIMIT;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::time::Duration;
 
-const UPLOAD_CUTOFF: Duration = Duration::from_micros(600);
+const UPLOAD_CUTOFF: Duration = Duration::from_micros(2500);
 pub(super) const RETIRE_BATCH: usize = 32;
 
 /// The image crate is a storage adapter. GPUI consumes *straight BGRA* from
@@ -17,25 +18,35 @@ pub(super) fn into_image(buffer: BgraBuffer) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(raw)]))
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Drawn {
     pub id: BuildId,
     pub sequence: u64,
-    // Only a whole page from the preceding publication can bridge a refresh.
-    pub key: Option<RasterKey>,
     pub density: f32,
     pub paper: PaperColorMode,
+    pub full: TileRect,
+    // Ordered back to front. A lower-resolution placeholder is never a
+    // native backing, so it has no keys here.
+    pub keys: SmallVec<[RasterKey; 4]>,
+    pub inherited: bool,
+}
+
+impl Drawn {
+    pub fn compatible(&self, density: f32, paper: PaperColorMode, full: TileRect) -> bool {
+        self.density == density && self.paper == paper && self.full == full
+    }
+
+    pub fn current(&self, id: BuildId, sequence: u64) -> bool {
+        !self.inherited && self.id == id && self.sequence == sequence
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Images {
     resident: FxHashMap<RasterKey, Arc<RenderImage>>,
-    painted: FxHashSet<RasterKey>,
-    previous: FxHashSet<RasterKey>,
     pub shown: FxHashMap<u32, Drawn>,
+    pub superseded: Vec<RasterKey>,
     pub retiring: Vec<RasterKey>,
     pub uploaded: usize,
-    upload_time: Duration,
     pub deferred: bool,
     pub stale: bool,
     pub low: bool,
@@ -43,8 +54,6 @@ pub(super) struct Images {
 
 impl Images {
     pub fn clear_frame(&mut self) {
-        self.painted.clear();
-        self.previous.clear();
         self.shown.clear();
         self.low = false;
         self.stale = false;
@@ -54,25 +63,22 @@ impl Images {
     pub fn matches(&self, page: u32, id: BuildId, sequence: Option<u64>) -> bool {
         self.shown
             .get(&page)
-            .is_some_and(|drawn| drawn.id == id && Some(drawn.sequence) == sequence)
+            .is_some_and(|drawn| sequence.is_some_and(|sequence| drawn.current(id, sequence)))
     }
 
     pub fn begin(&mut self) {
-        std::mem::swap(&mut self.painted, &mut self.previous);
-        self.painted.clear();
         self.uploaded = 0;
-        self.upload_time = Duration::ZERO;
         self.deferred = false;
         self.stale = false;
         self.low = false;
     }
 
-    /// This transfer involves no atlas work. Keep foreground promotion bounded
-    /// separately so prefetched pages don't consume the actual paint allowance.
+    /// Budget new image admissions only. Resident pages always paint together,
+    /// regardless of when they were last visible or how full this frame is.
     pub fn promote(&mut self, engine: &mut RenderEngine, id: BuildId, epoch: ViewEpoch) {
-        let mut promoted = 0;
-        for _ in 0..8 {
-            let Some(ready) = engine.take_ready(UPLOAD_LIMIT.saturating_sub(promoted)) else {
+        let start = Instant::now();
+        while self.uploaded == 0 || start.elapsed() < UPLOAD_CUTOFF {
+            let Some(ready) = engine.take_ready(UPLOAD_LIMIT - self.uploaded) else {
                 break;
             };
             let key = ready.key;
@@ -84,12 +90,10 @@ impl Images {
                 engine.evict(key);
                 continue;
             }
-            promoted += ready.buffer.pixels().len();
+            self.uploaded += ready.buffer.pixels().len();
             self.resident.insert(key, into_image(ready.buffer));
-            if promoted >= UPLOAD_LIMIT {
-                break;
-            }
         }
+        self.deferred = engine.has_ready();
     }
 
     pub fn retire(
@@ -99,6 +103,14 @@ impl Images {
         cx: &mut App,
         limit: usize,
     ) {
+        // The same raster can back multiple page numbers, including pages
+        // still waiting for their own replacements. Resolve ownership only
+        // after all pages have finished painting.
+        for key in self.superseded.drain(..) {
+            if !self.shown.values().any(|page| page.keys.contains(&key)) {
+                engine.retire_superseded(key);
+            }
+        }
         self.drain(engine, limit, |img| {
             cx.drop_image(img, window.as_deref_mut())
         });
@@ -121,32 +133,24 @@ impl Images {
         }
     }
 
-    /// Atlas eviction of inactive sprites is opaque in GPUI. Count every
-    /// non-consecutive draw as a potential upload, including a CPU cache hit.
-    pub fn charge(&mut self, key: RasterKey) -> bool {
-        if self.previous.contains(&key) || self.painted.contains(&key) {
-            return true;
-        }
-        let Some(bytes) = key.tile_rect.byte_len() else {
-            return false;
-        };
-        if bytes > UPLOAD_LIMIT.saturating_sub(self.uploaded) || self.upload_time >= UPLOAD_CUTOFF {
-            self.deferred = true;
-            return false;
-        }
-        self.uploaded += bytes;
-        true
+    #[cfg(test)]
+    pub(super) fn shown_pixel(&self, page: u32) -> Option<[u8; 4]> {
+        let key = *self.shown.get(&page)?.keys.first()?;
+        self.pixel(key)
     }
 
     #[cfg(test)]
-    pub(super) fn shown_pixel(&self, page: u32) -> Option<[u8; 4]> {
-        let key = self.shown.get(&page)?.key?;
+    pub(super) fn pixel(&self, key: RasterKey) -> Option<[u8; 4]> {
         self.resident
             .get(&key)?
             .as_bytes(0)?
             .get(..4)?
             .try_into()
             .ok()
+    }
+
+    pub fn resident(&self, key: RasterKey) -> bool {
+        self.resident.contains_key(&key)
     }
 
     pub fn paint(
@@ -156,26 +160,15 @@ impl Images {
         engine: &mut RenderEngine,
         window: &mut Window,
     ) -> bool {
-        let before = self.uploaded;
-        if !self.charge(key) {
-            return false;
-        }
         let Some(image) = self.resident.get(&key) else {
             return false;
         };
-        // No clock reads for warm draws. paint_image is synchronous and
-        // cannot be interrupted, so elapsed time gates the next admission.
-        let start = (before != self.uploaded).then(Instant::now);
         let result = window.paint_image(paper, paper, Default::default(), image.clone(), 0, false);
-        if let Some(start) = start {
-            self.upload_time += start.elapsed();
-        }
         if let Err(error) = result {
             tracing::warn!(?key, %error, "preview texture upload failed");
             engine.evict(key);
             return false;
         }
-        self.painted.insert(key);
         true
     }
 }
@@ -238,72 +231,5 @@ impl PreviewCanvas {
                 cx.notify();
             }
         });
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::contracts::TileRect;
-
-    #[test]
-    fn cutoff_defers_cold_and_returning_draws_but_keeps_warm_images() {
-        let mut images = Images::default();
-        let page = RasterKey {
-            page_digest: [1; 32],
-            dpi_bucket: 0,
-            tile_rect: TileRect {
-                x: 0,
-                y: 0,
-                width: 512,
-                height: 512,
-            },
-        };
-        let thumbnail = RasterKey {
-            page_digest: [2; 32],
-            dpi_bucket: -8,
-            tile_rect: TileRect {
-                x: 0,
-                y: 0,
-                width: 80,
-                height: 160,
-            },
-        };
-        assert!(!images.charge(RasterKey {
-            tile_rect: TileRect {
-                width: 1536,
-                height: 1536,
-                ..page.tile_rect
-            },
-            ..page
-        }));
-        assert_eq!(images.uploaded, 0);
-        images.painted.insert(page);
-        images.begin();
-        images.upload_time = Duration::from_nanos(599_999);
-        assert!(images.charge(thumbnail));
-        images.painted.insert(thumbnail);
-        images.upload_time += Duration::from_nanos(1);
-        assert!(images.charge(page));
-        assert!(images.charge(thumbnail));
-        assert!(!images.charge(RasterKey {
-            page_digest: [3; 32],
-            ..page
-        }));
-        assert_eq!(images.uploaded, 80 * 160 * 4);
-        // Page was absent from the most recent frame, so it can require
-        // reupload even when the CPU cache still owns a handle.
-        images.begin();
-        assert!(images.charge(RasterKey {
-            page_digest: [4; 32],
-            ..thumbnail
-        }));
-        images.upload_time = UPLOAD_CUTOFF;
-        assert!(!images.charge(page));
-        assert!(images.charge(thumbnail));
-        assert!(images.deferred);
-        images.begin();
-        assert!(images.charge(page));
-        assert!(images.charge(thumbnail));
-        assert_eq!(images.uploaded, 512 * 512 * 4 + 80 * 160 * 4);
     }
 }

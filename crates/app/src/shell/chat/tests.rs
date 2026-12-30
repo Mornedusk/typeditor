@@ -3,6 +3,249 @@ use super::{
     *,
 };
 use typeditor_ai::{SessionCommand as Cmd, SessionEvent as Ev, *};
+
+#[::core::prelude::v1::test]
+fn live_commands_use_advertised_prefixes_and_utf8_cursor_ranges() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = 520.;
+            w.focus(&s.assistant.draft.focus_handle(cx), cx);
+            let commands = [('/', "/review"), ('$', "$skill_name"), ('※', "总结")]
+                .into_iter()
+                .map(|(trigger, name)| SlashCommand {
+                    trigger,
+                    name: name.into(),
+                    description: "helper".into(),
+                    argument_hint: None,
+                    kind: if trigger == '/' {
+                        CommandKind::Command
+                    } else {
+                        CommandKind::Skill
+                    },
+                })
+                .collect();
+            s.consume(Ev::CommandsUpdated(commands), w, cx);
+            cx.notify();
+        })
+    });
+    for (token, inserted) in [("$", "$skill_name "), ("/", "/review "), ("※总", "※总结 ")] {
+        v.update(|w, cx| {
+            shell
+                .read(cx)
+                .assistant
+                .draft
+                .clone()
+                .update(cx, |d, cx| d.insert(token, w, cx));
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("slash-row-0").is_some(), "{token}");
+        assert!(v.debug_bounds("slash-row-1").is_none());
+        v.simulate_keystrokes("tab");
+        v.run_until_parked();
+        v.update(|_, cx| {
+            assert!(
+                shell
+                    .read(cx)
+                    .assistant
+                    .draft
+                    .read(cx)
+                    .value()
+                    .ends_with(inserted)
+            )
+        });
+    }
+    for text in ["x$skill", "$ ", "/src/file", "/C:", "never!"] {
+        v.update(|w, cx| {
+            shell
+                .read(cx)
+                .assistant
+                .draft
+                .clone()
+                .update(cx, |d, cx| d.set_value(text, w, cx));
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("slash-menu").is_none(), "{text}");
+    }
+    app.quit();
+}
+
+fn completed_chat(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
+    start(s, w, cx);
+    s.consume(Ev::ThinkingDelta("private reasoning".into()), w, cx);
+    s.consume(Ev::TextDelta("Answer 世界".into()), w, cx);
+    s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+}
+
+fn assert_centered_divider(v: &mut VisualTestContext) {
+    v.run_until_parked();
+    let row = v.debug_bounds("chat-divider-0-0").unwrap();
+    let label = v.debug_bounds("chat-divider-label-0-0").unwrap();
+    assert!((f32::from(row.center().x - label.center().x)).abs() <= 0.5);
+    assert!(v.debug_bounds("user-bubble-0").is_some());
+    assert!(v.debug_bounds("user-bubble-1").is_none());
+}
+
+#[::core::prelude::v1::test]
+fn confirmed_model_change_adds_one_divider_without_restarting_the_thread() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            completed_chat(s, w, cx);
+            let generation = s.live.generation;
+            s.choose_live(generation, "model".into(), "on".into());
+            assert!(matches!(
+                s.live.test_commands.as_ref().unwrap().try_recv(),
+                Ok(Cmd::SetConfigOption { .. })
+            ));
+            assert!(s.assistant.chat.messages[0].dividers_after.is_empty());
+            let mut opts = s.live.snapshot.options.clone();
+            opts[0].current_value = "on".into();
+            opts[0].choices[1].label = "Live Model".into();
+            s.consume(Ev::ConfigOptionsUpdated(opts.clone()), w, cx);
+            opts[1].current_value = "on".into();
+            s.consume(Ev::ConfigOptionsUpdated(opts), w, cx);
+            assert_eq!(s.live.generation, generation);
+            assert_eq!(s.assistant.chat.messages.len(), 1);
+            let m = &s.assistant.chat.messages[0];
+            assert_eq!(m.prompt.plain, "Hello");
+            assert_eq!(m.text.display(), "Answer 世界");
+            assert_eq!(m.dividers_after.len(), 1);
+            assert!(m.dividers_after[0].contains("Live Model"));
+            cx.notify();
+        })
+    });
+    assert_centered_divider(&mut v);
+    v.update(|w, cx| shell.update(cx, |s,cx| {
+        s.assistant.draft.update(cx, |d,cx| d.insert("Follow up",w,cx));
+        s.submit_prompt(false,w,cx);
+        assert!(matches!(s.live.test_commands.as_ref().unwrap().try_recv(), Ok(Cmd::SendPrompt{prompt,..}) if prompt == "Follow up"));
+    }));
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            completed_chat(s, w, cx);
+            compose_with_comment(s, w, cx);
+            let generation = s.live.generation;
+            s.select_harness(settings::HarnessChoice::Profile("dsh".into()), w, cx);
+            s.sync_chat(w, cx);
+            assert!(s.live.generation > generation && !s.live.connected());
+            let name = &s.settings.current_profile().unwrap().display_name;
+            assert_eq!(s.assistant.chat.messages.len(), 1);
+            let m = &s.assistant.chat.messages[0];
+            assert_eq!(m.text.display(), "Answer 世界");
+            assert!(m.dividers_after[0].contains(name));
+            s.test_live(w, cx);
+            assert_unsent(s, cx);
+            cx.notify();
+        })
+    });
+    assert_centered_divider(&mut v);
+    v.update(|w, cx| shell.update(cx, |s,cx| {
+        for reject in [true,false] {
+            let current = if reject { "Continue" } else { "/skill Continue" };
+            if !reject {
+                s.assistant.draft.update(cx, |d,cx| d.set_value(current,w,cx));
+            }
+            s.submit_prompt(false,w,cx);
+            let Cmd::SendPrompt {prompt, prior_context, quotes, ..} = s.live.test_commands.as_ref().unwrap().try_recv().unwrap() else {panic!()};
+            assert_eq!(prompt, current);
+            assert_eq!(prior_context.as_deref(), Some("<prior_conversation_context>\n[User]: Hello\n[Assistant]: Answer 世界\n</prior_conversation_context>"));
+            assert_eq!(quotes[0].comment.as_deref(), Some("Clarify"));
+            assert_eq!(s.assistant.chat.messages[1].prompt.plain, current);
+            s.consume(Ev::TurnStarted {turn_id:None},w,cx);
+            if reject {
+                s.consume(Ev::Error("Rejected".into()), w,cx);
+                assert_unsent(s,cx);
+                assert_eq!(s.assistant.chat.messages.len(), 1);
+            }
+        }
+        s.consume(Ev::TextDelta("Accepted".into()), w,cx);
+        s.consume(Ev::TurnCompleted {session_id:None},w,cx);
+        s.assistant.draft.update(cx, |d,cx| d.insert("Next",w,cx));
+        s.submit_prompt(false,w,cx);
+        assert!(matches!(s.live.test_commands.as_ref().unwrap().try_recv(), Ok(Cmd::SendPrompt{prompt,prior_context: None,..}) if prompt == "Next"));
+    }));
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn switching_during_generation_preserves_inline_draft_until_explicit_new_session() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            s.consume(Ev::TextDelta("Partial".into()), w, cx);
+            compose_with_comment(s, w, cx);
+            s.attach_reference(w, cx);
+            let draft = s.assistant.draft.read(cx).content();
+            let expected = s.chat_request(false, cx).unwrap();
+            assert!(!expected.contexts.is_empty());
+            s.select_harness(settings::HarnessChoice::Profile("agy".into()), w, cx);
+            assert!(!s.assistant.chat.running());
+            assert_eq!(s.assistant.chat.messages[0].text.display(), "Partial");
+            assert_eq!(s.assistant.draft.read(cx).content(), draft);
+            let actual = s.chat_request(false, cx).unwrap();
+            assert_eq!(actual.contexts, expected.contexts);
+            assert_eq!(actual.quotes, expected.quotes);
+            s.test_live(w, cx);
+            s.new_chat(w, cx);
+            s.consume(
+                Ev::Connected {
+                    session_id: "fresh".into(),
+                    agent_name: "agent".into(),
+                    capabilities: Default::default(),
+                },
+                w,
+                cx,
+            );
+            assert!(s.assistant.chat.messages.is_empty());
+            assert!(s.assistant.draft.read(cx).value().is_empty());
+            s.assistant.draft.update(cx, |d, cx| d.insert("New", w, cx));
+            s.submit_prompt(false, w, cx);
+            let rx = s.live.test_commands.as_ref().unwrap();
+            assert_eq!(rx.try_recv().unwrap(), Cmd::NewSession);
+            assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..}) if prompt == "New"));
+        })
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn chat_math_selection_is_translucent_after_theme_changes() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Math");
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            for (mode, alpha) in [(ThemeMode::Dark, 0.32), (ThemeMode::Light, 0.24)] {
+                s.theme = Theme::new(mode);
+                typeditor_theme::sync_gpui_theme!(cx, &s.theme);
+                let selection = gpui_base::Theme::global(cx).tokens.colors.selection;
+                assert!(
+                    selection.a > 0.15 && selection.a < 0.5,
+                    "{mode:?}: {selection:?}"
+                );
+                assert_eq!(
+                    selection,
+                    Hsla::from(rgb(s.ui().accent_brand)).opacity(alpha)
+                );
+                assert_eq!(s.markdown_style(cx).selection(), selection);
+            }
+        });
+    });
+    app.quit();
+}
+
 #[::core::prelude::v1::test]
 fn wave7_live_slash_options_usage_and_session_fence() {
     let _lane = WORKFLOW.lock();
@@ -25,6 +268,7 @@ fn wave7_live_slash_options_usage_and_session_fence() {
                     vec!["old", "diagram", "diff"]
                         .into_iter()
                         .map(|name| SlashCommand {
+                            trigger: '/',
                             name: name.into(),
                             description: "helper".into(),
                             argument_hint: None,
@@ -44,6 +288,10 @@ fn wave7_live_slash_options_usage_and_session_fence() {
     });
     v.run_until_parked();
     assert!(v.debug_bounds("chat-usage").is_some());
+    assert_eq!(
+        v.debug_bounds("usage-ring").unwrap().size,
+        size(px(14.), px(14.))
+    );
     assert!(v.debug_bounds("assistant-model").is_some());
     assert!(v.debug_bounds("slash-menu").is_none());
     v.simulate_keystrokes("space / d i");
@@ -89,7 +337,7 @@ fn wave7_interactive_requests_review_and_vector_math() {
             s.assistant.open = true;
             s.settings.reduce = true;
             s.assistant.draft.update(cx, |d, cx| d.insert("Hi", w, cx));
-            s.submit_prompt(false, cx);
+            s.submit_prompt(false, w, cx);
             let command = s.live.test_commands.as_ref().unwrap().try_recv().unwrap();
             assert!(matches!(command,Cmd::SendPrompt{prompt,..}if prompt=="Hi"));
             s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
@@ -158,6 +406,10 @@ fn wave7_interactive_requests_review_and_vector_math() {
         assert!(v.debug_bounds(id).is_some(), "{id}")
     }
     click(&mut v, "quote-0");
+    assert_eq!(
+        v.debug_bounds("inline-reference-0").unwrap().size.height,
+        px(18.)
+    );
     click(&mut v, "comment-0");
     assert!(v.debug_bounds("comment-entry").is_some());
     v.simulate_keystrokes("a b enter");
@@ -259,7 +511,7 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             );
             assert!(s.live.connected());
             s.assistant.draft.update(cx, |d, cx| d.insert("One", w, cx));
-            s.submit_prompt(false, cx);
+            s.submit_prompt(false, w, cx);
             s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
             s.consume(
                 Ev::QuestionRequested(QuestionRequest {
@@ -277,11 +529,11 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             s.stop_turn(cx);
             assert!(s.assistant.chat.cancelling() && !s.assistant.chat.waiting());
             s.assistant.draft.update(cx, |d, cx| d.insert("Two", w, cx));
-            s.submit_prompt(false, cx);
+            s.submit_prompt(false, w, cx);
             s.consume(Ev::TextDelta("late".into()), w, cx);
             assert!(s.assistant.chat.messages[0].text.is_empty());
             s.consume(Ev::TurnCancelled, w, cx);
-            s.submit_prompt(false, cx);
+            s.submit_prompt(false, w, cx);
             let rx = s.live.test_commands.as_ref().unwrap();
             assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="One"));
             assert!(matches!(rx.try_recv(), Ok(Cmd::CancelTurn)));
@@ -298,7 +550,7 @@ fn start(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
     s.assistant
         .draft
         .update(cx, |d, cx| d.insert("Hello", w, cx));
-    s.submit_prompt(false, cx);
+    s.submit_prompt(false, w, cx);
     assert!(matches!(
         s.live.test_commands.as_ref().unwrap().try_recv(),
         Ok(Cmd::SendPrompt { .. })
@@ -412,7 +664,7 @@ fn edit_event_resolves_utf8_and_posts_review_anchor() {
             s.assistant
                 .draft
                 .update(cx, |d, cx| d.insert("Hello", w, cx));
-            s.submit_prompt(false, cx);
+            s.submit_prompt(false, w, cx);
         })
     });
     assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { .. })));
@@ -479,7 +731,7 @@ fn rejected_comments_and_inline_draft_remain_editable_without_overwriting_newer_
                         .update(cx, |d, cx| d.insert("prompt", w, cx));
                 }
                 let draft = s.assistant.draft.read(cx).content();
-                s.submit_prompt(comments_only, cx);
+                s.submit_prompt(comments_only, w, cx);
                 let Cmd::SendPrompt { quotes, .. } =
                     s.live.test_commands.as_ref().unwrap().try_recv().unwrap()
                 else {
@@ -492,7 +744,7 @@ fn rejected_comments_and_inline_draft_remain_editable_without_overwriting_newer_
                 assert_eq!(s.assistant.draft.read(cx).content(), draft);
                 assert_eq!(s.assistant.review.comments.len(), 1);
             }
-            s.submit_prompt(false, cx);
+            s.submit_prompt(false, w, cx);
             s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
             s.assistant
                 .draft
@@ -552,6 +804,18 @@ fn compose_with_comment(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
         },
     }]);
     cx.notify();
+}
+
+fn assert_pending(s: &Workbench, cx: &App) {
+    assert!(s.assistant.draft.read(cx).value().is_empty());
+    assert!(s.assistant.review.comments.is_empty());
+    let chat = &s.assistant.chat;
+    assert_eq!(chat.messages.len(), 1);
+    assert_eq!(chat.messages[0].prompt.plain.as_ref(), "Continue");
+    assert_eq!(
+        chat.messages[0].quotes[0].comment.as_deref(),
+        Some("Clarify")
+    );
 }
 
 fn assert_unsent(s: &Workbench, cx: &App) {
@@ -626,7 +890,7 @@ fn racing_first_delta_does_not_accept_or_resubmit_a_cancelled_prompt() {
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             compose_with_comment(s, w, cx);
-            s.submit_prompt(false, cx);
+            s.submit_prompt(false, w, cx);
             s.live.snapshot.caps.supports_cancel = false;
             assert!(!s.can_send_or_stop(cx));
             s.stop_turn(cx);
@@ -636,7 +900,7 @@ fn racing_first_delta_does_not_accept_or_resubmit_a_cancelled_prompt() {
             s.consume(Ev::TextDelta("late".into()), w, cx);
             assert!(s.assistant.chat.cancelling());
             assert!(!s.can_send_or_stop(cx));
-            assert_unsent(s, cx);
+            assert_pending(s, cx);
             s.stop_turn(cx);
             s.consume(Ev::TurnCancelled, w, cx);
             s.stop_turn(cx);
@@ -727,6 +991,17 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
     wait(&mut v, &|s| s.live.snapshot.id == "silent");
     v.update(|w, cx| shell.update(cx, |s, cx| compose_with_comment(s, w, cx)));
     click_chat(&mut v, "send-chat");
+    let bubble = v.debug_bounds("user-bubble-0").unwrap();
+    let strip = v.debug_bounds("assistant-busy").unwrap();
+    assert_eq!(
+        strip.left(),
+        v.debug_bounds("assistant-thread").unwrap().left()
+    );
+    assert!(
+        strip.top() >= bubble.bottom()
+            && strip.bottom() <= v.debug_bounds("assistant-composer").unwrap().top()
+    );
+    assert!(v.debug_bounds("sent-quote-0-0").is_some());
     wait(&mut v, &|_| peer_dir.0.join("waiting").exists());
     v.executor().advance_clock(Duration::from_millis(240));
     v.update(|w, cx| {
@@ -734,14 +1009,14 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
         let s = shell.read(cx);
         assert!(matches!(s.assistant.chat.turn, Turn::Awaiting(_)));
         assert!(s.can_send_or_stop(cx));
-        assert_unsent(s, cx);
+        assert_pending(s, cx);
     });
     click_chat(&mut v, "send-chat");
     wait(&mut v, &|_| peer_dir.0.join("cancelled").exists());
     v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(s.assistant.chat.cancelling() && !s.can_send_or_stop(cx));
-        assert_unsent(s, cx);
+        assert_pending(s, cx);
     });
     click_chat(&mut v, "send-chat");
     std::fs::write(peer_dir.0.join("ack"), []).unwrap();
@@ -777,5 +1052,142 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
             "session/list"
         ]
     );
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn implicit_selection_is_send_only_and_deduplicated() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Private\nOther");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            assert!(s.settings.implicit_selection());
+            s.editor()
+                .unwrap()
+                .update(cx, |e, cx| e.select_range(0..7, w, cx));
+            s.assistant.draft.update(cx, |d, cx| {
+                d.focus(w, cx);
+                d.insert("Ask", w, cx)
+            });
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("inline-reference-0").is_none());
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.assistant.draft.read(cx).tokens().is_empty());
+            s.submit_prompt(false, w, cx);
+            let Cmd::SendPrompt {
+                prompt, contexts, ..
+            } = s.live.test_commands.as_ref().unwrap().try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(prompt, "Ask");
+            assert_eq!(contexts.len(), 1);
+            assert_eq!(contexts[0].content, "Private");
+            s.consume(Ev::Error("declined".into()), w, cx);
+            assert_eq!(s.assistant.draft.read(cx).value(), "Ask");
+            assert!(s.assistant.chat.messages.is_empty());
+            s.add_to_chat(w, cx);
+            assert_eq!(s.assistant.draft.read(cx).tokens().len(), 1);
+            assert_eq!(s.chat_request(false, cx).unwrap().contexts.len(), 1);
+        })
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn display_math_preserves_the_left_edge_and_centers_short_expressions() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            let wide = "x+".repeat(44);
+            let body = format!("$$x^2$$\n\n$$ {wide}x $$\n\n$$typst: frac({wide}$$");
+            s.consume(Ev::TextDelta(body), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    let viewport = v.debug_bounds("math-viewport-0").unwrap();
+    let short = v.debug_bounds("math-content-0").unwrap();
+    assert!(
+        short.size.width < viewport.size.width
+            && (short.center().x - viewport.center().x).abs() <= px(1.),
+        "{short:?} {viewport:?}"
+    );
+    assert!(v.debug_bounds("vector-formula-1").is_some());
+    assert!(v.debug_bounds("vector-formula-2").is_none());
+    for (view, content) in [
+        ("math-viewport-1", "math-content-1"),
+        ("math-viewport-2", "math-content-2"),
+    ] {
+        let view = v.debug_bounds(view).unwrap();
+        let content = v.debug_bounds(content).unwrap();
+        assert_eq!(content.left(), view.left());
+        assert!(content.size.width > view.size.width, "{content:?} {view:?}");
+    }
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = 540.;
+            let choices = [
+                ("allow_all", "Default", None),
+                ("custom", "Plan", None),
+                ("mode_3", "Other", Some("Harness-provided description")),
+                ("mode_4", "自动", Some("  ")),
+            ]
+            .into_iter()
+            .map(|(value, name, description)| ConfigChoice {
+                label: name.into(),
+                value: value.into(),
+                group: None,
+                description: description.map(String::from),
+            })
+            .collect();
+            s.consume(
+                Ev::ConfigOptionsUpdated(vec![ConfigOption {
+                    name: "Mode".into(),
+                    id: "mode".into(),
+                    category: ConfigCategory::Mode,
+                    choices,
+                    current_value: "allow_all".into(),
+                }]),
+                w,
+                cx,
+            );
+            cx.notify();
+        })
+    });
+    click_chat(&mut v, "assistant-mode");
+    assert!(v.debug_bounds("menu-heading-0").is_some());
+    assert!(v.debug_bounds("menu-row-0").is_none());
+    assert!(v.debug_bounds("menu-description-1").is_none());
+    assert!(v.debug_bounds("menu-description-2").is_none());
+    assert!(v.debug_bounds("menu-description-3").is_some());
+    assert!(v.debug_bounds("menu-description-4").is_none());
+    click_chat(&mut v, "menu-row-2");
+    v.update(|_, cx| {
+        let rx = shell.read(cx).live.test_commands.as_ref().unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Cmd::SetConfigOption {
+                option_id: "mode".into(),
+                value: "custom".into()
+            }
+        );
+    });
     app.quit();
 }

@@ -147,8 +147,19 @@ impl Acp {
     fn commands(&mut self, r: &mut Wire, v: &Value) -> Result<()> {
         let commands = items(v)
             .filter_map(|c| {
+                let name = c["name"].as_str()?.trim();
+                let first = name.chars().next()?;
+                let (trigger, name) = if first.is_alphanumeric() {
+                    ('/', name)
+                } else {
+                    (first, name[first.len_utf8()..].trim_start())
+                };
+                if name.is_empty() {
+                    return None;
+                }
                 Some(SlashCommand {
-                    name: c["name"].as_str()?.trim_start_matches('/').into(),
+                    trigger,
+                    name: name.into(),
                     description: string(c, "description"),
                     argument_hint: c["input"]["hint"].as_str().map(str::to_owned),
                     kind: CommandKind::Command,
@@ -296,10 +307,11 @@ impl Client for Acp {
             Cmd::ResumeSession { session_id } => self.open(r, Some(session_id)),
             Cmd::SendPrompt {
                 prompt,
+                prior_context,
                 contexts,
                 quotes,
             } => {
-                let text = compose(prompt, contexts, quotes);
+                let text = compose(prompt, prior_context, contexts, quotes);
                 r.call(
                     "session/prompt",
                     json!({"sessionId":self.active_session_id,"prompt":[{"type":"text","text":text}]}),

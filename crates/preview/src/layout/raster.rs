@@ -46,9 +46,9 @@ pub(super) fn dimensions_at(size: Size, p: f32) -> Option<TileRect> {
     })
 }
 
-/// Two square cells fit one frame, including the first upload.
-pub(super) const TILE_EDGE: u32 = 512;
-pub(crate) const UPLOAD_LIMIT: usize = 2 << 20;
+/// Only split pages that exceed a single native image or scratch budget.
+pub(super) const TILE_EDGE: u32 = 1024;
+pub(crate) const UPLOAD_LIMIT: usize = MAX_BYTES;
 const _: () = assert!(TILE_EDGE as usize * TILE_EDGE as usize * 4 <= UPLOAD_LIMIT);
 const MIN_EDGE: u32 = 128;
 const PATCH_BUDGET: usize = SCRATCH_PER_WORKER / 4;
@@ -361,9 +361,9 @@ enum PreflightError {
 
 type Check = Result<(), PreflightError>;
 
-pub(super) const SCRATCH_PER_WORKER: usize = 32 << 20;
+pub(super) const SCRATCH_PER_WORKER: usize = 64 << 20;
 
-// Each worker gets 32 MiB of scratch in addition to its cache-reserved
+// Each worker gets 64 MiB of scratch in addition to its cache-reserved
 // output (up to 32 MiB). Preflight the allocations the pinned
 // renderer exposes in its model before materializing a dark copy or entering
 // render(). Native decoder internals and global comemo still need RSS monitoring.

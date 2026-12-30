@@ -5,6 +5,65 @@ use crate::shell::menus::{Command, ContextMenu, MenuRow};
 use Label as L;
 use typeditor_ai::{ConfigCategory as Cat, ConfigOption, ContextUsage};
 
+pub(in crate::shell) const USAGE_WIDTH: f32 = 54.;
+
+fn usage_ring(progress: Option<f64>, ui: UiColorTokens) -> Div {
+    let p = progress.unwrap_or_default().clamp(0., 100.) as f32;
+    let color = if p >= 95. {
+        ui.diagnostic_error
+    } else if p >= 80. {
+        ui.diagnostic_warning
+    } else {
+        ui.accent_fg
+    };
+    div()
+        .debug_selector(|| "usage-ring".into())
+        .size(px(14.))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, w, _| {
+                    let center = bounds.center();
+                    let radius = point(px(6.), px(6.));
+                    let top = center - point(px(0.), radius.y);
+                    let draw = |amount: f32, color: u32, w: &mut Window| {
+                        let mut path = PathBuilder::stroke(px(1.75));
+                        path.move_to(top);
+                        if amount >= 100. {
+                            path.arc_to(
+                                radius,
+                                px(0.),
+                                false,
+                                true,
+                                center + point(px(0.), radius.y),
+                            );
+                            path.arc_to(radius, px(0.), false, true, top);
+                            path.close();
+                        } else {
+                            let (sin, cos) = (std::f32::consts::TAU * amount / 100.).sin_cos();
+                            path.arc_to(
+                                radius,
+                                px(0.),
+                                amount > 50.,
+                                true,
+                                center + point(radius.x * sin, -radius.y * cos),
+                            );
+                        }
+                        if let Ok(path) = path.build() {
+                            w.paint_path(path, rgb(color));
+                        }
+                    };
+                    draw(100., ui.border_strong, w);
+                    if p > 0. {
+                        draw(p, color, w);
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
 #[derive(Clone)]
 pub(in crate::shell) enum HarnessChoice {
     Profile(String),
@@ -36,16 +95,31 @@ impl Workbench {
         cx: &mut Cx,
     ) {
         match choice {
-            HarnessChoice::Profile(id) => self.change_settings(w, cx, move |c| {
-                if c.profiles().iter().any(|p| p.id == id && p.enabled) {
-                    c.reset_input();
-                    c.agent.active = id;
-                }
-            }),
+            HarnessChoice::Profile(id) => {
+                self.change_settings(w, cx, move |c| {
+                    if c.profiles().iter().any(|p| p.id == id && p.enabled) {
+                        c.reset_input();
+                        c.agent.active = id;
+                    }
+                });
+                self.sync_chat(w, cx);
+            }
             HarnessChoice::Option(gen_id, id, value) => self.choose_live(gen_id, id, value),
             HarnessChoice::Heading => return,
         }
         cx.notify()
+    }
+    fn option_heading(&self, option: &ConfigOption) -> String {
+        if !option.name.trim().is_empty() {
+            return option.name.clone();
+        }
+        match &option.category {
+            Cat::Model => self.settings.label(L::Model),
+            Cat::Mode => self.t(K::ExecutionMode),
+            Cat::ThoughtLevel => self.settings.label(L::Reasoning),
+            Cat::FastMode => self.settings.label(L::Fast),
+            Cat::Other(name) => name.clone(),
+        }
     }
     fn group_options(&self, options: &[&ConfigOption]) -> Vec<MenuRow> {
         let mut rows = Vec::new();
@@ -53,9 +127,7 @@ impl Workbench {
             MenuRow::new(s, None, Command::Harness(HarnessChoice::Heading)).enabled(false)
         };
         for option in options {
-            if options.len() > 1 {
-                rows.push(heading(option.name.clone()));
-            }
+            rows.push(heading(self.option_heading(option)));
             let mut group = None;
             for choice in &option.choices {
                 if group != choice.group.as_ref() {
@@ -74,9 +146,17 @@ impl Workbench {
                             choice.value.clone(),
                         )),
                     )
+                    .description(
+                        choice
+                            .description
+                            .as_ref()
+                            .filter(|d| !d.trim().is_empty())
+                            .cloned(),
+                    )
                     .checked(option.current_value == choice.value)
                     .enabled(
-                        option.choices.len() > 1
+                        !self.assistant.chat.running()
+                            && option.choices.len() > 1
                             && !self.live.snapshot.pending.contains_key(&option.id),
                     ),
                 );
@@ -154,7 +234,9 @@ impl Workbench {
                 .checked(self.settings.agent.active == p.id)
             }));
         }
-        let locked = self.assistant.chat.running();
+        // A different profile may finish the old turn, but live option
+        // commands must never be issued into an in-flight turn.
+        let locked = !model && self.assistant.chat.running();
         let arrow = options.iter().any(|o| o.choices.len() > 1);
         let tint = self.ui().text_secondary;
         row()
@@ -223,13 +305,6 @@ impl Workbench {
     pub(in crate::shell) fn usage_pill(&self, u: ContextUsage) -> Stateful<Div> {
         let p = percent(u);
         let ui = self.ui();
-        let danger = p.is_some_and(|p| p >= 95.);
-        let warn = p.is_some_and(|p| p >= 80.);
-        let color = if danger {
-            ui.diagnostic_error
-        } else {
-            ui.diagnostic_warning
-        };
         let used = short(u.used_tokens);
         let hint = if u.max_tokens > 0 {
             format!(
@@ -245,7 +320,8 @@ impl Workbench {
             .debug_selector(|| "chat-usage".into())
             .aria_label(format!("{} {hint}", self.t(K::ContextUsage)))
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-            .w(px(40.))
+            .w(px(USAGE_WIDTH))
+            .gap(px(3.))
             .h(px(20.))
             .flex_shrink_0()
             .justify_center()
@@ -253,14 +329,13 @@ impl Workbench {
             .bg(rgb(ui.bg_elevated))
             .font_family("monospace")
             .text_size(px(11.5))
-            .text_color(rgb(
-                if warn && self.theme.mode() == typeditor_theme::contracts::ThemeMode::Dark {
-                    color
-                } else {
-                    ui.text_secondary
-                },
-            ))
-            .when(warn, |d| d.border_b_2().border_color(rgb(color)))
-            .child(p.map_or(used, |n| format!("{}%", n.floor())))
+            .text_color(rgb(ui.text_secondary))
+            .child(usage_ring(p, ui))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(p.map_or(used, |n| format!("{}%", n.floor()))),
+            )
     }
 }

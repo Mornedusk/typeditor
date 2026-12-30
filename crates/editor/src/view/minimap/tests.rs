@@ -22,7 +22,9 @@ fn setup(value: &str) -> (Rope, syntax::Parser, SyntaxColorTokens) {
 }
 
 fn show(cache: &mut Cache, lines: Range<usize>) {
-    cache.columns = 56;
+    if cache.columns == 0 {
+        cache.columns = 56;
+    }
     cache.layout.first = lines.start;
     cache.layout.window = lines.start as f64..lines.end as f64;
     cache.layout.rows = lines
@@ -57,7 +59,7 @@ fn e3_graphemes_use_display_columns_for_marks_emoji_and_tabs() {
 
 #[test]
 fn overview_follows_measured_columns_without_crowding_the_editor() {
-    let budget = |pane, advance| columns(pane, pane - 84., advance);
+    let budget = |pane, advance| columns(pane, pane - 84., advance, MaxWidth::default());
     assert_eq!(budget(519., 9.), 0);
     assert_eq!(budget(520., 20.), 32);
     assert_eq!(budget(672., 9.), 56);
@@ -66,8 +68,98 @@ fn overview_follows_measured_columns_without_crowding_the_editor() {
     for pane in 520..=1800 {
         let pane = pane as f32;
         let w = width(budget(pane, 6.));
-        assert!((48. ..=(pane * 0.14).min(128.)).contains(&w));
+        assert!((48. ..=(pane * 0.14).min(88.)).contains(&w));
     }
+}
+
+#[test]
+fn changing_max_width_reflows_and_replaces_cached_minimap_tiles() {
+    let (app, mut visual, editor) = crate::view::tests::mounted(&"text\n".repeat(80));
+    let wide_pane = |v: &EditorView| {
+        f32::from(v.rail_width(px(1800.), px(60.), 8.))
+            - typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH
+    };
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert_eq!(wide_pane(v), 87.);
+        assert!(v.chrome.map.width() > 48.);
+        assert!(!v.chrome.map.chunks.is_empty());
+    });
+    for (limit, width) in [(8., 48.), (72., 72.), (200., 159.), (f32::NAN, 87.)] {
+        visual.update(|_, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_minimap_max_width(limit, cx);
+                assert!(!v.chrome.map.chunks.is_empty());
+                assert_eq!(wide_pane(v), width);
+            })
+        });
+        visual.run_until_parked();
+        app.read(|cx| {
+            let map = &editor.read(cx).chrome.map;
+            assert!(map.width() <= width);
+            assert!(!map.chunks.is_empty());
+            assert!(
+                map.chunks
+                    .values()
+                    .all(|c| c.key.style.columns == map.columns)
+            );
+        });
+    }
+}
+
+#[test]
+fn same_effective_width_keeps_every_texture_without_rerasterizing() {
+    let (app, mut visual, editor) = crate::view::tests::mounted(&"text\n".repeat(300));
+    let textures = || {
+        app.read(|cx| {
+            let map = &editor.read(cx).chrome.map;
+            assert_eq!(map.chunks.len(), 5);
+            assert!(map.chunks.values().all(|chunk| !chunk.stale));
+            (0..5)
+                .map(|i| map.chunks[&(i * CHUNK)].image.id)
+                .collect::<Vec<_>>()
+        })
+    };
+    let mut change = |limit| {
+        visual.update(|_, cx| {
+            editor.update(cx, |view, cx| {
+                view.set_minimap_max_width(limit, cx);
+                assert_eq!(view.chrome.map.chunks.len(), 5);
+            });
+        });
+        visual.run_until_parked();
+    };
+    change(140.);
+    let prior = textures();
+    // The mounted pane is 840px wide. Both limits exceed its proportional cap.
+    change(128.);
+    assert_eq!(textures(), prior);
+}
+
+#[test]
+fn resized_strip_retains_native_backing_until_new_columns_are_installed() {
+    let app = gpui::TestAppContext::single();
+    let (text, parser, colors) = setup("abc\ntext\n");
+    let mut cache = Cache::default();
+    show(&mut cache, 0..text.lines_len());
+    app.update(|cx| {
+        for width in [87., 117., 75.] {
+            let previous = cache.chunks.get(&0).map(|c| Arc::downgrade(&c.image));
+            cache.set_geometry(point(px(0.), px(0.)), width);
+            let request = cache.request(1., colors, 2).unwrap();
+            let style = cache.style.clone().unwrap();
+            if let Some(old) = &previous {
+                let backing = cache.paintable(0, &style).unwrap();
+                assert!(backing.stale);
+                assert!(Arc::ptr_eq(&old.upgrade().unwrap(), &backing.image));
+                assert!(cache.cached(0, &cache.layout.rows, &style).is_none());
+            }
+            cache.install(request.render(&text, &parser), cx);
+            assert!(previous.is_none_or(|old| old.upgrade().is_none()));
+            let fresh = cache.cached(0, &cache.layout.rows, &style).unwrap();
+            assert_eq!(fresh.image.size(0).width.0, width as i32);
+        }
+    });
 }
 
 #[test]
@@ -102,7 +194,8 @@ fn native_cells_share_edges_at_fractional_dpi_and_projected_hits() {
     cache.layout.window = 3.25..151.25;
     let grid = Grid::new(point(px(3.5), px(11.25)), 1.375, 3.25);
     for row in 4..151 {
-        let y = ((11.25 + row as f64 * 3.) * 1.375).round() - (3.25_f64 * 3. * 1.375).round();
+        let y = (11.25_f64 * 1.375).round() + (row as f64 * 3. * 1.375).round()
+            - (3.25_f64 * 3. * 1.375).round();
         assert_eq!(grid.y(row as f64), y);
         let hit = |delta: f64| {
             cache
@@ -225,14 +318,14 @@ fn tiles_survive_unrelated_edits_and_reject_obsolete_dpi_fonts_and_projection() 
         let byte = text.line_start_offset(110);
         let mut changed = text.clone();
         changed.replace(byte..byte + 1, "x");
-        cache.edit(&text, byte..byte + 1, &changed, cx);
+        cache.edit(&text, byte..byte + 1, &changed);
         let mut req = cache.request(1.25, colors, 2).unwrap();
         assert_eq!(req.jobs.iter().filter(|j| !j.cached).count(), 1);
         req.invalidate(&(127..129));
         let result = req.render(&text, &parser);
         assert_eq!(result.0.len(), 2);
         cache.install(result, cx);
-        assert!(cache.chunks.iter().any(|c| Arc::ptr_eq(&keep, &c.image)));
+        assert!(cache.chunks.values().any(|c| Arc::ptr_eq(&keep, &c.image)));
         cache.layout.rows[65].line = 66;
         let req = cache.request(1.25, colors, 2).unwrap();
         assert_eq!(req.jobs.iter().filter(|j| !j.cached).count(), 1);
@@ -257,15 +350,129 @@ fn tiles_survive_unrelated_edits_and_reject_obsolete_dpi_fonts_and_projection() 
             show(&mut cache, base..base + 256);
             let next = cache.request(2., colors, 2).unwrap().render(&text, &parser);
             cache.install(next, cx);
-            assert!(cache.chunks.len() <= 8);
+            assert!(cache.chunks.len() <= CACHE_LEN);
             assert!(cache.request(2., colors, 2).is_none());
         }
         show(&mut cache, 0..640);
-        let tall = cache.request(2., colors, 2).unwrap().render(&text, &parser);
-        cache.install(tall, cx);
-        assert_eq!(cache.chunks.len(), 10);
+        assert_eq!(cache.chunks.len(), 16);
+        // Row 65 had a deliberately different wrap descriptor above.
+        let update = cache.request(2., colors, 2).unwrap().render(&text, &parser);
+        assert_eq!(update.0.len(), 1);
+        assert_eq!(update.0[0].key.first, CHUNK);
+        cache.install(update, cx);
         assert!(cache.request(2., colors, 2).is_none());
         cache.reset(cx);
         assert!(cache.chunks.is_empty());
     });
+}
+
+#[test]
+fn edited_strip_remains_paintable_until_replacement_and_releases_the_old_image() {
+    let app = gpui::TestAppContext::single();
+    let (old, parser, colors) = setup("abc\ntext\n");
+    let (next, changed, _) = setup("xyz\ntext\n");
+    let mut cache = Cache::default();
+    show(&mut cache, 0..old.lines_len());
+    app.update(|cx| {
+        let first = cache.request(1., colors, 2).unwrap().render(&old, &parser);
+        let retired = Arc::downgrade(&first.0[0].image);
+        cache.install(first, cx);
+        let style = cache.style.clone().unwrap();
+        let id = cache.paintable(0, &style).unwrap().image.id;
+        cache.edit(&old, 0..3, &next);
+        cache.invalidate(&(0..2));
+        let pending = cache
+            .request(1., colors, 2)
+            .unwrap()
+            .render(&next, &changed);
+        let stale = cache.paintable(0, &style).unwrap();
+        assert!(stale.stale);
+        assert_eq!(stale.image.id, id);
+        assert!(cache.cached(0, &cache.layout.rows, &style).is_none());
+        cache.install(pending, cx);
+        assert!(retired.upgrade().is_none());
+        let fresh = cache.cached(0, &cache.layout.rows, &style).unwrap();
+        assert_ne!(fresh.image.id, id);
+        assert!(!fresh.stale);
+        cache.layout.rows[0].end = 1;
+        assert!(cache.cached(0, &cache.layout.rows, &style).is_none());
+        assert!(cache.paintable(0, &style).is_some());
+    });
+}
+
+#[test]
+fn completed_offscreen_tiles_survive_scroll_and_keep_document_phase() {
+    let app = gpui::TestAppContext::single();
+    let (text, parser, colors) = setup(&"abc\n".repeat(1024));
+    let mut cache = Cache::default();
+    show(&mut cache, 0..128);
+    cache.set_geometry(point(px(0.), px(5.3)), 84.);
+    let first = cache
+        .request(1.375, colors, 2)
+        .unwrap()
+        .render(&text, &parser);
+    let original = first.0[0].image.id;
+    show(&mut cache, 768..896);
+    cache.layout.window = 770.65..880.65;
+    let later = cache
+        .request(1.375, colors, 2)
+        .unwrap()
+        .render(&text, &parser);
+    assert_eq!(first.0[0].key.phase, cache.grid.phase(0));
+    app.update(|cx| {
+        cache.install(first, cx);
+        cache.install(later, cx);
+        assert_eq!(cache.chunks.len(), 4);
+        show(&mut cache, 0..128);
+        assert!(cache.request(1.375, colors, 2).is_none());
+        assert_eq!(cache.chunks[&0].image.id, original);
+    });
+}
+
+#[test]
+fn ordinary_paper_warms_every_strip_before_top_to_bottom_scrubbing() {
+    let source = "Scientific paper text\n".repeat(1000);
+    let (app, mut visual, editor) = crate::view::tests::mounted(&source);
+    let ids = app.read(|cx| {
+        let view = editor.read(cx);
+        let cache = &view.chrome.map;
+        assert_eq!(cache.chunks.len(), 1001usize.div_ceil(CHUNK));
+        (0..1001)
+            .step_by(CHUNK)
+            .map(|first| {
+                let chunk = &cache.chunks[&first];
+                assert!(!chunk.stale);
+                assert!(
+                    chunk
+                        .image
+                        .as_bytes(0)
+                        .unwrap()
+                        .iter()
+                        .any(|value| *value != 0)
+                );
+                chunk.image.id
+            })
+            .collect::<Vec<_>>()
+    });
+    for line in [990, 25, 550, 970, 0] {
+        visual.update(|_, cx| {
+            editor.update(cx, |view, cx| {
+                view.projection
+                    .reveal(view.committed.line_start_offset(line), true);
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+        app.read(|cx| {
+            let cache = &editor.read(cx).chrome.map;
+            let style = cache.style.as_ref().unwrap();
+            assert!(cache.layout.window.contains(&(line as f64)));
+            for (at, _) in cache.required() {
+                assert_eq!(
+                    cache.paintable(at, style).unwrap().image.id,
+                    ids[at / CHUNK]
+                );
+            }
+        });
+    }
 }

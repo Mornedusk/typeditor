@@ -48,7 +48,7 @@ fn only_fresh_typst_invocations_advance_maintenance() {
 }
 
 #[test]
-fn equations_inside_template_arguments_and_collections_keep_real_outlines() {
+fn equations_inside_template_arguments_and_collections_keep_real_ink() {
     let mut compiler = Compiler::default();
     for text in [
         "#show: tpl.with(abstract: [Results: $E -> H -> W_1$])",
@@ -56,11 +56,11 @@ fn equations_inside_template_arguments_and_collections_keep_real_outlines() {
         "#set page(header: [Results: $E -> H -> W_1$])",
     ] {
         let list = standalone(&mut compiler, text, "$E -> H -> W_1$").expect(text);
-        assert!(list.advance > 0. && list.ascent > 0. && list.images().next().is_none());
+        assert!(list.advance > 0. && list.ascent > 0. && list.images().count() == 1);
     }
 }
 #[test]
-fn inline_probes_display_and_real_outlines() {
+fn inline_probes_display_and_real_ink() {
     let mut compiler = Compiler::default();
     for eq in [
         "$E -> H -> W_1$",
@@ -73,7 +73,7 @@ fn inline_probes_display_and_real_outlines() {
         let list = standalone(&mut compiler, &format!("中文 {eq} prose"), eq).expect(eq);
         assert_eq!(list.display, eq.starts_with("$ "));
         assert!(list.advance > 0.0 && list.ascent + list.descent > 0.0);
-        assert!(list.images().next().is_none());
+        assert!(list.images().count() == 1);
         if eq.starts_with("$E") {
             assert!(
                 (list.advance - 73.325 * 4.0 / 3.0).abs() < 0.1,
@@ -288,7 +288,7 @@ fn physics_paper_template_and_missing_wildcard_keep_real_math() {
     );
     for eq in equations {
         let list = standalone(&mut compiler, &paper, eq).expect(eq);
-        assert!(list.advance > 0. && list.ascent > 0. && list.images().next().is_none());
+        assert!(list.advance > 0. && list.ascent > 0. && list.images().count() == 1);
         assert_eq!(list.display, eq.starts_with("$ "));
     }
 }
@@ -336,5 +336,32 @@ fn wildcard_replay_revalidates_real_template_exports_and_falls_back_on_failure()
     assert!(render("$plasma$").is_none());
     let restored = render(standard).expect("standard math");
     assert_eq!(restored.advance, advance);
-    assert!(restored.images().next().is_none());
+    assert!(restored.images().count() == 1);
+}
+
+#[test]
+fn cached_native_formula_texture_retires_with_last_lease() {
+    let mut compiler = Compiler::default();
+    let mut app = gpui::TestAppContext::single();
+    let eq = "$frac(a,b)$";
+    let list = standalone(&mut compiler, eq, eq).unwrap();
+    let cached = standalone(&mut compiler, eq, eq).unwrap();
+    let texture = Arc::downgrade(list.images().next().unwrap());
+    assert_eq!(
+        list.images().next().unwrap().id,
+        cached.images().next().unwrap().id
+    );
+    let window = app.open_window(gpui::size(gpui::px(160.), gpui::px(90.)), |_, _| {
+        gpui::Empty
+    });
+    let mut visual = gpui::VisualTestContext::from_window(*window, &app);
+    visual.update(|window, cx| {
+        for img in list.images() {
+            cx.drop_image(img.clone(), Some(window));
+        }
+    });
+    drop((compiler, list));
+    assert!(texture.upgrade().is_some());
+    drop(cached);
+    assert!(texture.upgrade().is_none());
 }

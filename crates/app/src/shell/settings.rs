@@ -5,7 +5,7 @@ mod controls;
 mod fonts;
 mod harnesses;
 mod runtime;
-pub(super) use composer::HarnessChoice;
+pub(super) use composer::{HarnessChoice, USAGE_WIDTH};
 use harnesses::AgentSettings;
 #[cfg(test)]
 mod tests;
@@ -150,6 +150,7 @@ pub(super) struct AppSettings {
     soft_wrap: bool,
     pub spread: bool,
     minimap_enabled: bool,
+    minimap_max_width: u32,
     inlay: bool,
     parameters: bool,
     inferred: bool,
@@ -213,6 +214,7 @@ impl Default for AppSettings {
             soft_wrap: true,
             spread: false,
             minimap_enabled: true,
+            minimap_max_width: DEFAULT_MINIMAP_WIDTH,
             inlay: true,
             parameters: true,
             inferred: true,
@@ -234,7 +236,7 @@ impl Default for AppSettings {
             dark_paper: false,
             default_zoom: Zoom::FitWidth,
             reduce: false,
-            budget: 512,
+            budget: DEFAULT_CACHE_MIB,
             render_workers: typeditor_preview::layout::RenderEngine::default_worker_count(),
             hud_details: true,
             recent: vec![],
@@ -303,7 +305,10 @@ impl AppSettings {
             .budget
             .min(typeditor_preview::layout::MAX_CACHE_MIB as usize);
         if !CACHE_OPTIONS.contains(&self.budget) {
-            self.budget = 512;
+            self.budget = DEFAULT_CACHE_MIB;
+        }
+        if !MINIMAP_WIDTHS.contains(&self.minimap_max_width) {
+            self.minimap_max_width = DEFAULT_MINIMAP_WIDTH;
         }
         if ![144, 300, 600].contains(&self.png_dpi) {
             self.png_dpi = 144
@@ -483,9 +488,7 @@ impl ThemeProvider for EditorTheme {
     }
 }
 
-const CACHE_OPTIONS: [usize; 4] = [
-    256,
-    512,
-    768,
-    typeditor_preview::layout::MAX_CACHE_MIB as usize,
-];
+const DEFAULT_MINIMAP_WIDTH: u32 = 88;
+const MINIMAP_WIDTHS: [u32; 4] = [64, DEFAULT_MINIMAP_WIDTH, 112, 140];
+const DEFAULT_CACHE_MIB: usize = 1024;
+const CACHE_OPTIONS: [usize; 4] = [256, 512, DEFAULT_CACHE_MIB, 2048];

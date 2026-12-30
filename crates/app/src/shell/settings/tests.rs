@@ -191,7 +191,7 @@ fn invalid_preferences_are_bounded_and_fallback_duplicates_are_removed() {
     );
     assert_eq!(
         (cfg.budget, cfg.png_dpi, cfg.debounce_ms),
-        (512, 144, Some(400))
+        (1024, 144, Some(400))
     );
     assert!(
         typeditor_preview::layout::RenderEngine::worker_count_range().contains(&cfg.render_workers)
@@ -199,8 +199,69 @@ fn invalid_preferences_are_bounded_and_fallback_duplicates_are_removed() {
     assert!(cfg.font_paths.is_empty());
     cfg.budget = usize::MAX;
     cfg.normalize();
-    assert_eq!(cfg.budget, 1024);
-    assert_eq!(super::CACHE_OPTIONS, [256, 512, 768, 1024]);
+    assert_eq!(
+        cfg.budget,
+        typeditor_preview::layout::MAX_CACHE_MIB as usize
+    );
+    assert_eq!(super::CACHE_OPTIONS, [256, 512, 1024, 2048]);
+}
+
+#[test]
+fn minimap_and_preview_budget_defaults_and_round_trip() {
+    let mut cfg: AppSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!((cfg.minimap_max_width, cfg.budget), (88, 1024));
+    for (width, budget) in [(64, 256), (88, 512), (112, 1024), (140, 2048)] {
+        cfg.minimap_max_width = width;
+        cfg.budget = budget;
+        let mut restored: AppSettings =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        restored.normalize();
+        assert_eq!(
+            (restored.minimap_max_width, restored.budget),
+            (width, budget)
+        );
+    }
+    cfg.minimap_max_width = 113;
+    cfg.normalize();
+    assert_eq!(cfg.minimap_max_width, 88);
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn minimap_width_changes_the_live_editor_text_viewport() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use gpui::{Focusable, px, size};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.simulate_resize(size(px(3200.), px(900.)));
+    v.update(|w, cx| {
+        let editor = shell.read(cx).editor().unwrap();
+        w.focus(&editor.focus_handle(cx), cx);
+        editor.update(cx, |e, cx| e.select_all(w, cx));
+    });
+    let mut right = Vec::new();
+    for limit in [64, 88, 112, 140, 64] {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.change_settings(w, cx, |cfg| cfg.minimap_max_width = limit);
+            })
+        });
+        v.run_until_parked();
+        right.push(v.update(|_, cx| {
+            shell
+                .read(cx)
+                .editor()
+                .unwrap()
+                .read(cx)
+                .selection_pill_anchor()
+                .unwrap()
+                .text_bounds
+                .right()
+        }));
+    }
+    assert!(right[..4].windows(2).all(|p| p[0] > p[1]), "{right:?}");
+    assert_eq!(right[0], right[4]);
+    app.quit();
 }
 
 #[test]

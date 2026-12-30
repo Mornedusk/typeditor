@@ -538,12 +538,15 @@ impl EditorView {
         if self.build != build {
             if self.build.project_epoch != build.project_epoch {
                 self.analysis.reset(cx);
+                self.clear_diagnostics();
             } else {
                 self.analysis.refresh();
+                // Discard late worker results, keeping translated diagnostics
+                // until a matching publication replaces them.
+                self.diagnostics_serial += 1;
             }
             self.build = build;
             self.ide.new_build();
-            self.clear_diagnostics();
             cx.notify();
         }
     }

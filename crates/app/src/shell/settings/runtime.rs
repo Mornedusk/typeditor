@@ -107,6 +107,7 @@ impl Workbench {
         v.set_soft_wrap(self.settings.soft_wrap, w, cx);
         let (mini, hints, conceal) = self.settings.editor_features(v.snapshot().len());
         v.set_minimap_enabled(mini, cx);
+        v.set_minimap_max_width(self.settings.minimap_max_width as f32, cx);
         v.set_inlay_hints(hints, cx);
         v.set_concealment_config(conceal, cx);
         v.set_translator(Arc::new(self.tr.clone()), cx);
@@ -194,6 +195,7 @@ impl Workbench {
             || old.ligatures != cfg.ligatures
             || old.soft_wrap != cfg.soft_wrap
             || old.minimap_enabled != cfg.minimap_enabled
+            || old.minimap_max_width != cfg.minimap_max_width
             || old.tab_width != cfg.tab_width
             || old.editor_features(0) != cfg.editor_features(0);
         let zoom_changed = old.default_zoom != cfg.default_zoom;

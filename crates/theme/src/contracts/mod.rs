@@ -49,6 +49,8 @@ pub struct SurfaceTokens {
     pub tree_selected_inactive: Rgb,
     pub selection_bg: Rgb,
     pub selection_fg: Rgb,
+    /// Shared by the preview beacon and editor pulse for bidirectional jumps.
+    pub jump_beacon: Rgb,
     pub diff_inserted: Rgb,
     /// Removed text uses the low-saturation red conflict surface.
     pub diff_deleted: Rgb,
@@ -80,6 +82,7 @@ impl ThemeMode {
                 tree_selected_inactive: 0x33353B,
                 selection_bg: 0x2A4371,
                 selection_fg: 0xDFE1E5,
+                jump_beacon: 0xFF5A36,
                 diff_inserted: 0x294436,
                 diff_deleted: 0x45302B,
                 inlay_bg: 0x393B40,
@@ -105,6 +108,7 @@ impl ThemeMode {
                 tree_selected_inactive: 0xE9EAEE,
                 selection_bg: 0xE3EBFE,
                 selection_fg: 0x000000,
+                jump_beacon: 0xE5481F,
                 diff_inserted: 0xBEE6BE,
                 diff_deleted: 0xFFD5CC,
                 inlay_bg: 0xEDEDED,
@@ -248,6 +252,7 @@ mod tests {
             (DARK.selection_fg, LIGHT.selection_fg),
             (0xDFE1E5, 0x000000)
         );
+        assert_eq!((DARK.jump_beacon, LIGHT.jump_beacon), (0xFF5A36, 0xE5481F));
         assert_eq!((DARK.inlay_bg, LIGHT.inlay_bg), (0x393B40, 0xEDEDED));
         assert_eq!(
             (DARK.diff_deleted, LIGHT.diff_deleted),

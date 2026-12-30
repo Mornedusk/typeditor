@@ -258,7 +258,6 @@ impl TextKey {
             Self::AddArg => "Add argument",
             Self::RemoveArg => "Remove argument",
             Self::StopCompile => "Stop",
-            Self::SearchWorkspaceHint => "Search files, symbols and commands…",
             Self::DropFilesToReference => "Drop files to reference",
             Self::CopyCode => "Copy code",
             Self::Copied => "Copied",

@@ -98,7 +98,11 @@ macro_rules! sync_gpui_theme {
             c.muted_foreground = color(palette.input_muted());
             c.accent = color(ui.accent_selected);
             c.accent_foreground = c.foreground;
-            c.selection = c.accent;
+            // GPUI Base paints the selection over inline objects and custom blocks.
+            c.selection = color(ui.accent_brand).opacity(match provider.mode() {
+                $crate::contracts::ThemeMode::Dark => 0.32,
+                $crate::contracts::ThemeMode::Light => 0.24,
+            });
             c.popover = color(palette.popup_bg());
             c.popover_foreground = c.foreground;
             c.secondary_hover = c.popover;

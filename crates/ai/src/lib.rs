@@ -95,10 +95,17 @@ pub enum CommandKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashCommand {
+    /// Harness-provided prefix used to invoke this command or skill.
+    #[serde(default = "default_command_trigger")]
+    pub trigger: char,
     pub name: String,
     pub description: String,
     pub argument_hint: Option<String>,
     pub kind: CommandKind,
+}
+
+fn default_command_trigger() -> char {
+    '/'
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -263,7 +270,11 @@ pub enum SessionEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
     SendPrompt {
+        /// Current user input. Adapters MUST parse slash commands and skill
+        /// triggers exclusively from `prompt`, never from `prior_context`.
         prompt: String,
+        /// Conversation history carried over from another harness, if any.
+        prior_context: Option<String>,
         contexts: Vec<ChatContextItem>,
         quotes: Vec<QuoteAnchor>,
     },
@@ -367,6 +378,14 @@ mod contracts {
     }
 
     #[test]
+    fn missing_command_trigger_defaults_to_slash() -> serde_json::Result<()> {
+        let command: SlashCommand =
+            serde_json::from_str(r#"{"name":"review","description":"Review","kind":"Skill"}"#)?;
+        assert_eq!(command.trigger, '/');
+        Ok(())
+    }
+
+    #[test]
     fn session_metadata_and_quotes_round_trip() -> serde_json::Result<()> {
         let option = ConfigOption {
             id: "mode".into(),
@@ -381,6 +400,7 @@ mod contracts {
             }],
         };
         let command = SlashCommand {
+            trigger: '$',
             name: "review".into(),
             description: "审阅选区".into(),
             argument_hint: Some("file".into()),

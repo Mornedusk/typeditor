@@ -239,7 +239,6 @@ struct AssistantState {
     _draft_events: Subscription,
     references: Vec<assistant::Reference>,
     completion: Option<assistant::Completion>,
-    auto_reference: Option<motion::SelectionKey>,
     draft: Entity<gpui_component::input::TextareaState>,
 }
 

@@ -17,15 +17,35 @@ use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
 const PITCH: usize = 3;
 const EM: f32 = PITCH as f32 * 0.75;
 const COLUMN_WIDTH: f64 = PITCH as f64 / 2.;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct MaxWidth(f32);
+
+impl Default for MaxWidth {
+    fn default() -> Self {
+        Self(88.)
+    }
+}
+
+impl MaxWidth {
+    pub fn new(px: f32) -> Self {
+        if px.is_nan() {
+            Self::default()
+        } else {
+            Self(px.clamp(48., 160.))
+        }
+    }
+}
+
 /// Solve for the columns that fit the text and its miniature side-by-side.
 /// Quantize down to whole cells so the last glyph never straddles the track.
-pub(super) fn columns(pane: f32, available: f32, advance: f32) -> usize {
+pub(super) fn columns(pane: f32, available: f32, advance: f32, limit: MaxWidth) -> usize {
     if pane < 520. {
         return 0;
     }
     let cell = COLUMN_WIDTH as f32;
     let visible = (available / (advance + cell)).floor().clamp(24., 120.);
-    let width = (visible * cell).clamp(48., (pane * 0.14).clamp(48., 128.));
+    let width = (visible * cell).clamp(48., (pane * 0.14).clamp(48., limit.0));
     (width / cell).floor() as usize
 }
 
@@ -34,7 +54,8 @@ pub(super) fn width(columns: usize) -> f32 {
 }
 
 const CHUNK: usize = 64;
-const CACHE_LEN: usize = 512 / CHUNK;
+const CACHE_LEN: usize = 256;
+const WARM_BATCH: usize = 16;
 
 #[derive(PartialEq, Eq)]
 struct Style {
@@ -43,6 +64,15 @@ struct Style {
     families: Families,
     scale: u32,
     columns: usize,
+}
+
+impl Style {
+    fn same_ink(&self, other: &Self) -> bool {
+        self.scale == other.scale
+            && self.tab == other.tab
+            && self.families == other.families
+            && self.colors == other.colors
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -69,6 +99,7 @@ impl Key {
 struct Chunk {
     key: Key,
     image: Arc<RenderImage>,
+    stale: bool,
 }
 
 struct Job {
@@ -100,7 +131,11 @@ impl Request {
             }
             glyphs.select(&key.style.families);
             let image = render::tile(&key, self.grid, text, parser, &mut glyphs);
-            chunks.push(Chunk { key, image });
+            chunks.push(Chunk {
+                key,
+                image,
+                stale: false,
+            });
         }
         ResultStrip(chunks)
     }
@@ -112,7 +147,9 @@ pub(super) struct ResultStrip(Vec<Chunk>);
 pub(super) struct Cache {
     glyphs: Arc<Mutex<Glyphs>>,
     style: Option<Arc<Style>>,
-    chunks: Vec<Chunk>,
+    chunks: rustc_hash::FxHashMap<usize, Chunk>,
+    warm: Vec<(usize, Arc<[Row]>)>,
+    neighborhood: Range<usize>,
     layout: Layout,
     grid: Grid,
     origin: Point<Pixels>,
@@ -128,30 +165,26 @@ impl Cache {
     }
 
     pub fn retire(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
-        for chunk in self.chunks.drain(..) {
+        self.warm.clear();
+        for (_, chunk) in self.chunks.drain() {
             cx.drop_image(chunk.image, window.as_deref_mut());
         }
     }
 
-    pub fn edit(&mut self, old: &Rope, range: Range<usize>, next: &Rope, cx: &mut App) {
+    pub fn edit(&mut self, old: &Rope, range: Range<usize>, next: &Rope) {
         let start = old.offset_to_point(range.start).row;
         let end = if old.lines_len() == next.lines_len() {
             old.offset_to_point(range.end).row + 1
         } else {
             usize::MAX
         };
-        self.invalidate(&(start..end), cx);
+        self.invalidate(&(start..end));
     }
 
-    pub fn invalidate(&mut self, lines: &Range<usize>, cx: &mut App) {
-        self.chunks.retain(|chunk| {
-            if chunk.key.intersects(lines) {
-                cx.drop_image(chunk.image.clone(), None);
-                false
-            } else {
-                true
-            }
-        });
+    pub fn invalidate(&mut self, lines: &Range<usize>) {
+        for chunk in self.chunks.values_mut() {
+            chunk.stale |= chunk.key.intersects(lines);
+        }
     }
 
     pub fn width(&self) -> f32 {
@@ -160,7 +193,13 @@ impl Cache {
 
     pub fn set_geometry(&mut self, origin: Point<Pixels>, span: f32) {
         self.origin = origin;
-        self.columns = (span / COLUMN_WIDTH as f32).round() as usize;
+        let columns = (span / COLUMN_WIDTH as f32).round() as usize;
+        if columns != self.columns {
+            self.columns = columns;
+            for chunk in self.chunks.values_mut() {
+                chunk.stale = true;
+            }
+        }
     }
 
     pub fn project(&mut self, p: &projection::SourceProjection, text: &Rope, height: f32) {
@@ -169,6 +208,51 @@ impl Cache {
             self.families.fallback = font.fallbacks.clone();
         }
         self.layout.update(p, text, height);
+        self.warm.clear();
+        let total = p.minimap_rows();
+        let tiles = total.div_ceil(CHUNK);
+        let first = self.layout.first / CHUNK;
+        let visible = self.layout.rows.len().div_ceil(CHUNK);
+        let start = first
+            .saturating_sub(CACHE_LEN.saturating_sub(visible) / 2)
+            .min(tiles.saturating_sub(CACHE_LEN));
+        let end = tiles.min(start + CACHE_LEN);
+        self.neighborhood = start * CHUNK..end * CHUNK;
+        let Some(style) = self.style.as_deref() else {
+            return;
+        };
+        // Publish the visible strip first. Once it has backing, fill outward
+        // in bounded batches without rebuilding offscreen hits every draw.
+        if visible == 0
+            || style.columns != self.columns
+            || self
+                .required()
+                .any(|(at, _)| self.paintable(at, style).is_none())
+        {
+            return;
+        }
+        for distance in 0..CACHE_LEN {
+            let ahead = first + visible + distance;
+            let behind = first.checked_sub(distance + 1);
+            if ahead >= end && behind.is_none_or(|i| i < start) {
+                break;
+            }
+            for tile in [Some(ahead), behind].into_iter().flatten() {
+                let at = tile * CHUNK;
+                if !self.neighborhood.contains(&at)
+                    || self.paintable(at, style).is_some_and(|c| !c.stale)
+                {
+                    continue;
+                }
+                let rows = (at..total.min(at + CHUNK))
+                    .map(|index| Layout::estimate(p, text, index))
+                    .collect();
+                self.warm.push((at, rows));
+                if self.warm.len() == WARM_BATCH {
+                    return;
+                }
+            }
+        }
     }
 
     fn required(&self) -> impl Iterator<Item = (usize, &[Row])> {
@@ -179,10 +263,17 @@ impl Cache {
             .map(|(i, rows)| (self.layout.first + i * CHUNK, rows))
     }
 
-    fn cached(&self, first: usize, rows: &[Row], style: &Style) -> Option<&Chunk> {
+    /// One slot per document strip. The outgoing texture remains valid for
+    /// presentation while its source or measured wrap descriptors refresh.
+    fn paintable(&self, first: usize, style: &Style) -> Option<&Chunk> {
         self.chunks
-            .iter()
-            .find(|chunk| chunk.key.matches(first, rows, self.grid, style))
+            .get(&first)
+            .filter(|c| c.key.style.same_ink(style))
+    }
+
+    fn cached(&self, first: usize, rows: &[Row], style: &Style) -> Option<&Chunk> {
+        self.paintable(first, style)
+            .filter(|chunk| !chunk.stale && chunk.key.matches(first, rows, self.grid, style))
     }
 
     pub fn request(
@@ -206,7 +297,7 @@ impl Cache {
             self.style = Some(Arc::new(style));
         }
         let style = self.style.as_ref()?;
-        if self.chunks.len() <= CACHE_LEN.max(self.layout.rows.len().div_ceil(CHUNK))
+        if self.warm.is_empty()
             && self
                 .required()
                 .all(|(first, rows)| self.cached(first, rows, style).is_some())
@@ -215,7 +306,7 @@ impl Cache {
         }
         // Keep row descriptors for hits too: the parser can discover a larger
         // syntax invalidation range after this request leaves the UI thread.
-        let jobs = self
+        let mut jobs: Vec<_> = self
             .required()
             .map(|(first, rows)| {
                 if let Some(chunk) = self.cached(first, rows, style) {
@@ -236,6 +327,15 @@ impl Cache {
                 }
             })
             .collect();
+        jobs.extend(self.warm.drain(..).map(|(first, rows)| Job {
+            key: Key {
+                first,
+                rows,
+                phase: self.grid.phase(first),
+                style: style.clone(),
+            },
+            cached: false,
+        }));
         Some(Request {
             jobs,
             grid: self.grid,
@@ -248,30 +348,26 @@ impl Cache {
             return;
         };
         for chunk in result.0 {
-            let first = chunk.key.first;
-            if !self
-                .required()
-                .any(|(index, rows)| chunk.key.matches(index, rows, self.grid, style))
-            {
+            if chunk.key.style != *style {
                 continue;
             }
-            if let Some(i) = self.chunks.iter().position(|old| old.key.first == first) {
-                cx.drop_image(self.chunks.swap_remove(i).image, None);
-            }
-            self.chunks.push(chunk);
-        }
-        let limit = CACHE_LEN.max(self.layout.rows.len().div_ceil(CHUNK));
-        let center = self.layout.first + self.layout.rows.len() / 2;
-        let required = self.layout.first..self.layout.first + self.layout.rows.len();
-        self.chunks.sort_unstable_by_key(|c| {
-            (
-                !required.contains(&c.key.first),
-                (c.key.first + CHUNK / 2).abs_diff(center),
-            )
-        });
-        while self.chunks.len() > limit {
-            if let Some(old) = self.chunks.pop() {
+            if let Some(old) = self.chunks.insert(chunk.key.first, chunk) {
                 cx.drop_image(old.image, None);
+            }
+        }
+        if self.chunks.len() > CACHE_LEN {
+            let center = self.layout.first + self.layout.rows.len() / 2;
+            let mut order: Vec<_> = self.chunks.keys().copied().collect();
+            order.sort_unstable_by_key(|&at| {
+                (
+                    self.neighborhood.contains(&at),
+                    std::cmp::Reverse((at + CHUNK / 2).abs_diff(center)),
+                )
+            });
+            for at in order.into_iter().take(self.chunks.len() - CACHE_LEN) {
+                if let Some(old) = self.chunks.remove(&at) {
+                    cx.drop_image(old.image, None);
+                }
             }
         }
     }
@@ -302,17 +398,19 @@ impl Cache {
         clip.size.height = clip.size.height.min(px(((self.layout.window.end
             - self.layout.window.start)
             * PITCH as f64) as f32));
-        for (first, rows) in self.required() {
-            let Some(chunk) = self.cached(first, rows, style) else {
+        for (first, _) in self.required() {
+            let Some(chunk) = self.paintable(first, style) else {
                 continue;
             };
             let top = grid.y(first as f64);
-            let bottom = grid.y((first + rows.len()) as f64);
+            // Keep outgoing strips at native pixel size. GPUI clips them
+            // against the current rail, including during a width transition.
+            let pixels = chunk.image.size(0);
             let bounds = Bounds::new(
                 point(logical(grid.x(0)), logical(top)),
                 size(
-                    logical(grid.width(style.columns) as f64),
-                    logical(bottom - top),
+                    logical(f64::from(pixels.width.0)),
+                    logical(f64::from(pixels.height.0)),
                 ),
             );
             let _ = window.paint_image(

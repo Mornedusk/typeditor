@@ -302,7 +302,7 @@ impl EditorView {
             if let Some((y, alpha)) = pulse_row
                 && top == y
             {
-                let glow = Hsla::from(rgb(ui.accent_fg));
+                let glow = Hsla::from(rgb(surfaces.jump_beacon));
                 let band = Bounds::new(
                     point(bounds.left(), top),
                     size(bounds.size.width, px(row.height)),
@@ -598,7 +598,7 @@ impl EditorView {
                 && let Some(caret) = caret
             {
                 if let Some((_, alpha)) = pulse {
-                    let color = Hsla::from(rgb(ui.accent_fg));
+                    let color = Hsla::from(rgb(surfaces.jump_beacon));
                     let halo = caret.dilate(px(3. + 4. * (1. - alpha)));
                     window.paint_quad(fill(halo, color.opacity(0.18 * alpha)).corner_radii(px(4.)));
                     window.paint_quad(

@@ -26,6 +26,7 @@ pub(super) enum Command {
 #[derive(Clone)]
 pub(super) struct MenuRow {
     label: String,
+    description: Option<String>,
     glyph: Option<&'static str>,
     command: Command,
     enabled: bool,
@@ -37,12 +38,17 @@ impl MenuRow {
     pub fn new(label: String, glyph: Option<&'static str>, command: Command) -> Self {
         Self {
             label,
+            description: None,
             glyph,
             command,
             enabled: true,
             divider: false,
             checked: false,
         }
+    }
+    pub fn description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
     }
     pub fn enabled(mut self, yes: bool) -> Self {
         self.enabled = yes;
@@ -85,6 +91,7 @@ impl MenuRow {
         ) {
             return row()
                 .id(("group", i))
+                .debug_selector(move || format!("menu-heading-{i}"))
                 .px_2()
                 .h(px(22.))
                 .text_xs()
@@ -95,6 +102,10 @@ impl MenuRow {
             .debug_selector(move || format!("menu-row-{i}"))
             .role(Role::MenuItem)
             .aria_label(self.label.clone())
+            .when_some(self.description.clone(), |d, description| {
+                d.h(px(42.))
+                    .tooltip(move |w, cx| Tooltip::new(description.clone()).build(w, cx))
+            })
             .when(!self.enabled, |d| d.opacity(0.45))
             .when(self.enabled && interactive, |d| {
                 let command = self.command.clone();
@@ -112,11 +123,20 @@ impl MenuRow {
                     }),
             )
             .child(
-                div()
+                col()
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(self.label.clone()),
+                    .child(div().truncate().child(self.label.clone()))
+                    .when_some(self.description.clone(), |d, text| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("menu-description-{i}"))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .text_color(rgb(theme.ui().text_secondary))
+                                .child(text),
+                        )
+                    }),
             )
             .when(self.checked, |d| {
                 d.child(chrome::icon("check", 16., theme.link()))
@@ -198,7 +218,13 @@ impl ContextMenu {
         .when_some(focus, |d, focus| d.track_focus(focus))
         .debug_selector(|| "workbench-menu".into())
         .occlude()
-        .w(px(252.))
+        .w(px(
+            if self.items.iter().any(|item| item.description.is_some()) {
+                368.
+            } else {
+                252.
+            },
+        ))
         .max_w(w.viewport_size().width - px(12.))
         .max_h(w.viewport_size().height - px(12.))
         .p(px(6.))

@@ -355,6 +355,7 @@ fn next(s: &LiveSession) -> io::Result<E> {
 fn prompt(text: &str) -> C {
     C::SendPrompt {
         prompt: text.into(),
+        prior_context: None,
         contexts: vec![ChatContextItem {
             label: "selection".into(),
             path: Some("doc.typ".into()),
@@ -496,7 +497,7 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
 {"id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"test"},"agentCapabilities":{"sessionCapabilities":{"list":{},"resume":{}}}}}
 >
 {"id":2,"result":{"sessionId":"s","configOptions":[{"id":"model","category":"model","currentValue":"m","options":[{"group":"g","name":"group","options":[{"value":"m","name":"M"}]}]},{"id":"reasoning_effort","category":"thought_level","currentValue":"low","options":[{"value":"high","name":"High"}]}]}}
-{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"explain","input":{"hint":"file"}}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"explain","input":{"hint":"file"}},{"name":"/check"},{"name":"！润色"}]}}}
 >
 {"id":3,"result":{}}
 >
@@ -532,7 +533,16 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
     if commands == E::CommandsUpdated(vec![]) {
         commands = next(&s)?
     }
-    assert!(matches!(commands,E::CommandsUpdated(c) if c[0].name=="explain"));
+    let E::CommandsUpdated(commands) = commands else {
+        panic!("ACP commands")
+    };
+    assert_eq!(
+        commands
+            .iter()
+            .map(|c| (c.trigger, c.name.as_str()))
+            .collect::<Vec<_>>(),
+        [('/', "explain"), ('/', "check"), ('！', "润色")]
+    );
     send(&s, set("reasoning_effort", "high"))?;
     assert!(matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o[1].current_value=="high"));
     send(&s, prompt("first"))?;
@@ -615,7 +625,7 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
 >
 >
 {"id":5,"result":{"requirements":{"allowedSandboxModes":["read-only","workspace-write"]}}}
-{"id":3,"result":{"data":[{"skills":[{"name":"hidden","enabled":false},{"name":"write","enabled":true,"path":"skill.md","description":"draft"}]}]}}
+{"id":3,"result":{"availableCommands":[{"name":"/inspect"}],"data":[{"skills":[{"name":"hidden","enabled":false},{"name":"write","enabled":true,"path":"skill.md","description":"draft"},{"name":"cite","enabled":true,"path":"cite.md"},{"name":"proof-read","enabled":true,"path":"proof.md"}]}]}}
 {"id":2,"result":{"data":[{"id":"previous","model":"previous","isDefault":true},{"id":"m","model":"m","displayName":"Model","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"serviceTiers":[{"id":"priority","name":"Fast"}]}]}}
 {"id":4,"result":{"thread":{"id":"t"},"model":"previous","sandbox":{"type":"readOnly"}}}
 >
@@ -664,7 +674,21 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
     )?;
     assert!(matches!(next(&s)?,E::Connected{session_id,..} if session_id=="t"));
     assert!(matches!(next(&s)?,E::ConfigOptionsUpdated(options) if options.len()==2));
-    assert!(matches!(next(&s)?,E::CommandsUpdated(c) if c.len()==1 && c[0].name=="write"));
+    let E::CommandsUpdated(commands) = next(&s)? else {
+        panic!("Codex commands")
+    };
+    assert_eq!(
+        commands
+            .iter()
+            .map(|c| (c.trigger, c.name.as_str(), c.kind))
+            .collect::<Vec<_>>(),
+        [
+            ('/', "inspect", crate::CommandKind::Command),
+            ('$', "write", crate::CommandKind::Skill),
+            ('$', "cite", crate::CommandKind::Skill),
+            ('$', "proof-read", crate::CommandKind::Skill),
+        ]
+    );
     for (id, value) in [
         ("model", "m"),
         ("effort", "high"),
@@ -676,7 +700,7 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
             matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o.iter().any(|c|c.id==id && c.current_value==value))
         );
     }
-    send(&s, prompt("/write draft"))?;
+    send(&s, prompt("/write draft $proof-read, $write and $cite"))?;
     assert_eq!(
         next(&s)?,
         E::TurnStarted {
@@ -814,8 +838,23 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
     assert_eq!(p["effort"], "high");
     assert_eq!(p["sandboxPolicy"]["type"], "workspaceWrite");
     assert_eq!(p["serviceTier"], "priority");
-    assert_eq!(p["input"][0]["type"], "skill");
-    assert_prompt(&p["input"][1]["text"]);
+    let input = p["input"].as_array().expect("Codex turn input");
+    assert_eq!(input.len(), 4);
+    assert_eq!(
+        &input[..3],
+        &[
+            json!({"type":"skill","name":"write","path":"skill.md"}),
+            json!({"type":"skill","name":"proof-read","path":"proof.md"}),
+            json!({"type":"skill","name":"cite","path":"cite.md"}),
+        ]
+    );
+    assert_eq!(input[3]["type"], "text");
+    assert!(
+        input[3]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("/write draft $proof-read, $write and $cite"))
+    );
+    assert_prompt(&input[3]["text"]);
     assert_eq!(
         t[7],
         json!({"id":"ask","result":{"answers":{"first":{"answers":["book"]},"second":{"answers":["text"]}}}})
@@ -832,6 +871,71 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
         t[18],
         json!({"id":101,"result":{"permissions":{},"scope":"turn"}})
     );
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn codex_skill_inputs_only_use_the_current_prompt() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let s = peer(
+        &dir,
+        CodexHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{}}
+>
+>
+>
+>
+>
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[{"skills":[{"name":"demo","enabled":true,"path":"demo.md"},{"name":"other","enabled":true,"path":"other.md"}]}]}}
+{"id":5,"result":{}}
+{"id":4,"result":{"thread":{"id":"t"}}}
+>
+{"id":6,"result":{"turn":{"id":"a"}}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}
+>
+{"id":7,"result":{"turn":{"id":"b"}}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"b","status":"completed"}}}
+>
+{"id":8,"result":{"turn":{"id":"c"}}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"c","status":"completed"}}}
+>
+{"id":9,"result":{"turn":{"id":"d"}}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"d","status":"completed"}}}
+"#,
+    )?;
+    assert!(matches!(next(&s)?, E::Connected { .. }));
+    assert!(matches!(next(&s)?, E::ConfigOptionsUpdated(_)));
+    assert!(matches!(next(&s)?, E::CommandsUpdated(c) if c.len()==2));
+    for (history, prompt, text, attach_demo) in [
+        ("Try $demo", "Continue", "Try $demo\n\nContinue", false),
+        ("Earlier", "/demo now", "Earlier\n\n/demo now", true),
+        ("$other", "$demo", "$other\n\n$demo", true),
+        ("", "Continue", "Continue", false),
+    ] {
+        send(
+            &s,
+            C::SendPrompt {
+                prompt: prompt.into(),
+                prior_context: Some(history.into()),
+                contexts: vec![],
+                quotes: vec![],
+            },
+        )?;
+        assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+        assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+        let frames = trace(&dir)?;
+        let frame = frames.last().expect("turn frame");
+        assert_eq!(frame["method"], "turn/start");
+        let mut expected = vec![];
+        if attach_demo {
+            expected.push(json!({"type":"skill","name":"demo","path":"demo.md"}));
+        }
+        expected.push(json!({"type":"text","text":text}));
+        assert_eq!(frame["params"]["input"], json!(expected));
+    }
     verify_teardown(&dir, s)
 }
 

@@ -1,8 +1,11 @@
 //! Standalone, offline math for callers without an editor document.
 use super::{math, vector};
 use gpui::{AnyElement, App, IntoElement, Pixels, Point, Styled, Window, canvas, point, px};
-use std::sync::Arc;
-use typst_syntax::Source;
+use std::sync::{Arc, LazyLock};
+use typst::foundations::Repr;
+use typst_syntax::{
+    FileId, RootedPath, Source, SyntaxKind, SyntaxNode, VirtualPath, VirtualRoot, ast,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MathDialect {
@@ -34,19 +37,64 @@ pub struct RenderedMathSnippet {
     list: Arc<vector::VectorMathDisplayList>,
 }
 
-// The lexical resolver copies only referenced declarations. Keep these
-// bindings local to MiTeX, with no project, package or network access.
-const TEX_PRELUDE: &str = r#"#let mitexsqrt = math.sqrt
-#let textmath = text
-#let mitexdisplay = math.display
-#let mitexinline = math.inline
-#let mitexmathbf = math.bold
-#let mitexoverbrace = math.overbrace
-#let mitexunderbrace = math.underbrace
-#let pmatrix = math.mat.with(delim: "(")
-#let bmatrix = math.mat.with(delim: "[")
-#let matrix = math.mat.with(delim: none)
+// Vendored unmodified from https://github.com/mitex-rs/mitex/tree/main/packages/mitex
+// (Apache-2.0, see math_service/LICENSE-APACHE). The Rust converter replaces
+// the WASM plugin. Only the isolated, project-free world sees these modules.
+const TEX_IMPORT: &str = "#import \"/mitex/render.typ\": mitex\n";
+// The single evaluation below uses the same math grammar validated in Rust.
+const RENDER: &str = r#"#import "specs/standard.typ": scope
+#let mitex-scope = scope
+// MiTeX 0.2.4's emitter still writes the pre-0.15 name for partial.
+#mitex-scope.insert("diff", math.partial)
+// Typst 0.15 requires one Unicode delimiter rather than a two-character string.
+#mitex-scope.insert("Vmatrix", math.mat.with(delim: "‖"))
+#let mitex(expr) = eval(expr, mode: "math", scope: mitex-scope)
 "#;
+
+// Upstream uses eval for the dimensions of raisebox, hspace and vspace.
+// Shadow it within this module only: a length is a number and a unit,
+// never another program supplied by the chat.
+const STANDARD: &str = concat!(
+    r#"#let eval(length) = {
+  let unit = ("pt": 1pt, "mm": 1mm, "cm": 1cm, "in": 1in, "em": 1em).at(length.slice(-2))
+  float(length.slice(0, -2)) * unit
+}
+"#,
+    include_str!("math_service/specs/standard.typ")
+);
+
+// MiTeX 0.2.4's built-in parser table predates several AMS environments.
+// Generate it once from the same definitions that provide the handlers,
+// just as the upstream package build does.
+static COMMANDS: LazyLock<Option<mitex::CommandSpec>> = LazyLock::new(|| {
+    let value = math::Compiler::embedded_metadata(
+        "#import \"/mitex/specs/standard.typ\": package\n#metadata(package.spec)",
+    )?;
+    let spec: mitex::JsonCommandSpec =
+        serde_json::from_value(serde_json::to_value(value).ok()?).ok()?;
+    Some(spec.into())
+});
+
+pub(super) fn embedded_source(id: FileId) -> Option<Source> {
+    static MODULES: LazyLock<[Source; 3]> = LazyLock::new(|| {
+        [
+            ("mitex/render.typ", RENDER),
+            (
+                "mitex/prelude.typ",
+                include_str!("math_service/prelude.typ"),
+            ),
+            ("mitex/specs/standard.typ", STANDARD),
+        ]
+        .map(|(path, text)| {
+            let path = VirtualPath::new(path).expect("fixed MiTeX module path");
+            Source::new(
+                RootedPath::new(VirtualRoot::Project, path).intern(),
+                text.into(),
+            )
+        })
+    });
+    MODULES.iter().find(|module| module.id() == id).cloned()
+}
 
 fn strip_delimiters(input: &str) -> &str {
     let input = input.trim();
@@ -61,8 +109,12 @@ fn strip_delimiters(input: &str) -> &str {
 // MiTeX recovers incomplete groups. Require complete groups in a streaming
 // chat snippet and bound recursion before entering the converter.
 fn latex(input: &str) -> Option<String> {
+    let spec = COMMANDS.as_ref()?;
     let mut depth = 0usize;
     let mut chars = input.chars();
+    let mut environments = Vec::new();
+    let mut normalized = String::new();
+    let mut start = 0;
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
@@ -82,20 +134,114 @@ fn latex(input: &str) -> Option<String> {
                 ) {
                     return None;
                 }
-                chars.next()?;
+                // A control symbol consumes one scalar, including a second
+                // backslash or an escaped brace. A word leaves its arguments.
+                if command.is_empty() {
+                    chars.next()?;
+                } else {
+                    chars = chars.as_str()[command.len()..].chars();
+                    // The converter parses with our spec but emits with its
+                    // bundled table. Canonicalize equivalent environments
+                    // through the official aliases before both stages.
+                    if matches!(command, "begin" | "end") {
+                        let rest = chars.as_str().trim_start().strip_prefix('{')?;
+                        let (name, tail) = rest.split_once('}')?;
+                        if command == "begin" {
+                            if environments.len() >= 48 {
+                                return None;
+                            }
+                            environments.push(name);
+                        } else if environments.pop() != Some(name) {
+                            return None;
+                        }
+                        if let Some(alias) = spec.get_env(name)?.alias.as_deref()
+                            && alias != name
+                            && spec.get_env(alias).is_some()
+                        {
+                            let at = input.len() - rest.len();
+                            normalized.push_str(&input[start..at]);
+                            normalized.push_str(alias);
+                            start = at + name.len();
+                        }
+                        chars = tail.chars();
+                    }
+                }
             }
+            '#' => return None,
             '{' if depth >= 48 => return None,
             '{' => depth += 1,
             '}' => depth = depth.checked_sub(1)?,
             _ => {}
         }
     }
-    if depth != 0 {
+    if depth != 0 || !environments.is_empty() {
         return None;
     }
-    std::panic::catch_unwind(|| mitex::convert_math(input, None))
+    let input = if start == 0 {
+        input
+    } else {
+        normalized.push_str(&input[start..]);
+        &normalized
+    };
+    let output = std::panic::catch_unwind(|| mitex::convert_math(input, Some(spec.clone())))
         .ok()?
-        .ok()
+        .ok()?;
+    let expr = output.trim();
+    if expr.is_empty()
+        || expr.len() > math::MAX_FORMULA
+        || !safe_math(&typst_syntax::parse_math(expr))
+    {
+        return None;
+    }
+    Some(format!("#mitex({})", expr.repr()))
+}
+
+// Validate each code interpolation, even inside nested text. A name prefix
+// alone cannot exclude chained calls, arbitrary arguments or code blocks.
+fn safe_math(node: &SyntaxNode) -> bool {
+    let children = node.children().as_slice();
+    !node.diagnosis().errors
+        && children.iter().enumerate().all(|(i, child)| {
+            if child.kind() == SyntaxKind::Hash {
+                children
+                    .get(i + 1)
+                    .and_then(SyntaxNode::cast)
+                    .is_some_and(safe_call)
+            } else {
+                safe_math(child)
+            }
+        })
+}
+
+fn safe_call(call: ast::FuncCall<'_>) -> bool {
+    let mut args = call.args().items();
+    match call.callee() {
+        ast::Expr::Ident(id) => {
+            matches!(
+                id.as_str(),
+                "textmath"
+                    | "textmd"
+                    | "textnormal"
+                    | "textbf"
+                    | "textit"
+                    | "textrm"
+                    | "textup"
+                    | "textsf"
+                    | "texttt"
+                    | "strong"
+                    | "emph"
+            ) && matches!(args.next(), Some(ast::Arg::Pos(ast::Expr::ContentBlock(_))))
+                && args.next().is_none()
+        }
+        ast::Expr::FieldAccess(field) => {
+            matches!(field.target(), ast::Expr::Ident(id) if id.as_str() == "math")
+                && field.field().as_str() == "equation"
+                && matches!(args.next(), Some(ast::Arg::Named(n)) if n.name().as_str() == "block" && matches!(n.expr(), ast::Expr::Bool(_)))
+                && matches!(args.next(), Some(ast::Arg::Pos(ast::Expr::Equation(_))))
+                && args.next().is_none()
+        }
+        _ => false,
+    }
 }
 
 impl MathSnippetCompiler {
@@ -116,19 +262,12 @@ impl MathSnippetCompiler {
             MathDialect::Typst => ("", input),
             MathDialect::Latex => {
                 converted = latex(input)?;
-                (TEX_PRELUDE, converted.trim())
+                (TEX_IMPORT, converted.as_str())
             }
         };
-        // MiTeX lowers literal text (e.g. units) to #textmath[...];.
-        // Allow that binding only, never arbitrary chat interpolations or
-        // an early end to the synthetic equation.
         if expression.is_empty()
             || expression.len() > math::MAX_FORMULA
-            || expression.contains('$')
-            || expression
-                .split('#')
-                .skip(1)
-                .any(|tail| key.dialect != MathDialect::Latex || !tail.starts_with("textmath["))
+            || (key.dialect == MathDialect::Typst && expression.contains(['$', '#']))
         {
             return None;
         }
@@ -197,6 +336,82 @@ impl IntoElement for &RenderedMathSnippet {
 mod tests {
     use super::*;
 
+    const MAXWELL: [&str; 3] = [
+        r"\begin{aligned}
+\nabla \cdot \mathbf{D} &= \rho_{\mathrm{f}}, \\
+\nabla \cdot \mathbf{B} &= 0, \\
+\nabla \times \mathbf{E} &= -\frac{\partial \mathbf{B}}{\partial t}, \\
+\nabla \times \mathbf{H} &= \mathbf{J}_{\mathrm{f}} + \frac{\partial \mathbf{D}}{\partial t}
+\end{aligned}",
+        r"\begin{aligned}
+\nabla \cdot \mathbf{E} &= \frac{\rho}{\varepsilon_0}, \\
+\nabla \cdot \mathbf{B} &= 0, \\
+\nabla \times \mathbf{E} &= -\frac{\partial \mathbf{B}}{\partial t}, \\
+\nabla \times \mathbf{B} &= \mu_0 \mathbf{J} + \mu_0 \varepsilon_0 \frac{\partial \mathbf{E}}{\partial t}
+\end{aligned}",
+        r"\begin{aligned}
+\oiint_{\partial \Omega} \mathbf{D} \cdot \mathrm{d}\mathbf{S} &= \iiint_{\Omega} \rho_{\mathrm{f}}\,\mathrm{d}V, \\
+\oiint_{\partial \Omega} \mathbf{B} \cdot \mathrm{d}\mathbf{S} &= 0, \\
+\oint_{\partial \Sigma} \mathbf{E} \cdot \mathrm{d}\mathbf{l} &= -\frac{\mathrm{d}}{\mathrm{d}t} \iint_{\Sigma} \mathbf{B} \cdot \mathrm{d}\mathbf{S}, \\
+\oint_{\partial \Sigma} \mathbf{H} \cdot \mathrm{d}\mathbf{l} &= \iint_{\Sigma} \left( \mathbf{J}_{\mathrm{f}} + \frac{\partial \mathbf{D}}{\partial t} \right) \cdot \mathrm{d}\mathbf{S}
+\end{aligned}",
+    ];
+
+    #[test]
+    fn offline_display_environments() {
+        let mut compiler = MathSnippetCompiler::new();
+        for src in MAXWELL.into_iter().chain([
+            r"\begin{cases}x&x>0\\0&x\leq0\end{cases}",
+            r"\begin{pmatrix}a&b\\c&d\end{pmatrix}",
+            r"\begin{bmatrix}a&b\\c&d\end{bmatrix}",
+            r"\begin{vmatrix}a&b\\c&d\end{vmatrix}",
+            r"\begin{Vmatrix}a&b\\c&d\end{Vmatrix}",
+            r"\begin{Bmatrix}a&b\\c&d\end{Bmatrix}",
+            r"\begin{smallmatrix}a&b\\c&d\end{smallmatrix}",
+            r"\begin{gather}a=b\\c=d\end{gather}",
+            r"\begin{split}a&=b\\c&=d\end{split}",
+            r"\begin{equation}a=b\end{equation}",
+            r"\begin{align}a&=b\\c&=d\end{align}",
+            r"\begin{align*}a&=b\\c&=d\end{align*}",
+            r"\mathcal{L}",
+            r"\mathcal{H}",
+            r"\mathbb{R}",
+            r"\mathfrak{g}",
+            r"\boldsymbol{x}",
+            r"\operatorname{Re}",
+            r"\binom{n}{k}",
+            r"\text{for } x > 0",
+            r"\left( \frac{a}{b} \right)",
+            r"\{ a\, b\; c\! d\ \}",
+            r"\mathrm{d}",
+            r"\begin{gather*}a=b\\c=d\end{gather*}",
+            r"\nabla",
+            r"\partial",
+            r"\mathbf{E}",
+            r"\nabla \cdot \mathbf{D} &= \rho_{\mathrm{f}},",
+            r"\sum_{\substack{i=1\\j=2}} a_i",
+            r"\overset{x}{y}",
+            r"\underset{x}{y}",
+            r"\cancel{x}",
+            r"\text{hi $x$ ok}",
+            r"\textbf{A}",
+            r"a\hspace{2pt}b",
+        ]) {
+            let request = MathSnippetKey {
+                display: true,
+                ..key(MathDialect::Latex, src)
+            };
+            let result = compiler
+                .compile_snippet(&request)
+                .unwrap_or_else(|| panic!("failed {src}: {:?}", latex(src)));
+            assert!(result.width() > 0. && result.height() > 0. && result.baseline() > 0.);
+            assert!(result.list.images().count() == 1);
+            if MAXWELL.contains(&src) {
+                assert!(result.height() > 4. * 16., "expected four distinct rows");
+            }
+        }
+    }
+
     fn key(dialect: MathDialect, source: &str) -> MathSnippetKey {
         MathSnippetKey {
             dialect,
@@ -251,7 +466,7 @@ mod tests {
                             && snippet.height() >= snippet.baseline()
                             && snippet.baseline() > 0.
                     );
-                    assert!(snippet.list.images().next().is_none());
+                    assert!(snippet.list.images().count() == 1);
                     assert_eq!(snippet.list.display, display);
                     let cached = compiler.compile_snippet(&key).unwrap();
                     assert!(Arc::ptr_eq(&snippet.list, &cached.list));
@@ -391,9 +606,53 @@ mod tests {
     }
 
     #[test]
+    fn chat_math_cannot_escape_to_typst_code_or_file_access() {
+        let mut compiler = MathSnippetCompiler::new();
+        for command in [
+            r#"#import "outside.typ": *"#,
+            r#"#include "outside.typ""#,
+            r#"#read("outside.txt")"#,
+            r#"#eval("1+1")"#,
+            "#sys.inputs",
+            "#panic()",
+            "#textmath[#panic()]",
+            "#textmath(panic())",
+            "#textmath[x].func()",
+            r#"#math.equation(block: false, $x$, read("outside"))"#,
+        ] {
+            assert!(!safe_math(&typst_syntax::parse_math(command)), "{command}");
+            for dialect in [MathDialect::Typst, MathDialect::Latex] {
+                assert!(compiler.compile_snippet(&key(dialect, command)).is_none());
+            }
+        }
+        for src in [
+            r"\text{#read(file)}",
+            r"\includegraphics{outside.png}",
+            r"\hspace{panic()}",
+            r"\vspace{panic()}",
+            r"\raisebox{panic()}{x}",
+        ] {
+            assert!(
+                compiler
+                    .compile_snippet(&key(MathDialect::Latex, src))
+                    .is_none(),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
     fn malformed_snippets_fall_back_to_source() {
         let mut compiler = MathSnippetCompiler::new();
-        for src in [r"\frac{a}{", r"\alpha}", r"\", "", r"\def\a{\a}\a"] {
+        for src in [
+            r"\frac{a}{",
+            r"\alpha}",
+            r"\",
+            "",
+            r"\def\a{\a}\a",
+            r"\begin{aligned}x",
+            r"\begin{align}x\end{equation}",
+        ] {
             assert!(
                 compiler
                     .compile_snippet(&key(MathDialect::Latex, src))

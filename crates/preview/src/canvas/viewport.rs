@@ -193,6 +193,10 @@ fn beacon_bounds(
     (!band.is_empty()).then_some(band)
 }
 
+fn overlaps(a: TileRect, b: TileRect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
 fn tile_bounds(paper: Bounds<Pixels>, rect: TileRect, scale: f32) -> Bounds<Pixels> {
     // Translate on the integer grid before converting to logical pixels.
     let origin = |v: Pixels, d: u32| px(((f32::from(v) * scale).round() + d as f32) / scale);
@@ -287,45 +291,40 @@ impl PreviewCanvas {
     }
 
     fn issue_demand(&mut self, id: BuildId, bucket: i16, now: u64) {
-        if self.last_demand == Some(self.nav.epoch) {
-            return;
-        }
-        let paused = self.nav.scrubbing() || now < self.nav.zoom_until;
-        // An empty demand invalidates the old epoch immediately. Do not raster
-        // intermediate scrub pages or every transient pinch density.
-        if paused && self.last_demand.is_none() {
+        // Pinch expiry changes admission without changing the view epoch.
+        let interactive = self.nav.scrubbing() || now < self.nav.zoom_until;
+        let demand = (self.nav.epoch, interactive);
+        if self.last_demand == Some(demand) {
             return;
         }
         let density = (self.nav.view.scale() * self.nav.scale) as f32;
-        let visible = if paused {
-            Arc::from([])
-        } else {
+        let visible =
             self.nav
                 .layout
-                .visible_in_window(self.nav.view, self.nav.scale, self.window_origin())
-        };
+                .visible_in_window(self.nav.view, self.nav.scale, self.window_origin());
         let mut thumbnails = SmallVec::<[u32; 48]>::new();
-        if self.strip.open && !paused {
+        if self.strip.open && !interactive {
             thumbnails.extend(
                 self.strip
                     .rows(self.total_pages(), self.area.strip_height(), true)
                     .map(|i| i + 1),
             );
         }
-        self.engine.demand_native(
+        self.engine.submit(
             RenderDemand {
                 build_id: id,
                 view_epoch: self.nav.epoch,
                 visible,
-                target_page: if paused { None } else { self.nav.target.take() },
+                target_page: self.nav.target.take(),
                 bucket,
                 velocity: self.nav.velocity,
                 paper: self.paper,
             },
             &thumbnails,
             density,
+            interactive,
         );
-        self.last_demand = (!paused).then_some(self.nav.epoch);
+        self.last_demand = Some(demand);
     }
 
     fn paint(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -347,10 +346,30 @@ impl PreviewCanvas {
             window.paint_quad(fill(divider, rgb(self.ui.border_subtle)));
         }
         if let Some(id) = self.displayed_build() {
-            // Retain only complete pages for publication transitions.
             let visible = self.nav.layout.device_candidates(v);
+            let origin = self.window_origin();
+            let scale = self.nav.scale;
+            let density = (v.scale() * scale) as f32;
+            // Pin only compatible backing that still intersects this frame.
+            // This happens before pump can admit work for the new publication.
             self.images.shown.retain(|page, drawn| {
-                visible.contains(&(*page as usize - 1)) && drawn.key.is_some()
+                let i = *page as usize - 1;
+                if !visible.contains(&i) {
+                    return false;
+                }
+                let Some(device) = self.nav.layout.device_page(i, v, scale, origin) else {
+                    return false;
+                };
+                if !drawn.compatible(density, self.paper, device.full) {
+                    return false;
+                }
+                let Some(region) = device.intersection(v, scale) else {
+                    return false;
+                };
+                drawn
+                    .keys
+                    .retain(|key| overlaps(key.tile_rect, region) && self.engine.pin(*key));
+                !drawn.keys.is_empty()
             });
             if self.strip.open {
                 self.strip.track(
@@ -361,9 +380,7 @@ impl PreviewCanvas {
             }
             self.issue_demand(id, bucket, now);
             self.engine.pump();
-            if self.last_demand == Some(self.nav.epoch) {
-                self.images.promote(&mut self.engine, id, self.nav.epoch);
-            }
+            self.images.promote(&mut self.engine, id, self.nav.epoch);
             window.with_content_mask(
                 Some(ContentMask {
                     bounds: self.area.paper,
@@ -371,15 +388,12 @@ impl PreviewCanvas {
                 |window| {
                     for i in visible {
                         let page = i as u32 + 1;
-                        let previous = self.images.shown.remove(&page);
-                        let scale = self.nav.scale;
-                        let origin = self.window_origin();
                         let Some(device) = self.nav.layout.device_page(i, v, scale, origin) else {
                             continue;
                         };
-                        if device.intersection(v, scale).is_none() {
+                        let Some(region) = device.intersection(v, scale) else {
                             continue;
-                        }
+                        };
                         let paper = Bounds::new(
                             point(
                                 px((origin.0 + device.x / scale) as f32),
@@ -390,7 +404,7 @@ impl PreviewCanvas {
                                 px(device.full.height as f32 / scale as f32),
                             ),
                         );
-                        self.paint_page(window, id, page, device.full, paper, previous);
+                        self.paint_page(window, id, page, device.full, paper, region);
                         if self.nav.beacon.is_some_and(|mark| mark.page_1based == page) {
                             self.paint_beacon(window, paper, now, cx);
                         }
@@ -448,6 +462,50 @@ impl PreviewCanvas {
         }
     }
 
+    fn paint_backing(
+        &mut self,
+        window: &mut Window,
+        page: u32,
+        bounds: Bounds<Pixels>,
+        region: TileRect,
+        previous: Drawn,
+        drawn: &mut Drawn,
+    ) {
+        let scale = window.scale_factor();
+        // The next plan may use a different grid (or still be indexing).
+        // Clip backing to missing regions instead of assuming a 1:1
+        // correspondence between the outgoing and incoming tile keys.
+        let mut missing = SmallVec::<[TileRect; 4]>::new();
+        let mut requested = self.engine.visible_tiles(page).peekable();
+        if requested.peek().is_none() {
+            missing.push(region);
+        }
+        for key in requested {
+            if !self.images.resident(key) || !self.engine.pin(key) {
+                missing.push(key.tile_rect);
+            }
+        }
+        for key in previous.keys {
+            let target = tile_bounds(bounds, key.tile_rect, scale);
+            let mut used = false;
+            for &rect in &missing {
+                if overlaps(key.tile_rect, rect) {
+                    let mask = ContentMask {
+                        bounds: tile_bounds(bounds, rect, scale),
+                    };
+                    used |= window.with_content_mask(Some(mask), |window| {
+                        self.images.paint(key, target, &mut self.engine, window)
+                    });
+                }
+            }
+            if used {
+                drawn.keys.push(key);
+            } else {
+                self.images.superseded.push(key);
+            }
+        }
+    }
+
     fn paint_page(
         &mut self,
         window: &mut Window,
@@ -455,7 +513,7 @@ impl PreviewCanvas {
         page: u32,
         full: TileRect,
         bounds: Bounds<Pixels>,
-        previous: Option<Drawn>,
+        region: TileRect,
     ) {
         let shadow =
             BoxShadow::new(px(0.), px(2.), gpui::black().opacity(0.14)).blur_radius(px(8.));
@@ -472,57 +530,34 @@ impl PreviewCanvas {
             return;
         };
         let scale = window.scale_factor();
-        let density = (self.nav.view.scale() * self.nav.scale) as f32;
-        // A whole page and a grid use the exact same admission path.
-        // Only a completely cold jump may borrow an existing whole image.
-        let mut drawn = None;
+        let mut drawn = Drawn {
+            id,
+            sequence,
+            density: (self.nav.view.scale() * self.nav.scale) as f32,
+            paper: self.paper,
+            full,
+            keys: SmallVec::new(),
+            inherited: false,
+        };
+        if let Some(previous) = self.images.shown.remove(&page)
+            && !previous.current(id, sequence)
+        {
+            self.paint_backing(window, page, bounds, region, previous, &mut drawn);
+            drawn.inherited = !drawn.keys.is_empty();
+        }
         for key in self.engine.visible_tiles(page) {
             let target = tile_bounds(bounds, key.tile_rect, scale);
             if self.engine.pin(key) && self.images.paint(key, target, &mut self.engine, window) {
-                drawn = Some(Drawn {
-                    id,
-                    sequence,
-                    key: Some(key),
-                    density,
-                    paper: self.paper,
-                });
+                drawn.keys.push(key);
             }
         }
-        if drawn.is_none()
-            && let Some(old) = previous
-            && (old.id != id || old.sequence != sequence)
-            && old.density == density
-            && old.paper == self.paper
-            && let Some(key) = old.key.filter(|k| k.tile_rect == full)
-            && self.engine.pin(key)
-            && self.images.paint(
-                key,
-                tile_bounds(bounds, full, scale),
-                &mut self.engine,
-                window,
-            )
+        if !drawn.keys.is_empty()
+            || self
+                .engine
+                .cold_placeholder(page)
+                .is_some_and(|key| self.images.paint(key, bounds, &mut self.engine, window))
         {
-            drawn = Some(old);
-        }
-        if drawn.is_none()
-            && let Some(key) = self.engine.cold_placeholder(page)
-            && self.images.paint(key, bounds, &mut self.engine, window)
-        {
-            // Never promote a borrowed image to retained native coverage.
-            drawn = Some(Drawn {
-                id,
-                sequence,
-                key: None,
-                density,
-                paper: self.paper,
-            });
-        }
-        let stale = self.builds.failure.is_some()
-            || self.builds.success != Some(id)
-            || self.builds.success_sequence != Some(sequence)
-            || drawn.is_some_and(|d| d.id != id || d.sequence != sequence);
-        if let Some(d) = drawn {
-            self.images.shown.insert(page, d);
+            self.images.shown.insert(page, drawn);
         } else {
             // Quiet fixed skeleton, clipped to the true page. No per-page
             // animation or image allocation while crossing an uncached area.
@@ -548,7 +583,7 @@ impl PreviewCanvas {
                 ));
             }
         }
-        if stale {
+        if self.builds.failure.is_some() {
             self.images.stale = true;
             window.paint_quad(fill(bounds, gpui::black().opacity(0.06)));
         }
@@ -642,14 +677,14 @@ impl PreviewCanvas {
                 self.redraw = true;
             }
         }
-        let color: Hsla = rgb(self.ui.accent_fg).into();
+        let color: Hsla = rgb(self.surfaces.jump_beacon).into();
         let alpha = self.nav.beacon_alpha(now);
         window.paint_quad(quad(
             band,
             px(ROW_RADIUS),
-            color.opacity(alpha * 0.18),
+            color.opacity(alpha * 0.22),
             px(1.),
-            color.opacity(alpha * 0.45),
+            color.opacity(alpha * 0.65),
             Default::default(),
         ));
     }

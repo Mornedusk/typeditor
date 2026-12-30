@@ -321,9 +321,11 @@ impl MarkdownPlugin for MathRun {
             .get(i)
             .and_then(|(key, _)| cache.rendered.peek(key))
         {
-            div()
-                .debug_selector(move || format!("vector-formula-{i}"))
-                .child(snippet)
+            div().child(
+                div()
+                    .debug_selector(move || format!("vector-formula-{i}"))
+                    .child(snippet),
+            )
         } else {
             div()
                 .font_family("monospace")
@@ -380,9 +382,18 @@ impl MarkdownPlugin for MathRun {
             .child(
                 row()
                     .id(("math-scroll", i))
+                    .debug_selector(move || format!("math-viewport-{i}"))
+                    .w_full()
+                    .min_w_0()
                     .overflow_x_scroll()
-                    .flex_1()
-                    .child(row().min_w_full().justify_center().child(body)),
+                    .child(
+                        row().min_w_full().flex_shrink_0().child(
+                            body.flex_shrink_0()
+                                .whitespace_nowrap()
+                                .mx_auto()
+                                .debug_selector(move || format!("math-content-{i}")),
+                        ),
+                    ),
             )
             .child(
                 div()

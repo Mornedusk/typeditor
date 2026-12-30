@@ -20,13 +20,10 @@
 //! in click-only mode. Call [PreviewCanvas::close] before removing the pane
 //! or project.
 //!
-//! Target 240 Hz (4.16 ms per frame, foreground P99 at most 3.5 ms). Pages,
-//! thumbnails and potential reuploads share a 2 MiB per-frame allowance.
-//! A larger whole page may use the first upload slot on its own. Once
-//! synchronous cold paints consume 600 µs, additional uploads wait for the
-//! next frame. A single driver call may overshoot. These are admission limits
-//! and performance targets. GPUI 0.3 does not expose physical texture
-//! residency, device loss, or presentation timing here.
+//! Target 240 Hz (4.16 ms per frame, foreground P99 at most 3.5 ms).
+//! Promote at most 32 MiB of new raster buffers per frame, checking the
+//! 2.5 ms cutoff between buffers. Draw resident pages without throttling.
+//! GPUI does not expose physical texture residency or presentation timing.
 
 mod beacon;
 mod images;
@@ -97,7 +94,7 @@ impl CompilePolicy {
         if self.pause.is_some() || self.deferred {
             return None;
         }
-        builds.pending_since.map(|start| start.saturating_add(150))
+        builds.pending_since.map(|start| start.saturating_add(800))
     }
 }
 
@@ -203,7 +200,7 @@ pub struct PreviewCanvas {
     prepared: Option<Book>,
     prepare_id: u64,
     restore: Option<(ViewEpoch, crate::layout::Anchor, [u8; 32])>,
-    last_demand: Option<ViewEpoch>,
+    last_demand: Option<(ViewEpoch, bool)>,
     query_id: u64,
     notice: Option<(TextKey, u64)>,
     wake: Option<(u64, gpui::Task<()>)>,
@@ -472,7 +469,6 @@ impl PreviewCanvas {
             self.nav.replace(book.layout.clone(), None, None);
             self.restore = anchor.zip(digest).map(|(a, d)| (self.nav.epoch, a, d));
             self.engine.publish(Some(book.snapshot.clone()));
-            self.images.stale = !self.images.shown.is_empty();
             if let Some(old) = self.book.replace(book) {
                 cx.background_spawn(async move { drop(old) }).detach();
             }

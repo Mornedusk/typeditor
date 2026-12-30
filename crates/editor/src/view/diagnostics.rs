@@ -4,7 +4,7 @@ use super::*;
 use std::{collections::BTreeSet, path::Path};
 use typeditor_core::contracts::{CompileOutcome, DiagnosticItem, Severity};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Index {
     pub ticks: Vec<(f32, Severity)>,
     pub runs: Vec<(Range<usize>, Severity)>,
@@ -50,8 +50,11 @@ impl Index {
             let end_row = text
                 .offset_to_point(range.end.saturating_sub(1).max(range.start))
                 .row;
-            rows[priority].push((start_row, true, i));
-            rows[priority].push((end_row + 1, false, i));
+            // Resolve line-only diagnostics once, on the worker. Editing an
+            // unrelated line must not rescan text for every diagnostic.
+            let location = (i, range.start, range.end);
+            rows[priority].push((start_row, true, location));
+            rows[priority].push((end_row + 1, false, location));
             let mut bytes = range;
             if bytes.is_empty() {
                 if bytes.start < text.line_end_offset(start_row) {
@@ -65,9 +68,25 @@ impl Index {
             changes.push((bytes.start, true, (priority, i)));
             changes.push((bytes.end, false, (priority, i)));
         }
+        index.set_ticks(bins);
+        sweep(changes, |range, (_, i)| {
+            index.runs.push((range, items[i].severity))
+        });
+        for (out, events) in index.rows.iter_mut().zip(rows) {
+            sweep(events, |range, (i, start, end)| {
+                let mut item = items[i].clone();
+                item.byte_range = Some(start..end);
+                out.push((range, Arc::new(item)))
+            });
+        }
+        index
+    }
+
+    fn set_ticks(&mut self, bins: [usize; 1024]) {
+        self.ticks.clear();
         for (i, p) in bins.into_iter().enumerate() {
             if p < 2 {
-                index.ticks.push((
+                self.ticks.push((
                     i as f32 / 1024.,
                     if p == 0 {
                         Severity::Error
@@ -77,15 +96,41 @@ impl Index {
                 ));
             }
         }
-        sweep(changes, |range, (_, i)| {
-            index.runs.push((range, items[i].severity))
-        });
-        for (out, events) in index.rows.iter_mut().zip(rows) {
-            sweep(events, |range, i| {
-                out.push((range, Arc::new(items[i].clone())))
+    }
+
+    /// Translate the already disjoint summaries. A replacement invalidates
+    /// only the corresponding source locations, never the entire index.
+    pub fn edit(&mut self, edit: &buffer::EditShift, row_delta: isize, lines: usize) {
+        self.runs.retain_mut(|(range, _)| edit.range(range));
+        if self.rows.iter().all(Vec::is_empty) {
+            return;
+        }
+        let mut bins = [2usize; 1024];
+        for (priority, rows) in self.rows.iter_mut().enumerate() {
+            rows.retain_mut(|(interval, item)| {
+                let Some(mut source) = item.byte_range.clone() else {
+                    return false;
+                };
+                let after = source.start >= edit.removed.end;
+                if !edit.range(&mut source) {
+                    return false;
+                }
+                if after {
+                    interval.start = interval.start.saturating_add_signed(row_delta);
+                    interval.end = interval.end.saturating_add_signed(row_delta);
+                    let item = Arc::make_mut(item);
+                    // The tooltip derives the exact updated line and column
+                    // from the translated byte offset only when hovered.
+                    item.line = None;
+                    item.col = None;
+                    item.byte_range = Some(source);
+                }
+                let bin = interval.start * 1024 / lines.max(1);
+                bins[bin] = bins[bin].min(priority);
+                true
             });
         }
-        index
+        self.set_ticks(bins);
     }
 
     pub fn first(&self, rows: Range<usize>) -> Option<&DiagnosticItem> {

@@ -18,8 +18,8 @@
 //! 3. On viewport changes issue a new ViewEpoch with [LayoutIndex::visible_pages_at]
 //!    and [RenderEngine::demand_native] at the same physical density.
 //! 4. Each frame begin_frame, pin in-use native images, pump, then promote
-//!    take_ready buffers and lookup resident keys. Charge actual platform
-//!    uploads separately, including reuploads. Gate all uploads at 2 MiB and 0.6 ms per frame.
+//!    take_ready buffers and lookup resident keys. Limit new promotions to 32 MiB
+//!    and 2.5 ms per frame. Reuse resident images immediately.
 //!    A 240 Hz frame allows about 4.16 ms. The foreground p99 target is
 //!    3.5 ms and needs measurement on the target hardware.
 //!    Drain take_retired, release the corresponding platform images, and call

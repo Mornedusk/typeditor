@@ -256,8 +256,7 @@ impl Workbench {
             if drawer && self.session.project.is_none() {
                 continue;
             }
-            let selected = (active == tab && tab.is_some())
-                || (drawer && self.session.drawer.open && self.session.drawer.tab == key);
+            let selected = (active == tab && tab.is_some()) || self.drawer_tab_active(key);
             let mut hint = self.t(key);
             if let Some((_, shortcut)) = dialogs::SHORTCUTS
                 .iter()
@@ -280,7 +279,7 @@ impl Workbench {
                             s.focus_editor(w, cx)
                         }
                     } else {
-                        s.command(if selected { K::CloseDrawer } else { key }, w, cx)
+                        s.command(key, w, cx)
                     }
                 })
                 .debug_selector(move || format!("left-tool-{glyph}"))

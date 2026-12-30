@@ -230,7 +230,7 @@ impl Workbench {
             {
                 w.prevent_default();
                 cx.stop_propagation();
-                self.submit_prompt(false, cx);
+                self.submit_prompt(false, w, cx);
                 return;
             }
             let cmd = if m.secondary(cx) && !m.alt {
@@ -360,16 +360,12 @@ impl Workbench {
                 }
             }
             K::ToggleDrawer | K::DrawerProblems | K::DrawerBuildLog | K::CloseDrawer => {
-                let was_hidden = self.layout.preset == LayoutPreset::Write;
-                if was_hidden {
-                    self.layout(LayoutPreset::Split, w, cx)
-                }
-                self.overlay.hud = false;
-                if was_hidden && key == K::ToggleDrawer {
-                    self.session.drawer.open = true;
+                let action = if self.drawer_tab_active(key) {
+                    K::CloseDrawer
                 } else {
-                    self.session.drawer.show(key);
-                }
+                    key
+                };
+                return self.show_drawer(action, w, cx);
             }
             K::Performance => self.overlay.hud = !self.overlay.hud,
             K::TogglePreview => {

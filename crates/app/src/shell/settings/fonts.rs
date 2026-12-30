@@ -263,6 +263,18 @@ impl Workbench {
                 cx,
                 |s, w, cx| s.change_settings(w, cx, |c| c.minimap_enabled = !c.minimap_enabled),
             ))
+            .child(self.field(
+                cfg.label(L::MinimapWidth),
+                L::MinimapWidthHint,
+                self.select(
+                    "minimap-width",
+                    cfg.minimap_max_width,
+                    MINIMAP_WIDTHS.map(|v| (v, format!("{v} px"))),
+                    cx,
+                    |c, v| c.minimap_max_width = v,
+                ),
+                narrow,
+            ))
             .child(self.toggle(
                 self.t(K::InlayHints),
                 L::InlayHint,

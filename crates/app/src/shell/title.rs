@@ -171,9 +171,6 @@ impl Workbench {
         match *command {
             Assistant => {
                 self.assistant.open = !self.assistant.open;
-                if self.assistant.open {
-                    self.sync_implicit(w, cx)
-                }
                 if self.assistant.open && self.settings.needs_harness_detection() {
                     self.detect_harnesses(false, w, cx);
                 }
@@ -350,13 +347,15 @@ impl Workbench {
         })
         .debug_selector(|| "build-action".into())
         .aria_label(label.clone())
-        .w(px(if compact { 26. } else { 68. }))
+        .min_w(px(26.))
         .h(px(26.))
-        .px_0()
+        .px(px(if compact { 6. } else { 10. }))
         .rounded(px(typeditor_theme::contracts::TAB_RADIUS))
         .gap(px(4.))
         .child(icon(glyph, 14., color))
-        .when(!compact, |d| d.child(label))
+        .when(!compact, |d| {
+            d.child(div().debug_selector(|| "build-label".into()).child(label))
+        })
         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
     }
     fn switch_project(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -405,8 +404,8 @@ impl Workbench {
                     .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx)),
             );
         }
-        let mut center = row().gap(px(2.)).mx(px(8.)).flex_shrink_0();
         if width >= 840. {
+            let mut history = row().gap(px(2.)).ml(px(8.)).flex_shrink_0();
             for (delta, glyph, key) in [
                 (-1, "back", L::HistoryBack),
                 (1, "forward", L::HistoryForward),
@@ -420,7 +419,7 @@ impl Workbench {
                     .rounded(px(4.))
                     .aria_label(tip.clone())
                     .child(icon(glyph, 16., ui.text_secondary));
-                center = center.child(if let Some(i) = index {
+                history = history.child(if let Some(i) = index {
                     button
                         .cursor_pointer()
                         .role(Role::Button)
@@ -436,60 +435,12 @@ impl Workbench {
                     button.opacity(0.45)
                 });
             }
+            bar = bar.child(history);
         }
-        let full = width >= 740.;
-        let hint = self.t(K::SearchWorkspaceHint);
-        center = center.child(
-            row()
-                .id("title-search")
-                .role(Role::Button)
-                .tab_index(0)
-                .justify_center()
-                .cursor_pointer()
-                .on_click(cx.listener(|s, _, w, cx| s.command(K::CommandPalette, w, cx)))
-                .aria_label(hint.clone())
-                .debug_selector(|| "title-search".into())
-                .when(width >= 840., |d| d.ml(px(6.)))
-                .w(px(if full {
-                    (width - 1050.).clamp(240., 340.)
-                } else {
-                    26.
-                }))
-                .h(px(26.))
-                .px(px(if full { 8. } else { 0. }))
-                .gap(px(6.))
-                .rounded(px(6.))
-                .bg(rgb(ui.bg_elevated))
-                .border_1()
-                .border_color(rgb(ui.border_strong))
-                .hover(move |d| d.border_color(rgb(ui.text_muted)))
-                .child(icon("search", 13., ui.text_muted))
-                .when(full, |d| {
-                    d.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .child(hint.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .px(px(4.))
-                            .rounded(px(4.))
-                            .bg(rgb(ui.bg_window))
-                            .child(dialogs::keys("Ctrl+K")),
-                    )
-                })
-                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
-        );
-        let left = bar.w_auto().flex_1().min_w_auto();
+        // The native TitleBar owns drag handling throughout this empty span.
+        let left = bar.w_auto().flex_shrink_0();
         let mut bar = row()
-            .flex_1()
-            .min_w_auto()
-            .justify_end()
+            .flex_shrink_0()
             .gap(px(2.))
             .pr(px(6.))
             .child(self.build_button(width < 900., cx))
@@ -507,11 +458,7 @@ impl Workbench {
                 "left-panel",
                 self.layout.preset == LayoutPreset::Split && side.visible,
             ),
-            (
-                Run(K::ToggleDrawer),
-                "bottom-panel",
-                self.session.drawer.open && self.layout.preset != LayoutPreset::Write,
-            ),
+            (Run(K::ToggleDrawer), "bottom-panel", self.drawer_visible()),
             (Run(K::TogglePreview), "preview-panel", self.preview_shown()),
             (Assistant, "assistant", self.assistant.open),
         ] {
@@ -544,7 +491,11 @@ impl Workbench {
             .min_w_0()
             .text_size(px(13.))
             .child(left)
-            .child(center)
+            .child(
+                spacer()
+                    .h_full()
+                    .debug_selector(|| "title-drag-space".into()),
+            )
             .child(bar)
     }
 }

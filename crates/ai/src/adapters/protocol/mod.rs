@@ -327,7 +327,20 @@ fn with_process(cmd: &mut Command, run: impl FnOnce(Pipes) -> Result<()>) -> Res
     })
 }
 
-fn compose(mut prompt: String, contexts: Vec<ChatContextItem>, quotes: Vec<QuoteAnchor>) -> String {
+fn compose(
+    prompt: String,
+    prior_context: Option<String>,
+    contexts: Vec<ChatContextItem>,
+    quotes: Vec<QuoteAnchor>,
+) -> String {
+    let mut prompt = match prior_context {
+        Some(mut history) if !history.trim().is_empty() => {
+            history.push_str("\n\n");
+            history.push_str(&prompt);
+            history
+        }
+        _ => prompt,
+    };
     for item in contexts {
         let _ = write!(prompt, "\n\n引用 · {}", item.label);
         if let Some(path) = item.path {

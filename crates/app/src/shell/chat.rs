@@ -1,9 +1,10 @@
-//! A conversation belongs to one assistant draft. Dropping or replacing the draft
-//! also cancels the subprocess bridge and invalidates outstanding event batches.
+//! The transcript belongs to a workspace conversation, independently of the
+//! harness transport currently answering it.
 use super::*;
 use settings::Label as L;
 use typeditor_ai::{QuoteAnchor, SessionCommand, SessionEvent};
 mod cards;
+mod handoff;
 mod live;
 mod math;
 mod proposals;
@@ -146,20 +147,29 @@ impl Default for Conversation {
         }
     }
 }
-/// Until TurnStarted, the composer still owns the editable draft. A cancelled
-/// prompt never moves into history, even if a racing TurnStarted arrives.
+/// A submitted turn owns its optimistic transcript row and the rollback
+/// data until the peer provides content or confirms completion.
+#[derive(Default)]
 enum Turn {
+    #[default]
     Idle,
-    Awaiting(live::Submission),
+    Awaiting(Flight),
     Streaming(Flight),
-    Cancelling(Option<Flight>),
+    Cancelling(Flight),
 }
 
 impl Turn {
-    fn finish(&mut self) -> Option<Flight> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::Streaming(flight) | Self::Cancelling(Some(flight)) => Some(flight),
-            _ => None,
+    fn take(&mut self) -> Option<Flight> {
+        match std::mem::take(self) {
+            Self::Streaming(f) | Self::Cancelling(f) | Self::Awaiting(f) => Some(f),
+            Self::Idle => None,
+        }
+    }
+    fn started(&mut self) {
+        if matches!(self, Self::Awaiting(_))
+            && let Some(f) = self.take()
+        {
+            *self = Self::Streaming(f);
         }
     }
 }
@@ -184,6 +194,10 @@ struct Message {
     completed: Option<(Duration, SharedString)>,
     text: Block,
     error: Option<SharedString>,
+    // A boundary belongs to the preceding turn. It never consumes a turn
+    // index, so quotes, tool cards, math plans and review anchors stay valid.
+    dividers_after: Vec<SharedString>,
+    unaccepted: bool,
 }
 
 #[derive(Default)]
@@ -278,6 +292,12 @@ impl Block {
     }
 }
 impl Conversation {
+    fn mark_switch(&mut self, label: String) {
+        if let Some(message) = self.messages.last_mut() {
+            message.dividers_after.push(label.into());
+            self.scroll.set_follow_mode(FollowMode::Tail);
+        }
+    }
     pub fn cancelling(&self) -> bool {
         matches!(self.turn, Turn::Cancelling(_))
     }
@@ -293,26 +313,13 @@ impl Conversation {
     }
 }
 impl Workbench {
-    fn markdown(
-        &self,
-        id: (&'static str, usize),
-        source: SharedString,
-        prompt: Option<&Prompt>,
-        cx: &Cx,
-    ) -> impl IntoElement + use<> {
-        use gpui_base::text::{TextView, TextViewMotion, TextViewStyle};
+    fn markdown_style(&self, cx: &App) -> gpui_base::text::TextViewStyle {
         let ui = self.ui();
-        let weak = cx.weak_entity();
-        let selection = weak.clone();
-        let generation = self.live.generation;
-        let reduced = self.settings.reduce;
-        let code_label = self.t(K::CopyCode);
-        let copied = self.t(K::Copied);
-        let style = TextViewStyle::default()
+        gpui_base::text::TextViewStyle::default()
             .with_paragraph_gap(rems(0.5))
             .with_foreground(rgb(ui.text_primary).into())
             .with_muted_foreground(rgb(ui.text_secondary).into())
-            .with_selection(rgb(ui.accent_selected).into())
+            .with_selection(cx.global::<gpui_base::Theme>().tokens.colors.selection)
             .with_link(rgb(self.theme.link()).into())
             .with_border(rgb(ui.border_subtle).into())
             .with_heading(|level| {
@@ -335,7 +342,24 @@ impl Workbench {
                     .line_height(px(19.))
                     .px(px(10.))
                     .pb_2(),
-            );
+            )
+    }
+
+    fn markdown(
+        &self,
+        id: (&'static str, usize),
+        source: SharedString,
+        prompt: Option<&Prompt>,
+        cx: &Cx,
+    ) -> impl IntoElement + use<> {
+        use gpui_base::text::{TextView, TextViewMotion};
+        let ui = self.ui();
+        let weak = cx.weak_entity();
+        let selection = weak.clone();
+        let generation = self.live.generation;
+        let reduced = self.settings.reduce;
+        let code_label = self.t(K::CopyCode);
+        let copied = self.t(K::Copied);
         let extensions = MarkdownExtensions::default().raw_html(false);
         let (source, extensions) = if let Some(p) = prompt {
             (
@@ -360,7 +384,7 @@ impl Workbench {
                 TextViewMotion::default()
                     .with_stream_fade(Duration::from_millis(u64::from(!self.settings.reduce) * 90)),
             )
-            .style(style)
+            .style(self.markdown_style(cx))
             .inline_code_style(
                 StyleRefinement::default()
                     .bg(rgb(ui.bg_elevated))
@@ -563,6 +587,9 @@ impl Workbench {
                                 )),
                         ),
                 )
+                .when(latest && chat.running() && !chat.waiting(), |d| {
+                    d.child(self.ambient_strip())
+                })
                 .when(m.summary.is_empty() && m.completed.is_some(), |d| {
                     d.child(
                         div()
@@ -690,7 +717,29 @@ impl Workbench {
                 })
                 .when_some(m.error.as_ref(), |d, e| {
                     d.child(div().text_color(rgb(ui.diagnostic_error)).child(e.clone()))
-                });
+                })
+                .children(m.dividers_after.iter().enumerate().map(|(j, label)| {
+                    let rule = || div().flex_1().h(px(1.)).bg(rgb(ui.border_subtle));
+                    row()
+                        .debug_selector(move || format!("chat-divider-{i}-{j}"))
+                        .w_full()
+                        .gap(px(6.))
+                        .justify_center()
+                        .child(rule())
+                        .child(
+                            div()
+                                .debug_selector(move || format!("chat-divider-label-{i}-{j}"))
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(rgb(ui.text_secondary))
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .bg(rgb(ui.bg_elevated))
+                                .child(label.clone()),
+                        )
+                        .child(rule())
+                }));
         }
         list
     }

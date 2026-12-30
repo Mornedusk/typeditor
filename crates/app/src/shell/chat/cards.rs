@@ -312,7 +312,11 @@ impl Workbench {
                             })),
                     )
                     .when_some(custom.as_ref(), |d, input| d.child(Input::new(input)))
-                    .child(button(None, self.t(K::Confirm), true)),
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(button(None, self.t(K::Confirm), true)),
+                    ),
             };
             frame.child(surface::interactive(body.opacity(p), r.open()))
         } else {

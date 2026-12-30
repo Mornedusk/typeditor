@@ -250,6 +250,7 @@ impl Workbench {
                     .id(id)
                     .debug_selector(move || id.into())
                     .h(px(20.))
+                    .justify_center()
                     .px_1()
                     .role(Role::Button)
                     .rounded(px(4.))
@@ -442,21 +443,25 @@ impl Workbench {
                 row()
                     .h(px(26.))
                     .flex_shrink_0()
-                    .child(self.icon_action(
-                        "review-toggle",
-                        if review.expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        label,
-                        false,
-                        cx,
-                        |s, _, cx| {
-                            s.assistant.review.expanded ^= true;
-                            cx.notify()
-                        },
-                    ))
+                    .child(
+                        self.icon_action(
+                            "review-toggle",
+                            if review.expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            label,
+                            false,
+                            cx,
+                            |s, _, cx| {
+                                s.assistant.review.expanded ^= true;
+                                cx.notify()
+                            },
+                        )
+                        .flex_shrink(1.)
+                        .min_w_0(),
+                    )
                     .child(spacer())
                     .child(
                         self.action(
@@ -464,7 +469,7 @@ impl Workbench {
                             self.t(K::SubmitComments),
                             false,
                             cx,
-                            |s, _, cx| s.submit_prompt(true, cx),
+                            |s, w, cx| s.submit_prompt(true, w, cx),
                         )
                         .debug_selector(|| "submit-review".into()),
                     ),

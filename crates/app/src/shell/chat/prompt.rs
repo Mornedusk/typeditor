@@ -73,15 +73,21 @@ impl Prompt {
     }
 }
 
-pub(in crate::shell) fn pill(ui: UiColorTokens, kind: ReferenceKind, label: SharedString) -> Div {
+pub(in crate::shell) fn inline_pill() -> Div {
     row()
-        .h(px(20.))
-        .rounded(px(4.))
+        .h(px(18.))
+        .line_height(px(18.))
+        .text_size(px(11.5))
+        .py_0()
         .px(px(5.))
-        .text_size(px(12.))
-        .gap_1()
+        .gap(px(3.))
+        .rounded(px(4.))
+}
+
+pub(in crate::shell) fn pill(ui: UiColorTokens, kind: ReferenceKind, label: SharedString) -> Div {
+    inline_pill()
         .bg(rgb(ui.accent_selected).opacity(0.65))
-        .child(chrome::icon(kind.icon(), 14., ui.text_secondary).flex_shrink_0())
+        .child(chrome::icon(kind.icon(), 12., ui.text_secondary).flex_shrink_0())
         .child(
             div()
                 .min_w_0()

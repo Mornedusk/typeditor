@@ -395,6 +395,8 @@ impl Navigation {
             return;
         }
         self.motion = None;
+        // A preceding wheel fling must not postpone the final pinch sample.
+        self.velocity = 0.;
         self.zoom_mode = ZoomMode::Fixed;
         self.view = self
             .layout

@@ -219,10 +219,11 @@ fn open_project_stretches_workspace_to_window_height() {
         b
     };
     let workspace = bounds(&mut visual, "workspace");
-    assert_eq!(
-        visual.debug_bounds("title-search").unwrap().size.width,
-        px(340.)
-    );
+    assert!(visual.debug_bounds("title-search").is_none());
+    let drag = visual.debug_bounds("title-drag-space").unwrap();
+    assert!(drag.size.width >= px(340.));
+    assert!(drag.left() >= visual.debug_bounds("switch-project").unwrap().right());
+    assert!(drag.right() <= visual.debug_bounds("build-action").unwrap().left());
     let tabs = visual.debug_bounds("file-tabs").unwrap();
     let toolbar = visual.debug_bounds("preview-toolbar").unwrap();
     assert_eq!(tabs.size.height, px(40.));
@@ -414,6 +415,142 @@ fn file_header_opens_only_the_two_creation_commands() {
     v.simulate_keystrokes("escape");
     v.run_until_parked();
     assert!(v.debug_bounds("workbench-menu").is_none());
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn title_keeps_command_and_file_shortcuts_without_a_search_box() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    let shortcuts = if cfg!(target_os = "macos") {
+        [("cmd-k", ""), ("cmd-p", "/")]
+    } else {
+        [("ctrl-k", ""), ("ctrl-p", "/")]
+    };
+    for (shortcut, query) in shortcuts {
+        v.simulate_keystrokes(shortcut);
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(matches!(s.overlay.modal, Some(super::Modal::Palette)));
+            assert_eq!(s.overlay.input.read(cx).value(), query);
+        });
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn status_problems_and_rail_toggle_only_the_visible_drawer_tab() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    let click = |v: &mut gpui::VisualTestContext, selector, expected: Option<K>| {
+        let target = v
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        v.simulate_click(target.center(), Default::default());
+        v.run_until_parked();
+        assert_eq!(
+            v.debug_bounds("bottom-drawer").is_some(),
+            expected.is_some()
+        );
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(
+                s.session.drawer.open.then_some(s.session.drawer.tab),
+                expected,
+                "{selector}"
+            );
+        });
+    };
+    click(&mut v, "status-problems", Some(K::DrawerProblems));
+    click(&mut v, "status-problems", None);
+    click(&mut v, "left-tool-problems", Some(K::DrawerProblems));
+    click(&mut v, "left-tool-build-log", Some(K::DrawerBuildLog));
+    click(&mut v, "left-tool-build-log", None);
+    click(&mut v, "left-tool-build-log", Some(K::DrawerBuildLog));
+    click(&mut v, "status-problems", Some(K::DrawerProblems));
+    click(&mut v, "drawer-problems", Some(K::DrawerProblems));
+    v.update(|w, cx| shell.update(cx, |s, cx| s.layout(super::LayoutPreset::Write, w, cx)));
+    v.run_until_parked();
+    assert!(v.debug_bounds("bottom-drawer").is_none());
+    assert!(v.debug_bounds("status-bar").is_none());
+    v.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-shift-d"
+    } else {
+        "ctrl-shift-d"
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("bottom-drawer").is_some());
+    v.update(|_, cx| assert_eq!(shell.read(cx).layout.preset, super::LayoutPreset::Split));
+    click(&mut v, "left-tool-problems", None);
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn status_has_one_right_hand_performance_button_for_build_and_memory() {
+    use gpui::{px, size};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.simulate_accessibility_activation();
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let s = shell.read(cx);
+        let tree: serde_json::Value =
+            serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+        let hint = s.t(K::TooltipPerformance);
+        let mut triggers = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|node| &node["aria"])
+            .filter(|aria| aria["role"] == "Button")
+            .filter_map(|aria| aria["label"].as_str())
+            .filter(|label| label.starts_with(&hint));
+        let label = triggers.next().unwrap();
+        assert!(triggers.next().is_none());
+        assert!(label.contains(" ms") && label.contains("MiB"), "{label}");
+    });
+    for (width, group_count) in [(1440., 4), (900., 3), (510., 3), (420., 2), (340., 1)] {
+        v.simulate_resize(size(px(width), px(720.)));
+        v.run_until_parked();
+        let bar = v.debug_bounds("status-bar").unwrap();
+        let groups = [
+            "status-editor",
+            "status-formatter",
+            "status-preview",
+            "perf-trigger",
+        ]
+        .into_iter()
+        .filter_map(|name| v.debug_bounds(name))
+        .collect::<Vec<_>>();
+        assert_eq!(groups.len(), group_count, "width {width}");
+        let dividers = ["status-divider-0", "status-divider-1", "status-divider-2"]
+            .into_iter()
+            .filter_map(|name| v.debug_bounds(name))
+            .collect::<Vec<_>>();
+        assert_eq!(dividers.len(), groups.len() - 1);
+        for (divider, pair) in dividers.iter().zip(groups.windows(2)) {
+            assert_eq!(divider.size, size(px(1.), px(11.)));
+            assert_eq!(divider.left() - pair[0].right(), px(10.));
+            assert_eq!(pair[1].left() - divider.right(), px(10.));
+        }
+        let button = v.debug_bounds("perf-trigger").unwrap();
+        let latency = v.debug_bounds("perf-compile").unwrap();
+        let memory = v.debug_bounds("perf-memory").unwrap();
+        assert_eq!(button.right(), bar.right() - px(10.));
+        assert!(latency.left() >= button.left() && latency.right() < memory.left());
+        assert!(memory.right() <= button.right());
+        for (part, open) in [(latency, true), (memory, false)] {
+            v.simulate_click(part.center(), Default::default());
+            v.run_until_parked();
+            assert_eq!(v.debug_bounds("performance-hud").is_some(), open);
+        }
+    }
     app.quit();
 }
 
@@ -2583,6 +2720,7 @@ fn selection_pill_freezes_lines_and_focuses_a_deduplicated_composer() {
     v.run_until_parked();
     let card = v.debug_bounds("assistant-composer").unwrap();
     let chips = v.debug_bounds("inline-reference-0").unwrap();
+    assert_eq!(chips.size.height, px(18.));
     assert!(chips.top() > card.top() && chips.bottom() < card.bottom());
     v.simulate_keystrokes("shift-enter");
     v.run_until_parked();
@@ -3088,6 +3226,7 @@ mod wave6 {
     fn inline_tree_drop_is_atomic_and_keeps_prompt_order() {
         let _lane = WORKFLOW.lock();
         let (_dir, app, mut v, shell) = project_window("Test");
+        v.simulate_accessibility_activation();
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.assistant.open = true;
@@ -3108,6 +3247,15 @@ mod wave6 {
         v.simulate_mouse_up(card, MouseButton::Left, Default::default());
         v.run_until_parked();
         v.update(|w, cx| {
+            let remove = shell
+                .read(cx)
+                .settings
+                .label(crate::shell::settings::Label::RemoveContext);
+            let tree: serde_json::Value =
+                serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+            assert!(tree["nodes"].as_object().unwrap().values().any(|node| {
+                node["aria"]["role"] == "Button" && node["aria"]["label"] == remove
+            }));
             shell.update(cx, |s, cx| {
                 let req = s.chat_request(false, cx).unwrap();
                 assert_eq!(req.prompt.plain.as_ref(), "A @main.typB");
@@ -3163,6 +3311,8 @@ mod wave6 {
         let (_dir, app, mut v, shell) = project_window("A");
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
+                s.settings.english = true;
+                s.tr = s.settings.bundle();
                 s.session
                     .project
                     .as_ref()
@@ -3175,9 +3325,12 @@ mod wave6 {
             })
         });
         v.run_until_parked();
-        let button = v.debug_bounds("build-action").unwrap();
-        assert_eq!(button.size, gpui::size(px(68.), px(26.)));
         for expected in [true, false] {
+            let button = v.debug_bounds("build-action").unwrap();
+            let label = v.debug_bounds("build-label").unwrap();
+            assert_eq!(button.size.height, px(26.));
+            assert_eq!(label.left() - button.left(), px(28.));
+            assert_eq!(button.right() - label.right(), px(10.));
             v.simulate_click(button.center(), Default::default());
             v.run_until_parked();
             v.update(|_, cx| {
@@ -3195,11 +3348,12 @@ mod wave6 {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
-fn first_drawer_label_is_stable_across_scale_and_selection() {
+fn drawer_labels_are_centered_and_stable_across_scale_and_selection() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
     for scale in [1., 1.25, 1.5, 2., 1.] {
         v.simulate_scale_factor_change(scale);
+        let mut previous = None;
         for key in [K::DrawerProblems, K::DrawerBuildLog] {
             v.update(|_, cx| {
                 shell.update(cx, |s, cx| {
@@ -3208,14 +3362,29 @@ fn first_drawer_label_is_stable_across_scale_and_selection() {
                 })
             });
             v.run_until_parked();
-            let rail = f32::from(
-                v.debug_bounds("drawer-first-label").unwrap().left()
-                    - v.debug_bounds("bottom-drawer").unwrap().left(),
-            );
-            assert!(
-                ((rail - 12.) * scale).abs() <= 0.501,
-                "{key:?} @ {scale}: {rail}"
-            );
+            let rail = v.debug_bounds("drawer-track").unwrap().left()
+                - v.debug_bounds("bottom-drawer").unwrap().left();
+            assert!(((f32::from(rail) - 8.) * scale).abs() <= 0.501);
+            let bounds = [
+                ("drawer-problems", "drawer-first-label"),
+                ("drawer-log", "drawer-log-label"),
+            ]
+            .map(|(pill, label)| {
+                let outer = v.debug_bounds(pill).unwrap();
+                let inner = v.debug_bounds(label).unwrap();
+                let left = f32::from(inner.left() - outer.left());
+                let right = f32::from(outer.right() - inner.right());
+                // With odd physical widths the remaining pixel goes to one side.
+                assert!(
+                    (left - right).abs() * scale <= 1.001 && left >= 9.,
+                    "{pill} @ {scale} {left} {right}"
+                );
+                (outer, inner)
+            });
+            if let Some(prev) = previous {
+                assert_eq!(prev, bounds);
+            }
+            previous = Some(bounds);
         }
     }
     app.quit();

@@ -5,6 +5,57 @@ use std::collections::VecDeque;
 
 type Ends = (usize, usize);
 
+/// Translate source-backed decorations through a half-open replacement.
+/// An insertion at a start belongs before the item, at its end after it.
+/// Zero-width anchors follow the text immediately to their right.
+pub(super) struct EditShift {
+    pub removed: Range<usize>,
+    pub inserted: usize,
+}
+
+impl EditShift {
+    pub fn anchor(&self, at: &mut usize) -> bool {
+        if *at >= self.removed.end {
+            *at = *at - self.removed.len() + self.inserted;
+            true
+        } else {
+            *at < self.removed.start
+        }
+    }
+
+    pub fn range(&self, span: &mut Range<usize>) -> bool {
+        if span.start >= self.removed.end {
+            span.start = span.start - self.removed.len() + self.inserted;
+            span.end = span.end - self.removed.len() + self.inserted;
+            true
+        } else {
+            span.end <= self.removed.start
+        }
+    }
+    /// A fold spans half-open rows. Its body may change without touching
+    /// the heading. Translate start and end boundaries independently.
+    fn folds(&self, folds: &mut Vec<FoldRange>, old: &Rope, delta: isize) {
+        let first = old.offset_to_point(self.removed.start);
+        let last = old.offset_to_point(self.removed.end);
+        let removed =
+            first.row + usize::from(first.column > 0)..last.row + usize::from(last.column > 0);
+        folds.retain_mut(|fold| {
+            if removed.contains(&fold.start_line)
+                || (fold.end_line > first.row && fold.end_line < removed.end)
+            {
+                return false;
+            }
+            if fold.start_line >= removed.end {
+                fold.start_line = fold.start_line.saturating_add_signed(delta);
+            }
+            if fold.end_line > first.row {
+                fold.end_line = fold.end_line.saturating_add_signed(delta);
+            }
+            fold.end_line > fold.start_line + 1
+        });
+    }
+}
+
 #[derive(Clone)]
 struct Change {
     start: usize,
@@ -218,30 +269,27 @@ impl EditorView {
             self.review.edit(range.clone(), inserted.len());
             self.projection.invalidate();
         }
-        self.chrome
-            .map
-            .edit(&self.committed, range.clone(), &next, cx);
+        self.chrome.map.edit(&self.committed, range.clone(), &next);
         self.clusters.edit(range.clone(), inserted.len(), &next);
         self.projection.edit(&self.committed, range.clone(), &next);
-        self.folded.retain_mut(|r| {
-            if r.end < range.start {
-                return true;
-            }
-            if r.start <= range.end {
-                return false;
-            }
-            r.start = r.start - range.len() + inserted.len();
-            r.end = r.end - range.len() + inserted.len();
-            true
-        });
-        self.folds.clear();
+        let edit = EditShift {
+            removed: range,
+            inserted: inserted.len(),
+        };
+        self.folded.retain_mut(|r| edit.range(r));
+        self.spans.retain_mut(|s| edit.range(&mut s.range_utf8));
+        self.pair = self
+            .pair
+            .take()
+            .and_then(|mut pair| pair.iter_mut().all(|r| edit.range(r)).then_some(pair));
+        let delta = next.lines_len() as isize - self.committed.lines_len() as isize;
+        edit.folds(&mut self.folds, &self.committed, delta);
+        self.diagnostics_serial += 1;
+        Arc::make_mut(&mut self.diagnostics).edit(&edit, delta, next.lines_len());
+        self.analysis.edit(&edit, cx);
         self.rev = tx.new_rev;
         self.committed = next;
         cx.emit(EditorEvent::Committed(tx));
-        self.clear_diagnostics();
-        self.spans.clear();
-        self.pair = None;
-        self.analysis.edit(range, inserted.len(), cx);
         self.ide.lease = Default::default();
         self.pulse = None;
         self.goal_x = None;

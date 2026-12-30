@@ -75,6 +75,7 @@ impl Codex {
                 && cmd["enabled"] != false
             {
                 commands.push(SlashCommand {
+                    trigger: '/',
                     name: name.trim_start_matches('/').into(),
                     description: string(cmd, "description"),
                     argument_hint: cmd["argumentHint"].as_str().map(str::to_owned),
@@ -86,11 +87,13 @@ impl Codex {
             let Some(name) = skill["name"].as_str() else {
                 continue;
             };
+            let name = name.strip_prefix('$').unwrap_or(name);
             if skill["enabled"] != true || name.is_empty() || self.skills.contains_key(name) {
                 continue;
             }
             self.skills.insert(name.into(), string(skill, "path"));
             commands.push(SlashCommand {
+                trigger: '$',
                 name: name.into(),
                 description: string(skill, "description"),
                 argument_hint: None,
@@ -197,22 +200,49 @@ impl Codex {
         self.options = options;
         r.ui.emit(Event::ConfigOptionsUpdated(self.options.clone()))
     }
+    // Only explicit mentions in the user's prompt can invoke skills. Quoted
+    // passages, file contexts and path components are never scanned.
+    fn skill_inputs(&self, prompt: &str) -> Vec<Value> {
+        let prompt = prompt.trim_start();
+        let mut seen = HashSet::new();
+        let mut input = Vec::new();
+        for (index, marker) in prompt.match_indices(['$', '/']) {
+            if index != 0
+                && (marker == "/"
+                    || prompt[..index].ends_with(|c: char| {
+                        c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '$' | '~')
+                    }))
+            {
+                continue;
+            }
+            let rest = &prompt[index + 1..];
+            let end = rest
+                .find(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+                .unwrap_or(rest.len());
+            let name = rest[..end].trim_end_matches('.');
+            if rest[end..].starts_with(['/', '\\']) {
+                continue;
+            }
+            if let Some(path) = self.skills.get(name).filter(|p| !p.is_empty())
+                && seen.insert(name)
+            {
+                input.push(json!({"type":"skill","name":name,"path":path}));
+            }
+        }
+        input
+    }
     fn start(
         &mut self,
         r: &mut Wire,
         prompt: String,
+        prior_context: Option<String>,
         contexts: Vec<crate::ChatContextItem>,
         quotes: Vec<crate::QuoteAnchor>,
     ) -> Result<()> {
-        let command = prompt.split_whitespace().next().unwrap_or_default();
         self.starting = true;
-        let mut input = vec![];
-        if let Some(name) = command.strip_prefix('/')
-            && let Some(path) = self.skills.get(name).filter(|s| !s.is_empty())
-        {
-            input.push(json!({"type":"skill","name":name,"path":path}));
-        }
-        input.push(json!({"type":"text","text":compose(prompt,contexts,quotes)}));
+        let mut input = self.skill_inputs(&prompt);
+        let text = compose(prompt, prior_context, contexts, quotes);
+        input.push(json!({"type":"text","text":text}));
         let mut params = json!({"threadId":self.sid,"input":input});
         // Inherit managed policy unless the server listed this exact mode.
         if valid(&self.options, "mode", &self.mode)
@@ -447,9 +477,10 @@ impl Client for Codex {
             }
             Cmd::SendPrompt {
                 prompt,
+                prior_context,
                 contexts,
                 quotes,
-            } => self.start(r, prompt, contexts, quotes),
+            } => self.start(r, prompt, prior_context, contexts, quotes),
         }
     }
     fn response(&mut self, r: &mut Wire, req: Pending, result: Option<&Value>) -> Result<()> {
@@ -681,5 +712,36 @@ fn file_changes(r: &mut Wire, payload: &Value) -> Result<()> {
         Ok(())
     } else {
         super::edits::publish(r.ui, payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_mentions_are_complete_ordered_tokens_outside_paths() {
+        let codex = Codex {
+            skills: [("a", "a.md"), ("b-c", "b.md"), ("x_y", "x.md")]
+                .into_iter()
+                .map(|(name, path)| (name.to_owned(), path.to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(
+            codex
+                .skill_inputs(
+                    r"dir/$a C:\$b-c \$a $a/file $b-c\file $x_y.typ foo$a $$a /b-c $a-more $unknown"
+                )
+                .is_empty()
+        );
+        let a = json!({"type":"skill","name":"a","path":"a.md"});
+        let b = json!({"type":"skill","name":"b-c","path":"b.md"});
+        let x = json!({"type":"skill","name":"x_y","path":"x.md"});
+        assert_eq!(
+            codex.skill_inputs("$b-c 然后（$x_y），$a. $x_y"),
+            [b.clone(), x, a.clone()]
+        );
+        assert_eq!(codex.skill_inputs("  /a and $b-c $a"), [a, b]);
     }
 }

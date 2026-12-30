@@ -10,55 +10,58 @@ pub(super) struct Backup {
     draft: Option<InputContent>,
     references: Vec<assistant::Reference>,
     quotes: Vec<QuoteAnchor>,
-    comments: Vec<Comment>,
+    comments: Arc<Vec<Comment>>,
 }
 impl Backup {
-    fn take(a: &mut AssistantState, send: &Submission, w: &mut Window, cx: &mut Cx) -> Self {
+    // Called synchronously on successful queueing, before the UI can change.
+    fn take(a: &mut AssistantState, comments_only: bool, w: &mut Window, cx: &mut Cx) -> Self {
         let mut backup = Self {
             draft: None,
             references: vec![],
             quotes: vec![],
-            comments: vec![],
+            comments: std::mem::take(&mut a.review.comments),
         };
-        if let Some(draft) = &send.draft
-            && &a.draft.read(cx).content() == draft
-        {
-            backup.draft = Some(draft.clone());
+        a.review.expanded = false;
+        if !comments_only {
+            backup.draft = Some(a.draft.read(cx).content());
             backup.references = std::mem::take(&mut a.references);
             backup.quotes = std::mem::take(&mut a.review.quotes);
             a.draft.update(cx, |d, cx| d.set_value("", w, cx));
             a.completion = None;
             a.slash = None;
         }
-        if !send.comment_ids.is_empty() {
-            backup.comments = Arc::make_mut(&mut a.review.comments)
-                .extract_if(.., |r| send.comment_ids.contains(&r.id))
-                .collect();
-            a.review.expanded &= !a.review.comments.is_empty();
-        }
         backup
     }
-    fn restore(self, a: &mut AssistantState, w: &mut Window, cx: &mut Cx) {
-        if let Some(draft) = self.draft
-            && a.draft.read(cx).value().is_empty()
-            && !a.draft.read(cx).is_composing()
-        {
+    /// A newer draft takes priority. Keep the unsuccessful row in that case
+    /// so its text can still be recovered. Always requeue review comments.
+    fn restore(self, a: &mut AssistantState, w: &mut Window, cx: &mut Cx) -> bool {
+        if !self.comments.is_empty() {
+            if a.review.comments.is_empty() {
+                a.review.comments = self.comments;
+            } else {
+                Arc::make_mut(&mut a.review.comments)
+                    .splice(..0, Arc::unwrap_or_clone(self.comments));
+            }
+            a.review.expanded = true;
+        }
+        if let Some(draft) = self.draft {
+            let current = a.draft.read(cx);
+            if !current.value().is_empty() || current.is_composing() {
+                return false;
+            }
             a.references = self.references;
             a.review.quotes = self.quotes;
             a.draft.update(cx, |d, cx| d.set_value(draft, w, cx));
         }
-        if !self.comments.is_empty() {
-            Arc::make_mut(&mut a.review.comments).splice(..0, self.comments);
-            a.review.expanded = true;
-        }
+        true
     }
 }
 
 use SessionCommand as Cmd;
 use SessionEvent as Ev;
 use typeditor_ai::{
-    ChatContextItem, ConfigOption, ContextUsage, HarnessProfile, HarnessRegistry, LiveSession,
-    SessionCapabilities, SessionSummary, SlashCommand,
+    ChatContextItem, ConfigCategory, ConfigOption, ContextUsage, HarnessProfile, HarnessRegistry,
+    LiveSession, SessionCapabilities, SessionSummary, SlashCommand,
 };
 
 #[derive(Default)]
@@ -72,7 +75,26 @@ pub(in crate::shell) struct Snapshot {
     pub commands: Option<Vec<SlashCommand>>,
     pub usage: Option<ContextUsage>,
     pub history: Option<Vec<SessionSummary>>,
+    last_model: Option<String>,
     applied: std::collections::HashSet<String>,
+}
+impl Snapshot {
+    fn confirmed_model_change<'a>(&mut self, options: &'a [ConfigOption]) -> Option<&'a str> {
+        let model = options
+            .iter()
+            .find(|o| o.category == ConfigCategory::Model)?;
+        if self.last_model.as_ref() == Some(&model.current_value) {
+            return None;
+        }
+        self.last_model.replace(model.current_value.clone())?;
+        Some(
+            model
+                .choices
+                .iter()
+                .find(|choice| choice.value == model.current_value)
+                .map_or(&model.current_value, |choice| &choice.label),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -87,11 +109,27 @@ pub(in crate::shell) struct Connection {
     pub history_open: bool,
     pub snapshot: Snapshot,
     pub error: Option<String>,
-    parked: HashMap<(String, String), AssistantState>,
+    handoff_pending: bool,
+    parked: HashMap<(String, String), (AssistantState, bool)>,
     #[cfg(all(test, feature = "desktop", debug_assertions))]
     pub test_commands: Option<std::sync::mpsc::Receiver<Cmd>>,
 }
 impl Connection {
+    // Model and presentation preferences do not change the native process.
+    fn targets(&self, next: Option<&HarnessProfile>) -> bool {
+        match (&self.profile, next) {
+            (Some(a), Some(b)) => {
+                a.id == b.id
+                    && a.adapter_id == b.adapter_id
+                    && a.protocol == b.protocol
+                    && a.executable_path == b.executable_path
+                    && a.working_dir == b.working_dir
+                    && a.extra_args == b.extra_args
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
     pub fn connected(&self) -> bool {
         self.port.is_some() && !self.connecting
     }
@@ -137,27 +175,6 @@ pub(in crate::shell) struct Submission {
     pub prompt: Prompt,
     pub contexts: Vec<ChatContextItem>,
     pub quotes: Vec<QuoteAnchor>,
-    draft: Option<InputContent>,
-    comment_ids: std::collections::HashSet<u64>,
-    target: Option<Target>,
-}
-impl Submission {
-    pub fn new(
-        prompt: Prompt,
-        contexts: Vec<ChatContextItem>,
-        quotes: Vec<QuoteAnchor>,
-        draft: Option<InputContent>,
-        comment_ids: std::collections::HashSet<u64>,
-    ) -> Self {
-        Self {
-            prompt,
-            contexts,
-            quotes,
-            draft,
-            comment_ids,
-            target: None,
-        }
-    }
 }
 impl Workbench {
     pub(in crate::shell) fn choose_live(&mut self, generation: u64, id: String, value: String) {
@@ -174,22 +191,53 @@ impl Workbench {
         };
     }
     fn switch_draft(&mut self, key: (String, String), w: &mut Window, cx: &mut Cx) {
-        let mut next = self
-            .live
-            .parked
-            .remove(&key)
-            .unwrap_or_else(|| AssistantState::new(self.assistant.origin.clone(), w, cx));
+        let (mut next, handoff) = self.live.parked.remove(&key).unwrap_or_else(|| {
+            (
+                AssistantState::new(self.assistant.origin.clone(), w, cx),
+                false,
+            )
+        });
         next.open = self.assistant.open;
         let mut last = std::mem::replace(&mut self.assistant, next);
         last.chat.math.clear(w, cx);
         last.slash = None;
         last.review.selection = None;
         if let Some(p) = &self.live.profile {
-            self.live
-                .parked
-                .insert((p.id.clone(), self.live.snapshot.id.clone()), last);
+            self.live.parked.insert(
+                (p.id.clone(), self.live.snapshot.id.clone()),
+                (last, self.live.handoff_pending),
+            );
         }
+        self.live.handoff_pending = handoff;
         self.motion.reset_assistant();
+    }
+    fn change_transport(&mut self, profile: Option<HarnessProfile>, w: &mut Window, cx: &mut Cx) {
+        self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
+        self.assistant.chat.math.cancel_pending();
+        self.assistant.slash = None;
+        let handoff_pending = !self.assistant.chat.messages.is_empty();
+        if let Some(next) = &profile
+            && self
+                .live
+                .profile
+                .as_ref()
+                .is_none_or(|old| old.id != next.id)
+            && handoff_pending
+        {
+            self.assistant.chat.mark_switch(
+                self.settings
+                    .label(L::HarnessSwitched)
+                    .replace("{name}", &next.display_name),
+            );
+        }
+        self.live = Connection {
+            profile,
+            epoch: self.live.epoch + 1,
+            generation: self.live.generation + 1,
+            parked: std::mem::take(&mut self.live.parked),
+            handoff_pending,
+            ..Default::default()
+        };
     }
     pub(in crate::shell) fn sync_chat(&mut self, w: &mut Window, cx: &mut Cx) {
         let Some(root) = self
@@ -201,16 +249,8 @@ impl Workbench {
             return;
         };
         let profile = self.settings.current_profile();
-        if self.live.profile.as_ref() != profile && self.live.profile.is_some() {
-            let next = profile.map(|p| p.id.clone()).unwrap_or_default();
-            self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
-            self.switch_draft((next, String::new()), w, cx);
-            self.live = Connection {
-                epoch: self.live.epoch + 1,
-                generation: self.live.generation + 1,
-                parked: std::mem::take(&mut self.live.parked),
-                ..Default::default()
-            };
+        if !self.live.targets(profile) {
+            self.change_transport(profile.cloned(), w, cx);
         }
         // Closing the panel preserves healthy processes. A disconnected panel
         // retries once on explicit reopen, never on a timer or every repaint.
@@ -221,15 +261,13 @@ impl Workbench {
         }
         if std::mem::take(&mut self.live.retry_on_open) {
             self.live.error = None;
-            self.live.profile = None;
         }
-        if self.live.profile.is_some() || self.send_unavailable().is_some() {
+        if self.live.connected() || self.live.connecting || self.send_unavailable().is_some() {
             return;
         }
         let Some(profile) = self.settings.current_profile().cloned() else {
             return;
         };
-        self.live.profile = Some(profile.clone());
         self.live.connecting = true;
         self.live.epoch += 1;
         let epoch = self.live.epoch;
@@ -304,19 +342,17 @@ impl Workbench {
                 agent_name,
                 capabilities,
             } => {
-                let old = &self.live.snapshot.id;
-                let profile = self
-                    .live
-                    .profile
-                    .as_ref()
-                    .map(|p| p.id.clone())
-                    .unwrap_or_default();
-                let key = (profile, session_id.clone());
-                if !old.is_empty() && *old != session_id
-                    || old.is_empty() && self.live.parked.contains_key(&key)
-                {
+                if self.live.switching && self.live.snapshot.id != session_id {
+                    let profile = self
+                        .live
+                        .profile
+                        .as_ref()
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default();
                     self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
-                    self.switch_draft(key, w, cx);
+                    self.switch_draft((profile, session_id.clone()), w, cx);
+                } else if !self.live.snapshot.id.is_empty() && self.live.snapshot.id != session_id {
+                    self.live.handoff_pending = !self.assistant.chat.messages.is_empty();
                 }
                 self.live.generation += 1;
                 self.live.connecting = false;
@@ -367,6 +403,13 @@ impl Workbench {
             Ev::ConfigOptionsUpdated(options) => {
                 let snap = &mut self.live.snapshot;
                 if snap.options != options {
+                    if let Some(name) = snap.confirmed_model_change(&options) {
+                        self.assistant.chat.mark_switch(
+                            self.settings
+                                .label(L::ModelSwitched)
+                                .replace("{name}", name),
+                        );
+                    }
                     snap.revision += 1;
                     snap.options = options;
                 }
@@ -393,7 +436,7 @@ impl Workbench {
             }
             Ev::UsageUpdated(usage) => self.live.snapshot.usage = Some(usage),
             Ev::SessionsListed(history) => self.live.snapshot.history = Some(history),
-            Ev::TurnStarted { .. } => self.begin_turn(w, cx),
+            Ev::TurnStarted { .. } => self.assistant.chat.turn.started(),
             Ev::TurnCancelled => self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx),
             Ev::TurnCompleted { session_id } => {
                 if let Some(id) = session_id {
@@ -426,6 +469,7 @@ impl Workbench {
             )
         {
             f.pending_submission = None;
+            self.live.handoff_pending = false;
         }
         match event {
             Ev::ThinkingDelta(chunk) => m.summary.tail.push_str(&chunk),
@@ -472,13 +516,25 @@ impl Workbench {
         }
     }
     fn finish_turn(&mut self, error: Option<String>, w: &mut Window, cx: &mut Cx) {
-        let Some(f) = self.assistant.chat.turn.finish() else {
+        let Some(f) = self.assistant.chat.turn.take() else {
             return;
         };
-        if error.is_some()
-            && let Some(backup) = f.pending_submission
-        {
-            backup.restore(&mut self.assistant, w, cx);
+        // A queued submission is not acceptance. Leave the handoff armed
+        // across rejection, cancellation or disconnect until the first
+        // real response (above) or successful completion.
+        if error.is_none() {
+            self.live.handoff_pending = false;
+        } else if let Some(backup) = f.pending_submission {
+            let restored = backup.restore(&mut self.assistant, w, cx);
+            let chat = &mut self.assistant.chat;
+            if restored {
+                chat.messages.pop();
+                self.assistant.trace_open = chat.messages.last().is_some_and(|m| m.expanded);
+                return;
+            }
+            if let Some(m) = chat.messages.last_mut() {
+                m.unaccepted = true;
+            }
         }
         let chat = &mut self.assistant.chat;
         let Some(m) = chat.messages.last_mut() else {
@@ -528,51 +584,52 @@ impl Workbench {
             return;
         }
         let chat = &mut self.assistant.chat;
-        let flight = chat.turn.finish();
-        if flight.is_some()
-            && let Some(m) = chat.messages.last_mut()
-        {
+        let Some(flight) = chat.turn.take() else {
+            return;
+        };
+        if let Some(m) = chat.messages.last_mut() {
             m.requests.iter_mut().for_each(cards::Request::expire);
         }
         chat.turn = Turn::Cancelling(flight);
         port.cancel_turn();
         cx.notify();
     }
-    pub(in crate::shell) fn submit_prompt(&mut self, comments_only: bool, cx: &mut Cx) {
+    pub(in crate::shell) fn submit_prompt(
+        &mut self,
+        comments_only: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         if !self.live.connected() || self.live.switching || self.assistant.chat.running() {
             return;
         }
-        let Some(mut send) = self.chat_request(comments_only, cx) else {
+        let Some(root) = self.assistant.origin.clone() else {
             return;
         };
-        send.target = self.active().map(|t| Target {
+        let Some(send) = self.chat_request(comments_only, cx) else {
+            return;
+        };
+        let target = self.active().map(|t| Target {
             editor: t.view.downgrade(),
             rev: t.view.read(cx).revision(),
             path: t.path.clone(),
             snapshot: t.view.read(cx).snapshot(),
         });
-        if self.live.send(Cmd::SendPrompt {
+        let prior_context = if self.live.handoff_pending {
+            handoff::prior_context(&self.assistant.chat.messages)
+        } else {
+            None
+        };
+        if !self.live.send(Cmd::SendPrompt {
             prompt: send.prompt.plain.to_string(),
-            contexts: std::mem::take(&mut send.contexts),
+            prior_context,
+            contexts: send.contexts,
             quotes: send.quotes.clone(),
         }) {
-            self.assistant.chat.turn = Turn::Awaiting(send);
-        }
-        cx.notify();
-    }
-    fn begin_turn(&mut self, w: &mut Window, cx: &mut Cx) {
-        let turn = &mut self.assistant.chat.turn;
-        let send = match std::mem::replace(turn, Turn::Idle) {
-            Turn::Awaiting(send) => send,
-            other => {
-                *turn = other;
-                return;
-            }
-        };
-        let Some(root) = self.assistant.origin.clone() else {
+            cx.notify();
             return;
-        };
-        let backup = Backup::take(&mut self.assistant, &send, w, cx);
+        }
+        let backup = Backup::take(&mut self.assistant, comments_only, w, cx);
         let chat = &mut self.assistant.chat;
         if let Some(previous) = chat.messages.last_mut() {
             previous.expanded = self.assistant.trace_open;
@@ -584,9 +641,9 @@ impl Workbench {
             started: Some(Instant::now()),
             ..Default::default()
         });
-        chat.turn = Turn::Streaming(Flight {
+        chat.turn = Turn::Awaiting(Flight {
             pending_submission: Some(backup),
-            target: send.target,
+            target,
             root,
             proposals: Vec::new(),
         });
@@ -594,6 +651,7 @@ impl Workbench {
         let prev = chat.scroll.item_count();
         chat.scroll.splice(prev..prev, n.saturating_sub(prev));
         chat.scroll.set_follow_mode(FollowMode::Tail);
+        cx.notify();
     }
 }
 

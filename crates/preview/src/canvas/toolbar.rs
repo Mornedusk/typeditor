@@ -748,6 +748,13 @@ impl PreviewCanvas {
                             .gap(px(6.))
                             .p(px(6.))
                             .text_size(px(12.))
+                            .when(total > 0, |d| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "preview-last-success".into())
+                                        .child(text(K::LastSuccess)),
+                                )
+                            })
                             .child(div().px(px(4.)).child(message))
                             .child(self.button(K::RetryCompile, Some(retry.into()), cx)),
                     )
@@ -769,6 +776,9 @@ impl PreviewCanvas {
                 .gap(px(6.))
                 .child(
                     div()
+                        .when(total > 0, |d| {
+                            d.debug_selector(|| "preview-last-success".into())
+                        })
                         .text_color(rgb(ui.diagnostic_error))
                         .child(text(state)),
                 )
@@ -795,14 +805,6 @@ impl PreviewCanvas {
                     .justify_center()
                     .text_color(rgb(ui.text_secondary))
                     .child(text(K::Typesetting))
-                    .into_any_element(),
-            );
-        } else if self.images.stale || self.builds.wanted != self.active_build() {
-            items.push(
-                panel()
-                    .top(px(HEIGHT + 8.))
-                    .left(px(12.))
-                    .child(text(K::LastSuccess))
                     .into_any_element(),
             );
         }

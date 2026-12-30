@@ -18,6 +18,7 @@ enum Rail {
 pub(super) struct Chrome {
     pub action_hover: Option<(u64, bool)>,
     disabled: bool,
+    max_width: minimap::MaxWidth,
     hover: Option<Rail>,
     drag: Option<(Rail, f32)>,
     height: f32,
@@ -29,6 +30,7 @@ impl Chrome {
         self.map.retire(None, cx);
         *self = Self {
             disabled: self.disabled,
+            max_width: self.max_width,
             ..Default::default()
         };
     }
@@ -80,6 +82,17 @@ impl Chrome {
 }
 
 impl EditorView {
+    /// Limit the overview in logical pixels. Narrow panes still use the
+    /// proportional cap and only whole character cells are reserved.
+    pub fn set_minimap_max_width(&mut self, max_width_px: f32, cx: &mut Context<Self>) {
+        let limit = minimap::MaxWidth::new(max_width_px);
+        if self.chrome.max_width != limit {
+            self.chrome.max_width = limit;
+            // Only layout knows whether the pane and font permit more columns.
+            cx.notify();
+        }
+    }
+
     /// Narrow panes automatically hide the overview, retaining this preference.
     pub fn set_minimap_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.chrome.disabled == enabled {
@@ -97,7 +110,8 @@ impl EditorView {
             return px(TRACK);
         }
         let available = f32::from(pane - gutter) - TRACK - 8.;
-        px(TRACK + minimap::width(minimap::columns(f32::from(pane), available, advance)))
+        let columns = minimap::columns(f32::from(pane), available, advance, self.chrome.max_width);
+        px(TRACK + minimap::width(columns))
     }
 
     pub(super) fn text_room(&self, mut b: Bounds<Pixels>) -> Bounds<Pixels> {

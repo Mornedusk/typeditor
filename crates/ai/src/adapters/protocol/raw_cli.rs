@@ -19,10 +19,11 @@ pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
         match command {
             Cmd::SendPrompt {
                 prompt,
+                prior_context,
                 contexts,
                 quotes,
             } => {
-                let body = compose(prompt, contexts, quotes);
+                let body = compose(prompt, prior_context, contexts, quotes);
                 ui.emit(Event::TurnStarted { turn_id: None })?;
                 match with_process(cmd, |pipes| turn(pipes, ui, body)) {
                     Ok(()) => ui.emit(Event::TurnCancelled)?,

@@ -1,6 +1,6 @@
-//! Project only the on-screen strip and its immediate neighbours. The editor
+//! Project the visible strip and estimate only uncached nearby tiles. The editor
 //! owns the row tree, including estimates for unmeasured source intervals.
-use super::{CACHE_LEN, CHUNK, COLUMN_WIDTH, PITCH, Rope, RopeExt, outline::Cell, projection};
+use super::{CHUNK, COLUMN_WIDTH, PITCH, Rope, RopeExt, outline::Cell, projection};
 use gpui::{Pixels, Point};
 use std::ops::Range;
 use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
@@ -64,10 +64,8 @@ impl Layout {
         self.window = start..start + n as f64;
         let first_tile = start as usize / CHUNK;
         let last_tile = (self.window.end.ceil() as usize).div_ceil(CHUNK);
-        let spare = CACHE_LEN.saturating_sub(last_tile - first_tile);
-        let before = usize::from(spare > 1 && first_tile > 0);
-        self.first = (first_tile - before) * CHUNK;
-        let end = total.min((last_tile + usize::from(spare > before)) * CHUNK);
+        self.first = first_tile * CHUNK;
+        let end = total.min(last_tile * CHUNK);
         let mut measured = p.rows();
         for index in self.first..end {
             let row = if (first..first + count).contains(&index) {
@@ -99,23 +97,27 @@ impl Layout {
                     }
                 }
             } else {
-                let (line, group) = p.minimap_line(text, index);
-                if index == group {
-                    Row::full(line)
-                } else {
-                    // A measured wrap may be outside the retained display
-                    // list. Use its share of the line, never duplicate a row.
-                    let next = p.minimap_prefix(text, line + 1);
-                    let length = text.line_start_offset(line + 1) - text.line_start_offset(line);
-                    let at = |i: usize| (i - group).saturating_mul(length) / (next - group).max(1);
-                    Row {
-                        line,
-                        start: at(index).min(length),
-                        end: at(index + 1).min(length),
-                    }
-                }
+                Self::estimate(p, text, index)
             };
             self.rows.push(row);
+        }
+    }
+
+    pub fn estimate(p: &projection::SourceProjection, text: &Rope, index: usize) -> Row {
+        let (line, group) = p.minimap_line(text, index);
+        if index == group {
+            Row::full(line)
+        } else {
+            // A measured wrap may be outside the retained display
+            // list. Use its share of the line, never duplicate a row.
+            let next = p.minimap_prefix(text, line + 1);
+            let length = text.line_start_offset(line + 1) - text.line_start_offset(line);
+            let at = |i: usize| (i - group).saturating_mul(length) / (next - group).max(1);
+            Row {
+                line,
+                start: at(index).min(length),
+                end: at(index + 1).min(length),
+            }
         }
     }
 
@@ -178,7 +180,7 @@ impl Grid {
             x: physical(origin.x),
             // Translate the strip in whole device pixels. A fractional
             // pitch must not invalidate every cached glyph during scrolling.
-            y: physical(origin.y) - snap(start * PITCH as f64 * f64::from(scale)),
+            y: snap(physical(origin.y)) - snap(start * PITCH as f64 * f64::from(scale)),
         }
     }
 
@@ -186,13 +188,13 @@ impl Grid {
         self.x + COLUMN_WIDTH * c as f64 * f64::from(self.scale)
     }
     fn row(self, r: f64) -> f64 {
-        self.y + PITCH as f64 * r * f64::from(self.scale)
+        PITCH as f64 * r * f64::from(self.scale)
     }
     pub fn x(self, c: usize) -> f64 {
         snap(self.column(c))
     }
     pub fn y(self, r: f64) -> f64 {
-        snap(self.row(r))
+        self.y + snap(self.row(r))
     }
     pub fn width(self, columns: usize) -> usize {
         (self.x(columns) - self.x(0)) as usize

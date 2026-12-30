@@ -23,8 +23,8 @@ use typeditor_core::contracts::{BuildId, PreviewSnapshot, ViewEpoch};
 
 const HEAP_LIMIT: usize = 64;
 const READY_LIMIT: usize = 8;
-// Keep the full 64 MiB scratch envelope available even for dark paper.
-const SCRATCH_LIMIT: usize = 64 << 20;
+// Keep the full 256 MiB scratch envelope available even for dark paper.
+const SCRATCH_LIMIT: usize = 256 << 20;
 const MAX_WORKERS: usize = 6;
 const QUIET: Duration = Duration::from_millis(100);
 
@@ -219,13 +219,13 @@ struct Running {
 }
 
 /// Single foreground owner for the active window. Construct once with 256 MiB
-/// (or a configured 192–1024 MiB). No worker touches UI state. All handoff is
+/// (or a configured 192–2048 MiB). No worker touches UI state. All handoff is
 /// by move, and the foreground never joins, waits on a worker, or hashes pages.
 ///
 /// Publish the snapshot, submit the latest demand on each view change, and
 /// call begin_frame / pump / take_ready / lookup on subsequent frames while
-/// pending. During a pinch, lookup at the continuous zoom and defer the new
-/// native demand until stable for 80 ms. Keep one image map keyed by RasterKey.
+/// pending. Scrubbing and pinching maintain live native demand while
+/// suspending speculation. Keep one image map keyed by RasterKey.
 /// Drain retirement notifications even if the project is closed.
 pub struct RenderEngine {
     raster_pool: ThreadPool,
@@ -244,7 +244,8 @@ pub struct RenderEngine {
     neighbors: smallvec::SmallVec<[(u32, NativeView); 8]>,
     backward: bool,
     walk: WarmWalk,
-    landing: Option<u32>,
+    bridges: HashSet<u32>,
+    interactive: bool,
     thumbs: Vec<u32>,
     cache: Cache,
     queue: BinaryHeap<Job>,
@@ -265,6 +266,29 @@ impl RenderEngine {
     #[cfg(test)]
     pub(crate) fn try_default() -> Result<Self, ThreadPoolBuildError> {
         Self::new(256)
+    }
+
+    /// Keep the old page on screen deterministically during a test publication.
+    #[cfg(all(test, feature = "canvas"))]
+    pub(crate) fn park_rasters(&self) -> Sender<()> {
+        let (release, parked) = bounded(0);
+        let (started, arrivals) = bounded(MAX_WORKERS);
+        self.raster_pool.spawn_broadcast(move |_| {
+            if started.send(()).is_ok() {
+                let _ = parked.recv();
+            }
+        });
+        for _ in 0..MAX_WORKERS {
+            arrivals
+                .recv_timeout(Duration::from_secs(5))
+                .expect("raster lane");
+        }
+        release
+    }
+
+    #[cfg(all(test, feature = "canvas"))]
+    pub(crate) fn completion_waiting(&self) -> bool {
+        !self.receiver.is_empty()
     }
 
     pub fn default_worker_count() -> usize {
@@ -302,7 +326,8 @@ impl RenderEngine {
             neighbors: Default::default(),
             backward: false,
             walk: WarmWalk::default(),
-            landing: None,
+            bridges: HashSet::new(),
+            interactive: false,
             thumbs: Vec::new(),
             cache: Cache::new(budget_mib),
             queue: BinaryHeap::with_capacity(HEAP_LIMIT),
@@ -339,7 +364,8 @@ impl RenderEngine {
         self.native.clear();
         self.density = 0.;
         self.backward = false;
-        self.landing = None;
+        self.bridges.clear();
+        self.interactive = false;
         self.thumbs.clear();
         self.resume = None;
         self.dirty = false;
@@ -373,9 +399,7 @@ impl RenderEngine {
     /// Regions are physical pixel intersections from LayoutIndex::visible_pages_at.
     /// Buckets remain the proximity and thumbnail policy, not the paint scale.
     pub fn demand_native(&mut self, next: RenderDemand, thumbnails: &[u32], density: f32) {
-        if density.is_finite() && density > 0. {
-            self.submit(next, thumbnails, density);
-        }
+        self.submit(next, thumbnails, density, false);
     }
 
     /// Exact requested outputs, including a single origin-zero key for a
@@ -406,12 +430,12 @@ impl RenderEngine {
     /// Never enqueue a backing or mix its pixels under a partial native grid.
     #[cfg(feature = "canvas")]
     pub(crate) fn cold_placeholder(&mut self, page: u32) -> Option<RasterKey> {
-        if self.landing != Some(page) {
+        if !self.bridges.contains(&page) {
             return None;
         }
         let view = self.native.get(&page)?;
         if view.keys().any(|key| self.cache.resident(key)) {
-            self.landing = None;
+            self.bridges.remove(&page);
             return None;
         }
         let key = self.cache.closest(view.digest, view.page.full.dpi_bucket)?;
@@ -524,8 +548,16 @@ impl RenderEngine {
         self.index_neighbors(d);
     }
 
-    fn submit(&mut self, next: RenderDemand, thumbnails: &[u32], density: f32) {
-        if self.doc.as_ref().is_none_or(|doc| doc.id != next.build_id)
+    pub(crate) fn submit(
+        &mut self,
+        next: RenderDemand,
+        thumbnails: &[u32],
+        density: f32,
+        interactive: bool,
+    ) {
+        if !density.is_finite()
+            || density <= 0.
+            || self.doc.as_ref().is_none_or(|doc| doc.id != next.build_id)
             || self
                 .demand
                 .as_ref()
@@ -535,18 +567,25 @@ impl RenderEngine {
         }
         // A fresh low-velocity demand is an explicit landing. Only streams
         // that stop without a final sample need the quiet-time wake.
-        self.resume = (next.velocity.abs() > 3.).then(|| Instant::now() + QUIET);
-        self.landing = next.target_page.or_else(|| {
-            self.landing
-                .filter(|p| next.velocity == 0. && next.visible.iter().any(|v| v.page_1based == *p))
-        });
+        let fling = !interactive && next.velocity.abs() > 3.;
+        self.resume = fling.then(|| Instant::now() + QUIET);
+        // Keep same-content whole images eligible through the last zoom
+        // sample, even when the timer fires before the native raster.
+        self.bridges
+            .retain(|p| next.velocity == 0. && next.visible.iter().any(|v| v.page_1based == *p));
+        if interactive {
+            self.bridges
+                .extend(next.visible.iter().map(|v| v.page_1based));
+        }
+        self.bridges.extend(next.target_page);
         let backward = if next.velocity == 0. {
             self.backward
         } else {
             next.velocity < 0.
         };
         let same = self.demand.as_ref().is_some_and(|d| {
-            self.backward == backward
+            self.interactive == interactive
+                && self.backward == backward
                 && self.density == density
                 && d.view_epoch == next.view_epoch
                 && d.bucket == next.bucket
@@ -555,6 +594,7 @@ impl RenderEngine {
                 && d.visible == next.visible
         });
         if !same {
+            self.interactive = interactive;
             self.backward = backward;
             self.native.clear();
             self.density = density;
@@ -562,13 +602,9 @@ impl RenderEngine {
             // Scrolling changes the epoch much faster than a cold render.
             // Reuse immutable tiles still intersecting the new viewport.
             self.cancel_obsolete();
-        } else if self.thumbs != thumbnails || next.velocity.abs() > 3. {
+        } else if self.thumbs != thumbnails || fling {
             self.prefetched.clear();
-            self.cancel_below(if next.velocity.abs() > 3. {
-                Tier::Visible
-            } else {
-                Tier::Neighbor
-            });
+            self.cancel_below(if fling { Tier::Visible } else { Tier::Neighbor });
         }
         self.thumbs.clear();
         self.thumbs.extend_from_slice(thumbnails);
@@ -799,6 +835,9 @@ impl RenderEngine {
     }
 
     fn background_limit(&self) -> usize {
+        if self.interactive {
+            return 0;
+        }
         match self.worker_limit {
             0 | 1 => 0,
             2 => 1,
@@ -891,7 +930,8 @@ impl RenderEngine {
             let scratch = self.digests.scratch(page, d.paper);
             if needed {
                 if !self.scratch_available(scratch, Tier::Prewarm)
-                    || self.cache.stats.used() + charge.total() > self.cache.target() * 3 / 4
+                    || self.cache.stats.used() + charge.total()
+                        > self.cache.target() - self.cache.target() / 10
                 {
                     return;
                 }
@@ -1101,6 +1141,11 @@ impl RenderEngine {
         self.cache.has_events()
     }
 
+    #[cfg(feature = "canvas")]
+    pub(crate) fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
     /// Promote at most one current image within the remaining frame byte
     /// limit. Move the allocation directly to the canvas image map. On
     /// upload failure call evict and follow the usual retirement protocol.
@@ -1173,6 +1218,18 @@ impl RenderEngine {
 
     pub fn evict(&mut self, key: RasterKey) -> bool {
         self.cache.evict(key)
+    }
+
+    /// Publication handoff must not invalidate identical pixels that are
+    /// still requested elsewhere in the new document.
+    #[cfg(feature = "canvas")]
+    pub(crate) fn retire_superseded(&mut self, key: RasterKey) {
+        if !self.prefetched.contains(&key)
+            && !self.native.values().any(|v| v.contains(key))
+            && !self.neighbors.iter().any(|(_, v)| v.contains(key))
+        {
+            self.cache.evict(key);
+        }
     }
     pub fn retire_all(&mut self) {
         self.cancel_all();

@@ -515,7 +515,7 @@ impl Workbench {
                         }
                     }
                     CanvasEvent::RetryCompile => s.compile_now(w, cx),
-                    CanvasEvent::Problems => s.command(K::DrawerProblems, w, cx),
+                    CanvasEvent::Problems => s.show_drawer(K::DrawerProblems, w, cx),
                     CanvasEvent::ExportRequested => {
                         s.start_export(s.settings.pdf(), PageRangeSpec::All, w, cx)
                     }

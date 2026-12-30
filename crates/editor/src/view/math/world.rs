@@ -134,6 +134,26 @@ pub(super) struct MicroWorld<'a> {
     reads: Mutex<Option<Vec<Input>>>,
 }
 
+impl super::Compiler {
+    /// Bootstrap a bundled library from trusted static metadata in the same
+    /// isolated environment as standalone formulas, without mounting a VFS.
+    pub(in crate::view) fn embedded_metadata(
+        program: &'static str,
+    ) -> Option<typst::foundations::Value> {
+        let world = MicroWorld::new(Source::detached(program), &Environment(None));
+        let doc = typst::compile::<typeditor_core::contracts::PagedDocument>(&world)
+            .output
+            .ok()?;
+        doc.introspector().elements().all().find_map(|elem| {
+            Some(
+                elem.to_packed::<typst::introspection::MetadataElem>()?
+                    .value
+                    .clone(),
+            )
+        })
+    }
+}
+
 impl<'a> MicroWorld<'a> {
     pub(super) fn new(source: Source, env: &'a Environment) -> Self {
         Self {
@@ -177,6 +197,11 @@ impl World for MicroWorld<'_> {
     fn source(&self, id: FileId) -> FileResult<Source> {
         if id == self.main() {
             return Ok(self.source.clone());
+        }
+        // Immutable embedded modules need no project read tracking. Never
+        // shadow a project file with a standalone snippet dependency.
+        if self.env.0.is_none() {
+            return super::super::math_service::embedded_source(id).ok_or(FileError::AccessDenied);
         }
         self.record(Input::Source(id))?;
         self.env.project()?.source(id)

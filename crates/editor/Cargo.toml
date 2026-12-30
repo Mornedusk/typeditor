@@ -7,27 +7,49 @@ publish.workspace = true
 
 [features]
 default = []
-view = ["typeditor-theme/gpui", "dep:mitex"]
+view = [
+    "typeditor-theme/gpui",
+    "dep:gpui",
+    "dep:gpui-component",
+    "dep:typst",
+    "dep:typst-syntax",
+    "dep:typst-ide",
+    "dep:typst-kit",
+    "dep:typst-render",
+    "dep:typstyle-core",
+    "dep:mitex",
+    "dep:serde_json",
+    "dep:blake3",
+    "dep:ttf-parser",
+    "dep:image",
+    "dep:unicode-segmentation",
+    "dep:unicode-width",
+    "dep:tracing",
+    "dep:parking_lot",
+    "dep:rustc-hash",
+]
 
 [dependencies]
 typeditor-core.workspace = true
 typeditor-theme.workspace = true
-gpui.workspace = true
-gpui-component.workspace = true
-typst.workspace = true
-typst-syntax.workspace = true
-typst-ide.workspace = true
-typst-kit.workspace = true
-typstyle-core.workspace = true
+gpui = { workspace = true, optional = true }
+gpui-component = { workspace = true, optional = true }
+typst = { workspace = true, optional = true }
+typst-syntax = { workspace = true, optional = true }
+typst-ide = { workspace = true, optional = true }
+typst-kit = { workspace = true, optional = true }
+typst-render = { workspace = true, optional = true }
+typstyle-core = { workspace = true, optional = true }
 mitex = { workspace = true, optional = true }
-blake3.workspace = true
-ttf-parser.workspace = true
-image.workspace = true
-unicode-segmentation.workspace = true
-unicode-width.workspace = true
-tracing.workspace = true
-parking_lot.workspace = true
-rustc-hash.workspace = true
+serde_json = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+ttf-parser = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+unicode-segmentation = { workspace = true, optional = true }
+unicode-width = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+rustc-hash = { workspace = true, optional = true }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

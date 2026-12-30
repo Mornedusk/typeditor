@@ -312,6 +312,85 @@ pub(super) fn mounted(
     (app, visual, view.unwrap())
 }
 #[test]
+fn edit_preserves_decorations_before_the_next_parser_result() {
+    let source = "#let n = 42\nbody\n= Figures\n#image(\"a.png\")\n#rgb(1,2,3)\n";
+    let (_, mut visual, editor) = mounted(source);
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            let at = source.find("body").unwrap() + 1;
+            let anchor = source.find("rgb").unwrap();
+            let item = |start| DiagnosticItem {
+                file_path: Some(view.path.clone()),
+                severity: Severity::Warning,
+                line: None,
+                col: None,
+                byte_range: Some(start..start + 3),
+                message: "warning".into(),
+                hints: vec![],
+            };
+            view.diagnostics = Arc::new(diagnostics::Index::build(
+                &view.path,
+                &view.committed,
+                &[item(at - 1), item(anchor)],
+            ));
+            let spans = view.spans.clone();
+            let hints = view.analysis.hints.clone();
+            let images = view.analysis.images.clone();
+            let folds = view.folds.clone();
+            assert!(!spans.is_empty() && !folds.is_empty());
+            assert!(!hints.is_empty() && !images.is_empty());
+            // All assertions run within this update, before any async result.
+            assert!(view.replace(at..at, "中", None, window, cx));
+            view.set_build(BuildId::new(0, 1), cx);
+            assert_eq!(view.folds, folds);
+            for mut span in spans {
+                if span.range_utf8.start >= at {
+                    span.range_utf8.start += 3;
+                    span.range_utf8.end += 3;
+                } else if span.range_utf8.end > at {
+                    continue;
+                }
+                assert!(view.spans.contains(&span));
+            }
+            for mut hint in hints {
+                if hint.at >= at {
+                    hint.at += 3;
+                }
+                assert!(view.analysis.hints.contains(&hint));
+            }
+            for (range, path) in images {
+                assert!(
+                    view.analysis
+                        .images
+                        .contains(&(range.start + 3..range.end + 3, path))
+                );
+            }
+            assert!(view.diagnostics.first(1..2).is_none());
+            assert_eq!(
+                view.diagnostics.first(4..5).unwrap().byte_range,
+                Some(anchor + 3..anchor + 6)
+            );
+            assert!(view.replace(0..0, "\n", None, window, cx));
+            assert!(view.folds.contains(&FoldRange::new(
+                folds[0].start_line + 1,
+                folds[0].end_line + 1
+            )));
+            assert!(view.diagnostics.first(4..5).is_none());
+            assert_eq!(
+                view.diagnostics.first(5..6).unwrap().byte_range,
+                Some(anchor + 4..anchor + 7)
+            );
+            view.history_step(true, window, cx);
+            assert_eq!(view.folds, folds);
+            assert_eq!(
+                view.diagnostics.first(4..5).unwrap().byte_range,
+                Some(anchor + 3..anchor + 6)
+            );
+        });
+    });
+}
+
+#[test]
 fn inlays_occupy_pixels_only_and_toggle_without_editing() {
     let text = "#let n = 42\n#rgb(1,2,3)";
     let (app, mut visual, editor) = mounted(text);

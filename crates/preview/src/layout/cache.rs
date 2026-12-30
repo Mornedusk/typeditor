@@ -86,7 +86,7 @@ pub(super) struct Cache {
     retiring_thumbs: usize,
 }
 
-pub const MAX_CACHE_MIB: u32 = 1024;
+pub const MAX_CACHE_MIB: u32 = 2048;
 
 fn budget(mib: usize) -> usize {
     mib.clamp(192, MAX_CACHE_MIB as usize) << 20

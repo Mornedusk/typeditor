@@ -29,6 +29,9 @@ Connecting=>("正在连接…","Connecting…"),
 Disconnected=>("连接断开","Disconnected"),
 CopySource=>("复制源码","Copy source"),
 Unverified=>("未验证","Unverified"),
+Model=>("模型","Model"),
+ModelSwitched=>("已切换模型：{name}","Switched model to {name}"),
+HarnessSwitched=>("已切换至 {name}（延续当前对话上下文）","Switched to {name} with prior conversation context"),
 OptionDefault=>("下次会话默认值","Default for next session"),
 CurrentValue=>("当前","Current"),
 FetchingCommands=>("正在获取命令…","Fetching commands…"),
@@ -96,6 +99,8 @@ TypeHint=>("在声明旁显示推断类型。","Show inferred declaration types.
     LeadingHint=>("按字号调整行间距离。","Scale line spacing by font size."),
     LigatureHint=>("合并字体支持的连续符号。","Join supported symbol sequences."),
     Minimap=>("代码缩略图","Editor Minimap"),
+    MinimapWidth=>("缩略图宽度","Minimap Width"),
+    MinimapWidthHint=>("限制缩略图的最大宽度，窄窗口会自动缩小。","Limit minimap width. It shrinks to fit narrow panes."),
     MinimapHint=>("在较宽的编辑区显示文档概览。","Show the document overview in wide editors."),
     WrapHint=>("按编辑区域宽度换行。","Wrap lines at the editor edge."),
     TabHint=>("每个制表符占用的空格数。","Spaces per tab stop."),
@@ -238,7 +243,10 @@ impl<'de> Visitor<'de> for CatalogVisitor {
                 return Err(A::Error::custom("empty or duplicate translation"));
             }
             if let Some(label) = Label::parse(&key) {
-                if value.contains(['{', '}']) {
+                let named = label.builtin(false).contains("{name}");
+                if named != value.contains("{name}")
+                    || value.replacen("{name}", "", 1).contains(['{', '}'])
+                {
                     return Err(A::Error::custom("unexpected placeholder"));
                 }
                 result.extra.insert(label, value);

@@ -10,8 +10,10 @@ use path::Outline;
 use rustc_hash::FxHashSet;
 use std::time::{Duration, Instant};
 use std::{ops::Range, sync::Arc};
+use typeditor_core::contracts::PagedDocument;
 use typst::{
     World, WorldExt,
+    foundations::Smart,
     layout::{Abs, Frame, FrameItem, Point, Size, Transform},
     text::{TextItem, is_default_ignorable},
     visualize::{FillRule, Geometry, ImageKind, Shape},
@@ -20,7 +22,7 @@ use typst_syntax::Span;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// GPUI keeps residency private. Treat a gap in painting as a possible
-/// re-upload, as in the preview. A synchronous upload cannot be preempted.
+/// re-upload, when a formula returns. A synchronous upload cannot be preempted.
 #[derive(Default)]
 pub(super) struct Uploads {
     previous: FxHashSet<gpui::ImageId>,
@@ -40,7 +42,7 @@ impl Uploads {
         self.drawn.clear();
     }
     fn admit(&mut self, bytes: usize) -> bool {
-        if bytes > 2 * 1024 * 1024 - self.bytes || self.elapsed >= Duration::from_micros(600) {
+        if bytes > (16 << 20) - self.bytes || self.elapsed >= Duration::from_micros(2500) {
             return false;
         }
         self.bytes += bytes;
@@ -78,7 +80,6 @@ pub(super) struct VectorMathDisplayList {
     ops: Box<[Op]>,
     hits: Box<[Hit]>,
     boundaries: Box<[usize]>,
-    bytes: usize,
 }
 
 enum Drawing {
@@ -99,7 +100,20 @@ struct Hit {
 
 impl VectorMathDisplayList {
     pub(super) fn bytes(&self) -> usize {
-        self.bytes
+        size_of::<Self>()
+            + size_of_val(self.boundaries.as_ref())
+            + size_of_val(self.hits.as_ref())
+            + size_of_val(self.ops.as_ref())
+            + self
+                .ops
+                .iter()
+                .map(|op| match &op.drawing {
+                    Drawing::Path(path) => path.bytes(),
+                    Drawing::Image(_, image) => {
+                        size_of::<RenderImage>() + image.as_bytes(0).map_or(0, <[u8]>::len)
+                    }
+                })
+                .sum::<usize>()
     }
 
     pub(super) fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
@@ -123,7 +137,7 @@ impl VectorMathDisplayList {
             window.with_content_mask(mask, |window| match &op.drawing {
                 Drawing::Path(path) => path.paint(offset, window),
                 Drawing::Image(rect, image) => {
-                    let rect = translate(*rect);
+                    let rect = snapped_image(rect.origin + offset, image, window.scale_factor());
                     uploads.paint(rect, image, window);
                 }
             });
@@ -154,13 +168,133 @@ impl VectorMathDisplayList {
     }
 }
 
+fn snapped_image(origin: P, image: &RenderImage, scale: f32) -> Rect {
+    let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+    let dimensions = image.size(0);
+    Rect::new(
+        point(snap(origin.x), snap(origin.y)),
+        gpui::size(
+            px(dimensions.width.0 as f32 / scale),
+            px(dimensions.height.0 as f32 / scale),
+        ),
+    )
+}
+
+/// The marker boxes locate the inline baseline. Remove only the exact
+/// source spans validated by the geometry pass, even inside nested groups.
+fn remove_probes(frame: &mut Frame, spans: &[Option<Span>; 2]) {
+    frame.retain(|item| match item {
+        FrameItem::Shape(_, span) => !spans.contains(&Some(*span)),
+        FrameItem::Group(group) => {
+            remove_probes(&mut group.frame, spans);
+            true
+        }
+        _ => true,
+    });
+}
+
+fn coverage_table(fg: u32) -> &'static [u8; 256] {
+    use std::sync::LazyLock;
+    static TABLES: LazyLock<[[u8; 256]; 2]> = LazyLock::new(|| {
+        [0.84, 0.76].map(|exponent| {
+            std::array::from_fn(|i| ((i as f32 / 255.).powf(exponent) * 255.).round() as u8)
+        })
+    });
+    let channel = |shift: u32| ((fg >> shift) & 255) as f32 / 255.;
+    let light = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0) > 0.5;
+    &TABLES[usize::from(light)]
+}
+
+fn straight_bgra(bytes: &mut [u8], coverage: Option<&[u8; 256]>) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3];
+        if alpha == 0 {
+            continue;
+        }
+        pixel.swap(0, 2);
+        if alpha < 255 {
+            let a = u16::from(alpha);
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+            }
+            if let Some(table) = coverage {
+                pixel[3] = table[usize::from(alpha)];
+            }
+        }
+    }
+}
+
+/// Keep source hit geometry independent of the device-resolution paint
+/// representation. Oversized equations retain the bounded path display list.
 pub(super) fn convert(
+    doc: &PagedDocument,
+    world: &dyn World,
+    formula: Range<usize>,
+    display: bool,
+    scale: f32,
+    fg: u32,
+) -> Option<VectorMathDisplayList> {
+    let [page] = doc.pages() else {
+        return None;
+    };
+    let (mut list, probes) = geometry(&page.frame, world, formula, display, scale)?;
+    let extent = page_point(page.frame.size().to_point());
+    let bounds = list
+        .ops
+        .iter()
+        .fold(Rect::from_corners(P::default(), extent), |r, op| {
+            r.union(&op.ink)
+        });
+    // Snap outwards, allowing one transparent texel for the antialias fringe.
+    let axis = |lo: Pixels, hi: Pixels| {
+        let start = (f32::from(lo) * scale).floor() - 1.;
+        (start, ((f32::from(hi) * scale).ceil() + 1. - start) as u32)
+    };
+    let (x, w) = axis(bounds.left(), bounds.right());
+    let (y, h) = axis(bounds.top(), bounds.bottom());
+    let p = K as f32 * scale;
+    if !p.is_finite() || w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 4_194_304 {
+        return Some(list);
+    }
+    let mut transparent = page.clone();
+    transparent.fill = Smart::Custom(None);
+    let frame = &mut transparent.frame;
+    if !display {
+        remove_probes(frame, &probes);
+    }
+    let pt = |v: f32| Abs::pt(f64::from(v) / f64::from(p));
+    frame.translate(Point::new(pt(-x), pt(-y)));
+    frame.set_size(Size::new(pt(w as f32), pt(h as f32)));
+    let options = typst_render::RenderOptions {
+        pixel_per_pt: f64::from(p).into(),
+        render_bleed: false,
+    };
+    let pixmap = typst_render::render(&transparent, &options);
+    let mut pixels = pixmap.take();
+    // Preserve embedded raster transparency. Optical weight is for glyph ink.
+    let coverage = list.images().next().is_none().then(|| coverage_table(fg));
+    straight_bgra(&mut pixels, coverage);
+    let raw = image::RgbaImage::from_raw(w, h, pixels)?;
+    let image = Arc::new(RenderImage::new([image::Frame::new(raw)]));
+    let ink = Rect::new(
+        point(px(x / scale), px(y / scale)),
+        gpui::size(px(w as f32 / scale), px(h as f32 / scale)),
+    );
+    list.ops = Box::new([Op {
+        drawing: Drawing::Image(ink, image),
+        ink,
+        clip: None,
+    }]);
+    Some(list)
+}
+
+fn geometry(
     frame: &Frame,
     world: &dyn World,
     formula: Range<usize>,
     display: bool,
     scale: f32,
-) -> Option<VectorMathDisplayList> {
+) -> Option<(VectorMathDisplayList, [Option<Span>; 2])> {
     let source = world.source(world.main()).ok()?;
     let text = source.text().get(formula.clone())?;
     let body = text.strip_prefix('$')?.strip_suffix('$')?;
@@ -192,7 +326,7 @@ pub(super) fn convert(
         // A block occupies its own row, so anchor it at the natural bottom.
         (point(px(0.), extent.y), extent.x)
     } else {
-        let [Some(left), Some(right)] = state.probes else {
+        let [Some((left, _)), Some((right, _))] = state.probes else {
             return None;
         };
         if (left.y - right.y).abs() > px(0.001) {
@@ -205,34 +339,29 @@ pub(super) fn convert(
     }
     let mut top = px(0.);
     let mut bottom = extent.y;
-    let mut bytes = size_of::<VectorMathDisplayList>()
-        + size_of_val(boundaries.as_slice())
-        + size_of_val(state.hits.as_slice())
-        + size_of_val(state.ops.as_slice());
     for op in &state.ops {
         top = top.min(op.ink.top());
         bottom = bottom.max(op.ink.bottom());
-        bytes += match &op.drawing {
-            Drawing::Path(path) => path.bytes(),
-            Drawing::Image(_, image) => size_of::<RenderImage>() + image.as_bytes(0)?.len(),
-        };
     }
     let ascent = f32::from(baseline.y - top);
     let descent = f32::from(bottom - baseline.y);
     if ![ascent, descent].iter().all(|n| (0.0..=65536.).contains(n)) {
         return None;
     }
-    Some(VectorMathDisplayList {
-        advance: advance.into(),
-        ascent,
-        descent,
-        display,
-        baseline,
-        bytes,
-        ops: state.ops.into_boxed_slice(),
-        hits: state.hits.into_boxed_slice(),
-        boundaries: boundaries.into_boxed_slice(),
-    })
+    let probes = state.probes.map(|p| p.map(|(_, span)| span));
+    Some((
+        VectorMathDisplayList {
+            advance: advance.into(),
+            ascent,
+            descent,
+            display,
+            baseline,
+            ops: state.ops.into_boxed_slice(),
+            hits: state.hits.into_boxed_slice(),
+            boundaries: boundaries.into_boxed_slice(),
+        },
+        probes,
+    ))
 }
 
 struct Converter<'a> {
@@ -244,7 +373,7 @@ struct Converter<'a> {
     scale: f32,
     ops: Vec<Op>,
     hits: Vec<Hit>,
-    probes: [Option<P>; 2],
+    probes: [Option<(P, Span)>; 2],
     remaining_verbs: usize,
     remaining_items: usize,
     remaining_pixels: usize,
@@ -371,10 +500,13 @@ impl Converter<'_> {
         {
             return None;
         }
-        self.probes[side] = Some(page_point(Point::new(
-            ts.tx + Abs::pt((1 - side) as f64),
-            ts.ty + Abs::pt(1.),
-        )));
+        self.probes[side] = Some((
+            page_point(Point::new(
+                ts.tx + Abs::pt((1 - side) as f64),
+                ts.ty + Abs::pt(1.),
+            )),
+            span,
+        ));
         Some(true)
     }
 

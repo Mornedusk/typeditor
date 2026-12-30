@@ -197,6 +197,33 @@ impl Drawer {
 }
 
 impl Workbench {
+    pub(super) fn drawer_visible(&self) -> bool {
+        self.session.project.is_some()
+            && self.session.drawer.open
+            && self.layout.preset != LayoutPreset::Write
+    }
+
+    pub(super) fn drawer_tab_active(&self, key: K) -> bool {
+        self.drawer_visible() && self.session.drawer.tab == key
+    }
+
+    /// Selecting an internal tab or following a diagnostic always reveals it.
+    /// The external toggle commands decide separately whether to close it.
+    pub(super) fn show_drawer(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
+        let hidden = self.layout.preset == LayoutPreset::Write;
+        if hidden && key != K::CloseDrawer {
+            self.layout(LayoutPreset::Split, w, cx);
+        }
+        self.overlay.hud = false;
+        let drawer = &mut self.session.drawer;
+        drawer.show(if hidden && key == K::ToggleDrawer {
+            drawer.tab
+        } else {
+            key
+        });
+        cx.notify();
+    }
+
     fn log_text(tr: &I18nBundle, sample: LogEntry) -> String {
         let k = if sample.success {
             K::Compile
@@ -461,16 +488,6 @@ impl Workbench {
     }
     fn drawer_header(&self, cx: &mut Cx) -> Div {
         let d = &self.session.drawer;
-        // Round the nested track inset once. The label consumes the remaining
-        // distance to the optical rail, including the permanent pill border.
-        let scale = self.layout.scale_factor;
-        let snapped = |v: f32| (v * scale).round() / scale;
-        let inset = snapped(SEGMENT_TRACK_PADDING);
-        let edge = snapped(1.);
-        let label_pad = snapped(typeditor_theme::tokens::PANE_TITLE_X)
-            - snapped(typeditor_theme::contracts::PANE_PADDING_X)
-            - inset
-            - edge;
         let mut head = row()
             .h(px(METRICS.toolbar_height))
             .flex_shrink_0()
@@ -479,39 +496,51 @@ impl Workbench {
             .px(px(typeditor_theme::contracts::PANE_PADDING_X))
             .gap_1()
             .child(
-                self.track().pl(px(inset)).h(px(28.)).gap(px(2.)).children(
-                    [K::DrawerProblems, K::DrawerBuildLog]
-                        .into_iter()
-                        .map(|key| {
-                            self.pill(("drawer", key as usize), d.tab == key)
-                                .debug_selector(move || {
-                                    if key == K::DrawerProblems {
-                                        "drawer-problems".into()
+                self.track()
+                    .debug_selector(|| "drawer-track".into())
+                    .h(px(28.))
+                    .gap(px(2.))
+                    .children(
+                        [K::DrawerProblems, K::DrawerBuildLog]
+                            .into_iter()
+                            .map(|key| {
+                                self.pill(("drawer", key as usize), d.tab == key)
+                                    .debug_selector(move || {
+                                        if key == K::DrawerProblems {
+                                            "drawer-problems".into()
+                                        } else {
+                                            "drawer-log".into()
+                                        }
+                                    })
+                                    .h(px(24.))
+                                    .rounded(px(typeditor_theme::contracts::TAB_RADIUS))
+                                    .border_1()
+                                    .border_color(if d.tab == key {
+                                        rgb(self.ui().border_subtle).into()
                                     } else {
-                                        "drawer-log".into()
-                                    }
-                                })
-                                .h(px(24.))
-                                .rounded(px(typeditor_theme::contracts::TAB_RADIUS))
-                                .border(px(edge))
-                                .pl(px(if key == K::DrawerProblems {
-                                    label_pad
-                                } else {
-                                    10. - edge
-                                }))
-                                .pr(px(10.))
-                                .py_0()
-                                .aria_label(self.t(key))
-                                .child(
-                                    div()
-                                        .when(key == K::DrawerProblems, |d| {
-                                            d.debug_selector(|| "drawer-first-label".into())
-                                        })
-                                        .child(self.t(key)),
-                                )
-                                .on_click(cx.listener(move |s, _, w, cx| s.command(key, w, cx)))
-                        }),
-                ),
+                                        transparent_black()
+                                    })
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .px(px(10.))
+                                    .justify_center()
+                                    .py_0()
+                                    .aria_label(self.t(key))
+                                    .child(
+                                        div()
+                                            .debug_selector(move || {
+                                                if key == K::DrawerProblems {
+                                                    "drawer-first-label".into()
+                                                } else {
+                                                    "drawer-log-label".into()
+                                                }
+                                            })
+                                            .child(self.t(key)),
+                                    )
+                                    .on_click(
+                                        cx.listener(move |s, _, w, cx| s.show_drawer(key, w, cx)),
+                                    )
+                            }),
+                    ),
             )
             .child(spacer());
         if d.tab == K::DrawerProblems {

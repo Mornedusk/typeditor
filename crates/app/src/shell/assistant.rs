@@ -12,7 +12,6 @@ use typeditor_ai::ChatContextItem;
 const PANEL_INSET: f32 = typeditor_theme::contracts::PANE_PADDING_X;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ICON_BUTTON: f32 = 24.;
-const PRIMARY: f32 = 52.;
 const CARD_PADDING: f32 = 6.;
 pub(super) struct TokenPaint {
     pub track: motion::Track,
@@ -41,15 +40,10 @@ impl TokenPaint {
         if let Some(kind) = self.kind {
             return prompt::pill(ui, kind, self.label.clone());
         }
-        row()
-            .h(px(24.))
-            .rounded(px(6.))
+        prompt::inline_pill()
             .border_l(px(3.))
             .border_color(rgb(ui.accent_brand))
             .bg(rgb(ui.bg_canvas))
-            .px(px(6.))
-            .text_size(px(12.))
-            .gap_1()
             .child(div().min_w_0().truncate().child(self.label.clone()))
     }
 }
@@ -66,7 +60,7 @@ impl AssistantState {
     }
     pub(super) fn new(origin: Option<PathBuf>, w: &mut Window, cx: &mut Cx) -> Self {
         let draft = cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).auto_grow(1, 8));
-        let events = cx.subscribe_in(&draft, w, |s, entity, event: &InputEvent, w, cx| {
+        let events = cx.subscribe_in(&draft, w, |s, entity, event: &InputEvent, _, cx| {
             if *entity != s.assistant.draft {
                 return;
             }
@@ -83,10 +77,7 @@ impl AssistantState {
                     s.assistant.copied = false;
                     cx.notify();
                 }
-                InputEvent::Focus => {
-                    s.sync_implicit(w, cx);
-                    cx.notify()
-                }
+                InputEvent::Focus => cx.notify(),
                 _ => {}
             }
         });
@@ -102,7 +93,6 @@ impl AssistantState {
             _draft_events: events,
             references: Vec::new(),
             completion: None,
-            auto_reference: None,
             draft,
         }
     }
@@ -145,46 +135,6 @@ impl Workbench {
             self.motion.reset_assistant();
         }
     }
-    // The live input is the sole source of outgoing references. Once the
-    // user removes an automatic token, refocusing must not resurrect it.
-    pub(super) fn sync_implicit(&mut self, w: &mut Window, cx: &mut Cx) {
-        if !self.assistant.open || self.assistant.draft.read(cx).is_composing() {
-            return;
-        }
-        let key = self
-            .selection_key(cx)
-            .filter(|_| self.settings.implicit_selection());
-        if key == self.assistant.auto_reference {
-            return;
-        }
-        let old = self.assistant.auto_reference.take();
-        if let Some(old) = old
-            && let Some(i) = self
-                .assistant
-                .references
-                .iter()
-                .position(|r| r.selection == Some(old))
-        {
-            self.assistant.draft.update(cx, |d, cx| {
-                if let Some(t) = d
-                    .tokens()
-                    .iter()
-                    .find(|t| reference_id(t.token().id()) == Some(i))
-                {
-                    let range = t.range();
-                    d.set_selected_range(range, cx);
-                    d.replace("", w, cx);
-                }
-            });
-        }
-        if let Some(k) = key
-            && !self.live_references(cx).any(|r| r.selection == Some(k))
-            && let Some(r) = self.capture(k, cx)
-        {
-            self.pin(r, w, cx);
-            self.assistant.auto_reference = Some(k);
-        }
-    }
     fn capture(&self, key: SelectionKey, cx: &App) -> Option<Reference> {
         let tab = self.active()?;
         if self.selection_key(cx) != Some(key) {
@@ -207,7 +157,7 @@ impl Workbench {
             },
         })
     }
-    // Payloads live as long as the input's undo stack. Only live token spans are sent.
+    // Payloads live as long as the input's undo stack. Only live spans count as explicit pins.
     fn live_references<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Reference> + Clone {
         let mut seen = std::collections::HashSet::new();
         self.assistant
@@ -224,15 +174,6 @@ impl Workbench {
             })
     }
     fn pin(&mut self, reference: Reference, w: &mut Window, cx: &mut Cx) {
-        if reference.selection.is_some() && reference.selection == self.assistant.auto_reference {
-            self.assistant.auto_reference = None;
-            if self
-                .live_references(cx)
-                .any(|r| r.selection == reference.selection)
-            {
-                return;
-            }
-        }
         self.insert_reference(reference, None, w, cx)
     }
     fn insert_reference(
@@ -473,7 +414,7 @@ impl Workbench {
         comments_only: bool,
         cx: &mut Cx,
     ) -> Option<chat::Submission> {
-        let (prompt, contexts, mut quotes) = if comments_only {
+        let (prompt, mut contexts, mut quotes) = if comments_only {
             (Prompt::default(), Vec::new(), Vec::new())
         } else {
             let prompt = self.freeze_prompt(cx)?;
@@ -496,14 +437,25 @@ impl Workbench {
         if prompt.plain.trim().is_empty() && comments.is_empty() {
             return None;
         }
+        // Implicit context is a send-time snapshot, never an editable token.
+        if self.settings.implicit_selection()
+            && let Some(key) = self.selection_key(cx)
+            && !self.live_references(cx).any(|r| r.selection == Some(key))
+            && let Some(selection) = self.capture(key, cx)
+        {
+            if selection.item.content.contains('\0') {
+                self.live.error = Some(self.settings.label(L::BinaryContext));
+                cx.notify();
+                return None;
+            }
+            contexts.push(selection.item);
+        }
         quotes.extend(comments.iter().map(|r| r.anchor.clone()));
-        Some(chat::Submission::new(
+        Some(chat::Submission {
             prompt,
             contexts,
             quotes,
-            (!comments_only).then(|| self.assistant.draft.read(cx).content()),
-            comments.iter().map(|r| r.id).collect(),
-        ))
+        })
     }
     pub(super) fn attach_reference(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(key) = self.selection_key(cx) {
@@ -552,6 +504,7 @@ impl Workbench {
         let draft = self.assistant.draft.clone();
         let caret = draft.clone();
         let shell = cx.weak_entity();
+        let remove_label = SharedString::from(self.settings.label(L::RemoveContext));
         let editor = gpui_component::input::Textarea::new(&self.assistant.draft)
             .token(move |token, _, cx| {
                 let range = token.range();
@@ -580,6 +533,7 @@ impl Workbench {
                 };
                 let alpha = state.track.value();
                 let last = state.last_bounds.clone();
+                let remove = remove_label.clone();
                 state
                     .pill(ui)
                     .id(id.clone())
@@ -601,7 +555,11 @@ impl Workbench {
                     .child(
                         div()
                             .id(("remove-reference", pos))
-                            .size(px(16.))
+                            .role(Role::Button)
+                            .aria_label(remove.clone())
+                            .tooltip(move |w, cx| Tooltip::new(remove.clone()).build(w, cx))
+                            .size(px(12.))
+                            .flex_shrink_0()
                             .rounded(px(4.))
                             .cursor_pointer()
                             .child(icon("x", 12., ui.text_secondary))
@@ -761,10 +719,17 @@ impl Workbench {
     }
 
     fn composer_actions(&self, width: f32, cx: &mut Cx) -> Div {
-        let send_width = if width > 300. { 74. } else { PRIMARY };
+        let compact = width <= 300.;
         let usage = self.live.snapshot.usage;
-        let controls =
-            width - ICON_BUTTON - send_width - 3. * GAP - if usage.is_some() { 44. } else { 0. };
+        let controls = width
+            - ICON_BUTTON
+            - if compact { 32. } else { 80. }
+            - 3. * GAP
+            - if usage.is_some() {
+                settings::USAGE_WIDTH + GAP
+            } else {
+                0.
+            };
         let attach = self.settings.label(L::AttachFile);
         let editing = !self.session.tabs.is_empty();
         let running = self.assistant.chat.running();
@@ -816,15 +781,12 @@ impl Workbench {
                     s.copy_with_context(cx)
                 })
                 .debug_selector(|| "copy-fallback".into())
-                .w(px(send_width))
-                .h(px(28.))
                 .bg(rgb(self.ui().bg_editor))
-                .px_0()
             } else {
                 let enabled = self.can_send_or_stop(cx);
                 self.primary_action_if(
                     "send-chat",
-                    if send_width > PRIMARY {
+                    if !compact {
                         send.clone()
                     } else {
                         String::new()
@@ -833,18 +795,17 @@ impl Workbench {
                     cx,
                     // Bind the rendered intent. A stale Stop click after
                     // cancellation must never become a new Send.
-                    enabled.then_some(move |s: &mut Self, _: &mut Window, cx: &mut Cx| {
+                    enabled.then_some(move |s: &mut Self, w: &mut Window, cx: &mut Cx| {
                         if running {
                             s.stop_turn(cx)
                         } else {
-                            s.submit_prompt(false, cx)
+                            s.submit_prompt(false, w, cx)
                         }
                     }),
                 )
                 .debug_selector(|| "send-chat".into())
                 .h(px(28.))
-                .w(px(send_width))
-                .px(px(4.))
+                .px(px(8.))
                 .rounded(px(TAB_RADIUS))
                 .aria_label(send.clone())
                 .tooltip(move |w, cx| Tooltip::new(send.clone()).build(w, cx))
@@ -909,7 +870,7 @@ impl Workbench {
             )
     }
 
-    fn ambient_strip(&self) -> Stateful<Div> {
+    pub(super) fn ambient_strip(&self) -> Stateful<Div> {
         let cycle = self.motion.ai_ambient;
         let text = self.settings.label(if self.assistant.chat.cancelling() {
             L::Stopping
@@ -922,6 +883,7 @@ impl Workbench {
         let fg = self.theme.link();
         row()
             .id("assistant-busy")
+            .justify_start()
             .debug_selector(|| "assistant-busy".into())
             .gap(px(3.))
             .h(px(22.))
@@ -1109,7 +1071,7 @@ impl Workbench {
                         self.ui().text_muted
                     )),
             )
-            .when(self.chat_busy(), |d| {
+            .when(!self.assistant.chat.running() && self.chat_busy(), |d| {
                 d.child(self.ambient_strip().mx(px(PANEL_INSET)).flex_shrink_0())
             })
             .when_some(

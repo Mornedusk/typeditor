@@ -404,8 +404,7 @@ impl Workbench {
         let project = self.session.project.is_some();
         let split = self.layout.preset == LayoutPreset::Split;
         let sidebar = (self.session.folder.is_some() || project && split) && placement.visible;
-        let drawer =
-            project && self.session.drawer.open && self.layout.preset != LayoutPreset::Write;
+        let drawer = self.drawer_visible();
         let count = if self.assistant.open {
             self.editor().map_or(0, |e| e.read(cx).inline_diff_count())
         } else {

@@ -1,6 +1,11 @@
 use super::*;
 use typeditor_ai::{CommandKind, SessionCommand, SlashCommand};
 
+fn invocation(command: &SlashCommand) -> String {
+    let prefix = command.trigger;
+    format!("{prefix}{}", command.name.trim_start_matches(prefix))
+}
+
 #[derive(Clone)]
 pub(in crate::shell) struct SlashMenu {
     range: std::ops::Range<usize>,
@@ -24,26 +29,34 @@ impl Workbench {
         let end = d.cursor();
         let Some(head) = text.get(..end) else { return };
         let start = head.trim_end_matches(|c: char| !c.is_whitespace()).len();
-        let Some(query) = head[start..].strip_prefix('/') else {
+        let Some(prefix) = head[start..].chars().next() else {
             return;
         };
-        if query.contains(['/', '\\', ':']) || d.tokens().iter().any(|t| t.range().contains(&start))
+        let commands = self.live.snapshot.commands.as_deref();
+        let advertised = commands.map_or(prefix == '/', |items| {
+            items.iter().any(|cmd| cmd.trigger == prefix)
+        });
+        let query = &head[start + prefix.len_utf8()..];
+        if !advertised
+            || (prefix == '/' && query.contains(['/', '\\', ':']))
+            || d.tokens().iter().any(|t| t.range().contains(&start))
         {
             return;
         }
-        let mut rows = self
-            .live
-            .snapshot
-            .commands
+        let mut rows = commands
+            .unwrap_or_default()
             .iter()
-            .flatten()
-            .filter(|c| dialogs::fuzzy(&c.name, query) || dialogs::fuzzy(&c.description, query))
+            .filter(|c| {
+                c.trigger == prefix
+                    && (dialogs::fuzzy(c.name.trim_start_matches(prefix), query)
+                        || dialogs::fuzzy(&c.description, query))
+            })
             .cloned()
             .collect::<Vec<_>>();
         let q = query.to_lowercase();
         rows.sort_by_key(|c| {
             !c.name
-                .trim_start_matches('/')
+                .trim_start_matches(prefix)
                 .to_lowercase()
                 .starts_with(&q)
         });
@@ -52,11 +65,14 @@ impl Workbench {
             .and_then(|l| l.rows.get(l.selected))
             .and_then(|c| {
                 rows.iter()
-                    .position(|r| (r.kind, &r.name) == (c.kind, &c.name))
+                    .position(|r| (r.trigger, r.kind, &r.name) == (c.trigger, c.kind, &c.name))
             })
             .unwrap_or_default();
         let scroll = ScrollHandle::new();
         scroll.scroll_to_item(selected);
+        // A harness may advertise '@' itself. Never stack two pickers over
+        // the same token or let a second menu capture its keystrokes.
+        self.assistant.completion = None;
         self.assistant.slash = Some(SlashMenu {
             range: start..end,
             rows,
@@ -89,7 +105,7 @@ impl Workbench {
             return;
         };
         let Some(cmd) = list.rows.get(i) else { return };
-        let value = format!("/{} ", cmd.name.trim_start_matches('/'));
+        let value = format!("{} ", invocation(cmd));
         let span = list.range.clone();
         self.assistant.draft.update(cx, |d, cx| {
             if !d.is_composing() && d.cursor() == span.end {
@@ -175,7 +191,7 @@ impl Workbench {
                                             .font_family("monospace")
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("/{}", c.name.trim_start_matches('/'))),
+                                            .child(invocation(c)),
                                     )
                                     .child(
                                         div()

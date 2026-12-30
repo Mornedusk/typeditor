@@ -109,11 +109,12 @@ impl State {
         self.ready = None;
         self.parsed = None;
     }
-    pub fn edit(&mut self, range: Range<usize>, inserted: usize, cx: &mut App) {
+    pub fn edit(&mut self, edit: &buffer::EditShift, cx: &mut App) {
         self.refresh();
-        self.hints.clear();
-        self.images.clear();
-        self.atoms.edit(range, inserted, cx);
+        let range = &edit.removed;
+        self.hints.retain_mut(|hint| edit.anchor(&mut hint.at));
+        self.images.retain_mut(|(source, _)| edit.range(source));
+        self.atoms.edit(range.clone(), edit.inserted, cx);
     }
     pub fn reset(&mut self, cx: &mut Context<EditorView>) {
         self.refresh();
@@ -179,11 +180,94 @@ fn exposed(range: Range<usize>, folds: &[Range<usize>]) -> Vec<Range<usize>> {
 
 #[derive(Default)]
 struct Candidates {
+    uncertain_from: Option<usize>,
     math: Vec<(Range<usize>, bool)>,
     refs: Vec<Range<usize>>,
     images: Vec<(Range<usize>, String)>,
 }
+
+// Typst marks an unmatched opening dollar as an error. It can also
+// consume a later opener as a closer and report the error on the last
+// dollar of that line instead. Only inspect actual equation siblings:
+// escapes, raw text, strings and comments cannot introduce delimiters.
+fn unclosed_math(node: &LinkedNode<'_>, text: &str, verified: &[usize]) -> Option<usize> {
+    use typst_syntax::SyntaxKind as K;
+    if !node.diagnosis().errors {
+        return None;
+    }
+    if node.kind() == K::Equation
+        && node
+            .get()
+            .children()
+            .next()
+            .is_some_and(|n| n.kind() == K::Error)
+    {
+        return Some(node.range().start);
+    }
+    let (broken, error) = node
+        .children()
+        .find_map(|child| unclosed_math(&child, text, verified).map(|at| (child, at)))?;
+    let mut boundary = error;
+    if broken.kind() != K::Equation {
+        return Some(boundary);
+    }
+    let mut next = boundary;
+    for eq in node
+        .children()
+        .rev()
+        .filter(|child| child.kind() == K::Equation && child.range().end <= error)
+    {
+        let r = eq.range();
+        if verified.binary_search(&r.start).is_ok() {
+            // An intact opener still paired as an opener is a hard boundary.
+            break;
+        }
+        let Some(body) = text[r.clone()]
+            .strip_prefix('$')
+            .and_then(|s| s.strip_suffix('$'))
+        else {
+            break;
+        };
+        let close = r.end - 1;
+        // Shifted, intact atom delimiters disambiguate even a single line.
+        if verified.binary_search(&close).is_ok() {
+            boundary = r.start;
+        }
+        // On a cold document recover a dangling end-of-line opener when
+        // the following line has its own balanced inline pairs. A display
+        // with its closing delimiter on a line of its own stays intact.
+        let between = &text[r.end..next];
+        if between.contains(['\n', '\r']) {
+            break;
+        }
+        if body
+            .trim_start_matches([' ', '\t'])
+            .starts_with(['\n', '\r'])
+            && (body.trim().is_empty()
+                || body
+                    .rsplit(['\r', '\n'])
+                    .next()
+                    .is_some_and(|s| !s.trim().is_empty()))
+            && !between.is_empty()
+            && between.trim() == between
+        {
+            return Some(r.start);
+        }
+        next = r.start;
+    }
+    Some(boundary)
+}
+
 impl Candidates {
+    fn new(source: &Source, verified: &[usize]) -> Self {
+        let uncertain_from =
+            unclosed_math(&LinkedNode::new(source.root()), source.text(), verified);
+        Self {
+            uncertain_from,
+            ..Self::default()
+        }
+    }
+
     fn walk(
         &mut self,
         node: &LinkedNode<'_>,
@@ -201,6 +285,7 @@ impl Candidates {
         }
         if let Some(eq) = node.get().cast::<ast::Equation>() {
             if !node.diagnosis().errors
+                && self.uncertain_from.is_none_or(|at| range.start < at)
                 && range.len() <= 8192
                 && match config.math_mode {
                     MathConcealMode::Off => false,
@@ -367,6 +452,12 @@ impl EditorView {
         let changed = self.clusters.pending.clone();
         let hint_config = self.hint_config;
         let config = self.analysis.config;
+        let mut verified = Vec::new();
+        if need_visual {
+            verified.extend(self.analysis.atoms.iter().filter_map(|atom| {
+                matches!(atom.visual, AtomVisual::Math(_)).then_some(atom.source.start)
+            }));
+        }
         let work = cx.background_spawn(async move {
             let (a, f) = parser.analyze(id, text.clone(), q, dirty);
             let clusters = changed.and_then(|range| {
@@ -393,12 +484,13 @@ impl EditorView {
                 request.render(&text, &parser)
             });
             let visual = need_visual.then(|| {
-                let mut jobs = Candidates::default();
-                if let Some(source) = parser.source() {
-                    for r in &a.request.visible {
-                        let (root, base) = parser.window(r.clone());
-                        jobs.walk(&LinkedNode::new(&root), base, r, source.text(), config);
-                    }
+                let Some(source) = parser.source() else {
+                    return Candidates::default();
+                };
+                let mut jobs = Candidates::new(&source, &verified);
+                for r in &a.request.visible {
+                    let (root, base) = parser.window(r.clone());
+                    jobs.walk(&LinkedNode::new(&root), base, r, source.text(), config);
                 }
                 jobs
             });
@@ -413,7 +505,7 @@ impl EditorView {
                 }
                 this.parser = Some(parser);
                 if let Some(lines) = &result.reparsed {
-                    this.chrome.map.invalidate(lines, cx);
+                    this.chrome.map.invalidate(lines);
                 }
                 if this.rev == result.request.rev {
                     if let Some(clusters) = clusters {
@@ -580,7 +672,7 @@ mod tests {
     use super::*;
     fn extract(s: &str, r: Range<usize>, config: ConcealmentConfig) -> Candidates {
         let source = Source::detached(s);
-        let mut c = Candidates::default();
+        let mut c = Candidates::new(&source, &[]);
         c.walk(
             &LinkedNode::new(source.root()),
             0,
@@ -590,6 +682,130 @@ mod tests {
         );
         c
     }
+    #[test]
+    fn inserted_dollar_cannot_replace_verified_equations_with_inverted_pairs() {
+        let text = "前面 \n分析 $W_2$ 和 $W_3$ 模式";
+        let at = "前面 ".len();
+        let (app, mut visual, editor) = crate::view::tests::mounted(text);
+        let formulas = |v: &EditorView| {
+            let source = v.snapshot().to_string();
+            v.analysis
+                .atoms
+                .iter()
+                .filter_map(|atom| {
+                    let AtomVisual::Math(list) = &atom.visual else {
+                        return None;
+                    };
+                    Some((source[atom.source.clone()].to_string(), Arc::as_ptr(list)))
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = app.read(|cx| formulas(editor.read(cx)));
+        assert_eq!(
+            before.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
+            ["$W_2$", "$W_3$"]
+        );
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                assert!(v.insert_text(Some(at..at), "$", w, cx));
+            })
+        });
+        visual.run_until_parked();
+        app.read(|cx| {
+            let v = editor.read(cx);
+            assert_eq!(
+                Candidates::new(&v.parser.as_ref().unwrap().source().unwrap(), &[]).uncertain_from,
+                Some(at)
+            );
+            assert_eq!(formulas(v), before);
+        });
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                assert!(v.insert_text(Some(at + 1..at + 1), "x$", w, cx));
+            })
+        });
+        visual.run_until_parked();
+        app.read(|cx| {
+            let v = editor.read(cx);
+            assert_eq!(
+                Candidates::new(&v.parser.as_ref().unwrap().source().unwrap(), &[]).uncertain_from,
+                None
+            );
+            assert_eq!(
+                formulas(v)
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>(),
+                ["$x$", "$W_2$", "$W_3$"]
+            );
+        });
+    }
+    #[test]
+    fn unclosed_dollar_later_allows_replacing_earlier_formula() {
+        let text = "$x$\nlater ";
+        let (app, mut visual, editor) = crate::view::tests::mounted(text);
+        for (range, value, expected) in [(text.len()..text.len(), "$", "$x$"), (0..3, "$z$", "$z$")]
+        {
+            visual.update(|w, cx| {
+                editor.update(cx, |v, cx| {
+                    assert!(v.insert_text(Some(range), value, w, cx));
+                    let end = v.committed.len();
+                    v.select_range(end..end, w, cx);
+                })
+            });
+            visual.run_until_parked();
+            app.read(|cx| {
+                let view = editor.read(cx);
+                let [atom] = view.analysis.atoms.0.as_slice() else {
+                    panic!("expected one rendered formula")
+                };
+                assert!(matches!(atom.visual, AtomVisual::Math(_)));
+                assert_eq!(&view.snapshot().to_string()[atom.source.clone()], expected);
+            });
+        }
+    }
+
+    #[test]
+    fn unclosed_dollar_later_allows_inserting_balanced_formula_before_break() {
+        let text = "前面 $\n分析 $W_2$ 和 $W_3$ 模式";
+        let (app, mut visual, editor) = crate::view::tests::mounted(text);
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                assert!(v.insert_text(Some(0..0), "$y$ ", w, cx));
+                let end = v.committed.len();
+                v.select_range(end..end, w, cx);
+            })
+        });
+        visual.run_until_parked();
+        app.read(|cx| {
+            let view = editor.read(cx);
+            let source = view.snapshot().to_string();
+            let rendered = view
+                .analysis
+                .atoms
+                .iter()
+                .map(|a| &source[a.source.clone()])
+                .collect::<Vec<_>>();
+            assert_eq!(rendered, ["$y$"]);
+        });
+    }
+
+    #[test]
+    fn delimiter_recovery_ignores_non_math_dollars_and_preserves_balanced_displays() {
+        let s = "\\$ `$` // $\n```\n$\n```\n/* $ */\n$x$\n$\n x + y\n$\nend $";
+        let c = extract(s, 0..s.len(), Default::default());
+        assert_eq!(c.uncertain_from, s.rfind('$'));
+        assert_eq!(c.math.len(), 2);
+        let s = "$\n a + b $ then $";
+        let c = extract(s, 0..s.len(), Default::default());
+        assert_eq!(c.uncertain_from, s.rfind('$'));
+        assert_eq!(c.math.len(), 1);
+        let s = "$y$\n$\n$W_2$ 和 $W_3$";
+        let c = extract(s, 0..s.len(), Default::default());
+        assert_eq!(c.uncertain_from, Some(4));
+        assert_eq!(c.math.len(), 1);
+    }
+
     #[test]
     fn viewport_inspects_real_ast_including_outer_delimiters() {
         let s = "中文 $E -> H -> W_1$\n$\n a/b\n$\n@bib #ref(<fig>) #footnote[注] #image(\"a b.png\", width: 5cm)\n`$code$` // $comment$\n";

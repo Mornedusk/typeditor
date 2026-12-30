@@ -1,6 +1,17 @@
 //! Status items on the bottom edge of the frame.
 use super::*;
 
+const GROUP_GAP: f32 = 10.;
+
+fn status_group(id: &'static str) -> Div {
+    row()
+        .debug_selector(move || id.into())
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .gap(px(GROUP_GAP))
+}
+
 impl Workbench {
     pub(super) fn zoom(&self, cx: &App) -> Option<usize> {
         #[cfg(feature = "desktop")]
@@ -49,15 +60,15 @@ impl Workbench {
 
     fn build_status(&self, p: &Project, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let (caption, color) = self.compile_badge(p);
-        let hint = self.t(K::TooltipPerformance);
         let mut group = row().gap_1().min_w_0().overflow_hidden();
         if width > 700.
             && let Some((errors, warnings)) = self.session.drawer.counts(p.wanted)
         {
             group = group.child(
                 self.status_button(K::DrawerProblems, String::new(), cx)
+                    .debug_selector(|| "status-problems".into())
                     .aria_label(self.t(K::DrawerProblems))
+                    .aria_toggled(self.drawer_tab_active(K::DrawerProblems).into())
                     .gap_1()
                     .child(chrome::icon("error", 16., ui.diagnostic_error))
                     .child(errors.to_string())
@@ -65,26 +76,6 @@ impl Workbench {
                     .child(warnings.to_string()),
             );
         }
-        let glyph = if self.activity.memory.compile_paused {
-            "memory"
-        } else if color == ui.diagnostic_success {
-            "success"
-        } else {
-            "compiler"
-        };
-        group = group.child(
-            self.status_button(K::Performance, String::new(), cx)
-                .aria_label(hint.clone())
-                .gap_1()
-                .min_w_0()
-                .flex_shrink(1.)
-                .max_w(px((width * 0.25).max(120.)))
-                .child(chrome::icon(glyph, 16., color).flex_shrink_0())
-                .child(div().min_w_0().truncate().child(caption))
-                .bg(rgb(ui.bg_elevated))
-                .text_color(rgb(color))
-                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
-        );
         if width > 1050. {
             group = group.child(
                 self.status_button(K::SwitchMainEntry, String::new(), cx)
@@ -113,53 +104,104 @@ impl Workbench {
         group
     }
 
-    fn document_status(&self, width: f32, cx: &mut Cx) -> Div {
-        let mut group = row().gap_1().min_w_0().overflow_hidden();
-        if let Some((l, c)) = self.cursor(cx) {
-            let position = self
-                .t(K::CursorPosition)
-                .replace("{line}", &(l + 1).to_string())
-                .replace("{col}", &(c + 1).to_string());
-            group = group.child(self.status_button(K::GoToLine, position, cx))
+    fn editor_status(&self, width: f32, cx: &mut Cx) -> Option<Div> {
+        if width < 500. {
+            return None;
         }
-        if width > 1180.
-            && let Some(tab) = self.active()
-        {
+        let tab = self.active()?;
+        let (l, c) = self.cursor(cx)?;
+        let position = self
+            .t(K::CursorPosition)
+            .replace("{line}", &(l + 1).to_string())
+            .replace("{col}", &(c + 1).to_string());
+        let mut group =
+            status_group("status-editor").child(self.status_button(K::GoToLine, position, cx));
+        if width > 1180. {
             let mode = match tab.view.read(cx).selection().mode {
                 SyntaxMode::Markup => K::Markup,
                 SyntaxMode::Math => K::Math,
                 SyntaxMode::Code => K::Code,
             };
-            let format = if self.settings.format {
-                K::Enabled
-            } else {
-                K::Disabled
-            };
-            group = group
-                .child(format!("UTF-8 · {}", self.t(mode)))
+            group = group.child(format!("UTF-8 · {}", self.t(mode)));
+        }
+        Some(group)
+    }
+
+    fn formatter_status(&self, width: f32, cx: &mut Cx) -> Option<Div> {
+        if width <= 1180. || self.active().is_none() {
+            return None;
+        }
+        let format = if self.settings.format {
+            K::Enabled
+        } else {
+            K::Disabled
+        };
+        Some(
+            status_group("status-formatter")
                 .child(self.status_button(
                     K::FormatOnSave,
                     format!("typstyle {}", self.t(format)),
                     cx,
                 ))
-                .child(format!("Typst {}", typst::utils::version().raw()))
+                .child(format!("Typst {}", typst::utils::version().raw())),
+        )
+    }
+
+    fn preview_status(&self, width: f32, cx: &mut Cx) -> Option<Div> {
+        if width < 400. {
+            return None;
         }
-        if let Some(total) = self.total() {
+        let total = self.total();
+        let zoom = self.zoom(cx).filter(|_| width > 820.);
+        if total.is_none() && zoom.is_none() {
+            return None;
+        }
+        let mut group = status_group("status-preview");
+        if let Some(total) = total {
             let pages = self.page(cx).map_or_else(
                 || self.t(K::TotalPages).replace("{total}", &total.to_string()),
                 |n| self.tr.fmt_pages(n, total),
             );
             group = group.child(self.status_button(K::JumpToPage, pages, cx))
         }
-        if width > 820.
-            && let Some(n) = self.zoom(cx)
-        {
+        if let Some(n) = zoom {
             group = group.child(self.status_button(K::Zoom, format!("{n}%"), cx))
         }
-        group
+        Some(group)
     }
 
-    fn performance_trigger(&self, cx: &mut Cx) -> Stateful<Div> {
+    fn document_status(&self, project: &Project, width: f32, cx: &mut Cx) -> Div {
+        let groups = [
+            self.editor_status(width, cx),
+            self.formatter_status(width, cx),
+            self.preview_status(width, cx),
+        ];
+        let mut right = row().min_w_0().gap(px(GROUP_GAP));
+        // Telemetry is always last. Each visible group owns one separator
+        // before its next neighbour, including when intermediate groups hide.
+        for (index, group) in groups.into_iter().flatten().enumerate() {
+            right = right.child(group).child(
+                div()
+                    .debug_selector(move || format!("status-divider-{index}"))
+                    .flex_shrink_0()
+                    .w(px(1.))
+                    .h(px(11.))
+                    .bg(rgb(self.ui().border_subtle)),
+            );
+        }
+        right.child(self.performance_trigger(project, cx))
+    }
+
+    fn performance_trigger(&self, project: &Project, cx: &mut Cx) -> Stateful<Div> {
+        let ui = self.ui();
+        let (caption, color) = self.compile_badge(project);
+        let glyph = if self.activity.memory.compile_paused {
+            "memory"
+        } else if color == ui.diagnostic_success {
+            "success"
+        } else {
+            "compiler"
+        };
         #[cfg(feature = "desktop")]
         let cache = self
             .session
@@ -170,25 +212,30 @@ impl Workbench {
         let cache = self.activity.perf.cache_used_bytes;
         let value = cache.map_or_else(|| self.t(K::Unmeasured), format_mib);
         let hint = format!(
-            "{} · {} {value}",
+            "{} · {caption} · {} {value}",
             self.t(K::TooltipPerformance),
             self.t(K::PreviewCache)
         );
-        self.icon_action(
-            "cache",
-            "memory",
-            value,
-            self.overlay.hud,
-            cx,
-            |s, w, cx| s.command(K::Performance, w, cx),
-        )
-        .debug_selector(|| "perf-trigger".into())
-        .h(px(24.))
-        .px_1()
-        .max_w(px(126.))
-        .aria_label(hint.clone())
-        .aria_toggled(self.overlay.hud.into())
-        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+        self.button(K::Performance, "", self.overlay.hud, cx)
+            .debug_selector(|| "perf-trigger".into())
+            .h(px(24.))
+            .px_1()
+            .gap_1()
+            .rounded(px(ROW_RADIUS))
+            .aria_label(hint.clone())
+            .aria_toggled(self.overlay.hud.into())
+            .child(chrome::icon(glyph, 16., color))
+            .child(
+                div()
+                    .debug_selector(|| "perf-compile".into())
+                    .max_w(px(142.))
+                    .truncate()
+                    .text_color(rgb(color))
+                    .child(caption),
+            )
+            .child(chrome::icon("memory", 16., ui.text_primary).ml_1())
+            .child(div().debug_selector(|| "perf-memory".into()).child(value))
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
     }
 
     pub(super) fn status(&self, width: f32, cx: &mut Cx) -> Div {
@@ -208,7 +255,6 @@ impl Workbench {
         };
         bar.child(self.build_status(project, width, cx))
             .child(spacer().min_w(px(8.)))
-            .child(self.document_status(width, cx))
-            .child(self.performance_trigger(cx))
+            .child(self.document_status(project, width, cx))
     }
 }

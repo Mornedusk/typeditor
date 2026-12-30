@@ -113,10 +113,7 @@ impl Compiler {
                 Err(_) if !bare && prelude.wildcard => continue,
                 Err(_) => return None,
             };
-            let [page] = doc.pages() else {
-                return None;
-            };
-            let list = vector::convert(&page.frame, &world, synthetic, display, scale)?;
+            let list = vector::convert(&doc, &world, synthetic, display, scale, fg)?;
             let reads = world.dependencies()?;
             let latest = self.verification.freeze(provider, build, source)?;
             if identity != latest.identity(source.id()) || !reads.valid(&latest) {

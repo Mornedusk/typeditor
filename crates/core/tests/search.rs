@@ -119,6 +119,77 @@ fn ignores_filters_binary_and_open_buffers() -> TestResult {
 }
 
 #[test]
+fn ancestor_filters_apply_to_disk_and_new_or_edited_buffers() -> TestResult {
+    let dir = tempdir()?;
+    let root = dir.path();
+    for sub in ["bin1", "src/bin2/sub", "src/ignored", "src/generated"] {
+        fs::create_dir_all(root.join(sub))?;
+    }
+    fs::write(root.join(".gitignore"), "src/ignored/\n")?;
+    fs::write(root.join("src/.ignore"), "generated/\n")?;
+    for path in [
+        "bin1/x.typ",
+        "src/bin2/sub/disk.typ",
+        "src/open.typ",
+        "disk.typ",
+    ] {
+        fs::write(root.join(path), "foo disk")?;
+    }
+    let overlays = HashMap::from([
+        (root.join("bin1/x.typ"), "foo edited".into()),
+        (root.join("bin1/new.typ"), "foo new".into()),
+        (root.join("src/bin2/sub/new.typ"), "foo nested".into()),
+        (root.join("src/bin3/only/new.typ"), "foo virtual".into()),
+        (root.join("src/ignored/x.typ"), "foo ignored".into()),
+        (root.join("src/generated/x.typ"), "foo generated".into()),
+        (root.join("src/open.txt"), "foo text".into()),
+        (root.join("src/open.typ"), "foo edited foo".into()),
+        (root.join("src/new.typ"), "foo new".into()),
+    ]);
+    for use_ignore_files in [false, true] {
+        let mut q = SearchQuery {
+            files_to_include: "*.typ".into(),
+            files_to_exclude: "bin*".into(),
+            use_ignore_files,
+            ..query()
+        };
+        let disk = search(root, &q, None, false);
+        assert_eq!(
+            disk.iter().map(|f| f.rel_path.as_str()).collect::<Vec<_>>(),
+            ["disk.typ", "src/open.typ"]
+        );
+        for only_open_files in [true, false] {
+            q.only_open_files = only_open_files;
+            let files = search(root, &q, Some(overlays.clone()), false);
+            let mut expected = Vec::new();
+            if !only_open_files {
+                expected.push("disk.typ");
+            }
+            if !use_ignore_files {
+                expected.extend(["src/generated/x.typ", "src/ignored/x.typ"]);
+            }
+            expected.extend(["src/new.typ", "src/open.typ"]);
+            assert_eq!(
+                files
+                    .iter()
+                    .map(|f| f.rel_path.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            for file in files {
+                let source = overlays.get(&file.path).map_or("foo disk", String::as_str);
+                assert_eq!(file.matches, typeditor_core::search_in_text(source, &q)?);
+                assert_eq!(
+                    &file.content_digest,
+                    blake3::hash(source.as_bytes()).as_bytes()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn late_nul_cannot_consume_the_last_slot() -> TestResult {
     let dir = tempdir()?;
     let root = dir.path();
@@ -191,6 +262,85 @@ fn replace_reviewed_ranges_and_keep_unsaved_edits_off_disk() -> TestResult {
         assert_eq!(fs::read_to_string(root.join(name))?, "Foo FOO foo");
     }
     assert_eq!(fs::read_dir(root)?.count(), 4);
+    Ok(())
+}
+
+#[test]
+fn stale_identical_previews_cannot_overwrite_disk_or_open_buffers() -> TestResult {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let path = root.join("entry.typ");
+    for (prefix, pattern) in [("a".repeat(600), ".+"), ("Header\n".into(), r"Header\n.+")] {
+        let mut q = query();
+        q.pattern = pattern.into();
+        q.use_regex = true;
+        let original = format!("{prefix}old");
+        let changed = format!("{prefix}NEW");
+        for open in [false, true] {
+            fs::write(&path, if open { "disk" } else { &original })?;
+            let overlays =
+                |content: &str| open.then(|| HashMap::from([(path.clone(), content.to_owned())]));
+            let files = search(root, &q, overlays(&original), false);
+            assert_eq!(files.len(), 1);
+            assert_eq!(
+                files[0].matches,
+                typeditor_core::search_in_text(&changed, &q)?
+            );
+            assert_eq!(
+                &files[0].content_digest,
+                blake3::hash(original.as_bytes()).as_bytes()
+            );
+            if !open {
+                fs::write(&path, &changed)?;
+            }
+            let current = overlays(&changed);
+            let result = replace_in_files(
+                root,
+                &files,
+                &q,
+                &ReplaceSpec::default(),
+                current.as_ref(),
+                &SearchDismissals::default(),
+            );
+            assert!(matches!(result, Err(SearchError::Stale(p)) if p == path));
+            if let Some(current) = current {
+                assert_eq!(current[&path], changed);
+                assert_eq!(fs::read_to_string(&path)?, "disk");
+            } else {
+                assert_eq!(fs::read_to_string(&path)?, changed);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_scan_hashes_even_the_unmatched_tail() -> TestResult {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let path = root.join("entry.typ");
+    let mut q = query();
+    q.max_results = 1;
+    let original = format!("foo foo\n{}", "x".repeat(200_000));
+    fs::write(&path, &original)?;
+    let files = search(root, &q, None, true);
+    assert_eq!(files[0].matches.len(), 1);
+    assert_eq!(
+        &files[0].content_digest,
+        blake3::hash(original.as_bytes()).as_bytes()
+    );
+    let changed = format!("{original}NEW");
+    fs::write(&path, &changed)?;
+    let result = replace_in_files(
+        root,
+        &files,
+        &q,
+        &ReplaceSpec::default(),
+        None,
+        &SearchDismissals::default(),
+    );
+    assert!(matches!(result, Err(SearchError::Stale(p)) if p == path));
+    assert_eq!(fs::read_to_string(&path)?, changed);
     Ok(())
 }
 

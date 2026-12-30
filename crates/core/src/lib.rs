@@ -5,7 +5,8 @@ pub mod search;
 
 pub use contracts::search::*;
 pub use search::{
-    replace_in_files, replace_in_text, search_in_text, search_workspace, sort_results,
+    apply_preserve_case, parse_replacement_template, replace_in_files, replace_in_text,
+    search_in_text, search_workspace, sort_results,
 };
 
 #[cfg(feature = "vfs")]

@@ -7,7 +7,9 @@ mod replace;
 mod tests;
 
 pub use crate::contracts::search::*;
-pub use replace::{replace_in_files, replace_in_text};
+pub use replace::{
+    apply_preserve_case, parse_replacement_template, replace_in_files, replace_in_text,
+};
 
 use crate::paths::key;
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -152,11 +154,7 @@ impl Run {
                 let Ok(rel) = path.strip_prefix(&root) else {
                     continue;
                 };
-                if filters.accepts(rel)
-                    && !rules
-                        .as_mut()
-                        .is_some_and(|r| r.matched(rel, false).is_ignore())
-                {
+                if filters.accepts(rel, rules.as_mut()) {
                     self.scan(&pattern, &mut searcher, path, rel, text.as_bytes());
                 }
             }
@@ -195,7 +193,7 @@ impl Run {
                 }
                 if entry.file_type().is_some_and(|kind| kind.is_file())
                     && !entry.path_is_symlink()
-                    && filters.accepts(rel)
+                    && filters.accepts(rel, None)
                     && (buffers.is_empty() || !buffers.contains_key(&key(path)))
                 {
                     match File::open(path) {
@@ -218,7 +216,11 @@ impl Run {
         input: impl Read,
     ) {
         let mut matches = Vec::new();
-        let mut reader = Chunks { input, run: self };
+        let mut reader = Chunks {
+            input,
+            run: self,
+            hasher: blake3::Hasher::new(),
+        };
         let mut overflow = false;
         let result = pattern.scan(searcher, &mut reader, |hit| {
             if self.stopped() {
@@ -236,7 +238,7 @@ impl Run {
             return;
         }
         // The sink may stop at the limit before the reader reaches a NUL.
-        // Validate the remainder without matching or allocating previews.
+        // Validate and hash the remainder without allocating more previews.
         let result = result.and_then(|()| {
             if overflow {
                 io::copy(&mut reader, &mut io::sink())?;
@@ -264,6 +266,7 @@ impl Run {
             self.emit(SearchEvent::File(FileSearchResult {
                 path: path.to_owned(),
                 rel_path: rel.to_string_lossy().replace('\\', "/"),
+                content_digest: reader.hasher.finalize().into(),
                 matches,
             }));
         }
@@ -275,6 +278,7 @@ impl Run {
 struct Chunks<'a, R> {
     input: R,
     run: &'a Run,
+    hasher: blake3::Hasher,
 }
 
 impl<R: Read> Read for Chunks<'_, R> {
@@ -287,6 +291,7 @@ impl<R: Read> Read for Chunks<'_, R> {
         if memchr::memchr(0, &buf[..n]).is_some() {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        self.hasher.update(&buf[..n]);
         Ok(n)
     }
 }

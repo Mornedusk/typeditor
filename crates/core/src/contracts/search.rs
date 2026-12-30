@@ -59,6 +59,8 @@ pub struct FileSearchResult {
     pub path: PathBuf,
     /// Slash-separated path relative to the workspace root.
     pub rel_path: String,
+    /// BLAKE3 of the complete disk or open-buffer bytes read by this scan.
+    pub content_digest: [u8; 32],
     pub matches: Vec<SearchMatch>,
 }
 

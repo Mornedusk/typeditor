@@ -87,6 +87,45 @@ fn capture_replacements_and_literal_dollars() -> Result<(), SearchError> {
 }
 
 #[test]
+fn shared_template_expands_identically_in_both_matchers() -> Result<(), SearchError> {
+    let mut q = query(r"(?P<name>A)(B)");
+    q.use_regex = true;
+    let re = regex::Regex::new(&q.pattern).expect("valid pattern");
+    let caps = re.captures("AB").expect("matching text");
+    for (source, expected) in [
+        (r"$0 $1 $2 ${1} ${name} $name", "AB A B A A A"),
+        (r"$1suffix${2}tail", "AsuffixBtail"),
+        (r"$$ $$1 $$$1", "$ $1 $A"),
+        (r"\n\t\\n\\\q", "\n\t\\n\\\\q"),
+        (r"${missing}$9", ""),
+    ] {
+        let mut expanded = String::new();
+        caps.expand(&parse_replacement_template(source), &mut expanded);
+        assert_eq!(expanded, expected);
+        assert_eq!(replace_in_text("AB", &q, &spec(source))?, (expanded, 1));
+    }
+    Ok(())
+}
+
+#[test]
+fn preserve_case_applies_after_capture_expansion() -> Result<(), SearchError> {
+    assert_eq!(apply_preserve_case("AB", "mix"), "MIX");
+    assert_eq!(apply_preserve_case("Ab", "#mIX"), "#Mix");
+    assert_eq!(apply_preserve_case("ab", "MIX"), "mix");
+    assert_eq!(apply_preserve_case("aB", "mIX"), "mIX");
+    assert_eq!(apply_preserve_case("中文", "mIX"), "mIX");
+    let mut q = query(r"(A)B");
+    q.use_regex = true;
+    let mut replacement = spec("$1suffix");
+    replacement.preserve_case = true;
+    assert_eq!(
+        replace_in_text("AB", &q, &replacement)?,
+        ("ASUFFIX".into(), 1)
+    );
+    Ok(())
+}
+
+#[test]
 fn case_preservation_and_zero_width_replacements() -> Result<(), SearchError> {
     let mut s = spec("bAR");
     s.preserve_case = true;
@@ -133,6 +172,7 @@ fn checks_cancel_between_reads_without_matching_lines() -> io::Result<()> {
     let mut chunks = Chunks {
         input: io::repeat(b'x'),
         run: &run,
+        hasher: blake3::Hasher::new(),
     };
     let mut buffer = vec![0; 128 * 1024];
     assert_eq!(chunks.read(&mut buffer)?, 64 * 1024);

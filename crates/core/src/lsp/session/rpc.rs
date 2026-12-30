@@ -60,7 +60,7 @@ impl Session {
                 "general":{"positionEncodings":["utf-16","utf-8"]},
                 "workspace":{"configuration":true,"workspaceEdit":{"documentChanges":true}},
                 "textDocument":{
-                    "completion":{"completionItem":{"snippetSupport":true,"documentationFormat":["markdown","plaintext"]}},
+                    "completion":{"completionItem":{"snippetSupport":true,"insertReplaceSupport":true,"documentationFormat":["markdown","plaintext"]}},
                     "hover":{"contentFormat":["markdown","plaintext"]},
                     "rename":{"prepareSupport":true},
                     "signatureHelp":{"signatureInformation":{"documentationFormat":["markdown","plaintext"],"parameterInformation":{"labelOffsetSupport":true}}},

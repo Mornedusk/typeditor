@@ -22,6 +22,73 @@ use typeditor_export::{
     engine::ExportEngine,
 };
 
+#[test]
+fn every_text_key_has_a_production_reference() -> std::io::Result<()> {
+    use std::{collections::HashSet, fs, path::Path};
+
+    let mut used = HashSet::new();
+    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                if entry.file_name() != "tests" {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            // The catalog uses bare names and English uses Self::. Count
+            // TextKey:: references in the production formatting helpers too.
+            if path.extension().is_none_or(|ext| ext != "rs") || entry.file_name() == "tests.rs" {
+                continue;
+            }
+            let src = fs::read_to_string(path)?;
+            let mut test_indent = None;
+            for line in src.lines() {
+                let code = line.trim_start();
+                let indent = line.len() - code.len();
+                if test_indent.is_some() {
+                    if test_indent == Some(indent)
+                        && (code == "}" || code.starts_with("mod ") && code.ends_with(';'))
+                    {
+                        test_indent = None;
+                    }
+                    continue;
+                }
+                if [
+                    "#[cfg(test",
+                    "#[cfg(all(test",
+                    "#[test]",
+                    "#[::core::prelude::v1::test]",
+                ]
+                .iter()
+                .any(|attr| code.starts_with(attr))
+                {
+                    test_indent = Some(indent);
+                    continue;
+                }
+                if code.starts_with("//") {
+                    continue;
+                }
+                for token in
+                    code.split(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '_')
+                {
+                    if let Some(("TextKey" | "K" | "Key", name)) = token.rsplit_once("::") {
+                        used.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let unused: Vec<_> = K::ALL
+        .iter()
+        .filter(|key| !used.contains(&format!("{key:?}")))
+        .collect();
+    assert!(unused.is_empty(), "{unused:?}");
+    Ok(())
+}
+
 // These workflows share the process-wide compiler, export slot, and memory
 // pressure monitor. Running a 3,000-page build alongside a small edit can
 // legitimately suspend the background edit until pressure recovers.

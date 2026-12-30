@@ -50,6 +50,11 @@ impl Peer {
     fn init(&self, version: &str) {
         let msg = self.next();
         assert_eq!(msg["method"], "initialize");
+        assert_eq!(
+            msg["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]
+                ["insertReplaceSupport"],
+            true
+        );
         let opts = &msg["params"]["initializationOptions"];
         assert_eq!(opts["exportPdf"], "never");
         assert_eq!(opts["formatterMode"], "disable");

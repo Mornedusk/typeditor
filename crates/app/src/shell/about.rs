@@ -40,7 +40,7 @@ const SYNTECT: Library = library("Syntect", "5.3.0", "MIT", L::CreditSyntect);
 
 const TINYMIST: Library = library(
     "Tinymist",
-    settings::BUNDLED_TINYMIST,
+    BUNDLED_TINYMIST_VERSION,
     "Apache-2.0",
     L::CreditTinymist,
 );
@@ -325,7 +325,7 @@ mod tests {
         assert_eq!(CREDITS.len(), 14);
         for lib in CREDITS.iter().filter(|lib| !lib.version.is_empty()) {
             if lib.name == "Tinymist" {
-                assert_eq!(lib.version, super::settings::BUNDLED_TINYMIST);
+                assert_eq!(lib.version, super::BUNDLED_TINYMIST_VERSION);
                 let ps = include_str!("../../../../scripts/build-tinymist.ps1");
                 let sh = include_str!("../../../../scripts/build-tinymist.sh");
                 assert!(

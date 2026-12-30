@@ -119,7 +119,7 @@ impl Workbench {
     }
     pub(super) fn tinymist_field(&self, w: &Window, cx: &mut Cx) -> Div {
         let c = &self.settings;
-        let version = BUNDLED_TINYMIST;
+        let version = BUNDLED_TINYMIST_VERSION;
         let bundled = format!("{} {version}", c.label(L::Bundled));
         let live = self.session.project.as_ref().map(|_| self.lsp_status());
         let status = live.as_ref().or_else(|| {
@@ -263,7 +263,7 @@ fn restart_requires_enabled_and_settled_service() {
         restart_disabled(
             true,
             Some(&LspStatus::Ready {
-                version: BUNDLED_TINYMIST.into()
+                version: BUNDLED_TINYMIST_VERSION.into()
             })
         ),
         None

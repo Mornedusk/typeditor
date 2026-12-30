@@ -26,8 +26,6 @@ use typeditor_theme::contracts::{LayoutMetrics, SyntaxColorTokens};
 
 pub(super) use AppSettings as Settings;
 
-pub(super) const BUNDLED_TINYMIST: &str = "0.15.14";
-
 const MONO: &str = if cfg!(windows) {
     "Cascadia Mono"
 } else if cfg!(target_os = "macos") {

@@ -64,14 +64,21 @@ impl MenuRow {
             .hover(move |d| d.bg(rgba(hover)))
     }
 
-    fn render(&self, i: usize, active: bool, theme: Theme, cx: &mut Cx) -> Stateful<Div> {
-        let command = self.command.clone();
+    fn render(
+        &self,
+        i: usize,
+        active: bool,
+        interactive: bool,
+        theme: Theme,
+        cx: &mut Cx,
+    ) -> Stateful<Div> {
         Self::frame(("menu-row", i), theme, active)
             .debug_selector(move || format!("menu-row-{i}"))
             .role(Role::MenuItem)
             .aria_label(self.label.clone())
             .when(!self.enabled, |d| d.opacity(0.45))
-            .when(self.enabled, |d| {
+            .when(self.enabled && interactive, |d| {
+                let command = self.command.clone();
                 d.cursor_pointer().on_click(cx.listener(move |s, _, w, cx| {
                     cx.stop_propagation();
                     s.finish_menu(Some(command.clone()), w, cx);
@@ -133,7 +140,14 @@ impl ContextMenu {
             }
         }
     }
-    fn render(&self, focus: &FocusHandle, theme: Theme, w: &Window, cx: &mut Cx) -> Deferred {
+    pub fn render(
+        &self,
+        focus: Option<&FocusHandle>,
+        motion: motion::Track,
+        theme: Theme,
+        w: &Window,
+        cx: &mut Cx,
+    ) -> Deferred {
         let body = col()
             .id("menu-body")
             .min_h_0()
@@ -150,25 +164,35 @@ impl ContextMenu {
                                 .bg(rgb(theme.mode().surfaces().popup_border)),
                         )
                     })
-                    .child(item.render(i, self.selected == Some(i), theme, cx))
+                    .child(item.render(i, self.selected == Some(i), focus.is_some(), theme, cx))
             }));
-        let card = surface::floating_card(theme)
-            .id("workbench-menu")
-            .track_focus(focus)
-            .debug_selector(|| "workbench-menu".into())
-            .occlude()
-            .w(px(252.))
-            .max_w(w.viewport_size().width - px(12.))
-            .max_h(w.viewport_size().height - px(12.))
-            .p(px(6.))
-            .on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss_menu(w, cx)))
-            .child(body);
+        let card = surface::popover(
+            theme,
+            motion,
+            if self.corner == Anchor::BottomLeft {
+                surface::PopoverOrigin::Bottom
+            } else {
+                surface::PopoverOrigin::Top
+            },
+        )
+        .id("workbench-menu")
+        .when_some(focus, |d, focus| d.track_focus(focus))
+        .debug_selector(|| "workbench-menu".into())
+        .occlude()
+        .w(px(252.))
+        .max_w(w.viewport_size().width - px(12.))
+        .max_h(w.viewport_size().height - px(12.))
+        .p(px(6.))
+        .when(focus.is_some(), |d| {
+            d.on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss_menu(w, cx)))
+        })
+        .child(body);
         deferred(
             anchored()
                 .anchor(self.corner)
                 .position(self.anchor)
                 .snap_to_window_with_margin(px(6.))
-                .child(card),
+                .child(surface::interactive(card, focus.is_some())),
         )
         .with_priority(3)
     }
@@ -180,8 +204,8 @@ pub(super) struct ActiveMenu {
     restore: Option<WeakFocusHandle>,
 }
 impl ActiveMenu {
-    pub fn render(&self, theme: Theme, w: &Window, cx: &mut Cx) -> Deferred {
-        self.menu.render(&self.focus, theme, w, cx)
+    pub fn render(&self, theme: Theme, motion: motion::Track, w: &Window, cx: &mut Cx) -> Deferred {
+        self.menu.render(Some(&self.focus), motion, theme, w, cx)
     }
 }
 
@@ -193,6 +217,7 @@ impl Workbench {
         };
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
+        self.motion.exiting_menu = None;
         self.overlay.menu = Some(ActiveMenu {
             menu,
             focus,
@@ -204,6 +229,7 @@ impl Workbench {
         let Some(active) = self.overlay.menu.take() else {
             return;
         };
+        self.motion.exiting_menu = Some(active.menu);
         // Outside clicks can already have focused another control. Never
         // steal focus back or revive a detached editor from an inactive tab.
         if active.focus.is_focused(w) {

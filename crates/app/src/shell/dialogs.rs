@@ -397,6 +397,7 @@ impl Workbench {
                 },
             );
         }
+        self.motion.exiting_modal = None;
         self.overlay.modal = Some(modal);
         self.overlay.hud = false;
         self.overlay.notice = None;
@@ -406,7 +407,9 @@ impl Workbench {
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Cx) {
         self.session.close_queue.clear();
         self.session.closing = None;
-        self.overlay.modal = None;
+        if let Some(modal) = self.overlay.modal.take() {
+            self.motion.exiting_modal = Some(modal);
+        }
         self.overlay.notice = None;
         self.overlay.palette.serial += 1;
         if let Some(f) = self.overlay.restore.take() {
@@ -823,61 +826,55 @@ impl Workbench {
                 )
             }
         };
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(self.theme.mode().surfaces().modal_scrim_rgba))
-            .occlude()
+        let settings = matches!(modal, Modal::Settings);
+        let header = row()
             .child(
-                col()
-                    .w(px(if matches!(modal, Modal::Settings) {
-                        980.
-                    } else {
-                        620.
-                    }))
-                    .when(matches!(modal, Modal::Settings), |d| d.h(px(720.)))
-                    .max_w(px(f32::from(w.viewport_size().width) - 28.))
-                    .max_h(px(f32::from(w.viewport_size().height) - 48.))
-                    .rounded(px(DIALOG_RADIUS))
-                    .border_1()
-                    .border_color(rgb(ui.border_strong))
-                    .bg(rgb(self.theme.dialog_bg()))
-                    .shadow_md()
-                    .p(px(18.))
-                    .gap_3()
-                    .child(
-                        row()
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.t(title)),
-                            )
-                            .child(spacer())
-                            .child(self.button(K::Close, "", false, cx).child(chrome::icon(
-                                "x",
-                                14.,
-                                ui.text_primary,
-                            ))),
-                    )
-                    .child(if matches!(modal, Modal::Settings) {
-                        col()
-                            .flex_1()
-                            .w_full()
-                            .overflow_hidden()
-                            .child(body)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("dialog-scroll")
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(body)
-                            .into_any_element()
-                    }),
+                div()
+                    .text_size(px(if settings { 14. } else { 16. }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.t(title)),
             )
+            .child(spacer())
+            .child(
+                self.button(K::Close, "", false, cx)
+                    .aria_label(self.t(K::Close))
+                    .child(chrome::icon("x", 14., ui.text_primary)),
+            );
+        let frame = col()
+            .max_w(px(f32::from(w.viewport_size().width) - 28.))
+            .max_h(px(f32::from(w.viewport_size().height) - 48.))
+            .rounded(px(DIALOG_RADIUS))
+            .border_1()
+            .border_color(rgb(ui.border_strong))
+            .bg(rgb(self.theme.dialog_bg()))
+            .shadow_md();
+        let dialog = if settings {
+            frame
+                .debug_selector(|| "settings-dialog".into())
+                .w(px(980.))
+                .h(px(720.))
+                .p_0()
+                .gap_0()
+                .overflow_hidden()
+                .child(
+                    header
+                        .debug_selector(|| "settings-header".into())
+                        .h(px(44.))
+                        .flex_shrink_0()
+                        .px(px(16.))
+                        .border_b_1()
+                        .border_color(rgb(ui.border_subtle)),
+                )
+                .child(body)
+        } else {
+            frame.w(px(620.)).p(px(18.)).gap_3().child(header).child(
+                div()
+                    .id("dialog-scroll")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+        };
+        surface::modal_shell(self.theme, self.motion.modal, dialog)
     }
 }

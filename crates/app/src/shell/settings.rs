@@ -112,11 +112,22 @@ pub(super) struct SettingsDialogState {
     pub(super) system_fonts: Arc<[String]>,
 }
 
+/// The destination belongs to the launcher. Defaults and decoded JSON are
+/// detached, so neither can select a file to overwrite. Cloned preferences
+/// share a writer only with their own store.
+struct SettingsStore {
+    path: PathBuf,
+    latest: AtomicU64,
+    writer: parking_lot::Mutex<()>,
+}
+
 /// User preferences only. Runtime state (including the open category and the
 /// parsed translation tables) is never part of the persisted settings file.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct AppSettings {
+    #[serde(skip)]
+    store: Option<Arc<SettingsStore>>,
     pub light: bool,
     pub english: bool,
     #[serde(rename = "locale_json")]
@@ -180,6 +191,7 @@ impl Default for AppSettings {
             }
         }
         Self {
+            store: None,
             light: false,
             english: false,
             json: None,
@@ -224,7 +236,7 @@ impl Default for AppSettings {
         }
     }
 }
-fn path() -> Option<PathBuf> {
+fn config_path() -> Option<PathBuf> {
     let var = |k: &str| {
         std::env::var_os(k)
             .map(PathBuf::from)
@@ -253,6 +265,9 @@ impl AppSettings {
             self.workspace_mains
                 .insert(key.to_owned(), entry.to_owned());
         }
+    }
+    pub fn category_index(&self) -> f32 {
+        self.dialog.category as usize as f32
     }
     pub fn show_shortcuts(&mut self) {
         self.dialog.category = Category::Shortcuts;
@@ -298,10 +313,18 @@ impl AppSettings {
         self.recent.truncate(6);
     }
     pub fn load() -> Self {
-        let mut s: Self = path()
-            .and_then(|p| fs::read(p).ok())
+        config_path().map(Self::load_from).unwrap_or_default()
+    }
+    pub(super) fn load_from(path: PathBuf) -> Self {
+        let mut s: Self = fs::read(&path)
+            .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        s.store = Some(Arc::new(SettingsStore {
+            path,
+            latest: AtomicU64::new(0),
+            writer: parking_lot::Mutex::new(()),
+        }));
         s.normalize();
         if let Some(json) = s.json.take() {
             let _ = s.install_locale(json);
@@ -354,15 +377,15 @@ impl AppSettings {
         result
     }
     pub fn persist(&self, cx: &mut Cx) {
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        static WRITER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let Some(path) = path() else { return };
-        let serial = SERIAL.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let serial = store.latest.fetch_add(1, Ordering::SeqCst) + 1;
         let snapshot = self.clone();
         cx.background_spawn(async move {
-            let _lock = WRITER.lock();
-            if SERIAL.load(Ordering::SeqCst) == serial
-                && let Err(e) = snapshot.write(&path, serial)
+            let _lock = store.writer.lock();
+            if store.latest.load(Ordering::SeqCst) == serial
+                && let Err(e) = snapshot.write(&store.path, serial)
             {
                 tracing::warn!("{e}")
             }

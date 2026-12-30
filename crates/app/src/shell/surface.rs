@@ -21,8 +21,94 @@ pub(super) trait FloatingCard: Styled {
 }
 impl<T: Styled> FloatingCard for T {}
 
-pub(super) fn floating_card(theme: Theme) -> Div {
+fn floating_card(theme: Theme) -> Div {
     col().floating_card(theme)
+}
+
+/// A departing overlay still paints its normal layout. Its hitboxes are
+/// registered under an empty mask, without masking the actual paint pass.
+pub(super) fn interactive(child: impl IntoElement, enabled: bool) -> AnyElement {
+    let child = child.into_any_element();
+    if enabled {
+        child
+    } else {
+        PaintOnly(child).into_any_element()
+    }
+}
+
+struct PaintOnly(AnyElement);
+impl Element for PaintOnly {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.0.request_layout(w, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        w.with_content_mask(Some(ContentMask::default()), |w| self.0.prepaint(w, cx));
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.paint(w, cx);
+    }
+}
+
+pub(super) enum PopoverOrigin {
+    Top,
+    Bottom,
+    AnchoredBottom(f32),
+    AnchoredTop(f32),
+}
+
+pub(super) fn popover(theme: Theme, track: motion::Track, origin: PopoverOrigin) -> Div {
+    let dy = motion::offset(typeditor_theme::contracts::MotionKind::Popover, track);
+    let card = floating_card(theme).opacity(track.value());
+    match origin {
+        PopoverOrigin::Top => card.relative().top(px(-dy)),
+        PopoverOrigin::Bottom => card.relative().top(px(dy)),
+        PopoverOrigin::AnchoredTop(top) => card.absolute().top(px(top - dy)),
+        PopoverOrigin::AnchoredBottom(bottom) => card.absolute().bottom(px(bottom - dy)),
+    }
+}
+
+pub(super) fn modal_shell(theme: Theme, track: motion::Track, dialog: Div) -> Div {
+    let movement = motion::offset(typeditor_theme::contracts::MotionKind::Modal, track);
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(theme.mode().surfaces().modal_scrim_rgba).opacity(track.value()))
+        .occlude()
+        .child(dialog.relative().top(px(movement)).opacity(track.value()))
 }
 
 pub(super) struct IslandFrame {

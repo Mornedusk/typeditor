@@ -292,3 +292,15 @@ fn invalid_overrides_never_replace_a_live_bundle() {
         assert_eq!(bundle.text(TextKey::Save), "Save");
     }
 }
+
+#[test]
+fn hover_uses_the_motion_contract_and_respects_reduction() {
+    use crate::contracts::{MotionKind, MotionPhase, MotionTokens};
+    for reduced in [true, false] {
+        let spec = MotionTokens::standard().resolve(MotionKind::Micro, MotionPhase::Enter, reduced);
+        assert_eq!(
+            hover_duration(reduced).as_millis(),
+            u128::from(spec.duration_ms)
+        );
+    }
+}

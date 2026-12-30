@@ -116,7 +116,7 @@ impl Default for SidebarModel {
                 width: 240.,
             },
             wide_visibility: None,
-            available: 400.,
+            available: Self::MAX_WIDTH,
             lists,
             root: None,
             main: None,
@@ -132,6 +132,9 @@ impl Default for SidebarModel {
 }
 
 impl SidebarModel {
+    pub const MIN_WIDTH: f32 = 184.;
+    pub const MAX_WIDTH: f32 = 400.;
+
     pub fn active(&self) -> SidebarTab {
         self.active
     }
@@ -150,7 +153,7 @@ impl SidebarModel {
     /// widths. Temporary narrow overlays leave wide state intact.
     pub fn fit(&mut self, available: f32) {
         self.available = available.max(0.);
-        if self.available < 184. {
+        if self.available < Self::MIN_WIDTH {
             if self.wide_visibility.is_none() {
                 self.wide_visibility = Some(self.placement.visible);
                 self.placement.visible = false;
@@ -161,7 +164,7 @@ impl SidebarModel {
     }
     pub fn resize(&mut self, width: f32) {
         if width.is_finite() {
-            self.placement.width = width.clamp(184., 400.);
+            self.placement.width = width.clamp(Self::MIN_WIDTH, Self::MAX_WIDTH);
         }
     }
     pub fn set_pinned(&mut self, pinned: bool) {

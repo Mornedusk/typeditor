@@ -1,33 +1,32 @@
 use super::*;
-use typeditor_sidebar::panels::Placement;
+use typeditor_sidebar::panels::{Placement, SidebarModel};
 use typeditor_theme::tokens::ISLAND_GAP;
 
 use resize::{Axis, ResizableEdge};
 
-/// Only the dock participates in the flex row. Its outside margin is already
-/// included in its width, so adjacent panes need no second leading gutter.
+/// The dock reserves exactly its animated slot. While unpinning, the old
+/// slot shrinks underneath the single floating instance of the sidebar.
 struct WorkspaceLayout {
     dock: f32,
     overlay: bool,
     offset: f32,
+    inset: f32,
 }
-
 impl WorkspaceLayout {
-    fn new(layout: LayoutPreset, placement: Placement) -> Self {
+    fn new(layout: LayoutPreset, placement: Placement, progress: f32, floating: f32) -> Self {
         let split = layout == LayoutPreset::Split;
-        let dock = if split {
-            placement.occupied_width()
-        } else {
-            0.
-        };
+        let dock = if progress > 0.001 { progress } else { 0. };
+        let progress = (dock / placement.width).min(1.);
         Self {
             dock,
-            overlay: split && placement.visible && !placement.pinned,
-            offset: if split {
-                METRICS.activity_rail_width + dock
-            } else {
-                0.
-            },
+            overlay: floating > 0.001,
+            offset: dock
+                + if split {
+                    METRICS.activity_rail_width
+                } else {
+                    0.
+                },
+            inset: ISLAND_GAP * (1. - progress),
         }
     }
 }
@@ -504,7 +503,7 @@ impl Workbench {
     }
     fn panes(&self, width: f32, layout: &WorkspaceLayout, cx: &mut Cx) -> Div {
         let gap = ISLAND_GAP;
-        let inset = if layout.dock > 0. { 0. } else { gap };
+        let inset = layout.inset;
         let panes = hbox()
             .debug_selector(|| "workspace-panes".into())
             .relative()
@@ -552,7 +551,9 @@ impl Workbench {
                     width - METRICS.preview_min_width,
                 )
                 .reset(width * METRICS.editor_fraction)
-                .handle(self.theme, x, cx, move |s, x| s.layout.fraction = x / width)
+                .handle(self.theme, x, cx, move |s, x, _| {
+                    s.layout.fraction = x / width
+                })
                 .left(px(x - 4.))
                 .top_0(),
             )
@@ -626,48 +627,11 @@ impl Workbench {
                 self.source(cx)
             }))
     }
-    fn workspace(&self, width: f32, height: f32, cx: &mut Cx) -> Div {
+    fn sidebar_split(&self, content: Div, layout: &WorkspaceLayout, cx: &mut Cx) -> Div {
         let placement = self.session.sidebar.read(cx).model().placement();
-        let split = self.layout.preset == LayoutPreset::Split;
-        let layout = WorkspaceLayout::new(self.layout.preset, placement);
-        let drawer = self.session.drawer.open && self.layout.preset != LayoutPreset::Write;
-        let h = self.session.drawer.height.min(
-            (height - METRICS.title_bar_height - METRICS.status_bar_height)
-                * METRICS.drawer_max_fraction,
-        );
-        let center = col()
-            .flex_1()
-            .min_w_0()
-            .relative()
-            .h_full()
-            .child(self.panes(width - layout.offset, &layout, cx))
-            .when(drawer, |d| {
-                d.child(
-                    col()
-                        .flex_shrink_0()
-                        .pl(px(if layout.dock > 0. { 0. } else { ISLAND_GAP }))
-                        .pr(px(ISLAND_GAP))
-                        .pb(px(ISLAND_GAP))
-                        .h(px(h + ISLAND_GAP))
-                        .w_full()
-                        .child(surface::island(self.theme, self.drawer_body(cx))),
-                )
-                .child(
-                    ResizableEdge::new(
-                        "drawer-resize",
-                        Axis::Y,
-                        120.,
-                        (height - METRICS.title_bar_height - METRICS.status_bar_height)
-                            * METRICS.drawer_max_fraction,
-                    )
-                    .reversed()
-                    .handle(self.theme, h, cx, |s, value| {
-                        s.session.drawer.height = value
-                    })
-                    .bottom(px(h + ISLAND_GAP - 4.)),
-                )
-            });
-        let body = hbox()
+        let sidebar = self.session.sidebar.clone();
+        let slide = self.motion.sidebar_float;
+        hbox()
             .debug_selector(|| "workspace-body".into())
             .flex_1()
             .relative()
@@ -675,14 +639,137 @@ impl Workbench {
             .when(layout.dock > 0., |d| {
                 d.child(
                     col()
+                        .debug_selector(|| "sidebar-dock".into())
                         .flex_shrink_0()
                         .h_full()
                         .w(px(layout.dock))
-                        .child(self.session.sidebar.clone()),
+                        .relative()
+                        .items_end()
+                        .overflow_hidden()
+                        .when(!layout.overlay, |slot| {
+                            slot.child(surface::interactive(
+                                sidebar.clone(),
+                                self.motion.sidebar_dock.effectively_open(),
+                            ))
+                            .when(
+                                self.motion.sidebar_dock.effectively_open(),
+                                |slot| {
+                                    slot.child(
+                                        ResizableEdge::new(
+                                            "sidebar-width",
+                                            Axis::X,
+                                            SidebarModel::MIN_WIDTH,
+                                            SidebarModel::MAX_WIDTH,
+                                        )
+                                        .dock(resize::Dock::Sidebar)
+                                        .handle(self.theme, layout.dock, cx, |s, value, cx| {
+                                            s.session.sidebar.update(cx, |side, cx| {
+                                                side.update_model(cx, |m| m.resize(value))
+                                            });
+                                        })
+                                        .right_0()
+                                        .top_0(),
+                                    )
+                                },
+                            )
+                        }),
                 )
             })
-            .child(center)
-            .when(layout.overlay, |d| d.child(self.session.sidebar.clone()));
+            .child(content)
+            .when(layout.overlay, |d| {
+                let dx = motion::offset(typeditor_theme::contracts::MotionKind::Panel, slide);
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(placement.width))
+                        .overflow_hidden()
+                        .child(surface::interactive(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(-dx))
+                                .w(px(placement.width))
+                                .opacity(slide.value())
+                                .child(sidebar),
+                            slide.effectively_open(),
+                        )),
+                )
+            })
+    }
+
+    fn sidebar_layout(&self, preset: LayoutPreset, cx: &Cx) -> WorkspaceLayout {
+        WorkspaceLayout::new(
+            preset,
+            self.session.sidebar.read(cx).model().placement(),
+            self.motion.sidebar_dock.value(),
+            self.motion.sidebar_float.value(),
+        )
+    }
+
+    pub(super) fn drawer_height(&self, height: f32) -> f32 {
+        self.session.drawer.height.min(
+            (height - METRICS.title_bar_height - METRICS.status_bar_height).max(0.)
+                * METRICS.drawer_max_fraction,
+        )
+    }
+    pub(super) fn assistant_width(&self, width: f32) -> f32 {
+        self.settings
+            .assistant_width
+            .min((width - METRICS.activity_rail_width).max(0.))
+    }
+    fn workspace(&self, width: f32, height: f32, cx: &mut Cx) -> Div {
+        let split = self.layout.preset == LayoutPreset::Split;
+        let layout = self.sidebar_layout(self.layout.preset, cx);
+        let dock = self.motion.drawer_dock;
+        let h = self.drawer_height(height);
+        let center = col()
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .h_full()
+            .child(self.panes(width - layout.offset, &layout, cx))
+            .when(dock.mounted(), |d| {
+                d.child(
+                    col()
+                        .flex_shrink_0()
+                        .pl(px(layout.inset))
+                        .pr(px(ISLAND_GAP))
+                        .overflow_hidden()
+                        .h(px(dock.value()))
+                        .debug_selector(|| "drawer-dock".into())
+                        .w_full()
+                        .child(surface::interactive(
+                            col()
+                                .h(px(h))
+                                .flex_shrink_0()
+                                .w_full()
+                                .child(surface::island(self.theme, self.drawer_body(cx))),
+                            dock.effectively_open(),
+                        )),
+                )
+                .when(dock.effectively_open(), |d| {
+                    d.child(
+                        ResizableEdge::new(
+                            "drawer-resize",
+                            Axis::Y,
+                            120.,
+                            (height - METRICS.title_bar_height - METRICS.status_bar_height)
+                                * METRICS.drawer_max_fraction,
+                        )
+                        .reversed()
+                        .dock(resize::Dock::Drawer)
+                        .handle(self.theme, dock.value() - ISLAND_GAP, cx, |s, value, _| {
+                            s.session.drawer.height = value
+                        })
+                        .bottom(px(dock.value() - 4.)),
+                    )
+                })
+            });
+        let body = self.sidebar_split(center, &layout, cx);
         hbox()
             .debug_selector(|| "workspace".into())
             .flex_1()
@@ -697,12 +784,9 @@ impl Workbench {
         let ui = self.ui();
         col()
             .id("workbench")
-            .capture_any_mouse_up(cx.listener(|s, e: &MouseUpEvent, _, cx| {
+            .capture_any_mouse_up(cx.listener(|s, e: &MouseUpEvent, w, cx| {
                 if e.button == MouseButton::Left {
-                    s.layout.resize_origin = None;
-                    if std::mem::take(&mut s.layout.width_dirty) {
-                        s.settings.persist(cx)
-                    }
+                    s.finish_resize(w, cx);
                 }
             }))
             .on_action(cx.listener(Self::menu_command))
@@ -725,34 +809,28 @@ impl Workbench {
     }
     fn browse_body(&self, root: Stateful<Div>, width: f32, cx: &mut Cx) -> Stateful<Div> {
         if let Some(folder) = &self.session.folder {
-            let pinned = self.session.sidebar.read(cx).model().placement().pinned;
-            let visible = self.session.sidebar.read(cx).model().placement().visible;
+            let layout = self.sidebar_layout(LayoutPreset::Split, cx);
             let dir = folder.root.clone();
+            let content = if self.active_media().is_some() {
+                self.source(cx)
+            } else {
+                col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(self.action(
+                        "create-in-folder",
+                        self.t(K::NewTypstProject),
+                        false,
+                        cx,
+                        move |s, w, cx| s.show(Modal::Create(dir.clone()), w, cx),
+                    ))
+            };
             root.child(
-                hbox().flex_1().child(self.rail(cx)).child(
-                    hbox()
-                        .relative()
-                        .flex_1()
-                        .when(visible && pinned, |d| d.child(self.session.sidebar.clone()))
-                        .child(if self.active_media().is_some() {
-                            self.source(cx)
-                        } else {
-                            col()
-                                .flex_1()
-                                .items_center()
-                                .justify_center()
-                                .child(self.action(
-                                    "create-in-folder",
-                                    self.t(K::NewTypstProject),
-                                    false,
-                                    cx,
-                                    move |s, w, cx| s.show(Modal::Create(dir.clone()), w, cx),
-                                ))
-                        })
-                        .when(visible && !pinned, |d| {
-                            d.child(self.session.sidebar.clone())
-                        }),
-                ),
+                hbox()
+                    .flex_1()
+                    .child(self.rail(cx))
+                    .child(self.sidebar_split(content, &layout, cx)),
             )
         } else if self.active_media().is_some() {
             root.child(col().flex_1().p(px(ISLAND_GAP)).child(self.source(cx)))
@@ -762,72 +840,98 @@ impl Workbench {
     }
     fn overlays(&self, mut root: Stateful<Div>, w: &mut Window, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
-        if self.session.loading {
+        if self.motion.loading.value() > 0. || self.session.loading {
             root = root.child(
-                surface::floating_card(self.theme)
-                    .absolute()
-                    .top(px(METRICS.title_bar_height))
-                    .right(px(14.))
-                    .p_2()
-                    .child(self.t(K::Indexing)),
+                surface::popover(
+                    self.theme,
+                    self.motion.loading,
+                    surface::PopoverOrigin::AnchoredTop(METRICS.title_bar_height),
+                )
+                .right(px(14.))
+                .p_2()
+                .child(self.t(K::Indexing)),
             )
         }
-        if let Some(modal) = &self.overlay.modal {
-            root = root.child(self.dialog(modal, w, cx))
+        if let Some(modal) = self
+            .overlay
+            .modal
+            .as_ref()
+            .or(self.motion.exiting_modal.as_ref())
+        {
+            root = root.child(surface::interactive(
+                self.dialog(modal, w, cx),
+                self.overlay.modal.is_some(),
+            ))
         }
-        if let Some(key) = &self.overlay.notice {
-            root = root.child(
-                surface::floating_card(self.theme)
-                    .flex_row()
-                    .items_center()
-                    .absolute()
-                    .bottom(px(34.))
-                    .right(px(12.))
-                    .p_2()
-                    .gap_2()
-                    .child(self.t(*key))
-                    .child(
-                        self.action("dismiss-notice", "", false, cx, |s, _, cx| {
-                            s.overlay.notice = None;
-                            cx.notify()
-                        })
-                        .rounded(px(ROW_RADIUS))
-                        .child(icon("x", 14., ui.text_secondary)),
-                    ),
-            )
+        if let Some(key) = self.motion.notice_key {
+            root = root.child(surface::interactive(
+                surface::popover(
+                    self.theme,
+                    self.motion.notice,
+                    surface::PopoverOrigin::AnchoredBottom(34.),
+                )
+                .flex_row()
+                .items_center()
+                .right(px(12.))
+                .p_2()
+                .gap_2()
+                .child(self.t(key))
+                .child(
+                    self.action("dismiss-notice", "", false, cx, |s, _, cx| {
+                        s.overlay.notice = None;
+                        cx.notify()
+                    })
+                    .rounded(px(ROW_RADIUS))
+                    .child(icon("x", 14., ui.text_secondary)),
+                ),
+                self.overlay.notice.is_some(),
+            ))
         }
         if let Some(menu) = &self.overlay.menu {
-            root = root.child(menu.render(self.theme, w, cx));
+            root = root.child(menu.render(self.theme, self.motion.menu, w, cx));
+        } else if let Some(menu) = &self.motion.exiting_menu {
+            root = root.child(menu.render(None, self.motion.menu, self.theme, w, cx));
         }
         root
     }
 }
 impl Render for Workbench {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        let hud_start = self.overlay.hud.then(Instant::now);
         self.layout.window_active = w.is_window_active();
         self.schedule_activity(w, cx);
         let size = w.viewport_size();
         self.layout.scale_factor = w.scale_factor();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
-        let dock_assistant = self.assistant.open && width >= 1090.;
-        let assistant_width = self
-            .settings
-            .assistant_width
-            .min(width - METRICS.activity_rail_width);
-        let workspace_width = width
+        let dock_assistant = self.session.project.is_some() && width >= 1090.;
+        let assistant_width = self.assistant_width(width);
+        let available = width
             - if self.layout.preset == LayoutPreset::Split {
                 METRICS.activity_rail_width
             } else {
                 0.
-            }
-            - if dock_assistant { assistant_width } else { 0. };
+            };
+        let workspace_width = available
+            - if dock_assistant && self.assistant.open {
+                assistant_width
+            } else {
+                0.
+            };
         if self.layout.fit != workspace_width {
             self.layout.fit = workspace_width;
             self.session.sidebar.update(cx, |s, cx| {
                 s.update_model(cx, |m| m.fit(workspace_width - METRICS.single_pane_below))
             });
         }
+        self.sync_motion(w, cx);
+        let hud_start = self.motion.hud.mounted().then(Instant::now);
+        let assistant_slot = self.motion.assistant_dock.value();
+        let mounted = self.motion.assistant_dock.mounted();
+        let workspace_width = available
+            - if dock_assistant && mounted {
+                assistant_slot
+            } else {
+                0.
+            };
         let mut root = self.window_frame(width, cx);
         if let Some(p) = &self.session.project {
             if p.missing {
@@ -844,8 +948,8 @@ impl Render for Workbench {
                     .w_full()
                     .flex_1()
                     .child(self.workspace(workspace_width, height, cx))
-                    .when(dock_assistant, |d| {
-                        d.child(self.assistant(assistant_width, cx))
+                    .when(dock_assistant && mounted, |d| {
+                        d.child(self.assistant_slot(assistant_width, assistant_slot, cx))
                     })
                     .when(self.layout.preset == LayoutPreset::Split, |d| {
                         d.child(self.right_rail(cx))
@@ -857,18 +961,21 @@ impl Render for Workbench {
         } else {
             root = self.browse_body(root, width, cx);
         }
-        if self.assistant.open && (!dock_assistant || self.session.project.is_none()) {
+        if mounted && !dock_assistant {
             root = root.child(
                 div()
                     .absolute()
                     .right_0()
                     .top(px(METRICS.title_bar_height))
                     .bottom(px(METRICS.status_bar_height))
-                    .child(self.assistant(assistant_width, cx)),
+                    .child(self.assistant_slot(assistant_width, assistant_slot, cx)),
             );
         }
         if let Some(start) = hud_start.filter(|_| self.session.project.is_some()) {
-            root = root.child(self.performance(w, start, cx));
+            root = root.child(surface::interactive(
+                self.performance(w, start, cx),
+                self.motion.hud.effectively_open(),
+            ));
         }
         self.overlays(root, w, cx)
     }
@@ -876,13 +983,20 @@ impl Render for Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{LayoutPreset, WorkspaceLayout};
-    use typeditor_sidebar::panels::SidebarModel;
+    use super::{LayoutPreset, SidebarModel, WorkspaceLayout};
 
     #[test]
     fn only_visible_pinned_sidebar_reserves_the_editor_and_preview_width() {
         let mut sidebar = SidebarModel::default();
-        let layout = |s: &SidebarModel| WorkspaceLayout::new(LayoutPreset::Split, s.placement());
+        let layout = |s: &SidebarModel| {
+            let p = s.placement();
+            WorkspaceLayout::new(
+                LayoutPreset::Split,
+                p,
+                p.occupied_width(),
+                if p.visible && !p.pinned { 1. } else { 0. },
+            )
+        };
         let docked = layout(&sidebar);
         assert_eq!(
             (docked.dock, docked.offset, docked.overlay),
@@ -901,7 +1015,7 @@ mod tests {
             (0., 40., true)
         );
         for mode in [LayoutPreset::Review, LayoutPreset::Write] {
-            let layout = WorkspaceLayout::new(mode, sidebar.placement());
+            let layout = WorkspaceLayout::new(mode, sidebar.placement(), 0., 0.);
             assert_eq!(
                 (layout.dock, layout.offset, layout.overlay),
                 (0., 0., false)

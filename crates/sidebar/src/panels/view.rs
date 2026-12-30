@@ -6,10 +6,7 @@ use gpui_component::{
     input::{self, Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
-use std::{
-    ops::Range,
-    time::{Duration, Instant},
-};
+use std::{ops::Range, time::Duration};
 use typeditor_core::contracts::OutlineKind;
 use typeditor_theme::contracts::{
     BUTTON_RADIUS, I18nBundle, ISLAND_GAP, ISLAND_RADIUS, ROW_INSET, ROW_RADIUS, TAB_RADIUS,
@@ -78,69 +75,14 @@ fn labels(tab: SidebarTab) -> (Key, Key) {
     }
 }
 
-const SLIDE_DURATION: Duration = Duration::from_millis(140);
-const SLIDE_DISTANCE: f32 = 24.;
-
 // GPUI 0.3 snaps a 1px layout border to the nearest device pixel, with
 // half-pixel ties rounded down. Count it once in the island's 4px inset.
 fn inset_padding(scale: f32) -> f32 {
     ROW_INSET - (scale - 0.5).ceil().max(1.) / scale
 }
 
-#[derive(Default)]
-enum OverlaySlide {
-    #[default]
-    Idle,
-    Pending,
-    Playing(Instant),
-}
-
-impl OverlaySlide {
-    fn transition(&mut self, before: Placement, after: Placement) {
-        if !after.visible || after.pinned {
-            *self = Self::Idle;
-        } else if !before.visible || before.pinned {
-            *self = Self::Pending;
-        }
-    }
-
-    // Keep the clock on the view so replacing a tab's subtree cannot restart it.
-    // A hidden view may have waited before mounting, so start on its first frame.
-    fn offset(&mut self, now: Instant, reduced_motion: bool) -> Option<f32> {
-        let start = match *self {
-            Self::Idle => return None,
-            Self::Pending => now,
-            Self::Playing(start) => start,
-        };
-        let elapsed = now.saturating_duration_since(start);
-        if reduced_motion || elapsed >= SLIDE_DURATION {
-            *self = Self::Idle;
-            return None;
-        }
-        *self = Self::Playing(start);
-        let progress = elapsed.as_secs_f32() / SLIDE_DURATION.as_secs_f32();
-        Some((ease_in_out(progress) - 1.) * SLIDE_DISTANCE)
-    }
-}
-
-struct ResizeHandle;
-
-#[derive(Default)]
-struct Resize {
-    width: f32,
-    pointer_x: Pixels,
-}
-
-impl Resize {
-    fn width_at(&self, x: Pixels) -> f32 {
-        self.width + f32::from(x - self.pointer_x)
-    }
-}
-
 pub struct Sidebar {
     pub(super) model: SidebarModel,
-    slide: OverlaySlide,
-    resize: Resize,
     ui: UiColorTokens,
     pub(super) scope: FileScope,
     filter: bool,
@@ -203,8 +145,6 @@ impl Sidebar {
                 recycler: Some(cx.background_executor().clone()),
                 ..SidebarModel::default()
             },
-            slide: OverlaySlide::default(),
-            resize: Resize::default(),
             ui: *theme.ui(),
             scope: FileScope::default(),
             filter: false,
@@ -291,7 +231,6 @@ impl Sidebar {
         let before = (self.model.active, self.model.placement());
         self.remember_scroll();
         let result = change(&mut self.model);
-        self.slide.transition(before.1, self.model.placement());
         let list = self.model.active_list();
         let i = list
             .state
@@ -970,11 +909,9 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let placement = self.model.placement();
-        if !placement.visible {
-            return div().size_0().into_any_element();
-        }
+        // The shell keeps the island mounted until its exit finishes.
         let content = self.panel(window, cx);
-        let mut content = div()
+        let content = div()
             .id("sidebar-island")
             .debug_selector(|| "sidebar-island".into())
             .size_full()
@@ -983,51 +920,14 @@ impl Render for Sidebar {
                 d.rounded(px(ISLAND_RADIUS)).shadow_md()
             })
             .child((self.island_frame)(self.mode, content));
-        let mut slot = div()
-            .relative()
+        div()
             .flex_shrink_0()
             .min_h_0()
             .h_full()
             .w(px(placement.width))
             .py(px(3.))
-            .pr(px(ISLAND_GAP));
-        if !placement.pinned {
-            // Clip the leading edge to the work area so the rail stays clickable.
-            slot = slot.absolute().top_0().left_0().overflow_hidden();
-            if let Some(offset) = self.slide.offset(Instant::now(), cx.reduce_motion()) {
-                content = content.relative().left(px(offset));
-                window.request_animation_frame();
-            }
-            return slot.child(content).into_any_element();
-        }
-        slot.child(content)
-            .child(
-                div()
-                    .id("sidebar-width")
-                    .absolute()
-                    .right_0()
-                    .top(px(ISLAND_GAP))
-                    .bottom(px(ISLAND_GAP))
-                    .w(px(8.))
-                    .rounded(px(ROW_RADIUS))
-                    .cursor_col_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, _, _| {
-                            s.resize = Resize {
-                                width: placement.width,
-                                pointer_x: e.position.x,
-                            };
-                        }),
-                    )
-                    .on_drag(ResizeHandle, |_, _, _, cx| cx.new(|_| Empty))
-                    .on_drag_move(
-                        cx.listener(|s, event: &DragMoveEvent<ResizeHandle>, _, cx| {
-                            let width = s.resize.width_at(event.event.position.x);
-                            s.update_model(cx, |m| m.resize(width));
-                        }),
-                    ),
-            )
+            .pr(px(ISLAND_GAP))
+            .child(content)
             .into_any_element()
     }
 }
@@ -1035,11 +935,8 @@ impl Render for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::{
-        ISLAND_GAP, ISLAND_RADIUS, OverlaySlide, ROW_RADIUS, Resize, SLIDE_DISTANCE,
-        SLIDE_DURATION, Sidebar, SidebarModel, SidebarTab, inset_padding,
+        ISLAND_GAP, ISLAND_RADIUS, ROW_RADIUS, Sidebar, SidebarModel, SidebarTab, inset_padding,
     };
-    use gpui::px;
-    use std::time::Instant;
 
     #[test]
     fn outline_filter_order_matches_the_icon_and_toggle_contract() {
@@ -1080,76 +977,11 @@ mod tests {
     }
 
     #[test]
-    fn slide_runs_once_per_floating_opening_across_tab_changes() {
+    fn sidebar_model_enforces_the_shared_dock_limits() {
         let mut model = SidebarModel::default();
-        let mut slide = OverlaySlide::default();
-        let start = Instant::now();
-        let docked = model.placement();
-        model.set_pinned(false);
-        let floating = model.placement();
-        slide.transition(docked, floating);
-        assert_eq!(slide.offset(start, false), Some(-SLIDE_DISTANCE));
-        model.rail(SidebarTab::Outline);
-        slide.transition(floating, model.placement());
-        assert_eq!(
-            slide.offset(start + SLIDE_DURATION / 2, false),
-            Some(-SLIDE_DISTANCE / 2.)
-        );
-        assert_eq!(slide.offset(start + SLIDE_DURATION, false), None);
-        model.rail(SidebarTab::Symbols);
-        slide.transition(floating, model.placement());
-        assert_eq!(slide.offset(start + SLIDE_DURATION, false), None);
-
-        model.dismiss_overlay();
-        let hidden = model.placement();
-        slide.transition(floating, hidden);
-        model.toggle();
-        slide.transition(hidden, model.placement());
-        assert_eq!(
-            slide.offset(start + SLIDE_DURATION, false),
-            Some(-SLIDE_DISTANCE)
-        );
-        model.set_pinned(true);
-        slide.transition(floating, model.placement());
-        assert_eq!(slide.offset(start + SLIDE_DURATION, false), None);
-    }
-
-    #[test]
-    fn pinned_reopen_and_reduced_motion_are_static() {
-        let mut model = SidebarModel::default();
-        let mut slide = OverlaySlide::default();
-        let now = Instant::now();
-        model.toggle();
-        let hidden = model.placement();
-        model.toggle();
-        let docked = model.placement();
-        slide.transition(hidden, docked);
-        assert_eq!(slide.offset(now, false), None);
-        model.fit(160.);
-        let collapsed = model.placement();
-        model.rail(SidebarTab::Files);
-        slide.transition(collapsed, model.placement());
-        assert_eq!(slide.offset(now, true), None);
-        assert_eq!(slide.offset(now, false), None);
-    }
-
-    #[test]
-    fn dragging_anywhere_in_the_margin_preserves_the_grab_point() {
-        let mut model = SidebarModel::default();
-        let width = model.placement().occupied_width();
-        for inset in [0., ISLAND_GAP / 2., ISLAND_GAP] {
-            let x = px(width - inset);
-            let drag = Resize {
-                width,
-                pointer_x: x,
-            };
-            assert_eq!(drag.width_at(x), width);
-            model.resize(drag.width_at(x + px(19.)));
-            assert_eq!(model.placement().occupied_width(), width + 19.);
-            model.resize(drag.width_at(x + px(500.)));
-            assert_eq!(model.placement().occupied_width(), 400.);
-            model.resize(drag.width_at(x - px(500.)));
-            assert_eq!(model.placement().occupied_width(), 184.);
+        for (width, expected) in [(259., 259.), (800., 400.), (-200., 184.)] {
+            model.resize(width);
+            assert_eq!(model.placement().occupied_width(), expected);
         }
     }
 }

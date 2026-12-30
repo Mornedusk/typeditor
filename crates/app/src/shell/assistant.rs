@@ -59,12 +59,30 @@ impl ComposerLayout {
 
 impl AssistantState {
     pub(super) fn new(origin: Option<PathBuf>, w: &mut Window, cx: &mut Cx) -> Self {
+        let draft = cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).auto_grow(1, 8));
+        let events = cx.subscribe(&draft, |s, entity, event: &InputEvent, cx| {
+            if entity != s.assistant.draft {
+                return;
+            }
+            match event {
+                InputEvent::Blur | InputEvent::Change if s.assistant.copied => {
+                    s.assistant.copied = false;
+                    cx.notify();
+                }
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                _ => {}
+            }
+        });
         Self {
             origin,
             open: false,
             refused: false,
+            trace_open: false,
+            preparing: false,
+            copied: false,
+            _draft_events: events,
             references: Vec::new(),
-            draft: cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).auto_grow(1, 8)),
+            draft,
         }
     }
 }
@@ -132,6 +150,7 @@ impl Workbench {
             let open = self.assistant.open;
             self.assistant = AssistantState::new(Some(root.to_owned()), w, cx);
             self.assistant.open = open;
+            self.motion.reset_assistant();
         }
     }
     fn candidate(&self, cx: &App, implicit: bool) -> Option<Candidate> {
@@ -179,11 +198,18 @@ impl Workbench {
         if let Some(item) = plan.candidate
             && let Some(reference) = self.capture(item, cx)
         {
+            self.assistant.copied = false;
             self.assistant.references.push(reference);
+            self.motion.ai_chip.snap(0.);
         }
         self.assistant.refused = excluded;
         self.assistant.open = true;
         cx.notify()
+    }
+    pub(super) fn has_context(&self, cx: &App) -> bool {
+        !self.assistant.references.is_empty()
+            || self.candidate(cx, true).is_some()
+            || self.assistant.refused
     }
     fn context_chips(&self, cx: &mut Cx) -> Div {
         let ui = self.ui();
@@ -193,33 +219,65 @@ impl Workbench {
             Some(Exclusion::Candidate) => Some(L::ExcludedContext),
             None => self.assistant.refused.then_some(L::ExcludedContext),
         };
+        let opacity = self.motion.ai_chip.value();
+        let dy = px(motion::offset(
+            typeditor_theme::contracts::MotionKind::Popover,
+            self.motion.ai_chip,
+        ));
+        let removed = self.motion.removed_chip.as_ref();
+        let count = plan.pinned.len() + usize::from(removed.is_some());
         row()
             .flex_wrap()
             .gap_1()
-            .children(plan.pinned.iter().enumerate().map(|(i, r)| {
-                self.action(("context", i), "", false, cx, move |s, _, cx| {
-                    if i < s.assistant.references.len() {
-                        s.assistant.references.remove(i);
-                        s.assistant.refused = false;
-                        cx.notify()
-                    }
-                })
-                .debug_selector(move || format!("context-pin-{i}"))
-                .aria_label(self.settings.label(L::RemoveContext))
-                .h(px(18.))
-                .rounded(px(ROW_RADIUS))
-                .px(px(5.))
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .gap_1()
-                .bg(rgb(ui.bg_elevated))
-                .child(
-                    div()
-                        .max_w(px(140.))
-                        .truncate()
-                        .child(format!("@{}", name(&r.item.file))),
-                )
-                .child(icon("x", 11., ui.text_secondary))
+            .children((0..count).map(|slot| {
+                let (frame, label) = if let Some((index, label)) = removed
+                    && *index == slot
+                {
+                    let exit = self.motion.chip_exit;
+                    let frame = row()
+                        .id("removed-context")
+                        .debug_selector(|| "context-exit".into())
+                        .relative()
+                        .opacity(exit.value())
+                        .top(px(motion::offset(
+                            typeditor_theme::contracts::MotionKind::Popover,
+                            exit,
+                        )));
+                    (frame, label.clone())
+                } else {
+                    let i = slot - usize::from(removed.is_some_and(|(index, _)| slot > *index));
+                    let frame = self
+                        .action(("context", i), "", false, cx, move |s, _, cx| {
+                            if i < s.assistant.references.len() {
+                                // Keep at most one label for paint. The captured selection
+                                // leaves the clipboard plan in this same input event.
+                                let old = s.assistant.references.remove(i);
+                                s.motion.removed_chip = Some((i, name(&old.item.file)));
+                                s.motion.chip_exit.snap(1.);
+                                s.assistant.copied = false;
+                                s.assistant.refused = false;
+                                cx.notify()
+                            }
+                        })
+                        .when(i + 1 == plan.pinned.len(), |d| {
+                            d.relative().opacity(opacity).top(dy)
+                        })
+                        .debug_selector(move || format!("context-pin-{i}"))
+                        .aria_label(self.settings.label(L::RemoveContext));
+                    (frame, name(&plan.pinned[i].item.file))
+                };
+                frame
+                    .flex_shrink_0()
+                    .h(px(18.))
+                    .rounded(px(ROW_RADIUS))
+                    .px(px(5.))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .gap_1()
+                    .text_color(rgb(ui.text_secondary))
+                    .bg(rgb(ui.bg_elevated))
+                    .child(div().max_w(px(140.)).truncate().child(format!("@{label}")))
+                    .child(icon("x", 11., ui.text_secondary))
             }))
             .when_some(warning, |d, label| {
                 d.child(
@@ -232,6 +290,9 @@ impl Workbench {
             .when_some(plan.candidate, |d, item| {
                 d.child(
                     div()
+                        .relative()
+                        .opacity(opacity)
+                        .top(dy)
                         .max_w(px(150.))
                         .truncate()
                         .rounded(px(ROW_RADIUS))
@@ -248,7 +309,7 @@ impl Workbench {
 
     fn composer(&self, width: f32, cx: &mut Cx) -> Div {
         let layout = ComposerLayout::new(width);
-        let focus = self.assistant.draft.focus_handle(cx);
+        let focus = self.motion.ai_focus.value();
         let ring = self.theme.link();
         let editor = gpui_component::input::Textarea::new(&self.assistant.draft)
             .appearance(false)
@@ -278,13 +339,13 @@ impl Workbench {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, w, _| {
-                        if focus.is_focused(w) {
+                        if focus > 0. {
                             w.paint_quad(quad(
                                 bounds,
                                 px(ISLAND_RADIUS),
                                 transparent_black(),
                                 px(2.),
-                                rgb(ring),
+                                rgb(ring).opacity(focus),
                                 BorderStyle::default(),
                             ));
                         }
@@ -334,7 +395,7 @@ impl Workbench {
                     },
                     false,
                     cx,
-                    |s, _, cx| s.preview_draft(cx),
+                    |s, w, cx| s.preview_draft(w, cx),
                 )
                 .debug_selector(|| "preview-edit".into())
                 .h(px(ICON_BUTTON))
@@ -367,31 +428,56 @@ impl Workbench {
             )
     }
 
-    fn preview_draft(&mut self, cx: &mut Cx) {
+    fn preview_draft(&mut self, w: &Window, cx: &mut Cx) {
         let Some(editor) = self.editor() else { return };
-        if editor.read(cx).inline_diff_count() > 0 {
+        if self.assistant.preparing || editor.read(cx).inline_diff_count() > 0 {
             return;
         }
-        let inserted = self.assistant.draft.read(cx).value().to_string();
-        if inserted.is_empty() {
+        let draft = self.assistant.draft.clone();
+        let text = draft.read(cx).value();
+        if text.is_empty() {
             return;
         }
-        editor.update(cx, |e, cx| {
-            let v = e.selection();
-            let replace_utf8 = v.anchor_utf8.min(v.head_utf8)..v.anchor_utf8.max(v.head_utf8);
-            e.set_inline_diff(
-                vec![typeditor_editor::view::InlineDiffHunk {
-                    id: 1,
-                    replace_utf8,
-                    inserted,
-                }],
-                cx,
-            )
-        });
-        cx.notify()
+        let selection = editor.read(cx).selection();
+        let original = editor.read(cx).snapshot();
+        self.assistant.preparing = true;
+        cx.notify();
+        work(
+            w,
+            cx,
+            move || {
+                let replace_utf8 = selection.anchor_utf8.min(selection.head_utf8)
+                    ..selection.anchor_utf8.max(selection.head_utf8);
+                let inserted = text.to_string();
+                let changed = original.slice(replace_utf8.clone()) != inserted.as_str();
+                (
+                    text,
+                    changed.then_some(typeditor_editor::view::InlineDiffHunk {
+                        id: 1,
+                        replace_utf8,
+                        inserted,
+                    }),
+                )
+            },
+            move |s, (text, hunk), _, cx| {
+                if s.assistant.draft != draft {
+                    return;
+                }
+                s.assistant.preparing = false;
+                cx.notify();
+                if let Some(hunk) = hunk
+                    && s.editor().as_ref() == Some(&editor)
+                    && editor.read(cx).selection() == selection
+                    && editor.read(cx).inline_diff_count() == 0
+                    && draft.read(cx).value() == text
+                {
+                    editor.update(cx, |e, cx| e.set_inline_diff(vec![hunk], cx));
+                }
+            },
+        );
     }
 
-    fn copy_with_context(&self, cx: &mut Cx) {
+    fn copy_with_context(&mut self, cx: &mut Cx) {
         let plan = self.context_plan(cx, true);
         if matches!(plan.exclusion, Some(Exclusion::PinsOverBudget)) {
             return;
@@ -406,7 +492,9 @@ impl Workbench {
             text.push_str(&reference.encoded);
         }
         if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text))
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.assistant.copied = true;
+            cx.notify();
         }
     }
 
@@ -447,8 +535,98 @@ impl Workbench {
             )
     }
 
+    fn ambient_strip(&self) -> Stateful<Div> {
+        let cycle = self.motion.ai_ambient;
+        let text = self.settings.label(if self.assistant.preparing {
+            L::PreparingDiff
+        } else {
+            L::CheckingHarness
+        });
+        let count = text.chars().count().max(1) as f32;
+        let fg = self.theme.link();
+        row()
+            .id("assistant-busy")
+            .debug_selector(|| "assistant-busy".into())
+            .gap(px(3.))
+            .h(px(22.))
+            .aria_label(text.clone())
+            .child(icon("assistant", 16., fg).opacity(cycle.pulse()))
+            .child(
+                row()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_size(px(12.))
+                    .children(text.chars().enumerate().map(|(i, c)| {
+                        let glow = cycle.shimmer_band((i as f32 + 0.5) / count);
+                        div()
+                            .text_color(
+                                rgb(self.ui().text_secondary).blend(rgb(fg).opacity(0.18 * glow)),
+                            )
+                            .child(c.to_string())
+                    })),
+            )
+            .children((0..3).map(|i| {
+                div()
+                    .size(px(3.))
+                    .rounded(px(1.5))
+                    .bg(rgb(fg))
+                    .opacity(cycle.staggered_dot(i, 3))
+            }))
+    }
+
+    fn context_trace(&self, cx: &mut Cx) -> Div {
+        let progress = self.motion.ai_trace.value();
+        let open = self.assistant.trace_open;
+        let label = self.settings.label(L::ContextDetails);
+        col()
+            .child(
+                self.icon_action(
+                    "context-details",
+                    if open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    label,
+                    false,
+                    cx,
+                    |s, _, cx| {
+                        s.assistant.trace_open = !s.assistant.trace_open;
+                        cx.notify();
+                    },
+                )
+                .debug_selector(|| "context-details".into())
+                .aria_expanded(open),
+            )
+            .when(progress > 0., |d| {
+                let bytes = self
+                    .assistant
+                    .references
+                    .iter()
+                    .map(|r| r.encoded.len())
+                    .sum::<usize>();
+                d.child(
+                    col()
+                        .debug_selector(|| "context-trace".into())
+                        .h(px(48. * progress))
+                        .opacity(progress)
+                        .overflow_hidden()
+                        .px_2()
+                        .text_size(px(12.))
+                        .text_color(rgb(self.ui().text_secondary))
+                        .child(self.assistant_status())
+                        .child(div().truncate().child(format!(
+                            "{} · {} / {}",
+                            self.settings.label(L::PinnedBytes),
+                            format_bytes(bytes as u64),
+                            format_bytes(self.settings.context_options().1 as u64)
+                        ))),
+                )
+            })
+    }
+
     fn assistant_thread(&self, cx: &mut Cx) -> Stateful<Div> {
-        let count = self.editor().map_or(0, |e| e.read(cx).inline_diff_count());
+        let count = self.motion.review_count;
         col()
             .id("assistant-thread")
             .debug_selector(|| "assistant-thread".into())
@@ -459,18 +637,41 @@ impl Workbench {
                 col()
                     .flex_shrink_0()
                     .gap_2()
-                    .when(count > 0, |d| d.child(self.review_controls(count, cx)))
+                    .when(count > 0, |d| {
+                        d.child(surface::interactive(
+                            self.review_controls(count, cx)
+                                .relative()
+                                .opacity(self.motion.ai_diff_review.value())
+                                .top(px(motion::offset(
+                                    typeditor_theme::contracts::MotionKind::Popover,
+                                    self.motion.ai_diff_review,
+                                ))),
+                            self.motion.ai_diff_review.target() > 0.,
+                        ))
+                    })
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(self.ui().text_secondary))
                             .child(self.settings.label(L::AssistantHint)),
                     )
-                    .child(self.assistant_status())
-                    .child(self.context_chips(cx)),
+                    .child(self.context_chips(cx))
+                    .child(self.context_trace(cx)),
             )
     }
-    pub(super) fn assistant(&self, width: f32, cx: &mut Cx) -> Div {
+    pub(super) fn assistant_slot(&self, width: f32, slot: f32, cx: &mut Cx) -> Div {
+        col()
+            .debug_selector(|| "assistant-dock".into())
+            .w(px(slot))
+            .h_full()
+            .flex_shrink_0()
+            .when(slot < width, |d| d.overflow_hidden())
+            .child(surface::interactive(
+                self.assistant(width, cx),
+                self.motion.assistant_dock.effectively_open(),
+            ))
+    }
+    fn assistant(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let panel = col()
             .debug_selector(|| "assistant-panel".into())
@@ -484,6 +685,19 @@ impl Workbench {
                     .child(icon("assistant", 16., ui.text_primary))
                     .child(self.settings.label(L::Assistant))
                     .child(spacer())
+                    .when(self.motion.ai_copy_badge.value() > 0., |d| {
+                        let p = self.motion.ai_copy_badge.value();
+                        d.child(
+                            row()
+                                .debug_selector(|| "copy-confirmed".into())
+                                .gap_1()
+                                .opacity(p)
+                                .text_size(px(12.))
+                                .text_color(rgb(ui.diagnostic_success))
+                                .child(icon("check", 14., ui.diagnostic_success))
+                                .child(self.settings.label(L::Copied)),
+                        )
+                    })
                     .child(
                         self.action("close-assistant", "", false, cx, |s, w, cx| {
                             s.menu_command(&Assistant, w, cx)
@@ -494,6 +708,9 @@ impl Workbench {
                     ),
             )
             .child(self.assistant_thread(cx))
+            .when(self.settings.detecting() || self.assistant.preparing, |d| {
+                d.child(self.ambient_strip().flex_shrink_0())
+            })
             .child(self.composer(width - ISLAND_GAP - 2. * PANEL_INSET, cx));
         col()
             .relative()
@@ -503,17 +720,24 @@ impl Workbench {
             .py(px(FRAME_INSET_Y))
             .pr(px(ISLAND_GAP))
             .child(super::surface::island(self.theme, panel))
-            .child(
-                ResizableEdge::new("assistant-resize", Axis::X, 260., 620.)
-                    .reversed()
-                    .reset(340.)
-                    .handle(self.theme, width, cx, |s, value| {
-                        s.settings.assistant_width = value;
-                        s.layout.width_dirty = true;
-                    })
-                    .top_0()
-                    .left(px(-4.)),
-            )
+            .when(self.motion.assistant_dock.effectively_open(), |d| {
+                d.child(
+                    ResizableEdge::new("assistant-resize", Axis::X, 260., 620.)
+                        .reversed()
+                        .dock(resize::Dock::Assistant)
+                        .reset(340.)
+                        .handle(
+                            self.theme,
+                            self.motion.assistant_dock.value(),
+                            cx,
+                            |s, value, _| {
+                                s.settings.assistant_width = value;
+                            },
+                        )
+                        .top_0()
+                        .left(px(-4.)),
+                )
+            })
     }
 }
 

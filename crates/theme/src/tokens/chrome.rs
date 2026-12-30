@@ -5,7 +5,7 @@ pub use crate::contracts::{
     BUTTON_RADIUS, DIALOG_RADIUS, ISLAND_GAP, ISLAND_RADIUS, POPOVER_RADIUS, ROW_INSET, ROW_RADIUS,
     TAB_RADIUS,
 };
-use crate::contracts::{Rgb, ThemeMode, ThemeProvider};
+use crate::contracts::{MotionKind, MotionPhase, MotionTokens, Rgb, ThemeMode, ThemeProvider};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,9 +112,7 @@ pub const FRAME_INSET_Y: f32 = 3.;
 pub const SEGMENT_TRACK_PADDING: f32 = 2.;
 pub const SEGMENT_TRACK_RADIUS: f32 = PILL.radius + SEGMENT_TRACK_PADDING;
 pub const fn hover_duration(reduced_motion: bool) -> Duration {
-    if reduced_motion {
-        Duration::ZERO
-    } else {
-        Duration::from_millis(80)
-    }
+    let spec =
+        MotionTokens::standard().resolve(MotionKind::Micro, MotionPhase::Enter, reduced_motion);
+    Duration::from_millis(spec.duration_ms as u64)
 }

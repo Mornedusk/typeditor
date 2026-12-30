@@ -3,6 +3,9 @@ use super::*;
 use Label as L;
 use typeditor_theme::contracts::TAB_RADIUS;
 
+const ROW_HEIGHT: f32 = 30.;
+const ROW_GAP: f32 = 2.;
+const NAV_PADDING: f32 = 10.;
 const TABS: [Category; 6] = [
     Category::General,
     Category::Editor,
@@ -55,7 +58,7 @@ impl Workbench {
             .aria_selected(active)
             .aria_label(label.clone())
             .relative()
-            .h(px(30.))
+            .h(px(ROW_HEIGHT))
             .flex_shrink_0()
             .mx(px(8.))
             .pl(px(12.))
@@ -66,19 +69,7 @@ impl Workbench {
             .text_size(px(13.))
             .line_height(px(18.))
             .text_color(rgb(fg))
-            .when(active, |d| {
-                d.bg(rgb(self.theme.selected_bg())).child(
-                    div()
-                        .debug_selector(|| format!("settings-indicator-{i}"))
-                        .absolute()
-                        .left(px(4.))
-                        .top(px(7.))
-                        .w(px(2.))
-                        .h(px(16.))
-                        .rounded(px(1.))
-                        .bg(rgb(self.theme.link())),
-                )
-            })
+            .when(active, |d| d.bg(rgb(self.theme.selected_bg())))
             .when(!active, |d| d.hover(move |s| s.bg(rgba(hover))))
             .child(chrome::icon(category.icon(), 16., fg).flex_shrink_0())
             .child(
@@ -98,23 +89,40 @@ impl Workbench {
 
     fn settings_nav(&self, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
+        let index = self.settings.dialog.category as usize;
+        let y = NAV_PADDING
+            + (ROW_HEIGHT - 16.) * 0.5
+            + self.motion.settings_indicator.value() * (ROW_HEIGHT + ROW_GAP);
         col()
+            .relative()
             .id("settings-navigation")
             .debug_selector(|| "settings-nav".into())
             .flex_shrink_0()
             .w(relative(0.225))
             .min_w(px(160.))
             .h_full()
-            .py(px(8.))
-            .gap(px(2.))
+            .py(px(NAV_PADDING))
+            .gap(px(ROW_GAP))
             .overflow_y_scroll()
-            .bg(rgb(ui.bg_elevated))
+            .rounded_bl(px(DIALOG_RADIUS))
+            .bg(rgb(ui.bg_sidebar))
             .border_r_1()
-            .border_color(rgb(ui.border_strong))
+            .border_color(rgb(ui.border_subtle))
             .children(
                 TABS.into_iter()
                     .enumerate()
                     .map(|(i, cat)| self.category_button(i, cat, cx)),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("settings-indicator-{index}"))
+                    .absolute()
+                    .left(px(12.))
+                    .top(px(y))
+                    .w(px(2.))
+                    .h(px(16.))
+                    .rounded(px(1.))
+                    .bg(rgb(self.theme.link())),
             )
     }
 
@@ -133,16 +141,20 @@ impl Workbench {
         };
         hbox()
             .debug_selector(|| "settings-columns".into())
-            .size_full()
+            .flex_1()
+            .w_full()
+            .overflow_hidden()
             .child(self.settings_nav(cx))
             .child(
                 col()
                     .debug_selector(|| "settings-content".into())
                     .flex_1()
                     .h_full()
-                    .px(px(if narrow { 6. } else { 16. }))
-                    .pt(px(11.))
-                    .pb(px(16.))
+                    .rounded_br(px(DIALOG_RADIUS))
+                    .bg(rgb(ui.bg_editor))
+                    .px(px(if narrow { 12. } else { 24. }))
+                    .pt(px(16.))
+                    .pb(px(18.))
                     .gap(px(6.))
                     .child(
                         row()

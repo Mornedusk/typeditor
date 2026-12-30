@@ -264,6 +264,7 @@ impl Workbench {
             self.settings.label(L::FixPrompt),
         );
         self.assistant.open = true;
+        self.assistant.copied = false;
         self.assistant.draft.update(cx, |draft, cx| {
             let current = draft.value().to_string();
             if !current.trim().is_empty() {

@@ -159,6 +159,9 @@ impl AgentSettings {
     }
 }
 impl AppSettings {
+    pub(in crate::shell) fn detecting(&self) -> bool {
+        self.agent.busy
+    }
     pub(in crate::shell) fn needs_harness_detection(&self) -> bool {
         self.agent.detection.is_empty() && !self.agent.busy
     }

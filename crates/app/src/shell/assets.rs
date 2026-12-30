@@ -226,7 +226,6 @@ const SHAPES: &[(&str, &str)] = &[
     ("completion-type", "M3 6V3h10v3M8 3v10M6 13h4"),
     ("completion-constant", "M12 4a5 5 0 1 0 0 8"),
     ("completion-syntax", "M5 4L1 8l4 4m6-8 4 4-4 4M9 2 7 14"),
-    ("inlay-hints", "M1 5h3m8 0h3M5 3h6v4H5zM1 11h10"),
     ("inline-math", "M2 4l4 8m0-8-4 8M9 4h5l-5 8h5"),
     ("minimap", "M2 2h12v12H2zM9 2v12M11 5h1m-1 2h1m-1 2h1"),
     ("page-prev", "M4 10l4-4 4 4"),

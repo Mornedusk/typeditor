@@ -1,0 +1,364 @@
+//! One foreground clock and at most one pending platform callback per workbench.
+//! Layout, input and visibility remain authoritative while the painted surfaces catch up.
+use super::*;
+use typeditor_theme::contracts::{
+    CycleTrack,
+    MotionKind::{self, Micro, Modal as Dialog, Panel, Popover},
+    MotionPhase::{Enter, Exit},
+    MotionSpec, MotionTokens, MotionTrack,
+};
+
+const TOKENS: MotionTokens = MotionTokens::standard();
+const HIDDEN: Track = Track {
+    motion: MotionTrack::settled(0.),
+    started: None,
+};
+
+/// Absolute age and clamped frame time are deliberately separate. A change
+/// starts its own clock even when another surface is already moving.
+#[derive(Clone, Copy)]
+pub(super) struct Track {
+    motion: MotionTrack,
+    started: Option<Instant>,
+}
+impl Track {
+    pub fn value(self) -> f32 {
+        self.motion.value()
+    }
+    pub fn target(self) -> f32 {
+        self.motion.target()
+    }
+    pub fn is_active(self) -> bool {
+        self.motion.is_active()
+    }
+    pub fn effectively_open(self) -> bool {
+        self.target() > 0.
+    }
+    pub fn mounted(self) -> bool {
+        self.effectively_open() || self.value() > 0.001
+    }
+    pub fn snap(&mut self, value: f32) {
+        self.started = None;
+        self.motion.snap(value);
+    }
+    fn retarget(&mut self, value: f32, spec: MotionSpec) {
+        let previous = self.target();
+        self.motion.retarget(value, spec);
+        if !self.is_active() || previous != self.target() {
+            self.started = None;
+        }
+    }
+    fn advance(&mut self, now: Instant, delta: f32) {
+        if !self.is_active() {
+            return;
+        }
+        let started = self.started.get_or_insert(now);
+        let age = now.saturating_duration_since(*started).as_secs_f32() * 1000.;
+        self.motion.advance_with_deadline(delta.min(age), age);
+    }
+    // A dock lives in logical pixels, so a new endpoint never rescales the
+    // current painted edge. Only direct manipulation bypasses interpolation.
+    fn dock(&mut self, extent: f32, reduced: bool) {
+        let phase = if extent > 0. { Enter } else { Exit };
+        self.retarget(extent, TOKENS.resolve(Panel, phase, reduced));
+    }
+}
+
+pub(super) struct WorkbenchMotion {
+    pub modal: Track,
+    pub exiting_modal: Option<Modal>,
+    pub hud: Track,
+    pub menu: Track,
+    pub exiting_menu: Option<menus::ContextMenu>,
+    pub loading: Track,
+    pub notice: Track,
+    pub notice_key: Option<K>,
+    pub sidebar_dock: Track,
+    pub sidebar_float: Track,
+    pub assistant_dock: Track,
+    pub drawer_dock: Track,
+    pub settings_indicator: Track,
+    pub ai_chip: Track,
+    pub removed_chip: Option<(usize, String)>,
+    pub chip_exit: Track,
+    pub ai_copy_badge: Track,
+    pub ai_focus: Track,
+    pub ai_diff_review: Track,
+    pub review_count: usize,
+    pub ai_trace: Track,
+    pub ai_ambient: CycleTrack,
+    last_tick: Option<Instant>,
+    frame_scheduled: bool,
+    // GPUI can't cancel a queued callback. If motion stops and restarts in
+    // one platform frame, reuse that callback rather than submitting two.
+    queued: bool,
+    #[cfg(test)]
+    pub requests: usize,
+}
+
+fn target(track: &mut Track, visible: bool, kind: MotionKind, reduced: bool) {
+    let phase = if visible { Enter } else { Exit };
+    track.retarget(
+        if visible { 1. } else { 0. },
+        TOKENS.resolve(kind, phase, reduced),
+    );
+}
+
+pub(super) fn offset(kind: MotionKind, track: Track) -> f32 {
+    let phase = if track.target() == 0. { Exit } else { Enter };
+    // Instant and settled tracks never displace their final layout.
+    (1. - track.value()) * TOKENS.resolve(kind, phase, !track.is_active()).offset_px
+}
+
+impl WorkbenchMotion {
+    pub fn new() -> Self {
+        Self {
+            modal: HIDDEN,
+            exiting_modal: None,
+            hud: HIDDEN,
+            menu: HIDDEN,
+            exiting_menu: None,
+            loading: HIDDEN,
+            notice: HIDDEN,
+            notice_key: None,
+            sidebar_dock: HIDDEN,
+            sidebar_float: HIDDEN,
+            assistant_dock: HIDDEN,
+            drawer_dock: HIDDEN,
+            settings_indicator: HIDDEN,
+            ai_chip: HIDDEN,
+            removed_chip: None,
+            chip_exit: HIDDEN,
+            ai_copy_badge: HIDDEN,
+            ai_focus: HIDDEN,
+            ai_diff_review: HIDDEN,
+            review_count: 0,
+            ai_trace: HIDDEN,
+            ai_ambient: CycleTrack::default(),
+            last_tick: None,
+            frame_scheduled: false,
+            queued: false,
+            #[cfg(test)]
+            requests: 0,
+        }
+    }
+
+    pub fn reset_assistant(&mut self) {
+        self.ai_chip = HIDDEN;
+        self.chip_exit = HIDDEN;
+        self.removed_chip = None;
+        self.ai_copy_badge = HIDDEN;
+        self.ai_focus = HIDDEN;
+        self.ai_diff_review = HIDDEN;
+        self.ai_trace = HIDDEN;
+        self.review_count = 0;
+        self.ai_ambient.stop();
+    }
+
+    fn tracks(&mut self) -> [&mut Track; 16] {
+        [
+            &mut self.modal,
+            &mut self.hud,
+            &mut self.menu,
+            &mut self.notice,
+            &mut self.loading,
+            &mut self.sidebar_dock,
+            &mut self.sidebar_float,
+            &mut self.assistant_dock,
+            &mut self.drawer_dock,
+            &mut self.settings_indicator,
+            &mut self.ai_chip,
+            &mut self.chip_exit,
+            &mut self.ai_copy_badge,
+            &mut self.ai_focus,
+            &mut self.ai_diff_review,
+            &mut self.ai_trace,
+        ]
+    }
+
+    pub fn is_active(&mut self) -> bool {
+        self.ai_ambient.is_active() || self.tracks().iter().any(|track| track.is_active())
+    }
+
+    #[cfg(test)]
+    pub fn idle(&self) -> bool {
+        self.last_tick.is_none() && !self.frame_scheduled
+    }
+
+    pub fn pump(&mut self, window: &mut Window, cx: &mut Cx, reduced: bool) {
+        let now = cx.background_executor().now();
+        let delta = self.last_tick.map_or(0., |then| {
+            now.saturating_duration_since(then).as_secs_f32() * 1000.
+        });
+        for track in self.tracks() {
+            if reduced {
+                track.snap(track.target())
+            } else {
+                track.advance(now, delta);
+            }
+        }
+        self.ai_ambient
+            .advance(delta, TOKENS.ambient_period_ms(reduced));
+        // Finish a floating-to-pinned transfer only when the whole dock fits.
+        if self.sidebar_dock.effectively_open() && !self.sidebar_dock.is_active() {
+            self.sidebar_float.snap(0.);
+        }
+        if !self.menu.effectively_open() && !self.menu.is_active() {
+            self.exiting_menu = None;
+        }
+        if !self.chip_exit.is_active() {
+            self.removed_chip = None;
+        }
+        if self.modal.value() == 0. && !self.modal.is_active() {
+            self.exiting_modal = None;
+        }
+        if self.notice.value() == 0. && !self.notice.is_active() {
+            self.notice_key = None;
+        }
+        if self.ai_diff_review.value() == 0. && !self.ai_diff_review.is_active() {
+            self.review_count = 0;
+        }
+        if !self.is_active() {
+            self.last_tick = None;
+            self.frame_scheduled = false;
+            return;
+        }
+        self.last_tick = Some(now);
+        self.frame_scheduled = true;
+        if self.queued {
+            return;
+        }
+        self.queued = true;
+        #[cfg(test)]
+        {
+            self.requests += 1;
+        }
+        // request_animation_frame() is an unconditional on_next_frame(notify).
+        // A weak callback lets a reduced-motion change disarm a pending frame.
+        let view = cx.weak_entity();
+        window.on_next_frame(move |_, cx| {
+            let _ = view.update(cx, |s, cx| {
+                s.motion.queued = false;
+                if std::mem::take(&mut s.motion.frame_scheduled) {
+                    cx.notify();
+                }
+            });
+        });
+    }
+}
+
+impl Workbench {
+    pub(super) fn sync_motion(&mut self, w: &mut Window, cx: &mut Cx) {
+        let reduced = self.settings.reduce || cx.reduce_motion() || !w.is_visible();
+        let placement = self.session.sidebar.read(cx).model().placement();
+        let project = self.session.project.is_some();
+        let split = self.layout.preset == LayoutPreset::Split;
+        let sidebar = (self.session.folder.is_some() || project && split) && placement.visible;
+        let drawer =
+            project && self.session.drawer.open && self.layout.preset != LayoutPreset::Write;
+        let count = if self.assistant.open {
+            self.editor().map_or(0, |e| e.read(cx).inline_diff_count())
+        } else {
+            0
+        };
+        let chips = self.assistant.open && self.has_context(cx);
+        let size = w.viewport_size();
+        let drawer_height = self.drawer_height(f32::from(size.height));
+        let assistant_width = self.assistant_width(f32::from(size.width));
+        let m = &mut self.motion;
+        target(&mut m.modal, self.overlay.modal.is_some(), Dialog, reduced);
+        target(&mut m.hud, project && self.overlay.hud, Popover, reduced);
+        target(&mut m.loading, self.session.loading, Popover, reduced);
+        target(
+            &mut m.notice,
+            self.overlay.notice.is_some(),
+            Popover,
+            reduced,
+        );
+        m.notice_key = self.overlay.notice.or(m.notice_key);
+        target(&mut m.menu, self.overlay.menu.is_some(), Popover, reduced);
+        // Keep one painted sidebar during a pin change. When unpinning,
+        // its new layer starts at the visible extent of the old dock.
+        if sidebar && !placement.pinned && m.sidebar_dock.target() > 0. {
+            m.sidebar_float.snap(
+                m.sidebar_float
+                    .value()
+                    .max((m.sidebar_dock.value() / placement.width).min(1.)),
+            );
+        }
+        m.sidebar_dock.dock(
+            if sidebar {
+                placement.occupied_width()
+            } else {
+                0.
+            },
+            reduced,
+        );
+        let floating = sidebar && (!placement.pinned || m.sidebar_float.value() > 0.);
+        target(&mut m.sidebar_float, floating, Panel, reduced);
+        m.assistant_dock.dock(
+            if self.assistant.open {
+                assistant_width
+            } else {
+                0.
+            },
+            reduced,
+        );
+        m.drawer_dock.dock(
+            if drawer {
+                drawer_height + typeditor_theme::contracts::ISLAND_GAP
+            } else {
+                0.
+            },
+            reduced,
+        );
+        let index = self.settings.category_index();
+        if matches!(self.overlay.modal, Some(Modal::Settings)) && m.modal.value() > 0. {
+            m.settings_indicator
+                .retarget(index, TOKENS.resolve(Micro, Enter, reduced));
+        } else {
+            m.settings_indicator.snap(index);
+        }
+        target(&mut m.ai_chip, chips, Popover, reduced);
+        m.chip_exit
+            .retarget(0., TOKENS.resolve(Popover, Enter, reduced));
+        target(
+            &mut m.ai_copy_badge,
+            self.assistant.open && self.assistant.copied,
+            Micro,
+            reduced,
+        );
+        target(
+            &mut m.ai_focus,
+            self.assistant.open && self.assistant.draft.focus_handle(cx).is_focused(w),
+            Micro,
+            reduced,
+        );
+        if count > 0 {
+            m.review_count = count;
+        }
+        m.ai_diff_review.retarget(
+            if count > 0 { 1. } else { 0. },
+            TOKENS.resolve(Popover, Enter, reduced),
+        );
+        // Height glides symmetrically on both expand and collapse.
+        m.ai_trace.retarget(
+            if self.assistant.open && self.assistant.trace_open {
+                1.
+            } else {
+                0.
+            },
+            TOKENS.resolve(Dialog, Enter, reduced),
+        );
+        if m.assistant_dock.effectively_open()
+            && (self.settings.detecting() || self.assistant.preparing)
+            && !reduced
+        {
+            m.ai_ambient.start()
+        } else {
+            m.ai_ambient.stop()
+        }
+        m.pump(w, cx, reduced);
+        self.check_resize(w, cx);
+    }
+}

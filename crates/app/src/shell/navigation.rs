@@ -30,6 +30,7 @@ fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
 
 impl Workbench {
     pub(super) fn layout(&mut self, preset: LayoutPreset, w: &mut Window, cx: &mut Cx) {
+        self.finish_resize(w, cx);
         self.layout.preset = preset;
         self.layout.temporary = false;
         self.overlay.hud = false;

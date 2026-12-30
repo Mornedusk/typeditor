@@ -92,7 +92,7 @@ pub(super) fn project_window(
     fs::create_dir_all(temp.0.join("src/deeper")).unwrap();
     fs::write(temp.0.join("src/chapter.typ"), "= Nested").unwrap();
     fs::write(temp.0.join("src/deeper/part.typ"), "= Later").unwrap();
-    let mut settings = Settings::default();
+    let mut settings = Settings::load_from(temp.0.join(".cache/test-config/settings.json"));
     settings.reduce = true;
     let (project, doc) = Project::open(
         ProjectConfig::new(&temp.0, "main.typ"),
@@ -286,23 +286,7 @@ fn open_project_stretches_workspace_to_window_height() {
     assert!(visual.debug_bounds("drawer-timing").is_none());
     assert!(panes.size.height > px(400.) && drawer.size.height >= px(120.));
     assert!(panes.bottom() <= drawer.top() && drawer.bottom() <= workspace.bottom());
-    let nav = visual.debug_bounds("settings-nav").unwrap();
-    let first = visual.debug_bounds("settings-tab-0").unwrap();
-    let second = visual.debug_bounds("settings-tab-1").unwrap();
-    assert_eq!(first.left() - nav.left(), px(8.));
-    assert_eq!(first.size.height, px(30.));
-    assert_eq!(second.top() - first.bottom(), px(2.));
-    let mark = visual.debug_bounds("settings-indicator-0").unwrap();
-    assert_eq!(mark.origin - first.origin, gpui::point(px(4.), px(7.)));
-    assert_eq!(mark.size, gpui::size(px(2.), px(16.)));
-    let columns = visual.debug_bounds("settings-columns").unwrap();
-    assert!(columns.size.height > px(500.));
-    for part in ["settings-nav", "settings-content"] {
-        assert_eq!(
-            visual.debug_bounds(part).unwrap().size.height,
-            columns.size.height
-        );
-    }
+    assert_settings_split(&mut visual);
     assert_eq!(
         visual.debug_bounds("assistant-resize").unwrap().size.width,
         px(8.)
@@ -325,6 +309,40 @@ fn open_project_stretches_workspace_to_window_height() {
     click(&mut visual, "settings-tab-1");
     assert!(visual.debug_bounds("primary-font").is_some());
     app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+fn assert_settings_split(visual: &mut gpui::VisualTestContext) {
+    use gpui::px;
+    let dialog = visual.debug_bounds("settings-dialog").unwrap();
+    let header = visual.debug_bounds("settings-header").unwrap();
+    let columns = visual.debug_bounds("settings-columns").unwrap();
+    let nav = visual.debug_bounds("settings-nav").unwrap();
+    let content = visual.debug_bounds("settings-content").unwrap();
+    // The only inset around the header and split is the dialog's 1px border.
+    assert_eq!(dialog.size, gpui::size(px(980.), px(720.)));
+    assert_eq!(header.top(), dialog.top() + px(1.));
+    assert_eq!(header.left(), dialog.left() + px(1.));
+    assert_eq!(header.right(), dialog.right() - px(1.));
+    assert_eq!(header.size.height, px(44.));
+    assert_eq!(columns.top(), header.bottom());
+    assert_eq!(columns.bottom(), dialog.bottom() - px(1.));
+    assert_eq!(nav.left(), header.left());
+    assert_eq!(nav.right(), content.left());
+    assert_eq!(content.right(), header.right());
+    for pane in [nav, content] {
+        assert_eq!(pane.top(), columns.top());
+        assert_eq!(pane.bottom(), columns.bottom());
+    }
+    let first = visual.debug_bounds("settings-tab-0").unwrap();
+    let second = visual.debug_bounds("settings-tab-1").unwrap();
+    assert_eq!(first.left() - nav.left(), px(8.));
+    assert_eq!(first.top() - nav.top(), px(10.));
+    assert_eq!(first.size.height, px(30.));
+    assert_eq!(second.top() - first.bottom(), px(2.));
+    let mark = visual.debug_bounds("settings-indicator-0").unwrap();
+    assert_eq!(mark.origin - first.origin, gpui::point(px(4.), px(7.)));
+    assert_eq!(mark.size, gpui::size(px(2.), px(16.)));
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]
@@ -1630,4 +1648,596 @@ fn reverse_jump_requires_the_displayed_sequence_even_for_an_unchanged_build() {
         });
     }
     app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+mod motion_tests {
+    use super::{WORKFLOW, project_window};
+    use crate::shell::{
+        Cx, K, LayoutPreset, Modal, Workbench,
+        menus::{Command, ContextMenu, MenuRow},
+        title::MenuCommand,
+    };
+    use gpui::{Entity, Focusable, MouseButton, VisualTestContext, Window, point, px, size};
+    use std::time::Duration;
+
+    type Shell = Entity<Workbench>;
+    fn change(
+        v: &mut VisualTestContext,
+        shell: &Shell,
+        change: impl FnOnce(&mut Workbench, &mut Window, &mut Cx),
+    ) {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                change(s, w, cx);
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+    }
+    fn frame(v: &mut VisualTestContext, ms: u64) {
+        v.executor().advance_clock(Duration::from_millis(ms));
+        v.update(|w, cx| w.simulate_next_frame(cx));
+        v.run_until_parked();
+    }
+    fn idle(v: &mut VisualTestContext, shell: &Shell) {
+        let requests = v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            assert!(m.idle(), "animation did not settle");
+            m.requests
+        });
+        change(v, shell, |_, _, _| {});
+        frame(v, 10);
+        v.update(|_, cx| assert_eq!(shell.read(cx).motion.requests, requests));
+    }
+    fn settle(v: &mut VisualTestContext, shell: &Shell) {
+        for _ in 0..6 {
+            frame(v, 30);
+        }
+        idle(v, shell);
+    }
+    fn intermediate(p: f32) {
+        assert!(p > 0. && p < 1., "progress {p}");
+    }
+
+    #[test]
+    fn wall_deadline_is_per_target_and_gpui_reduction_stops_active_motion() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = false;
+            s.show(Modal::Palette, w, cx);
+        });
+        frame(&mut v, 100);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.modal.value()));
+        change(&mut v, &shell, |s, _, _| s.assistant.open = true);
+        frame(&mut v, 80);
+        v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            assert!(!m.modal.is_active());
+            assert_eq!(m.modal.value(), 1.);
+            assert!(m.assistant_dock.is_active());
+        });
+        change(&mut v, &shell, |s, w, cx| s.dismiss(w, cx));
+        frame(&mut v, 200);
+        assert!(v.update(|_, cx| shell.read(cx).motion.exiting_modal.is_none()));
+        idle(&mut v, &shell);
+        change(&mut v, &shell, |s, w, cx| s.show(Modal::Palette, w, cx));
+        frame(&mut v, 12);
+        change(&mut v, &shell, |s, _, cx| {
+            assert!(!s.settings.reduce);
+            cx.set_reduce_motion(true);
+        });
+        idle(&mut v, &shell);
+        assert_eq!(v.update(|_, cx| shell.read(cx).motion.modal.value()), 1.);
+        app.quit();
+    }
+
+    #[test]
+    fn outgoing_drawer_cannot_leave_write_or_change_tabs() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        change(&mut v, &shell, |s, _, _| {
+            s.session.drawer.show(K::DrawerProblems)
+        });
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = false;
+            s.layout(LayoutPreset::Write, w, cx)
+        });
+        frame(&mut v, 4);
+        assert!(v.debug_bounds("drawer-resize").is_none());
+        let log = v.debug_bounds("drawer-log").unwrap();
+        v.simulate_click(log.center(), Default::default());
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.layout.preset, LayoutPreset::Write);
+            assert_eq!(s.session.drawer.tab, K::DrawerProblems);
+            assert!(!s.motion.drawer_dock.effectively_open());
+        });
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("bottom-drawer").is_none());
+        app.quit();
+    }
+
+    #[test]
+    fn motion_workflow_never_saves_to_the_os_settings_location() {
+        // Give the child a real, writable OS settings destination. Changing
+        // the process environment in a parallel test runner would be unsafe.
+        let _lane = WORKFLOW.lock();
+        let sentinel = super::Temp::new();
+        let config = if cfg!(target_os = "macos") {
+            sentinel.0.join("Library/Application Support")
+        } else {
+            sentinel.0.clone()
+        };
+        let external = config.join("typeditor/settings.json");
+        std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+        std::fs::write(&external, b"outside").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("APPDATA", &sentinel.0)
+            .env("USERPROFILE", &sentinel.0)
+            .env("HOME", &sentinel.0)
+            .env("XDG_CONFIG_HOME", &sentinel.0)
+            .args(["--exact","shell::tests::motion_tests::cancelling_resize_commits_once_only_to_private_settings"])
+            .output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        assert_eq!(std::fs::read(external).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn cancelling_resize_commits_once_only_to_private_settings() {
+        let _lane = WORKFLOW.lock();
+        let (temp, app, mut v, shell) = project_window("Hello");
+        let private = temp.0.join(".cache/test-config/settings.json");
+        change(&mut v, &shell, |s, _, cx| {
+            s.assistant.open = true;
+            s.settings.reduce = false;
+            s.settings.persist(cx);
+        });
+        settle(&mut v, &shell);
+        let grip = v.debug_bounds("assistant-resize").unwrap().center();
+        v.simulate_mouse_down(grip, MouseButton::Left, Default::default());
+        for dx in [10., 30.] {
+            v.simulate_mouse_move(
+                grip - point(px(dx), px(0.)),
+                MouseButton::Left,
+                Default::default(),
+            );
+        }
+        v.run_until_parked();
+        let width = v.update(|_, cx| shell.read(cx).settings.assistant_width);
+        assert_eq!(width, 370.);
+        change(&mut v, &shell, |s, w, cx| {
+            s.menu_command(&MenuCommand::Assistant, w, cx)
+        });
+        frame(&mut v, 4);
+        assert!(v.debug_bounds("assistant-resize").is_none());
+        assert!(v.debug_bounds("assistant-panel").is_some());
+        v.simulate_mouse_move(
+            grip - point(px(95.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        v.simulate_mouse_up(grip, MouseButton::Left, Default::default());
+        settle(&mut v, &shell);
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.layout.resize.is_none());
+            assert_eq!(s.settings.assistant_width, width);
+            assert!(!cx.has_active_drag());
+        });
+        let saved: super::Settings =
+            serde_json::from_slice(&std::fs::read(&private).unwrap()).unwrap();
+        assert_eq!(saved.assistant_width, width);
+        app.quit();
+    }
+
+    #[test]
+    fn lost_capture_releases_the_resize_origin_and_retarget_preserves_pixels() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        change(&mut v, &shell, |s, _, _| {
+            s.settings.reduce = false;
+            s.assistant.open = true;
+        });
+        frame(&mut v, 24);
+        let painted = v.debug_bounds("assistant-dock").unwrap().size.width;
+        change(&mut v, &shell, |s, _, _| s.settings.assistant_width = 420.);
+        assert_eq!(
+            v.debug_bounds("assistant-dock").unwrap().size.width,
+            painted
+        );
+        settle(&mut v, &shell);
+        let grip = v.debug_bounds("assistant-resize").unwrap().center();
+        v.simulate_mouse_down(grip, MouseButton::Left, Default::default());
+        for dx in [12., 42.] {
+            v.simulate_mouse_move(
+                grip - point(px(dx), px(0.)),
+                MouseButton::Left,
+                Default::default(),
+            );
+        }
+        v.run_until_parked();
+        v.update(|w, cx| assert!(cx.stop_active_drag(w)));
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.layout.resize.is_none());
+            assert_eq!(s.settings.assistant_width, 462.);
+        });
+        app.quit();
+    }
+
+    #[test]
+    fn menu_exit_restores_focus_and_cannot_execute_retired_commands() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        let open = |v: &mut VisualTestContext, x| {
+            change(v, &shell, |s, w, cx| {
+                s.settings.reduce = false;
+                let item = MenuRow::new(s.t(K::Copy), None, Command::Title(MenuCommand::Assistant));
+                s.open_menu(ContextMenu::new(point(px(x), px(220.)), [item]), w, cx);
+            })
+        };
+        change(&mut v, &shell, |s, w, cx| s.focus_editor(w, cx));
+        open(&mut v, 300.);
+        settle(&mut v, &shell);
+        v.simulate_keystrokes("escape");
+        frame(&mut v, 8);
+        let p = v.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.editor().unwrap().focus_handle(cx).is_focused(w));
+            assert!(s.overlay.menu.is_none());
+            s.motion.menu.value()
+        });
+        intermediate(p);
+        let retired = v.debug_bounds("menu-row-0").unwrap().center();
+        v.simulate_click(retired, Default::default());
+        v.run_until_parked();
+        assert!(!v.update(|_, cx| shell.read(cx).assistant.open));
+        open(&mut v, 600.);
+        assert_eq!(v.update(|_, cx| shell.read(cx).motion.menu.value()), p);
+        assert!(v.debug_bounds("menu-row-0").unwrap().left() > retired.x);
+        settle(&mut v, &shell);
+        v.simulate_click(point(px(50.), px(300.)), Default::default());
+        v.run_until_parked();
+        for ms in [30, 30, 10] {
+            frame(&mut v, ms);
+        }
+        assert!(v.debug_bounds("workbench-menu").is_some());
+        frame(&mut v, 10);
+        assert!(v.debug_bounds("workbench-menu").is_none());
+        idle(&mut v, &shell);
+        app.quit();
+    }
+
+    #[test]
+    fn busy_strip_is_pinned_above_tall_composer_and_stops_on_close() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("012345678901234567890123456789");
+        change(&mut v, &shell, |s, w, cx| s.focus_editor(w, cx));
+        for _ in 0..24 {
+            change(&mut v, &shell, |s, _, cx| s.attach_reference(cx));
+            v.simulate_keystrokes("right");
+        }
+        v.simulate_resize(size(px(510.), px(400.)));
+        change(&mut v, &shell, |s, w, cx| {
+            assert_eq!(s.assistant.references.len(), 24);
+            s.settings.reduce = false;
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("line\n".repeat(32), w, cx));
+            s.assistant.preparing = true;
+        });
+        frame(&mut v, 20);
+        let strip = v.debug_bounds("assistant-busy").unwrap();
+        let thread = v.debug_bounds("assistant-thread").unwrap();
+        let composer = v.debug_bounds("assistant-composer").unwrap();
+        assert!(strip.top() >= thread.bottom() && strip.bottom() <= composer.top());
+        assert!(strip.bottom() <= px(400.) && strip.size.height == px(22.));
+        change(&mut v, &shell, |s, w, cx| {
+            s.menu_command(&MenuCommand::Assistant, w, cx)
+        });
+        assert!(!v.update(|_, cx| shell.read(cx).motion.ai_ambient.is_active()));
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("assistant-busy").is_none());
+        app.quit();
+    }
+
+    #[test]
+    fn modal_exit_reverses_and_settings_indicator_glides_without_idle_frames() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = false;
+            s.show(Modal::Settings, w, cx)
+        });
+        let requests = v.update(|_, cx| shell.read(cx).motion.requests);
+        change(&mut v, &shell, |_, _, _| {});
+        v.update(|_, cx| assert_eq!(shell.read(cx).motion.requests, requests));
+        frame(&mut v, 16);
+        let entered = v.update(|_, cx| shell.read(cx).motion.modal.value());
+        intermediate(entered);
+        change(&mut v, &shell, |s, w, cx| s.dismiss(w, cx));
+        frame(&mut v, 8);
+        let exiting = v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.overlay.modal.is_none() && s.motion.exiting_modal.is_some());
+            s.motion.modal.value()
+        });
+        assert!(0. < exiting && exiting < entered);
+        let old_tab = v.debug_bounds("settings-tab-1").unwrap();
+        v.simulate_click(old_tab.center(), Default::default());
+        v.update(|_, cx| assert_eq!(shell.read(cx).settings.category_index(), 0.));
+        change(&mut v, &shell, |s, w, cx| s.show(Modal::Settings, w, cx));
+        v.update(|_, cx| assert_eq!(shell.read(cx).motion.modal.value(), exiting));
+        frame(&mut v, 12);
+        v.update(|_, cx| assert!(shell.read(cx).motion.modal.value() > exiting));
+        settle(&mut v, &shell);
+        let first = v.debug_bounds("settings-indicator-0").unwrap();
+        let tab = v.debug_bounds("settings-tab-5").unwrap();
+        v.simulate_click(tab.center(), Default::default());
+        frame(&mut v, 16);
+        let y = v.debug_bounds("settings-indicator-5").unwrap().center().y;
+        assert!(y > first.center().y && y < tab.center().y);
+        settle(&mut v, &shell);
+        assert_eq!(
+            v.debug_bounds("settings-indicator-5").unwrap().center().y,
+            tab.center().y
+        );
+        change(&mut v, &shell, |s, w, cx| s.dismiss(w, cx));
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("settings-dialog").is_none());
+        app.quit();
+    }
+
+    #[test]
+    fn hud_and_menu_share_one_frame_and_release_demand() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = false;
+            s.overlay.hud = true;
+            let item = MenuRow::new(s.t(K::Copy), None, Command::CopyPath("main.typ".into()));
+            s.open_menu(ContextMenu::new(point(px(220.), px(240.)), [item]), w, cx);
+        });
+        frame(&mut v, 12);
+        v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            intermediate(m.hud.value());
+            assert_eq!(m.menu.value(), m.hud.value());
+        });
+        let start = v.debug_bounds("performance-hud").unwrap();
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("performance-hud").unwrap().bottom() < start.bottom());
+        v.simulate_keystrokes("escape");
+        change(&mut v, &shell, |s, _, _| s.overlay.hud = false);
+        frame(&mut v, 12);
+        assert!(v.debug_bounds("workbench-menu").is_some());
+        assert!(v.debug_bounds("performance-hud").is_some());
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("performance-hud").is_none());
+        app.quit();
+    }
+
+    #[test]
+    fn panel_tracks_glide_and_grabbing_handles_snaps_their_geometry() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        let sidebar = |v: &mut VisualTestContext, pinned: bool| {
+            change(v, &shell, |s, _, cx| {
+                s.settings.reduce = false;
+                s.session.sidebar.update(cx, |side, cx| {
+                    side.update_model(cx, |m| {
+                        m.set_pinned(pinned);
+                        m.toggle();
+                    })
+                });
+            })
+        };
+        sidebar(&mut v, true);
+        frame(&mut v, 20);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.sidebar_dock.value() / 240.));
+        assert!(v.debug_bounds("sidebar-dock").unwrap().size.width < px(240.));
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("sidebar-island").is_none());
+        sidebar(&mut v, false);
+        frame(&mut v, 10);
+        let left = v.debug_bounds("sidebar-island").unwrap().left();
+        intermediate(v.update(|_, cx| shell.read(cx).motion.sidebar_float.value()));
+        settle(&mut v, &shell);
+        let resting = v.debug_bounds("sidebar-island").unwrap();
+        assert!(left < resting.left());
+        for pinned in [true, false] {
+            change(&mut v, &shell, |s, _, cx| {
+                s.session.sidebar.update(cx, |side, cx| {
+                    side.update_model(cx, |m| m.set_pinned(pinned))
+                });
+            });
+            assert_eq!(v.debug_bounds("sidebar-island"), Some(resting));
+            frame(&mut v, 16);
+            assert_eq!(v.debug_bounds("sidebar-island"), Some(resting));
+            settle(&mut v, &shell);
+            assert_eq!(v.debug_bounds("sidebar-island"), Some(resting));
+        }
+        sidebar(&mut v, false);
+        frame(&mut v, 16);
+        assert!(v.debug_bounds("sidebar-island").is_some());
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("sidebar-island").is_none());
+        sidebar(&mut v, true);
+        change(&mut v, &shell, |s, _, _| {
+            s.assistant.open = true;
+            s.session.drawer.show(K::DrawerProblems)
+        });
+        frame(&mut v, 24);
+        v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            for t in [m.sidebar_dock, m.drawer_dock, m.assistant_dock] {
+                intermediate(t.value() / t.target());
+            }
+        });
+        for selector in ["sidebar-width", "assistant-resize", "drawer-resize"] {
+            assert!(v.debug_bounds(selector).is_none());
+        }
+        // Grab partway through the transition but past the minimum dock sizes.
+        frame(&mut v, 32);
+        for (selector, dx, dy) in [
+            ("sidebar-width", 18., 0.),
+            ("assistant-resize", -18., 0.),
+            ("drawer-resize", 0., -18.),
+        ] {
+            let pt = v.debug_bounds(selector).unwrap().center();
+            let end = pt + point(px(dx), px(dy));
+            v.simulate_mouse_down(pt, MouseButton::Left, Default::default());
+            v.simulate_mouse_move(
+                pt + point(px(dx / 2.), px(dy / 2.)),
+                MouseButton::Left,
+                Default::default(),
+            );
+            v.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            v.simulate_mouse_up(end, MouseButton::Left, Default::default());
+            v.run_until_parked();
+            let pos = v.debug_bounds(selector).unwrap().center();
+            let drift = if dx == 0. {
+                pos.y - end.y
+            } else {
+                pos.x - end.x
+            };
+            assert!(
+                f32::from(drift).abs() <= 1.,
+                "{selector}: {pt:?} -> {end:?}, got {pos:?}"
+            );
+        }
+        v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            for t in [m.sidebar_dock, m.assistant_dock, m.drawer_dock] {
+                assert_eq!(t.value(), t.target());
+                assert!(t.effectively_open());
+                assert!(!t.is_active());
+            }
+        });
+        settle(&mut v, &shell);
+        app.quit();
+    }
+
+    #[test]
+    fn copy_confirmation_holds_without_frames_and_review_fades_after_reject() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Original");
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = false;
+            s.attach_reference(cx);
+            s.assistant
+                .draft
+                .update(cx, |draft, cx| draft.set_value("Proposal", w, cx));
+        });
+        settle(&mut v, &shell);
+        let click = |v: &mut VisualTestContext, id: &'static str| {
+            let center = v.debug_bounds(id).unwrap().center();
+            v.simulate_click(center, Default::default());
+            v.run_until_parked();
+        };
+        click(&mut v, "context-pin-0");
+        frame(&mut v, 16);
+        assert!(v.debug_bounds("context-pin-0").is_none());
+        assert!(v.debug_bounds("context-exit").is_some());
+        assert!(v.update(|_, cx| shell.read(cx).assistant.references.is_empty()));
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("context-exit").is_none());
+        click(&mut v, "copy-draft");
+        frame(&mut v, 16);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.ai_copy_badge.value()));
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("copy-confirmed").is_some());
+        frame(&mut v, 1200);
+        assert!(v.debug_bounds("copy-confirmed").is_some());
+        change(&mut v, &shell, |s, w, cx| {
+            s.assistant.draft.update(cx, |draft, cx| draft.focus(w, cx));
+        });
+        frame(&mut v, 16);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.ai_focus.value()));
+        v.simulate_input("!");
+        v.run_until_parked();
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("copy-confirmed").is_none());
+        click(&mut v, "preview-edit");
+        frame(&mut v, 16);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.ai_diff_review.value()));
+        settle(&mut v, &shell);
+        click(&mut v, "reject-all");
+        frame(&mut v, 16);
+        intermediate(v.update(|_, cx| shell.read(cx).motion.ai_diff_review.value()));
+        assert!(v.debug_bounds("reject-all").is_some());
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("reject-all").is_none());
+        app.quit();
+    }
+
+    #[test]
+    fn ambient_stops_with_preparation_and_reduced_motion_disarms_all_tracks() {
+        let _lane = WORKFLOW.lock();
+        let (_temp, app, mut v, shell) = project_window("Hello");
+        change(&mut v, &shell, |s, _, cx| {
+            s.settings.reduce = false;
+            s.attach_reference(cx);
+            s.assistant.preparing = true;
+            s.assistant.trace_open = true;
+        });
+        frame(&mut v, 16);
+        assert!(v.debug_bounds("assistant-busy").is_some());
+        let phase = v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            intermediate(m.ai_chip.value());
+            intermediate(m.ai_trace.value());
+            assert!(m.ai_ambient.is_active());
+            assert_ne!(
+                m.ai_ambient.staggered_dot(0, 3),
+                m.ai_ambient.staggered_dot(1, 3)
+            );
+            m.ai_ambient.phase()
+        });
+        frame(&mut v, 20);
+        v.update(|_, cx| assert!(shell.read(cx).motion.ai_ambient.phase() > phase));
+        v.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        v.run_until_parked();
+        v.update(|_, cx| assert!(shell.read(cx).motion.idle()));
+        v.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        v.run_until_parked();
+        frame(&mut v, 12);
+        v.update(|_, cx| assert!(shell.read(cx).motion.ai_ambient.is_active()));
+        change(&mut v, &shell, |s, _, _| s.assistant.preparing = false);
+        settle(&mut v, &shell);
+        assert!(v.debug_bounds("assistant-busy").is_none());
+        change(&mut v, &shell, |s, _, _| {
+            s.assistant.preparing = true;
+            s.overlay.hud = true;
+            s.session.drawer.show(K::DrawerProblems)
+        });
+        frame(&mut v, 12);
+        change(&mut v, &shell, |s, w, cx| {
+            s.settings.reduce = true;
+            s.show(Modal::Palette, w, cx)
+        });
+        idle(&mut v, &shell);
+        v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            assert_eq!(m.ai_ambient.phase(), 0.);
+            assert!(!m.ai_ambient.is_active());
+            assert_eq!(m.modal.value(), 1.);
+            assert_eq!(m.drawer_dock.value(), m.drawer_dock.target());
+            assert!(m.drawer_dock.effectively_open());
+            assert_eq!(m.hud.value(), 0.);
+        });
+        change(&mut v, &shell, |s, w, cx| s.dismiss(w, cx));
+        v.update(|_, cx| {
+            let m = &shell.read(cx).motion;
+            assert!(m.exiting_modal.is_none());
+            assert_eq!(m.modal.value(), 0.);
+        });
+        idle(&mut v, &shell);
+        app.quit();
+    }
 }

@@ -253,41 +253,43 @@ impl Workbench {
             .px_0()
             .aria_label(self.t(K::Close))
             .child(chrome::icon("x", 14., self.ui().text_secondary));
-        surface::floating_card(self.theme)
-            .debug_selector(|| "performance-hud".into())
-            .absolute()
-            .right(px(EDGE))
-            .bottom(px(BOTTOM))
-            .w(px(width))
-            .max_h(px(height))
-            .p(px(PADDING))
-            .occlude()
-            .child(
-                row()
-                    .h(px(HEADER))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.t(K::Performance)),
-                    )
-                    .child(close),
-            )
-            .child(table)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |_, _, _, cx| {
-                        let elapsed = start.elapsed();
-                        samples.update(cx, |hud, _| hud.observe(elapsed));
-                    },
+        surface::popover(
+            self.theme,
+            self.motion.hud,
+            surface::PopoverOrigin::AnchoredBottom(BOTTOM),
+        )
+        .debug_selector(|| "performance-hud".into())
+        .right(px(EDGE))
+        .w(px(width))
+        .max_h(px(height))
+        .p(px(PADDING))
+        .occlude()
+        .child(
+            row()
+                .h(px(HEADER))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.t(K::Performance)),
                 )
-                .absolute()
-                .size(px(1.)),
+                .child(close),
+        )
+        .child(table)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |_, _, _, cx| {
+                    let elapsed = start.elapsed();
+                    samples.update(cx, |hud, _| hud.observe(elapsed));
+                },
             )
+            .absolute()
+            .size(px(1.)),
+        )
     }
 
     fn metrics_table(

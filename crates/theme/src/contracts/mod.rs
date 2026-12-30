@@ -1,7 +1,10 @@
 //! Renderer-independent, semantic UI contracts. Theme providers and the
 //! application-level locale loader live under the tokens feature.
 mod i18n;
+pub mod motion;
+
 pub use i18n::*;
+pub use motion::*;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ThemeMode {

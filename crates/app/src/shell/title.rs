@@ -170,6 +170,7 @@ impl Workbench {
             Assistant => {
                 self.assistant.open = !self.assistant.open;
                 if !self.assistant.open {
+                    self.finish_resize(w, cx);
                     self.focus_editor(w, cx)
                 }
                 cx.notify()

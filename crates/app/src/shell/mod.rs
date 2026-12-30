@@ -6,6 +6,7 @@ mod chrome;
 mod dialogs;
 mod drawer;
 mod menus;
+mod motion;
 mod perf_hud;
 mod status_bar;
 mod surface;
@@ -195,8 +196,7 @@ struct WorkspaceSession {
 struct LayoutState {
     preview_visible: bool,
     window_active: bool,
-    resize_origin: Option<(Point<Pixels>, f32)>,
-    width_dirty: bool,
+    resize: Option<resize::Resize>,
     preset: LayoutPreset,
     fraction: f32,
     temporary: bool,
@@ -227,6 +227,10 @@ struct AssistantState {
     open: bool,
     origin: Option<PathBuf>,
     refused: bool,
+    trace_open: bool,
+    preparing: bool,
+    copied: bool,
+    _draft_events: Subscription,
     references: Vec<assistant::Reference>,
     draft: Entity<gpui_component::input::TextareaState>,
 }
@@ -245,6 +249,7 @@ struct ActivityState {
 }
 
 pub struct Workbench {
+    motion: motion::WorkbenchMotion,
     focus: FocusHandle,
     settings: Settings,
     theme: Theme,
@@ -303,8 +308,7 @@ impl LayoutState {
         Self {
             preview_visible: true,
             window_active: w.is_window_active(),
-            resize_origin: None,
-            width_dirty: false,
+            resize: None,
             preset: LayoutPreset::Split,
             fraction: METRICS.editor_fraction,
             temporary: false,
@@ -342,6 +346,7 @@ impl Workbench {
     fn new(settings: Settings, tr: I18nBundle, w: &mut Window, cx: &mut Cx) -> Self {
         let theme = settings.theme();
         let mut shell = Self {
+            motion: motion::WorkbenchMotion::new(),
             session: WorkspaceSession::new(theme, &tr, &settings, w, cx),
             layout: LayoutState::new(w),
             nav: NavSync::default(),
@@ -376,6 +381,19 @@ impl Workbench {
     fn bind_inputs(&self, w: &mut Window, cx: &mut Cx) -> Vec<Subscription> {
         let weak = cx.weak_entity();
         vec![
+            cx.observe_window_activation(w, |s, w, cx| {
+                if !w.is_window_active() {
+                    s.finish_resize(w, cx);
+                }
+            }),
+            cx.observe_window_visibility(w, |s, visibility, w, cx| {
+                if visibility.is_visible() {
+                    cx.notify();
+                } else {
+                    // Hidden windows may never receive the next paint callback.
+                    s.sync_motion(w, cx);
+                }
+            }),
             cx.subscribe(&self.home.search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.intercept_keystrokes(move |event, w, cx| {
                 let _ = weak.update(cx, |s, cx| s.shortcut(event, w, cx));

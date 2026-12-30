@@ -26,6 +26,7 @@ macro_rules! sync_gpui_theme {
         if ::gpui_component::Theme::global(cx).mode != mode {
             ::gpui_component::Theme::change(mode, None, cx);
         }
+        let reduced = cx.reduce_motion();
         ::gpui_component::Theme::update(cx, |theme| {
             let ui = provider.ui();
             let palette = $crate::tokens::Theme::new(provider.mode());
@@ -117,7 +118,7 @@ macro_rules! sync_gpui_theme {
             theme.radius = ::gpui::px($crate::tokens::BUTTON_RADIUS);
             theme.radius_lg = ::gpui::px($crate::tokens::DIALOG_RADIUS);
             theme.focus_ring = true;
-            theme.motion.duration_fast = $crate::tokens::hover_duration(false);
+            theme.motion.duration_fast = $crate::tokens::hover_duration(reduced);
         });
     }};
 }

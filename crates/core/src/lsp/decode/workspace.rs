@@ -89,6 +89,13 @@ fn workspace(r: &Reply<'_>, v: &Value) -> Result<LspWorkspaceEdit> {
         let change = changes.entry(k).or_insert_with(|| LspFileTextEdit {
             path,
             version,
+            base_digest: Some({
+                let mut hasher = blake3::Hasher::new();
+                for chunk in text.chunks() {
+                    hasher.update(chunk.as_bytes());
+                }
+                *hasher.finalize().as_bytes()
+            }),
             edits: vec![],
         });
         for item in edits
@@ -138,4 +145,52 @@ pub(in crate::lsp) fn actions(r: Reply<'_>) -> Result<Vec<LspCodeAction>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_edits_bind_utf16_ranges_to_open_and_disk_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = dir.path().join("open.typ");
+    let closed = dir.path().join("closed.typ");
+    let unsaved = format!("🙂calc\r\n{}", "文".repeat(4096));
+    let disk = "🙂calc\n";
+    std::fs::write(&open, "🙂safe").unwrap();
+    std::fs::write(&closed, disk).unwrap();
+    let docs = HashMap::from([(
+        key(&open),
+        Document {
+            path: open.clone(),
+            text: Rope::from(unsaved.as_str()),
+            version: 3,
+        },
+    )]);
+    let edits = json!([{"range":{
+        "start":{"line":0,"character":2},"end":{"line":0,"character":6}
+    },"newText":"sum"}]);
+    let batch = rename(Reply {
+        value: json!({"documentChanges":[
+            {"textDocument":{"uri":uri(&open).unwrap(),"version":3},"edits":edits},
+            {"textDocument":{"uri":uri(&closed).unwrap(),"version":null},"edits":edits}
+        ]}),
+        text: &docs[&key(&open)].text,
+        encoding: Encoding::Utf16,
+        docs: &docs,
+        config: &LspConfig::default(),
+        inferred: vec![],
+    })
+    .unwrap();
+    assert_eq!(batch.changes.len(), 2);
+    for (path, expected) in [(open, unsaved.as_str()), (closed, disk)] {
+        let file = batch
+            .changes
+            .iter()
+            .find(|f| key(&f.path) == key(&path))
+            .unwrap();
+        assert_eq!(file.edits[0].range_utf8, 4..8);
+        assert_eq!(
+            file.base_digest,
+            Some(*blake3::hash(expected.as_bytes()).as_bytes())
+        );
+    }
 }

@@ -1,4 +1,4 @@
-use crate::contracts::{LspConfig, LspStatus};
+use crate::contracts::{BUNDLED_TINYMIST_VERSION, LspConfig, LspStatus};
 use std::path::{Path, PathBuf};
 
 const BINARY: &str = if cfg!(windows) {
@@ -6,6 +6,13 @@ const BINARY: &str = if cfg!(windows) {
 } else {
     "tinymist"
 };
+
+pub(super) fn explicit_path(config: &LspConfig) -> Option<&Path> {
+    config
+        .override_path
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+}
 
 pub(super) fn locate(config: &LspConfig) -> Result<PathBuf, LspStatus> {
     let exe = std::env::current_exe().ok();
@@ -23,11 +30,11 @@ pub(super) fn locate(config: &LspConfig) -> Result<PathBuf, LspStatus> {
             .join("../../target/sidecar")
             .join(BINARY),
     );
-    select(config.override_path.as_deref(), candidates)
+    select(explicit_path(config), candidates)
 }
 
 fn select(explicit: Option<&Path>, candidates: Vec<PathBuf>) -> Result<PathBuf, LspStatus> {
-    if let Some(path) = explicit.filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(path) = explicit {
         return (path.is_absolute() && path.is_file())
             .then(|| path.to_owned())
             .ok_or_else(|| LspStatus::Unavailable {
@@ -40,7 +47,7 @@ fn select(explicit: Option<&Path>, candidates: Vec<PathBuf>) -> Result<PathBuf, 
     candidates.into_iter()
         .find(|p| p.is_absolute() && p.is_file())
         .ok_or_else(|| LspStatus::Unavailable {
-            reason: "Tinymist 0.15 is missing. Build the bundled sidecar or configure its absolute path.".into(),
+            reason: format!("Tinymist {BUNDLED_TINYMIST_VERSION} is missing. Build the bundled sidecar or configure its absolute path."),
         })
 }
 
@@ -52,6 +59,10 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert!(select(None, vec![]).is_err());
         assert!(select(Some(Path::new("git")), vec![exe.clone()]).is_err());
-        assert_eq!(select(Some(Path::new("")), vec![exe.clone()]), Ok(exe));
+        let config = LspConfig {
+            override_path: Some(PathBuf::new()),
+            ..Default::default()
+        };
+        assert_eq!(select(explicit_path(&config), vec![exe.clone()]), Ok(exe));
     }
 }

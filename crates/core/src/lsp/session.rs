@@ -148,13 +148,19 @@ impl Session {
         };
         let info = &init["serverInfo"];
         let version = info["version"].as_str().unwrap_or_default();
-        if info["name"] != "tinymist"
-            || !version
-                .strip_prefix("0.15.")
-                .is_some_and(|n| n.parse::<u32>().is_ok())
-        {
+        let (compatible, expected) = if locate::explicit_path(&self.config).is_some() {
+            let patch = version.strip_prefix("0.15.");
+            (patch.is_some_and(|n| n.parse::<u32>().is_ok()), "0.15.x")
+        } else {
+            (
+                version == BUNDLED_TINYMIST_VERSION,
+                BUNDLED_TINYMIST_VERSION,
+            )
+        };
+        if info["name"] != "tinymist" || !compatible {
+            self.shutdown(io);
             return Err(LspStatus::Unavailable {
-                reason: format!("Expected Tinymist 0.15.x, received {info}"),
+                reason: format!("Expected Tinymist {expected}, received {info}"),
             });
         }
         self.encoding = match init["capabilities"]["positionEncoding"].as_str() {

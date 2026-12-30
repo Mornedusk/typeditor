@@ -538,17 +538,7 @@ impl Sidebar {
                     .text_color(rgb(ui.text_muted))
                     .child(self.text(status)),
             );
-        let version = div()
-            .h(px(20.))
-            .line_height(px(18.))
-            .border_1()
-            .border_color(rgb(ui.border_subtle))
-            .px(px(6.))
-            .rounded(px(ROW_RADIUS))
-            .bg(rgb(ui.bg_window))
-            .text_color(rgb(ui.text_primary))
-            .text_size(px(11.))
-            .child(pkg.version().to_string());
+        let version = package_version(self.mode).child(pkg.version().to_string());
         line.child(title)
             .child(self.action_button(id, Command::CycleVersion, Key::PackageVersion, version, cx))
             .child(self.action_button(
@@ -569,6 +559,21 @@ impl Sidebar {
             })
             .into_any_element()
     }
+}
+
+pub(super) fn package_version(mode: ThemeMode) -> Div {
+    let palette = typeditor_theme::tokens::Theme::new(mode);
+    let ui = palette.ui();
+    div()
+        .h(px(20.))
+        .line_height(px(18.))
+        .border_1()
+        .border_color(rgb(palette.control_border()))
+        .px(px(6.))
+        .rounded(px(ROW_RADIUS))
+        .bg(rgb(ui.bg_window))
+        .text_color(rgb(ui.text_primary))
+        .text_size(px(11.))
 }
 
 fn title(name: &str) -> Div {

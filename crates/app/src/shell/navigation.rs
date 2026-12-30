@@ -75,8 +75,47 @@ fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
 }
 
 #[cfg(feature = "desktop")]
+fn retained_offset(current: &str, retained: &str, byte: usize) -> Option<usize> {
+    // Include the character under the cursor. An empty prefix/suffix alone
+    // would make any insertion at the start/end look like a match.
+    let tail = current.get(byte..)?;
+    let end = byte + tail.chars().next().map_or(0, char::len_utf8);
+    let prefix = end > 0 && retained.starts_with(&current[..end]);
+    let suffix = !tail.is_empty() && retained.ends_with(tail);
+    match (prefix, suffix) {
+        (true, true) if current.len() != retained.len() => return None,
+        (true, _) => return Some(byte),
+        (_, true) => return Some(retained.len() - tail.len()),
+        _ => {}
+    }
+
+    // Edits on both sides can leave an intact line in the middle. Require
+    // a unique full line in both versions, including its indentation.
+    let start = current[..byte].rfind('\n').map_or(0, |i| i + 1);
+    let line = current[start..].lines().next()?;
+    let column = byte - start;
+    if line.trim().is_empty() || column > line.len() {
+        return None;
+    }
+    let unique = |text: &str| {
+        let mut offset = 0;
+        let mut found = None;
+        for part in text.split_inclusive('\n') {
+            if part.trim_end_matches(['\r', '\n']) == line && found.replace(offset).is_some() {
+                return None;
+            }
+            offset += part.len();
+        }
+        found
+    };
+    unique(current)?;
+    Some(unique(retained)? + column)
+}
+
+#[cfg(feature = "desktop")]
 fn resolve_position(
     compiler: &Compiler,
+    vfs: &Vfs,
     lease: &IdeLease,
     mut q: CursorQuery,
     page: u32,
@@ -87,7 +126,22 @@ fn resolve_position(
         typeditor_core::compiler::nearest_visible(&hits, page..=page, page)
     };
     let snapshot = &lease.snapshot;
-    q.build_id = snapshot.id;
+    let rev = snapshot.source_map.get(&q.file_id)?.rev;
+    if snapshot.id != q.build_id {
+        if !explicit {
+            return None;
+        }
+        let (current_rev, current) = vfs.source(q.file_id).ok()?;
+        if current_rev != q.rev {
+            return None;
+        }
+        let retained = lease.world.source(q.file_id).ok()?;
+        q.byte_offset = retained_offset(current.text(), retained.text(), q.byte_offset)?;
+        q.build_id = snapshot.id;
+        q.rev = rev;
+    } else if q.rev != rev {
+        return None;
+    }
     let exact = hit(q);
     if !explicit || exact.is_some() {
         return exact;
@@ -101,10 +155,10 @@ fn resolve_position(
         .filter(|e| e.file_id == q.file_id && e.byte_offset <= q.byte_offset && e.page.is_some())
         .max_by_key(|e| e.byte_offset);
     let source = lease.world.source(q.file_id).ok()?;
-    q.rev = snapshot.source_map.get(&q.file_id)?.rev;
-    let offset = source
-        .text()
-        .floor_char_boundary(q.byte_offset.min(source.text().len()));
+    let offset = q.byte_offset;
+    if !source.text().is_char_boundary(offset) {
+        return None;
+    }
     let root = typst_syntax::LinkedNode::new(source.root());
     let leaf = root
         .leaf_at(offset, typst_syntax::Side::After)
@@ -136,6 +190,90 @@ fn resolve_position(
             y_pt: 0.,
         })
     })
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[::core::prelude::v1::test]
+fn retained_offsets_require_verified_utf8_context() {
+    assert_eq!(retained_offset("文a new", "文a old", 3), Some(3));
+    assert_eq!(retained_offset("文a new", "文a old", 1), None);
+    assert_eq!(retained_offset("文a new", "文a old", 99), None);
+    assert_eq!(retained_offset("a\n文🙂\nz", "bb\r\n文🙂\r\ny", 5), Some(7));
+    assert_eq!(retained_offset("a\n文🙂\nz", "b\n文🙂\n文🙂\ny", 5), None);
+    assert_eq!(retained_offset("a\nnew\nz", "a\nold\nz", 3), None);
+    assert_eq!(retained_offset("new\ntext", "text", 0), None);
+    assert_eq!(retained_offset("text\nnew", "text", 8), None);
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[::core::prelude::v1::test]
+fn retained_jump_tracks_first_page_after_a_failing_prefix() {
+    use super::tests::{Temp, WORKFLOW, wait};
+    let _lane = WORKFLOW.lock();
+    let temp = Temp::new();
+    let text = "First page\n#pagebreak()\nSecond page\n#pagebreak()\nFinal paragraph";
+    std::fs::write(temp.0.join("main.typ"), text).unwrap();
+    let project = temp.open();
+    let old = wait(&project, project.wanted);
+    let id = project.vfs.main();
+    let prefix = format!("#missing_variable\n// {}\n", "padding ".repeat(20));
+    assert_eq!(prefix.len(), 182);
+    let wanted = project
+        .vfs
+        .apply_edit(EditTxn {
+            id,
+            base_rev: FileRev(0),
+            new_rev: FileRev(1),
+            range_utf8: 0..0,
+            inserted: prefix.clone().into(),
+            rope_snapshot: None,
+        })
+        .unwrap();
+    project
+        .compiler
+        .request(wanted, BuildTrigger::Edit)
+        .unwrap();
+    let failure = wait(&project, wanted);
+    assert_eq!(failure.outcome, CompileOutcome::Failure);
+    let snapshot = failure.last_success.as_ref().unwrap();
+    assert_eq!(snapshot.id, old.id);
+    assert_eq!(snapshot.pages.len(), 3);
+    let lease = project
+        .compiler
+        .ide_lease(snapshot.id, snapshot.sequence)
+        .unwrap();
+    let q = CursorQuery {
+        build_id: wanted,
+        query_id: 1,
+        file_id: id,
+        rev: FileRev(1),
+        byte_offset: prefix.len() + 2,
+    };
+    let lookup = |query, explicit| {
+        resolve_position(&project.compiler, &project.vfs, &lease, query, 3, explicit)
+    };
+    assert_eq!(lookup(q, true).unwrap().page_1based, 1);
+    assert!(lookup(q, false).is_none());
+    assert!(
+        lookup(
+            CursorQuery {
+                byte_offset: 2,
+                ..q
+            },
+            true
+        )
+        .is_none()
+    );
+    assert!(
+        lookup(
+            CursorQuery {
+                rev: FileRev(0),
+                ..q
+            },
+            true
+        )
+        .is_none()
+    );
 }
 
 impl Workbench {
@@ -577,19 +715,20 @@ impl Workbench {
             self.nav.follow_serial += 1;
             let serial = self.nav.follow_serial;
             let compiler = p.compiler.clone();
+            let vfs = p.vfs.clone();
             let page = canvas.read(cx).current_page().unwrap_or(1);
             work(
                 w,
                 cx,
                 move || {
                     let lease = compiler.ide_lease(build, sequence).ok()?;
-                    let pos = resolve_position(&compiler, &lease, q, page, explicit);
+                    let pos = resolve_position(&compiler, &vfs, &lease, q, page, explicit);
                     compiler.ide_lease(build, sequence).ok()?;
                     pos
                 },
                 move |s, pos, _, cx| {
-                    let (Some(canvas), Some(editor), Some(p), Some(pos)) =
-                        (&s.session.canvas, s.editor(), &s.session.project, pos)
+                    let (Some(canvas), Some(editor), Some(p)) =
+                        (&s.session.canvas, s.editor(), &s.session.project)
                     else {
                         return;
                     };
@@ -610,6 +749,12 @@ impl Workbench {
                     {
                         return;
                     }
+                    let Some(pos) = pos else {
+                        if explicit && build != q.build_id {
+                            s.nav.settled = Some(jump);
+                        }
+                        return;
+                    };
                     let target = beacon(pos, s.now());
                     canvas.update(cx, |v, cx| {
                         if explicit {

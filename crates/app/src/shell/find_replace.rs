@@ -288,7 +288,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn find_widget(&self, cx: &Cx) -> Option<Div> {
+    pub(super) fn find_widget(&self, cx: &Cx) -> Option<AnyElement> {
         let bar = &self.find;
         let (editor, _) = bar.target.as_ref()?;
         let mode = self.theme.mode();
@@ -437,20 +437,54 @@ impl Workbench {
                     )),
             );
         }
+        let mut widget = typeditor_theme::tokens::popup_frame(mode)
+            .track_focus(&bar.focus)
+            .tab_group()
+            .debug_selector(|| "find-widget".into())
+            .occlude()
+            .w(px((width - 36.).clamp(0., 480.)))
+            .p(px(5.))
+            .border_color(rgb(mode.surfaces().control_border))
+            .text_color(rgb(ui.text_primary))
+            .child(row().gap(px(4.)).child(expand).child(lines))
+            .into_any_element();
+        let editor = editor.clone();
+        // The editor prepaints first, so both the revealed match and the
+        // responsive row count belong to this frame, even after a resize.
         Some(
-            typeditor_theme::tokens::popup_frame(mode)
-                .track_focus(&bar.focus)
-                .tab_group()
-                .debug_selector(|| "find-widget".into())
-                .absolute()
-                .top(px(8.))
-                .right(px(18.))
-                .occlude()
-                .w(px((width - 36.).clamp(0., 480.)))
-                .p(px(5.))
-                .border_color(rgb(mode.surfaces().control_border))
-                .text_color(rgb(ui.text_primary))
-                .child(row().gap(px(4.)).child(expand).child(lines)),
+            canvas(
+                move |viewport, w, cx| {
+                    let bar = widget.layout_as_root(
+                        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                        w,
+                        cx,
+                    );
+                    let target = editor.update(cx, |view, cx| {
+                        if let Some(anchor) = view.selection_pill_anchor() {
+                            return Some(anchor.first_row.union(&anchor.last_row));
+                        }
+                        let selection = view.selected_text_range(false, w, cx)?;
+                        view.bounds_for_range(selection.range, viewport, w, cx)
+                    });
+                    let gap = px(8.);
+                    let top = viewport.top() + gap;
+                    let bottom = viewport.bottom() - gap - bar.height;
+                    let below = target.is_some_and(|r| {
+                        let above_space = r.top() - (top + bar.height);
+                        r.bottom() > viewport.top()
+                            && above_space < gap
+                            && bottom - r.bottom() > above_space
+                    });
+                    let x = (viewport.right() - px(14.) - bar.width).max(viewport.left());
+                    let y = if below { bottom } else { top };
+                    widget.prepaint_at(point(x, y), w, cx);
+                    widget
+                },
+                |_, mut widget, w, cx| widget.paint(w, cx),
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element(),
         )
     }
 }
@@ -459,6 +493,54 @@ impl Workbench {
 mod tests {
     use crate::shell::tests::{WORKFLOW, project_window};
     use gpui::{Focusable, px, size};
+
+    #[test]
+    fn replace_bar_clears_the_active_row_in_both_themes() {
+        let _lane = WORKFLOW.lock();
+        let source = "= 示例\n\n这里研究螺旋波\n四\n五\n六\n七\n八\n九\n另一个螺旋波";
+        for light in [false, true] {
+            let (_dir, app, mut v, shell) = project_window(source);
+            let editor = v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.change_settings(w, cx, |settings| settings.light = light);
+                    let editor = s.editor().unwrap();
+                    editor.update(cx, |e, cx| e.select_range(0..0, w, cx));
+                    editor
+                })
+            });
+            v.run_until_parked();
+            v.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-h"
+            } else {
+                "ctrl-h"
+            });
+            v.simulate_input("螺旋波");
+            for (index, at_bottom) in [(1, true), (2, false), (1, true)] {
+                v.run_until_parked();
+                let row = v.update(|_, cx| {
+                    let view = editor.read(cx);
+                    assert_eq!(view.find_status().active_1based, index);
+                    let anchor = view.selection_pill_anchor().unwrap();
+                    assert_eq!(&source[anchor.range_utf8], "螺旋波");
+                    anchor.first_row
+                });
+                let bar = v.debug_bounds("find-widget").unwrap();
+                let viewport = v.debug_bounds("editor-viewport").unwrap();
+                assert!(v.debug_bounds("find-replace").is_some());
+                assert_eq!(bar.right(), viewport.right() - px(14.));
+                if at_bottom {
+                    assert!(row.top() < viewport.top() + px(8.) + bar.size.height);
+                    assert_eq!(bar.bottom(), viewport.bottom() - px(8.));
+                    assert!(bar.top() >= row.bottom() + px(8.));
+                } else {
+                    assert_eq!(bar.top(), viewport.top() + px(8.));
+                    assert!(bar.bottom() + px(8.) <= row.top());
+                }
+                v.simulate_keystrokes("enter");
+            }
+            app.quit();
+        }
+    }
 
     #[test]
     fn multiline_scope_is_stable_through_replace_and_invalid_regex() {

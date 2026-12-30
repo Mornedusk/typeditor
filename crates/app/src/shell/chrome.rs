@@ -808,7 +808,7 @@ impl Workbench {
             }))
             .on_action(cx.listener(Self::menu_command))
             .on_action(cx.listener(|s, _: &gpui_component::dialog::Cancel, w, cx| {
-                if matches!(s.overlay.modal, Some(Modal::Settings)) {
+                if matches!(s.overlay.modal, Some(Modal::Settings | Modal::About)) {
                     s.dismiss(w, cx)
                 } else {
                     cx.propagate()

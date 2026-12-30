@@ -92,7 +92,7 @@ pub(super) fn project_window(
     gpui::VisualTestContext,
     gpui::Entity<super::Workbench>,
 ) {
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext, px, size};
+    use gpui::{px, size};
 
     let temp = Temp::new();
     fs::write(temp.0.join("main.typ"), source).unwrap();
@@ -110,23 +110,8 @@ pub(super) fn project_window(
     .unwrap();
     let publication = wait(&project, project.wanted);
     assert!(publication.last_success.is_some());
-    let bundle = settings.bundle();
-    let theme = settings.theme();
-    let mut app = TestAppContext::single();
-    app.update(|cx| {
-        gpui_component::init(cx);
-        typeditor_theme::sync_gpui_theme!(cx, &theme, &bundle);
-    });
     let viewport = size(px(1440.), px(900.));
-    let mut workbench = None;
-    let window = app.open_window(viewport, |w, cx| {
-        let shell = cx.new(|cx| super::Workbench::new(settings, bundle, w, cx));
-        workbench = Some(shell.clone());
-        gpui_component::Root::new(shell, w, cx)
-    });
-    let shell = workbench.unwrap();
-    let mut visual = VisualTestContext::from_window(*window, &app);
-    visual.run_until_parked();
+    let (app, mut visual, shell) = welcome_window(settings, viewport);
     assert!(visual.debug_bounds("welcome-body").unwrap().size.height > px(700.));
     assert!(visual.debug_bounds("title-search").is_none());
     visual.update(|_, cx| {
@@ -156,6 +141,35 @@ pub(super) fn project_window(
     });
     visual.run_until_parked();
     (temp, app, visual, shell)
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+pub(super) fn welcome_window(
+    settings: Settings,
+    viewport: gpui::Size<gpui::Pixels>,
+) -> (
+    gpui::TestAppContext,
+    gpui::VisualTestContext,
+    gpui::Entity<super::Workbench>,
+) {
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    let bundle = settings.bundle();
+    let theme = settings.theme();
+    let mut app = TestAppContext::single();
+    app.update(|cx| {
+        gpui_component::init(cx);
+        typeditor_theme::sync_gpui_theme!(cx, &theme, &bundle);
+    });
+    let mut workbench = None;
+    let window = app.open_window(viewport, |w, cx| {
+        let shell = cx.new(|cx| super::Workbench::new(settings, bundle, w, cx));
+        workbench = Some(shell.clone());
+        gpui_component::Root::new(shell, w, cx)
+    });
+    let shell = workbench.expect("workbench created");
+    let visual = VisualTestContext::from_window(*window, &app);
+    visual.run_until_parked();
+    (app, visual, shell)
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]

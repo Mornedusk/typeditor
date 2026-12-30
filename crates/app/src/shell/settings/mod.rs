@@ -5,8 +5,10 @@ mod controls;
 mod fonts;
 mod harnesses;
 mod runtime;
+mod toolchains;
 pub(super) use composer::{HarnessChoice, USAGE_WIDTH};
 use harnesses::AgentSettings;
+pub(super) use runtime::LspSettingsChanged;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -39,12 +41,16 @@ const CJK: &str = if cfg!(windows) {
     "Noto Sans CJK SC"
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Category {
     #[default]
     General,
+    Interface,
     Editor,
+    Typography,
+    Hints,
     Compiler,
+    Sources,
     Preview,
     Agent,
     Shortcuts,
@@ -64,6 +70,9 @@ enum EditField {
     AgentMode,
     AgentArg(usize),
     Delay,
+    Tinymist,
+    Cache,
+    FontPath(usize),
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +118,9 @@ enum Standard {
 #[derive(Clone, Default)]
 pub(super) struct SettingsDialogState {
     category: Category,
+    tools: toolchains::Verification,
+    font_index: usize,
+    source_menu: Option<EditField>,
     editing: EditField,
     invalid: bool,
     arg_profile: String,
@@ -157,7 +169,11 @@ pub(super) struct AppSettings {
     minimap_max_width: u32,
     inlay: bool,
     parameters: bool,
-    inferred: bool,
+    #[serde(alias = "inferred")]
+    inlay_type_hints: bool,
+    lsp_enabled: bool,
+    lsp_override_path: Option<PathBuf>,
+    auto_pair: bool,
     inline_math_mode: InlineMathMode,
     inline_refs_citations: bool,
     inline_footnotes: bool,
@@ -169,6 +185,7 @@ pub(super) struct AppSettings {
     compile_mode: CompileMode,
     debounce_ms: Option<u64>,
     font_paths: Vec<PathBuf>,
+    disabled_font_paths: Vec<PathBuf>,
     scan_system_fonts: bool,
     package_cache_path: Option<PathBuf>,
     pdf_standard: Standard,
@@ -224,7 +241,10 @@ impl Default for AppSettings {
             minimap_max_width: DEFAULT_MINIMAP_WIDTH,
             inlay: true,
             parameters: true,
-            inferred: true,
+            inlay_type_hints: true,
+            lsp_enabled: true,
+            lsp_override_path: None,
+            auto_pair: true,
             inline_math_mode: InlineMathMode::All,
             inline_refs_citations: true,
             inline_footnotes: true,
@@ -235,6 +255,7 @@ impl Default for AppSettings {
             compile_mode: CompileMode::Live,
             debounce_ms: None,
             font_paths: vec![],
+            disabled_font_paths: vec![],
             scan_system_fonts: true,
             package_cache_path: None,
             pdf_standard: Standard::Pdf17,
@@ -311,12 +332,13 @@ impl AppSettings {
         self.drawer_height = self.drawer_height.map(|h| h.max(METRICS.drawer_min_height));
         self.agent.normalize();
         let d = &mut self.dialog;
-        let count = self.agent.current().map_or(0, |p| p.extra_args.len());
-        if d.arg_profile != self.agent.active || d.arg_keys.len() != count {
-            d.arg_profile.clone_from(&self.agent.active);
+        let profile = self.agent.detail_id().to_owned();
+        let count = self.agent.detail().map_or(0, |p| p.extra_args.len());
+        if d.arg_profile != profile || d.arg_keys.len() != count {
+            d.arg_profile.clone_from(&profile);
             d.focus_arg = None;
             d.arg_keys = (0..count)
-                .map(|i| format!("arg-{}-initial-{i}", self.agent.active).into())
+                .map(|i| format!("arg-{profile}-initial-{i}").into())
                 .collect();
         }
         self.budget = self
@@ -339,7 +361,18 @@ impl AppSettings {
         self.debounce_ms = self.debounce_ms.map(|d| d.min(400));
         let workers = typeditor_preview::layout::RenderEngine::worker_count_range();
         self.render_workers = self.render_workers.clamp(*workers.start(), *workers.end());
-        self.font_paths.retain(|p| p.is_absolute());
+        let mut paths = std::collections::HashSet::new();
+        self.font_paths
+            .retain(|p| p.is_absolute() && paths.insert(p.clone()));
+        self.disabled_font_paths.retain(|p| paths.contains(p));
+        d.font_index = d.font_index.min(self.font_paths.len().saturating_sub(1));
+        if self
+            .lsp_override_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            self.lsp_override_path = None;
+        }
         if self
             .package_cache_path
             .as_ref()

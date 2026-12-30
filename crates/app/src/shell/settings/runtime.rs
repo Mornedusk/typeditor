@@ -1,21 +1,48 @@
 use super::*;
 use typeditor_sidebar::panels::PackagePaths;
 
+/// Workspace subscribers own live LSP documents and process lifetime.
+pub(in crate::shell) struct LspSettingsChanged {
+    pub config: LspConfig,
+    pub restart: bool,
+}
+impl EventEmitter<LspSettingsChanged> for Workbench {}
+
 impl AppSettings {
+    pub(super) fn enabled_fonts(&self) -> Vec<PathBuf> {
+        self.font_paths
+            .iter()
+            .filter(|p| !self.disabled_font_paths.contains(p))
+            .cloned()
+            .collect()
+    }
+    pub fn lsp_config(&self) -> LspConfig {
+        LspConfig {
+            enabled: self.lsp_enabled,
+            override_path: self.lsp_override_path.clone(),
+            font_paths: self.enabled_fonts(),
+            system_fonts: self.scan_system_fonts,
+            inlay_parameter_hints: self.inlay && self.parameters,
+            inlay_type_hints: self.inlay && self.inlay_type_hints,
+        }
+    }
     fn editor_features(
         &self,
         bytes: usize,
     ) -> (
         bool,
-        typeditor_editor::view::InlayHintsConfig,
+        typeditor_editor::InlayHintsConfig,
         typeditor_editor::view::ConcealmentConfig,
     ) {
-        use typeditor_editor::view::{ConcealmentConfig, InlayHintsConfig, MathConcealMode};
+        use typeditor_editor::{
+            InlayHintsConfig,
+            view::{ConcealmentConfig, MathConcealMode},
+        };
         let rich = bytes <= media::LARGE_TEXT_OPTIMIZE_BYTES;
         let hints = InlayHintsConfig {
-            enabled: rich && self.inlay,
+            enabled: rich && self.lsp_enabled && self.inlay,
             parameter_names: rich && self.parameters,
-            inferred_types: rich && self.inferred,
+            type_hints: rich && self.inlay_type_hints,
         };
         let conceal = if rich {
             self.concealment()
@@ -49,7 +76,7 @@ impl AppSettings {
         &self,
         mut config: ProjectConfig,
     ) -> Result<Vfs, typeditor_core::vfs::VfsError> {
-        config.font_paths.clone_from(&self.font_paths);
+        config.font_paths = self.enabled_fonts();
         config
             .package_cache_path
             .clone_from(&self.package_cache_path);
@@ -108,6 +135,7 @@ impl Workbench {
         let (mini, hints, conceal) = self.settings.editor_features(v.snapshot().len());
         v.set_minimap_enabled(mini, cx);
         v.set_minimap_max_width(self.settings.minimap_max_width as f32, cx);
+        v.set_auto_pair(self.settings.auto_pair, cx);
         v.set_inlay_hints(hints, cx);
         v.set_concealment_config(conceal, cx);
         v.set_translator(Arc::new(self.tr.clone()), cx);
@@ -172,9 +200,10 @@ impl Workbench {
         cfg.normalize();
         cfg.agent.refresh_changed_profile(&old.agent);
         let cache_changed = old.package_cache_path != cfg.package_cache_path;
-        let reload = cache_changed
-            || old.font_paths != cfg.font_paths
+        let fonts_changed = old.font_paths != cfg.font_paths
+            || old.disabled_font_paths != cfg.disabled_font_paths
             || old.scan_system_fonts != cfg.scan_system_fonts;
+        let reload = cache_changed || fonts_changed;
         if reload && (self.session.export.busy() || self.session.loading) {
             self.settings = old;
             self.notify_error(
@@ -188,7 +217,21 @@ impl Workbench {
             );
             return;
         }
-        let update_editor = old.primary_font != cfg.primary_font
+        if fonts_changed
+            || old.lsp_enabled != cfg.lsp_enabled
+            || old.lsp_override_path != cfg.lsp_override_path
+            || old.inlay != cfg.inlay
+            || old.parameters != cfg.parameters
+            || old.inlay_type_hints != cfg.inlay_type_hints
+        {
+            cx.emit(LspSettingsChanged {
+                config: cfg.lsp_config(),
+                restart: false,
+            });
+        }
+        let update_editor = old.auto_pair != cfg.auto_pair
+            || old.format != cfg.format
+            || old.primary_font != cfg.primary_font
             || old.fallback_fonts != cfg.fallback_fonts
             || old.font_size_px != cfg.font_size_px
             || old.line_height != cfg.line_height
@@ -257,6 +300,9 @@ impl Workbench {
                 cx,
             )
         }
+        if old.click_only != self.settings.click_only {
+            self.preview(PreviewCommand::SetSync(self.settings.sync()), cx)
+        }
         if zoom_changed {
             self.preview(self.settings.zoom(), cx)
         }
@@ -316,4 +362,111 @@ fn large_text_disables_expensive_features_per_document() {
             .1
             .enabled
     );
+}
+
+impl AppSettings {
+    pub(in crate::shell) fn begin_dialog(&mut self) {
+        self.dialog.source_menu = None;
+        self.dialog.tools.invalidate();
+        self.agent.clear_detail();
+        self.normalize();
+    }
+
+    fn restore_page(&mut self, page: Category) {
+        let d = Self::default();
+        self.reset_input();
+        self.dialog.source_menu = None;
+        match page {
+            Category::General => {
+                self.light = d.light;
+                self.reduce = d.reduce;
+            }
+            Category::Interface => {
+                self.english = d.english;
+                self.json = None;
+                self.translations = None;
+                self.pinned = d.pinned;
+            }
+            Category::Editor => {
+                self.soft_wrap = d.soft_wrap;
+                self.auto_pair = d.auto_pair;
+                self.tab_width = d.tab_width;
+                self.minimap_enabled = d.minimap_enabled;
+                self.minimap_max_width = d.minimap_max_width;
+                self.format = d.format;
+                self.auto_save = d.auto_save;
+            }
+            Category::Typography => {
+                self.primary_font = d.primary_font;
+                self.fallback_fonts = d.fallback_fonts;
+                self.font_size_px = d.font_size_px;
+                self.line_height = d.line_height;
+                self.ligatures = d.ligatures;
+            }
+            Category::Hints => {
+                self.inlay = d.inlay;
+                self.parameters = d.parameters;
+                self.inlay_type_hints = d.inlay_type_hints;
+                self.inline_math_mode = d.inline_math_mode;
+                self.inline_refs_citations = d.inline_refs_citations;
+                self.inline_footnotes = d.inline_footnotes;
+                self.image_hover_preview = d.image_hover_preview;
+            }
+            Category::Compiler => {
+                self.compile_mode = d.compile_mode;
+                self.debounce_ms = d.debounce_ms;
+                self.lsp_enabled = d.lsp_enabled;
+                self.lsp_override_path = None;
+            }
+            Category::Sources => {
+                self.font_paths.clear();
+                self.disabled_font_paths.clear();
+                self.scan_system_fonts = d.scan_system_fonts;
+                self.package_cache_path = None;
+            }
+            Category::Preview => {
+                self.pdf_standard = d.pdf_standard;
+                self.png_dpi = d.png_dpi;
+                self.default_zoom = d.default_zoom;
+                self.dark_paper = d.dark_paper;
+                self.spread = d.spread;
+                self.click_only = d.click_only;
+                self.budget = d.budget;
+                self.render_workers = d.render_workers;
+                self.hud_details = d.hud_details;
+            }
+            Category::Agent => self.agent = d.agent,
+            Category::Shortcuts => {}
+        }
+    }
+}
+impl Workbench {
+    pub(super) fn reset_page(&mut self, page: Category, w: &mut Window, cx: &mut Cx) {
+        self.change_settings(w, cx, |c| c.restore_page(page));
+        match page {
+            Category::General | Category::Interface | Category::Preview => {
+                self.apply_settings(w, cx)
+            }
+            Category::Agent => self.detect_harnesses(false, w, cx),
+            _ => {}
+        }
+    }
+    pub(super) fn commit_pending(&mut self, w: &mut Window, cx: &mut Cx) -> bool {
+        if self.settings.dialog.editing != EditField::None {
+            if self.overlay.input.read(cx).is_composing() {
+                return false;
+            }
+            self.confirm_setting(w, cx);
+            if self.settings.dialog.editing != EditField::None {
+                w.focus(&self.overlay.input.focus_handle(cx), cx);
+                return false;
+            }
+        }
+        !self.settings.dialog.invalid
+    }
+    pub(in crate::shell) fn finish_settings(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.commit_pending(w, cx) {
+            self.dismiss(w, cx)
+        }
+    }
 }

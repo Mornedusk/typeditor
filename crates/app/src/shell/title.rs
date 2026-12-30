@@ -431,6 +431,7 @@ impl Workbench {
             return;
         };
         if let Err(e) = p.compiler.cancel() {
+            self.session.drawer.compiler_failure(p.wanted, &e);
             self.notify_error(K::CompileFailed, e, cx);
             return;
         }

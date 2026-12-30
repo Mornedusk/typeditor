@@ -1,6 +1,5 @@
 use super::*;
 use crate::contracts::FrameStage;
-use std::collections::HashSet;
 
 impl Workbench {
     pub(super) fn new_document(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -413,6 +412,7 @@ impl Workbench {
             })
         }
         if !deferred && let Err(e) = p.compiler.request(build, trigger) {
+            self.session.drawer.compiler_failure(build, &e);
             self.notify_error(K::CompileFailed, e, cx);
             return;
         }
@@ -615,7 +615,8 @@ impl Workbench {
         self.activity
             .replay
             .stage(FrameStage::CompileFinished, Some(build));
-        self.session.drawer.record(&next);
+        let stamp = self.session.drawer.logs.reserve(build);
+        let root = p.root().to_owned();
         let old = p.latest.replace(next.clone());
         retire(old, cx);
         // A failed compile may only have reached a fraction of the inputs.
@@ -630,31 +631,26 @@ impl Workbench {
             w,
             cx,
             move || {
+                let problems = drawer::Problems::new(&next.diagnostics);
+                let batch = stamp.publication(&root, &main, &next, &problems);
                 let deps = graph.as_deref().map(|g| explorer::reachable(Some(g), main));
-                let mut seen = HashSet::new();
-                let mut items = next
-                    .diagnostics
-                    .iter()
-                    .filter(|d| {
-                        seen.insert((
-                            d.file_path.as_ref(),
-                            d.severity,
-                            d.byte_range.as_ref(),
-                            d.message.as_str(),
-                        ))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                items.sort_by_key(|d| (d.file_path.clone(), d.line, d.col));
-                let problems = drawer::Problems::new(items);
-                (deps, problems)
+                (deps, problems, batch)
             },
-            move |s, (deps, problems), w, cx| {
+            move |s, (deps, problems, batch), w, cx| {
+                if s.session
+                    .project
+                    .as_ref()
+                    .is_none_or(|p| p.wanted.project_epoch != build.project_epoch)
+                {
+                    return;
+                }
+                // Superseded builds still belong in this project's history.
+                s.session.drawer.record(batch);
                 if let Some(p) = s.session.project.as_mut().filter(|p| {
                     p.current()
                         .is_some_and(|pubn| (pubn.id, pubn.sequence) == (build, sequence))
                 }) {
-                    s.session.drawer.apply(build, problems);
+                    s.session.drawer.apply(build, sequence, problems);
                     if let Some(deps) = deps
                         && p.dependencies != deps
                     {
@@ -664,8 +660,8 @@ impl Workbench {
                     if matches!(s.overlay.modal, Some(Modal::Palette)) {
                         s.search(w, cx)
                     }
-                    cx.notify()
                 }
+                cx.notify()
             },
         );
         if let Some(query) = self.nav.settled.take() {

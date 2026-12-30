@@ -1,5 +1,6 @@
 //! The native shell. A project owns a single VFS and compiler. Tabs retain
 //! their EditorView, while the canvas survives every layout change.
+mod about;
 mod assets;
 mod assistant;
 mod build_log;
@@ -228,6 +229,7 @@ struct OverlayState {
     input: Entity<InputState>,
     export_input: Entity<InputState>,
     palette: Palette,
+    about: about::AboutState,
     notice: Option<K>,
 }
 
@@ -378,6 +380,7 @@ impl Workbench {
                 input: cx.new(|cx| InputState::new(w, cx)),
                 export_input: cx.new(|cx| InputState::new(w, cx)),
                 palette: Palette::default(),
+                about: about::AboutState::default(),
                 notice: None,
             },
             assistant: AssistantState::new(None, w, cx),

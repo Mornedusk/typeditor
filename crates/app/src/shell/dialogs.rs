@@ -45,6 +45,7 @@ pub(super) fn keys(s: &str) -> String {
 #[derive(Clone)]
 pub(super) enum Modal {
     Palette,
+    About,
     Settings,
     Export,
     Number(K),
@@ -56,6 +57,7 @@ pub(super) enum Modal {
 
 #[derive(Clone)]
 enum Hit {
+    About,
     Replace,
     File(PathBuf),
     Source(PathBuf, usize, BuildId),
@@ -75,7 +77,7 @@ pub(super) struct Palette {
 
 const PAGE_SIZE: usize = 100;
 type PaletteRow = (String, String, Hit);
-fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, q: &str) {
+fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, about: String, q: &str) {
     for k in [
         K::NewFile,
         K::OpenFile,
@@ -112,6 +114,9 @@ fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, q: &str) {
     let replace = typeditor_sidebar::panels::search::label(tr, "替换", "Replace");
     if fuzzy(&replace, q) {
         rows.push((replace, keys("Ctrl+H"), Hit::Replace));
+    }
+    if fuzzy(&about, q) || fuzzy("About Typeditor", q) {
+        rows.push((about, tr.text(K::Commands).into(), Hit::About));
     }
 }
 fn index_hit(
@@ -199,6 +204,11 @@ impl Workbench {
                     return;
                 }
                 self.dismiss(w, cx)
+            } else if matches!(self.overlay.modal, Some(Modal::About)) {
+                if !self.overlay.about.scroll_key(key) {
+                    return;
+                }
+                cx.notify();
             } else if matches!(self.overlay.modal, Some(Modal::Palette))
                 && matches!(key, "up" | "down")
             {
@@ -528,6 +538,9 @@ impl Workbench {
         if self.overlay.modal.is_none() {
             self.overlay.restore = w.focused(cx)
         }
+        if matches!(modal, Modal::About) {
+            self.overlay.about = about::AboutState::default();
+        }
         if matches!(modal, Modal::Settings) {
             if self.settings.needs_harness_detection() {
                 self.detect_harnesses(false, w, cx);
@@ -576,6 +589,7 @@ impl Workbench {
     fn search_page(&mut self, w: &mut Window, cx: &mut Cx) {
         let query = self.overlay.input.read(cx).value().to_string();
         let tr = self.tr.clone();
+        let about = self.settings.label(settings::Label::About);
         let cursor = self
             .overlay
             .palette
@@ -617,7 +631,7 @@ impl Workbench {
                     return (rows, None);
                 }
                 if matches!(cursor, Cursor::Start) && !main && matches!(prefix, ' ' | '>') {
-                    command_hits(&mut rows, &tr, q);
+                    command_hits(&mut rows, &tr, about, q);
                 }
                 if !matches!(cursor, Cursor::Index(_))
                     && (main || matches!(prefix, ' ' | '/'))
@@ -697,6 +711,7 @@ impl Workbench {
         };
         self.dismiss(w, cx);
         match hit {
+            Hit::About => self.menu_command(&title::MenuCommand::About, w, cx),
             Hit::File(path) if main || self.overlay.palette.main => {
                 self.intent(AppIntent::SetMainEntry(path), w, cx)
             }
@@ -864,16 +879,20 @@ impl Workbench {
     pub(super) fn dialog(&self, modal: &Modal, w: &mut Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let (title, body) = match modal {
+            Modal::About => (
+                self.settings.label(settings::Label::About),
+                self.about_body(w, cx),
+            ),
             Modal::Palette => (
-                if self.overlay.palette.main {
+                self.t(if self.overlay.palette.main {
                     K::SwitchMainEntry
                 } else {
                     K::CommandSearch
-                },
+                }),
                 self.palette_body(w, cx),
             ),
-            Modal::Settings => (K::Settings, self.settings_body(w, cx)),
-            Modal::Export => (K::Export, self.export_body(cx)),
+            Modal::Settings => (self.t(K::Settings), self.settings_body(w, cx)),
+            Modal::Export => (self.t(K::Export), self.export_body(cx)),
             Modal::Unsaved(id) => {
                 let target = *id;
                 let names = self
@@ -885,7 +904,7 @@ impl Workbench {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 (
-                    K::SaveChanges,
+                    self.t(K::SaveChanges),
                     col().gap_3().child(names).child(
                         row()
                             .gap_2()
@@ -932,7 +951,7 @@ impl Workbench {
                     _ => unreachable!(),
                 };
                 (
-                    title,
+                    self.t(title),
                     col()
                         .gap_3()
                         .child(content)
@@ -946,22 +965,29 @@ impl Workbench {
                 )
             }
         };
-        let settings = matches!(modal, Modal::Settings);
+        let panel = match modal {
+            Modal::Settings => Some(("settings", 920., 660.)),
+            Modal::About => Some(("about", 620., 540.)),
+            _ => None,
+        };
         let header = row()
             .child(
                 div()
-                    .text_size(px(if settings { 15. } else { 16. }))
+                    .text_size(px(if panel.is_some() { 15. } else { 16. }))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.t(title)),
+                    .child(title.clone()),
             )
             .child(spacer())
             .child(
                 self.button(K::Close, "", false, cx)
-                    .when(settings, |d| d.size(px(24.)).p_0().tab_index(0))
+                    .when(panel.is_some(), |d| d.size(px(24.)).p_0().tab_index(0))
                     .icon_hint(self.t(K::Close))
                     .child(chrome::icon("x", 14., ui.text_primary)),
             );
         let frame = col()
+            .id("workbench-dialog")
+            .role(Role::Dialog)
+            .aria_label(title)
             .max_w(px(f32::from(w.viewport_size().width) - 28.))
             .max_h(px(f32::from(w.viewport_size().height) - 48.))
             .rounded(px(DIALOG_RADIUS))
@@ -969,11 +995,18 @@ impl Workbench {
             .border_color(rgb(ui.border_strong))
             .bg(rgb(self.theme.dialog_bg()))
             .shadow_md();
-        let dialog = if settings {
+        let dialog = if let Some((name, width, height)) = panel {
             frame
-                .debug_selector(|| "settings-dialog".into())
-                .w(px(920.))
-                .h(px(660.))
+                .debug_selector(move || format!("{name}-dialog"))
+                .when(matches!(modal, Modal::About), |d| {
+                    d.on_mouse_down_out(cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                        if e.button == MouseButton::Left {
+                            s.dismiss(w, cx);
+                        }
+                    }))
+                })
+                .w(px(width))
+                .h(px(height))
                 .max_w(w.viewport_size().width - px(32.))
                 .max_h(w.viewport_size().height - px(32.))
                 .p_0()
@@ -981,7 +1014,7 @@ impl Workbench {
                 .overflow_hidden()
                 .child(
                     header
-                        .debug_selector(|| "settings-header".into())
+                        .debug_selector(move || format!("{name}-header"))
                         .h(px(40.))
                         .line_height(px(20.))
                         .flex_shrink_0()

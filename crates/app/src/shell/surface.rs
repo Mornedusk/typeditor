@@ -303,7 +303,7 @@ pub(super) fn popover(theme: Theme, track: motion::Track, origin: PopoverOrigin)
     }
 }
 
-pub(super) fn modal_shell(theme: Theme, track: motion::Track, dialog: Div) -> Div {
+pub(super) fn modal_shell(theme: Theme, track: motion::Track, dialog: Stateful<Div>) -> Div {
     let movement = motion::offset(typeditor_theme::contracts::MotionKind::Modal, track);
     div()
         .absolute()

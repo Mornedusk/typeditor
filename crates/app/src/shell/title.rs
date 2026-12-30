@@ -52,11 +52,12 @@ impl History {
 #[action(no_json)]
 pub(super) enum MenuCommand {
     Run(K),
+    About,
     Assistant,
     Back,
     Forward,
 }
-use MenuCommand::{Assistant, Back, Forward, Run};
+use MenuCommand::{About, Assistant, Back, Forward, Run};
 
 type Sections = &'static [&'static [MenuCommand]];
 const GROUPS: &[(L, Sections)] = &[
@@ -114,7 +115,10 @@ const GROUPS: &[(L, Sections)] = &[
             &[Run(K::Export)],
         ],
     ),
-    (L::MenuHelp, &[&[Run(K::Shortcuts), Run(K::CommandPalette)]]),
+    (
+        L::MenuHelp,
+        &[&[Run(K::Shortcuts), Run(K::CommandPalette)], &[About]],
+    ),
 ];
 
 fn commands(sections: Sections) -> impl Iterator<Item = (bool, MenuCommand)> {
@@ -133,6 +137,7 @@ fn commands(sections: Sections) -> impl Iterator<Item = (bool, MenuCommand)> {
 impl MenuCommand {
     fn glyph(self) -> &'static str {
         match self {
+            About => "info",
             Back => "back",
             Forward => "forward",
             Assistant => "assistant",
@@ -194,6 +199,7 @@ impl MenuCommand {
 impl Workbench {
     fn menu_label(&self, command: MenuCommand) -> String {
         let label = match command {
+            About => L::About,
             Back => L::HistoryBack,
             Forward => L::HistoryForward,
             Assistant => L::ToggleAssistant,
@@ -234,7 +240,8 @@ impl Workbench {
             Back => self.nav.history.adjacent(-1).is_some(),
             Forward => self.nav.history.adjacent(1).is_some(),
             Run(K::StopCompile) => self.compiling(),
-            Assistant
+            About
+            | Assistant
             | Run(
                 K::OpenFolder
                 | K::OpenFile
@@ -255,6 +262,7 @@ impl Workbench {
             return;
         }
         match *command {
+            About => self.show(Modal::About, w, cx),
             Back | Forward => {
                 let history = &mut self.nav.history;
                 let delta = if *command == Back { -1 } else { 1 };
@@ -588,7 +596,7 @@ mod tests {
             (8, &[4, 7]),
             (7, &[2, 4]),
             (6, &[2, 3, 5]),
-            (2, &[]),
+            (3, &[2]),
         ]) {
             let rows = commands(groups).collect::<Vec<_>>();
             assert_eq!(rows.len(), len);
@@ -601,6 +609,17 @@ mod tests {
             );
             assert!(rows.iter().all(|(_, op)| !op.glyph().is_empty()));
         }
+        use gpui::AssetSource;
+        let (help, groups) = GROUPS.last().expect("Help menu");
+        assert_eq!(*help, super::L::MenuHelp);
+        assert_eq!(commands(groups).last(), Some((true, super::About)));
+        assert_eq!(super::About.glyph(), "info");
+        assert!(
+            super::assets::Assets
+                .load("icons/info.svg")
+                .expect("info icon")
+                .is_some()
+        );
     }
     #[cfg(all(feature = "desktop", debug_assertions))]
     #[test]

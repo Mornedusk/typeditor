@@ -2,9 +2,9 @@ use super::*;
 use typeditor_sidebar::panels::PackagePaths;
 
 /// Workspace subscribers own live LSP documents and process lifetime.
-pub(in crate::shell) struct LspSettingsChanged {
-    pub config: LspConfig,
-    pub restart: bool,
+pub(in crate::shell) enum LspSettingsChanged {
+    Configure(LspConfig),
+    Restart,
 }
 impl EventEmitter<LspSettingsChanged> for Workbench {}
 
@@ -224,10 +224,7 @@ impl Workbench {
             || old.parameters != cfg.parameters
             || old.inlay_type_hints != cfg.inlay_type_hints
         {
-            cx.emit(LspSettingsChanged {
-                config: cfg.lsp_config(),
-                restart: false,
-            });
+            cx.emit(LspSettingsChanged::Configure(cfg.lsp_config()));
         }
         let update_editor = old.auto_pair != cfg.auto_pair
             || old.format != cfg.format

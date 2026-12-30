@@ -69,7 +69,192 @@ fn icon_caption(
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Signal {
+    Good,
+    Attention,
+    Failed,
+}
+impl Signal {
+    pub(super) fn color(self, theme: Theme) -> u32 {
+        let palette = theme.mode().surfaces();
+        match self {
+            Self::Good => palette.emerald,
+            Self::Attention => palette.amber,
+            Self::Failed => palette.crimson,
+        }
+    }
+    pub(super) fn language(status: &LspStatus) -> Option<Self> {
+        match status {
+            LspStatus::Stopped => None,
+            LspStatus::Ready { .. } => Some(Self::Good),
+            LspStatus::Starting => Some(Self::Attention),
+            _ => Some(Self::Failed),
+        }
+    }
+    fn problems(counts: Option<(usize, usize)>) -> Option<Self> {
+        match counts {
+            None | Some((0, 0)) => None,
+            Some((0, _)) => Some(Self::Attention),
+            _ => Some(Self::Failed),
+        }
+    }
+    fn build(failed: bool, busy: bool) -> Option<Self> {
+        if failed {
+            Some(Self::Failed)
+        } else {
+            busy.then_some(Self::Good)
+        }
+    }
+    fn assistant(waiting: bool, streaming: bool) -> Option<Self> {
+        if waiting {
+            Some(Self::Attention)
+        } else {
+            streaming.then_some(Self::Good)
+        }
+    }
+}
 impl Workbench {
+    pub(super) fn more_tools<T: Copy + 'static>(
+        &self,
+        id: &'static str,
+        edge: f32,
+        items: Vec<(String, T)>,
+        cx: &Cx,
+        run: fn(&mut Self, T, &mut Window, &mut Cx),
+    ) -> AnyElement {
+        use gpui_component::{
+            button::{Button, ButtonVariants},
+            menu::{DropdownMenu, PopupMenuItem},
+        };
+        let weak = cx.weak_entity();
+        let label = self.bilingual("更多", "More");
+        Button::new(id)
+            .ghost()
+            .compact()
+            .size(px(edge))
+            .accessibility_label(label)
+            .tooltip(label)
+            .child(icon("more-horizontal", 16., self.ui().text_secondary))
+            .dropdown_menu(move |mut menu, _, _| {
+                for (label, value) in &items {
+                    let view = weak.clone();
+                    let value = *value;
+                    menu =
+                        menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, w, cx| {
+                            let _ = view.update(cx, |s, cx| run(s, value, w, cx));
+                        }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+    fn badge(
+        &self,
+        button: Stateful<Div>,
+        glyph: &'static str,
+        signal: Option<Signal>,
+        active: bool,
+        offset: f32,
+    ) -> Stateful<Div> {
+        let host = self.ui().bg_window;
+        let knockout = if active {
+            self.theme.active_surface(host)
+        } else {
+            host
+        };
+        let hover = self.theme.hover_surface(host);
+        button.relative().when_some(signal, |d, signal| {
+            d.group(glyph).child(
+                div()
+                    .absolute()
+                    .right(px(offset))
+                    .top(px(offset))
+                    .size(px(8.))
+                    .rounded(px(4.))
+                    .p(px(1.))
+                    .bg(rgb(knockout))
+                    .when(!active, |d| d.group_hover(glyph, move |d| d.bg(rgb(hover))))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("status-dot-{glyph}"))
+                            .size(px(6.))
+                            .rounded(px(3.))
+                            .bg(rgb(signal.color(self.theme))),
+                    ),
+            )
+        })
+    }
+    pub(super) fn assistant_signal(&self) -> Option<Signal> {
+        Signal::assistant(
+            self.assistant.chat.waiting(),
+            self.assistant.chat.streaming(),
+        )
+    }
+    pub(super) fn assistant_badge(&self, button: Stateful<Div>, active: bool) -> Stateful<Div> {
+        let signal = self.assistant_signal();
+        let button = button.when_some(signal, |b, s| {
+            b.aria_description(if s == Signal::Attention {
+                self.bilingual("等待响应", "Waiting for input")
+            } else {
+                self.bilingual("正在生成", "Streaming")
+            })
+        });
+        self.badge(
+            button,
+            "assistant",
+            signal,
+            active,
+            if active { 1. } else { 2. },
+        )
+    }
+    fn rail_status(&self, key: K) -> (Option<Signal>, String) {
+        let Some(p) = &self.session.project else {
+            return (None, String::new());
+        };
+        if key == K::DrawerProblems {
+            let counts = p.current().and_then(|b| self.session.drawer.counts(b));
+            let label = counts.map_or_else(
+                || self.t(K::WaitingForBuild),
+                |(e, w)| {
+                    format!(
+                        "{} · {w} {}",
+                        self.tr.fmt_errors(e),
+                        self.bilingual("个警告", "warnings")
+                    )
+                },
+            );
+            return (Signal::problems(counts), label);
+        }
+        if key == K::DrawerBuildLog {
+            use status_bar::CompileState;
+            let (caption, state) = self.compile_badge(p);
+            let export = &self.session.export;
+            let failed = export.failed() || matches!(state, CompileState::Failure);
+            let busy = export.busy() || matches!(state, CompileState::Busy);
+            let label = if export.failed() || export.busy() {
+                self.export_caption().unwrap_or(caption)
+            } else {
+                caption
+            };
+            return (Signal::build(failed, busy), label);
+        }
+        (None, String::new())
+    }
+    fn rail_sidebar(&mut self, tab: SidebarTab, w: &mut Window, cx: &mut Cx) {
+        let visible = self.session.sidebar.update(cx, |v, cx| {
+            v.update_model(cx, |m| m.rail(tab));
+            let visible = v.model().placement().visible;
+            if visible {
+                v.focus_search(w, cx)
+            }
+            visible
+        });
+        if !visible {
+            self.focus_editor(w, cx)
+        }
+    }
+
     fn action_frame(
         &self,
         id: impl Into<ElementId>,
@@ -344,6 +529,8 @@ impl Workbench {
         run: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
         let enabled = run.is_some();
+        let id = id.into();
+        let assistant = matches!(&id,ElementId::Name(name) if name.as_ref()=="assistant");
         let button = self.action_frame(id, "", false, None, cx, run);
         if enabled {
             typeditor_theme::tokens::toggle_frame(
@@ -352,6 +539,7 @@ impl Workbench {
                 host,
                 active,
             )
+            .when(assistant, |b| self.assistant_badge(b, active))
         } else {
             button
         }
@@ -361,7 +549,6 @@ impl Workbench {
         let ui = self.ui();
         let model = self.session.sidebar.read(cx).model();
         let active = model.placement().visible.then_some(model.active());
-        let palette = self.theme.mode().surfaces();
         let mut rail = col()
             .debug_selector(|| "activity-rail".into())
             .w(px(METRICS.activity_rail_width))
@@ -370,83 +557,141 @@ impl Workbench {
             .items_center()
             .py(px(6.))
             .gap(px(6.));
-        for (tab, key, glyph) in [
-            (Some(SidebarTab::Files), K::SidebarFiles, "files"),
-            (Some(SidebarTab::Search), K::SearchInFiles, "search"),
-            (Some(SidebarTab::Outline), K::SidebarOutline, "outline"),
-            (Some(SidebarTab::Packages), K::SidebarPackages, "packages"),
-            (Some(SidebarTab::Symbols), K::SidebarSymbols, "symbols"),
-            (None, K::DrawerProblems, "problems"),
-            (None, K::DrawerBuildLog, "build-log"),
-            (None, K::Settings, "settings"),
-        ] {
-            if key == K::DrawerProblems {
-                rail = rail
-                    .child(spacer())
-                    .child(div().w(px(24.)).h(px(1.)).bg(rgb(ui.border_strong)));
-            }
-            let drawer = matches!(key, K::DrawerProblems | K::DrawerBuildLog);
-            if drawer && self.session.project.is_none() {
-                continue;
-            }
-            let selected = (active == tab && tab.is_some()) || self.drawer_tab_active(key);
-            let mut hint = self.t(key);
-            if let Some((_, shortcut)) = dialogs::SHORTCUTS
-                .iter()
-                .find(|(k, _)| *k == key || (*k == K::InsertSymbol && key == K::SidebarSymbols))
-            {
-                hint.push_str(&format!("  {}", dialogs::keys(shortcut)));
-            }
-            rail = rail.child(
-                self.panel_toggle(
-                    ("tool", key as usize),
-                    selected,
-                    ui.bg_window,
-                    cx,
-                    move |s, w, cx| {
-                        if let Some(tab) = tab {
-                            let visible = s.session.sidebar.update(cx, |v, cx| {
-                                v.update_model(cx, |m| m.rail(tab));
-                                let visible = v.model().placement().visible;
-                                if visible {
-                                    v.focus_search(w, cx)
-                                }
-                                visible
-                            });
-                            if !visible {
-                                s.focus_editor(w, cx)
-                            }
-                        } else {
-                            s.command(key, w, cx)
-                        }
-                    },
-                )
-                .debug_selector(move || format!("left-tool-{glyph}"))
-                .when(selected, |d| {
-                    d.child(
-                        div()
-                            .debug_selector(move || format!("rail-indicator-{glyph}"))
-                            .absolute()
-                            .left(px(2.))
-                            .top(px((RAIL_BUTTON_SIZE - 14.) / 2.))
-                            .w(px(2.))
-                            .h(px(14.))
-                            .rounded(px(1.))
-                            .bg(rgb(palette.blue)),
-                    )
-                })
-                .icon_hint(hint)
-                .aria_label(self.t(key))
-                .size(px(RAIL_BUTTON_SIZE))
-                .rounded(px(TAB_RADIUS))
-                .px_0()
-                .relative()
-                .tab_index(0)
-                .focus_visible(move |d| d.border_2().border_color(rgb(palette.blue)))
-                .child(icon(glyph, 18., ui.text_secondary)),
-            )
+        let tools = [
+            (SidebarTab::Files, K::SidebarFiles, "files"),
+            (SidebarTab::Search, K::SearchInFiles, "search"),
+            (SidebarTab::Outline, K::SidebarOutline, "outline"),
+            (SidebarTab::Packages, K::SidebarPackages, "packages"),
+            (SidebarTab::Symbols, K::SidebarSymbols, "symbols"),
+        ];
+        let slots =
+            (((self.layout.grid.workspace_size().1 - 19.) / (RAIL_BUTTON_SIZE + 6.)).floor()
+                as usize)
+                .saturating_sub(4);
+        let visible = if slots >= tools.len() {
+            tools.len()
+        } else {
+            slots.saturating_sub(1)
+        };
+        for &(tab, key, glyph) in &tools[..visible] {
+            rail = rail.child(self.rail_button(
+                glyph,
+                self.rail_label(key),
+                active == Some(tab),
+                None,
+                cx,
+                move |s, w, cx| s.rail_sidebar(tab, w, cx),
+            ));
         }
-        rail
+        if visible < tools.len() {
+            let items = tools[visible..]
+                .iter()
+                .map(|&(tab, key, _)| (self.t(key), tab))
+                .collect();
+            rail = rail.child(self.more_tools(
+                "rail-more",
+                RAIL_BUTTON_SIZE,
+                items,
+                cx,
+                Self::rail_sidebar,
+            ));
+        }
+        rail = rail.child(spacer()).child(
+            div()
+                .w(px(24.))
+                .h(px(1.))
+                .flex_shrink_0()
+                .bg(rgb(ui.border_strong)),
+        );
+        if self.session.project.is_some() {
+            for (key, glyph) in [
+                (K::DrawerProblems, "problems"),
+                (K::DrawerBuildLog, "build-log"),
+            ] {
+                let (signal, status) = self.rail_status(key);
+                let label = format!("{} · {status}", self.rail_label(key));
+                rail = rail.child(self.rail_button(
+                    glyph,
+                    label,
+                    self.drawer_tab_active(key),
+                    signal,
+                    cx,
+                    move |s, w, cx| s.command(key, w, cx),
+                ));
+            }
+            let status = self.lsp_status();
+            let selected = self.drawer_visible() && self.session.drawer.tab == drawer::Page::Lsp;
+            let label = format!("Tinymist LSP · {}", self.language_label(&status));
+            rail = rail.child(self.rail_button(
+                "lsp",
+                label,
+                selected,
+                Signal::language(&status),
+                cx,
+                |s, w, cx| {
+                    if s.drawer_visible() && s.session.drawer.tab == drawer::Page::Lsp {
+                        s.show_drawer(K::CloseDrawer, w, cx)
+                    } else {
+                        s.show_page(drawer::Page::Lsp, w, cx)
+                    }
+                },
+            ));
+        }
+        rail.child(self.rail_button(
+            "settings",
+            self.rail_label(K::Settings),
+            false,
+            None,
+            cx,
+            |s, w, cx| s.command(K::Settings, w, cx),
+        ))
+    }
+    fn rail_label(&self, key: K) -> String {
+        let mut hint = self.t(key);
+        if let Some((_, shortcut)) = dialogs::SHORTCUTS
+            .iter()
+            .find(|(k, _)| *k == key || (*k == K::InsertSymbol && key == K::SidebarSymbols))
+        {
+            hint.push_str(&format!("  {}", dialogs::keys(shortcut)));
+        }
+        hint
+    }
+    fn rail_button(
+        &self,
+        glyph: &'static str,
+        hint: String,
+        selected: bool,
+        signal: Option<Signal>,
+        cx: &mut Cx,
+        run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        let ui = self.ui();
+        let palette = self.theme.mode().surfaces();
+        let button = self
+            .panel_toggle(glyph, selected, ui.bg_window, cx, run)
+            .debug_selector(move || format!("left-tool-{glyph}"))
+            .when(selected, |d| {
+                d.child(
+                    div()
+                        .debug_selector(move || format!("rail-indicator-{glyph}"))
+                        .absolute()
+                        .left(px(2.))
+                        .top(px((RAIL_BUTTON_SIZE - 14.) / 2.))
+                        .w(px(2.))
+                        .h(px(14.))
+                        .rounded(px(1.))
+                        .bg(rgb(palette.blue)),
+                )
+            })
+            .icon_hint(hint)
+            .size(px(RAIL_BUTTON_SIZE))
+            .rounded(px(TAB_RADIUS))
+            .px_0()
+            .relative()
+            .tab_index(0)
+            .focus_visible(move |d| d.border_2().border_color(rgb(palette.blue)))
+            .child(icon(glyph, 18., ui.text_secondary));
+        self.badge(button, glyph, signal, selected, 3.)
     }
     fn source(&self, cx: &mut Cx) -> Div {
         col()
@@ -1033,7 +1278,16 @@ impl Workbench {
                 .border_color(rgb(self.theme.action_border()))
                 .p_2()
                 .gap_2()
-                .child(div().min_w_0().child(self.t(key)))
+                .child(div().min_w_0().child(if key == K::Error {
+                    self.session
+                        .drawer
+                        .service
+                        .notice
+                        .clone()
+                        .unwrap_or_else(|| self.t(key))
+                } else {
+                    self.t(key)
+                }))
                 .child(self.icon_button(
                     "dismiss-notice",
                     "x",
@@ -1058,6 +1312,7 @@ impl Workbench {
 }
 impl Render for Workbench {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let start = Instant::now();
         self.layout.window_active = w.is_window_active();
         self.schedule_activity(w, cx);
         if (self.assistant.open || matches!(self.overlay.modal, Some(Modal::Settings)))
@@ -1078,7 +1333,15 @@ impl Render for Workbench {
             assistant_width,
             ..
         } = self.layout.grid;
-        let hud_start = self.motion.hud.mounted().then(Instant::now);
+        let hud_start = self.motion.hud.mounted().then_some(start);
+        if !self.overlay.hud || self.session.project.is_none() {
+            if !self.motion.hud.mounted() || self.session.project.is_none() {
+                self.activity.hud = None;
+            }
+        } else if self.activity.hud.is_none() {
+            self.activity.hud = Some(cx.new(|_| perf_hud::HudSamples::default()));
+            self.poll_hud(cx);
+        }
         let mounted = self.motion.assistant_dock.mounted();
         let mut root = self.window_frame(width, cx);
         if let Some(p) = &self.session.project {
@@ -1128,5 +1391,46 @@ impl Render for Workbench {
             root = root.children(self.review_overlays(w, cx));
         }
         self.overlays(root, w, cx)
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn only_current_signals_get_status_dots() {
+    use Signal::{Attention, Failed, Good};
+    assert_eq!(Signal::language(&LspStatus::Stopped), None);
+    assert_eq!(Signal::language(&LspStatus::Starting), Some(Attention));
+    assert_eq!(
+        Signal::language(&LspStatus::Ready {
+            version: String::new()
+        }),
+        Some(Good)
+    );
+    for s in [
+        LspStatus::Failed {
+            message: String::new(),
+        },
+        LspStatus::Unavailable {
+            reason: String::new(),
+        },
+    ] {
+        assert_eq!(Signal::language(&s), Some(Failed))
+    }
+    assert_eq!(Signal::problems(None), None);
+    assert_eq!(Signal::problems(Some((0, 0))), None);
+    assert_eq!(Signal::problems(Some((0, 1))), Some(Attention));
+    assert_eq!(Signal::problems(Some((1, 1))), Some(Failed));
+    for active in [false, true] {
+        assert_eq!(Signal::build(false, active), active.then_some(Good));
+        assert_eq!(Signal::build(true, active), Some(Failed));
+        assert_eq!(Signal::assistant(false, active), active.then_some(Good));
+        assert_eq!(Signal::assistant(true, active), Some(Attention));
+    }
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let palette = mode.surfaces();
+        assert_eq!(
+            [Good, Attention, Failed].map(|s| s.color(Theme::new(mode))),
+            [palette.emerald, palette.amber, palette.crimson]
+        );
     }
 }

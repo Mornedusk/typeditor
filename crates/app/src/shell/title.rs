@@ -722,15 +722,6 @@ impl Workbench {
             let glyph = op.glyph();
             let enabled = self.available(op);
             let active = enabled && self.checked(op, cx);
-            let signal = if op != Assistant || !active {
-                None
-            } else if self.assistant.chat.waiting() {
-                Some(palette.amber)
-            } else if self.assistant.chat.running() && !self.assistant.chat.cancelling() {
-                Some(palette.emerald)
-            } else {
-                None
-            };
             self.tool_toggle(
                 glyph,
                 active,
@@ -750,25 +741,12 @@ impl Workbench {
                 16.,
                 if !enabled {
                     ui.text_muted
-                } else if op == Assistant && signal.is_none() {
+                } else if op == Assistant && self.assistant_signal().is_none() {
                     palette.violet
                 } else {
                     palette.neutral
                 },
             ))
-            .when_some(signal, |d, color| {
-                d.relative().child(
-                    div()
-                        .absolute()
-                        .top(px(1.))
-                        .right(px(1.))
-                        .size(px(8.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(rgb(palette.active_bg(ui.bg_window)))
-                        .bg(rgb(color)),
-                )
-            })
         })))
     }
 

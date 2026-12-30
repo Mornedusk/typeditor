@@ -337,6 +337,11 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "build-log",
         "M3 1.5h7l3 3v10H3zM10 1.5v3.5h3M5.5 7h5M5.5 9.5h5M5.5 12h3",
     ),
+    (
+        "lsp",
+        "M6 4a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM4 6v4q0 2 2 2h4M6 4h3",
+    ),
+    ("references", "M2 2h7v5H2zM4 7v4q0 1 1 1h3M8 9h6v5H8z"),
     ("warning", "M1 14L8 2l7 12zM8 6v3M8 11.5v.2"),
     ("info", "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M8 7v4M8 5v.1"),
     ("success", "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M5 8l2 2 4-4"),

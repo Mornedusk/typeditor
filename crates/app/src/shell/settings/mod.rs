@@ -171,7 +171,7 @@ pub(super) struct AppSettings {
     parameters: bool,
     #[serde(alias = "inferred")]
     inlay_type_hints: bool,
-    lsp_enabled: bool,
+    pub(super) lsp_enabled: bool,
     lsp_override_path: Option<PathBuf>,
     auto_pair: bool,
     inline_math_mode: InlineMathMode,

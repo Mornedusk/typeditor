@@ -861,6 +861,92 @@ mod sheet {
         }
     }
     #[test]
+    fn settings_reconfigure_and_restart_the_project_server() -> gpui::Result<()> {
+        use std::time::{Duration, Instant};
+        use typeditor_core::contracts::LspStatus;
+
+        let _lane = WORKFLOW.lock();
+        let (tmp, app, mut v, shell) = project_window("#let count = 42");
+        let client = v.update(|_, cx| {
+            shell
+                .read(cx)
+                .session
+                .project
+                .as_ref()
+                .and_then(|p| p.lsp.clone())
+                .expect("project client")
+        });
+        let events = client.subscribe_events();
+        let until = Instant::now() + Duration::from_secs(30);
+        while client.status() == LspStatus::Starting {
+            events.recv_deadline(until)?;
+        }
+        let available = matches!(client.status(), LspStatus::Ready { .. });
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.change_settings(w, cx, |cfg| cfg.lsp_enabled = false)
+            })
+        });
+        v.run_until_parked();
+        while client.status() != LspStatus::Stopped {
+            events.recv_deadline(until)?;
+        }
+        assert!(client.process_id().is_none());
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.change_settings(w, cx, |cfg| {
+                    cfg.lsp_enabled = true;
+                    cfg.lsp_override_path = Some(tmp.0.join("missing-tinymist"));
+                })
+            })
+        });
+        v.run_until_parked();
+        while !matches!(client.status(), LspStatus::Unavailable { .. }) {
+            events.recv_deadline(until)?;
+        }
+        if available {
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.change_settings(w, cx, |cfg| cfg.lsp_override_path = None);
+                    s.show(Modal::Settings, w, cx);
+                })
+            });
+            while !matches!(client.status(), LspStatus::Ready { .. }) {
+                events.recv_deadline(until)?;
+            }
+            let pid = client.process_id().expect("live PID");
+            let last = client.logs_since(0).last().expect("initialize").id;
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.change_settings(w, cx, |cfg| {
+                        cfg.inlay_type_hints = false;
+                        cfg.parameters = false;
+                    })
+                })
+            });
+            v.run_until_parked();
+            while !client
+                .logs_since(last)
+                .iter()
+                .any(|e| e.method == "workspace/didChangeConfiguration")
+            {
+                events.recv_deadline(until)?;
+            }
+            assert_eq!(client.process_id(), Some(pid));
+            click(&mut v, "settings-tab-5");
+            click(&mut v, "settings-restart-lsp");
+            while client.process_id().is_none_or(|p| p == pid)
+                || !matches!(client.status(), LspStatus::Ready { .. })
+            {
+                events.recv_deadline(until)?;
+            }
+            assert_eq!(client.telemetry().open_documents, 1);
+        }
+        app.quit();
+        Ok(())
+    }
+
+    #[test]
     fn done_validates_the_current_path_before_dismissal() {
         let _lane = WORKFLOW.lock();
         let (_tmp, app, mut v, shell) = project_window("Hello");

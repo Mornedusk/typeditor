@@ -1,0 +1,1443 @@
+//! Project-scoped Tinymist transport, journal, navigation and edit transactions.
+use super::*;
+use drawer::Page;
+use settings::Label as L;
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, Write},
+};
+use typeditor_core::lsp::{LspClient, apply_text_edits};
+use typeditor_editor::view::LspEditorEvent;
+
+pub(super) enum LspUpdate {
+    Open(PathBuf, Rope),
+    Change(PathBuf, Rope),
+    Save(PathBuf),
+    Close(PathBuf),
+    Configure(LspConfig),
+    Restart,
+}
+impl LspUpdate {
+    fn send(&self, client: &LspClient) -> Result<(), LspError> {
+        match self {
+            Self::Open(p, r) => client.open_document(p, r.clone()),
+            Self::Change(p, r) => client.change_document(p, r.clone()),
+            Self::Save(p) => client.save_document(p),
+            Self::Close(p) => client.close_document(p),
+            Self::Configure(config) => client.update_config(config.clone()),
+            Self::Restart => client.restart(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LanguageService {
+    stop: Option<crossbeam_channel::Sender<()>>,
+    pending: Arc<parking_lot::Mutex<VecDeque<LspUpdate>>>,
+}
+
+impl Project {
+    // In the common case enqueue synchronously before the editor can issue its next query.
+    // After backpressure a single worker preserves save/close ordering and coalesces typing.
+    fn enqueue_lsp(&self, doc: LspUpdate, cx: &App) -> Result<(), LspError> {
+        let client = self.lsp.as_ref().ok_or(LspError::Stopped)?;
+        let mut queue = self.language.pending.lock();
+        if !queue.is_empty() {
+            if let (Some(LspUpdate::Change(path, rope)), LspUpdate::Change(next, text)) =
+                (queue.back_mut(), &doc)
+                && path == next
+            {
+                *rope = text.clone();
+                return Ok(());
+            }
+            queue.push_back(doc);
+            return Ok(());
+        }
+        match doc.send(client) {
+            Err(LspError::Busy) => {}
+            result => return result,
+        }
+        queue.push_back(doc);
+        let pending = self.language.pending.clone();
+        let client = client.clone();
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            loop {
+                {
+                    let mut queue = pending.lock();
+                    while let Some(doc) = queue.front() {
+                        if doc.send(&client) == Err(LspError::Busy) {
+                            break;
+                        }
+                        queue.pop_front();
+                    }
+                    if queue.is_empty() {
+                        return;
+                    }
+                }
+                executor.timer(Duration::from_millis(8)).await;
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    pub(super) fn sync_lsp(&self, doc: LspUpdate, cx: &App) {
+        let _ = self.enqueue_lsp(doc, cx);
+    }
+
+    pub(super) fn bind_lsp(
+        &self,
+        view: &mut EditorView,
+        path: &Path,
+        enabled: bool,
+        cx: &mut Context<EditorView>,
+    ) {
+        self.sync_lsp(LspUpdate::Open(path.to_owned(), view.snapshot()), cx);
+        view.set_lsp_client(
+            self.lsp.clone().filter(|_| enabled),
+            Some(path.to_owned()),
+            cx,
+        );
+    }
+
+    pub(super) fn start_lsp(&mut self, config: LspConfig, cx: &mut Cx) {
+        let client = LspClient::start(self.root(), config);
+        let events = client.subscribe_events();
+        let _ = client.set_main_file(Some(self.root().join(self.main())));
+        self.lsp = Some(client.clone());
+        let epoch = self.wanted.project_epoch;
+        let (stop, shutdown) = crossbeam_channel::bounded::<()>(0);
+        self.language.stop = Some(stop);
+        let (send, updates) = async_channel::bounded(1);
+        let root = self.root().to_owned();
+        // Subscribe before reading the initial state. An idle bridge holds no GPUI executor.
+        let bridge = std::thread::Builder::new()
+            .name("tinymist-journal".into())
+            .spawn(move || {
+                let mut cursor = 0;
+                loop {
+                    let mut entries = client.logs_since(cursor);
+                    if let Some(last) = entries.last() {
+                        cursor = last.id;
+                    }
+                    for e in &mut entries {
+                        sanitize(e, &root);
+                    }
+                    if send.send_blocking((client.telemetry(), entries)).is_err() {
+                        break;
+                    }
+                    crossbeam_channel::select! {
+                        recv(shutdown) -> _ => break,
+                        recv(events) -> result => if result.is_err(){break},
+                    }
+                }
+            });
+        if let Err(e) = bridge {
+            tracing::warn!("Tinymist journal: {e}");
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            while let Ok((telemetry, entries)) = updates.recv().await {
+                if !view
+                    .update(cx, |s, cx| {
+                        if s.session
+                            .project
+                            .as_ref()
+                            .is_none_or(|p| p.wanted.project_epoch != epoch)
+                        {
+                            return false;
+                        }
+                        let drawer = &mut s.session.drawer;
+                        drawer.service.update(
+                            telemetry,
+                            entries,
+                            &drawer.scroll[Page::Lsp as usize],
+                        );
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+impl Workbench {
+    pub(super) fn bilingual(&self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.settings.english { en } else { zh }
+    }
+    pub(super) fn lsp_status(&self) -> LspStatus {
+        self.session
+            .project
+            .as_ref()
+            .and_then(|p| p.lsp.as_ref())
+            .map_or(LspStatus::Stopped, LspClient::status)
+    }
+    pub(super) fn lsp_settings_changed(
+        &mut self,
+        change: &settings::LspSettingsChanged,
+        cx: &mut Cx,
+    ) {
+        match change {
+            settings::LspSettingsChanged::Restart => self.restart_lsp(cx),
+            settings::LspSettingsChanged::Configure(config) => {
+                let Some(project) = &self.session.project else {
+                    return;
+                };
+                if let Err(e) = project.enqueue_lsp(LspUpdate::Configure(config.clone()), cx) {
+                    self.lsp_notice(e.to_string(), cx);
+                    return;
+                }
+                self.refresh_lsp_bindings(config.enabled, cx);
+            }
+        }
+    }
+    // Fence requests and refresh hints even if only the executable changed.
+    // The client retains open snapshots while disabled.
+    fn refresh_lsp_bindings(&self, enabled: bool, cx: &mut Cx) {
+        let Some(project) = &self.session.project else {
+            return;
+        };
+        for tab in &self.session.tabs {
+            tab.view.update(cx, |view, cx| {
+                view.set_lsp_client(
+                    project.lsp.clone().filter(|_| enabled),
+                    Some(tab.path.clone()),
+                    cx,
+                );
+            });
+        }
+    }
+    pub(super) fn restart_lsp(&mut self, cx: &mut Cx) {
+        let Some(project) = &self.session.project else {
+            return;
+        };
+        if !self.settings.lsp_enabled || self.session.drawer.service.restarting {
+            return;
+        }
+        match project.enqueue_lsp(LspUpdate::Restart, cx) {
+            Ok(()) => {
+                self.session.drawer.service.restarting = true;
+                self.refresh_lsp_bindings(true, cx);
+                cx.notify();
+            }
+            Err(e) => self.lsp_notice(e.to_string(), cx),
+        }
+    }
+    fn lsp_notice(&mut self, msg: String, cx: &mut Cx) {
+        self.session.drawer.service.notice = Some(msg.chars().take(220).collect());
+        self.overlay.notice = Some(K::Error);
+        cx.notify()
+    }
+    pub(super) fn lsp_editor_event(
+        &mut self,
+        view: &Editor,
+        event: &LspEditorEvent,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if !self.session.tabs.iter().any(|t| &t.view == view) {
+            return;
+        }
+        match event {
+            LspEditorEvent::NavigateLocation(loc) => self.navigate_lsp(loc, w, cx),
+            LspEditorEvent::ReferencesReady { symbol, locations } => {
+                let Some(p) = &self.session.project else {
+                    return;
+                };
+                let d = &mut self.session.drawer;
+                d.references = References::new(symbol.clone(), locations.clone(), p.vfs.build_id());
+                d.scroll[Page::References as usize] = UniformListScrollHandle::new();
+                self.show_page(Page::References, w, cx);
+                if let [single] = locations.as_slice() {
+                    self.navigate_lsp(single, w, cx)
+                }
+            }
+            LspEditorEvent::ApplyWorkspaceEdit { title, edit } => {
+                self.workspace_edit(title.clone(), edit.clone(), w, cx)
+            }
+            LspEditorEvent::LspNotice(msg) => self.lsp_notice(msg.clone(), cx),
+        }
+    }
+}
+
+// Core validates optional LSP versions while decoding. Here we fence the later
+// disk and UI commit against tab switches, concurrent editing and project swaps.
+struct BufferEdit {
+    id: FileId,
+    revision: FileRev,
+    range: std::ops::Range<usize>,
+    replacement: String,
+}
+struct StagedFile(PathBuf);
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+impl StagedFile {
+    fn write(path: &Path, text: &str, permissions: fs::Permissions) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = path.with_file_name(format!(
+            ".typeditor-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut f = fs::File::create_new(&path)?;
+        let staged = Self(path);
+        f.write_all(text.as_bytes())?;
+        f.set_permissions(permissions)?;
+        f.sync_all()?;
+        Ok(staged)
+    }
+}
+struct DiskEdit {
+    path: PathBuf,
+    before: String,
+    after: String,
+    next: StagedFile,
+    backup: StagedFile,
+    written: bool,
+}
+impl Drop for DiskEdit {
+    fn drop(&mut self) {
+        if self.written
+            && fs::read_to_string(&self.path).as_ref().ok() == Some(&self.after)
+            && let Err(error) = fs::rename(&self.backup.0, &self.path)
+        {
+            tracing::error!("Workspace rollback: {error}");
+        }
+    }
+}
+#[derive(Default)]
+struct Transaction {
+    buffers: Vec<BufferEdit>,
+    files: Vec<DiskEdit>,
+}
+type OpenBuffers = HashMap<PathBuf, (FileId, FileRev, Rope)>;
+impl Transaction {
+    fn stage(root: &Path, open: OpenBuffers, edit: LspWorkspaceEdit) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let mut buffers = HashMap::new();
+        for (path, buffer) in open {
+            if let Ok(path) = path.canonicalize()
+                && buffers.insert(path, buffer).is_some()
+            {
+                return Err(io::Error::other("Ambiguous editor path"));
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut transaction = Self::default();
+        for change in edit.changes {
+            if !change.path.is_absolute() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let path = change.path.canonicalize()?;
+            if !path.starts_with(&root) || !seen.insert(path.clone()) || !path.is_file() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let apply =
+                |text: &str| apply_text_edits(text, &change.edits).map_err(io::Error::other);
+            if let Some((id, revision, rope)) = buffers.remove(&path) {
+                let before = rope.to_string();
+                let after = apply(&before)?;
+                if before == after {
+                    continue;
+                }
+                // One contiguous replacement per document gives one undo step.
+                let start = change
+                    .edits
+                    .iter()
+                    .map(|e| e.range_utf8.start)
+                    .min()
+                    .unwrap_or(0);
+                let end = change
+                    .edits
+                    .iter()
+                    .map(|e| e.range_utf8.end)
+                    .max()
+                    .unwrap_or(0);
+                let replacement = after[start..after.len() - (before.len() - end)].to_owned();
+                transaction.buffers.push(BufferEdit {
+                    id,
+                    revision,
+                    range: start..end,
+                    replacement,
+                });
+            } else {
+                if change.version.is_some() {
+                    return Err(io::Error::other("Document closed"));
+                }
+                let permissions = path.metadata()?.permissions();
+                if permissions.readonly() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                let before = fs::read_to_string(&path)?;
+                let after = apply(&before)?;
+                if before == after {
+                    continue;
+                }
+                transaction.files.push(DiskEdit {
+                    backup: StagedFile::write(&path, &before, permissions.clone())?,
+                    next: StagedFile::write(&path, &after, permissions)?,
+                    path,
+                    before,
+                    after,
+                    written: false,
+                });
+            }
+        }
+        Ok(transaction)
+    }
+    fn publish(mut self) -> io::Result<Self> {
+        for item in &mut self.files {
+            if item.path.canonicalize()? != item.path
+                || fs::read_to_string(&item.path)? != item.before
+            {
+                return Err(io::Error::other("File changed"));
+            }
+            fs::rename(&item.next.0, &item.path)?;
+            item.written = true;
+        }
+        Ok(self)
+    }
+}
+impl Workbench {
+    fn workspace_edit(
+        &mut self,
+        title: String,
+        edit: LspWorkspaceEdit,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(p) = &mut self.session.project else {
+            return;
+        };
+        let epoch = p.wanted.project_epoch;
+        let open = self
+            .session
+            .tabs
+            .iter()
+            .map(|t| {
+                (
+                    t.path.clone(),
+                    (t.id, t.view.read(cx).revision(), t.view.read(cx).snapshot()),
+                )
+            })
+            .collect();
+        let ids: Vec<_> = self
+            .session
+            .tabs
+            .iter()
+            .map(|t| t.view.entity_id())
+            .collect();
+        let task = p.tab_task(cx, move |vfs| {
+            Transaction::stage(&vfs.config().root, open, edit).and_then(Transaction::publish)
+        });
+        deliver(w, cx, task, move |s, result, w, cx| {
+            let Some(p) = s
+                .session
+                .project
+                .as_ref()
+                .filter(|p| p.wanted.project_epoch == epoch)
+            else {
+                retire(result, cx);
+                return;
+            };
+            let mut tx = match result {
+                Ok(tx) => tx,
+                Err(e) => {
+                    s.lsp_notice(format!("{title} · {} ({e})", s.t(K::SaveFailed)), cx);
+                    return;
+                }
+            };
+            let views: Option<Vec<_>> = tx
+                .buffers
+                .iter()
+                .map(|edit| {
+                    s.session
+                        .tabs
+                        .iter()
+                        .find(|t| {
+                            t.id == edit.id
+                                && !t.conflict
+                                && !t.view.read(cx).is_composing(cx)
+                                && t.view.read(cx).revision() == edit.revision
+                                && p.vfs.revision(t.id) == Some(edit.revision)
+                                && !p.vfs.has_conflict(t.id)
+                        })
+                        .map(|t| t.view.clone())
+                })
+                .collect();
+            let Some(views) =
+                views.filter(|_| s.session.tabs.iter().map(|t| t.view.entity_id()).eq(ids))
+            else {
+                retire(tx, cx);
+                s.notify_error(K::FileChanged, &title, cx);
+                return;
+            };
+            // No event dispatch between validation and insertion. Ranges were
+            // validated against these exact UTF-8 snapshots during staging.
+            for (view, change) in views.iter().zip(&tx.buffers) {
+                if !view.update(cx, |v, cx| {
+                    v.insert_text(Some(change.range.clone()), &change.replacement, w, cx)
+                }) {
+                    retire(tx, cx);
+                    s.notify_error(K::FileChanged, &title, cx);
+                    return;
+                }
+            }
+            for file in &mut tx.files {
+                file.written = false;
+            }
+            retire(tx, cx);
+            s.focus_editor(w, cx);
+            cx.notify()
+        });
+    }
+}
+
+// Retain protocol metadata only. Server logMessage, stderr and error strings
+// are free-form, potentially containing document text or environment values.
+fn sanitize(e: &mut LspLogEntry, root: &Path) {
+    use LspLogLevel::*;
+    match e.level {
+        Request | Notification
+            if Path::new(&e.detail).is_absolute()
+                && (e.method.starts_with("textDocument/") || e.method == "setMain") =>
+        {
+            let path = Path::new(&e.detail);
+            e.detail = path
+                .strip_prefix(root)
+                .map_or_else(|_| name(path), |p| p.display().to_string());
+        }
+        Lifecycle | Response => {}
+        Warning | Error
+            if matches!(
+                e.detail.as_str(),
+                "Request cancelled or superseded"
+                    | "Tinymist request timed out"
+                    | "Tinymist queue full"
+                    | "Tinymist stopped"
+                    | "Invalid document position or range"
+            ) => {}
+        Notification if e.method == "workspace/didChangeConfiguration" => {}
+        _ => e.detail = "[redacted]".into(),
+    }
+}
+fn level(level: LspLogLevel) -> &'static str {
+    match level {
+        LspLogLevel::Lifecycle => "LIFECYCLE",
+        LspLogLevel::Request => "REQ",
+        LspLogLevel::Response => "OK",
+        LspLogLevel::Notification => "INFO",
+        LspLogLevel::Warning => "WARN",
+        LspLogLevel::Error => "ERR",
+    }
+}
+fn timestamp(ms: u64) -> String {
+    format!(
+        "[{:02}:{:02}:{:02}.{:03}]",
+        ms / 3600000 % 24,
+        ms / 60000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+fn latency(e: &LspLogEntry) -> String {
+    e.elapsed_ms
+        .map_or_else(String::new, |v| format!("{v:.1} ms"))
+}
+fn line(e: &LspLogEntry) -> String {
+    format!(
+        "{} {} {} {} {}",
+        timestamp(e.timestamp_ms),
+        level(e.level),
+        e.method,
+        e.detail,
+        latency(e)
+    )
+}
+#[derive(Default)]
+pub(super) struct Console {
+    telemetry: LspTelemetry,
+    entries: VecDeque<Arc<LspLogEntry>>,
+    issues: VecDeque<Arc<LspLogEntry>>,
+    filtered: bool,
+    selected: Option<u64>,
+    unread: usize,
+    restarting: bool,
+    pub(super) notice: Option<String>,
+}
+impl Console {
+    pub(super) fn len(&self) -> usize {
+        self.visible().len()
+    }
+    fn visible(&self) -> &VecDeque<Arc<LspLogEntry>> {
+        if self.filtered {
+            &self.issues
+        } else {
+            &self.entries
+        }
+    }
+    fn update(
+        &mut self,
+        t: LspTelemetry,
+        entries: Vec<LspLogEntry>,
+        scroll: &UniformListScrollHandle,
+    ) {
+        if entries.iter().any(|e| e.method == "restart") {
+            self.restarting = false
+        }
+        self.telemetry = t;
+        let mut added = 0;
+        let before = self.len();
+        for entry in entries {
+            let issue = matches!(entry.level, LspLogLevel::Warning | LspLogLevel::Error);
+            let entry = Arc::new(entry);
+            if issue {
+                self.issues.push_back(entry.clone())
+            }
+            added += usize::from(!self.filtered || issue);
+            self.entries.push_back(entry);
+            if self.entries.len() > 1000
+                && let Some(old) = self.entries.pop_front()
+            {
+                if self.issues.front().is_some_and(|e| e.id == old.id) {
+                    self.issues.pop_front();
+                }
+                if self.selected == Some(old.id) {
+                    self.selected = None
+                }
+            }
+        }
+        if scroll.is_scrolled_to_end() != Some(false) {
+            scroll.scroll_to_bottom();
+            self.unread = 0;
+        } else {
+            self.unread += added;
+            let removed = before + added - self.len();
+            if removed > 0 {
+                let handle = &scroll.0.borrow().base_handle;
+                let mut offset = handle.offset();
+                offset.y = (offset.y + px(24. * removed as f32)).min(px(0.));
+                handle.set_offset(offset);
+            }
+        }
+    }
+}
+impl Workbench {
+    pub(super) fn language_label(&self, status: &LspStatus) -> String {
+        match status {
+            LspStatus::Ready { version } => {
+                format!("{} · Tinymist v{version}", self.bilingual("就绪", "Ready"))
+            }
+            LspStatus::Starting => self.bilingual("启动中", "Starting").into(),
+            LspStatus::Stopped => self.bilingual("已停止", "Stopped").into(),
+            LspStatus::Failed { message } => {
+                format!("{} · {message}", self.bilingual("失败", "Failed"))
+            }
+            LspStatus::Unavailable { reason } => {
+                format!("{} · {reason}", self.bilingual("不可用", "Unavailable"))
+            }
+        }
+    }
+    pub(super) fn lsp_actions(&self, cx: &mut Cx) -> Div {
+        let active = self.session.drawer.service.filtered;
+        row()
+            .gap(px(2.))
+            .child(
+                self.tool_toggle(
+                    "filter-lsp",
+                    active,
+                    self.ui().bg_sidebar,
+                    cx,
+                    Some(|s: &mut Self, _: &mut Window, cx: &mut Cx| {
+                        let d = &mut s.session.drawer;
+                        d.service.filtered = !d.service.filtered;
+                        d.service.selected = None;
+                        d.service.unread = 0;
+                        d.scroll[Page::Lsp as usize].scroll_to_bottom();
+                        cx.notify()
+                    }),
+                )
+                .size(px(24.))
+                .p_0()
+                .icon_hint(self.settings.label(L::LogIssues))
+                .child(chrome::icon("warning", 14., self.ui().text_secondary)),
+            )
+            .children(
+                [(L::CopyLog, "copy"), (L::ExportLog, "export")].map(|(key, glyph)| {
+                    self.icon_button(
+                        ("lsp", key as usize),
+                        glyph,
+                        self.settings.label(key),
+                        false,
+                        cx,
+                        move |s, w, cx| s.share_service(key == L::ExportLog, w, cx),
+                    )
+                }),
+            )
+            .child(self.icon_button(
+                "clear-lsp",
+                "clear-log",
+                self.t(K::ClearLog),
+                false,
+                cx,
+                |s, _, cx| {
+                    let c = &mut s.session.drawer.service;
+                    c.entries.clear();
+                    c.issues.clear();
+                    c.selected = None;
+                    c.unread = 0;
+                    cx.notify()
+                },
+            ))
+    }
+    fn share_service(&self, export: bool, w: &Window, cx: &mut Cx) {
+        let c = &self.session.drawer.service;
+        let entries: Vec<_> = c
+            .visible()
+            .iter()
+            .filter(|e| c.selected.is_none_or(|id| id == e.id))
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let title = self.settings.label(L::ExportLog);
+        work(
+            w,
+            cx,
+            move || -> io::Result<Option<String>> {
+                let text = entries
+                    .iter()
+                    .map(|e| line(e))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !export {
+                    return Ok(Some(text));
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title(title)
+                    .add_filter("LOG", &["log"])
+                    .set_file_name("tinymist.log")
+                    .save_file()
+                {
+                    if !path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                    {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    fs::write(path, text)?;
+                }
+                Ok(None)
+            },
+            |s, result, _, cx| match result {
+                Ok(Some(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Ok(None) => {}
+                Err(e) => s.notify_error(K::SaveFailed, e, cx),
+            },
+        )
+    }
+    pub(super) fn lsp_summary(&self, cx: &mut Cx) -> Div {
+        let console = &self.session.drawer.service;
+        let t = &console.telemetry;
+        let status = self.language_label(&t.status);
+        let pid = t.pid.map_or_else(|| "—".into(), |p| p.to_string());
+        let main = t.main_file.as_deref().map_or_else(|| "—".into(), name);
+        let info = format!(
+            "PID {pid}   {} {}   OK {}   ERR {}",
+            self.bilingual("文档", "Docs"),
+            t.open_documents,
+            t.requests_completed,
+            t.requests_failed
+        );
+        let compact = self.layout.grid.center < 680.;
+        let color = chrome::Signal::language(&t.status)
+            .map_or(self.ui().text_muted, |s| s.color(self.theme));
+        let enabled =
+            self.settings.lsp_enabled && t.status != LspStatus::Starting && !console.restarting;
+        let restart = self.bilingual("重启 Tinymist", "Restart Tinymist");
+        let details = div()
+            .min_w_0()
+            .truncate()
+            .text_color(rgb(self.ui().text_secondary))
+            .child(info);
+        let mut bar = row()
+            .gap(px(12.))
+            .h(px(34.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .size(px(6.))
+                    .rounded(px(3.))
+                    .flex_shrink_0()
+                    .bg(rgb(color)),
+            )
+            .child(
+                div()
+                    .id("service-status")
+                    .debug_selector(|| "lsp-status".into())
+                    .min_w_0()
+                    .truncate()
+                    .child(status.clone())
+                    .tooltip(move |w, cx| Tooltip::new(status.clone()).build(w, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_ellipsis_middle()
+                    .overflow_hidden()
+                    .child(main),
+            )
+            .when(console.unread > 0, |bar| {
+                bar.child(
+                    self.action(
+                        "lsp-unread",
+                        format!("↓ {}", console.unread),
+                        false,
+                        cx,
+                        |s, _, cx| {
+                            let d = &mut s.session.drawer;
+                            d.service.unread = 0;
+                            d.scroll[Page::Lsp as usize].scroll_to_bottom();
+                            cx.notify()
+                        },
+                    )
+                    .h(px(24.)),
+                )
+            });
+        let mut details = Some(details);
+        if !compact {
+            bar = bar.children(details.take())
+        }
+        bar = bar.child(
+            self.tool_toggle(
+                "restart-lsp",
+                false,
+                self.ui().bg_sidebar,
+                cx,
+                enabled.then_some(|s: &mut Self, _: &mut Window, cx: &mut Cx| s.restart_lsp(cx)),
+            )
+            .debug_selector(|| "restart-lsp".into())
+            .size(px(26.))
+            .p_0()
+            .icon_hint(restart)
+            .child(chrome::icon("retry", 14., self.ui().text_secondary)),
+        );
+        col()
+            .debug_selector(|| "lsp-summary".into())
+            .text_size(px(12.))
+            .px(px(12.))
+            .h(px(if compact { 58. } else { 34. }))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(self.ui().border_subtle))
+            .child(bar)
+            .children(details)
+    }
+    pub(super) fn lsp_row(&self, i: usize, base: Stateful<Div>, cx: &mut Cx) -> Option<AnyElement> {
+        let c = &self.session.drawer.service;
+        let e = c.visible().get(i)?;
+        let id = e.id;
+        let selected = c.selected == Some(id);
+        let palette = self.theme.mode().surfaces();
+        let color = match e.level {
+            LspLogLevel::Error => palette.crimson,
+            LspLogLevel::Warning => palette.amber,
+            LspLogLevel::Response => palette.emerald,
+            _ => palette.neutral,
+        };
+        let hint = line(e);
+        let compact = self.layout.grid.center < 570.;
+        let mut time = timestamp(e.timestamp_ms);
+        if compact {
+            time.truncate(9);
+            time.push(']')
+        }
+        let tag = level(e.level);
+        Some(
+            base.when(i + 1 == c.len(), |row| {
+                row.debug_selector(|| "lsp-tail".into())
+            })
+            .tab_index(0)
+            .cursor_pointer()
+            .font_family("monospace")
+            .gap(px(8.))
+            .when(selected, |d| {
+                d.bg(rgb(self.theme.active_surface(self.ui().bg_sidebar)))
+            })
+            .child(
+                div()
+                    .w(px(if compact { 76. } else { 102. }))
+                    .flex_shrink_0()
+                    .text_color(rgb(self.ui().text_muted))
+                    .child(time),
+            )
+            .child(
+                div()
+                    .text_color(rgb(color))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(if compact { 32. } else { 68. }))
+                    .flex_shrink_0()
+                    .child(if compact && tag == "LIFECYCLE" {
+                        "LIFE"
+                    } else {
+                        tag
+                    }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .w(px(if compact { 92. } else { 168. }))
+                    .truncate()
+                    .child(e.method.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(self.ui().text_secondary))
+                    .child(e.detail.clone()),
+            )
+            .child(div().flex_shrink_0().mr(px(10.)).child(latency(e)))
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                let c = &mut s.session.drawer.service;
+                c.selected = (c.selected != Some(id)).then_some(id);
+                cx.notify()
+            }))
+            .into_any_element(),
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct References {
+    symbol: String,
+    build: Option<BuildId>,
+    locations: Vec<LspLocation>,
+    groups: Vec<std::ops::Range<usize>>,
+    rows: Vec<Reference>,
+    collapsed: HashSet<usize>,
+    selected: Option<usize>,
+    gutter: f32,
+}
+#[derive(Clone, Copy)]
+enum Reference {
+    Group(usize),
+    Hit(usize),
+}
+impl References {
+    fn new(symbol: String, mut locations: Vec<LspLocation>, build: BuildId) -> Self {
+        locations.sort_by(|a, b| (&a.path, a.range_utf8.start).cmp(&(&b.path, b.range_utf8.start)));
+        let mut refs = Self {
+            symbol,
+            build: Some(build),
+            locations,
+            ..Self::default()
+        };
+        let mut start = 0;
+        for group in refs.locations.chunk_by(|a, b| a.path == b.path) {
+            refs.groups.push(start..start + group.len());
+            start += group.len();
+        }
+        refs.gutter = refs
+            .locations
+            .iter()
+            .map(|l| format!("{}:{}", l.line_1based, l.col_1based).len())
+            .max()
+            .unwrap_or(0) as f32
+            * 8.;
+        refs.rebuild();
+        refs
+    }
+    fn rebuild(&mut self) {
+        self.rows.clear();
+        for (i, group) in self.groups.iter().enumerate() {
+            self.rows.push(Reference::Group(i));
+            if !self.collapsed.contains(&i) {
+                self.rows.extend(group.clone().map(Reference::Hit))
+            }
+        }
+    }
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+}
+impl Workbench {
+    pub(super) fn references_summary(&self) -> Div {
+        let refs = &self.session.drawer.references;
+        let n = refs.locations.len();
+        let m = refs.groups.len();
+        let summary = if self.settings.english {
+            format!("{n} references in {m} files")
+        } else {
+            format!("{n} 处引用，{m} 个文件")
+        };
+        row()
+            .debug_selector(|| "references-summary".into())
+            .px(px(12.))
+            .gap(px(8.))
+            .text_size(px(12.))
+            .h(px(28.))
+            .flex_shrink_0()
+            .child(chrome::icon("references", 16., self.ui().text_secondary))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(refs.symbol.clone()),
+            )
+            .child(
+                div()
+                    .text_color(rgb(self.ui().text_secondary))
+                    .child(summary),
+            )
+    }
+    fn visit_reference(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
+        let refs = &mut self.session.drawer.references;
+        if self.session.project.as_ref().map(|p| p.vfs.build_id()) != refs.build {
+            self.lsp_notice(
+                self.bilingual(
+                    "引用已过期，请重新查找",
+                    "References changed. Run Find References again.",
+                )
+                .into(),
+                cx,
+            );
+            return;
+        }
+        refs.selected = Some(index);
+        if let Some(loc) = refs.locations.get(index).cloned() {
+            self.navigate_lsp(&loc, w, cx)
+        }
+    }
+    pub(super) fn reference_row(
+        &self,
+        i: usize,
+        base: Stateful<Div>,
+        cx: &mut Cx,
+    ) -> Option<AnyElement> {
+        let refs = &self.session.drawer.references;
+        let ui = self.ui();
+        let base = base.cursor_pointer().tab_index(0).role(Role::Button);
+        Some(
+            match *refs.rows.get(i)? {
+                Reference::Group(index) => {
+                    let group = refs.groups.get(index)?;
+                    let path = &refs.locations.get(group.start)?.path;
+                    let path = path
+                        .strip_prefix(self.session.project.as_ref()?.root())
+                        .unwrap_or(path)
+                        .display()
+                        .to_string();
+                    let glyph = if refs.collapsed.contains(&index) {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    };
+                    base.gap(px(4.))
+                        .aria_label(path.clone())
+                        .child(chrome::icon(glyph, 12., ui.text_secondary))
+                        .child(chrome::icon("document", 16., ui.text_secondary))
+                        .child(div().flex_1().min_w_0().truncate().child(path))
+                        .child(
+                            div()
+                                .mr(px(10.))
+                                .h(px(18.))
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(rgb(ui.bg_elevated))
+                                .child(group.len().to_string()),
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            let refs = &mut s.session.drawer.references;
+                            if !refs.collapsed.remove(&index) {
+                                refs.collapsed.insert(index);
+                            }
+                            refs.rebuild();
+                            cx.notify()
+                        }))
+                }
+                Reference::Hit(index) => {
+                    let loc = refs.locations.get(index)?;
+                    let pos = format!("{}:{}", loc.line_1based, loc.col_1based);
+                    let text = loc.preview_line.as_deref().unwrap_or_default();
+                    let col = loc.col_1based.saturating_sub(1);
+                    let start = text.char_indices().nth(col).map_or(text.len(), |(n, _)| n);
+                    let prefix = &text[..start];
+                    let prefix = prefix
+                        .chars()
+                        .skip(col.saturating_sub(18))
+                        .collect::<String>();
+                    let suffix = &text[start..];
+                    let (hit, tail) = suffix
+                        .split_at_checked(loc.range_utf8.len())
+                        .unwrap_or((&refs.symbol, ""));
+                    let click = cx.listener(move |s, _, w, cx| s.visit_reference(index, w, cx));
+                    base.debug_selector(move || format!("reference-hit-{index}"))
+                        .pl(px(14.))
+                        .gap(px(8.))
+                        .font_family("monospace")
+                        .aria_label(format!("{pos} {text}"))
+                        .when(refs.selected == Some(index), |b| {
+                            b.bg(rgb(self.theme.active_surface(ui.bg_sidebar)))
+                        })
+                        .child(
+                            div()
+                                .w(px(refs.gutter))
+                                .text_right()
+                                .text_color(rgb(ui.text_muted))
+                                .child(pos),
+                        )
+                        .child(
+                            row()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(prefix)
+                                .child(
+                                    div()
+                                        .underline()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(self.theme.mode().surfaces().blue))
+                                        .child(hit.to_owned()),
+                                )
+                                .child(tail.to_owned()),
+                        )
+                        .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                            if e.keystroke.key == "enter" {
+                                s.visit_reference(index, w, cx);
+                                cx.stop_propagation()
+                            }
+                        }))
+                        .on_click(click)
+                }
+            }
+            .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::tests::Temp;
+    fn edit(path: PathBuf, end: usize) -> LspFileTextEdit {
+        LspFileTextEdit {
+            path,
+            version: None,
+            edits: vec![LspTextEdit {
+                range_utf8: 0..end,
+                new_text: "New".into(),
+            }],
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn preflight_refuses_outside_and_invalid_utf8_and_rolls_back_a_concurrent_writer()
+    -> io::Result<()> {
+        let root = Temp::new();
+        let other = Temp::new();
+        let a = root.0.join("a.typ");
+        let b = root.0.join("b.typ");
+        let outside = other.0.join("other.typ");
+        for p in [&a, &b, &outside] {
+            fs::write(p, "文档")?;
+        }
+        let stage = |second| {
+            Transaction::stage(
+                &root.0,
+                HashMap::new(),
+                LspWorkspaceEdit {
+                    changes: vec![edit(a.clone(), 3), second],
+                },
+            )
+        };
+        for invalid in [
+            edit(outside.clone(), 3),
+            edit(b.clone(), 1),
+            edit(a.clone(), 3),
+        ] {
+            assert!(stage(invalid).is_err());
+            assert_eq!(fs::read_to_string(&a)?, "文档");
+        }
+        let tx = stage(edit(b.clone(), 3))?;
+        fs::write(&b, "concurrent")?;
+        assert!(tx.publish().is_err());
+        assert_eq!(fs::read_to_string(&a)?, "文档");
+        assert_eq!(fs::read_to_string(&b)?, "concurrent");
+        assert_eq!(fs::read_dir(&root.0)?.count(), 2);
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn console_redacts_untrusted_text_and_caps_filtered_history() {
+        let mut c = Console::default();
+        let entries = (1..=1100)
+            .map(|id| {
+                let mut e = LspLogEntry {
+                    id,
+                    timestamp_ms: 1234,
+                    level: if id % 2 == 0 {
+                        LspLogLevel::Warning
+                    } else {
+                        LspLogLevel::Notification
+                    },
+                    method: "stderr".into(),
+                    detail: "TOKEN=secret".into(),
+                    elapsed_ms: None,
+                };
+                sanitize(&mut e, Path::new("."));
+                assert!(!line(&e).contains("secret"));
+                e
+            })
+            .collect();
+        c.update(Default::default(), entries, &UniformListScrollHandle::new());
+        assert_eq!(c.len(), 1000);
+        c.filtered = true;
+        assert_eq!(c.len(), 500);
+        assert_eq!(c.visible()[0].id, 102);
+        assert_eq!(timestamp(1234), "[00:00:01.234]");
+    }
+
+    #[cfg(all(feature = "desktop", debug_assertions))]
+    mod desktop {
+        use super::*;
+        use crate::shell::tests::{WORKFLOW, project_window};
+
+        #[::core::prelude::v1::test]
+        fn reference_rows_navigate_to_the_exact_utf8_offset() {
+            let _guard = WORKFLOW.lock();
+            let (temp, app, mut v, shell) = project_window("= Intro");
+            let target = temp.0.join("src/chapter.typ");
+            let location = |path| LspLocation {
+                path,
+                range_utf8: 2..5,
+                line_1based: 1,
+                col_1based: 3,
+                preview_line: Some("= Nested".into()),
+            };
+            v.update(|_, cx| {
+                let editor = shell.read(cx).editor().expect("editor");
+                editor.update(cx, |_, cx| {
+                    cx.emit(LspEditorEvent::ReferencesReady {
+                        symbol: "Nes".into(),
+                        locations: vec![
+                            location(temp.0.join("main.typ")),
+                            location(target.clone()),
+                        ],
+                    })
+                });
+            });
+            v.run_until_parked();
+            let hit = v.debug_bounds("reference-hit-1").expect("second reference");
+            assert_eq!(hit.size.height, px(24.));
+            v.simulate_click(hit.center(), Default::default());
+            v.run_until_parked();
+            v.update(|_, cx| {
+                let s = shell.read(cx);
+                assert_eq!(s.session.drawer.tab, Page::References);
+                let tab = s.active().expect("active target");
+                assert_eq!(tab.path, target);
+                assert_eq!(tab.view.read(cx).selection().head_utf8, 2);
+            });
+            app.quit();
+        }
+
+        #[::core::prelude::v1::test]
+        fn workspace_edit_keeps_dirty_buffers_undoable_and_replaces_closed_file() -> io::Result<()>
+        {
+            let _guard = WORKFLOW.lock();
+            let (temp, app, mut v, shell) = project_window("Old text");
+            let disk = temp.0.join("src/chapter.typ");
+            let main = temp.0.join("main.typ");
+            let editor = v.update(|_, cx| shell.read(cx).editor().expect("editor"));
+            v.update(|_, cx| {
+                editor.update(cx, |_, cx| {
+                    cx.emit(LspEditorEvent::ApplyWorkspaceEdit {
+                        title: "Rename".into(),
+                        edit: LspWorkspaceEdit {
+                            changes: vec![edit(main.clone(), 3), edit(disk.clone(), 1)],
+                        },
+                    })
+                });
+            });
+            v.run_until_parked();
+            assert_eq!(fs::read_to_string(disk)?, "New Nested");
+            assert_eq!(fs::read_to_string(main)?, "Old text");
+            assert_eq!(
+                v.update(|_, cx| editor.read(cx).snapshot().to_string()),
+                "New text"
+            );
+            v.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            });
+            v.run_until_parked();
+            assert_eq!(
+                v.update(|_, cx| editor.read(cx).snapshot().to_string()),
+                "Old text"
+            );
+            app.quit();
+            Ok(())
+        }
+
+        #[::core::prelude::v1::test]
+        fn real_tinymist_reports_ready_and_reaps_process() -> gpui::Result<()> {
+            let Some(binary) = std::env::var_os("TYPEDITOR_TINYMIST_PATH")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("CARGO_TARGET_DIR")
+                        .map(PathBuf::from)
+                        .map(|dir| {
+                            dir.join("sidecar")
+                                .join(format!("tinymist{}", std::env::consts::EXE_SUFFIX))
+                        })
+                        .filter(|file| file.is_file())
+                })
+                .or_else(|| {
+                    let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../target/sidecar")
+                        .join(format!("tinymist{}", std::env::consts::EXE_SUFFIX));
+                    bundled.is_file().then_some(bundled)
+                })
+            else {
+                return Ok(());
+            };
+            let _guard = WORKFLOW.lock();
+            let (temp, app, mut v, shell) = project_window("#let count = 42\n#count");
+            let client = v.update(|_, cx| {
+                shell
+                    .read(cx)
+                    .session
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.lsp.clone())
+                    .expect("client")
+            });
+            let events = client.subscribe_events();
+            let until = Instant::now() + Duration::from_secs(30);
+            while client.status() == LspStatus::Starting {
+                events.recv_deadline(until)?;
+            }
+            if !matches!(client.status(), LspStatus::Ready { .. }) {
+                client.update_config(LspConfig {
+                    override_path: Some(binary.canonicalize()?),
+                    ..Default::default()
+                })?;
+            }
+            while !matches!(client.status(), LspStatus::Ready { .. })
+                || client.telemetry().open_documents != 1
+            {
+                events.recv_deadline(until)?;
+            }
+            let pid = client.process_id().expect("live PID");
+            let button = v.debug_bounds("left-tool-lsp").expect("rail");
+            v.simulate_click(button.center(), Default::default());
+            loop {
+                v.run_until_parked();
+                if v.update(|_, cx| {
+                    let s = shell.read(cx);
+                    let c = &s.session.drawer.service;
+                    matches!(&c.telemetry.status,LspStatus::Ready{version} if version=="0.15.14")
+                        && c.entries.iter().any(|e| e.method == "textDocument/didOpen")
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < until, "journal wake timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(v.debug_bounds("lsp-summary").is_some());
+            assert_eq!(
+                v.debug_bounds("lsp-tail")
+                    .expect("live log row")
+                    .size
+                    .height,
+                px(24.)
+            );
+            let dot = v.debug_bounds("status-dot-lsp").expect("ready badge");
+            assert_eq!(dot.size, size(px(6.), px(6.)));
+            assert_eq!(dot.center() - button.origin, point(px(21.), px(7.)));
+            v.update(|_, cx| {
+                let s = shell.read(cx);
+                assert_eq!(s.session.drawer.tab, Page::Lsp);
+                assert_eq!(
+                    chrome::Signal::language(&s.lsp_status()),
+                    Some(chrome::Signal::Good)
+                );
+                assert_eq!(s.session.drawer.service.telemetry.pid, Some(pid));
+            });
+            let main = temp.0.join("main.typ");
+            let perf = v.debug_bounds("perf-trigger").expect("HUD button");
+            v.simulate_click(perf.center(), Default::default());
+            v.run_until_parked();
+            assert!(v.debug_bounds("process-1").is_some());
+            assert!(v.debug_bounds("resource-segment-3").is_some());
+            let close = v.debug_bounds("close-hud").expect("close HUD");
+            v.simulate_click(close.center(), Default::default());
+            v.run_until_parked();
+            assert!(
+                client
+                    .hover(&main, 18)
+                    .recv_timeout(Duration::from_secs(10))?
+                    .is_some()
+            );
+            v.update(|w, cx| {
+                let editor = shell.read(cx).editor().expect("editor");
+                editor.update(cx, |e, cx| {
+                    assert!(e.insert_text(Some(0..0), " ", w, cx));
+                    e.request_save(w, cx);
+                });
+            });
+            v.run_until_parked();
+            while !client
+                .logs_since(0)
+                .iter()
+                .any(|e| e.method == "textDocument/didSave")
+            {
+                events.recv_deadline(until)?;
+            }
+            let restart = v.debug_bounds("restart-lsp").expect("restart control");
+            v.simulate_click(restart.center(), Default::default());
+            v.run_until_parked();
+            while client.process_id().is_none_or(|current| current == pid)
+                || !matches!(client.status(), LspStatus::Ready { .. })
+            {
+                events.recv_deadline(until)?;
+            }
+            assert_eq!(client.telemetry().open_documents, 1);
+            assert!(client.logs_since(0).iter().any(|e| e.method == "restart"));
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    let id = s.active().expect("active tab").id;
+                    s.remove_tab(id, w, cx);
+                })
+            });
+            while client.telemetry().open_documents != 0 {
+                events.recv_deadline(until)?;
+            }
+            v.update(|_, cx| shell.update(cx, |s, _| drop(s.session.project.take())));
+            while client.status() != LspStatus::Stopped {
+                events.recv_deadline(until)?;
+            }
+            assert_eq!(client.process_id(), None);
+            app.quit();
+            Ok(())
+        }
+    }
+}

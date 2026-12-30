@@ -53,14 +53,13 @@ impl Workbench {
             })
     }
     fn probe_server(&mut self, restart: bool, w: &Window, cx: &mut Cx) {
-        let event = LspSettingsChanged {
-            config: self.settings.lsp_config(),
-            restart,
-        };
-        let config = event.config.clone();
-        if event.restart && config.enabled {
-            cx.emit(event)
+        if self.session.project.is_some() {
+            if restart && self.settings.lsp_enabled {
+                cx.emit(LspSettingsChanged::Restart);
+            }
+            return;
         }
+        let config = self.settings.lsp_config();
         let tools = &mut self.settings.dialog.tools;
         tools.invalidate();
         let generation = tools.generation;
@@ -76,12 +75,11 @@ impl Workbench {
         if !config.enabled {
             return;
         }
-        let root = self.session.project.as_ref().map(|p| p.root().to_owned());
         work(
             w,
             cx,
             move || {
-                let client = LspClient::start(root.unwrap_or_else(std::env::temp_dir), config);
+                let client = LspClient::start(std::env::temp_dir(), config);
                 let start = Instant::now();
                 let status = loop {
                     let status = client.status();
@@ -115,15 +113,17 @@ impl Workbench {
         let c = &self.settings;
         let version = "0.15.14";
         let bundled = format!("{} {version}", c.label(L::Bundled));
-        let status = c
-            .dialog
-            .tools
-            .server
-            .as_ref()
-            .filter(|(path, status)| {
-                *path == c.lsp_override_path && (*status != LspStatus::Stopped) == c.lsp_enabled
-            })
-            .map(|(_, s)| s);
+        let live = self.session.project.as_ref().map(|_| self.lsp_status());
+        let status = live.as_ref().or_else(|| {
+            c.dialog
+                .tools
+                .server
+                .as_ref()
+                .filter(|(path, status)| {
+                    *path == c.lsp_override_path && (*status != LspStatus::Stopped) == c.lsp_enabled
+                })
+                .map(|(_, s)| s)
+        });
         if status.is_none() {
             let shell = cx.weak_entity();
             w.defer(cx, move |w, cx| {
@@ -158,7 +158,7 @@ impl Workbench {
             .child(
                 row().child(
                     self.form_button(
-                        "restart-lsp",
+                        "settings-restart-lsp",
                         "retry",
                         c.label(L::Restart),
                         true,
@@ -169,7 +169,7 @@ impl Workbench {
                             }
                         },
                     )
-                    .debug_selector(|| "restart-lsp".into())
+                    .debug_selector(|| "settings-restart-lsp".into())
                     .when(!restartable, |d| d.opacity(0.55).cursor_default()),
                 ),
             )

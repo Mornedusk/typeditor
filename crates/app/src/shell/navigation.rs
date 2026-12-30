@@ -16,10 +16,51 @@ pub(super) struct ForwardJump {
     pub explicit: bool,
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum SourceJump {
+    Language(LspLocation),
     Explicit(usize),
     FromPreview { byte: usize, at: u64 },
+}
+
+/// A reference may point at an unopened file outside the compiler's read set.
+/// Verify the server's bounded line preview as well as the byte coordinates.
+fn matches_location(loc: &LspLocation, rope: &Rope) -> bool {
+    let Some((line, col)) = coordinates(rope, loc.range_utf8.start) else {
+        return false;
+    };
+    if loc.range_utf8.start > loc.range_utf8.end
+        || loc.line_1based != line + 1
+        || loc.col_1based != col + 1
+        || loc.range_utf8.end > rope.len()
+        || !rope.is_char_boundary(loc.range_utf8.end)
+    {
+        return false;
+    }
+    loc.preview_line.as_ref().is_none_or(|preview| {
+        let range = rope.line_start_offset(line)..rope.line_end_offset(line);
+        rope.slice(range)
+            .chars()
+            .take(256)
+            .collect::<String>()
+            .trim_end()
+            == preview
+    })
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn language_jump_rejects_changed_preview_and_split_utf8() {
+    let mut loc = LspLocation {
+        path: "sample.typ".into(),
+        range_utf8: 3..6,
+        line_1based: 1,
+        col_1based: 2,
+        preview_line: Some("文档".into()),
+    };
+    assert!(matches_location(&loc, &Rope::from("文档\n")));
+    assert!(!matches_location(&loc, &Rope::from("文章\n")));
+    loc.range_utf8.start = 1;
+    assert!(!matches_location(&loc, &Rope::from("文档\n")));
 }
 
 fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
@@ -250,6 +291,15 @@ impl Workbench {
     ) {
         self.navigate_target(path, byte.map(SourceJump::Explicit), None, w, cx)
     }
+    pub(super) fn navigate_lsp(&mut self, loc: &LspLocation, w: &mut Window, cx: &mut Cx) {
+        self.navigate_target(
+            loc.path.clone(),
+            Some(SourceJump::Language(loc.clone())),
+            None,
+            w,
+            cx,
+        )
+    }
     fn reveal_lines(&mut self, lines: (usize, usize), w: &mut Window, cx: &mut Cx) {
         let Some(view) = self.editor() else { return };
         let rope = view.read(cx).snapshot();
@@ -278,7 +328,11 @@ impl Workbench {
             self.open(path, w, cx);
             return;
         }
-        let build = p.wanted;
+        let build = if matches!(jump, Some(SourceJump::Language(_))) {
+            p.vfs.build_id()
+        } else {
+            p.wanted
+        };
         if jump.is_some() && p.vfs.build_id() != build {
             self.notify_error(K::WaitingForLayout, "", cx);
             return;
@@ -303,7 +357,10 @@ impl Workbench {
         let serial = self.nav.nav_serial;
         // Capture the UI publication synchronously. A compiler wake can
         // arrive before this read finishes, even for an unchanged BuildId.
-        let displayed = jump.and_then(|_| p.displayed_snapshot());
+        let displayed = jump
+            .as_ref()
+            .filter(|j| !matches!(j, SourceJump::Language(_)))
+            .and_then(|_| p.displayed_snapshot());
         let task = p.tab_task(cx, move |vfs| Opened::inspect(vfs, &path));
         deliver(w, cx, task, move |s, result, w, cx| {
             if s.nav.nav_serial != serial {
@@ -344,6 +401,18 @@ impl Workbench {
 
     fn reveal_source(&mut self, target: SourceJump, w: &mut Window, cx: &mut Cx) {
         let byte = match target {
+            SourceJump::Language(loc) => {
+                if !self
+                    .editor()
+                    .is_some_and(|e| matches_location(&loc, &e.read(cx).snapshot()))
+                {
+                    self.notify_error(K::FileChanged, name(&loc.path), cx);
+                    return;
+                }
+                self.jump(loc.range_utf8.start, self.now(), w, cx);
+                self.focus_editor(w, cx);
+                return;
+            }
             SourceJump::FromPreview { byte, at } => {
                 self.jump(byte, at, w, cx);
                 return;

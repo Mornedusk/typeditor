@@ -7995,6 +7995,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syntect",
+ "sysinfo 0.40.5",
  "time",
  "tracing",
  "tracing-subscriber",

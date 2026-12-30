@@ -65,6 +65,9 @@ pub(super) fn export_snapshot(
     Ok((snapshot, version))
 }
 impl Export {
+    pub(super) fn failed(&self) -> bool {
+        matches!(self.outcome, Some(ExportOutcome::Failed { .. })) && !self.busy()
+    }
     pub fn busy(&self) -> bool {
         self.waiting || self.checking || self.running.is_some()
     }

@@ -312,7 +312,7 @@ fn open_project_stretches_workspace_to_window_height() {
     let workspace = bounds(&mut visual, "workspace");
     assert!(visual.debug_bounds("title-search").is_none());
     let drag = visual.debug_bounds("title-drag-space").unwrap();
-    assert!(drag.size.width >= px(340.));
+    assert!(drag.size.width >= px(32.));
     assert!(drag.left() >= visual.debug_bounds("switch-project").unwrap().right());
     assert!(drag.right() <= visual.debug_bounds("build-action").unwrap().left());
     let tabs = visual.debug_bounds("file-tabs").unwrap();
@@ -655,7 +655,11 @@ fn status_problems_and_rail_toggle_only_the_visible_drawer_tab() {
             let s = shell.read(cx);
             assert_eq!(
                 s.session.drawer.open.then_some(s.session.drawer.tab),
-                expected,
+                expected.map(|key| if key == K::DrawerProblems {
+                    super::drawer::Page::Problems
+                } else {
+                    super::drawer::Page::Build
+                }),
                 "{selector}"
             );
         });
@@ -859,7 +863,7 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
         hud.bottom_right(),
         gpui::point(px(1430.), bar.top() - px(6.))
     );
-    assert_eq!(hud.size.width, px(360.));
+    assert_eq!(hud.size.width, px(436.));
     let label = v.debug_bounds("perf-label-0").unwrap();
     let value = v.debug_bounds("perf-value-0").unwrap();
     assert_eq!(label.size.width, px(142.));
@@ -898,7 +902,7 @@ fn tab_popup_uses_compact_rows_and_dismisses_with_escape() {
     v.run_until_parked();
     let menu = v.debug_bounds("workbench-menu").unwrap();
     let first = v.debug_bounds("menu-row-0").unwrap();
-    assert_eq!(first.top() - menu.top(), px(4.));
+    assert_eq!(first.top() - menu.top(), px(6.));
     assert_eq!(first.size.height, px(26.));
     v.simulate_keystrokes("down escape");
     v.run_until_parked();
@@ -2519,7 +2523,7 @@ mod motion_tests {
         v.update(|_, cx| {
             let s = shell.read(cx);
             assert_eq!(s.layout.preset, LayoutPreset::Write);
-            assert_eq!(s.session.drawer.tab, K::DrawerProblems);
+            assert_eq!(s.session.drawer.tab, crate::shell::drawer::Page::Problems);
             assert!(!s.motion.drawer_dock.effectively_open());
         });
         settle(&mut v, &shell);
@@ -3805,10 +3809,9 @@ mod wave6 {
         v.run_until_parked();
         for expected in [true, false] {
             let button = v.debug_bounds("build-action").unwrap();
-            let label = v.debug_bounds("build-label").unwrap();
+            assert_eq!(button.size.width, px(26.));
             assert_eq!(button.size.height, px(26.));
-            assert_eq!(label.left() - button.left(), px(28.));
-            assert_eq!(button.right() - label.right(), px(10.));
+            assert!(v.debug_bounds("build-label").is_none());
             v.simulate_click(button.center(), Default::default());
             v.run_until_parked();
             v.update(|_, cx| {

@@ -1,8 +1,7 @@
-//! Window replay port shared by the shell and the optional bench driver.
-//! The UI reports a submitted frame separately from an observed presentation.
+//! Window replay reports input, edit and compiler events observed by the shell.
 use std::sync::Arc;
 use typeditor_core::contracts::{AppIntent, BuildId, FileRev, PerfSnapshot, ViewEpoch};
-use typeditor_preview::contracts::{PreviewCommand, RasterKey};
+use typeditor_preview::contracts::PreviewCommand;
 
 #[derive(Debug, Clone)]
 pub enum ReplayAction {
@@ -21,10 +20,6 @@ pub enum FrameStage {
     EditCommitted,
     CompileStarted,
     CompileFinished,
-    RasterReady,
-    Submitted,
-    Presented,
-    TimedOut,
     Cancelled,
 }
 
@@ -37,8 +32,6 @@ pub struct ReplayEvent {
     pub file_rev: Option<FileRev>,
     pub build_id: Option<BuildId>,
     pub view_epoch: Option<ViewEpoch>,
-    pub raster_key: Option<RasterKey>,
-    pub frame_id: Option<u64>,
 }
 
 pub trait ReplayDriver {

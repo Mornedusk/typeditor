@@ -53,17 +53,20 @@ fn inline_preferences_upgrade_existing_settings_and_round_trip() {
 #[test]
 fn custom_font_and_delay_edits_validate_before_changing_live_values() {
     let mut prefs = AppSettings {
-        editing: EditField::Primary,
+        dialog: super::SettingsDialogState {
+            editing: EditField::Primary,
+            ..Default::default()
+        },
         ..Default::default()
     };
     assert!(!prefs.accept("   "));
     assert!(prefs.accept("Example Mono"));
-    prefs.editing = EditField::Fallback;
+    prefs.dialog.editing = EditField::Fallback;
     assert!(!prefs.accept("Example Mono"));
     assert!(prefs.accept("  汉字测试  "));
     assert_eq!(prefs.primary_font, "Example Mono");
     assert_eq!(prefs.fallback_fonts[0], "汉字测试");
-    prefs.editing = EditField::Delay;
+    prefs.dialog.editing = EditField::Delay;
     assert!(!prefs.accept("401"));
     assert!(!prefs.accept("-1"));
     assert_eq!(prefs.debounce_ms, None);
@@ -86,13 +89,23 @@ fn serialized_preferences_preserve_font_order_and_skip_transient_state() {
         tab_width: 2,
         soft_wrap: false,
         format: true,
-        category: Category::Editor,
-        editing: EditField::Delay,
-        invalid: true,
+        dialog: super::SettingsDialogState {
+            category: Category::Editor,
+            editing: EditField::Delay,
+            invalid: true,
+            system_fonts: vec!["Example Mono".into()].into(),
+        },
         ..Default::default()
     };
     let json = serde_json::to_value(&settings).unwrap();
-    for key in ["category", "editing", "invalid", "translations"] {
+    for key in [
+        "dialog",
+        "category",
+        "editing",
+        "invalid",
+        "translations",
+        "system_fonts",
+    ] {
         assert!(json.get(key).is_none())
     }
     assert_eq!(json["format_on_save"], true);
@@ -133,20 +146,20 @@ fn assistant_preferences_round_trip_without_transient_ui() {
     assert_eq!(cfg.assistant_width, 340.);
     cfg.assistant_width = 730.;
     cfg.agent.active = "custom".into();
-    cfg.agent.current_mut().effort = typeditor_ai::ThinkingEffort::XHigh;
+    cfg.agent.current_mut().unwrap().effort = typeditor_ai::ThinkingEffort::XHigh;
     cfg.agent.context_kib = 128;
-    cfg.agent.current_mut().fast_mode = true;
+    cfg.agent.current_mut().unwrap().fast_mode = true;
     cfg.agent.implicit_selection = false;
-    cfg.editing = EditField::AgentCommand;
+    cfg.dialog.editing = EditField::AgentCommand;
     assert!(cfg.accept("C:/Program Files/tools/agent.exe"));
-    cfg.system_fonts = vec!["test".into()].into();
+    cfg.dialog.system_fonts = vec!["test".into()].into();
     let json = serde_json::to_value(&cfg).unwrap();
     assert_eq!(json["assistant_width"], 620.);
     assert!(json.get("system_fonts").is_none());
     let mut restored: AppSettings = serde_json::from_value(json).unwrap();
     assert!(restored.agent.active == "custom");
-    assert!(restored.agent.current().effort == typeditor_ai::ThinkingEffort::XHigh);
-    assert!(restored.agent.current().fast_mode && !restored.agent.implicit_selection);
+    assert!(restored.agent.current().unwrap().effort == typeditor_ai::ThinkingEffort::XHigh);
+    assert!(restored.agent.current().unwrap().fast_mode && !restored.agent.implicit_selection);
     assert_eq!(restored.agent.context_kib, 128);
     assert_eq!(
         restored.agent.field_value(EditField::AgentCommand),
@@ -234,7 +247,11 @@ fn custom_paths_and_embedded_fonts_reach_a_real_manual_build() {
     let build = vfs.build_id();
     let compiler = Compiler::new(std::sync::Arc::new(vfs)).unwrap();
     settings.configure_compiler(&compiler);
-    assert_eq!(compiler.status().wanted, None);
+    assert!(
+        compiler.latest().is_none()
+            && compiler.status().pending.is_none()
+            && compiler.status().running.is_none()
+    );
     let published = compiler.subscribe();
     compiler.request(build, BuildTrigger::Refresh).unwrap();
     published
@@ -302,4 +319,58 @@ fn settings_catalog_is_complete_and_overrides_are_atomic() {
     cfg.json = None;
     assert_eq!(cfg.bundle().text(K::Settings), "Settings");
     assert_eq!(cfg.label(Label::PrimaryFont), "Primary Code Font");
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn lowering_budget_blocks_partial_copy_and_keeps_the_pin_removable() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use gpui::ClipboardItem;
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window(&"0123456789abcdefghi\n".repeat(1024));
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.agent.context_kib = 32;
+            s.editor().unwrap().update(cx, |e, cx| e.select_all(w, cx));
+            s.attach_reference(cx);
+            assert_eq!(s.assistant.references.len(), 1);
+            s.assistant
+                .draft
+                .update(cx, |input, cx| input.set_value("draft", w, cx));
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+        shell.update(cx, |s, cx| {
+            s.settings.agent.context_kib = 16;
+            cx.notify()
+        });
+    });
+    visual.run_until_parked();
+    let copy = visual.debug_bounds("copy-draft").unwrap().center();
+    visual.simulate_click(copy, Default::default());
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|v| v.text()).as_deref(),
+            Some("sentinel")
+        );
+        assert_eq!(shell.read(cx).assistant.references.len(), 1);
+    });
+    assert!(visual.debug_bounds("context-warning").is_some());
+    let pin = visual.debug_bounds("context-pin-0").unwrap().center();
+    visual.simulate_click(pin, Default::default());
+    visual.run_until_parked();
+    visual.update(|_, cx| assert!(shell.read(cx).assistant.references.is_empty()));
+    // The same button writes again once no excluded pin is pending.
+    visual.simulate_click(copy, Default::default());
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|v| v.text()).as_deref(),
+            Some("draft")
+        );
+    });
+    app.quit();
 }

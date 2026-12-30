@@ -19,16 +19,12 @@ headless = [
     "typeditor-preview/layout",
     "typeditor-export/engine",
 ]
-window = ["headless", "dep:typeditor-app", "typeditor-app/desktop"]
 
 [dependencies]
 typeditor-core.workspace = true
 typeditor-preview.workspace = true
 typeditor-export.workspace = true
-typeditor-app = { workspace = true, optional = true }
 typst.workspace = true
-typst-layout.workspace = true
-typst-syntax.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -38,5 +34,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 sysinfo.workspace = true
 crossbeam-channel.workspace = true
-parking_lot.workspace = true
 tempfile.workspace = true

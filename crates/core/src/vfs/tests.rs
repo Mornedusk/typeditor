@@ -36,6 +36,24 @@ fn virtual_id(root: VirtualRoot, path: &str) -> FileId {
 }
 
 #[test]
+fn canonical_root_resolves_directory_and_preserves_not_found() -> io::Result<()> {
+    let dir = tempdir()?;
+    let child = dir.path().join("child");
+    fs::create_dir(&child)?;
+    let root = canonical_root(&child.join(".."))?;
+    assert!(root.is_absolute() && root.is_dir());
+    assert_eq!(root.canonicalize()?, dir.path().canonicalize()?);
+    assert_eq!(root, canonical_root(dir.path())?);
+    #[cfg(windows)]
+    assert!(!root.to_string_lossy().starts_with(r"\\?\"));
+    assert_eq!(
+        canonical_root(&root.join("missing")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    Ok(())
+}
+
+#[test]
 fn editor_inspection_bounds_utf8_sampling_and_rejects_binary()
 -> Result<(), Box<dyn std::error::Error>> {
     use FileKindCheck::{Binary, Text};
@@ -698,4 +716,84 @@ fn frozen_date_handles_offsets_and_bounds_without_changing_local_time() {
             .is_none()
     );
     assert_eq!(world.today(None), Some(local));
+}
+
+#[test]
+fn open_non_dependency_disk_writes_wake_only_file_state() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (dir, vfs) = project("Main");
+    let path = dir.path().join("notes.typ");
+    fs::write(&path, "old")?;
+    let id = vfs.file_id("notes.typ")?;
+    let _guard = vfs.watch()?;
+    let builds = vfs.subscribe();
+    let files = vfs.subscribe_file_state();
+    let slow = vfs.subscribe_file_state();
+    let build = vfs.build_id();
+    assert_eq!(slow.capacity(), Some(1));
+    fs::write(&path, "first update")?;
+    files.recv_timeout(Duration::from_secs(5))?;
+    let (rev, source) = vfs.source(id)?;
+    assert_eq!(source.text(), "first update");
+    assert!(rev > FileRev(0));
+    fs::write(&path, "second update")?;
+    files.recv_timeout(Duration::from_secs(5))?;
+    assert_eq!(vfs.source(id)?.1.text(), "second update");
+    assert_eq!(slow.len(), 1);
+    assert_eq!(vfs.build_id(), build);
+    assert!(builds.is_empty());
+    Ok(())
+}
+
+#[test]
+fn dirty_conflicts_signal_distinct_disk_versions_and_restoration()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, vfs) = project("Main");
+    let path = dir.path().join("notes.typ");
+    fs::write(&path, "original")?;
+    let id = vfs.file_id("notes.typ")?;
+    let build = vfs.apply_edit(txn(id, 0, 0..8, "mine"))?;
+    let files = vfs.subscribe_file_state();
+    let builds = vfs.subscribe();
+    for disk in ["external", "another", "original"] {
+        fs::write(&path, disk)?;
+        assert_eq!(vfs.refresh_paths([&path]), build);
+        files.try_recv()?;
+        assert!(builds.is_empty());
+        assert_eq!(vfs.has_conflict(id), disk != "original");
+        assert_eq!(vfs.source(id)?.1.text(), "mine");
+        vfs.refresh_paths([&path]);
+        assert!(files.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_clean_tab_drops_payload_preserves_pins_and_fences_old_revisions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, vfs) = project("Main");
+    let path = dir.path().join("notes.typ");
+    fs::write(&path, "first")?;
+    let notes = vfs.file_id("notes.typ")?;
+    let build = vfs.build_id();
+    let old = Arc::downgrade(&vfs.0.current(notes));
+    let world = freeze(&vfs);
+    vfs.release_clean(notes);
+    vfs.release_clean(vfs.main());
+    assert_eq!(vfs.revision(notes), None);
+    assert_eq!(vfs.revision(vfs.main()), Some(FileRev(0)));
+    assert_eq!(vfs.build_id(), build);
+    fs::write(&path, "second")?;
+    assert_eq!(world.source(notes)?.text(), "first");
+    drop(world);
+    assert!(old.upgrade().is_none());
+    let (rev, source) = vfs.source(notes)?;
+    assert!(rev > FileRev(0));
+    assert_eq!(source.text(), "second");
+    assert!(vfs.apply_edit(txn(notes, 0, 0..0, "stale")).is_err());
+    vfs.apply_edit(txn(notes, rev.0, 0..6, "mine"))?;
+    vfs.release_clean(notes);
+    assert!(vfs.is_dirty(notes));
+    assert_eq!(vfs.source(notes)?.1.text(), "mine");
+    Ok(())
 }

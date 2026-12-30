@@ -3,12 +3,12 @@
 //!
 //! ```
 //! use typeditor_theme::contracts::{I18nBundle, Locale, TextKey, ThemeMode, ThemeProvider, Translator};
-//! use typeditor_theme::tokens::{SIDEBAR_ISLAND, Theme};
+//! use typeditor_theme::tokens::{ISLAND_RADIUS, Theme};
 //!
 //! let theme = Theme::new(ThemeMode::Dark);
 //! let active = theme.pill(true, false);
 //! assert_eq!(active.background, Some(theme.tab_selected_bg()));
-//! assert_eq!(SIDEBAR_ISLAND.radius, 10.);
+//! assert_eq!(ISLAND_RADIUS, 10.);
 //!
 //! let mut strings = I18nBundle::default();
 //! assert_eq!(strings.text(TextKey::PinSidebar), "固定");

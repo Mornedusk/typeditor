@@ -87,6 +87,8 @@ fn workflow_pipeline_repairs_diagnostics_diffs_and_exports_unsaved_input() -> Re
             "headless",
             "--hz",
             "120",
+            "--window-scale",
+            "1.75",
             "--profile",
             "workflow",
             "--pages",
@@ -117,15 +119,14 @@ fn workflow_pipeline_repairs_diagnostics_diffs_and_exports_unsaved_input() -> Re
     assert_eq!(report["injected_errors"], 1000);
     assert_eq!(report["max_changed_pages"], 1);
     let density = &report["raster_density"];
-    assert_eq!(density["requested_bucket"], 2);
-    let counts = density["actual_bucket_samples"]
-        .as_object()
-        .ok_or("no density counts")?;
-    assert_eq!(counts.values().filter_map(Value::as_u64).sum::<u64>(), 3);
+    assert_eq!(density["window_scale"], 1.75);
     assert_eq!(
-        density["lower_resolution_samples"],
-        3 - counts.get("2").and_then(Value::as_u64).unwrap_or_default()
+        density["pixels_per_point"].as_f64().unwrap() as f32,
+        (4. / 3. * 1.75) as f32
     );
+    assert_eq!(density["verified_samples"], 3);
+    assert!(density["verified_pixels"].as_u64().unwrap() > 0);
+    assert!(density["native_tiles"].as_u64().unwrap() >= 3);
     assert_eq!(report["rss"]["source"], "process");
     for metric in [
         "incremental_compile",

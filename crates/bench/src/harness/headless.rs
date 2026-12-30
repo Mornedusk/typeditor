@@ -7,7 +7,16 @@ use clap::Args;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use typeditor_core::contracts::*;
-use typeditor_preview::layout::RenderEngine;
+use typeditor_preview::layout::{RenderEngine, Viewport};
+
+fn parse_scale(text: &str) -> Result<f64> {
+    let scale = text.parse::<f64>()?;
+    let density = (Viewport::default().scale() * scale) as f32;
+    if !density.is_finite() || density <= 0. {
+        return Err("window scale must yield a finite positive pixel density".into());
+    }
+    Ok(scale)
+}
 
 #[derive(Args, Debug)]
 pub struct Headless {
@@ -19,6 +28,9 @@ pub struct Headless {
     /// Measured edit rounds per target after two warm-up rounds.
     #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..))]
     rounds: u32,
+    /// Physical pixels per logical pixel, including fractional display scales.
+    #[arg(long, default_value_t=1.25, value_parser=parse_scale)]
+    window_scale: f64,
     /// Deadline for each compiler, preview or export wait.
     #[arg(long, default_value_t=600_000, value_parser=clap::value_parser!(u64).range(1..))]
     timeout_ms: u64,
@@ -138,7 +150,8 @@ fn exercise_errors(
         .count();
     if failed.outcome != CompileOutcome::Failure
         || errors < 1000
-        || failed.last_success.as_ref().map(|s| s.id) != Some(snapshot.id)
+        || failed.last_success.as_ref().map(|s| (s.id, s.sequence))
+            != Some((snapshot.id, snapshot.sequence))
     {
         return Err(format!(
             "bad failure publication ({errors} errors, expected at least 1000 and retained success)"
@@ -187,7 +200,8 @@ fn run(args: &Headless, times: &mut Timings, report: &mut Value) -> Result<()> {
         times.measure("cold_publication", || project.build(BuildTrigger::Initial))?;
     times.record("cold_compile", snapshot.compile_ms);
     report["validation"] = json!(validate::check(&snapshot, w)?);
-    report["geometry_sweep"] = w.hz.sweep(snapshot.pages.clone(), times)?;
+    report["geometry_sweep"] =
+        w.hz.sweep(snapshot.pages.clone(), args.window_scale, times)?;
     if w.workflow() {
         report["injected_errors"] = json!(exercise_errors(&project, &snapshot, times)?);
     }
@@ -199,8 +213,9 @@ fn run(args: &Headless, times: &mut Timings, report: &mut Value) -> Result<()> {
     let mut input = 0u64;
     let mut slowest = None;
     let mut max_changed = 0;
-    let mut fallback_samples = 0;
-    let mut actual_buckets = BTreeMap::<i16, u64>::new();
+    let mut verified_samples = 0u64;
+    let mut verified_pixels = 0u64;
+    let mut native_tiles = 0usize;
     let mut run_round = |round: u64, measurements: &mut Timings| -> Result<()> {
         for &target in &targets {
             input += 1;
@@ -223,13 +238,13 @@ fn run(args: &Headless, times: &mut Timings, report: &mut Value) -> Result<()> {
                 );
             }
             let raster = measurements.measure("demand_to_bgra", || {
-                output::render(&mut engine, &snapshot, physical, timeout)
+                output::render(&mut engine, &snapshot, physical, args.window_scale, timeout)
             })?;
             measurements.record("raster", raster.ms);
-            measurements.record(&format!("raster_bucket_{}", raster.actual), raster.ms);
             if round >= 2 {
-                fallback_samples += u64::from(raster.actual < raster.requested);
-                *actual_buckets.entry(raster.actual).or_default() += 1;
+                verified_samples += 1;
+                verified_pixels += raster.pixels;
+                native_tiles += raster.tiles;
             }
             let index = project.compiler.search_index(snapshot.id)?;
             let needle = if w.workflow() {
@@ -271,9 +286,11 @@ fn run(args: &Headless, times: &mut Timings, report: &mut Value) -> Result<()> {
     report["slowest_compile"] = json!(slowest.map(|(_, value)| value));
     report["max_changed_pages"] = json!(max_changed);
     report["raster_density"] = json!({
-        "requested_bucket":typeditor_preview::layout::dpi_bucket(1.,1.),
-        "actual_bucket_samples":actual_buckets,
-        "lower_resolution_samples":fallback_samples,
+        "window_scale": args.window_scale,
+        "pixels_per_point": (Viewport::default().scale() * args.window_scale) as f32,
+        "verified_samples": verified_samples,
+        "verified_pixels": verified_pixels,
+        "native_tiles": native_tiles,
     });
     report["stale_raster_drops"] = json!(engine.stats().stale_drops);
     if !project.compiler.memory_status().allow_export() {
@@ -299,7 +316,7 @@ pub fn headless(args: Headless) -> Value {
         "debug_assertions":cfg!(debug_assertions),"logical_cpus":std::thread::available_parallelism().ok().map(|n|n.get()),
         "cargo_lock_blake3":lock_digest(),"workload":args.workload,"rounds":args.rounds,
         "timeout_ms":args.timeout_ms,"targets":args.targets(),"warmup_rounds":2,
-        "unverified":["presentation_latency","gpu_atlas","dropped_frames","ime","window_replay","high_resolution_tiles"]
+        "unverified":["presentation_latency","gpu_atlas","dropped_frames","ime","window_replay","gpu_tile_presentation"]
     });
     args.workload.hz.describe(&mut report);
     let (result, rss) = sample_rss(|| run(&args, &mut times, &mut report));

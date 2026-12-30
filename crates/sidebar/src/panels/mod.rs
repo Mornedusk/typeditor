@@ -1,7 +1,7 @@
 //! Mount one [Sidebar] as the first child of the work area when docked,
 //! last when floating (absolute overlay). Use [Sidebar::update_model] for
 //! rail clicks, Ctrl+B, selection changes and [SidebarModel::expect_build].
-//! Then call [Sidebar::queue_files], [Sidebar::queue_source] or
+//! Then call [Sidebar::queue_tree], [Sidebar::queue_source] or
 //! [Sidebar::queue_outline] to prepare and publish indexes asynchronously.
 //! Subscribe to [SidebarEvent] to route navigation and restore editor focus.
 mod index;
@@ -199,10 +199,6 @@ impl SidebarModel {
             self.main = None;
         }
     }
-    fn file_project(&mut self, root: &Path, main: &Path) {
-        self.file_root(root);
-        self.set_main(Some(root.join(main)));
-    }
     pub fn collapse_files(&mut self) {
         self.list_mut(SidebarTab::Files).collapse_files();
     }
@@ -216,25 +212,6 @@ impl SidebarModel {
     }
     pub fn main(&self) -> Option<&Path> {
         self.main.as_deref()
-    }
-    pub fn missing_main(&self) -> bool {
-        self.main
-            .as_ref()
-            .is_some_and(|path| !self.list(SidebarTab::Files).contains(index::id(path)))
-    }
-
-    /// Supply relative paths, or absolute paths under root. Intents carry
-    /// absolute paths when root is absolute.
-    pub fn set_files(
-        &mut self,
-        root: &Path,
-        files: impl IntoIterator<Item = PathBuf>,
-        main: &Path,
-        dependencies: &[PathBuf],
-    ) {
-        self.file_project(root, main);
-        self.list_mut(SidebarTab::Files)
-            .replace(index::files(root, files, dependencies));
     }
     pub fn collapse_to(&mut self, level: u32) {
         self.list_mut(SidebarTab::Outline).expand_to(level);

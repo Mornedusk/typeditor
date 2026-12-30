@@ -11,6 +11,7 @@ use typeditor_core::vfs::WatchGuard;
 pub(super) enum Signal {
     Build,
     Tree,
+    FileState,
 }
 
 /// Crossbeam receivers are blocking. A single sleeping bridge owns no VFS,
@@ -25,6 +26,7 @@ impl Signals {
         let builds = compiler.subscribe();
         let files = vfs.subscribe();
         let tree = vfs.subscribe_tree();
+        let state = vfs.subscribe_file_state();
         let (stop, shutdown) = crossbeam_channel::bounded::<()>(0);
         let (tx, receiver) = async_channel::bounded(2);
         std::thread::Builder::new()
@@ -36,6 +38,7 @@ impl Signals {
                         recv(builds)->r=>r.map(|()|Signal::Build),
                         recv(files)->r=>r.map(|()|Signal::Build),
                         recv(tree)->r=>r.map(|()|Signal::Tree),
+                        recv(state)->r=>r.map(|()|Signal::FileState),
                     };
                     let Ok(signal) = signal else { break };
                     if tx.send_blocking(signal).is_err() {
@@ -85,8 +88,17 @@ impl Engine {
     }
 }
 
+/// A retained snapshot is available for navigation, but is never a new success.
+pub(super) fn current_success(publication: &BuildPublication) -> Option<&Arc<PreviewSnapshot>> {
+    publication.last_success.as_ref().filter(|snapshot| {
+        publication.outcome == CompileOutcome::Success
+            && (snapshot.id, snapshot.sequence) == (publication.id, publication.sequence)
+    })
+}
+
 pub(super) struct Project {
     pub signals: Signals,
+    pub rebased: HashMap<FileId, (FileRev, EditorDocument)>,
     pub scanning: bool,
     pub rescan: bool,
     pub vfs: Vfs,
@@ -94,14 +106,34 @@ pub(super) struct Project {
     pub tree: explorer::Explorer,
     pub wanted: BuildId,
     pub latest: Option<Arc<BuildPublication>>,
-    pub success_time: Option<(BuildId, u64)>,
     pub dependencies: explorer::Dependencies,
     pub missing: bool,
     pub deferred: bool,
+    tab_io: Option<async_channel::Receiver<()>>,
     _watch: WatchGuard,
 }
 
 impl Project {
+    /// Preserve request order across close -> immediate reopen, including
+    /// aliases. Await the predecessor without tying up an executor thread.
+    pub fn tab_task<T: Send + 'static>(
+        &mut self,
+        cx: &mut Cx,
+        job: impl FnOnce(&Vfs) -> T + Send + 'static,
+    ) -> Task<T> {
+        let (done, tail) = async_channel::bounded(1);
+        let predecessor = self.tab_io.replace(tail);
+        let vfs = self.vfs.clone();
+        cx.background_spawn(async move {
+            if let Some(ready) = predecessor {
+                let _ = ready.recv().await;
+            }
+            let output = job(&vfs);
+            drop(done);
+            output
+        })
+    }
+
     pub fn root(&self) -> &Path {
         &self.vfs.config().root
     }
@@ -112,6 +144,24 @@ impl Project {
         self.latest
             .as_deref()
             .filter(|p| p.id == self.wanted && self.vfs.build_id() == p.id)
+    }
+    /// A failed refresh can retain the previous success on the same build.
+    pub fn displayed_snapshot(&self) -> Option<(BuildId, u64)> {
+        let publication = self.current()?;
+        let snapshot = publication.last_success.as_ref()?;
+        (publication.id == snapshot.id).then_some((snapshot.id, snapshot.sequence))
+    }
+    /// Check both the UI and the producer. A new result may already be
+    /// published before the shell has handled its wake.
+    pub fn accepts_source(&self, key: (BuildId, u64)) -> bool {
+        self.displayed_snapshot() == Some(key)
+            && self.compiler.latest().is_some_and(|publication| {
+                publication.id == key.0
+                    && publication
+                        .last_success
+                        .as_ref()
+                        .is_some_and(|s| (s.id, s.sequence) == key)
+            })
     }
     pub fn open(
         plan: impl Into<Plan>,
@@ -124,24 +174,39 @@ impl Project {
             compiler,
             watch,
         } = Engine::open(config, &settings)?;
+        let mut rebased = HashMap::new();
         for saved in overlays {
             // A fresh epoch starts revisions at zero. Only transfer local changes
             // if its actual on-disk baseline still matches the old editor.
             require_text(vfs.inspect_for_editor(&saved.path, media::TEXT_LIMIT)?)?;
             let id = vfs.file_id(&saved.path)?;
-            let (_, source) = vfs.source(id)?;
+            let (base_rev, source) = vfs.source(id)?;
             if id != saved.id || saved.disk != source.text() {
                 return Err(io::Error::other(saved.path.display().to_string()).into());
             }
-            if saved.rev.0 > 0 {
+            if saved.rev != saved.saved {
                 vfs.apply_edit(EditTxn {
                     id,
-                    base_rev: FileRev(0),
+                    base_rev,
                     new_rev: saved.rev,
                     range_utf8: 0..source.text().len(),
                     inserted: saved.text.to_string().into(),
                     rope_snapshot: Some(saved.text),
                 })?;
+            } else if base_rev != saved.saved {
+                rebased.insert(
+                    id,
+                    (
+                        base_rev,
+                        EditorDocument::from_rope(
+                            saved.path,
+                            base_rev,
+                            vfs.build_id(),
+                            source,
+                            saved.disk,
+                        ),
+                    ),
+                );
             }
         }
         let doc = Opened::read(&vfs, &vfs.config().main)?;
@@ -162,15 +227,16 @@ impl Project {
                 vfs,
                 compiler,
                 signals,
+                rebased,
                 scanning: false,
                 rescan: false,
                 tree,
                 wanted,
                 latest: None,
-                success_time: None,
                 dependencies,
                 missing: false,
                 deferred,
+                tab_io: None,
                 _watch: watch,
             },
             doc,
@@ -182,6 +248,7 @@ pub(super) struct Overlay {
     pub path: PathBuf,
     pub id: FileId,
     pub rev: FileRev,
+    pub saved: FileRev,
     pub disk: Rope,
     pub text: Rope,
 }

@@ -3,8 +3,11 @@ use super::{
     digest::{Digest, Digests},
     raster,
 };
-use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, ReadyRaster, RenderDemand};
+use crate::contracts::{
+    BgraBuffer, PaperColorMode, RasterKey, ReadyRaster, RenderDemand, TileRect,
+};
 use crossbeam_channel::{Receiver, Sender, bounded};
+use lru::LruCache;
 use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
 use std::{
     cmp::Ordering,
@@ -24,12 +27,42 @@ const READY_LIMIT: usize = 8;
 const MAX_WORKERS: usize = (64 << 20) / raster::SCRATCH_PER_WORKER;
 const QUIET: Duration = Duration::from_millis(100);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewAdmissionPolicy {
+    pub allow_prefetch: bool,
+    pub allow_thumbnails: bool,
+}
+impl Default for PreviewAdmissionPolicy {
+    fn default() -> Self {
+        Self {
+            allow_prefetch: true,
+            allow_thumbnails: true,
+        }
+    }
+}
+impl PreviewAdmissionPolicy {
+    fn allows(self, tier: Tier) -> bool {
+        match tier {
+            Tier::Visible => true,
+            Tier::Neighbor => self.allow_prefetch,
+            Tier::Thumbnail => self.allow_thumbnails,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Deterministic,
+    Transient(ViewEpoch),
+}
+const FAILURE_LIMIT: usize = 512;
+
 /// A resident image in the canvas's map. Only the same verified drawing
 /// may substitute for a missing density, including a thumbnail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheHit {
     pub key: RasterKey,
-    pub low_resolution: bool,
+    pub is_fallback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,6 +79,7 @@ struct Job {
     page: u32,
     paper: PaperColorMode,
     charge: Charge,
+    native: Option<f32>,
     tier: Tier,
     rank: usize,
 }
@@ -80,7 +114,7 @@ struct Output {
     // The submitted key identifies the reservation. Only a successful
     // worker reports the actual allocated raster key.
     job: Job,
-    raster: Option<(RasterKey, BgraBuffer)>,
+    raster: Result<(RasterKey, BgraBuffer), Failure>,
     elapsed: Duration,
 }
 
@@ -89,7 +123,26 @@ struct Ready {
     buffer: BgraBuffer,
 }
 
+#[derive(Clone, Copy)]
+struct NativeView {
+    page: raster::NativePage,
+    region: TileRect,
+    density: f32,
+    digest: Digest,
+}
+
+impl NativeView {
+    fn keys(self) -> impl Iterator<Item = RasterKey> {
+        self.page.tiles(self.region)
+    }
+
+    fn contains(self, key: RasterKey) -> bool {
+        self.keys().any(|k| k == key)
+    }
+}
+
 struct Running {
+    page: u32,
     cancel: Arc<AtomicBool>,
     tier: Tier,
 }
@@ -110,24 +163,27 @@ pub struct RenderEngine {
     digests: Arc<Digests>,
     indexed_count: usize,
     demand: Option<RenderDemand>,
+    density: f32,
+    native: HashMap<u32, NativeView>,
     thumbs: Vec<u32>,
     cache: Cache,
     queue: BinaryHeap<Job>,
     running: HashMap<RasterKey, Running>,
     ready: Vec<Ready>,
     seen: HashSet<RasterKey>,
-    failed: HashSet<RasterKey>,
+    failed: LruCache<RasterKey, Failure>,
     prefetched: HashSet<RasterKey>,
     sender: Sender<Output>,
     receiver: Receiver<Output>,
     resume: Option<Instant>,
     dirty: bool,
-    pressure: bool,
+    policy: PreviewAdmissionPolicy,
 }
 
 impl RenderEngine {
     /// Construct with the default 256 MiB logical budget.
-    pub fn try_default() -> Result<Self, ThreadPoolBuildError> {
+    #[cfg(test)]
+    pub(crate) fn try_default() -> Result<Self, ThreadPoolBuildError> {
         Self::new(256)
     }
 
@@ -150,19 +206,23 @@ impl RenderEngine {
             digests: Arc::default(),
             indexed_count: 0,
             demand: None,
+            density: 0.,
+            native: HashMap::new(),
             thumbs: Vec::new(),
             cache: Cache::new(budget_mib),
             queue: BinaryHeap::with_capacity(HEAP_LIMIT),
             running: HashMap::new(),
             ready: Vec::with_capacity(READY_LIMIT),
             seen: HashSet::with_capacity(HEAP_LIMIT),
-            failed: HashSet::new(),
+            failed: LruCache::new(
+                std::num::NonZeroUsize::new(FAILURE_LIMIT).expect("positive failure bound"),
+            ),
             prefetched: HashSet::new(),
             sender,
             receiver,
             resume: None,
             dirty: false,
-            pressure: false,
+            policy: PreviewAdmissionPolicy::default(),
         })
     }
 
@@ -170,7 +230,7 @@ impl RenderEngine {
     /// identity within a project. None also initiates full retirement.
     pub fn publish(&mut self, next: Option<Arc<PreviewSnapshot>>) {
         if let (Some(old), Some(new)) = (&self.doc, &next) {
-            if new.id < old.id || Arc::ptr_eq(old, new) {
+            if (new.id, new.sequence) <= (old.id, old.sequence) {
                 return;
             }
             if old.id.project_epoch != new.id.project_epoch {
@@ -181,6 +241,8 @@ impl RenderEngine {
         self.failed.clear();
         self.indexed_count = 0;
         self.demand = None;
+        self.native.clear();
+        self.density = 0.;
         self.thumbs.clear();
         self.resume = None;
         self.dirty = false;
@@ -207,9 +269,89 @@ impl RenderEngine {
         self.doc.is_none() || self.digests.done()
     }
 
-    /// The input contains only intersecting pages in physical order. Supply
-    /// the thumbnail list's visible and buffered rows, or [] when closed.
-    pub fn demand(&mut self, next: RenderDemand, thumbnails: &[u32]) {
+    /// Regions are physical pixel intersections from LayoutIndex::visible_pages_at.
+    /// Buckets remain the proximity and thumbnail policy, not the paint scale.
+    pub fn demand_native(&mut self, next: RenderDemand, thumbnails: &[u32], density: f32) {
+        if density.is_finite() && density > 0. {
+            self.submit(next, thumbnails, density);
+        }
+    }
+
+    /// Exact requested outputs, including a single origin-zero key for a
+    /// whole page. The iterator owns its geometry so painting can pin keys.
+    pub fn visible_tiles(&self, page: u32) -> impl Iterator<Item = RasterKey> + use<> {
+        self.native
+            .get(&page)
+            .copied()
+            .into_iter()
+            .flat_map(NativeView::keys)
+    }
+
+    /// A drained job queue can still have missing native coverage. This
+    /// reports every such page, including missing plans and terminal failures.
+    /// A lower-density backing never satisfies an exact tile.
+    pub fn unresolved_native_pages(&self) -> impl Iterator<Item = u32> + '_ {
+        self.demand
+            .iter()
+            .flat_map(|d| d.visible.iter())
+            .filter_map(|visible| {
+                let page = visible.page_1based;
+                let mut keys = self.visible_tiles(page).peekable();
+                (keys.peek().is_none() || keys.any(|key| !self.cache.resident(key))).then_some(page)
+            })
+    }
+
+    pub fn is_tiled(&self, page: u32) -> bool {
+        self.native.get(&page).is_some_and(|view| view.page.tiled())
+    }
+
+    fn index_native(&mut self, d: &RenderDemand) {
+        let density = self.density;
+        for v in d.visible.iter() {
+            let page = v.page_1based;
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.native.entry(page)
+                && let Some(output) = self.digests.native(page, d.paper, d.bucket, density)
+                && let Some(digest) = self.digests.pixels(page, d.paper)
+            {
+                slot.insert(NativeView {
+                    page: output,
+                    region: v.region,
+                    density,
+                    digest,
+                });
+            }
+        }
+        // Account for aligned GPU rows as well as CPU storage. A viewport
+        // grazing several 1536px cells may otherwise pin more than the budget.
+        let mut bytes = 0usize;
+        for view in self.native.values_mut() {
+            while view
+                .keys()
+                .any(|k| matches!(self.failed.peek(&k), Some(Failure::Deterministic)))
+            {
+                if !view.page.refine() {
+                    break;
+                }
+            }
+            for key in view.keys() {
+                if let Some(charge) = Charge::new(key, false) {
+                    bytes = bytes.saturating_add(charge.total());
+                }
+                if bytes > self.cache.target() {
+                    break;
+                }
+            }
+        }
+        if bytes > self.cache.target().saturating_sub(4 << 20) {
+            for view in self.native.values_mut() {
+                if !view.page.clipped() {
+                    view.page.refine();
+                }
+            }
+        }
+    }
+
+    fn submit(&mut self, next: RenderDemand, thumbnails: &[u32], density: f32) {
         if self.doc.as_ref().is_none_or(|doc| doc.id != next.build_id)
             || self
                 .demand
@@ -222,14 +364,20 @@ impl RenderEngine {
             self.resume = Some(Instant::now() + QUIET)
         }
         let same = self.demand.as_ref().is_some_and(|d| {
-            d.view_epoch == next.view_epoch
+            self.density == density
+                && d.view_epoch == next.view_epoch
                 && d.bucket == next.bucket
                 && d.paper == next.paper
                 && d.target_page == next.target_page
                 && d.visible == next.visible
         });
         if !same {
-            self.cancel_all();
+            self.native.clear();
+            self.density = density;
+            self.index_native(&next);
+            // Scrolling changes the epoch much faster than a cold render.
+            // Reuse immutable tiles still intersecting the new viewport.
+            self.cancel_obsolete();
         } else if self.thumbs != thumbnails || next.velocity.abs() > 3. {
             self.prefetched.clear();
             self.cancel_below(if next.velocity.abs() > 3. {
@@ -248,26 +396,42 @@ impl RenderEngine {
     }
 
     fn cancel_all(&mut self) {
+        self.native.clear();
+        self.cancel_obsolete();
+    }
+
+    fn cancel_obsolete(&mut self) {
         self.queue.clear();
         // A failed preflight is deterministic within a publication. Keep
         // exact-key failures across scroll events, never across builds.
         self.prefetched.clear();
-        for task in self.running.values() {
-            task.cancel.store(true, Relaxed)
+        let keep = |page, key| self.native.get(&page).is_some_and(|v| v.contains(key));
+        for (&key, task) in &self.running {
+            if !keep(task.page, key) {
+                task.cancel.store(true, Relaxed)
+            }
         }
-        for output in self.ready.drain(..) {
+        self.ready.retain(|output| {
+            if keep(output.job.page, output.job.key()) {
+                return true;
+            }
             self.cache.dequeue(output.job.charge, false);
             self.cache.stats.stale_drops += 1;
-        }
+            false
+        });
     }
 
     fn cancel_below(&mut self, priority: Tier) {
-        self.queue.retain(|job| job.tier <= priority);
-        for task in self.running.values().filter(|t| t.tier > priority) {
+        self.retain_tiers(|tier| tier <= priority);
+    }
+
+    fn retain_tiers(&mut self, keep: impl Fn(Tier) -> bool) {
+        self.queue.retain(|job| keep(job.tier));
+        for task in self.running.values().filter(|t| !keep(t.tier)) {
             task.cancel.store(true, Relaxed)
         }
         self.ready.retain(|output| {
-            if output.job.tier <= priority {
+            if keep(output.job.tier) {
                 return true;
             }
             self.cache.dequeue(output.job.charge, false);
@@ -288,9 +452,12 @@ impl RenderEngine {
     fn valid(&self, job: Job) -> bool {
         self.demand.as_ref().is_some_and(|d| {
             d.build_id == job.build
-                && d.view_epoch == job.epoch
                 && d.paper == job.paper
-                && self.key(job.page, d, job.charge.thumbnail) == Some(job.key())
+                && (d.view_epoch == job.epoch
+                    || self
+                        .native
+                        .get(&job.page)
+                        .is_some_and(|v| v.contains(job.key())))
         })
     }
 
@@ -298,67 +465,116 @@ impl RenderEngine {
         self.queue.clear();
         self.dirty = false;
         if let Some(demand) = self.demand.take() {
+            self.index_native(&demand);
             self.build_queue(&demand);
             self.demand = Some(demand);
+        }
+    }
+
+    fn blocked(&self, key: RasterKey, epoch: ViewEpoch) -> bool {
+        match self.failed.peek(&key) {
+            Some(Failure::Deterministic) => true,
+            Some(Failure::Transient(failed)) => epoch == *failed,
+            None => false,
         }
     }
 
     fn build_queue(&mut self, d: &RenderDemand) {
         self.seen.clear();
         let mut rank = 0;
-        let mut push = |this: &mut Self, page: u32, tier: Tier| {
-            let thumb = tier == Tier::Thumbnail;
-            let Some(key) = this.key(page, d, thumb) else {
-                return;
-            };
-            if this.cache.resident(key) {
-                if tier == Tier::Visible {
-                    this.cache.pin(key);
+        let mut enqueue =
+            |this: &mut Self, page: u32, tier: Tier, key: RasterKey, native: Option<NativeView>| {
+                if this.queue.len() >= HEAP_LIMIT {
+                    return;
                 }
-                return;
-            }
-            if this.running.contains_key(&key)
-                || this.failed.contains(&key)
-                || (tier != Tier::Visible && this.prefetched.contains(&key))
-                || this.cache.retiring(key)
-                || this.ready.iter().any(|out| out.job.key() == key)
-                || !this.seen.insert(key)
-            {
-                return;
-            }
-            let Some(charge) = Charge::new(key, thumb) else {
-                return;
+                let thumb = tier == Tier::Thumbnail;
+                if this.cache.resident(key) {
+                    return;
+                }
+                if this.running.contains_key(&key)
+                    || this.blocked(key, d.view_epoch)
+                    || (tier != Tier::Visible && this.prefetched.contains(&key))
+                    || this.cache.retiring(key)
+                    || this.ready.iter().any(|out| out.job.key() == key)
+                    || !this.seen.insert(key)
+                {
+                    return;
+                }
+                let Some(mut charge) = Charge::new(key, thumb) else {
+                    return;
+                };
+                if let Some(v) = native {
+                    charge.whole_page = (!v.page.tiled()).then_some(v.digest);
+                }
+                this.queue.push(Job {
+                    native: native.map(|v| v.density),
+                    build: d.build_id,
+                    epoch: d.view_epoch,
+                    page,
+                    paper: d.paper,
+                    charge,
+                    tier,
+                    rank,
+                });
+                rank += 1;
             };
-            this.queue.push(Job {
-                build: d.build_id,
-                epoch: d.view_epoch,
-                page,
-                paper: d.paper,
-                charge,
-                tier,
-                rank,
-            });
-            rank += 1;
-        };
-        if let Some(target) = d.target_page {
-            push(self, target, Tier::Visible)
-        }
-        let mut waiting = d.target_page.is_some_and(|p| self.digest(p).is_none());
-        for page in super::center_out(&d.visible) {
-            if self.queue.len() == HEAP_LIMIT {
-                return;
+        // Pin the whole visible set independently of the dispatch window.
+        // A warm tail must not be evicted while the first 64 cells render.
+        for view in self.native.values() {
+            for key in view.keys() {
+                self.cache.pin(key);
             }
-            waiting |= self.digest(page).is_none();
-            push(self, page, Tier::Visible);
         }
-        if (waiting && !self.indexed())
-            || self.pressure
-            || self.resume.is_some()
-            || self.cache.shrinking()
+        let mut waiting = false;
+        for page in d
+            .target_page
+            .into_iter()
+            .chain(super::center_out(&d.visible))
         {
+            waiting |= self.digest(page).is_none();
+            if let Some(view) = self.native.get(&page).copied() {
+                for key in view.keys() {
+                    enqueue(self, page, Tier::Visible, key, Some(view));
+                    if self.queue.len() == HEAP_LIMIT {
+                        return;
+                    }
+                }
+            } else if let Some(key) = self.key(page, d, false) {
+                enqueue(self, page, Tier::Visible, key, None);
+            }
+        }
+        // Temporary backings follow *all* native work. On a compact grid
+        // spend the budget on the exact cells unless the renderer declined
+        // one, in which case a backing still carries the omitted content.
+        for page in super::center_out(&d.visible) {
+            let Some(view) = self.native.get(&page).copied() else {
+                continue;
+            };
+            if self.cache.closest(view.digest, d.bucket).is_some() {
+                continue;
+            }
+            let incomplete = view.page.tiled()
+                && !view.page.clipped()
+                && view.keys().any(|k| !self.cache.resident(k));
+            if (incomplete || view.keys().any(|k| self.blocked(k, d.view_epoch)))
+                && let Some(key) =
+                    self.digests
+                        .key(page, d.paper, d.bucket.saturating_sub(1).min(0), false)
+            {
+                enqueue(self, page, Tier::Visible, self.cache.limit(key), None);
+            }
+        }
+        let mut push = |this: &mut Self, page, tier| {
+            if let Some(key) = this.key(page, d, tier == Tier::Thumbnail) {
+                enqueue(this, page, tier, key, None);
+            }
+        };
+        if (waiting && !self.indexed()) || self.resume.is_some() || self.cache.shrinking() {
             return;
         }
-        if let (Some(first), Some(last)) = (d.visible.first(), d.visible.last()) {
+        if self.policy.allow_prefetch
+            && let (Some(first), Some(last)) = (d.visible.first(), d.visible.last())
+        {
             for delta in 1..=2 {
                 let mut neighbors = [
                     last.page_1based.saturating_add(delta),
@@ -374,6 +590,9 @@ impl RenderEngine {
                     push(self, page, Tier::Neighbor);
                 }
             }
+        }
+        if !self.policy.allow_thumbnails {
+            return;
         }
         for i in 0..self.thumbs.len() {
             if self.queue.len() == HEAP_LIMIT {
@@ -393,6 +612,7 @@ impl RenderEngine {
         self.running.insert(
             job.key(),
             Running {
+                page: job.page,
                 cancel: cancel.clone(),
                 tier: job.tier,
             },
@@ -402,17 +622,21 @@ impl RenderEngine {
             let start = Instant::now();
             let raster = panic::catch_unwind(AssertUnwindSafe(|| {
                 let page = doc.doc.pages().get(job.page.checked_sub(1)? as usize)?;
-                raster::render(page, job.key(), job.paper, &cancel)
+                match job.native {
+                    Some(p) => raster::render_native(page, job.key(), job.paper, p, &cancel),
+                    None => raster::render(page, job.key(), job.paper, &cancel),
+                }
             }))
-            .unwrap_or_else(|_| {
+            .map_err(|_| {
                 tracing::warn!(page = job.page, "preview raster failed");
-                None
-            });
+                Failure::Transient(job.epoch)
+            })
+            .and_then(|result| result.ok_or(Failure::Deterministic));
             // At most one result per active slot. A receiver disconnect
             // means the whole engine was dropped.
             let _ = sender.try_send(Output {
                 job,
-                raster: raster.filter(|_| !cancel.load(Relaxed)),
+                raster,
                 elapsed: start.elapsed(),
             });
         });
@@ -436,7 +660,7 @@ impl RenderEngine {
             if !current {
                 self.cache.finish(job.charge, None);
                 self.cache.stats.stale_drops += 1;
-            } else if let Some((actual, buffer)) = output.raster {
+            } else if let Ok((actual, buffer)) = output.raster {
                 // A reduced page may coincide with an earlier thumbnail.
                 // Keep the existing owner and never replace a retiring key.
                 if actual != job.key() {
@@ -448,9 +672,14 @@ impl RenderEngine {
                 if duplicate {
                     self.cache.finish(job.charge, None);
                 } else {
-                    let Some(charge) = Charge::new(actual, job.charge.thumbnail) else {
+                    let charge = if actual == job.key() {
+                        Some(job.charge)
+                    } else {
+                        Charge::new(actual, job.charge.thumbnail)
+                    };
+                    let Some(charge) = charge else {
                         self.cache.finish(job.charge, None);
-                        self.failed.insert(job.key());
+                        self.failed.put(job.key(), Failure::Deterministic);
                         self.dirty = true;
                         continue;
                     };
@@ -463,7 +692,9 @@ impl RenderEngine {
                 }
             } else {
                 self.cache.finish(job.charge, None);
-                self.failed.insert(job.key());
+                if let Err(reason) = output.raster {
+                    self.failed.put(job.key(), reason);
+                }
             }
             self.dirty = true;
         }
@@ -554,7 +785,7 @@ impl RenderEngine {
             self.dirty = true;
             return Some(ReadyRaster {
                 build_id: job.build,
-                view_epoch: job.epoch,
+                view_epoch: self.demand.as_ref().map_or(job.epoch, |d| d.view_epoch),
                 page_1based: job.page,
                 key: job.key(),
                 buffer,
@@ -583,11 +814,23 @@ impl RenderEngine {
         } else {
             bucket
         };
-        let key = self.cache.closest(digest, wanted)?;
+        let exact = self
+            .native
+            .get(&page)
+            .filter(|v| !thumbnail && !v.page.tiled())
+            .and_then(|v| v.keys().next())
+            .filter(|&k| self.cache.resident(k));
+        let key = exact.or_else(|| self.cache.closest(digest, wanted))?;
         self.pin(key);
         Some(CacheHit {
             key,
-            low_resolution: key.dpi_bucket < wanted,
+            is_fallback: if thumbnail {
+                key.dpi_bucket != wanted
+            } else {
+                self.native
+                    .get(&page)
+                    .is_none_or(|view| view.page.tiled() || key != view.page.full)
+            },
         })
     }
 
@@ -639,13 +882,22 @@ impl RenderEngine {
         self.dirty = true
     }
 
-    /// Hook for host RSS warnings. P0 remains live.
-    pub fn set_pressure(&mut self, pressure: bool) {
-        self.pressure = pressure;
-        if pressure {
-            self.cancel_below(Tier::Visible)
+    /// Existing visible jobs survive policy changes. Each background tier
+    /// is controlled independently, including its queued and ready slots.
+    pub fn set_admission_policy(&mut self, policy: PreviewAdmissionPolicy) -> bool {
+        if self.policy == policy {
+            return false;
         }
+        self.policy = policy;
+        self.retain_tiers(|tier| policy.allows(tier));
+        self.prefetched.clear();
         self.dirty = true;
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn failure_count(&self) -> usize {
+        self.failed.len()
     }
 }
 
@@ -658,5 +910,33 @@ impl Drop for RenderEngine {
         let doc = self.doc.take();
         let digests = std::mem::take(&mut self.digests);
         self.pool.spawn(move || drop((doc, digests)));
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    #[test]
+    fn failure_history_is_bounded_and_transient_misses_expire() {
+        let mut engine = RenderEngine::try_default().unwrap();
+        let key = |x| RasterKey {
+            page_digest: [0; 32],
+            dpi_bucket: 0,
+            tile_rect: TileRect {
+                x,
+                y: 0,
+                width: 512,
+                height: 512,
+            },
+        };
+        for x in 0..=FAILURE_LIMIT as u32 {
+            engine.failed.put(key(x), Failure::Deterministic);
+        }
+        assert_eq!(engine.failure_count(), FAILURE_LIMIT);
+        assert!(!engine.blocked(key(0), ViewEpoch(1)));
+        assert!(engine.blocked(key(1), ViewEpoch(2)));
+        engine.failed.put(key(1), Failure::Transient(ViewEpoch(2)));
+        assert!(engine.blocked(key(1), ViewEpoch(2)));
+        assert!(!engine.blocked(key(1), ViewEpoch(3)));
     }
 }

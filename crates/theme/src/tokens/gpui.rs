@@ -51,7 +51,7 @@ macro_rules! sync_gpui_theme {
             c.link_hover = c.link;
             c.link_active = c.link;
             c.primary = color(palette.primary_button_bg(false));
-            c.primary_foreground = color(0xFFFFFF);
+            c.primary_foreground = color(provider.mode().surfaces().primary_button_fg);
             c.primary_hover = color(palette.primary_button_bg(true));
             c.primary_active = color(ui.accent_selected);
             c.button_primary = c.primary;

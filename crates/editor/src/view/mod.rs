@@ -1,11 +1,12 @@
 //! One entity per open tab. Initialize gpui-component once in the shell, then
 //! construct with `cx.new(|cx| EditorView::new(doc, &theme, window, cx))`.
-//! Prefer [EditorDocument::from_source] with the VFS source for this revision.
+//! Prepare [EditorDocument::from_rope] or [EditorDocument::from_source] on the
+//! loader worker. Transfer both handles to the same entity on external reload.
 //! Install [EditorView::set_ide] and subscribe to [EditorEvent]. Forward each
 //! Committed delta in order, then call [EditorView::set_build] with the new
 //! wanted generation, before compilation. Pass publications to
 //! [EditorView::publish] even on failure. Subscribe to [CursorSettled] for
-//! follow and [SaveReady] for asynchronous VFS saves. Recheck the revision
+//! follow and [SaveReady] / [SaveAborted] for asynchronous VFS saves. Recheck the revision
 //! before marking a saved tab clean. [EditorView::jump_to] emits OpenFile for
 //! other tabs. Replay the same location and pulse on the newly active entity.
 //! Route FormatDocument and Save to [EditorView::format_document] and
@@ -67,29 +68,11 @@ pub struct EditorDocument {
     path: PathBuf,
     rev: FileRev,
     build: BuildId,
-    text: SharedString,
-    source: Option<Source>,
+    text: Rope,
+    source: Source,
 }
 
 impl EditorDocument {
-    /// For files without a parsed VFS source. Initial parsing runs off-thread.
-    pub fn new(
-        id: FileId,
-        path: impl Into<PathBuf>,
-        rev: FileRev,
-        build: BuildId,
-        text: impl Into<SharedString>,
-    ) -> Self {
-        Self {
-            id,
-            path: path.into(),
-            rev,
-            build,
-            text: text.into(),
-            source: None,
-        }
-    }
-
     /// Reuse the parsed VFS source. The parser owns its copy on a worker.
     pub fn from_source(
         path: impl Into<PathBuf>,
@@ -97,9 +80,27 @@ impl EditorDocument {
         build: BuildId,
         source: Source,
     ) -> Self {
-        let mut doc = Self::new(source.id(), path, rev, build, source.text().to_owned());
-        doc.source = Some(source);
-        doc
+        let rope = Rope::from(source.text());
+        Self::from_rope(path, rev, build, source, rope)
+    }
+
+    /// Called on the document loader with matching source and rope revisions.
+    /// Mounting the document moves both handles directly into the view.
+    pub fn from_rope(
+        path: impl Into<PathBuf>,
+        rev: FileRev,
+        build: BuildId,
+        source: Source,
+        rope: Rope,
+    ) -> Self {
+        Self {
+            id: source.id(),
+            path: path.into(),
+            rev,
+            build,
+            text: rope,
+            source,
+        }
     }
 }
 
@@ -114,7 +115,7 @@ pub struct JumpToPreview(pub CursorQuery);
 
 #[derive(Clone, Copy)]
 struct Palette {
-    dark: bool,
+    surfaces: typeditor_theme::contracts::SurfaceTokens,
     ui: UiColorTokens,
     syntax: SyntaxColorTokens,
     metrics: LayoutMetrics,
@@ -122,7 +123,7 @@ struct Palette {
 impl Palette {
     fn new(theme: &dyn ThemeProvider) -> Self {
         Self {
-            dark: theme.mode() == typeditor_theme::contracts::ThemeMode::Dark,
+            surfaces: theme.mode().surfaces(),
             ui: *theme.ui(),
             syntax: *theme.syntax(),
             metrics: *theme.metrics(),
@@ -244,6 +245,7 @@ pub struct EditorView {
     folded: Vec<Range<usize>>,
     diagnostics: Arc<diagnostics::Index>,
     diagnostics_serial: u64,
+    document_epoch: u64,
     parser: Option<syntax::Parser>,
     dirty: text::Unchanged,
     analysis: analysis::State,
@@ -265,6 +267,23 @@ pub struct EditorView {
 impl EventEmitter<EditorEvent> for EditorView {}
 impl EventEmitter<JumpToPreview> for EditorView {}
 impl EventEmitter<CursorSettled> for EditorView {}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorContextMenuRequested {
+    pub position: gpui::Point<gpui::Pixels>,
+    pub has_selection: bool,
+    pub has_cursor_jump: bool,
+    pub can_paste: bool,
+    pub inline_math: bool,
+    pub minimap: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveAborted {
+    pub file_id: FileId,
+}
+
+impl EventEmitter<EditorContextMenuRequested> for EditorView {}
+impl EventEmitter<SaveAborted> for EditorView {}
 impl EventEmitter<SaveReady> for EditorView {}
 
 impl Focusable for EditorView {
@@ -301,7 +320,7 @@ impl EditorView {
                 cx.background_spawn(async move { drop(state) }).detach();
             }),
         ];
-        let committed = Rope::from(doc.text.as_ref());
+        let committed = doc.text;
         let selection = EditorSelection {
             file_id: doc.id,
             rev: doc.rev,
@@ -323,7 +342,8 @@ impl EditorView {
             font: None,
             typography: None,
             soft_wrap: true,
-            parser: Some(syntax::Parser::seeded(doc.source)),
+            document_epoch: 0,
+            parser: Some(syntax::Parser::seeded(Some(doc.source))),
             dirty: Default::default(),
             analysis: Default::default(),
             review: Default::default(),
@@ -353,6 +373,63 @@ impl EditorView {
             _subscriptions: subscriptions,
         }
     }
+    /// Replace a clean document without emitting an edit or losing GPUI focus.
+    pub fn reload_document(&mut self, doc: EditorDocument, cx: &mut Context<Self>) {
+        let selection = self.selection();
+        let clamp = |at: usize| {
+            let mut at = at.min(doc.text.len());
+            while !doc.text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        self.selection = EditorSelection {
+            file_id: doc.id,
+            rev: doc.rev,
+            anchor_utf8: clamp(selection.anchor_utf8),
+            head_utf8: clamp(selection.head_utf8),
+            mode: SyntaxMode::Markup,
+        };
+        self.document_epoch = self.document_epoch.wrapping_add(1);
+        self.format.abort(self.id, cx);
+        self.id = doc.id;
+        self.path = doc.path;
+        self.rev = doc.rev;
+        self.build = doc.build;
+        let retired = (
+            std::mem::replace(&mut self.committed, doc.text),
+            self.parser.take(),
+            std::mem::take(&mut self.history),
+            self.preedit.take(),
+            std::mem::take(&mut self.review),
+        );
+        cx.background_spawn(async move { drop(retired) }).detach();
+        self.parser = Some(syntax::Parser::seeded(Some(doc.source)));
+        self.dirty = Default::default();
+        self.composing = false;
+        self.marked = None;
+        self.follow = None;
+        self.cursor_serial = self.cursor_serial.wrapping_add(1);
+        self.dragging = false;
+        self.goal_x = None;
+        self.pair = None;
+        self.pulse = None;
+        self.last_pulse = None;
+        self.spans.clear();
+        self.folds.clear();
+        self.folded.clear();
+        self.chrome.reset_document();
+        self.ide.dismiss();
+        self.ide.lease = Default::default();
+        self.clear_diagnostics();
+        self.set_preview_snapshot(None, cx);
+        self.analysis.reset(cx);
+        self.projection = Default::default();
+        self.projection.reveal(self.selection.head_utf8, false);
+        cx.emit(EditorEvent::SelectionChanged(self.selection));
+        cx.notify();
+    }
+
     pub fn set_theme(&mut self, theme: &dyn ThemeProvider, cx: &mut Context<Self>) {
         self.palette = Palette::new(theme);
         self.projection.invalidate();

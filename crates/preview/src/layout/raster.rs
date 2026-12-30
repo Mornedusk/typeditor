@@ -1,3 +1,4 @@
+mod patch;
 use super::geometry::density;
 use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, TileRect};
 use std::sync::{
@@ -7,8 +8,8 @@ use std::sync::{
 use typst_layout::Page;
 use typst_library::{
     foundations::Smart,
-    layout::{Abs, Frame, FrameItem, Size, Transform},
-    visualize::{Color, Gradient, Paint, RelativeTo},
+    layout::{Abs, Frame, FrameItem, Point, Size, Transform},
+    visualize::{Color, Geometry, Gradient, Paint, RelativeTo},
 };
 
 pub(crate) const MAX_BYTES: usize = 32 << 20;
@@ -16,7 +17,7 @@ const MAX_EDGE: u32 = 4096;
 
 /// Matches GPUI 0.3.0 including its floating point truncation. The input
 /// must contain one premultiplied RGBA pixel. Do not convert a second time.
-pub fn swap_rgba_pa_to_bgra(pixel: &mut [u8]) {
+fn swap_rgba_pa_to_bgra(pixel: &mut [u8]) {
     pixel.swap(0, 2);
     if pixel[3] > 0 {
         let alpha = f32::from(pixel[3]) / 255.;
@@ -29,10 +30,13 @@ pub fn swap_rgba_pa_to_bgra(pixel: &mut [u8]) {
 // Match typst-render's f32 multiplication and rounding exactly, including
 // 1px minimums. Never compute the output after entering render().
 fn dimensions(size: Size, k: i16) -> Option<TileRect> {
-    let p = density(k);
+    dimensions_at(size, density(k))
+}
+
+pub(super) fn dimensions_at(size: Size, p: f32) -> Option<TileRect> {
     let axis = |pt: f64| {
         let n = pt as f32 * p;
-        (n.is_finite() && n > 0.).then(|| n.round().max(1.) as u32)
+        (n.is_finite() && n > 0. && n < u32::MAX as f32).then(|| n.round().max(1.) as u32)
     };
     Some(TileRect {
         x: 0,
@@ -42,11 +46,105 @@ fn dimensions(size: Size, k: i16) -> Option<TileRect> {
     })
 }
 
+const TILE_EDGE: u32 = 1536;
+const MIN_EDGE: u32 = 128;
+const PATCH_BUDGET: usize = SCRATCH_PER_WORKER / 4;
+
+#[derive(Clone, Copy)]
+enum Grid {
+    Whole,
+    Fixed,
+    Clipped(u32),
+}
+
+/// Physical extent and drawing identity at one exact density. A bucket
+/// remains useful for proximity search, but even two identical integer
+/// extents in the same bucket can contain different subpixel glyph positions.
+#[derive(Clone, Copy)]
+pub(super) struct NativePage {
+    pub full: RasterKey,
+    grid: Grid,
+    patch_edge: u32,
+}
+
+impl NativePage {
+    pub fn tiled(self) -> bool {
+        !matches!(self.grid, Grid::Whole)
+    }
+
+    pub fn clipped(self) -> bool {
+        matches!(self.grid, Grid::Clipped(_))
+    }
+
+    // The first subdivision budgets the whole image stack. A rotated image
+    // or unusual mask can need more than that estimate. Halve the edge again
+    // until each actual worker preflight fits or the minimum edge is reached.
+    pub fn refine(&mut self) -> bool {
+        let edge = match self.grid {
+            Grid::Whole | Grid::Fixed => self.patch_edge,
+            Grid::Clipped(n) if n > MIN_EDGE => n / 2,
+            Grid::Clipped(_) => return false,
+        };
+        self.grid = Grid::Clipped(edge);
+        true
+    }
+
+    /// Intersect with the page first. Anchor crops to the paper, never the
+    /// viewport, so panning only requests newly exposed grid cells.
+    pub fn tiles(self, region: TileRect) -> impl Iterator<Item = RasterKey> {
+        let full = self.full.tile_rect;
+        let edge = match self.grid {
+            Grid::Whole => full.width.max(full.height),
+            Grid::Fixed => TILE_EDGE,
+            Grid::Clipped(edge) => edge,
+        };
+        let cells = |start: u32, length: u32, max: u32| {
+            let end = start.saturating_add(length).min(max);
+            let first = start / edge;
+            first..if end > start {
+                end.div_ceil(edge)
+            } else {
+                first
+            }
+        };
+        let cols = cells(region.x, region.width, full.width);
+        cells(region.y, region.height, full.height).flat_map(move |row| {
+            cols.clone().map(move |col| {
+                let (x, y) = (col * edge, row * edge);
+                let right = x.saturating_add(edge).min(full.width);
+                let bottom = y.saturating_add(edge).min(full.height);
+                let tile_rect = if self.clipped() {
+                    let x = x.max(region.x);
+                    let y = y.max(region.y);
+                    TileRect {
+                        x,
+                        y,
+                        width: right.min(region.x.saturating_add(region.width)) - x,
+                        height: bottom.min(region.y.saturating_add(region.height)) - y,
+                    }
+                } else {
+                    TileRect {
+                        x,
+                        y,
+                        width: right - x,
+                        height: bottom - y,
+                    }
+                };
+                RasterKey {
+                    tile_rect,
+                    ..self.full
+                }
+            })
+        })
+    }
+}
+
 /// Prepared once by the indexer. Smaller requests require only two rounded
 /// multiplications at the selected density, never a walk of the page frame.
 #[derive(Clone, Copy)]
 pub(super) struct OutputPlan {
     size: Size,
+    images: ImageProfile,
     main: Option<(i16, TileRect)>,
     thumb: Option<(i16, TileRect)>,
 }
@@ -54,11 +152,43 @@ pub(super) struct OutputPlan {
 impl OutputPlan {
     pub fn new(page: &Page) -> Self {
         let size = page.frame.size();
+        let mut images = ImageProfile::default();
+        images.measure(&page.frame, Transform::identity());
         Self {
             size,
+            images,
             main: output_limit(size, false),
             thumb: output_limit(size, true),
         }
+    }
+
+    pub fn native(&self, digest: [u8; 32], dpi_bucket: i16, p: f32) -> Option<NativePage> {
+        let tile_rect = dimensions_at(self.size, p)?;
+        let tiled = tile_rect.width.max(tile_rect.height) > MAX_EDGE
+            || tile_rect.byte_len()? > MAX_BYTES
+            || tile_rect.width.max(tile_rect.height) > TILE_EDGE
+                && self.images.largest * f64::from(p).powi(2) * 12. > SCRATCH_PER_WORKER as f64;
+        // Bind the exact IEEE density to the visual digest. Tiles (including
+        // the upper left at 0,0) must never alias a whole-page cache entry.
+        let page_digest = if !tiled && p == density(dpi_bucket) {
+            digest
+        } else {
+            *blake3::Hasher::new()
+                .update(b"typeditor/native/v1")
+                .update(&digest)
+                .update(&p.to_bits().to_le_bytes())
+                .finalize()
+                .as_bytes()
+        };
+        Some(NativePage {
+            full: RasterKey {
+                page_digest,
+                dpi_bucket,
+                tile_rect,
+            },
+            grid: if tiled { Grid::Fixed } else { Grid::Whole },
+            patch_edge: self.images.patch_edge(),
+        })
     }
 
     pub fn key(&self, page_digest: [u8; 32], requested: i16, thumbnail: bool) -> Option<RasterKey> {
@@ -78,6 +208,46 @@ impl OutputPlan {
             dpi_bucket,
             tile_rect,
         })
+    }
+}
+
+// Collected once off the UI thread. Textures are built serially, but all
+// cropped RGBA inputs live together until the renderer finishes the tile.
+#[derive(Default, Clone, Copy)]
+struct ImageProfile {
+    largest: f64,
+    raster_layers: usize,
+}
+
+impl ImageProfile {
+    fn measure(&mut self, frame: &Frame, ts: Transform) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(g) => self.measure(&g.frame, ts.pre_concat(g.transform)),
+                FrameItem::Image(image, size, _) => {
+                    let aspect = image.width() / image.height();
+                    let w = ts.sx.get().hypot(ts.kx.get())
+                        * size.x.to_pt().max(aspect * size.y.to_pt());
+                    self.largest = self.largest.max(w * w / aspect);
+                    if matches!(image.kind(), typst::visualize::ImageKind::Raster(_)) {
+                        self.raster_layers += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn patch_edge(self) -> u32 {
+        let mut edge = 512;
+        // Two texels of filter support on either side, and both the raw
+        // bytes and the decoded RGBA pixels for each overlapping layer.
+        while edge > MIN_EDGE
+            && self.raster_layers > PATCH_BUDGET / (8 * (edge as usize + 4).pow(2))
+        {
+            edge /= 2;
+        }
+        edge
     }
 }
 
@@ -305,12 +475,13 @@ impl Preflight<'_> {
         p: f32,
         mask: usize,
         cancel: &AtomicBool,
+        copied: usize,
     ) -> Check {
         if cancel.load(Ordering::Relaxed) {
             return Err(PreflightError::Stop);
         }
         let copy_remaining = (paper == PaperColorMode::DarkPaper).then_some(16 << 20);
-        let available = SCRATCH_PER_WORKER - copy_remaining.unwrap_or_default();
+        let available = SCRATCH_PER_WORKER - copy_remaining.unwrap_or_default() - copied;
         let mut check = Preflight {
             p,
             cancel,
@@ -336,7 +507,7 @@ fn scratch_plan(
 ) -> Option<RasterKey> {
     let check = |k, rect: TileRect| {
         let pixels = rect.byte_len().ok_or(PreflightError::TooLarge)? / 4;
-        Preflight::check(page, paper, density(k), pixels, cancel)
+        Preflight::check(page, paper, density(k), pixels, cancel, 0)
     };
     match check(requested.dpi_bucket, requested.tile_rect) {
         Ok(()) => return Some(requested),
@@ -372,6 +543,181 @@ fn scratch_plan(
     best
 }
 
+// Keep the original hard frame as the paint coordinate system (notably
+// for gradients). The outer frame is the renderer's bounded destination.
+fn crop(page: &Page, rect: TileRect, p: f32, paper: PaperColorMode) -> Page {
+    let pt = |n: u32| Abs::pt(f64::from(n) / f64::from(p));
+    let mut tile = page.clone();
+    let mut frame = Frame::hard(Size::new(pt(rect.width), pt(rect.height)));
+    let origin = Point::new(-pt(rect.x), -pt(rect.y));
+    if let Some(mut paint) = page
+        .fill_or_white()
+        .filter(|f| !matches!(f, Paint::Solid(_)))
+    {
+        if paper == PaperColorMode::DarkPaper {
+            darken(&mut paint);
+        }
+        tile.fill = Smart::Custom(None);
+        frame.push(
+            origin,
+            FrameItem::Shape(
+                Geometry::Rect(page.frame.size()).filled(paint),
+                typst::syntax::Span::detached(),
+            ),
+        );
+    }
+    frame.push_frame(origin, page.frame.clone());
+    tile.frame = frame;
+    tile
+}
+
+// typst-render builds image textures before testing the canvas clip.
+// On a scratch miss, drop disjoint draws and bound visible image windows.
+// Share one allocation ledger across the complete transformed layer stack.
+fn window_images(
+    frame: &mut Frame,
+    ts: Transform,
+    clip: Size,
+    density: f64,
+    remaining: &mut usize,
+    cancel: &AtomicBool,
+) -> Option<()> {
+    let original = frame.clone();
+    *remaining = remaining.checked_sub(size_of_val(original.items().as_slice()))?;
+    for (_, item) in original.items() {
+        if let FrameItem::Text(text) = item {
+            *remaining = remaining.checked_sub(size_of_val(text.glyphs.as_slice()))?;
+        }
+    }
+    let mut positions = original.items().map(|(pos, _)| *pos);
+    let mut ok = true;
+    frame.retain(|item| {
+        let Some(pos) = positions.next() else {
+            ok = false;
+            return true;
+        };
+        if !ok || cancel.load(Ordering::Relaxed) {
+            ok = false;
+            return true;
+        }
+        match item {
+            FrameItem::Group(group) => {
+                let child = ts
+                    .pre_concat(Transform::translate(pos.x, pos.y))
+                    .pre_concat(group.transform);
+                ok = window_images(&mut group.frame, child, clip, density, remaining, cancel)
+                    .is_some();
+                true
+            }
+            FrameItem::Image(image, size, span) => {
+                let transform = ts.pre_concat(Transform::translate(pos.x, pos.y));
+                let Some(inv) = transform.invert() else {
+                    return false;
+                };
+                let corners = [
+                    Point::zero(),
+                    Point::new(clip.x, Abs::zero()),
+                    Point::new(Abs::zero(), clip.y),
+                    Point::new(clip.x, clip.y),
+                ]
+                .map(|pt| pt.transform(inv));
+                let scale = density * transform.sx.get().hypot(transform.kx.get());
+                let axis = |values: [Abs; 4], length: Abs| {
+                    let n = length.to_pt();
+                    let start = values
+                        .iter()
+                        .map(|v| v.to_pt())
+                        .fold(f64::INFINITY, f64::min);
+                    let end = values
+                        .iter()
+                        .map(|v| v.to_pt())
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let margin = 2. / scale;
+                    ((start - margin).max(0.), (end + margin).min(n))
+                };
+                let (left, right) = axis(corners.map(|pt| pt.x), size.x);
+                let (top, bottom) = axis(corners.map(|pt| pt.y), size.y);
+                if right <= left || bottom <= top {
+                    return false;
+                }
+                use typst::visualize::ImageKind;
+                let bounds = [left, top, right, bottom];
+                let patch = match image.kind() {
+                    ImageKind::Raster(source) => patch::raster(
+                        source,
+                        *size,
+                        bounds,
+                        scale,
+                        image.scaling(),
+                        remaining,
+                        cancel,
+                    ),
+                    ImageKind::Svg(source) => {
+                        patch::svg(source, *size, bounds, scale, image.scaling(), remaining)
+                    }
+                    ImageKind::Pdf(_) => return true,
+                };
+                let Some((offset, extent, sub)) = patch else {
+                    ok = false;
+                    return false;
+                };
+                let mut layer = Frame::soft(*size);
+                layer.push(offset, FrameItem::Image(sub, extent, *span));
+                *item = FrameItem::Group(typst::layout::GroupItem::new(layer));
+                true
+            }
+            _ => true,
+        }
+    });
+    ok.then_some(())
+}
+
+pub(super) fn render_native(
+    page: &Page,
+    key: RasterKey,
+    paper: PaperColorMode,
+    p: f32,
+    cancel: &AtomicBool,
+) -> Option<(RasterKey, BgraBuffer)> {
+    let rect = key.tile_rect;
+    let full = dimensions_at(page.frame.size(), p)?;
+    let len = rect.byte_len()?;
+    if len > MAX_BYTES
+        || rect.width.max(rect.height) > MAX_EDGE
+        || rect.x.checked_add(rect.width)? > full.width
+        || rect.y.checked_add(rect.height)? > full.height
+    {
+        return None;
+    }
+    let tile;
+    let source = if rect == full {
+        page
+    } else {
+        tile = crop(page, rect, p, paper);
+        &tile
+    };
+    match Preflight::check(source, paper, p, len / 4, cancel, 0) {
+        Ok(()) => render_at(source, key, paper, p, cancel),
+        Err(PreflightError::TooLarge) => {
+            let mut filtered = source.clone();
+            let clip = filtered.frame.size();
+            let mut remaining = PATCH_BUDGET;
+            window_images(
+                &mut filtered.frame,
+                Transform::identity(),
+                clip,
+                f64::from(p),
+                &mut remaining,
+                cancel,
+            )?;
+            let copied = PATCH_BUDGET - remaining;
+            Preflight::check(&filtered, paper, p, len / 4, cancel, copied).ok()?;
+            render_at(&filtered, key, paper, p, cancel)
+        }
+        Err(_) => None,
+    }
+}
+
 pub(super) fn render(
     page: &Page,
     key: RasterKey,
@@ -388,8 +734,17 @@ pub(super) fn render(
         return None;
     }
     let key = scratch_plan(page, key, paper, cancel)?;
+    render_at(page, key, paper, density(key.dpi_bucket), cancel)
+}
+
+fn render_at(
+    page: &Page,
+    key: RasterKey,
+    paper: PaperColorMode,
+    p: f32,
+    cancel: &AtomicBool,
+) -> Option<(RasterKey, BgraBuffer)> {
     let rect = key.tile_rect;
-    let p = f64::from(density(key.dpi_bucket));
     let len = rect.byte_len()?;
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -411,7 +766,7 @@ pub(super) fn render(
         return None;
     }
     let options = typst_render::RenderOptions {
-        pixel_per_pt: p.into(),
+        pixel_per_pt: f64::from(p).into(),
         render_bleed: false,
     };
     let pixmap = typst_render::render(page, &options);
@@ -433,4 +788,19 @@ pub(super) fn render(
         }
     }
     Some((key, BgraBuffer::new(rect.width, rect.height, pixels)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::swap_rgba_pa_to_bgra;
+    #[test]
+    fn straight_bgra_matches_gpui_at_every_alpha() {
+        for alpha in 0..=255u8 {
+            let mut pixel = [alpha / 3, alpha / 2, alpha, alpha];
+            let mut expected = pixel;
+            gpui::swap_rgba_pa_to_bgra(&mut expected);
+            swap_rgba_pa_to_bgra(&mut pixel);
+            assert_eq!(pixel, expected);
+        }
+    }
 }

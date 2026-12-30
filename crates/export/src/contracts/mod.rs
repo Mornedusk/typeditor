@@ -26,12 +26,14 @@ impl Default for ExportFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportVersion {
-    /// Expected source generation including unsaved edits.
-    Current(BuildId),
-    /// Explicit consent binds the displayed old snapshot, page count and time.
+    /// Exact publication, including refreshes of the same source generation.
+    Current { id: BuildId, sequence: u64 },
+    /// Consent binds both the requested publication and the displayed success.
     ConfirmedPrevious {
         requested: BuildId,
+        requested_sequence: u64,
         confirmed: BuildId,
+        confirmed_sequence: u64,
         page_count: u32,
         compiled_at_unix_ms: u64,
     },

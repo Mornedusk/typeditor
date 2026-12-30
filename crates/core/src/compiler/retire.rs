@@ -1,8 +1,5 @@
 //! Maintenance-thread ownership of retired compiler allocations.
-use super::{
-    DependencyEdge, DependencyGraph, DependencyNode, DiagnosticIndex, Project, Published,
-    SearchIndex,
-};
+use super::{DependencyEdge, DependencyGraph, DependencyNode, Project, Published, SearchIndex};
 use crate::contracts::{
     BuildPublication, DiagnosticItem, FrozenWorld, OutlineEntry, PageIndex, PagedDocument,
     PreviewSnapshot, SourceMap,
@@ -41,7 +38,6 @@ fn sweep_unsized<T: ?Sized>(pins: &mut Pins<T>) {
 pub(super) struct Retired {
     projects: Pins<Project>,
     publications: Pins<BuildPublication>,
-    intervals: Pins<DiagnosticIndex>,
     search: Pins<SearchIndex>,
     graphs: Pins<DependencyGraph>,
     nodes: Pins<[DependencyNode]>,
@@ -70,13 +66,10 @@ impl Retired {
         // whole graph until every child is unique would deadlock on aliases,
         // e.g. N failures share the successful snapshot and its IDE world.
         pin(&mut self.publications, &p.publication);
-        pin(&mut self.intervals, &p.diagnostics);
         pin(&mut self.search, &p.search);
-        for graph in std::iter::once(&p.graph).chain(&p.previous_graph) {
-            pin(&mut self.graphs, graph);
-            pin(&mut self.nodes, &graph.nodes);
-            pin(&mut self.edges, &graph.edges);
-        }
+        pin(&mut self.graphs, &p.graph);
+        pin(&mut self.nodes, &p.graph.nodes);
+        pin(&mut self.edges, &p.graph.edges);
         pin(&mut self.outlines, &p.search.outline);
         pin(&mut self.sources, &p.publication.source_map);
         pin(&mut self.diagnostics, &p.publication.diagnostics);
@@ -100,7 +93,6 @@ impl Retired {
         // retain a snapshot, its indexes, source map, or frozen world.
         sweep(&mut self.projects);
         sweep(&mut self.publications);
-        sweep(&mut self.intervals);
         sweep(&mut self.search);
         sweep(&mut self.graphs);
         sweep_unsized(&mut self.nodes);
@@ -121,7 +113,6 @@ impl Retired {
     pub fn is_empty(&self) -> bool {
         self.typst_drained()
             && self.publications.is_empty()
-            && self.intervals.is_empty()
             && self.search.is_empty()
             && self.graphs.is_empty()
             && self.nodes.is_empty()

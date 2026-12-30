@@ -73,6 +73,22 @@ fn assert_contrast(foreground: Rgb, background: Rgb, minimum: f64) {
 }
 
 #[test]
+fn shared_surfaces_preserve_selection_contrast_and_file_semantics() {
+    for t in MODES {
+        let surfaces = t.mode().surfaces();
+        assert_eq!(t.selected_bg(), surfaces.selection_bg);
+        assert_eq!(t.selected_fg(), surfaces.selection_fg);
+        assert_eq!(t.popup_bg(), surfaces.popup_bg);
+        assert_eq!(t.icon_fg(), surfaces.file_icon_folder);
+        assert_eq!(t.image_fg(), surfaces.file_icon_image);
+        assert_eq!(t.pdf_fg(), surfaces.file_icon_pdf);
+        assert_eq!(t.ui().accent_fg, surfaces.file_icon_typst);
+        assert_contrast(t.selected_fg(), t.selected_bg(), 4.5);
+        assert_contrast(t.link(), t.selected_bg(), 3.);
+    }
+}
+
+#[test]
 fn controls_are_distinct_on_islands() {
     for t in MODES {
         assert_contrast(t.control_border(), t.ui().bg_editor, 3.);
@@ -88,7 +104,7 @@ fn label_matrix() {
             u.bg_window,
             t.popup_bg(),
             t.dialog_bg(),
-            t.tree_selected_bg(),
+            t.ui().accent_selected,
             t.tab_selected_bg(),
             t.tab_inactive_bg(),
             t.toolbar_hover_bg(),
@@ -138,12 +154,11 @@ fn selected_tabs() {
 #[test]
 fn geometry() {
     assert_eq!(PILL.slot_height - 2. * PILL.padding_y, 28.);
-    assert_eq!(ISLAND_RADIUS - WORKSPACE_GAP, ROW_RADIUS);
+    assert_eq!(ISLAND_RADIUS - ISLAND_GAP, ROW_RADIUS);
     assert_eq!(
         (PILL.radius, BUTTON_RADIUS, POPOVER_RADIUS, DIALOG_RADIUS),
         (6., 4., 10., 10.)
     );
-    assert_eq!(SIDEBAR_ISLAND.border_width, 0.);
 }
 #[test]
 fn primary_actions() {
@@ -161,11 +176,9 @@ fn openidea_translations() {
         (TextKey::ScopeMainDag, "Main document dependencies"),
         (TextKey::ScopeProjectFiles, "Project files"),
         (TextKey::LocateCurrentFile, "Locate current file"),
-        (TextKey::ExpandSelected, "Expand selected"),
         (TextKey::InlayHints, "Inlay hints"),
         (TextKey::InlayParameterHints, "Parameter name hints"),
         (TextKey::InlayTypeHints, "Inferred type hints"),
-        (TextKey::ToggleInlayHints, "Toggle inlay hints"),
         (TextKey::WelcomeProjects, "Projects"),
         (TextKey::WelcomeTemplates, "Templates"),
         (TextKey::WelcomeCustomize, "Customize"),

@@ -246,6 +246,7 @@ impl EditorView {
             cursor: self.selection.head_utf8,
             visible: exposed(range.clone(), &self.folded),
         };
+        let epoch = self.document_epoch;
         let id = self.id;
         let text = self.snapshot();
         let dirty = std::mem::take(&mut self.dirty);
@@ -279,6 +280,10 @@ impl EditorView {
         cx.spawn(async move |view, cx| {
             let (parser, result, folds, visual, mini, hints) = work.await;
             let _ = view.update(cx, move |this, cx| {
+                if this.document_epoch != epoch {
+                    cx.background_spawn(async move { drop(parser) }).detach();
+                    return;
+                }
                 this.parser = Some(parser);
                 if this.rev == result.request.rev {
                     if let Some(mini) = mini {
@@ -373,14 +378,16 @@ impl EditorView {
                     break;
                 }
                 if let Some(list) = compiler.get_or_insert_with(Default::default).compile(
-                    &source,
-                    r.clone(),
-                    display,
-                    provider.as_deref(),
-                    build,
-                    size,
-                    fg,
-                    scale,
+                    crate::view::math::FormulaRequest {
+                        source: &source,
+                        range: r.clone(),
+                        display,
+                        provider: provider.as_deref(),
+                        build,
+                        size,
+                        fg,
+                        scale,
+                    },
                 ) {
                     atoms.push(ConcealmentAtom {
                         source: r,

@@ -65,18 +65,7 @@ impl Attachment {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_uppercase();
-        let bytes = self.bytes as f64;
-        let size = if self.bytes < 1024 {
-            format!("{} B", self.bytes)
-        } else if self.bytes < 1024 * 1024 {
-            format!("{:.1} KiB", bytes / 1024.)
-        } else if self.bytes < 1 << 30 {
-            format!("{:.2} MiB", bytes / (1 << 20) as f64)
-        } else if self.bytes < 1 << 40 {
-            format!("{:.2} GiB", bytes / (1_u64 << 30) as f64)
-        } else {
-            format!("{:.2} TiB", bytes / (1_u64 << 40) as f64)
-        };
+        let size = format_bytes(self.bytes);
         let size = if self.bytes >= 1024 {
             format!("{size} ({} B)", self.bytes)
         } else {
@@ -169,18 +158,23 @@ impl MediaTab {
 
 impl Workbench {
     pub(super) fn active_media(&self) -> Option<&MediaTab> {
-        let TabId::Media(id) = self.active? else {
+        let TabId::Media(id) = self.session.active? else {
             return None;
         };
-        self.media.iter().find(|tab| tab.id == id)
+        self.session.media.iter().find(|tab| tab.id == id)
     }
 
     pub(super) fn open_attachment(&mut self, file: Attachment, w: &mut Window, cx: &mut Cx) {
-        if let Some(tab) = self.media.iter().find(|tab| tab.file.path == file.path) {
+        if let Some(tab) = self
+            .session
+            .media
+            .iter()
+            .find(|tab| tab.file.path == file.path)
+        {
             self.select_tab(TabId::Media(tab.id), w, cx);
             return;
         }
-        let id = self.nav_serial;
+        let id = self.nav.nav_serial;
         let content = match file.kind {
             Kind::Pdf | Kind::Binary | Kind::TooLarge => Content::Metadata,
             Kind::Image => {
@@ -191,7 +185,7 @@ impl Workbench {
                 cx.spawn(async move |this, cx| {
                     let result = job.await;
                     let _ = this.update(cx, |s, cx| {
-                        let Some(tab) = s.media.iter_mut().find(|t| t.id == id) else {
+                        let Some(tab) = s.session.media.iter_mut().find(|t| t.id == id) else {
                             retire(result, cx);
                             return;
                         };
@@ -206,7 +200,7 @@ impl Workbench {
                 Content::Loading
             }
         };
-        self.media.push(MediaTab {
+        self.session.media.push(MediaTab {
             id,
             file,
             content,
@@ -218,15 +212,15 @@ impl Workbench {
     }
 
     pub(super) fn select_remaining(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(previous) = self.history.current() {
+        if let Some(previous) = self.nav.history.current() {
             self.select_tab(previous, w, cx)
-        } else if let Some(tab) = self.media.last() {
+        } else if let Some(tab) = self.session.media.last() {
             self.select_tab(TabId::Media(tab.id), w, cx)
-        } else if let Some(tab) = self.tabs.last() {
+        } else if let Some(tab) = self.session.tabs.last() {
             self.activate(tab.id, w, cx)
         } else {
-            self.active = None;
-            self.nav_serial += 1;
+            self.session.active = None;
+            self.nav.nav_serial += 1;
             self.selection(cx);
             w.focus(&self.focus, cx);
         }
@@ -236,10 +230,10 @@ impl Workbench {
         match selected {
             TabId::Text(id) => self.close_tab(id, false, w, cx),
             TabId::Media(id) => {
-                if let Some(i) = self.media.iter().position(|t| t.id == id) {
-                    self.media.remove(i).release(w, cx);
-                    self.history.remove(selected);
-                    if self.active == Some(selected) {
+                if let Some(i) = self.session.media.iter().position(|t| t.id == id) {
+                    self.session.media.remove(i).release(w, cx);
+                    self.nav.history.remove(selected);
+                    if self.session.active == Some(selected) {
                         self.select_remaining(w, cx)
                     }
                     cx.notify()
@@ -248,7 +242,7 @@ impl Workbench {
         }
     }
     pub(super) fn clear_media(&mut self, w: &mut Window, cx: &mut Cx) {
-        for tab in self.media.drain(..) {
+        for tab in self.session.media.drain(..) {
             tab.release(w, cx)
         }
     }
@@ -382,7 +376,7 @@ impl Workbench {
         let dims = image.size(0);
         let zoom = tab.zoom;
         let scroll = tab.scroll.clone();
-        let device_scale = self.scale_factor;
+        let device_scale = self.layout.scale_factor;
         let toolbar = row()
             .h(px(36.))
             .flex_shrink_0()
@@ -415,7 +409,7 @@ impl Workbench {
                         (3, Zoom::Fit) | (4, Zoom::Pixels) | (1, Zoom::Logical(_))
                     );
                     self.action(("image-zoom", i), text, active, cx, move |s, w, cx| {
-                        let Some(tab) = s.media.iter_mut().find(|t| t.id == id) else {
+                        let Some(tab) = s.session.media.iter_mut().find(|t| t.id == id) else {
                             return;
                         };
                         let viewport = tab.scroll.bounds().size;
@@ -485,7 +479,7 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, _, _| {
-                    if let Some(tab) = s.media.iter_mut().find(|t| t.id == id) {
+                    if let Some(tab) = s.session.media.iter_mut().find(|t| t.id == id) {
                         tab.grab = e.position - tab.scroll.offset()
                     }
                 }),
@@ -493,7 +487,7 @@ impl Workbench {
             .on_drag(Pan(id), |_, _, _, cx| cx.new(|_| Empty))
             .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<Pan>, _, cx| {
                 if e.drag(cx).0 == id
-                    && let Some(tab) = s.media.iter().find(|t| t.id == id)
+                    && let Some(tab) = s.session.media.iter().find(|t| t.id == id)
                 {
                     tab.scroll.set_offset(e.event.position - tab.grab);
                     cx.notify()

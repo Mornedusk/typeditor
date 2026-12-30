@@ -175,18 +175,30 @@ impl EditorView {
             None => Some(self.marked.clone().unwrap_or_else(|| self.selected_range())),
         }
     }
-    pub(super) fn copy_selection(&mut self, cut: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn copy(&self, cx: &mut Context<Self>) {
         let r = self.selected_range();
         if !r.is_empty() && !self.composing {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.committed.slice(r.clone()).to_string(),
+                self.committed.slice(r).to_string(),
             ));
-            if cut {
-                self.replace(r, "", None, w, cx);
-            }
         }
     }
-    pub(super) fn paste_clipboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn cut(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.composing || self.selected_range().is_empty() {
+            return;
+        }
+        self.copy(cx);
+        self.replace(self.selected_range(), "", None, w, cx);
+    }
+    pub fn select_all(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.composing {
+            self.select(0, self.committed.len(), true, w, cx);
+        }
+    }
+    pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.composing {
+            return;
+        }
         if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
             self.replace(self.selected_range(), &s, None, w, cx);
         }
@@ -197,13 +209,9 @@ impl EditorView {
             .on_action(
                 cx.listener(|this, _: &actions::Redo, w, cx| this.history_step(false, w, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &actions::Copy, w, cx| this.copy_selection(false, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &actions::Cut, w, cx| this.copy_selection(true, w, cx)),
-            )
-            .on_action(cx.listener(|this, _: &actions::Paste, w, cx| this.paste_clipboard(w, cx)))
+            .on_action(cx.listener(|this, _: &actions::Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &actions::Cut, w, cx| this.cut(w, cx)))
+            .on_action(cx.listener(|this, _: &actions::Paste, w, cx| this.paste(w, cx)))
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
@@ -244,7 +252,6 @@ impl EditorView {
                 }
             }))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                this.chrome.menu = None;
                 this.chrome.action_hover = None;
                 let d = e
                     .delta
@@ -315,13 +322,6 @@ impl EditorView {
     }
     fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
-        if self.chrome.menu.take().is_some() {
-            cx.notify();
-            if key == "escape" {
-                cx.stop_propagation();
-                return;
-            }
-        }
         if self.composing {
             if key == "escape" {
                 self.cancel_preedit(w, cx);
@@ -345,10 +345,10 @@ impl EditorView {
         match key {
             "z" if cmd => self.history_step(!mods.shift, w, cx),
             "y" if cmd => self.history_step(false, w, cx),
-            "a" if cmd => self.select(0, self.committed.len(), true, w, cx),
-            "c" if cmd => self.copy_selection(false, w, cx),
-            "x" if cmd => self.copy_selection(true, w, cx),
-            "v" if cmd => self.paste_clipboard(w, cx),
+            "a" if cmd => self.select_all(w, cx),
+            "c" if cmd => self.copy(cx),
+            "x" if cmd => self.cut(w, cx),
+            "v" if cmd => self.paste(w, cx),
             "backspace" | "delete" => {
                 let r = if r.is_empty() {
                     let p = self.horizontal(h, key == "delete", cmd || mods.alt);

@@ -71,36 +71,47 @@ pub(super) fn fuzzy(text: &str, query: &str) -> bool {
 
 impl Workbench {
     fn overlay_focused_elsewhere(&self, w: &Window, cx: &App) -> bool {
-        let placement = self.sidebar.read(cx).model().placement();
+        let placement = self.session.sidebar.read(cx).model().placement();
         placement.visible
             && !placement.pinned
-            && !self.sidebar.focus_handle(cx).contains_focused(w, cx)
+            && !self
+                .session
+                .sidebar
+                .focus_handle(cx)
+                .contains_focused(w, cx)
     }
     pub(super) fn shortcut(&mut self, event: &KeystrokeEvent, w: &mut Window, cx: &mut Cx) {
+        let k = &event.keystroke;
+        let key = k.key.as_str();
+        if self.menu_key(key, w, cx) {
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if !self.focus.contains_focused(w, cx) && !self.focus.is_focused(w) {
             return;
         }
-        let k = &event.keystroke;
-        let key = k.key.as_str();
-        if self.input.read(cx).is_composing()
-            || self.draft.read(cx).is_composing()
-            || self.export_input.read(cx).is_composing()
+        if self.overlay.input.read(cx).is_composing()
+            || self.assistant.draft.read(cx).is_composing()
+            || self.overlay.export_input.read(cx).is_composing()
             || self.editor().is_some_and(|v| v.read(cx).is_composing(cx))
         {
             return;
         }
-        if self.modal.is_some() {
+        if self.overlay.modal.is_some() {
             if key == "escape" {
-                if matches!(self.modal, Some(Modal::Settings))
+                if matches!(self.overlay.modal, Some(Modal::Settings))
                     && !self.focus.is_focused(w)
-                    && !self.input.focus_handle(cx).is_focused(w)
+                    && !self.overlay.input.focus_handle(cx).is_focused(w)
                 {
                     // Give the focused Select first refusal on Escape.
                     return;
                 }
                 self.dismiss(w, cx)
-            } else if matches!(self.modal, Some(Modal::Palette)) && matches!(key, "up" | "down") {
-                let p = &mut self.palette;
+            } else if matches!(self.overlay.modal, Some(Modal::Palette))
+                && matches!(key, "up" | "down")
+            {
+                let p = &mut self.overlay.palette;
                 let last = p.rows.len().saturating_sub(1);
                 p.selected = if key == "up" {
                     p.selected.saturating_sub(1)
@@ -130,6 +141,7 @@ impl Workbench {
                     (false, "g") => {
                         #[cfg(feature = "desktop")]
                         if self
+                            .session
                             .canvas
                             .as_ref()
                             .is_some_and(|v| v.focus_handle(cx).contains_focused(w, cx))
@@ -157,9 +169,9 @@ impl Workbench {
             } else if m.alt && m.shift && key == "f" {
                 K::FormatDocument
             } else if key == "escape"
-                && (self.hud
-                    || self.notice.is_some()
-                    || self.temporary
+                && (self.overlay.hud
+                    || self.overlay.notice.is_some()
+                    || self.layout.temporary
                     || self.overlay_focused_elsewhere(w, cx))
             {
                 K::Close
@@ -182,7 +194,7 @@ impl Workbench {
                 self.show(Modal::Settings, w, cx);
             }
             K::LayoutSplit | K::LayoutWrite | K::LayoutReview => {
-                self.preview_visible = true;
+                self.layout.preview_visible = true;
                 self.layout(
                     match key {
                         K::LayoutWrite => LayoutPreset::Write,
@@ -202,8 +214,8 @@ impl Workbench {
             K::Settings => self.show(Modal::Settings, w, cx),
             K::CommandPalette | K::QuickOpen | K::SwitchMainEntry => {
                 self.show(Modal::Palette, w, cx);
-                self.palette.main = key == K::SwitchMainEntry;
-                self.input.update(cx, |i, cx| {
+                self.overlay.palette.main = key == K::SwitchMainEntry;
+                self.overlay.input.update(cx, |i, cx| {
                     i.set_value(if key == K::CommandPalette { "" } else { "/" }, w, cx);
                     i.focus(w, cx)
                 });
@@ -214,11 +226,11 @@ impl Workbench {
             | K::InsertSymbol
             | K::SidebarPackages
             | K::ToggleSidebar => {
-                let was_hidden = self.layout != LayoutPreset::Split;
+                let was_hidden = self.layout.preset != LayoutPreset::Split;
                 if was_hidden {
                     self.layout(LayoutPreset::Split, w, cx);
                 }
-                let visible = self.sidebar.update(cx, |s, cx| {
+                let visible = self.session.sidebar.update(cx, |s, cx| {
                     s.update_model(cx, |m| match key {
                         K::ToggleSidebar if was_hidden => m.show(m.active()),
                         K::ToggleSidebar => m.toggle(),
@@ -237,60 +249,60 @@ impl Workbench {
                     self.focus_editor(w, cx)
                 }
             }
-            K::ToggleDrawer
-            | K::DrawerProblems
-            | K::DrawerBuildLog
-            | K::DrawerTiming
-            | K::CloseDrawer => {
-                let was_hidden = self.layout == LayoutPreset::Write;
+            K::ToggleDrawer | K::DrawerProblems | K::DrawerBuildLog | K::CloseDrawer => {
+                let was_hidden = self.layout.preset == LayoutPreset::Write;
                 if was_hidden {
                     self.layout(LayoutPreset::Split, w, cx)
                 }
-                self.hud = false;
+                self.overlay.hud = false;
                 if was_hidden && key == K::ToggleDrawer {
-                    self.drawer.open = true;
+                    self.session.drawer.open = true;
                 } else {
-                    self.drawer.show(key);
+                    self.session.drawer.show(key);
                 }
             }
-            K::Performance => self.hud = !self.hud,
+            K::Performance => self.overlay.hud = !self.overlay.hud,
             K::TogglePreview => {
                 if self.preview_shown() {
-                    if self.layout == LayoutPreset::Review {
+                    if self.layout.preset == LayoutPreset::Review {
                         self.layout(LayoutPreset::Split, w, cx);
                     }
-                    if self.layout == LayoutPreset::Split {
-                        self.preview_visible = false
+                    if self.layout.preset == LayoutPreset::Split {
+                        self.layout.preview_visible = false
                     }
-                    self.temporary = false;
+                    self.layout.temporary = false;
                     self.focus_editor(w, cx)
                 } else {
                     self.show_preview(w, cx)
                 }
             }
             K::Close => {
-                if self.modal.is_some() {
+                if self.overlay.modal.is_some() {
                     self.dismiss(w, cx)
-                } else if self.notice.take().is_none() {
-                    if self.hud {
-                        self.hud = false
-                    } else if self.temporary {
-                        self.temporary = false;
+                } else if self.overlay.notice.take().is_none() {
+                    if self.overlay.hud {
+                        self.overlay.hud = false
+                    } else if self.layout.temporary {
+                        self.layout.temporary = false;
                         self.focus_editor(w, cx)
                     } else {
-                        self.sidebar
+                        self.session
+                            .sidebar
                             .update(cx, |s, cx| s.update_model(cx, |m| m.dismiss_overlay()));
                         self.focus_editor(w, cx)
                     }
                 }
             }
             K::CloseTab => {
-                if let Some(id) = self.active {
+                if let Some(id) = self.session.active {
                     self.close_selected(id, w, cx)
                 }
             }
             K::Compile => self.compile_now(w, cx),
             K::FormatDocument | K::Save => {
+                if self.session.closing.is_some() {
+                    return;
+                }
                 if let Some(v) = self.editor() {
                     v.update(cx, |v, cx| {
                         if key == K::Save {
@@ -308,7 +320,7 @@ impl Workbench {
                     _ => self.cursor(cx).map_or(1, |(row, _)| row + 1),
                 };
                 self.show(Modal::Number(key), w, cx);
-                self.input.update(cx, |i, cx| {
+                self.overlay.input.update(cx, |i, cx| {
                     i.set_value(n.to_string(), w, cx);
                     i.focus(w, cx);
                     i.select_all(w, cx)
@@ -365,8 +377,9 @@ impl Workbench {
         cx.notify()
     }
     pub(super) fn show(&mut self, modal: Modal, w: &mut Window, cx: &mut Cx) {
-        if self.modal.is_none() {
-            self.restore = w.focused(cx)
+        self.dismiss_menu(w, cx);
+        if self.overlay.modal.is_none() {
+            self.overlay.restore = w.focused(cx)
         }
         if matches!(modal, Modal::Settings) {
             if self.settings.needs_harness_detection() {
@@ -379,24 +392,24 @@ impl Workbench {
                 cx,
                 move || fonts.all_font_names(),
                 |s, names, _, cx| {
-                    s.settings.system_fonts = names.into();
+                    s.settings.dialog.system_fonts = names.into();
                     cx.notify();
                 },
             );
         }
-        self.modal = Some(modal);
-        self.hud = false;
-        self.notice = None;
+        self.overlay.modal = Some(modal);
+        self.overlay.hud = false;
+        self.overlay.notice = None;
         w.focus(&self.focus, cx);
         cx.notify()
     }
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.close_queue.clear();
-        self.close_after_save = None;
-        self.modal = None;
-        self.notice = None;
-        self.palette.serial += 1;
-        if let Some(f) = self.restore.take() {
+        self.session.close_queue.clear();
+        self.session.closing = None;
+        self.overlay.modal = None;
+        self.overlay.notice = None;
+        self.overlay.palette.serial += 1;
+        if let Some(f) = self.overlay.restore.take() {
             w.focus(&f, cx)
         } else {
             self.focus_editor(w, cx)
@@ -404,13 +417,13 @@ impl Workbench {
         cx.notify()
     }
     pub(super) fn search(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.palette.skip = 0;
+        self.overlay.palette.skip = 0;
         self.search_page(w, cx)
     }
     fn search_page(&mut self, w: &mut Window, cx: &mut Cx) {
-        let query = self.input.read(cx).value().to_string();
+        let query = self.overlay.input.read(cx).value().to_string();
         let tr = self.tr.clone();
-        let (root, files, index, pubn) = if let Some(p) = &self.project {
+        let (root, files, index, pubn) = if let Some(p) = &self.session.project {
             (
                 p.root().to_owned(),
                 Some(p.tree.clone()),
@@ -420,14 +433,17 @@ impl Workbench {
         } else {
             (PathBuf::new(), None, None, None)
         };
-        self.palette.serial += 1;
-        let serial = self.palette.serial;
-        let skip = self.palette.skip;
-        let main = self.palette.main;
-        self.palette.rows.clear();
-        self.palette.selected = 0;
-        self.palette.more = false;
-        self.palette.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.overlay.palette.serial += 1;
+        let serial = self.overlay.palette.serial;
+        let skip = self.overlay.palette.skip;
+        let main = self.overlay.palette.main;
+        self.overlay.palette.rows.clear();
+        self.overlay.palette.selected = 0;
+        self.overlay.palette.more = false;
+        self.overlay
+            .palette
+            .scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
         work(
             w,
             cx,
@@ -546,27 +562,31 @@ impl Workbench {
                 rows
             },
             move |s, mut rows, _, cx| {
-                if s.palette.serial == serial {
-                    s.palette.more = rows.len() > 100;
+                if s.overlay.palette.serial == serial {
+                    s.overlay.palette.more = rows.len() > 100;
                     rows.truncate(100);
-                    s.palette.rows = rows;
+                    s.overlay.palette.rows = rows;
                     cx.notify()
                 }
             },
         )
     }
     fn select_hit(&mut self, i: usize, main: bool, w: &mut Window, cx: &mut Cx) {
-        let Some((_, _, hit)) = self.palette.rows.get(i).cloned() else {
+        let Some((_, _, hit)) = self.overlay.palette.rows.get(i).cloned() else {
             return;
         };
         self.dismiss(w, cx);
         match hit {
-            Hit::File(path) if main || self.palette.main => {
+            Hit::File(path) if main || self.overlay.palette.main => {
                 self.intent(AppIntent::SetMainEntry(path), w, cx)
             }
             Hit::File(path) => self.navigate(path, None, w, cx),
             Hit::Source(path, byte, id)
-                if self.project.as_ref().is_some_and(|p| p.wanted == id) =>
+                if self
+                    .session
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.wanted == id) =>
             {
                 self.navigate(path, Some((byte, self.now())), w, cx)
             }
@@ -576,11 +596,12 @@ impl Workbench {
         }
     }
     pub(super) fn confirm(&mut self, w: &mut Window, cx: &mut Cx) {
-        match self.modal.clone() {
+        match self.overlay.modal.clone() {
             Some(Modal::Settings) => self.confirm_setting(w, cx),
-            Some(Modal::Palette) => self.select_hit(self.palette.selected, false, w, cx),
+            Some(Modal::Palette) => self.select_hit(self.overlay.palette.selected, false, w, cx),
             Some(Modal::Number(k)) => {
                 let n = self
+                    .overlay
                     .input
                     .read(cx)
                     .value()
@@ -612,10 +633,10 @@ impl Workbench {
                     {
                         self.dismiss(w, cx);
                         if let Some(view) = self.editor() {
-                            if self.layout == LayoutPreset::Review {
+                            if self.layout.preset == LayoutPreset::Review {
                                 self.layout(LayoutPreset::Split, w, cx)
                             }
-                            self.temporary = false;
+                            self.layout.temporary = false;
                             self.jump(
                                 view.read(cx).snapshot().line_start_offset(n as usize - 1),
                                 self.now(),
@@ -664,18 +685,10 @@ impl Workbench {
     ) -> Vec<Stateful<Div>> {
         let ui = self.ui();
         range.map(|i| {
-            let (label,hint,hit) = &self.palette.rows[i];
-            let is_typ = !self.palette.main && matches!(hit, Hit::File(path) if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("typ")));
-            row()
-                .id(("result",i))
-                .h(px(32.))
-                .mx(px(ROW_INSET))
-                .rounded(px(ROW_RADIUS))
-                .px_2()
-                .gap_2()
-                .cursor_pointer()
-                .when(i == self.palette.selected, |d| d.bg(rgb(ui.accent_selected)))
-                .hover(move |d| d.bg(rgb(ui.bg_sidebar)))
+            let (label,hint,hit) = &self.overlay.palette.rows[i];
+            let is_typ = !self.overlay.palette.main && matches!(hit, Hit::File(path) if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("typ")));
+            menus::MenuRow::frame(("result",i),self.theme,i == self.overlay.palette.selected)
+                .mx(px(ROW_INSET)).cursor_pointer()
                 .on_click(cx.listener(move |s, _, w, cx| s.select_hit(i,false,w,cx)))
                 .child(div().flex_1().truncate().child(label.clone()))
                 .child(div().max_w(px(220.)).truncate().text_color(rgb(ui.text_muted)).child(hint.clone()))
@@ -684,38 +697,41 @@ impl Workbench {
     }
 
     fn palette_body(&self, w: &Window, cx: &mut Cx) -> Div {
-        let len = self.palette.rows.len();
+        let len = self.overlay.palette.rows.len();
         let max_height = (f32::from(w.viewport_size().height) - 240.).clamp(96., 352.);
         let results = uniform_list("palette-list", len, cx.processor(Self::palette_rows))
-            .track_scroll(&self.palette.scroll)
+            .track_scroll(&self.overlay.palette.scroll)
             .w_full()
             .h(px((len as f32 * 32.).min(max_height)));
         let pagination = row()
-            .when(self.palette.skip > 0, |d| {
+            .when(self.overlay.palette.skip > 0, |d| {
                 d.child(self.action(
                     "previous",
                     self.t(K::PreviousPage),
                     false,
                     cx,
                     |s, w, cx| {
-                        s.palette.skip = s.palette.skip.saturating_sub(100);
+                        s.overlay.palette.skip = s.overlay.palette.skip.saturating_sub(100);
                         s.search_page(w, cx)
                     },
                 ))
             })
-            .when(self.palette.more, |d| {
+            .when(self.overlay.palette.more, |d| {
                 d.child(
                     self.action("more", self.t(K::ShowMore), false, cx, |s, w, cx| {
-                        s.palette.skip += 100;
+                        s.overlay.palette.skip += 100;
                         s.search_page(w, cx)
                     }),
                 )
             });
         col()
             .gap_2()
-            .child(Input::new(&self.input))
+            .child(Input::new(&self.overlay.input))
             .when(
-                self.project.as_ref().is_some_and(|p| p.current().is_none()),
+                self.session
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.current().is_none()),
                 |d| d.child(self.t(K::Indexing)),
             )
             .when(len == 0, |d| d.child(self.t(K::NoResults)))
@@ -726,7 +742,7 @@ impl Workbench {
         let ui = self.ui();
         let (title, body) = match modal {
             Modal::Palette => (
-                if self.palette.main {
+                if self.overlay.palette.main {
                     K::SwitchMainEntry
                 } else {
                     K::CommandSearch
@@ -738,6 +754,7 @@ impl Workbench {
             Modal::Unsaved(id) => {
                 let target = *id;
                 let names = self
+                    .session
                     .tabs
                     .iter()
                     .filter(|t| target.map_or_else(|| t.dirty(cx), |id| id == t.id))
@@ -755,9 +772,9 @@ impl Workbench {
                                 false,
                                 cx,
                                 move |s, w, cx| {
-                                    let remaining = std::mem::take(&mut s.close_queue);
+                                    let remaining = std::mem::take(&mut s.session.close_queue);
                                     s.dismiss(w, cx);
-                                    s.close_queue = remaining;
+                                    s.session.close_queue = remaining;
                                     if let Some(id) = target {
                                         s.close_tab(id, true, w, cx)
                                     } else {
@@ -774,15 +791,10 @@ impl Workbench {
                                 "save",
                                 cx,
                                 move |s, w, cx| {
-                                    let remaining = std::mem::take(&mut s.close_queue);
+                                    let remaining = std::mem::take(&mut s.session.close_queue);
                                     s.dismiss(w, cx);
-                                    s.close_queue = remaining;
-                                    s.close_after_save = target;
-                                    for t in &s.tabs {
-                                        if target.map_or_else(|| t.dirty(cx), |id| id == t.id) {
-                                            t.view.update(cx, |v, cx| v.request_save(w, cx));
-                                        }
-                                    }
+                                    s.session.close_queue = remaining;
+                                    s.save_and_close(target, w, cx);
                                 },
                             )),
                     ),
@@ -793,7 +805,7 @@ impl Workbench {
                     Modal::Create(dir) => (K::CreateMain, div().child(dir.display().to_string())),
                     #[cfg(feature = "desktop")]
                     Modal::Url(url) => (K::OpenExternalLink, div().child(url.clone())),
-                    Modal::Number(k) => (*k, div().child(Input::new(&self.input))),
+                    Modal::Number(k) => (*k, div().child(Input::new(&self.overlay.input))),
                     _ => unreachable!(),
                 };
                 (
@@ -817,7 +829,7 @@ impl Workbench {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(rgba(self.theme.mode().surfaces().modal_scrim_rgba))
             .occlude()
             .child(
                 col()

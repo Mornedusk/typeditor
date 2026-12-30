@@ -12,15 +12,16 @@ use std::{
 };
 use typeditor_core::contracts::OutlineKind;
 use typeditor_theme::contracts::{
-    I18nBundle, TextKey as Key, ThemeProvider, Translator, UiColorTokens,
+    BUTTON_RADIUS, I18nBundle, ISLAND_GAP, ISLAND_RADIUS, ROW_INSET, ROW_RADIUS, TAB_RADIUS,
+    TextKey as Key, ThemeMode, ThemeProvider, Translator, UiColorTokens,
 };
 
-const OUTLINE_FILTERS: [(OutlineKind, Key); 5] = [
-    (OutlineKind::Heading, Key::OutlineHeadings),
-    (OutlineKind::Figure, Key::OutlineFigures),
-    (OutlineKind::Table, Key::OutlineTables),
-    (OutlineKind::Equation, Key::OutlineEquations),
-    (OutlineKind::Label, Key::OutlineLabels),
+const OUTLINE_FILTERS: [(OutlineKind, Key, &str); 5] = [
+    (OutlineKind::Heading, Key::OutlineHeadings, "heading"),
+    (OutlineKind::Figure, Key::OutlineFigures, "figure"),
+    (OutlineKind::Table, Key::OutlineTables, "table"),
+    (OutlineKind::Equation, Key::OutlineEquations, "equation"),
+    (OutlineKind::Label, Key::OutlineLabels, "tag"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,7 +32,12 @@ pub enum SidebarEvent {
     Scope(FileScope),
     Expand(PathBuf),
     Locate,
-    NewItem { directory: PathBuf, folder: bool },
+    FileMenu {
+        position: Point<Pixels>,
+        id: RowId,
+        kind: FileKind,
+        path: PathBuf,
+    },
 }
 
 // Pass each native path as a single argument. Never invoke a shell.
@@ -42,7 +48,10 @@ pub fn reveal(path: &std::path::Path) -> std::io::Result<()> {
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("explorer.exe");
-        cmd.creation_flags(0x08000000).arg("/select,").arg(path);
+        const CREATE_NO_WINDOW: u32 = 1 << 27;
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .arg("/select,")
+            .arg(path);
         cmd
     };
     #[cfg(target_os = "macos")]
@@ -69,13 +78,6 @@ fn labels(tab: SidebarTab) -> (Key, Key) {
     }
 }
 
-// Mirrors SIDEBAR_ISLAND.margin inside the allocation. Standalone panels
-// depend only on theme contracts, without the tokens feature.
-const ISLAND_MARGIN: f32 = 6.;
-const ISLAND_RADIUS: f32 = 10.;
-const ROW_INSET: f32 = 4.;
-const ROW_RADIUS: f32 = 4.;
-const BUTTON_RADIUS: f32 = 4.;
 const SLIDE_DURATION: Duration = Duration::from_millis(140);
 const SLIDE_DISTANCE: f32 = 24.;
 
@@ -142,11 +144,13 @@ pub struct Sidebar {
     ui: UiColorTokens,
     pub(super) scope: FileScope,
     filter: bool,
-    pub(super) lazy: bool,
     locate: Option<PathBuf>,
-    dark: bool,
+    mode: ThemeMode,
+    indicator: typeditor_theme::contracts::Rgb,
+    island_frame: fn(ThemeMode, Div) -> AnyElement,
     i18n: I18nBundle,
     focus: FocusHandle,
+    filter_focus: [FocusHandle; OUTLINE_FILTERS.len()],
     inputs: [Entity<InputState>; 4],
     scroll: [UniformListScrollHandle; 4],
     paths: PackagePaths,
@@ -204,11 +208,13 @@ impl Sidebar {
             ui: *theme.ui(),
             scope: FileScope::default(),
             filter: false,
-            lazy: false,
             locate: None,
-            dark: theme.mode() == typeditor_theme::contracts::ThemeMode::Dark,
+            mode: theme.mode(),
+            indicator: theme.syntax().link,
+            island_frame: |_, content| content.into_any_element(),
             i18n,
             focus: cx.focus_handle(),
+            filter_focus: OUTLINE_FILTERS.map(|_| cx.focus_handle()),
             inputs,
             scroll: std::array::from_fn(|_| UniformListScrollHandle::new()),
             paths: PackagePaths::default(),
@@ -218,6 +224,11 @@ impl Sidebar {
             offline: false,
             _subscriptions: subscriptions,
         }
+    }
+    /// Install the shell's island paint pass without making this crate
+    /// depend on the workbench. Margins and slide offsets remain external.
+    pub fn set_island_frame(&mut self, frame: fn(ThemeMode, Div) -> AnyElement) {
+        self.island_frame = frame;
     }
     pub fn model(&self) -> &SidebarModel {
         &self.model
@@ -230,7 +241,8 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         self.ui = *theme.ui();
-        self.dark = theme.mode() == typeditor_theme::contracts::ThemeMode::Dark;
+        self.mode = theme.mode();
+        self.indicator = theme.syntax().link;
         self.i18n = i18n;
         for (tab, input) in TABS.into_iter().zip(&self.inputs) {
             let placeholder = self.text(labels(tab).1);
@@ -388,6 +400,17 @@ impl Sidebar {
             cx.emit(SidebarEvent::Expand(path.clone()))
         }
     }
+    pub fn file_command(
+        &mut self,
+        id: RowId,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.active == SidebarTab::Files && self.model.active_list().index(id).is_some() {
+            self.perform(Some(id), command, window, cx)
+        }
+    }
     fn perform(
         &mut self,
         id: Option<RowId>,
@@ -436,6 +459,14 @@ impl Sidebar {
         }
     }
     fn shortcut(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .filter_focus
+            .iter()
+            .any(|focus| focus.is_focused(window))
+        {
+            cx.propagate();
+            return;
+        }
         if self.inputs[self.model.active as usize]
             .read(cx)
             .is_composing()
@@ -509,7 +540,7 @@ impl Sidebar {
             div()
                 .id(name)
                 .size(px(20.))
-                .rounded(px(4.))
+                .rounded(px(BUTTON_RADIUS))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -603,53 +634,74 @@ impl Sidebar {
                 ),
             )
     }
-    fn outline_filters(&self, cx: &Context<Self>) -> Div {
-        let ui = self.ui;
-        // Keep whole localized words together. English and long overrides
-        // wrap between chips instead of squeezing the label or the H1 bar.
-        let mut filters = div()
+    fn outline_filters(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let surface = self.mode.surfaces();
+        let indicator = self.indicator;
+        let mut bar = div()
+            .debug_selector(|| "outline-filters".into())
             .flex()
-            .flex_wrap()
-            .w_full()
+            .tab_group()
+            .items_center()
             .flex_shrink_0()
-            .gap(px(4.))
-            .text_size(px(12.))
-            .line_height(px(16.));
-        for (kind, key) in OUTLINE_FILTERS {
-            // Publish chips and rows together after the worker has filtered.
+            .h(px(32.))
+            .gap(px(2.))
+            // The island already contributes ROW_INSET on each side.
+            .mx(px(-ROW_INSET))
+            .px(px(8.));
+        for (index, (kind, key, glyph)) in OUTLINE_FILTERS.into_iter().enumerate() {
             let active = self.model.chapters.applied.contains(kind);
-            let label = self.text(key);
-            filters = filters.child(
-                div()
-                    .id(("outline-filter", kind as usize))
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .aria_toggled(active.into())
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .min_w(px(24.))
-                    .max_w_full()
-                    .h(px(24.))
-                    .px(px(3.))
-                    .rounded(px(ROW_RADIUS))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_color(rgb(ui.text_secondary))
-                    .border_color(rgb(ui.text_muted))
-                    .when(active, |d| {
-                        d.bg(rgb(ui.accent_selected))
-                            .border_color(rgb(ui.accent_brand))
-                            .text_color(rgb(ui.text_primary))
-                    })
-                    .hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
-                    .child(div().truncate().min_w_0().child(label.clone()))
-                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+            let state = if active { Key::Enabled } else { Key::Disabled };
+            let label = format!("{} ({})", self.text(key), self.text(state));
+            let tip = move |text: String| {
+                Tooltip::new(text)
+                    .rounded(px(TAB_RADIUS))
+                    .py(px(6.))
+                    .px(px(10.))
+            };
+            let focus = &self.filter_focus[index];
+            let mut button = div()
+                .id(("outline-filter", index))
+                .debug_selector(move || format!("outline-filter-{glyph}"))
+                .track_focus(focus)
+                .tab_index(index as isize)
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .aria_toggled(active.into())
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded(px(TAB_RADIUS))
+                .cursor_pointer()
+                .border_2()
+                .border_color(transparent_black())
+                .focus_visible(move |d| d.border_color(rgb(indicator)))
+                .text_color(rgb(self.ui.text_secondary))
+                .when(active, |d| {
+                    d.bg(rgb(surface.selection_bg)).text_color(rgb(indicator))
+                })
+                .when(!active, |d| {
+                    d.hover(move |d| d.bg(rgba(surface.toolbar_hover_rgba)))
+                })
+                .child(rows::icon(glyph));
+            if focus.is_focused(window) && window.last_input_was_keyboard() {
+                let view = tip(label.clone()).build(window, cx);
+                button = button.child(deferred(
+                    anchored()
+                        .offset(point(px(0.), px(24.)))
+                        .snap_to_window()
+                        .child(view),
+                ));
+            }
+            bar = bar.child(
+                button
+                    .tooltip(move |w, cx| tip(label.clone()).build(w, cx))
+                    .tooltip_show_delay(Duration::from_millis(400))
                     .on_click(cx.listener(move |s, _, _, cx| s.toggle_outline_kind(kind, cx))),
             );
         }
-        filters
+        bar
     }
 
     fn controls(&self, cx: &Context<Self>) -> Div {
@@ -738,9 +790,14 @@ impl Sidebar {
         if range.end >= self.model.len() {
             self.continue_search(window, cx);
         }
+        let page_width = if self.model.active == SidebarTab::Outline {
+            rows::page_width(window, self.model.chapters.total_pages)
+        } else {
+            px(0.)
+        };
         self.model
             .rows(range)
-            .map(|row| self.render_row(row, window, cx))
+            .map(|row| self.render_row(row, window, page_width, cx))
             .collect()
     }
     fn continue_search(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -764,12 +821,8 @@ impl Sidebar {
     }
 }
 
-impl Render for Sidebar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let placement = self.model.placement();
-        if !placement.visible {
-            return div().size_0().into_any_element();
-        }
+impl Sidebar {
+    fn search_input(&self, window: &mut Window, cx: &mut Context<Self>) -> Input {
         let ui = self.ui;
         let tab = self.model.active;
         let input = &self.inputs[tab as usize];
@@ -816,16 +869,18 @@ impl Render for Sidebar {
                     })),
             );
         }
-        let mut content = div()
-            .id("sidebar-island")
-            .debug_selector(|| "sidebar-island".into())
-            .occlude()
+        search
+    }
+
+    fn panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui;
+        let tab = self.model.active;
+        let content = div()
             .flex()
             .flex_col()
             .size_full()
             .rounded(px(ISLAND_RADIUS))
             .bg(rgb(ui.bg_sidebar))
-            .when(!placement.pinned, |d| d.shadow_md())
             .text_color(rgb(ui.text_primary))
             .text_size(px(13.))
             .line_height(px(20.))
@@ -847,17 +902,24 @@ impl Render for Sidebar {
                 cx.listener(|s, _: &input::Escape, w, cx| s.shortcut(Command::Escape, w, cx)),
             )
             .child(self.header(cx))
-            .when(tab != SidebarTab::Files || self.filter, |d| d.child(search))
-            .child(if tab == SidebarTab::Outline {
-                self.outline_filters(cx).child(self.controls(cx).h(px(28.)))
-            } else {
+            .when(tab != SidebarTab::Files || self.filter, |d| {
+                d.child(self.search_input(window, cx))
+            })
+            .when(tab == SidebarTab::Outline, |d| {
+                d.child(self.outline_filters(window, cx))
+            })
+            .child(
                 self.controls(cx)
-            });
+                    .when(tab == SidebarTab::Outline, |d| d.h(px(28.))),
+            );
+        self.append_rows(content, window, cx)
+    }
+
+    fn append_rows(&self, mut content: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let ui = self.ui;
+        let tab = self.model.active;
         let indexing = self.model.indexing(tab);
         let status = match tab {
-            SidebarTab::Files if !indexing && !self.lazy && self.model.missing_main() => {
-                Some(Key::ReselectEntry)
-            }
             SidebarTab::Outline
                 if self.model.chapters.stale && !self.model.chapters.by_page.is_empty() =>
             {
@@ -876,35 +938,51 @@ impl Render for Sidebar {
                     .child(self.text(key)),
             );
         }
-        if self.model.is_empty() && (self.model.has_more() || indexing) {
-            self.continue_search(window, cx);
-            content = content.child(
+        if self.model.is_empty() {
+            let message = if self.model.has_more() || indexing {
+                self.continue_search(window, cx);
+                Key::Indexing
+            } else {
+                Key::NoResults
+            };
+            return content.child(
                 div()
                     .m(px(8.))
                     .text_color(rgb(ui.text_muted))
-                    .child(self.text(Key::Indexing)),
-            );
-        } else if self.model.is_empty() {
-            content = content.child(
-                div()
-                    .m(px(8.))
-                    .text_color(rgb(ui.text_muted))
-                    .child(self.text(Key::NoResults)),
-            );
-        } else {
-            content = content.child(
-                uniform_list(
-                    ("sidebar-list", tab as usize),
-                    self.model.len(),
-                    cx.processor(Self::visible_rows),
-                )
-                .track_scroll(&self.scroll[tab as usize])
-                .debug_selector(|| "sidebar-list".into())
-                .flex_1()
-                .min_h_0()
-                .size_full(),
+                    .child(self.text(message)),
             );
         }
+        content.child(
+            uniform_list(
+                ("sidebar-list", tab as usize),
+                self.model.len(),
+                cx.processor(Self::visible_rows),
+            )
+            .track_scroll(&self.scroll[tab as usize])
+            .debug_selector(|| "sidebar-list".into())
+            .flex_1()
+            .min_h_0()
+            .size_full(),
+        )
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let placement = self.model.placement();
+        if !placement.visible {
+            return div().size_0().into_any_element();
+        }
+        let content = self.panel(window, cx);
+        let mut content = div()
+            .id("sidebar-island")
+            .debug_selector(|| "sidebar-island".into())
+            .size_full()
+            .occlude()
+            .when(!placement.pinned, |d| {
+                d.rounded(px(ISLAND_RADIUS)).shadow_md()
+            })
+            .child((self.island_frame)(self.mode, content));
         let mut slot = div()
             .relative()
             .flex_shrink_0()
@@ -912,7 +990,7 @@ impl Render for Sidebar {
             .h_full()
             .w(px(placement.width))
             .py(px(3.))
-            .pr(px(ISLAND_MARGIN));
+            .pr(px(ISLAND_GAP));
         if !placement.pinned {
             // Clip the leading edge to the work area so the rail stays clickable.
             slot = slot.absolute().top_0().left_0().overflow_hidden();
@@ -928,8 +1006,8 @@ impl Render for Sidebar {
                     .id("sidebar-width")
                     .absolute()
                     .right_0()
-                    .top(px(ISLAND_MARGIN))
-                    .bottom(px(ISLAND_MARGIN))
+                    .top(px(ISLAND_GAP))
+                    .bottom(px(ISLAND_GAP))
                     .w(px(8.))
                     .rounded(px(ROW_RADIUS))
                     .cursor_col_resize()
@@ -957,11 +1035,28 @@ impl Render for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::{
-        ISLAND_MARGIN, ISLAND_RADIUS, OverlaySlide, ROW_RADIUS, Resize, SLIDE_DISTANCE,
+        ISLAND_GAP, ISLAND_RADIUS, OverlaySlide, ROW_RADIUS, Resize, SLIDE_DISTANCE,
         SLIDE_DURATION, Sidebar, SidebarModel, SidebarTab, inset_padding,
     };
     use gpui::px;
     use std::time::Instant;
+
+    #[test]
+    fn outline_filter_order_matches_the_icon_and_toggle_contract() {
+        let mut m = SidebarModel::default();
+        let filters = super::OUTLINE_FILTERS;
+        assert_eq!(
+            filters.map(|(_, _, icon)| icon),
+            ["heading", "figure", "table", "equation", "tag"]
+        );
+        for (i, (kind, _, _)) in filters.into_iter().enumerate() {
+            assert_eq!(m.categories.contains(kind), i == 0);
+            m.toggle_outline_kind(kind);
+        }
+        for (i, (kind, _, _)) in filters.into_iter().enumerate() {
+            assert_eq!(m.categories.contains(kind), i != 0);
+        }
+    }
 
     #[test]
     fn tree_scroll_round_trips_and_insets_count_the_snapped_border() {
@@ -979,8 +1074,8 @@ mod tests {
         }
         for (scale, stroke) in [(1., 1.), (1.25, 1.), (1.5, 1.), (1.75, 2.), (2., 2.)] {
             let inset = inset_padding(scale) + stroke / scale;
-            assert_eq!(ROW_RADIUS + ISLAND_MARGIN, ISLAND_RADIUS);
-            assert_eq!(240. - 2. * (ISLAND_MARGIN + inset), 220.);
+            assert_eq!(ROW_RADIUS + ISLAND_GAP, ISLAND_RADIUS);
+            assert_eq!(240. - 2. * (ISLAND_GAP + inset), 220.);
         }
     }
 
@@ -1042,7 +1137,7 @@ mod tests {
     fn dragging_anywhere_in_the_margin_preserves_the_grab_point() {
         let mut model = SidebarModel::default();
         let width = model.placement().occupied_width();
-        for inset in [0., ISLAND_MARGIN / 2., ISLAND_MARGIN] {
+        for inset in [0., ISLAND_GAP / 2., ISLAND_GAP] {
             let x = px(width - inset);
             let drag = Resize {
                 width,

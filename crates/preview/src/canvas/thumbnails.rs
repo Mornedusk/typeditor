@@ -110,13 +110,14 @@ impl PreviewCanvas {
                 })
                 .into();
                 let bg = if self.paper == PaperColorMode::DarkPaper {
-                    0x1f1f1f
+                    self.surfaces.dark_paper_bg
                 } else {
                     self.ui.bg_paper
                 };
                 window.paint_quad(fill(rect, rgb(bg)));
                 if let Some(hit) = self.engine.lookup(i + 1, bucket, true) {
-                    self.images.paint(hit.key, rect, &mut self.engine, window);
+                    self.images
+                        .paint(hit.key, rect, None, &mut self.engine, window);
                 }
                 if active {
                     window.paint_quad(quad(

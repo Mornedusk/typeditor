@@ -5,7 +5,7 @@
 //!
 //! Subscribe to [CanvasEvent]. Forward the source intent and pulse together,
 //! suppress the corresponding selection echo, confirm external URLs, and open
-//! the export dialog with the supplied defaults. The clock origin is shared
+//! the shell-owned export dialog on request. The clock origin is shared
 //! with editor pulses. Call [PreviewCanvas::expect_build] at edit time and
 //! [PreviewCanvas::publish_build] on compiler wakes. Call `cx.notify()` after
 //! controller or settings mutations inside entity updates. Pass Review as
@@ -47,21 +47,15 @@ use std::{sync::Arc, time::Instant};
 use toolbar::Toolbar;
 use typeditor_core::contracts::{
     AppIntent, BeaconTarget, BuildId, BuildPublication, ClickQuery, CompileOutcome,
-    EditorPulseTarget, IdeService, JumpTarget, PagePosition, PageRangeSpec, PreviewSnapshot,
-    Severity, SourceLocation, SyncLockState, ViewEpoch,
+    EditorPulseTarget, IdeService, JumpTarget, PagePosition, PreviewSnapshot, Severity,
+    SourceLocation, SyncLockState, ViewEpoch,
 };
 use typeditor_theme::{
     contracts::{I18nBundle, TextKey, ThemeProvider, Translator, UiColorTokens},
     tokens::Theme,
 };
 
-/// The app maps this preset to its export crate at confirmation time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExportPreset {
-    Pdf,
-    Png,
-    Svg,
-}
+pub use crate::layout::PreviewAdmissionPolicy;
 
 /// User actions only. Programmatic scrolling never generates a reverse jump.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,17 +64,15 @@ pub enum CanvasEvent {
         intent: AppIntent,
         pulse: EditorPulseTarget,
         build_id: BuildId,
+        sequence: u64,
     },
     Url(String),
     Problems,
     /// Explicit user request. The host owns admission and the build lease.
     RetryCompile,
-    Export {
-        intent: AppIntent,
-        format: ExportPreset,
-        range: PageRangeSpec,
-    },
-    Sync(SyncLockState),
+    ExportRequested,
+    /// True follows the cursor. False keeps only explicit clicks.
+    SyncChanged(bool),
     Paper(PaperColorMode),
 }
 
@@ -111,6 +103,7 @@ impl CompilePolicy {
 struct Publications {
     wanted: Option<BuildId>,
     sequence: Option<u64>,
+    success_sequence: Option<u64>,
     success: Option<BuildId>,
     failure: Option<Failure>,
     pending_since: Option<u64>,
@@ -130,6 +123,7 @@ impl Publications {
         displayed: Option<BuildId>,
     ) -> bool {
         self.current(query.build_id)
+            && self.success_sequence == Some(query.sequence)
             && latest == query.query_id
             && epoch == query.view_epoch
             && displayed == Some(query.build_id)
@@ -149,11 +143,15 @@ impl Publications {
             }
         }
         match next.outcome {
-            CompileOutcome::Success => next.last_success.as_ref().is_some_and(|s| s.id == next.id),
-            CompileOutcome::Failure => next
+            CompileOutcome::Success => next
                 .last_success
                 .as_ref()
-                .is_none_or(|s| s.id.project_epoch == next.id.project_epoch && s.id < next.id),
+                .is_some_and(|s| s.id == next.id && s.sequence == next.sequence),
+            CompileOutcome::Failure => next.last_success.as_ref().is_none_or(|s| {
+                s.id.project_epoch == next.id.project_epoch
+                    && s.id <= next.id
+                    && s.sequence < next.sequence
+            }),
         }
     }
 
@@ -186,7 +184,7 @@ pub struct PreviewCanvas {
     ide: Arc<dyn IdeService>,
     start: Instant,
     ui: UiColorTokens,
-    dark: bool,
+    surfaces: typeditor_theme::contracts::SurfaceTokens,
     tr: Arc<dyn Translator>,
     nav: Navigation,
     images: Images,
@@ -202,7 +200,6 @@ pub struct PreviewCanvas {
     prepared: Option<Book>,
     prepare_id: u64,
     restore: Option<(ViewEpoch, crate::layout::Anchor, [u8; 32])>,
-    source_anchor: Option<(BuildId, PagePosition)>,
     last_demand: Option<ViewEpoch>,
     query_id: u64,
     notice: Option<(TextKey, u64)>,
@@ -237,7 +234,7 @@ impl PreviewCanvas {
             ide,
             start: session_start,
             ui: *Theme::default().ui(),
-            dark: true,
+            surfaces: Theme::default().mode().surfaces(),
             tr: Arc::new(I18nBundle::default()),
             nav: Navigation::default(),
             images: Images::default(),
@@ -253,7 +250,6 @@ impl PreviewCanvas {
             prepared: None,
             prepare_id: 0,
             restore: None,
-            source_anchor: None,
             last_demand: None,
             query_id: 0,
             notice: None,
@@ -269,7 +265,7 @@ impl PreviewCanvas {
         reduce_motion: bool,
     ) {
         self.ui = *theme.ui();
-        self.dark = theme.mode() == typeditor_theme::contracts::ThemeMode::Dark;
+        self.surfaces = theme.mode().surfaces();
         self.captions = toolbar::Captions::default();
         self.tr = tr;
         self.nav.reduced = reduce_motion;
@@ -295,6 +291,10 @@ impl PreviewCanvas {
     pub fn displayed_build(&self) -> Option<BuildId> {
         self.book.as_ref().map(|b| b.snapshot.id)
     }
+    fn active_build(&self) -> Option<BuildId> {
+        let book = self.book.as_ref()?;
+        (self.builds.success_sequence == Some(book.snapshot.sequence)).then_some(book.snapshot.id)
+    }
     pub fn stats(&self) -> RenderStats {
         self.engine.stats()
     }
@@ -315,9 +315,10 @@ impl PreviewCanvas {
         RenderEngine::worker_count_range()
     }
 
-    /// Suspend prefetch and thumbnail work on a host memory warning.
-    pub fn set_pressure(&mut self, pressure: bool) {
-        self.engine.set_pressure(pressure);
+    pub fn set_admission_policy(&mut self, policy: PreviewAdmissionPolicy, cx: &mut Context<Self>) {
+        if self.engine.set_admission_policy(policy) {
+            cx.notify();
+        }
     }
 
     /// A compile pause does not revoke the last book or suspend interaction.
@@ -383,19 +384,13 @@ impl PreviewCanvas {
         true
     }
 
-    /// A source anchor resolved by the shell against the incoming build has
-    /// priority over digest and physical-page restoration.
-    pub fn set_reflow_anchor(&mut self, id: BuildId, position: PagePosition) {
-        self.source_anchor = Some((id, position));
-    }
-
     /// Apply an already settled, revalidated cursor target immediately.
     /// Only layout preparation or an unmeasured viewport can defer the move.
     /// Pass None to revoke an automatic follow without cancelling a deliberate
     /// jump. The shell owns cancellation of any outstanding IDE query.
     pub fn follow(&mut self, id: BuildId, target: Option<BeaconTarget>) {
         self.nav
-            .follow(id, target, &self.builds, self.displayed_build(), self.now());
+            .follow(id, target, &self.builds, self.active_build(), self.now());
     }
 
     /// Cancel the project without scheduling draws on a disappearing window.
@@ -414,14 +409,6 @@ impl PreviewCanvas {
         }
     }
 
-    /// Invoke on device reset or when moving this entity to another window.
-    pub fn invalidate_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.engine.retire_all();
-        self.images.clear_frame();
-        self.retire_between_frames(window, cx);
-        self.nav.invalidate();
-    }
-
     fn switch_epoch(&mut self, id: BuildId) {
         if self
             .builds
@@ -433,10 +420,19 @@ impl PreviewCanvas {
     }
 
     fn queue(&mut self, snapshot: Arc<PreviewSnapshot>) {
-        if self.builds.success.is_some_and(|old| old >= snapshot.id) {
+        if self.builds.success.is_some_and(|old| {
+            old > snapshot.id
+                || old == snapshot.id
+                    && self
+                        .builds
+                        .success_sequence
+                        .is_some_and(|seq| snapshot.sequence <= seq)
+        }) {
             return;
         }
         self.builds.success = Some(snapshot.id);
+        self.builds.success_sequence = Some(snapshot.sequence);
+        self.query_id = self.query_id.wrapping_add(1);
         self.prepare_id = self.prepare_id.wrapping_add(1);
         self.queued = Some(snapshot);
         self.prepared = None;
@@ -468,16 +464,8 @@ impl PreviewCanvas {
         if let Some(book) = self.prepared.take() {
             let anchor = self.nav.center_anchor();
             let digest = anchor.and_then(|a| self.engine.digest(a.page_1based));
-            let source = self
-                .source_anchor
-                .take()
-                .filter(|(id, _)| *id == book.snapshot.id)
-                .map(|(_, p)| p);
-            self.nav.replace(book.layout.clone(), source, None);
-            self.restore = anchor
-                .zip(digest)
-                .filter(|_| source.is_none())
-                .map(|(a, d)| (self.nav.epoch, a, d));
+            self.nav.replace(book.layout.clone(), None, None);
+            self.restore = anchor.zip(digest).map(|(a, d)| (self.nav.epoch, a, d));
             self.engine.publish(Some(book.snapshot.clone()));
             self.images.stale = !self.images.shown.is_empty();
             if let Some(old) = self.book.replace(book) {
@@ -490,7 +478,7 @@ impl PreviewCanvas {
 
     fn apply_pending(&mut self) {
         self.nav
-            .apply_pending(&self.builds, self.displayed_build(), self.now());
+            .apply_pending(&self.builds, self.active_build(), self.now());
     }
 
     fn finish_reflow(&mut self) {
@@ -514,18 +502,25 @@ impl PreviewCanvas {
     }
 
     fn click(&mut self, position: PagePosition, cx: &mut Context<Self>) {
-        let Some(build_id) = self.displayed_build() else {
+        let Some(snapshot) = self.book.as_ref().map(|book| &book.snapshot) else {
             return;
         };
+        let (build_id, sequence) = (snapshot.id, snapshot.sequence);
         self.nav.focus = Some(position.page_1based);
         self.query_id = self.query_id.wrapping_add(1);
         self.nav.cancel_follow();
-        if !self.builds.current(build_id) || !self.images.matches(position.page_1based, build_id) {
+        if self.builds.success_sequence != Some(sequence)
+            || !self.builds.current(build_id)
+            || !self
+                .images
+                .matches(position.page_1based, build_id, self.builds.success_sequence)
+        {
             self.waiting();
             return;
         }
         let query = ClickQuery {
             build_id,
+            sequence,
             query_id: self.query_id,
             view_epoch: self.nav.epoch,
             position,
@@ -539,7 +534,7 @@ impl PreviewCanvas {
                     &query,
                     this.query_id,
                     this.nav.epoch,
-                    this.displayed_build(),
+                    this.active_build(),
                 ) {
                     return;
                 }
@@ -559,6 +554,7 @@ impl PreviewCanvas {
                         {
                             cx.emit(CanvasEvent::Source {
                                 build_id,
+                                sequence,
                                 pulse: EditorPulseTarget {
                                     file_path: path.clone(),
                                     line_0based: line,
@@ -612,10 +608,18 @@ impl PreviewController for PreviewCanvas {
 
     fn publish(&mut self, snapshot: Option<Arc<PreviewSnapshot>>) {
         if let Some(snapshot) = snapshot {
-            if self.builds.wanted.is_some_and(|id| snapshot.id < id) {
+            if self.builds.wanted.is_some_and(|id| {
+                snapshot.id < id
+                    || id.project_epoch == snapshot.id.project_epoch
+                        && self
+                            .builds
+                            .sequence
+                            .is_some_and(|seq| snapshot.sequence <= seq)
+            }) {
                 return;
             }
             self.switch_epoch(snapshot.id);
+            self.builds.sequence = Some(snapshot.sequence);
             self.builds.wanted = Some(snapshot.id);
             self.builds.failure = None;
             self.builds.pending_since = None;
@@ -637,7 +641,6 @@ impl PreviewController for PreviewCanvas {
         self.prepared = None;
         self.queued = None;
         self.restore = None;
-        self.source_anchor = None;
         self.nav.cancel_navigation();
         self.notice = None;
         self.wake = None;
@@ -673,19 +676,19 @@ impl PreviewController for PreviewCanvas {
                     whole_page: cmd == PreviewCommand::FitPage,
                 },
                 &self.builds,
-                self.displayed_build(),
+                self.active_build(),
                 now,
             ),
             PreviewCommand::Jump(pos) => self.nav.request(
                 Destination::Jump(pos),
                 &self.builds,
-                self.displayed_build(),
+                self.active_build(),
                 now,
             ),
             PreviewCommand::Beacon(mark) => self.nav.request(
                 Destination::Beacon(mark),
                 &self.builds,
-                self.displayed_build(),
+                self.active_build(),
                 now,
             ),
         }

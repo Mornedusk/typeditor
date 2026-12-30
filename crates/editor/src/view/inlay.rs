@@ -32,9 +32,6 @@ impl EditorView {
             cx.notify();
         }
     }
-    pub fn inlay_hints_config(&self) -> InlayHintsConfig {
-        self.hint_config
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

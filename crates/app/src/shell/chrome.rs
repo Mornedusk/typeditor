@@ -1,6 +1,6 @@
 use super::*;
 use typeditor_sidebar::panels::Placement;
-use typeditor_theme::tokens::WORKSPACE_GAP;
+use typeditor_theme::tokens::ISLAND_GAP;
 
 use resize::{Axis, ResizableEdge};
 
@@ -143,10 +143,15 @@ impl Workbench {
         let theme = self.theme;
         let label = label.into();
         let button = self.action_frame(id, label.clone(), true, cx, callback);
-        icon_caption(button, glyph, label, 0xffffff)
-            .text_color(rgb(0xffffff))
-            .bg(rgb(theme.primary_button_bg(false)))
-            .hover(move |d| d.bg(rgb(theme.primary_button_bg(true))))
+        icon_caption(
+            button,
+            glyph,
+            label,
+            theme.mode().surfaces().primary_button_fg,
+        )
+        .text_color(rgb(theme.mode().surfaces().primary_button_fg))
+        .bg(rgb(theme.primary_button_bg(false)))
+        .hover(move |d| d.bg(rgb(theme.primary_button_bg(true))))
     }
     pub(super) fn button(
         &self,
@@ -227,7 +232,7 @@ impl Workbench {
     }
     fn rail(&self, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let model = self.sidebar.read(cx).model();
+        let model = self.session.sidebar.read(cx).model();
         let active = model.placement().visible.then_some(model.active());
         let mut rail = col()
             .debug_selector(|| "activity-rail".into())
@@ -258,7 +263,7 @@ impl Workbench {
             rail = rail.child(
                 self.action(("tool", key as usize), "", selected, cx, move |s, w, cx| {
                     if let Some(tab) = tab {
-                        let visible = s.sidebar.update(cx, |v, cx| {
+                        let visible = s.session.sidebar.update(cx, |v, cx| {
                             v.update_model(cx, |m| m.rail(tab));
                             let visible = v.model().placement().visible;
                             if visible {
@@ -274,8 +279,8 @@ impl Workbench {
                     }
                 })
                 .aria_label(self.t(key))
-                .size(px(30.))
-                .rounded(px(6.))
+                .size(px(typeditor_theme::tokens::RAIL_BUTTON_SIZE))
+                .rounded(px(TAB_RADIUS))
                 .px_0()
                 .relative()
                 .child(icon(
@@ -296,6 +301,7 @@ impl Workbench {
         let ui = self.ui();
         #[cfg(feature = "desktop")]
         let thumbs = self
+            .session
             .canvas
             .as_ref()
             .is_some_and(|v| v.read(cx).thumbnails());
@@ -303,60 +309,58 @@ impl Workbench {
         let thumbs = false;
         let mut rail = col()
             .debug_selector(|| "right-rail".into())
-            .w(px(40.))
+            .w(px(METRICS.activity_rail_width))
             .flex_shrink_0()
             .h_full()
             .px(px(5.))
             .py(px(6.))
             .gap(px(10.));
-        for (i, (key, glyph, on)) in [
-            (K::TogglePreview, "preview", self.preview_shown()),
-            (K::Thumbnails, "thumbnails", thumbs),
-            (K::HarnessAdd, "assistant", self.assistant_open),
+        use title::MenuCommand::{Assistant, Run};
+        for (command, glyph, on) in [
+            (Run(K::Thumbnails), "thumbnails", thumbs),
+            (Assistant, "assistant", self.assistant.open),
             (
-                K::DrawerProblems,
+                Run(K::DrawerProblems),
                 "problems",
-                self.drawer.open && self.drawer.tab == K::DrawerProblems,
+                self.session.drawer.open && self.session.drawer.tab == K::DrawerProblems,
             ),
             (
-                K::DrawerBuildLog,
+                Run(K::DrawerBuildLog),
                 "build-log",
-                self.drawer.open && self.drawer.tab == K::DrawerBuildLog,
+                self.session.drawer.open && self.session.drawer.tab == K::DrawerBuildLog,
             ),
-            (
-                K::DrawerTiming,
-                "timing",
-                self.drawer.open && self.drawer.tab == K::DrawerTiming,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if i == 3 {
+        ] {
+            if command == Run(K::DrawerProblems) {
                 rail = rail.child(spacer())
             }
-            let hint = if i == 2 {
-                self.settings.label(settings::Label::Assistant)
-            } else {
-                self.t(key)
+            let hint = match command {
+                Assistant => self.settings.label(settings::Label::Assistant),
+                Run(k) => self.t(k),
             };
             rail = rail.child(
-                self.action(("right-tool", i), "", on, cx, move |s, w, cx| match i {
-                    1 => {
-                        s.show_preview(w, cx);
-                        #[cfg(feature = "desktop")]
-                        if let Some(view) = &s.canvas {
-                            view.update(cx, |v, cx| {
-                                v.set_thumbnails(!thumbs);
-                                cx.notify()
-                            })
+                self.action(
+                    SharedString::from(format!("right-tool-{glyph}")),
+                    "",
+                    on,
+                    cx,
+                    move |s, w, cx| match command {
+                        Run(K::Thumbnails) => {
+                            s.show_preview(w, cx);
+                            #[cfg(feature = "desktop")]
+                            if let Some(view) = &s.session.canvas {
+                                view.update(cx, |v, cx| {
+                                    v.set_thumbnails(!thumbs);
+                                    cx.notify()
+                                })
+                            }
                         }
-                    }
-                    2 => s.menu_command(&title::MenuCommand::Assistant, w, cx),
-                    _ => s.command(if i >= 3 && on { K::CloseDrawer } else { key }, w, cx),
-                })
-                .size(px(30.))
-                .rounded(px(6.))
+                        Assistant => s.menu_command(&Assistant, w, cx),
+                        Run(key) => s.command(if on { K::CloseDrawer } else { key }, w, cx),
+                    },
+                )
+                .debug_selector(move || format!("right-tool-{glyph}"))
+                .size(px(typeditor_theme::tokens::RAIL_BUTTON_SIZE))
+                .rounded(px(TAB_RADIUS))
                 .px_0()
                 .aria_label(hint.clone())
                 .child(icon(
@@ -370,65 +374,68 @@ impl Workbench {
         rail
     }
     fn source(&self, cx: &mut Cx) -> Div {
+        col()
+            .size_full()
+            .child(surface::island(self.theme, self.source_content(cx)))
+    }
+    fn breadcrumb(&self, p: &Project, tab: &Tab, cx: &mut Cx) -> Div {
+        let path = tab.path.strip_prefix(p.root()).unwrap_or(&tab.path);
+        let separator = || icon("chevron-right", 12., self.ui().text_muted).flex_shrink_0();
+        let mut trail = row()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(icon("folder", 12., self.theme.icon_fg()).flex_shrink_0())
+            .child(div().min_w_0().truncate().child(name(p.root())));
+        for part in breadcrumb_segments(&path.to_string_lossy()) {
+            trail = trail
+                .child(separator())
+                .child(div().min_w_0().truncate().child(part.to_owned()));
+        }
+        if let Ok(index) = p.compiler.search_index(p.wanted)
+            && let Some(h) =
+                index.heading_at_source(tab.id, tab.view.read(cx).selection().head_utf8)
+        {
+            trail = trail
+                .child(separator())
+                .child(div().truncate().child(h.title.clone()));
+        }
+        row()
+            .h(px(METRICS.breadcrumb_height))
+            .px_3()
+            .flex_shrink_0()
+            .text_size(px(12.))
+            .text_color(rgb(self.ui().text_muted))
+            .child(trail)
+            .when(project::is_typ(path) && path != p.main(), |row| {
+                let entry = tab.path.clone();
+                row.child(
+                    self.action(
+                        "pin-active-entry",
+                        self.t(K::SetMainEntry),
+                        false,
+                        cx,
+                        move |s, w, cx| s.intent(AppIntent::SetMainEntry(entry.clone()), w, cx),
+                    )
+                    .h(px(21.))
+                    .flex_shrink_0()
+                    .text_color(rgb(self.ui().text_secondary)),
+                )
+            })
+    }
+    fn source_content(&self, cx: &mut Cx) -> Div {
         let mut panel = col()
             .size_full()
             .overflow_hidden()
-            .rounded(px(POPOVER_RADIUS))
             .bg(rgb(self.ui().bg_editor));
-        if self.layout != LayoutPreset::Write || self.active_media().is_some() {
+        if self.layout.preset != LayoutPreset::Write || self.active_media().is_some() {
             panel = panel.child(self.tabs(cx));
             if let Some(media) = self.active_media() {
                 return panel.child(self.media_body(media, cx));
             }
-            if let (Some(p), Some(tab)) = (&self.project, self.active()) {
-                let path = tab.path.strip_prefix(p.root()).unwrap_or(&tab.path);
-                let separator = || icon("chevron-right", 12., self.ui().text_muted).flex_shrink_0();
-                let mut trail = row()
-                    .gap_1()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(icon("folder", 12., self.theme.icon_fg()).flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(name(p.root())));
-                for part in breadcrumb_segments(&path.to_string_lossy()) {
-                    trail = trail
-                        .child(separator())
-                        .child(div().min_w_0().truncate().child(part.to_owned()));
-                }
-                if let Ok(index) = p.compiler.search_index(p.wanted)
-                    && let Some(h) =
-                        index.heading_at_source(tab.id, tab.view.read(cx).selection().head_utf8)
-                {
-                    trail = trail
-                        .child(separator())
-                        .child(div().truncate().child(h.title.clone()));
-                }
-                panel = panel.child(
-                    row()
-                        .h(px(METRICS.breadcrumb_height))
-                        .px_3()
-                        .flex_shrink_0()
-                        .text_size(px(12.))
-                        .text_color(rgb(self.ui().text_muted))
-                        .child(trail)
-                        .when(project::is_typ(path) && path != p.main(), |row| {
-                            let entry = tab.path.clone();
-                            row.child(
-                                self.action(
-                                    "pin-active-entry",
-                                    self.t(K::SetMainEntry),
-                                    false,
-                                    cx,
-                                    move |s, w, cx| {
-                                        s.intent(AppIntent::SetMainEntry(entry.clone()), w, cx)
-                                    },
-                                )
-                                .h(px(21.))
-                                .flex_shrink_0()
-                                .text_color(rgb(self.ui().text_secondary)),
-                            )
-                        }),
-                )
+            if let (Some(p), Some(tab)) = (&self.session.project, self.active()) {
+                panel = panel.child(self.breadcrumb(p, tab, cx));
             }
         }
         if self.active().is_some_and(|t| t.conflict) {
@@ -439,7 +446,7 @@ impl Workbench {
                     .child(self.t(K::FileChanged))
                     .child(
                         self.action("reload", self.t(K::ReloadDisk), false, cx, |s, w, cx| {
-                            if let Some(TabId::Text(id)) = s.active {
+                            if let Some(TabId::Text(id)) = s.session.active {
                                 s.show(Modal::Unsaved(Some(id)), w, cx)
                             }
                         }),
@@ -475,15 +482,20 @@ impl Workbench {
         panel
     }
     fn preview_pane(&self) -> Div {
+        col()
+            .flex_1()
+            .size_full()
+            .child(surface::island(self.theme, self.preview_content()))
+    }
+    fn preview_content(&self) -> Div {
         let pane = col()
             .debug_selector(|| "preview-pane".into())
             .flex_1()
             .size_full()
             .overflow_hidden()
-            .rounded(px(POPOVER_RADIUS))
             .bg(rgb(self.ui().bg_canvas));
         #[cfg(feature = "desktop")]
-        if let Some(view) = &self.canvas {
+        if let Some(view) = &self.session.canvas {
             return pane.child(view.clone());
         }
         pane.items_center()
@@ -491,88 +503,28 @@ impl Workbench {
             .child(self.t(K::PreviewUnavailable))
     }
     fn panes(&self, width: f32, layout: &WorkspaceLayout, cx: &mut Cx) -> Div {
-        let gap = WORKSPACE_GAP;
+        let gap = ISLAND_GAP;
         let inset = if layout.dock > 0. { 0. } else { gap };
-        let mut panes = hbox()
+        let panes = hbox()
             .debug_selector(|| "workspace-panes".into())
             .relative()
             .flex_1()
             .size_full()
             .py(px(typeditor_theme::tokens::FRAME_INSET_Y))
             .overflow_hidden();
-        if self.layout == LayoutPreset::Review {
+        if self.layout.preset == LayoutPreset::Review {
             return panes.px(px(gap)).child(self.preview_pane());
         }
-        if self.layout == LayoutPreset::Write {
-            panes = panes.px(px(gap)).gap(px(gap)).justify_center().pt(px(48.));
-            if !self.temporary || width >= METRICS.single_pane_below {
-                panes = panes.child(
-                    col()
-                        .h_full()
-                        .w(px((self
-                            .settings
-                            .editor_theme()
-                            .metrics()
-                            .editor_font_size
-                            * 48.
-                            + 110.)
-                            .min(if self.temporary { width * 0.55 } else { width })))
-                        .child(self.source(cx)),
-                )
-            }
-            if self.temporary {
-                panes = panes.child(self.preview_pane())
-            }
-            return panes.child(
-                self.button(
-                    K::TogglePreview,
-                    self.t(K::TogglePreview),
-                    self.temporary,
-                    cx,
-                )
-                .absolute()
-                .top(px(12.))
-                .right(px(12.)),
-            );
+        if self.layout.preset == LayoutPreset::Write {
+            return self.writing_panes(panes, width, cx);
         }
-        if !self.preview_visible {
+        if !self.layout.preview_visible {
             return panes.pl(px(inset)).pr(px(gap)).child(self.source(cx));
         }
-        if width < 720. {
-            return panes.pl(px(inset)).pr(px(gap)).child(
-                col()
-                    .size_full()
-                    .child(
-                        row().h(px(36.)).justify_center().child(
-                            self.track()
-                                .child(self.action(
-                                    "narrow-editor",
-                                    self.t(K::Editor),
-                                    !self.temporary,
-                                    cx,
-                                    |s, w, cx| {
-                                        s.temporary = false;
-                                        s.focus_editor(w, cx);
-                                        cx.notify()
-                                    },
-                                ))
-                                .child(self.action(
-                                    "narrow-preview",
-                                    self.t(K::Preview),
-                                    self.temporary,
-                                    cx,
-                                    Self::show_preview,
-                                )),
-                        ),
-                    )
-                    .child(col().flex_1().child(if self.temporary {
-                        self.preview_pane()
-                    } else {
-                        self.source(cx)
-                    })),
-            );
+        if width < METRICS.single_pane_below {
+            return panes.pl(px(inset)).pr(px(gap)).child(self.narrow_pane(cx));
         }
-        let x = split_width(width, self.fraction);
+        let x = split_width(width, self.layout.fraction);
         panes
             .child(
                 col()
@@ -600,17 +552,86 @@ impl Workbench {
                     width - METRICS.preview_min_width,
                 )
                 .reset(width * METRICS.editor_fraction)
-                .handle(x, cx, move |s, x| s.fraction = x / width)
+                .handle(self.theme, x, cx, move |s, x| s.layout.fraction = x / width)
                 .left(px(x - 4.))
                 .top_0(),
             )
     }
+    fn writing_panes(&self, mut panes: Div, width: f32, cx: &mut Cx) -> Div {
+        let gap = ISLAND_GAP;
+        panes = panes.px(px(gap)).gap(px(gap)).justify_center().pt(px(48.));
+        if !self.layout.temporary || width >= METRICS.single_pane_below {
+            panes = panes.child(
+                col()
+                    .h_full()
+                    .w(px((self
+                        .settings
+                        .editor_theme()
+                        .metrics()
+                        .editor_font_size
+                        * 48.
+                        + 110.)
+                        .min(if self.layout.temporary {
+                            width * 0.55
+                        } else {
+                            width
+                        })))
+                    .child(self.source(cx)),
+            )
+        }
+        if self.layout.temporary {
+            panes = panes.child(self.preview_pane())
+        }
+        panes.child(
+            self.button(
+                K::TogglePreview,
+                self.t(K::TogglePreview),
+                self.layout.temporary,
+                cx,
+            )
+            .absolute()
+            .top(px(12.))
+            .right(px(12.)),
+        )
+    }
+    fn narrow_pane(&self, cx: &mut Cx) -> Div {
+        col()
+            .size_full()
+            .child(
+                row().h(px(36.)).justify_center().child(
+                    self.track()
+                        .child(self.action(
+                            "narrow-editor",
+                            self.t(K::Editor),
+                            !self.layout.temporary,
+                            cx,
+                            |s, w, cx| {
+                                s.layout.temporary = false;
+                                s.focus_editor(w, cx);
+                                cx.notify()
+                            },
+                        ))
+                        .child(self.action(
+                            "narrow-preview",
+                            self.t(K::Preview),
+                            self.layout.temporary,
+                            cx,
+                            Self::show_preview,
+                        )),
+                ),
+            )
+            .child(col().flex_1().child(if self.layout.temporary {
+                self.preview_pane()
+            } else {
+                self.source(cx)
+            }))
+    }
     fn workspace(&self, width: f32, height: f32, cx: &mut Cx) -> Div {
-        let placement = self.sidebar.read(cx).model().placement();
-        let split = self.layout == LayoutPreset::Split;
-        let layout = WorkspaceLayout::new(self.layout, placement);
-        let drawer = self.drawer.open && self.layout != LayoutPreset::Write;
-        let h = self.drawer.height.min(
+        let placement = self.session.sidebar.read(cx).model().placement();
+        let split = self.layout.preset == LayoutPreset::Split;
+        let layout = WorkspaceLayout::new(self.layout.preset, placement);
+        let drawer = self.session.drawer.open && self.layout.preset != LayoutPreset::Write;
+        let h = self.session.drawer.height.min(
             (height - METRICS.title_bar_height - METRICS.status_bar_height)
                 * METRICS.drawer_max_fraction,
         );
@@ -624,10 +645,12 @@ impl Workbench {
                 d.child(
                     col()
                         .flex_shrink_0()
-                        .pl(px(if layout.dock > 0. { 0. } else { WORKSPACE_GAP }))
-                        .pr(px(WORKSPACE_GAP))
-                        .pb(px(WORKSPACE_GAP))
-                        .child(self.drawer_body(h, cx)),
+                        .pl(px(if layout.dock > 0. { 0. } else { ISLAND_GAP }))
+                        .pr(px(ISLAND_GAP))
+                        .pb(px(ISLAND_GAP))
+                        .h(px(h + ISLAND_GAP))
+                        .w_full()
+                        .child(surface::island(self.theme, self.drawer_body(cx))),
                 )
                 .child(
                     ResizableEdge::new(
@@ -638,8 +661,10 @@ impl Workbench {
                             * METRICS.drawer_max_fraction,
                     )
                     .reversed()
-                    .handle(h, cx, |s, value| s.drawer.height = value)
-                    .bottom(px(h + WORKSPACE_GAP - 4.)),
+                    .handle(self.theme, h, cx, |s, value| {
+                        s.session.drawer.height = value
+                    })
+                    .bottom(px(h + ISLAND_GAP - 4.)),
                 )
             });
         let body = hbox()
@@ -653,11 +678,11 @@ impl Workbench {
                         .flex_shrink_0()
                         .h_full()
                         .w(px(layout.dock))
-                        .child(self.sidebar.clone()),
+                        .child(self.session.sidebar.clone()),
                 )
             })
             .child(center)
-            .when(layout.overlay, |d| d.child(self.sidebar.clone()));
+            .when(layout.overlay, |d| d.child(self.session.sidebar.clone()));
         hbox()
             .debug_selector(|| "workspace".into())
             .flex_1()
@@ -667,45 +692,22 @@ impl Workbench {
     }
 }
 
-impl Render for Workbench {
-    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        self.window_active = w.is_window_active();
-        self.schedule_activity(w, cx);
-        let size = w.viewport_size();
-        self.scale_factor = w.scale_factor();
-        let (width, height) = (f32::from(size.width), f32::from(size.height));
-        let dock_assistant = self.assistant_open && width >= 1090.;
-        let assistant_width = self
-            .settings
-            .assistant_width
-            .min(width - METRICS.activity_rail_width);
-        let workspace_width = width
-            - if self.layout == LayoutPreset::Split {
-                METRICS.activity_rail_width
-            } else {
-                0.
-            }
-            - if dock_assistant { assistant_width } else { 0. };
+impl Workbench {
+    fn window_frame(&self, width: f32, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
-        if self.fit != workspace_width {
-            self.fit = workspace_width;
-            self.sidebar.update(cx, |s, cx| {
-                s.update_model(cx, |m| m.fit(workspace_width - METRICS.single_pane_below))
-            });
-        }
-        let mut root = col()
+        col()
             .id("workbench")
             .capture_any_mouse_up(cx.listener(|s, e: &MouseUpEvent, _, cx| {
                 if e.button == MouseButton::Left {
-                    s.resize_origin = None;
-                    if std::mem::take(&mut s.width_dirty) {
+                    s.layout.resize_origin = None;
+                    if std::mem::take(&mut s.layout.width_dirty) {
                         s.settings.persist(cx)
                     }
                 }
             }))
             .on_action(cx.listener(Self::menu_command))
             .on_action(cx.listener(|s, _: &gpui_component::dialog::Cancel, w, cx| {
-                if matches!(s.modal, Some(Modal::Settings)) {
+                if matches!(s.overlay.modal, Some(Modal::Settings)) {
                     s.dismiss(w, cx)
                 } else {
                     cx.propagate()
@@ -719,8 +721,115 @@ impl Render for Workbench {
             .line_height(px(METRICS.ui_line_height))
             .text_color(rgb(ui.text_primary))
             .bg(rgb(ui.bg_window))
-            .child(self.title(width, cx));
-        if let Some(p) = &self.project {
+            .child(self.title(width, cx))
+    }
+    fn browse_body(&self, root: Stateful<Div>, width: f32, cx: &mut Cx) -> Stateful<Div> {
+        if let Some(folder) = &self.session.folder {
+            let pinned = self.session.sidebar.read(cx).model().placement().pinned;
+            let visible = self.session.sidebar.read(cx).model().placement().visible;
+            let dir = folder.root.clone();
+            root.child(
+                hbox().flex_1().child(self.rail(cx)).child(
+                    hbox()
+                        .relative()
+                        .flex_1()
+                        .when(visible && pinned, |d| d.child(self.session.sidebar.clone()))
+                        .child(if self.active_media().is_some() {
+                            self.source(cx)
+                        } else {
+                            col()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .child(self.action(
+                                    "create-in-folder",
+                                    self.t(K::NewTypstProject),
+                                    false,
+                                    cx,
+                                    move |s, w, cx| s.show(Modal::Create(dir.clone()), w, cx),
+                                ))
+                        })
+                        .when(visible && !pinned, |d| {
+                            d.child(self.session.sidebar.clone())
+                        }),
+                ),
+            )
+        } else if self.active_media().is_some() {
+            root.child(col().flex_1().p(px(ISLAND_GAP)).child(self.source(cx)))
+        } else {
+            root.child(self.welcome(width, cx))
+        }
+    }
+    fn overlays(&self, mut root: Stateful<Div>, w: &mut Window, cx: &mut Cx) -> Stateful<Div> {
+        let ui = self.ui();
+        if self.session.loading {
+            root = root.child(
+                surface::floating_card(self.theme)
+                    .absolute()
+                    .top(px(METRICS.title_bar_height))
+                    .right(px(14.))
+                    .p_2()
+                    .child(self.t(K::Indexing)),
+            )
+        }
+        if let Some(modal) = &self.overlay.modal {
+            root = root.child(self.dialog(modal, w, cx))
+        }
+        if let Some(key) = &self.overlay.notice {
+            root = root.child(
+                surface::floating_card(self.theme)
+                    .flex_row()
+                    .items_center()
+                    .absolute()
+                    .bottom(px(34.))
+                    .right(px(12.))
+                    .p_2()
+                    .gap_2()
+                    .child(self.t(*key))
+                    .child(
+                        self.action("dismiss-notice", "", false, cx, |s, _, cx| {
+                            s.overlay.notice = None;
+                            cx.notify()
+                        })
+                        .rounded(px(ROW_RADIUS))
+                        .child(icon("x", 14., ui.text_secondary)),
+                    ),
+            )
+        }
+        if let Some(menu) = &self.overlay.menu {
+            root = root.child(menu.render(self.theme, w, cx));
+        }
+        root
+    }
+}
+impl Render for Workbench {
+    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let hud_start = self.overlay.hud.then(Instant::now);
+        self.layout.window_active = w.is_window_active();
+        self.schedule_activity(w, cx);
+        let size = w.viewport_size();
+        self.layout.scale_factor = w.scale_factor();
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let dock_assistant = self.assistant.open && width >= 1090.;
+        let assistant_width = self
+            .settings
+            .assistant_width
+            .min(width - METRICS.activity_rail_width);
+        let workspace_width = width
+            - if self.layout.preset == LayoutPreset::Split {
+                METRICS.activity_rail_width
+            } else {
+                0.
+            }
+            - if dock_assistant { assistant_width } else { 0. };
+        if self.layout.fit != workspace_width {
+            self.layout.fit = workspace_width;
+            self.session.sidebar.update(cx, |s, cx| {
+                s.update_model(cx, |m| m.fit(workspace_width - METRICS.single_pane_below))
+            });
+        }
+        let mut root = self.window_frame(width, cx);
+        if let Some(p) = &self.session.project {
             if p.missing {
                 root = root.child(
                     row()
@@ -738,52 +847,17 @@ impl Render for Workbench {
                     .when(dock_assistant, |d| {
                         d.child(self.assistant(assistant_width, cx))
                     })
-                    .when(self.layout == LayoutPreset::Split, |d| {
+                    .when(self.layout.preset == LayoutPreset::Split, |d| {
                         d.child(self.right_rail(cx))
                     }),
             );
-            if self.layout != LayoutPreset::Write {
+            if self.layout.preset != LayoutPreset::Write {
                 root = root.child(self.status(width, cx))
             }
-            if self.hud {
-                root = root.child(self.performance(cx))
-            }
         } else {
-            root = if let Some(folder) = &self.folder {
-                let pinned = self.sidebar.read(cx).model().placement().pinned;
-                let visible = self.sidebar.read(cx).model().placement().visible;
-                let dir = folder.root.clone();
-                root.child(
-                    hbox().flex_1().child(self.rail(cx)).child(
-                        hbox()
-                            .relative()
-                            .flex_1()
-                            .when(visible && pinned, |d| d.child(self.sidebar.clone()))
-                            .child(if self.active_media().is_some() {
-                                self.source(cx)
-                            } else {
-                                col()
-                                    .flex_1()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(self.action(
-                                        "create-in-folder",
-                                        self.t(K::NewTypstProject),
-                                        false,
-                                        cx,
-                                        move |s, w, cx| s.show(Modal::Create(dir.clone()), w, cx),
-                                    ))
-                            })
-                            .when(visible && !pinned, |d| d.child(self.sidebar.clone())),
-                    ),
-                )
-            } else if self.active_media().is_some() {
-                root.child(col().flex_1().p(px(WORKSPACE_GAP)).child(self.source(cx)))
-            } else {
-                root.child(self.welcome(width, cx))
-            }
+            root = self.browse_body(root, width, cx);
         }
-        if self.assistant_open && (!dock_assistant || self.project.is_none()) {
+        if self.assistant.open && (!dock_assistant || self.session.project.is_none()) {
             root = root.child(
                 div()
                     .absolute()
@@ -793,44 +867,10 @@ impl Render for Workbench {
                     .child(self.assistant(assistant_width, cx)),
             );
         }
-        if self.loading {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(36.))
-                    .right(px(14.))
-                    .bg(rgb(ui.bg_sidebar))
-                    .p_2()
-                    .rounded(px(BUTTON_RADIUS))
-                    .child(self.t(K::Indexing)),
-            )
+        if let Some(start) = hud_start.filter(|_| self.session.project.is_some()) {
+            root = root.child(self.performance(w, start, cx));
         }
-        if let Some(modal) = &self.modal {
-            root = root.child(self.dialog(modal, w, cx))
-        }
-        if let Some((key, _)) = &self.notice {
-            root = root.child(
-                row()
-                    .absolute()
-                    .bottom(px(34.))
-                    .right(px(12.))
-                    .rounded(px(POPOVER_RADIUS))
-                    .shadow_md()
-                    .p_2()
-                    .gap_2()
-                    .bg(rgb(ui.bg_elevated))
-                    .child(self.t(*key))
-                    .child(
-                        self.action("dismiss-notice", "", false, cx, |s, _, cx| {
-                            s.notice = None;
-                            cx.notify()
-                        })
-                        .rounded(px(ROW_RADIUS))
-                        .child(icon("x", 14., ui.text_secondary)),
-                    ),
-            )
-        }
-        root
+        self.overlays(root, w, cx)
     }
 }
 

@@ -42,6 +42,7 @@ impl Pending {
 
 struct Parsed {
     source: Source,
+    #[cfg(test)]
     reparsed: Vec<Range<usize>>,
 }
 
@@ -113,6 +114,7 @@ impl FileVersion {
             .map_err(Clone::clone)
     }
 
+    #[cfg(test)]
     pub fn reparsed(&self) -> Option<Vec<Range<usize>>> {
         Some(self.parsed.get()?.as_ref().ok()?.reparsed.clone())
     }
@@ -123,29 +125,42 @@ impl FileVersion {
             self.rope.get_or_init(|| Rope::from_str(text));
             return Ok(Parsed {
                 source: Source::new(self.id, text.to_owned()),
+                #[cfg(test)]
                 reparsed: Vec::new(),
             });
         }
         let rope = self.rope.get().ok_or(FileError::NotSource)?;
+        #[cfg(test)]
         let mut reparsed = Vec::new();
         let source = if let Some(mut base) = self.pending.base.clone() {
             if let Some(ops) = &self.pending.operations {
                 for op in ops {
                     if base.text().get(op.range.clone()).is_none() {
+                        #[cfg(test)]
                         reparsed.clear();
-                        reparsed.push(recover(&mut base, rope));
+                        let _range = recover(&mut base, rope);
+                        #[cfg(test)]
+                        reparsed.push(_range);
                         break;
                     }
-                    reparsed.push(base.edit(op.range.clone(), &op.inserted));
+                    let _range = base.edit(op.range.clone(), &op.inserted);
+                    #[cfg(test)]
+                    reparsed.push(_range);
                 }
             } else {
-                reparsed.push(recover(&mut base, rope));
+                let _range = recover(&mut base, rope);
+                #[cfg(test)]
+                reparsed.push(_range);
             }
             base
         } else {
             Source::new(self.id, rope.to_string())
         };
-        Ok(Parsed { source, reparsed })
+        Ok(Parsed {
+            source,
+            #[cfg(test)]
+            reparsed,
+        })
     }
 
     /// Edits in a batch have a single baseline and target revision, sorted

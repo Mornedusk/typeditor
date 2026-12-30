@@ -18,7 +18,6 @@ pub struct CompletionItem {
 pub struct HoverInfo {
     pub range_utf8: Range<usize>,
     pub text: String,
-    pub is_code: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -147,6 +146,8 @@ pub struct CursorQuery {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClickQuery {
     pub build_id: BuildId,
+    /// Publication sequence of the snapshot displayed when the click occurred.
+    pub sequence: u64,
     pub query_id: u64,
     pub view_epoch: ViewEpoch,
     pub position: PagePosition,

@@ -719,16 +719,16 @@ mod tests {
         let start = "中文 ".len();
         let range = start..start + formula.len();
         let list = math::Compiler::default()
-            .compile(
-                &source,
-                range.clone(),
-                false,
-                None,
-                Default::default(),
-                16.,
-                0xd8dee9,
-                1.25,
-            )
+            .compile(crate::view::math::FormulaRequest {
+                source: &source,
+                range: range.clone(),
+                display: false,
+                provider: None,
+                build: Default::default(),
+                size: 16.,
+                fg: 0xd8dee9,
+                scale: 1.25,
+            })
             .expect("inline fraction");
         let width = list.advance;
         let baseline = list.ascent + 2.;

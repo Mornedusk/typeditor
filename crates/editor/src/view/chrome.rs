@@ -1,10 +1,7 @@
 //! The overview shares the projection's measured scroll extent. The parser
 //! builds a bounded strip of source lines off-thread, never a second document.
 use super::*;
-use gpui::{
-    Bounds, Div, Hsla, MouseButton, MouseDownEvent, Pixels, Point, div, fill, point, px, quad, rgb,
-    size,
-};
+use gpui::{Bounds, Hsla, MouseDownEvent, Pixels, Point, fill, point, px, quad, rgb, size};
 
 const TRACK: f32 = 10.;
 const MAP: f32 = 64.;
@@ -56,7 +53,6 @@ impl Miniature {
 
 #[derive(Default)]
 pub(super) struct Chrome {
-    pub menu: Option<Point<Pixels>>,
     pub action_hover: Option<(u64, bool)>,
     disabled: bool,
     hover: bool,
@@ -68,8 +64,13 @@ pub(super) struct Chrome {
 }
 
 impl Chrome {
+    pub fn reset_document(&mut self) {
+        *self = Self {
+            disabled: self.disabled,
+            ..Default::default()
+        };
+    }
     pub fn dismiss(&mut self) {
-        self.menu = None;
         self.action_hover = None;
         self.drag = None;
         self.hover = false;
@@ -149,18 +150,6 @@ impl Slider {
     }
 }
 
-const MENU: [(TextKey, &str); 9] = [
-    (TextKey::JumpToPreview, "icons/jump-preview.svg"),
-    (TextKey::Cut, "icons/cut.svg"),
-    (TextKey::Copy, "icons/copy.svg"),
-    (TextKey::Paste, "icons/paste.svg"),
-    (TextKey::SelectAll, "icons/select-all.svg"),
-    (TextKey::FormatDocument, "icons/format.svg"),
-    (TextKey::ToggleInlineMath, "icons/inline-math.svg"),
-    (TextKey::ToggleInlayHints, "icons/inlay-hints.svg"),
-    (TextKey::ToggleMinimap, "icons/minimap.svg"),
-];
-
 impl EditorView {
     /// Narrow panes automatically hide the overview, retaining this preference.
     pub fn set_minimap_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -192,10 +181,6 @@ impl EditorView {
         };
         if self.chrome.visible {
             let left = x - px(MAP);
-            window.paint_quad(fill(
-                rect(left, 0., MAP, f32::from(b.size.height)),
-                rgb(ui.bg_editor),
-            ));
             if let Some((_, map)) = &self.chrome.cached {
                 let step = f32::from(b.size.height) / self.chrome.lines.len().max(1) as f32;
                 for (i, line) in self.chrome.lines.clone().enumerate() {
@@ -314,7 +299,7 @@ impl EditorView {
             cx.notify();
             return true;
         }
-        hover || self.chrome.menu.is_some()
+        hover
     }
     pub(super) fn open_context(
         &mut self,
@@ -335,106 +320,30 @@ impl EditorView {
         }
         self.follow = None;
         self.ide.dismiss();
-        self.chrome.menu = Some(e.position - room.origin);
+        let can_paste = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|s| !s.is_empty());
+        cx.emit(EditorContextMenuRequested {
+            position: e.position,
+            has_selection: !self.selected_range().is_empty(),
+            has_cursor_jump: self.ide.service.is_some(),
+            can_paste,
+            inline_math: self.concealment_config().math_mode != MathConcealMode::Off,
+            minimap: !self.chrome.disabled,
+        });
         cx.stop_propagation();
         cx.notify();
     }
-    fn menu_action(&mut self, key: TextKey, w: &mut Window, cx: &mut Context<Self>) {
-        self.chrome.menu = None;
-        match key {
-            TextKey::JumpToPreview => {
-                self.cursor_serial = self.cursor_serial.wrapping_add(1);
-                cx.emit(JumpToPreview(
-                    self.query(self.cursor_serial, self.selection.head_utf8),
-                ));
-            }
-            TextKey::Cut => self.copy_selection(true, w, cx),
-            TextKey::Copy => self.copy_selection(false, w, cx),
-            TextKey::Paste => self.paste_clipboard(w, cx),
-            TextKey::SelectAll => self.select(0, self.committed.len(), true, w, cx),
-            TextKey::FormatDocument => {
-                self.format_document(w, cx);
-            }
-            TextKey::ToggleInlineMath => {
-                let mut config = self.concealment_config();
-                config.math_mode = if config.math_mode == MathConcealMode::Off {
-                    MathConcealMode::All
-                } else {
-                    MathConcealMode::Off
-                };
-                self.set_concealment_config(config, cx);
-            }
-            TextKey::ToggleInlayHints => {
-                let mut config = self.inlay_hints_config();
-                config.enabled = !config.enabled;
-                self.set_inlay_hints(config, cx);
-            }
-            TextKey::ToggleMinimap => self.set_minimap_enabled(self.chrome.disabled, cx),
-            _ => return,
+    pub fn request_jump_to_preview(&mut self, cx: &mut Context<Self>) {
+        if self.composing {
+            return;
         }
-        cx.notify();
-    }
-    pub(super) fn context_menu(&self, cx: &Context<Self>) -> Option<Div> {
-        let pos = self.chrome.menu?;
-        let bounds = self.ide.bounds?;
-        let ui = self.palette.ui;
-        let width = px(212.).min(bounds.size.width);
-        let row = px(24.).min(((bounds.size.height - px(35.)) / MENU.len() as f32).max(px(1.)));
-        let height = row * MENU.len() as f32 + px(35.);
-        let mut menu = div()
-            .absolute()
-            .w(width)
-            .left(pos.x.min(bounds.size.width - width).max(px(0.)))
-            .top(pos.y.min(bounds.size.height - height).max(px(0.)))
-            .flex()
-            .flex_col()
-            .p(px(6.))
-            .rounded(px(10.))
-            .shadow_md()
-            .border_1()
-            .border_color(rgb(ui.border_strong))
-            .bg(rgb(ui.bg_elevated))
-            .text_color(rgb(ui.text_primary))
-            .text_size(px(13.))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.chrome.menu = None;
-                cx.notify();
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_move(|_, _, cx| cx.stop_propagation());
-        for (index, (key, path)) in MENU.into_iter().enumerate() {
-            if matches!(index, 1 | 5 | 6) {
-                menu = menu.child(div().h(px(1.)).my(px(3.)).bg(rgb(ui.border_subtle)));
-            }
-            menu = menu.child(
-                div()
-                    .id(("editor-action", index))
-                    .h(row)
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(rgb(ui.accent_selected)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, w, cx| {
-                            w.prevent_default();
-                            cx.stop_propagation();
-                            this.menu_action(key, w, cx);
-                        }),
-                    )
-                    .gap(px(8.))
-                    .child(
-                        gpui::svg()
-                            .path(path)
-                            .size(px(16.))
-                            .text_color(rgb(ui.text_secondary)),
-                    )
-                    .child(self.strings.text(key).to_owned()),
-            );
-        }
-        Some(menu)
+        self.follow = None;
+        self.cursor_serial = self.cursor_serial.wrapping_add(1);
+        cx.emit(JumpToPreview(
+            self.query(self.cursor_serial, self.selection.head_utf8),
+        ));
     }
 }
 

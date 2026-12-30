@@ -210,7 +210,7 @@ pub(super) struct Shaper<'a> {
     pub viewport: Bounds<Pixels>,
     pub step: f32,
     review: Option<&'a super::super::diff::Review>,
-    dark: bool,
+    inlay_fg: u32,
     window: &'a Window,
     font: Font,
     size: f32,
@@ -251,7 +251,7 @@ impl<'a> Shaper<'a> {
             text,
             viewport,
             review,
-            dark: view.palette.dark,
+            inlay_fg: view.palette.surfaces.inlay_fg,
             step: view.palette.metrics.editor_line_height.max(1.),
             window,
             font,
@@ -492,7 +492,7 @@ impl Builder<'_> {
         let mut display = false;
         if let Some(AtomVisual::Hint(label)) = &item.visual {
             let mut run = self.shape.window.text_style().to_run(label.len());
-            run.color = rgb(if self.shape.dark { 0xa2a5aa } else { 0x696b71 }).into();
+            run.color = rgb(self.shape.inlay_fg).into();
             let line = self.shape.window.text_system().shape_line(
                 label.clone(),
                 px((self.shape.size - 1.).max(10.)),

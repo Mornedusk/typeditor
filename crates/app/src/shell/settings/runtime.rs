@@ -80,7 +80,7 @@ impl AppSettings {
 
 impl Workbench {
     pub(in crate::shell) fn compile_now(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(p) = &self.project {
+        if let Some(p) = &self.session.project {
             self.expect(p.vfs.build_id(), BuildTrigger::Refresh, w, cx)
         }
     }
@@ -113,32 +113,40 @@ impl Workbench {
         v.set_format_on_save(self.settings.format, cx);
         v.set_reduce_motion(self.settings.reduce)
     }
+    pub(in crate::shell) fn toggle_editor_option(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
+        self.change_settings(w, cx, |cfg| match key {
+            K::ToggleInlineMath => {
+                cfg.inline_math_mode = if cfg.inline_math_mode == InlineMathMode::Off {
+                    InlineMathMode::All
+                } else {
+                    InlineMathMode::Off
+                }
+            }
+            K::ToggleMinimap => cfg.minimap_enabled = !cfg.minimap_enabled,
+            _ => {}
+        })
+    }
     pub(in crate::shell) fn apply_settings(&mut self, w: &mut Window, cx: &mut Cx) {
         cx.set_reduce_motion(self.settings.reduce);
         self.theme = self.settings.theme();
         self.tr = self.settings.bundle();
         let hint = self.t(K::SearchProjects);
-        self.welcome_search
+        self.home
+            .search
             .update(cx, |i, cx| i.set_placeholder(hint, w, cx));
         self.install_menus(cx);
         typeditor_theme::sync_gpui_theme!(cx, &self.theme, &self.tr);
-        self.sidebar
+        self.session
+            .sidebar
             .update(cx, |v, cx| v.set_style(&self.theme, self.tr.clone(), w, cx));
-        for t in &self.tabs {
+        for t in &self.session.tabs {
             t.view.update(cx, |v, cx| self.style_editor(v, w, cx))
         }
         #[cfg(feature = "desktop")]
-        if let Some(canvas) = &self.canvas {
+        if let Some(canvas) = &self.session.canvas {
             canvas.update(cx, |v, cx| {
                 v.set_appearance(&self.theme, Arc::new(self.tr.clone()), self.settings.reduce);
-                let budget = if self.memory.pressure == Pressure::Normal {
-                    self.settings.budget
-                } else {
-                    192
-                };
-                if v.stats().budget != budget << 20 {
-                    v.set_budget(budget)
-                }
+                self.apply_preview_budget(v, cx);
                 if v.paper() != self.settings.paper() {
                     v.command(PreviewCommand::SetPaper(self.settings.paper()))
                 }
@@ -165,10 +173,10 @@ impl Workbench {
         let reload = cache_changed
             || old.font_paths != cfg.font_paths
             || old.scan_system_fonts != cfg.scan_system_fonts;
-        if reload && (self.export.busy() || self.loading) {
+        if reload && (self.session.export.busy() || self.session.loading) {
             self.settings = old;
             self.notify_error(
-                if self.loading {
+                if self.session.loading {
                     K::Indexing
                 } else {
                     K::ExportWriting
@@ -190,44 +198,42 @@ impl Workbench {
         let zoom_changed = old.default_zoom != cfg.default_zoom;
         let reschedule =
             old.compile_mode != cfg.compile_mode && cfg.compile_mode == CompileMode::Live;
-        if let Some(project) = &self.project
+        if let Some(project) = &self.session.project
             && old.debounce_ms != cfg.debounce_ms
         {
             cfg.configure_compiler(&project.compiler);
         }
         if old.pinned != cfg.pinned {
-            self.sidebar
+            self.session
+                .sidebar
                 .update(cx, |s, cx| s.update_model(cx, |m| m.set_pinned(cfg.pinned)));
         }
         if cache_changed {
-            self.sidebar
+            self.session
+                .sidebar
                 .update(cx, |s, cx| s.reload_packages(cfg.packages(), false, cx));
         }
         #[cfg(feature = "desktop")]
-        if let Some(canvas) = &self.canvas {
+        if let Some(canvas) = &self.session.canvas {
             canvas.update(cx, |v, cx| {
-                if old.render_workers != cfg.render_workers {
-                    v.set_worker_count(cfg.render_workers)
+                if old.render_workers != self.settings.render_workers {
+                    v.set_worker_count(self.settings.render_workers)
                 }
-                if old.budget != cfg.budget {
-                    v.set_budget(if self.memory.pressure == Pressure::Normal {
-                        cfg.budget
-                    } else {
-                        192
-                    })
+                if old.budget != self.settings.budget {
+                    self.apply_preview_budget(v, cx);
                 }
                 cx.notify()
             });
         }
         if update_editor {
-            for tab in &self.tabs {
+            for tab in &self.session.tabs {
                 tab.view.update(cx, |v, cx| self.style_editor(v, w, cx))
             }
         }
         if old.spread != self.settings.spread {
             self.preview(
                 PreviewCommand::SetMode(
-                    if self.settings.spread || self.layout == LayoutPreset::Review {
+                    if self.settings.spread || self.layout.preset == LayoutPreset::Review {
                         PreviewViewMode::TwoPageSpread
                     } else {
                         PreviewViewMode::SingleContinuous
@@ -239,7 +245,7 @@ impl Workbench {
         if zoom_changed {
             self.preview(self.settings.zoom(), cx)
         }
-        if reload && let Some(p) = &self.project {
+        if reload && let Some(p) = &self.session.project {
             // Retained reload checks all tab revisions and disk baselines again
             // after preparing the new font book and project off the UI thread.
             self.load(p.vfs.config().clone(), true, w, cx);

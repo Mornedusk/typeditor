@@ -151,20 +151,24 @@ impl WorldProvider for Vfs {
         // Linearization point with notify. Hold the pending batch stable
         // through the dependency swap, including the last sequence check.
         let pending = self.0.events.pending.lock();
-        let events_arrived = self.0.events.sequence() != seq;
         let conflict = reads.iter().any(|(id, observed)| {
             let Some(latest) = state.snapshot.files.get(id) else {
                 return true;
             };
-            let Some(record) = state.records.get(id) else {
-                return true;
-            };
             !Arc::ptr_eq(latest, observed)
-                || !record.stable
-                || (events_arrived && pending.matches(&record.probe))
         });
         if conflict {
             return Ok(ReadSetStatus::Conflict(state.commit(true)));
+        }
+        // A notification is a reason to recheck, not proof of a new
+        // generation. Retry this ID until the disk observation is stable.
+        if reads.keys().any(|id| {
+            state
+                .records
+                .get(id)
+                .is_none_or(|record| !record.stable || pending.matches_since(&record.probe, seq))
+        }) {
+            return Err(ServiceError::NotReady);
         }
         if outcome == CompileOutcome::Success {
             state.dependencies.clear();

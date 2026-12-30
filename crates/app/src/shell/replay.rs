@@ -106,8 +106,6 @@ impl Port {
             file_rev: self.revision,
             build_id: build,
             view_epoch: self.epoch,
-            raster_key: None,
-            frame_id: None,
         });
         if matches!(stage, FrameStage::CompileFinished | FrameStage::Cancelled) {
             self.current = None;
@@ -117,29 +115,36 @@ impl Port {
 }
 impl Workbench {
     pub(super) fn replay_step(&mut self, w: &mut Window, cx: &mut Cx) {
-        if self.loading {
+        if self.session.loading {
             return;
         }
-        let Ok((id, action)) = self.replay.input.1.try_recv() else {
+        let Ok((id, action)) = self.activity.replay.input.1.try_recv() else {
             return;
         };
-        if self.replay.running.is_some() {
-            self.replay
-                .stage(FrameStage::Cancelled, self.replay.running)
+        if self.activity.replay.running.is_some() {
+            self.activity
+                .replay
+                .stage(FrameStage::Cancelled, self.activity.replay.running)
         }
-        self.replay.current = Some(id);
-        self.replay.revision = self.active().map(|t| t.view.read(cx).revision());
+        self.activity.replay.current = Some(id);
+        self.activity.replay.revision = self.active().map(|t| t.view.read(cx).revision());
         #[cfg(feature = "desktop")]
         {
-            self.replay.epoch = self.canvas.as_ref().map(|v| v.read(cx).view_epoch());
+            self.activity.replay.epoch = self
+                .session
+                .canvas
+                .as_ref()
+                .map(|v| v.read(cx).view_epoch());
         }
-        self.replay.started = false;
-        self.replay.editing = matches!(
+        self.activity.replay.started = false;
+        self.activity.replay.editing = matches!(
             action,
             ReplayAction::Input(_) | ReplayAction::Undo | ReplayAction::Redo
         );
-        self.replay
-            .stage(FrameStage::Input, self.project.as_ref().map(|p| p.wanted));
+        self.activity.replay.stage(
+            FrameStage::Input,
+            self.session.project.as_ref().map(|p| p.wanted),
+        );
         match action {
             ReplayAction::Intent(intent) => self.intent(intent, w, cx),
             ReplayAction::Preview(cmd) => self.preview(cmd, cx),

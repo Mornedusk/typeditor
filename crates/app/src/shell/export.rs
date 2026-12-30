@@ -7,7 +7,7 @@ pub(super) struct Export {
     format: ExportFormat,
     path: PathBuf,
     pub(super) range: Option<PageRangeSpec>,
-    previous: bool,
+    previous: Option<u64>,
     waiting: bool,
     checking: bool,
     serial: u64,
@@ -26,6 +26,35 @@ fn extension(f: ExportFormat) -> &'static str {
 fn timestamp(ms: u64) -> String {
     let t = ms / 1000;
     format!("{:02}:{:02}:{:02} UTC", t / 3600 % 24, t / 60 % 60, t % 60)
+}
+/// Bind confirmation to the failure the user saw. Its retained snapshot
+/// carries the original compile time even if the UI skipped that publication.
+pub(super) fn export_snapshot(
+    publication: &BuildPublication,
+    previous: Option<u64>,
+) -> Result<(Arc<PreviewSnapshot>, ExportVersion), K> {
+    let snapshot = publication.last_success.clone().ok_or(K::CompileFailed)?;
+    let count = snapshot.pages.len() as u32;
+    let version = if project::current_success(publication).is_some() {
+        ExportVersion::Current {
+            id: publication.id,
+            sequence: publication.sequence,
+        }
+    } else if previous == Some(publication.sequence)
+        && publication.outcome == CompileOutcome::Failure
+    {
+        ExportVersion::ConfirmedPrevious {
+            requested: publication.id,
+            requested_sequence: publication.sequence,
+            confirmed_sequence: snapshot.sequence,
+            confirmed: snapshot.id,
+            page_count: count,
+            compiled_at_unix_ms: snapshot.compiled_at_unix_ms,
+        }
+    } else {
+        return Err(K::ConfirmOldVersion);
+    };
+    Ok((snapshot, version))
 }
 impl Export {
     pub fn busy(&self) -> bool {
@@ -84,24 +113,28 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let Some(p) = &self.project else { return };
-        if !self.export.busy() {
-            self.export = Export {
+        let Some(p) = &self.session.project else {
+            return;
+        };
+        if !self.session.export.busy() {
+            self.session.export = Export {
                 target: Some(p.vfs.build_id()),
                 format,
                 path: p.root().join(p.main()).with_extension(extension(format)),
                 range: Some(range),
-                serial: self.export.serial + 1,
+                serial: self.session.export.serial + 1,
                 ..Default::default()
             };
-            self.export_input.update(cx, |v, cx| v.set_value("", w, cx));
+            self.overlay
+                .export_input
+                .update(cx, |v, cx| v.set_value("", w, cx));
         }
         self.show(Modal::Export, w, cx)
     }
     fn choose_output(&mut self, w: &mut Window, cx: &mut Cx) {
         let title = self.t(K::ChooseLocation);
-        let path = self.export.path.clone();
-        let serial = self.export.serial;
+        let path = self.session.export.path.clone();
+        let serial = self.session.export.serial;
         work(
             w,
             cx,
@@ -113,51 +146,39 @@ impl Workbench {
             },
             move |s, chosen, _, cx| {
                 if let Some(mut path) = chosen
-                    && serial == s.export.serial
-                    && !s.export.busy()
+                    && serial == s.session.export.serial
+                    && !s.session.export.busy()
                 {
-                    path.set_extension(extension(s.export.format));
-                    s.export.path = path;
-                    s.export.invalidate();
+                    path.set_extension(extension(s.session.export.format));
+                    s.session.export.path = path;
+                    s.session.export.invalidate();
                     cx.notify()
                 }
             },
         )
     }
     fn export_request(&self, cx: &App) -> Result<ExportJobRequest, K> {
-        let p = self.project.as_ref().ok_or(K::MissingEntry)?;
+        let p = self.session.project.as_ref().ok_or(K::MissingEntry)?;
         if p.missing {
             return Err(K::MissingEntry);
         }
         if !p.compiler.memory_status().allow_export() {
             return Err(K::MemoryPressure);
         }
-        let e = &self.export;
-        if Some(p.vfs.build_id()) != e.target || self.tabs.iter().any(|t| t.conflict) {
+        let e = &self.session.export;
+        if Some(p.vfs.build_id()) != e.target || self.session.tabs.iter().any(|t| t.conflict) {
             return Err(K::ReconfirmExport);
         }
         let publication = p.current().ok_or(K::ExportWaiting)?;
-        let snapshot = publication.last_success.clone().ok_or(K::CompileFailed)?;
+        if p.compiler.latest().is_none_or(|latest| {
+            (latest.id, latest.sequence) != (publication.id, publication.sequence)
+        }) {
+            return Err(K::ReconfirmExport);
+        }
+        let (snapshot, version) = export_snapshot(publication, e.previous)?;
         let count = snapshot.pages.len() as u32;
-        let version =
-            if snapshot.id == publication.id && publication.outcome == CompileOutcome::Success {
-                ExportVersion::Current(publication.id)
-            } else if e.previous && publication.outcome == CompileOutcome::Failure {
-                let (_, compiled_at_unix_ms) = p
-                    .success_time
-                    .filter(|(id, _)| *id == snapshot.id)
-                    .ok_or(K::ReconfirmExport)?;
-                ExportVersion::ConfirmedPrevious {
-                    requested: publication.id,
-                    confirmed: snapshot.id,
-                    page_count: count,
-                    compiled_at_unix_ms,
-                }
-            } else {
-                return Err(K::ConfirmOldVersion);
-            };
         let (range, _) = e
-            .range(&self.export_input.read(cx).value(), count)
+            .range(&self.overlay.export_input.read(cx).value(), count)
             .map_err(|_| K::InvalidRange)?;
         Ok(ExportJobRequest {
             job_id: e.serial,
@@ -170,13 +191,13 @@ impl Workbench {
         })
     }
     fn submit_export(&mut self, w: &mut Window, cx: &mut Cx) {
-        if self.export.busy() {
+        if self.session.export.busy() {
             return;
         }
         let request = match self.export_request(cx) {
             Ok(request) => request,
             Err(K::ExportWaiting) => {
-                self.export.waiting = true;
+                self.session.export.waiting = true;
                 self.compile_now(w, cx);
                 cx.notify();
                 return;
@@ -186,12 +207,12 @@ impl Workbench {
                 return;
             }
         };
-        self.notice = None;
-        self.export.outcome = None;
-        self.export.checking = true;
-        self.export.progress = None;
-        let approved = std::mem::take(&mut self.export.conflicts);
-        let serial = self.export.serial;
+        self.overlay.notice = None;
+        self.session.export.outcome = None;
+        self.session.export.checking = true;
+        self.session.export.progress = None;
+        let approved = std::mem::take(&mut self.session.export.conflicts);
+        let serial = self.session.export.serial;
         work(
             w,
             cx,
@@ -201,12 +222,12 @@ impl Workbench {
             },
             move |s, (r, result), _, cx| {
                 let mut request = r;
-                if s.export.serial != serial {
+                if s.session.export.serial != serial {
                     retire(request, cx);
                     return;
                 }
-                s.export.checking = false;
-                if s.export_request(cx).is_err() {
+                s.session.export.checking = false;
+                if s.export_request(cx).map(|r| r.version) != Ok(request.version) {
                     retire(request, cx);
                     s.notify_error(K::ReconfirmExport, "", cx);
                     return;
@@ -215,12 +236,12 @@ impl Workbench {
                     Ok(preview)
                         if !preview.conflicts.is_empty() && approved != preview.conflicts =>
                     {
-                        s.export.conflicts = preview.conflicts;
+                        s.session.export.conflicts = preview.conflicts;
                     }
                     Ok(_) => {
                         request.overwrite = approved.into();
                         match ExportEngine::new().submit(&request) {
-                            Ok(handle) => s.export.handle = Some(handle),
+                            Ok(handle) => s.session.export.handle = Some(handle),
                             Err(err) => s.notify_error(K::ExportFailed, err, cx),
                         }
                     }
@@ -241,17 +262,19 @@ impl Workbench {
         cx.notify()
     }
     pub(super) fn poll_export(&mut self, w: &mut Window, cx: &mut Cx) {
-        if self.export.waiting
-            && self.project.as_ref().is_some_and(|p| {
-                p.current().is_some() || p.missing || Some(p.vfs.build_id()) != self.export.target
+        if self.session.export.waiting
+            && self.session.project.as_ref().is_some_and(|p| {
+                p.current().is_some()
+                    || p.missing
+                    || Some(p.vfs.build_id()) != self.session.export.target
             })
         {
-            self.export.waiting = false;
+            self.session.export.waiting = false;
             self.submit_export(w, cx);
         }
-        if let Some(handle) = &self.export.handle {
+        if let Some(handle) = &self.session.export.handle {
             if let Ok(progress) = handle.progress.try_recv() {
-                self.export.progress = Some(progress);
+                self.session.export.progress = Some(progress);
                 cx.notify()
             }
             let result = match handle.result.try_recv() {
@@ -265,14 +288,14 @@ impl Workbench {
             if let ExportOutcome::Failed { message, .. } = &result {
                 tracing::error!("{message}")
             }
-            self.export.outcome = Some(result);
-            self.export.handle = None;
-            self.export.progress = None;
+            self.session.export.outcome = Some(result);
+            self.session.export.handle = None;
+            self.session.export.progress = None;
             cx.notify()
         }
     }
     pub(super) fn export_caption(&self) -> Option<String> {
-        let e = &self.export;
+        let e = &self.session.export;
         if e.waiting {
             return Some(self.t(K::ExportWaiting));
         }
@@ -297,8 +320,10 @@ impl Workbench {
         })
     }
     pub(super) fn export_body(&self, cx: &mut Cx) -> Div {
-        let Some(p) = &self.project else { return col() };
-        let e = &self.export;
+        let Some(p) = &self.session.project else {
+            return col();
+        };
+        let e = &self.session.export;
         let ui = self.ui();
         let total = self.total().unwrap_or(0);
         let page = self.page(cx).unwrap_or(1);
@@ -320,7 +345,7 @@ impl Workbench {
                     false,
                     cx,
                     |s, _, cx| {
-                        s.export.cancel();
+                        s.session.export.cancel();
                         cx.notify()
                     },
                 ));
@@ -331,7 +356,7 @@ impl Workbench {
                     self.t(K::OpenOutputFolder),
                     "folder",
                     cx,
-                    |s, _, cx| cx.reveal_path(&s.export.path),
+                    |s, _, cx| cx.reveal_path(&s.session.export.path),
                 ));
             }
         }
@@ -347,18 +372,21 @@ impl Workbench {
                     "check",
                     cx,
                     |s, _, cx| {
-                        s.export.target = s.project.as_ref().map(|p| p.vfs.build_id());
-                        s.export.invalidate();
-                        s.export.previous = false;
+                        s.session.export.target =
+                            s.session.project.as_ref().map(|p| p.vfs.build_id());
+                        s.session.export.invalidate();
+                        s.session.export.previous = None;
                         cx.notify()
                     },
                 ));
         }
-        if p.current()
-            .is_some_and(|b| b.outcome == CompileOutcome::Failure)
-        {
+        if let Some(failure) = p.current().filter(|b| b.outcome == CompileOutcome::Failure) {
+            let sequence = failure.sequence;
+            let confirmed = e.previous == Some(sequence);
             body = body.child(self.t(K::CompileFailed));
-            if let Some((id, ms)) = p.success_time {
+            if let Some(snapshot) = &failure.last_success {
+                let id = snapshot.id;
+                let ms = snapshot.compiled_at_unix_ms;
                 body = body
                     .child(format!(
                         "{} · {}.{} · {} · {}",
@@ -371,16 +399,16 @@ impl Workbench {
                     .child(self.action(
                         "old",
                         self.t(K::ExportLastSuccess),
-                        e.previous,
+                        confirmed,
                         cx,
-                        |s, _, cx| {
-                            s.export.invalidate();
-                            s.export.previous = !s.export.previous;
+                        move |s, _, cx| {
+                            s.session.export.invalidate();
+                            s.session.export.previous = (!confirmed).then_some(sequence);
                             cx.notify()
                         },
                     ))
             }
-            if !e.previous {
+            if !confirmed {
                 return body;
             }
         }
@@ -395,7 +423,7 @@ impl Workbench {
                 extension(f) == extension(e.format),
                 cx,
                 move |s, _, cx| {
-                    s.export.change(f, page);
+                    s.session.export.change(f, page);
                     cx.notify()
                 },
             ))
@@ -438,7 +466,7 @@ impl Workbench {
                     }))
                     .children(options.into_iter().enumerate().map(|(i, (label, f))| {
                         self.action(("option", i), label, e.format == f, cx, move |s, _, cx| {
-                            s.export.change(f, page);
+                            s.session.export.change(f, page);
                             cx.notify()
                         })
                     })),
@@ -459,10 +487,10 @@ impl Workbench {
                         e.range == r,
                         cx,
                         move |s, w, cx| {
-                            s.export.invalidate();
-                            s.export.range = r;
+                            s.session.export.invalidate();
+                            s.session.export.range = r;
                             if r.is_none() {
-                                s.export_input.update(cx, |i, cx| i.focus(w, cx))
+                                s.overlay.export_input.update(cx, |i, cx| i.focus(w, cx))
                             }
                             cx.notify()
                         },
@@ -475,7 +503,7 @@ impl Workbench {
                 row()
                     .gap_2()
                     .child(self.t(K::PageRangeExample))
-                    .child(Input::new(&self.export_input)),
+                    .child(Input::new(&self.overlay.export_input)),
             )
         }
         body = body.child(
@@ -497,7 +525,7 @@ impl Workbench {
         );
         let pending = p.current().is_none();
         match e.range(
-            &self.export_input.read(cx).value(),
+            &self.overlay.export_input.read(cx).value(),
             if pending { u32::MAX } else { total },
         ) {
             Ok((_, n)) => {

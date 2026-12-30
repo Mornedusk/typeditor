@@ -1,0 +1,231 @@
+//! A save may produce one formatting revision before disk admission. Once
+//! admitted, both the operation and exact written revision must still match.
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseTarget {
+    Tab(FileId),
+    Window,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expected {
+    Preparing(FileRev),
+    Writing(FileRev),
+}
+
+pub(super) struct CloseTransaction {
+    target: CloseTarget,
+    op_id: u64,
+    pending: HashMap<FileId, Expected>,
+}
+impl CloseTransaction {
+    pub(super) fn includes(&self, id: FileId) -> bool {
+        self.pending.contains_key(&id)
+    }
+    fn admit(&mut self, id: FileId, rev: FileRev) -> bool {
+        let Some(entry) = self.pending.get_mut(&id) else {
+            return false;
+        };
+        let Expected::Preparing(base) = *entry else {
+            return false;
+        };
+        if rev != base && base.0.checked_add(1) != Some(rev.0) {
+            return false;
+        }
+        *entry = Expected::Writing(rev);
+        true
+    }
+    fn complete(&mut self, op: u64, id: FileId, rev: FileRev) -> Option<CloseTarget> {
+        if op != self.op_id || self.pending.get(&id) != Some(&Expected::Writing(rev)) {
+            return None;
+        }
+        self.pending.remove(&id);
+        self.pending.is_empty().then_some(self.target)
+    }
+}
+impl Workbench {
+    pub(super) fn abort_close(&mut self, cx: &mut Cx) {
+        if self.session.closing.take().is_some() {
+            self.session.close_queue.clear();
+            cx.notify();
+        }
+    }
+    pub(super) fn save_and_close(&mut self, target: Option<FileId>, w: &mut Window, cx: &mut Cx) {
+        let target = target.map_or(CloseTarget::Window, CloseTarget::Tab);
+        let mut pending = HashMap::new();
+        let mut editors = Vec::new();
+        for tab in &self.session.tabs {
+            if matches!(target,CloseTarget::Tab(id) if id!=tab.id) {
+                continue;
+            }
+            let view = tab.view.read(cx);
+            if tab.conflict || view.is_composing(cx) {
+                self.session.close_queue.clear();
+                self.notify_error(K::FileChanged, "", cx);
+                return;
+            }
+            if tab.dirty(cx) {
+                pending.insert(tab.id, Expected::Preparing(view.revision()));
+                editors.push(tab.view.clone());
+            }
+        }
+        if pending.is_empty() {
+            self.finish_close(target, w, cx);
+            return;
+        }
+        self.session.close_serial += 1;
+        self.session.closing = Some(CloseTransaction {
+            target,
+            op_id: self.session.close_serial,
+            pending,
+        });
+        for editor in editors {
+            if !editor.update(cx, |v, cx| v.request_save(w, cx)) {
+                self.abort_close(cx);
+                return;
+            }
+        }
+    }
+    fn finish_close(&mut self, target: CloseTarget, w: &mut Window, cx: &mut Cx) {
+        self.session.closing = None;
+        match target {
+            CloseTarget::Tab(id) => {
+                self.remove_tab(id, w, cx);
+                self.close_next(w, cx)
+            }
+            CloseTarget::Window => {
+                if self.can_close(w, cx) {
+                    w.remove_window();
+                }
+            }
+        }
+    }
+    pub(super) fn save_ready(
+        &mut self,
+        view: &Editor,
+        ready: &SaveReady,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(p) = &self.session.project else {
+            return;
+        };
+        let id = ready.file_id;
+        let rev = ready.rev;
+        let Some(tab) = self
+            .session
+            .tabs
+            .iter()
+            .find(|t| t.view == *view && t.id == id)
+        else {
+            return;
+        };
+        if tab.conflict || view.read(cx).revision() != rev || p.vfs.revision(id) != Some(rev) {
+            self.abort_close(cx);
+            self.notify_error(K::FileChanged, "", cx);
+            return;
+        }
+        let op = if let Some(tx) = self
+            .session
+            .closing
+            .as_mut()
+            .filter(|tx| tx.pending.contains_key(&id))
+        {
+            if !tx.admit(id, rev) {
+                self.abort_close(cx);
+                return;
+            }
+            Some(tx.op_id)
+        } else {
+            None
+        };
+        let epoch = p.wanted.project_epoch;
+        let rx = match p.vfs.save_async(id) {
+            Ok(rx) => rx,
+            Err(e) => {
+                self.abort_close(cx);
+                self.notify_error(K::SaveFailed, e, cx);
+                return;
+            }
+        };
+        let disk = ready.text.clone();
+        let editor = view.clone();
+        work(
+            w,
+            cx,
+            move || {
+                rx.recv()
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+            },
+            move |s, result, w, cx| {
+                let Some(p) = s
+                    .session
+                    .project
+                    .as_ref()
+                    .filter(|p| p.wanted.project_epoch == epoch)
+                else {
+                    return;
+                };
+                let closing = op.is_some() && s.session.closing.as_ref().map(|t| t.op_id) == op;
+                let Some(tab) = s.session.tabs.iter_mut().find(|t| t.view == editor) else {
+                    if closing {
+                        s.abort_close(cx);
+                    }
+                    return;
+                };
+                if result.as_ref() != Ok(&rev) || rev < tab.saved {
+                    if closing {
+                        s.abort_close(cx);
+                    }
+                    if let Err(e) = result {
+                        s.notify_error(K::SaveFailed, e, cx)
+                    } else {
+                        s.notify_error(K::FileChanged, "", cx)
+                    }
+                    return;
+                }
+                tab.saved = rev;
+                retire(std::mem::replace(&mut tab.disk, disk), cx);
+                let stale = editor.read(cx).revision() != rev
+                    || editor.read(cx).is_composing(cx)
+                    || tab.conflict
+                    || p.vfs.revision(id) != Some(rev)
+                    || p.vfs.has_conflict(id);
+                s.compile_after_save(w, cx);
+                if closing && stale {
+                    s.abort_close(cx);
+                } else if let (Some(op), Some(tx)) = (op, s.session.closing.as_mut())
+                    && let Some(target) = tx.complete(op, id, rev)
+                {
+                    s.finish_close(target, w, cx);
+                }
+                cx.notify();
+            },
+        )
+    }
+}
+
+#[::core::prelude::v1::test]
+fn window_close_requires_every_written_revision_and_matching_operation() {
+    use typst_syntax::{RootedPath, VirtualPath, VirtualRoot};
+    let id = |name: &str| {
+        RootedPath::new(VirtualRoot::Project, VirtualPath::new(name).unwrap()).intern()
+    };
+    let (a, b) = (id("a.typ"), id("b.typ"));
+    let mut tx = CloseTransaction {
+        target: CloseTarget::Window,
+        op_id: 5,
+        pending: HashMap::from([
+            (a, Expected::Preparing(FileRev(1))),
+            (b, Expected::Preparing(FileRev(8))),
+        ]),
+    };
+    assert!(tx.admit(a, FileRev(2)));
+    assert!(tx.admit(b, FileRev(8)));
+    assert_eq!(tx.complete(4, b, FileRev(8)), None);
+    assert_eq!(tx.complete(5, b, FileRev(9)), None);
+    assert_eq!(tx.complete(5, a, FileRev(2)), None);
+    assert_eq!(tx.complete(5, b, FileRev(8)), Some(CloseTarget::Window));
+}

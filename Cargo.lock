@@ -677,7 +677,6 @@ dependencies = [
  "blake3",
  "clap",
  "crossbeam-channel",
- "parking_lot",
  "serde",
  "serde_json",
  "sysinfo 0.40.5",
@@ -685,13 +684,10 @@ dependencies = [
  "thiserror 2.0.27",
  "tracing",
  "tracing-subscriber",
- "typeditor-app",
  "typeditor-core",
  "typeditor-export",
  "typeditor-preview",
  "typst",
- "typst-layout",
- "typst-syntax",
 ]
 
 [[package]]
@@ -7616,8 +7612,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.27",
- "tracing",
 ]
 
 [[package]]
@@ -7634,8 +7628,6 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
- "sysinfo 0.40.5",
- "thiserror 2.0.27",
  "tracing",
  "tracing-subscriber",
  "typeditor-ai",
@@ -7661,10 +7653,8 @@ dependencies = [
  "rayon",
  "ropey",
  "rpds",
- "rustc-hash 2.1.5",
  "serde",
  "serde_json",
- "smallvec",
  "sysinfo 0.40.5",
  "tempfile",
  "thiserror 2.0.27",
@@ -7674,7 +7664,6 @@ dependencies = [
  "typst-ide",
  "typst-kit",
  "typst-layout",
- "typst-library",
  "typst-syntax",
 ]
 
@@ -7683,15 +7672,11 @@ name = "typeditor-editor"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "crossbeam-channel",
  "gpui",
  "gpui-component",
  "image",
- "lsp-types",
  "parking_lot",
  "rustc-hash 2.1.5",
- "smallvec",
- "thiserror 2.0.27",
  "tracing",
  "ttf-parser",
  "typeditor-core",
@@ -7699,8 +7684,6 @@ dependencies = [
  "typst",
  "typst-ide",
  "typst-kit",
- "typst-layout",
- "typst-library",
  "typst-syntax",
  "typstyle-core",
  "unicode-segmentation",
@@ -7728,18 +7711,15 @@ dependencies = [
 name = "typeditor-preview"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "blake3",
  "crossbeam-channel",
  "gpui",
  "gpui-component",
  "image",
  "lru",
- "parking_lot",
  "rayon",
  "rustc-hash 2.1.5",
  "smallvec",
- "thiserror 2.0.27",
  "tracing",
  "typeditor-core",
  "typeditor-theme",
@@ -7753,16 +7733,10 @@ dependencies = [
 name = "typeditor-sidebar"
 version = "0.1.0"
 dependencies = [
- "crossbeam-channel",
  "gpui",
  "gpui-component",
- "parking_lot",
- "rustc-hash 2.1.5",
- "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.27",
- "tracing",
  "typeditor-core",
  "typeditor-theme",
  "typst-kit",

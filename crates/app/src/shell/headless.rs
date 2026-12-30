@@ -3,7 +3,9 @@
 use super::*;
 mod commands;
 use serde::Deserialize;
-use serde_json::{Value, json};
+mod response;
+use response::*;
+use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use typeditor_core::vfs::FileKindCheck;
 
@@ -30,25 +32,20 @@ enum Request {
         include_ignored: bool,
     },
     ReadFile {
-        #[serde(alias = "file")]
         path: PathBuf,
     },
     EditFile {
-        #[serde(alias = "file")]
         path: PathBuf,
         start: usize,
         end: usize,
-        #[serde(alias = "inserted")]
         text: String,
         #[serde(default)]
         base_rev: Option<u64>,
     },
     SaveFile {
-        #[serde(alias = "file")]
         path: PathBuf,
     },
     JumpFromClick {
-        #[serde(alias = "page_1based")]
         page: u32,
         x_pt: f64,
         y_pt: f64,
@@ -68,29 +65,25 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_owned())
 }
 
-fn memory(m: MemoryStatus) -> Value {
-    json!({"rss_bytes":m.rss_bytes,"pressure":match m.pressure {
-        Pressure::Normal=>"normal",Pressure::Warning=>"warning",Pressure::Critical=>"critical",
-    },"compile_paused":m.compile_paused,"allow_export":m.allow_export()})
-}
-
-fn describe(check: FileKindCheck) -> Value {
-    match check {
-        FileKindCheck::Text { bytes } => json!({"kind":"text","bytes":bytes}),
-        FileKindCheck::Binary { bytes } => json!({"kind":"binary","bytes":bytes}),
-        FileKindCheck::TooLarge { bytes, limit } => {
-            json!({"kind":"too_large","bytes":bytes,"limit":limit})
-        }
-    }
-}
-
 struct Session {
+    builds: crossbeam_channel::Receiver<()>,
+    edits: crossbeam_channel::Receiver<()>,
     engine: project::Engine,
     query_id: u64,
     profiles: Vec<typeditor_ai::HarnessProfile>,
 }
 
 impl Session {
+    fn open(config: ProjectConfig, settings: &Settings) -> gpui::Result<Self> {
+        let engine = project::Engine::open(config, settings)?;
+        Ok(Self {
+            builds: engine.compiler.subscribe(),
+            edits: engine.vfs.subscribe(),
+            engine,
+            query_id: 0,
+            profiles: settings.profiles().to_vec(),
+        })
+    }
     fn current(&self) -> Option<Arc<BuildPublication>> {
         self.engine
             .compiler
@@ -98,7 +91,7 @@ impl Session {
             .filter(|p| p.id == self.engine.vfs.build_id())
     }
 
-    fn status(&self) -> Value {
+    fn status(&self) -> Payload {
         let vfs = &self.engine.vfs;
         let compiler = &self.engine.compiler;
         let status = compiler.status();
@@ -107,22 +100,28 @@ impl Session {
             CompileOutcome::Success => "success",
             CompileOutcome::Failure => "failure",
         });
-        json!({
-            "root":vfs.config().root.to_string_lossy(),"main":vfs.config().main.to_string_lossy(),
-            "build_id":vfs.build_id(),"sequence":current.as_ref().map(|p|p.sequence),
-            "outcome":outcome,"running":status.running,"pending":status.pending,
-            "pages":current.as_ref().and_then(|p|p.last_success.as_ref()).map(|s|s.pages.len()),
-            "diagnostic_count":current.as_ref().map(|p|p.diagnostics.len()),
-            "compile_ms":current.as_ref().map(|p|p.compile_ms),
-            "memory":memory(compiler.memory_status())
-        })
+        Payload::Status {
+            root: vfs.config().root.clone(),
+            main: vfs.config().main.clone(),
+            build_id: vfs.build_id(),
+            sequence: current.as_ref().map(|p| p.sequence),
+            outcome,
+            running: status.running,
+            pending: status.pending,
+            pages: current
+                .as_ref()
+                .and_then(|p| p.last_success.as_ref())
+                .map(|s| s.pages.len()),
+            diagnostic_count: current.as_ref().map(|p| p.diagnostics.len()),
+            compile_ms: current.as_ref().map(|p| p.compile_ms),
+            memory: compiler.memory_status().into(),
+        }
     }
 
     fn compile(&self, trigger: BuildTrigger) -> gpui::Result<()> {
         let compiler = &self.engine.compiler;
         let vfs = &self.engine.vfs;
-        let builds = compiler.subscribe();
-        let edits = vfs.subscribe();
+        let (builds, edits) = (&self.builds, &self.edits);
         let deadline = Instant::now() + Duration::from_secs(120);
         // The native watcher batches events. Reconcile known sources before
         // explicit builds so a write followed immediately by compile is atomic
@@ -165,7 +164,7 @@ impl Session {
         }
     }
 
-    fn execute(&mut self, request: Request) -> gpui::Result<Value> {
+    fn execute(&mut self, request: Request) -> gpui::Result<Payload> {
         let vfs = &self.engine.vfs;
         let compiler = &self.engine.compiler;
         Ok(match request {
@@ -174,9 +173,9 @@ impl Session {
                 self.compile(BuildTrigger::Refresh)?;
                 self.status()
             }
-            Request::Memory => memory(compiler.memory_status()),
+            Request::Memory => Payload::Memory(compiler.memory_status().into()),
             Request::InspectFile { path } => {
-                describe(vfs.inspect_for_editor(path, media::TEXT_LIMIT)?)
+                vfs.inspect_for_editor(path, media::TEXT_LIMIT)?.into()
             }
             Request::Diagnostics => {
                 let p = self.current().ok_or(ServiceError::NotReady)?;
@@ -189,39 +188,50 @@ impl Session {
                             Severity::Warning => "warning",
                             Severity::Info => "info",
                         };
-                        json!({
-                            "severity": severity,
-                            "file": d.file_path.as_ref().map(|path| path.to_string_lossy()),
-                            "line": d.line, "column": d.col, "range": d.byte_range,
-                            "message": d.message,
-                            "hints": d.hints.iter().map(|hint| &hint.message).collect::<Vec<_>>()
-                        })
+                        Problem {
+                            severity,
+                            file: d.file_path.clone(),
+                            line: d.line,
+                            column: d.col,
+                            range: d.byte_range.clone(),
+                            message: d.message.clone(),
+                            hints: d.hints.iter().map(|hint| hint.message.clone()).collect(),
+                        }
                     })
-                    .collect::<Vec<_>>();
-                json!({"build_id":p.id,"diagnostics":items})
+                    .collect();
+                Payload::Diagnostics {
+                    build_id: p.id,
+                    diagnostics: items,
+                }
             }
             Request::Outline => {
                 let p = self.current().ok_or(ServiceError::NotReady)?;
-                let snapshot = p
-                    .last_success
-                    .as_ref()
-                    .filter(|s| s.id == p.id)
-                    .ok_or(ServiceError::NotReady)?;
-                let entries = snapshot.outline.iter().map(|o| {
-                    let kind = match o.kind {
-                        OutlineKind::Heading => "heading",
-                        OutlineKind::Figure => "figure",
-                        OutlineKind::Table => "table",
-                        OutlineKind::Equation => "equation",
-                        OutlineKind::Label => "label",
-                    };
-                    json!({
-                        "kind": kind, "level": o.level, "title": o.title, "page": o.page,
-                        "file": snapshot.source_map.get(&o.file_id).map(|s| s.path.to_string_lossy()),
-                        "offset": o.byte_offset
+                let snapshot = project::current_success(&p).ok_or(ServiceError::NotReady)?;
+                let entries = snapshot
+                    .outline
+                    .iter()
+                    .map(|o| {
+                        let kind = match o.kind {
+                            OutlineKind::Heading => "heading",
+                            OutlineKind::Figure => "figure",
+                            OutlineKind::Table => "table",
+                            OutlineKind::Equation => "equation",
+                            OutlineKind::Label => "label",
+                        };
+                        OutlineRow {
+                            kind,
+                            level: o.level,
+                            title: o.title.clone(),
+                            page: o.page,
+                            file: snapshot.source_map.get(&o.file_id).map(|s| s.path.clone()),
+                            offset: o.byte_offset,
+                        }
                     })
-                }).collect::<Vec<_>>();
-                json!({"build_id":p.id,"outline":entries})
+                    .collect();
+                Payload::Outline {
+                    build_id: p.id,
+                    outline: entries,
+                }
             }
             Request::JumpFromCursor { file, offset } => {
                 let p = self.current().ok_or(ServiceError::NotReady)?;
@@ -251,21 +261,34 @@ impl Session {
                 }
                 let positions = positions
                     .iter()
-                    .map(|pos| {
-                        json!({
-                            "page":pos.page_1based,"x_pt":pos.x_pt,"y_pt":pos.y_pt
-                        })
+                    .map(|p| CursorPosition {
+                        page: p.page_1based,
+                        x_pt: p.x_pt,
+                        y_pt: p.y_pt,
                     })
-                    .collect::<Vec<_>>();
-                json!({"build_id":p.id,"positions":positions})
+                    .collect();
+                Payload::Positions {
+                    build_id: p.id,
+                    positions,
+                }
             }
             Request::Dependencies => self.dependencies()?,
             Request::ListDir {
                 rel_dir,
                 include_ignored,
             } => {
-                let entries=vfs.list_dir(rel_dir,include_ignored)?.into_iter().map(|e|json!({"path":e.relative,"name":e.name,"is_dir":e.is_dir,"bytes":e.bytes,"ignored":e.ignored})).collect::<Vec<_>>();
-                json!({"entries":entries})
+                let entries = vfs
+                    .list_dir(rel_dir, include_ignored)?
+                    .into_iter()
+                    .map(|e| Entry {
+                        path: e.relative,
+                        name: e.name,
+                        is_dir: e.is_dir,
+                        bytes: e.bytes,
+                        ignored: e.ignored,
+                    })
+                    .collect();
+                Payload::Listing { entries }
             }
             Request::ReadFile { path } => self.document(path, None, false)?,
             Request::EditFile {
@@ -279,7 +302,7 @@ impl Session {
             Request::JumpFromClick { page, x_pt, y_pt } => self.click(page, x_pt, y_pt)?,
             Request::Export { format, output } => self.export(&format, output)?,
             Request::Harnesses { detect } => self.harnesses(detect),
-            Request::Quit => json!({}),
+            Request::Quit => Payload::Quit {},
         })
     }
 }
@@ -290,12 +313,7 @@ pub(super) fn serve(
     input: impl BufRead,
     mut output: impl Write,
 ) -> gpui::Result<()> {
-    let session = project::Engine::open(config, settings)?;
-    let mut session = Session {
-        engine: session,
-        query_id: 0,
-        profiles: settings.profiles().to_vec(),
-    };
+    let mut session = Session::open(config, settings)?;
     session.compile(BuildTrigger::Initial)?;
     for line in input.lines() {
         let line = line?;
@@ -318,20 +336,91 @@ pub(super) fn serve(
             }
             Err(e) => Err(e.into()),
         };
-        let mut reply = match result {
-            Ok(mut value) => {
-                value["ok"] = true.into();
-                value
-            }
-            Err(error) => json!({"ok":false,"error":error.to_string()}),
-        };
-        reply["cmd"] = json!(cmd);
-        serde_json::to_writer(&mut output, &reply)?;
-        output.write_all(b"\n")?;
+        let reply = Response::encode(cmd.as_deref(), result)
+            .or_else(|e| Response::encode(cmd.as_deref(), Err(e.into())))?;
+        writeln!(output, "{reply}")?;
         output.flush()?;
         if quit {
             break;
         }
     }
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn rejects_legacy_request_fields() {
+    for line in [
+        r#"{"cmd":"read_file","file":"main.typ"}"#,
+        r#"{"cmd":"save_file","file":"main.typ"}"#,
+        r#"{"cmd":"edit_file","file":"main.typ","start":0,"end":0,"text":""}"#,
+        r#"{"cmd":"edit_file","path":"main.typ","start":0,"end":0,"inserted":""}"#,
+        r#"{"cmd":"jump_from_click","page_1based":1,"x_pt":10,"y_pt":20}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
+    }
+}
+
+#[::core::prelude::v1::test]
+fn repeated_compiles_reuse_the_same_bounded_receivers() -> gpui::Result<()> {
+    let _guard = super::tests::WORKFLOW.lock();
+    let temp = super::tests::Temp::new();
+    std::fs::write(temp.0.join("main.typ"), "hello")?;
+    let session = Session::open(
+        ProjectConfig::new(&temp.0, "main.typ"),
+        &Settings::default(),
+    )?;
+    let builds = session.builds.clone();
+    let edits = session.edits.clone();
+    let mut sequence = 0;
+    for _ in 0..6 {
+        session.compile(BuildTrigger::Refresh)?;
+        let latest = session.current().ok_or(ServiceError::NotReady)?;
+        assert!(latest.sequence > sequence);
+        sequence = latest.sequence;
+        assert!(builds.same_channel(&session.builds) && edits.same_channel(&session.edits));
+        assert_eq!((builds.capacity(), edits.capacity()), (Some(1), Some(1)));
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[::core::prelude::v1::test]
+fn invalid_file_identity_fails_only_the_listing_request() -> gpui::Result<()> {
+    let _guard = super::tests::WORKFLOW.lock();
+    let temp = super::tests::Temp::new();
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800])
+    };
+    std::fs::write(temp.0.join("main.typ"), "hello")?;
+    std::fs::write(temp.0.join(name), "invalid")?;
+    std::fs::write(temp.0.join("\u{fffd}"), "literal")?;
+    let mut output = Vec::new();
+    serve(
+        ProjectConfig::new(&temp.0, "main.typ"),
+        &Settings::default(),
+        b"{\"cmd\":\"list_dir\"}\n{\"cmd\":\"status\"}\n".as_slice(),
+        &mut output,
+    )?;
+    let replies = serde_json::Deserializer::from_slice(&output)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["cmd"], "list_dir");
+    assert_eq!(replies[0]["ok"], false);
+    assert!(
+        replies[0]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("UTF-8"))
+    );
+    assert!(replies[0].get("entries").is_none());
+    assert_eq!(replies[1]["cmd"], "status");
+    assert_eq!(replies[1]["ok"], true);
     Ok(())
 }

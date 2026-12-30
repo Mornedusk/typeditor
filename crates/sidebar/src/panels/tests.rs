@@ -2,13 +2,13 @@ use super::*;
 use crate::contracts::{MAX_SEARCH_BATCH, SidebarTab::*};
 use std::{collections::HashMap, fs};
 use typeditor_core::contracts::{
-    BuildId, FileRev, OutlineKind, PagePosition, SourceMap, SourceVersion,
+    BuildId, FileRev, OutlineEntry, OutlineKind, PagePosition, SourceMap, SourceVersion,
 };
 use typst_syntax::Source;
 
 fn files() -> SidebarModel {
     let mut m = SidebarModel::default();
-    m.set_files(
+    m.files_fixture(
         Path::new("book"),
         [
             "main.typ",
@@ -35,7 +35,7 @@ fn titles(m: &SidebarModel) -> Vec<&str> {
 fn nested_entry_expands_only_ancestors_and_collapse_survives_refresh() {
     let mut m = SidebarModel::default();
     let refresh = |m: &mut SidebarModel| {
-        m.set_files(
+        m.files_fixture(
             Path::new("book"),
             [
                 "src/sub/main.typ",
@@ -154,7 +154,7 @@ fn tree_keys_and_dependency_pin_keep_open_separate_from_main() {
 fn search_caps_batches_and_preserves_identity_on_refresh() {
     let mut m = SidebarModel::default();
     let paths = || (0..10_000).map(|i| PathBuf::from(format!("chapter/{i:05}.typ")));
-    m.set_files(
+    m.files_fixture(
         Path::new("root"),
         paths(),
         Path::new("chapter/00000.typ"),
@@ -166,7 +166,7 @@ fn search_caps_batches_and_preserves_identity_on_refresh() {
     assert_eq!(m.rows(12000..12020).count(), 0);
     let selected = m.row(1428).unwrap().id;
     m.select(selected);
-    m.set_files(
+    m.files_fixture(
         Path::new("root"),
         paths().rev(),
         Path::new("chapter/00000.typ"),
@@ -220,7 +220,7 @@ fn source_structure_and_folded_highlight_are_independent_from_focus() {
     let mut m = SidebarModel::default();
     let build = BuildId::new(1, 1);
     m.show(Outline);
-    assert!(m.set_source(build, &source, Path::new("book.typ")));
+    assert!(m.source_fixture(build, &source, Path::new("book.typ")));
     assert_eq!(titles(&m), ["Chapter", "高斯积分", "Result"]);
     for kind in [
         OutlineKind::Equation,
@@ -267,10 +267,10 @@ fn source_categories_preserve_folds_query_and_utf8_targets() {
     );
     let mut m = SidebarModel::default();
     m.show(Outline);
-    assert!(m.set_source(BuildId::new(3, 1), &src, Path::new("book.typ")));
-    assert!(m.outline_kind_enabled(Heading));
+    assert!(m.source_fixture(BuildId::new(3, 1), &src, Path::new("book.typ")));
+    assert!(m.categories.contains(Heading));
     for kind in [Figure, Table, Equation, Label] {
-        assert!(!m.outline_kind_enabled(kind));
+        assert!(!m.categories.contains(kind));
     }
     assert_eq!(titles(&m), ["章", "Details", "End"]);
     assert!(!m.row(1).unwrap().has_children);
@@ -291,8 +291,8 @@ fn source_categories_preserve_folds_query_and_utf8_targets() {
     m.show(Files);
     m.search("unrelated".into());
     m.show(Outline);
-    assert!(m.outline_kind_enabled(Table));
-    assert!(!m.outline_kind_enabled(Heading));
+    assert!(m.categories.contains(Table));
+    assert!(!m.categories.contains(Heading));
     assert_eq!(m.state(Outline).query, "Data");
     assert!(
         matches!(m.execute(Command::Enter),Some(Action::Intent(AppIntent::JumpToSource(loc)))
@@ -351,7 +351,7 @@ fn compiled_filters_keep_repeated_table_instances_and_page_badges() {
     let mut m = SidebarModel::default();
     m.show(Outline);
     let build = BuildId::new(6, 2);
-    assert!(m.set_outline(build, &entries, &sources, &HashMap::new()));
+    assert!(m.outline_fixture(build, &entries, &sources, &HashMap::new()));
     assert_eq!(titles(&m), ["Data"]);
     m.toggle_outline_kind(Table);
     m.toggle_outline_kind(Heading);
@@ -369,7 +369,7 @@ fn compiled_filters_keep_repeated_table_instances_and_page_badges() {
         if loc.path == Path::new("included.typ") && loc.byte_offset == entries[1].byte_offset)
     );
     m.expect_build(BuildId::new(8, 1));
-    assert!(m.outline_kind_enabled(Table) && !m.outline_kind_enabled(Heading));
+    assert!(m.categories.contains(Table) && !m.categories.contains(Heading));
     assert!(m.is_empty());
 }
 
@@ -397,8 +397,8 @@ fn repeated_layout_instances_page_and_source_targets_and_stale_gate() {
     let mut m = SidebarModel::default();
     m.show(Outline);
     m.expect_build(build);
-    assert!(m.set_outline(build, &entries, &sources, &positions));
-    assert!(!m.set_source(build, &source, Path::new("h.typ")));
+    assert!(m.outline_fixture(build, &entries, &sources, &positions));
+    assert!(!m.source_fixture(build, &source, Path::new("h.typ")));
     m.follow_page(pos);
     m.follow_source(source.id(), 0);
     assert_eq!(m.highlighted(), Some(RowId(42)));
@@ -417,7 +417,7 @@ fn repeated_layout_instances_page_and_source_targets_and_stale_gate() {
     );
     assert!(!m.placement().visible);
     m.expect_build(BuildId::new(2, 4));
-    assert!(!m.set_outline(build, &entries, &sources, &positions));
+    assert!(!m.outline_fixture(build, &entries, &sources, &positions));
     assert_eq!(m.execute(Command::Preview), None);
     assert_eq!(m.execute(Command::Enter), None);
     m.expect_build(BuildId::new(3, 1));
@@ -517,7 +517,7 @@ fn import_placement_ignores_comments_and_nested_scopes() {
 fn refresh_keeps_later_search_page_and_keyboard_crosses_batch_boundary() {
     let mut m = SidebarModel::default();
     let refresh = |m: &mut SidebarModel| {
-        m.set_files(
+        m.files_fixture(
             Path::new("root"),
             (0..240).map(|i| PathBuf::from(format!("chapter-{i}.typ"))),
             Path::new("chapter-0.typ"),
@@ -549,7 +549,7 @@ fn pending_layout_keeps_old_badge_without_jumping_to_a_stale_page() {
     assert_eq!(entries[0].kind, OutlineKind::Heading);
     assert_eq!(entries[1].kind, OutlineKind::Equation);
     entries[0].page = Some(11);
-    m.set_outline(
+    m.outline_fixture(
         BuildId::new(1, 1),
         &entries,
         &SourceMap::new(),
@@ -557,7 +557,7 @@ fn pending_layout_keeps_old_badge_without_jumping_to_a_stale_page() {
     );
     let next = BuildId::new(1, 2);
     m.expect_build(next);
-    assert!(m.set_source(next, &src, Path::new("draft.typ")));
+    assert!(m.source_fixture(next, &src, Path::new("draft.typ")));
     m.execute(Command::Down);
     assert!(matches!(
         m.row(0).unwrap().kind,
@@ -574,4 +574,71 @@ fn pending_layout_keeps_old_badge_without_jumping_to_a_stale_page() {
         m.execute(Command::Enter),
         Some(Action::Intent(AppIntent::JumpToSource(_)))
     ));
+}
+
+impl SidebarModel {
+    /// Source provided by the VFS already contains Typst's incremental tree.
+    fn source_fixture(&mut self, build: BuildId, source: &Source, path: &Path) -> bool {
+        if self
+            .chapters
+            .build
+            .is_some_and(|id| id != build || !self.chapters.stale)
+        {
+            return false;
+        }
+        let chapters = Chapters::from_source(build, source, path, &self.chapters.pages);
+        self.install_outline(chapters);
+        true
+    }
+
+    /// Pass an empty positions map when only physical page numbers are known.
+    /// Keys are layout instance IDs. Source navigation uses the UTF-8 offset.
+    fn outline_fixture(
+        &mut self,
+        build: BuildId,
+        entries: &[OutlineEntry],
+        sources: &SourceMap,
+        positions: &HashMap<u64, PagePosition>,
+    ) -> bool {
+        if self.chapters.build.is_some_and(|id| id != build) {
+            return false;
+        }
+        let chapters = Chapters::prepare(build, entries, sources, positions, None);
+        self.install_outline(chapters);
+        true
+    }
+
+    fn install_outline(&mut self, mut chapters: Chapters) {
+        let nodes = self.categories.nodes(&chapters.rows);
+        chapters.applied = self.categories;
+        self.list_mut(SidebarTab::Outline).replace(nodes);
+        self.swap_chapters(&mut chapters);
+        self.retire(chapters);
+    }
+
+    fn missing_main(&self) -> bool {
+        self.main
+            .as_ref()
+            .is_some_and(|path| !self.list(SidebarTab::Files).contains(index::id(path)))
+    }
+
+    /// Supply relative paths, or absolute paths under root. Intents carry
+    /// absolute paths when root is absolute.
+    fn files_fixture(
+        &mut self,
+        root: &Path,
+        files: impl IntoIterator<Item = PathBuf>,
+        main: &Path,
+        dependencies: &[PathBuf],
+    ) {
+        self.file_root(root);
+        self.set_main(Some(root.join(main)));
+        self.list_mut(SidebarTab::Files)
+            .replace(index::project_nodes(
+                root,
+                files,
+                dependencies,
+                &Default::default(),
+            ));
+    }
 }

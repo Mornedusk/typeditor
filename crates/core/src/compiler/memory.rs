@@ -97,6 +97,7 @@ impl Policy {
         self.update(now, warning, idle)
     }
 
+    #[cfg(test)]
     fn alert(&mut self, now: Instant, alert: Pressure, idle: bool) -> Option<usize> {
         self.alert = alert;
         self.update(now, alert == Pressure::Warning, idle)
@@ -147,6 +148,7 @@ pub(super) enum Event {
     Open,
     Close,
     Finished,
+    #[cfg(test)]
     Alert(Pressure),
     Retire(Arc<Published>),
     World(Arc<dyn FrozenWorld>),
@@ -196,6 +198,7 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
                 closing = projects == 0;
             }
             Some(Event::Finished) => age = policy.finish(),
+            #[cfg(test)]
             Some(Event::Alert(alert)) => age = policy.alert(now, alert, idle),
             Some(Event::Retire(p)) => retired.publication(&p),
             Some(Event::World(world)) => retired.world(&world),

@@ -164,7 +164,7 @@ impl LayoutIndex {
     }
 
     /// Half-open physical candidate range, including both slots of each
-    /// intersecting row. Use visible_pages for exact 2D intersections.
+    /// intersecting row. Use visible_pages_at for exact 2D intersections.
     pub fn visible(&self, v: Viewport) -> Range<usize> {
         if v.height <= 0. || v.width <= 0. || !v.scale().is_finite() || v.zoom <= 0. {
             return 0..0;
@@ -194,38 +194,88 @@ impl LayoutIndex {
         })
     }
 
-    pub fn visible_pages(&self, v: Viewport, bucket: i16) -> Arc<[VisiblePage]> {
-        let p = f64::from(density(bucket));
-        let axis = |start: f64, length: f64, limit: f64| {
-            if start >= limit || start + length <= 0. || length <= 0. {
-                return None;
-            }
-            let scale = p / v.scale();
-            let max = (length * scale).round().max(1.) as u32;
-            let a = ((-start * scale).floor() as u32).min(max - 1);
-            let b = (((limit - start) * scale).ceil() as u32).clamp(a + 1, max);
-            Some((a, b - a))
-        };
-        // Build ordinary single/spread windows on the stack. The returned
-        // contract Arc is the only allocation on this common path.
+    /// Measure on the renderer's grid. Both the visibility cut and the
+    /// placed quad share these integer extents, including f32 half-pixel ties.
+    pub(crate) fn device_page(
+        &self,
+        index: usize,
+        v: Viewport,
+        scale: f64,
+        origin: (f64, f64),
+    ) -> Option<DevicePage> {
+        let meta = self.pages.page(index)?;
+        let r = self.rect(index, v)?;
+        let size = typst::layout::Size::new(
+            typst::layout::Abs::pt(meta.width_pt),
+            typst::layout::Abs::pt(meta.height_pt),
+        );
+        let full = super::raster::dimensions_at(size, (scale * v.scale()) as f32)?;
+        let snap = |x: f64, o: f64| ((x + o) * scale).round() - o * scale;
+        Some(DevicePage {
+            x: snap(r.x, origin.0),
+            y: snap(r.y, origin.1),
+            full,
+        })
+    }
+
+    /// For RenderEngine::demand_native, use the same density as the raster.
+    pub fn visible_pages_at(&self, v: Viewport, density: f32) -> Arc<[VisiblePage]> {
+        self.visible_in_window(v, f64::from(density) / v.scale(), (0., 0.))
+    }
+
+    // A snapped origin plus an independently rounded extent can reach a
+    // device pixel past the logical row. Include its neighbors before the
+    // exact intersection, so a one-pixel sliver is still paintable.
+    pub(crate) fn device_candidates(&self, v: Viewport) -> Range<usize> {
+        let rows = self.visible(v);
+        rows.start.saturating_sub(v.stride())..(rows.end + v.stride()).min(self.pages.len())
+    }
+
+    pub(crate) fn visible_in_window(
+        &self,
+        v: Viewport,
+        scale: f64,
+        origin: (f64, f64),
+    ) -> Arc<[VisiblePage]> {
         let pages: smallvec::SmallVec<[VisiblePage; 8]> = self
-            .visible(v)
+            .device_candidates(v)
             .filter_map(|i| {
-                let r = self.rect(i, v)?;
-                let (x, width) = axis(r.x, r.width, v.width)?;
-                let (y, height) = axis(r.y, r.height, v.height)?;
+                let page = self.device_page(i, v, scale, origin)?;
                 Some(VisiblePage {
                     page_1based: (i + 1) as u32,
-                    region: TileRect {
-                        x,
-                        y,
-                        width,
-                        height,
-                    },
+                    region: page.intersection(v, scale)?,
                 })
             })
             .collect();
         Arc::from(pages.as_slice())
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(crate) fn hit_device(
+        &self,
+        v: Viewport,
+        scale: f64,
+        origin: (f64, f64),
+        x: f64,
+        y: f64,
+    ) -> Option<PagePosition> {
+        if !(0.0..v.width).contains(&x) || !(0.0..v.height).contains(&y) {
+            return None;
+        }
+        let row = self.first_row(v, y + v.scroll_y);
+        (row.saturating_sub(1) * v.stride()..(row + 2) * v.stride()).find_map(|i| {
+            let page = self.device_page(i, v, scale, origin)?;
+            let meta = self.pages.page(i)?;
+            let dx = x * scale - page.x;
+            let dy = y * scale - page.y;
+            ((0.0..f64::from(page.full.width)).contains(&dx)
+                && (0.0..f64::from(page.full.height)).contains(&dy))
+            .then(|| PagePosition {
+                page_1based: (i + 1) as u32,
+                x_pt: dx * meta.width_pt / f64::from(page.full.width),
+                y_pt: dy * meta.height_pt / f64::from(page.full.height),
+            })
+        })
     }
 
     pub fn hit_test(&self, v: Viewport, x: f64, y: f64) -> Option<PagePosition> {
@@ -379,5 +429,29 @@ impl LayoutIndex {
             scaled(anchor.screen.0, anchor.viewport.0, v.width),
             scaled(anchor.screen.1, anchor.viewport.1, v.height),
         ))
+    }
+}
+
+pub(crate) struct DevicePage {
+    pub x: f64,
+    pub y: f64,
+    pub full: TileRect,
+}
+
+impl DevicePage {
+    pub fn intersection(&self, v: Viewport, scale: f64) -> Option<TileRect> {
+        let axis = |start: f64, max: u32, limit: f64| {
+            let first = (-start).floor() as u32;
+            let end = (((limit * scale) - start).ceil() as u32).min(max);
+            (first < end).then(|| (first, end - first))
+        };
+        let (x, width) = axis(self.x, self.full.width, v.width)?;
+        let (y, height) = axis(self.y, self.full.height, v.height)?;
+        Some(TileRect {
+            x,
+            y,
+            width,
+            height,
+        })
     }
 }

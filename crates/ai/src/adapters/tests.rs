@@ -1,10 +1,33 @@
 use super::*;
 use crate::{HarnessCapabilities, ProtocolKind};
 use std::{
-    env,
+    env, fs, io,
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+pub(super) struct TempDir(pub(super) PathBuf);
+
+impl TempDir {
+    pub(super) fn new() -> io::Result<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "typeditor-probe-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = env::temp_dir().join(name);
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 struct TestAdapter;
 
@@ -61,8 +84,51 @@ fn registration_dispatches_by_adapter_id_and_preserves_order() {
     assert_eq!(registry.default_profiles(), [profile.clone()]);
     profile.id = "another-instance".into();
     assert_eq!(registry.probe_profile(&profile).message, "测试适配器未连接");
+    profile.enabled = false;
+    assert_eq!(registry.probe_profile(&profile), probe::disabled());
+    profile.enabled = true;
     profile.adapter_id = "missing".into();
     assert!(!registry.probe_profile(&profile).available);
+}
+
+#[test]
+fn disabled_profile_never_invokes_configured_executable() -> io::Result<()> {
+    let temp = TempDir::new()?;
+    #[cfg(windows)]
+    let (name, script) = (
+        "probe.cmd",
+        "@echo off\r\necho invoked>>marker\r\necho version-1\r\n",
+    );
+    #[cfg(unix)]
+    let (name, script) = (
+        "probe",
+        "#!/bin/sh\necho invoked >> marker\necho version-1\n",
+    );
+    let program = temp.0.join(name);
+    let marker = temp.0.join("marker");
+    fs::write(&program, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    }
+    let registry = HarnessRegistry::with_builtins();
+    let mut profile = registry.new_custom_profile("local".into(), "本地助手".into());
+    profile.executable_path = Some(program);
+    profile.working_dir = Some(temp.0.clone());
+    profile.enabled = false;
+    let report = registry.probe_profile(&profile);
+    assert!(!report.available && report.resolved_path.is_none() && report.version.is_none());
+    assert!(report.message.contains("已禁用"));
+    assert_eq!(CustomHarness.probe(&profile), report);
+    assert!(!marker.try_exists()?);
+
+    // Positive control: the same script, path and workdir must really run.
+    profile.enabled = true;
+    let report = registry.probe_profile(&profile);
+    assert!(report.available, "{report:?}");
+    assert_eq!(fs::read_to_string(&marker)?.trim(), "invoked");
+    Ok(())
 }
 
 #[test]

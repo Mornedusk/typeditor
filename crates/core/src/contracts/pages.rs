@@ -1,4 +1,6 @@
-use std::ops::{Range, RangeInclusive};
+#[cfg(test)]
+use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 use thiserror::Error;
 
@@ -80,10 +82,6 @@ impl PageIndex {
         self.heights.is_empty()
     }
 
-    pub fn total_height_pt(&self) -> f64 {
-        self.heights_prefix[self.len()]
-    }
-
     pub fn page(&self, index: usize) -> Option<PageMeta> {
         Some(PageMeta {
             width_pt: *self.widths.get(index)?,
@@ -91,9 +89,16 @@ impl PageIndex {
             structural_hash: self.structural_hashes[index],
         })
     }
+}
+
+#[cfg(test)]
+impl PageIndex {
+    pub(super) fn total_height_pt(&self) -> f64 {
+        self.heights_prefix[self.len()]
+    }
 
     /// Exact boundaries belong to the following non-empty page.
-    pub fn page_at_y(&self, y_pt: f64) -> Option<usize> {
+    pub(super) fn page_at_y(&self, y_pt: f64) -> Option<usize> {
         if !(0.0..self.total_height_pt()).contains(&y_pt) {
             return None;
         }
@@ -102,7 +107,7 @@ impl PageIndex {
 
     /// Minimal contiguous candidate range intersecting [top, bottom).
     /// Interior zero-height pages may occur in the result.
-    pub fn visible_range(&self, top: f64, bottom: f64) -> Range<usize> {
+    pub(super) fn visible_range(&self, top: f64, bottom: f64) -> Range<usize> {
         if top.is_nan() || bottom.is_nan() || bottom <= top {
             return 0..0;
         }

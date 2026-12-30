@@ -302,7 +302,6 @@ mod tests {
         )?);
         let compiler = Compiler::new(vfs.clone())?;
         let rx = compiler.subscribe();
-        assert!(compiler.latest_dependency_graph().is_none());
         let id = vfs.build_id();
         compiler.request(id, BuildTrigger::Initial)?;
         rx.recv_timeout(Duration::from_secs(30))?;
@@ -314,10 +313,6 @@ mod tests {
             publication.diagnostics
         );
         let graph = compiler.dependency_graph(id)?;
-        assert!(Arc::ptr_eq(
-            &graph,
-            &compiler.latest_dependency_graph().unwrap()
-        ));
         assert_eq!(graph.build_id, id);
         assert_eq!(graph.main, Some(vfs.main()));
         assert_eq!(graph.nodes.len(), 7);
@@ -381,7 +376,7 @@ mod tests {
         compiler.request(vfs.build_id(), BuildTrigger::Initial)?;
         rx.recv_timeout(Duration::from_secs(30))?;
         assert_eq!(compiler.latest().unwrap().outcome, CompileOutcome::Failure);
-        let graph = compiler.latest_dependency_graph().unwrap();
+        let graph = compiler.dependency_graph(vfs.build_id())?;
         assert_eq!(graph.nodes.len(), 2);
         assert_eq!(graph.edges.len(), 2);
         assert_eq!(graph.edges[0].from, vfs.main());

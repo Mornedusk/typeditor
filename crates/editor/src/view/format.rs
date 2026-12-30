@@ -29,6 +29,19 @@ pub(super) struct Formatting {
     serial: u64,
 }
 
+impl Formatting {
+    pub(super) fn abort(&mut self, file_id: FileId, cx: &mut Context<EditorView>) {
+        if self.save {
+            cx.emit(SaveAborted { file_id });
+        }
+        *self = Self {
+            serial: self.serial.wrapping_add(1),
+            on_save: self.on_save,
+            ..Default::default()
+        };
+    }
+}
+
 struct Change {
     range: Range<usize>,
     insert: String,
@@ -146,9 +159,6 @@ impl EditorView {
         self.format.on_save = enabled;
         cx.notify();
     }
-    pub fn format_on_save(&self) -> bool {
-        self.format.on_save
-    }
     pub fn format_status(&self) -> FormatStatus {
         self.format.status
     }
@@ -157,6 +167,7 @@ impl EditorView {
     /// before calling. A stale result is reported via format_status().
     pub fn request_save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.is_composing(cx) {
+            cx.emit(SaveAborted { file_id: self.id });
             return false;
         }
         if self.format.on_save {
@@ -200,6 +211,9 @@ impl EditorView {
                 let save = std::mem::take(&mut this.format.save);
                 if !can_apply(rev, this.rev, this.is_composing(cx)) {
                     this.format.status = FormatStatus::Stale;
+                    if save {
+                        cx.emit(SaveAborted { file_id: this.id });
+                    }
                     cx.notify();
                     return;
                 }
@@ -217,9 +231,15 @@ impl EditorView {
                 }
                 // Preserve ordering between the transaction and the save event.
                 if save {
+                    let file_id = this.id;
+                    let formatted_rev = this.rev;
                     cx.defer_in(window, move |this, _, cx| {
-                        if this.format.serial == serial {
+                        if this.format.serial == serial
+                            && can_apply(formatted_rev, this.rev, this.is_composing(cx))
+                        {
                             this.emit_save(cx);
+                        } else if this.id != file_id || !this.format.save {
+                            cx.emit(SaveAborted { file_id });
                         }
                     });
                 }

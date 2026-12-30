@@ -5,11 +5,18 @@ mod assistant;
 mod chrome;
 mod dialogs;
 mod drawer;
+mod menus;
+mod perf_hud;
+mod status_bar;
+mod surface;
+mod units;
+use units::{format_bytes, format_mib};
 mod explorer;
 mod export;
 mod headless;
 mod launch;
 pub use launch::run_cli;
+mod closing;
 mod media;
 mod navigation;
 mod project;
@@ -39,7 +46,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 use typeditor_core::{
     compiler::{Compiler, MemoryStatus, Pressure},
@@ -48,7 +55,10 @@ use typeditor_core::{
 };
 use typeditor_editor::{
     contracts::{EditorEvent, SyntaxMode},
-    view::{CursorSettled, EditorDocument, EditorView, SaveReady},
+    view::{
+        CursorSettled, EditorContextMenuRequested, EditorDocument, EditorView, SaveAborted,
+        SaveReady,
+    },
 };
 use typeditor_export::contracts::{
     ExportFormat, ExportJobRequest, ExportOutcome, ExportProgress, ExportVersion, PdfStandard,
@@ -56,7 +66,7 @@ use typeditor_export::contracts::{
 use typeditor_preview::contracts::{PaperColorMode, PreviewCommand, PreviewViewMode};
 #[cfg(feature = "desktop")]
 use typeditor_preview::{
-    canvas::{CanvasEvent, ExportPreset, PreviewCanvas},
+    canvas::{CanvasEvent, PreviewAdmissionPolicy, PreviewCanvas},
     contracts::PreviewController,
     layout::RenderEngine,
 };
@@ -70,7 +80,8 @@ use typeditor_theme::tokens::{
 };
 use typeditor_theme::{
     contracts::{
-        I18nBundle, Locale, TextKey as K, ThemeMode, ThemeProvider, Translator, UiColorTokens,
+        I18nBundle, Locale, TAB_RADIUS, TextKey as K, ThemeMode, ThemeProvider, Translator,
+        UiColorTokens,
     },
     tokens::{METRICS, PILL, Theme},
 };
@@ -117,7 +128,7 @@ fn run_desktop(path: Option<launch::Open>, ready: impl FnOnce(WindowReplay) + 's
             let task = cx.open_window(options, move |window, cx| {
                 window.set_window_title(bundle.text(K::AppName));
                 let shell = cx.new(|cx| Workbench::new(settings, bundle, window, cx));
-                ready(shell.read(cx).replay.driver());
+                ready(shell.read(cx).activity.replay.driver());
                 let weak = shell.downgrade();
                 window.on_window_should_close(cx, move |w, cx| {
                     weak.update(cx, |s, cx| s.can_close(w, cx)).unwrap_or(true)
@@ -162,64 +173,104 @@ impl Tab {
     }
 }
 
-pub struct Workbench {
-    focus: FocusHandle,
-    restore: Option<FocusHandle>,
-    settings: Settings,
-    theme: Theme,
-    tr: I18nBundle,
+struct WorkspaceSession {
     sidebar: Entity<Sidebar>,
+    drawer: Drawer,
+    export: Export,
     project: Option<Project>,
     folder: Option<explorer::Explorer>,
     tabs: Vec<Tab>,
     media: Vec<media::MediaTab>,
     active: Option<TabId>,
     close_queue: VecDeque<TabId>,
-    close_after_save: Option<FileId>,
-    history: title::History,
+    closing: Option<closing::CloseTransaction>,
+    close_serial: u64,
+    loading: bool,
+    generation: u64,
+    #[cfg(feature = "desktop")]
+    canvas: Option<Entity<PreviewCanvas>>,
+    updates: Option<Task<()>>,
+}
+
+struct LayoutState {
     preview_visible: bool,
-    assistant_open: bool,
-    references: Vec<assistant::Reference>,
-    welcome_tab: K,
-    welcome_search: Entity<InputState>,
     window_active: bool,
     resize_origin: Option<(Point<Pixels>, f32)>,
     width_dirty: bool,
-    draft: Entity<gpui_component::input::TextareaState>,
-    layout: LayoutPreset,
+    preset: LayoutPreset,
     fraction: f32,
     temporary: bool,
     fit: f32,
     scale_factor: f32,
-    loading: bool,
-    generation: u64,
+}
+
+#[derive(Default)]
+struct NavSync {
+    history: title::History,
     nav_serial: u64,
     follow_serial: u64,
     settled: Option<navigation::ForwardJump>,
-    #[cfg(feature = "desktop")]
-    canvas: Option<Entity<PreviewCanvas>>,
-    drawer: Drawer,
+}
+
+struct OverlayState {
+    restore: Option<FocusHandle>,
     hud: bool,
     modal: Option<Modal>,
+    menu: Option<menus::ActiveMenu>,
     input: Entity<InputState>,
     export_input: Entity<InputState>,
     palette: Palette,
-    export: Export,
-    notice: Option<(K, String)>,
+    notice: Option<K>,
+}
+
+struct AssistantState {
+    open: bool,
+    origin: Option<PathBuf>,
+    refused: bool,
+    references: Vec<assistant::Reference>,
+    draft: Entity<gpui_component::input::TextareaState>,
+}
+
+struct WelcomeState {
+    tab: K,
+    search: Entity<InputState>,
+}
+
+struct ActivityState {
     started: Instant,
-    activity_pending: bool,
-    updates: Option<Task<()>>,
+    pending: bool,
     perf: PerfSnapshot,
     memory: MemoryStatus,
     replay: replay::Port,
-    _subscriptions: Vec<Subscription>,
 }
-impl Workbench {
-    fn new(settings: Settings, tr: I18nBundle, w: &mut Window, cx: &mut Cx) -> Self {
-        let theme = settings.theme();
-        let focus = cx.focus_handle();
+
+pub struct Workbench {
+    focus: FocusHandle,
+    settings: Settings,
+    theme: Theme,
+    tr: I18nBundle,
+    _subscriptions: Vec<Subscription>,
+    session: WorkspaceSession,
+    layout: LayoutState,
+    nav: NavSync,
+    overlay: OverlayState,
+    assistant: AssistantState,
+    home: WelcomeState,
+    activity: ActivityState,
+}
+impl WorkspaceSession {
+    fn new(
+        theme: Theme,
+        tr: &I18nBundle,
+        settings: &Settings,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Self {
         let sidebar = cx.new(|cx| Sidebar::new(&theme, tr.clone(), w, cx));
         sidebar.update(cx, |v, cx| {
+            v.set_island_frame(|mode, child| {
+                surface::island(Theme::new(mode), child).into_any_element()
+            });
             v.update_model(cx, |m| m.set_pinned(settings.pinned))
         });
         if settings.packages().cache != typeditor_sidebar::panels::PackagePaths::default().cache {
@@ -227,50 +278,43 @@ impl Workbench {
                 side.reload_packages(settings.packages(), false, cx)
             })
         }
-        let input = cx.new(|cx| InputState::new(w, cx));
-        let export_input = cx.new(|cx| InputState::new(w, cx));
-        let weak = cx.weak_entity();
-        let welcome_search =
-            cx.new(|cx| InputState::new(w, cx).placeholder(tr.text(K::SearchProjects).to_owned()));
-        let subscriptions = vec![
-            cx.subscribe(&welcome_search, |_, _, _: &InputEvent, cx| cx.notify()),
-            cx.intercept_keystrokes(move |event, w, cx| {
-                let _ = weak.update(cx, |s, cx| s.shortcut(event, w, cx));
-            }),
-            cx.subscribe_in(
-                &sidebar,
-                w,
-                |s, _, event: &SidebarEvent, w, cx| match event {
-                    SidebarEvent::Intent(intent) => s.intent(intent.clone(), w, cx),
-                    SidebarEvent::FocusEditor => s.focus_editor(w, cx),
-                    SidebarEvent::LayoutChanged => cx.notify(),
-                    SidebarEvent::Scope(scope) => s.change_scope(*scope, cx),
-                    SidebarEvent::Locate => s.locate_current(w, cx),
-                    SidebarEvent::Expand(path) => s.expand(path.clone(), None, w, cx),
-                    SidebarEvent::NewItem { directory, folder } => {
-                        s.new_item(directory.clone(), *folder, w, cx)
-                    }
-                },
-            ),
-            cx.subscribe(&export_input, |s, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) && !s.export.busy() {
-                    s.export.invalidate();
-                    cx.notify()
-                }
-            }),
-            cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| match event {
-                InputEvent::Change => {
-                    if matches!(s.modal, Some(Modal::Palette)) {
-                        s.search(w, cx)
-                    }
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } if !s.input.read(cx).is_composing() => {
-                    s.confirm(w, cx)
-                }
-                _ => {}
-            }),
-        ];
+        Self {
+            sidebar,
+            drawer: Drawer::default(),
+            export: Export::default(),
+            project: None,
+            folder: None,
+            tabs: vec![],
+            media: vec![],
+            active: None,
+            close_queue: VecDeque::new(),
+            closing: None,
+            close_serial: 0,
+            loading: false,
+            generation: 0,
+            #[cfg(feature = "desktop")]
+            canvas: None,
+            updates: None,
+        }
+    }
+}
+impl LayoutState {
+    fn new(w: &Window) -> Self {
+        Self {
+            preview_visible: true,
+            window_active: w.is_window_active(),
+            resize_origin: None,
+            width_dirty: false,
+            preset: LayoutPreset::Split,
+            fraction: METRICS.editor_fraction,
+            temporary: false,
+            fit: -1.,
+            scale_factor: w.scale_factor(),
+        }
+    }
+}
+impl ActivityState {
+    fn new(w: &mut Window, cx: &mut Cx) -> Self {
         let started = Instant::now();
         let replay = replay::Port::new(started);
         let actions = replay.wakeups();
@@ -285,60 +329,101 @@ impl Workbench {
             }
         })
         .detach();
-        let shell = Self {
-            focus,
-            restore: None,
-            settings,
-            theme,
-            tr,
-            sidebar,
-            project: None,
-            folder: None,
-            tabs: vec![],
-            media: vec![],
-            active: None,
-            close_queue: VecDeque::new(),
-            close_after_save: None,
-            history: title::History::default(),
-            preview_visible: true,
-            assistant_open: false,
-            references: vec![],
-            welcome_tab: K::WelcomeProjects,
-            welcome_search,
-            window_active: w.is_window_active(),
-            resize_origin: None,
-            width_dirty: false,
-            draft: cx.new(|cx| gpui_component::input::TextareaState::new(w, cx).rows(9)),
-            layout: LayoutPreset::Split,
-            fraction: METRICS.editor_fraction,
-            temporary: false,
-            fit: -1.,
-            scale_factor: w.scale_factor(),
-            loading: false,
-            generation: 0,
-            nav_serial: 0,
-            follow_serial: 0,
-            settled: None,
-            #[cfg(feature = "desktop")]
-            canvas: None,
-            drawer: Drawer::default(),
-            hud: false,
-            modal: None,
-            input,
-            export_input,
-            palette: Palette::default(),
-            export: Export::default(),
-            notice: None,
+        Self {
             started,
-            activity_pending: false,
-            updates: None,
+            pending: false,
             perf: PerfSnapshot::default(),
             memory: MemoryStatus::default(),
             replay,
-            _subscriptions: subscriptions,
+        }
+    }
+}
+impl Workbench {
+    fn new(settings: Settings, tr: I18nBundle, w: &mut Window, cx: &mut Cx) -> Self {
+        let theme = settings.theme();
+        let mut shell = Self {
+            session: WorkspaceSession::new(theme, &tr, &settings, w, cx),
+            layout: LayoutState::new(w),
+            nav: NavSync::default(),
+            activity: ActivityState::new(w, cx),
+            overlay: OverlayState {
+                restore: None,
+                hud: false,
+                modal: None,
+                menu: None,
+                input: cx.new(|cx| InputState::new(w, cx)),
+                export_input: cx.new(|cx| InputState::new(w, cx)),
+                palette: Palette::default(),
+                notice: None,
+            },
+            assistant: AssistantState::new(None, w, cx),
+            home: WelcomeState {
+                tab: K::WelcomeProjects,
+                search: cx.new(|cx| {
+                    InputState::new(w, cx).placeholder(tr.text(K::SearchProjects).to_owned())
+                }),
+            },
+            focus: cx.focus_handle(),
+            settings,
+            theme,
+            tr,
+            _subscriptions: vec![],
         };
+        shell._subscriptions = shell.bind_inputs(w, cx);
         shell.install_menus(cx);
         shell
+    }
+    fn bind_inputs(&self, w: &mut Window, cx: &mut Cx) -> Vec<Subscription> {
+        let weak = cx.weak_entity();
+        vec![
+            cx.subscribe(&self.home.search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.intercept_keystrokes(move |event, w, cx| {
+                let _ = weak.update(cx, |s, cx| s.shortcut(event, w, cx));
+            }),
+            cx.subscribe_in(
+                &self.session.sidebar,
+                w,
+                |s, _, event: &SidebarEvent, w, cx| match event {
+                    SidebarEvent::Intent(intent) => s.intent(intent.clone(), w, cx),
+                    SidebarEvent::FocusEditor => s.focus_editor(w, cx),
+                    SidebarEvent::LayoutChanged => cx.notify(),
+                    SidebarEvent::Scope(scope) => s.change_scope(*scope, cx),
+                    SidebarEvent::Locate => s.locate_current(w, cx),
+                    SidebarEvent::Expand(path) => s.expand(path.clone(), None, w, cx),
+                    SidebarEvent::FileMenu {
+                        position,
+                        id,
+                        kind,
+                        path,
+                    } => s.file_menu(*position, *id, *kind, path, w, cx),
+                },
+            ),
+            cx.subscribe(
+                &self.overlay.export_input,
+                |s, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) && !s.session.export.busy() {
+                        s.session.export.invalidate();
+                        cx.notify()
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &self.overlay.input,
+                w,
+                |s, _, event: &InputEvent, w, cx| match event {
+                    InputEvent::Change => {
+                        if matches!(s.overlay.modal, Some(Modal::Palette)) {
+                            s.search(w, cx)
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !s.overlay.input.read(cx).is_composing() => {
+                        s.confirm(w, cx)
+                    }
+                    _ => {}
+                },
+            ),
+        ]
     }
     fn t(&self, k: K) -> String {
         if k == K::DrawerBuildLog && self.tr.text(k) == k.zh_cn() {
@@ -350,9 +435,10 @@ impl Workbench {
         *self.theme.ui()
     }
     fn active(&self) -> Option<&Tab> {
-        self.tabs
+        self.session
+            .tabs
             .iter()
-            .find(|t| Some(TabId::Text(t.id)) == self.active)
+            .find(|t| Some(TabId::Text(t.id)) == self.session.active)
     }
     fn editor(&self) -> Option<Editor> {
         self.active().map(|t| t.view.clone())
@@ -366,39 +452,39 @@ impl Workbench {
     }
     fn notify_error(&mut self, key: K, detail: impl ToString, cx: &mut Cx) {
         tracing::warn!(?key,detail=%detail.to_string());
-        self.notice = Some((key, String::new()));
+        self.overlay.notice = Some(key);
         cx.notify();
     }
     fn now(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        self.activity.started.elapsed().as_millis() as u64
     }
     // Compiler, VFS and replay inputs wake the window themselves. A timer
     // exists only for visible metrics, export progress or a replay in flight.
     fn schedule_activity(&mut self, w: &Window, cx: &mut Cx) {
-        if self.activity_pending {
+        if self.activity.pending {
             return;
         }
-        let ms = if self.replay.active() && !self.loading {
+        let ms = if self.activity.replay.active() && !self.session.loading {
             12
-        } else if self.export.busy() {
+        } else if self.session.export.busy() {
             60
-        } else if self.hud {
+        } else if self.overlay.hud {
             250
         } else {
             return;
         };
-        self.activity_pending = true;
+        self.activity.pending = true;
         cx.spawn_in(w, async move |view, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(ms))
                 .await;
             let _ = view.update_in(cx, |s, w, cx| {
-                s.activity_pending = false;
-                if s.replay.active() {
+                s.activity.pending = false;
+                if s.activity.replay.active() {
                     s.replay_step(w, cx);
                     s.refresh_project(w, cx);
                 }
-                if s.export.busy() {
+                if s.session.export.busy() {
                     s.poll_export(w, cx);
                 }
                 s.sample(cx);
@@ -418,6 +504,15 @@ fn work<T: Send + 'static>(
     done: impl FnOnce(&mut Workbench, T, &mut Window, &mut Cx) + 'static,
 ) {
     let task = cx.background_spawn(async move { job() });
+    deliver(w, cx, task, done)
+}
+
+fn deliver<T: Send + 'static>(
+    w: &Window,
+    cx: &mut Cx,
+    task: Task<T>,
+    done: impl FnOnce(&mut Workbench, T, &mut Window, &mut Cx) + 'static,
+) {
     cx.spawn_in(w, async move |view, cx| {
         let value = task.await;
         let _ = view.update_in(cx, |s, w, cx| done(s, value, w, cx));

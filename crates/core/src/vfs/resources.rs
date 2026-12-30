@@ -144,14 +144,7 @@ impl Packages {
                         Ok(_) => {
                             inner.packages.failed.lock().remove(&spec);
                             let _serial = inner.io.lock();
-                            let ids = inner
-                                .state
-                                .lock()
-                                .records
-                                .keys()
-                                .copied()
-                                .filter(|&id| package(id) == Some(&spec))
-                                .collect::<Vec<_>>();
+                            let ids = inner.state.lock().watched.package_inputs(&spec);
                             inner.refresh(ids, Refresh::Force);
                         }
                         Err(error) => {

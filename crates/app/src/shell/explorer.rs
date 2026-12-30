@@ -143,31 +143,37 @@ pub(super) fn reachable(graph: Option<&DependencyGraph>, main: PathBuf) -> Depen
 
 impl Workbench {
     fn explorer(&self) -> Option<&Explorer> {
-        self.project
+        self.session
+            .project
             .as_ref()
             .map(|p| &p.tree)
-            .or(self.folder.as_ref())
+            .or(self.session.folder.as_ref())
     }
     fn explorer_mut(&mut self) -> Option<&mut Explorer> {
-        self.project
+        self.session
+            .project
             .as_mut()
             .map(|p| &mut p.tree)
-            .or(self.folder.as_mut())
+            .or(self.session.folder.as_mut())
     }
     pub(super) fn browse(&mut self, tree: Explorer, w: &mut Window, cx: &mut Cx) {
-        self.nav_serial += 1;
+        self.nav.nav_serial += 1;
         self.close_canvas(w, cx);
-        self.tabs.clear();
+        self.session.tabs.clear();
         self.clear_media(w, cx);
-        self.active = None;
-        self.references.clear();
-        self.history = title::History::default();
-        retire(self.project.take(), cx);
-        self.sidebar.update(cx, |v, cx| {
+        self.session.active = None;
+        self.rotate_assistant(&tree.root, w, cx);
+        self.session.closing = None;
+        self.session.close_queue.clear();
+        self.dismiss_menu(w, cx);
+        self.session.drawer = Drawer::default();
+        self.nav.history = title::History::default();
+        retire(self.session.project.take(), cx);
+        self.session.sidebar.update(cx, |v, cx| {
             v.update_model(cx, |m| m.show(SidebarTab::Files))
         });
         w.set_window_title(&format!("{} · {}", name(&tree.root), self.t(K::AppName)));
-        self.folder = Some(tree);
+        self.session.folder = Some(tree);
         self.sync_files(cx);
         cx.notify()
     }
@@ -177,15 +183,16 @@ impl Workbench {
             scope: tree.scope,
             pages: tree.pages.values().map(|p| p.items.clone()).collect(),
             dependencies: self
+                .session
                 .project
                 .as_ref()
                 .map(|p| p.dependencies.clone())
                 .unwrap_or_default(),
         };
-        self.sidebar.update(cx, |s, cx| {
+        self.session.sidebar.update(cx, |s, cx| {
             s.queue_tree(
                 tree.root.clone(),
-                self.project.as_ref().map(|p| p.main().to_owned()),
+                self.session.project.as_ref().map(|p| p.main().to_owned()),
                 data,
                 cx,
             )
@@ -232,7 +239,7 @@ impl Workbench {
         } else {
             vec![rel.to_owned()]
         };
-        let vfs = self.project.as_ref().map(|p| p.vfs.clone());
+        let vfs = self.session.project.as_ref().map(|p| p.vfs.clone());
         let epoch = vfs.as_ref().map(|v| v.build_id().project_epoch);
         let current = root.clone();
         work(
@@ -244,7 +251,7 @@ impl Workbench {
                     .collect::<io::Result<Pages>>()
             },
             move |s, pages, _, cx| {
-                if s.project.as_ref().map(|p| p.wanted.project_epoch) != epoch {
+                if s.session.project.as_ref().map(|p| p.wanted.project_epoch) != epoch {
                     return;
                 }
                 let Some(tree) = s.explorer_mut().filter(|t| t.root == current) else {
@@ -258,7 +265,7 @@ impl Workbench {
                         }
                         s.sync_files(cx);
                         if let Some(p) = locate {
-                            s.sidebar.update(cx, |v, cx| v.locate_file(p, cx))
+                            s.session.sidebar.update(cx, |v, cx| v.locate_file(p, cx))
                         }
                     }
                     Err(e) => s.notify_error(K::OpenFailed, e, cx),

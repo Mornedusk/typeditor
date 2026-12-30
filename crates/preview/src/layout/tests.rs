@@ -39,6 +39,8 @@ fn snapshot(generation: u64, book: Vec<Page>) -> Arc<PreviewSnapshot> {
         })
         .collect::<Vec<_>>();
     Arc::new(PreviewSnapshot {
+        compiled_at_unix_ms: 0,
+        sequence: generation,
         id: BuildId::new(1, generation),
         doc: Arc::new(PagedDocument::new(
             book.into_iter().collect(),
@@ -176,7 +178,7 @@ fn randomized_3000_mixed_paper_matches_linear_rows() {
             assert!(index.visible(view).eq(expected));
             assert!(
                 index
-                    .visible_pages(view, 3)
+                    .visible_pages_at(view, geometry::density(3))
                     .iter()
                     .map(|p| p.page_1based)
                     .eq(actual_pages)
@@ -194,7 +196,7 @@ fn empty_zero_height_gap_and_unpaired_tail() {
         assert_eq!(empty.current_page(view), None);
         assert_eq!(empty.extent(view), (0., 0.));
         let zero = LayoutIndex::new(mixed(1));
-        assert!(zero.visible_pages(view, 0).is_empty());
+        assert!(zero.visible_pages_at(view, 1.).is_empty());
         assert_eq!(zero.hit_test(view, 450., 24.), None);
         let layout = LayoutIndex::new(mixed(5));
         let v = Viewport {
@@ -240,7 +242,7 @@ fn last_page_device_round_trip_and_pointer_zoom() {
             assert!((pos.x_pt - target.x_pt).abs() < 1e-8 && (pos.y_pt - target.y_pt).abs() < 1e-8);
             assert!(
                 index
-                    .visible_pages(next, dpi_bucket(next.zoom, dpi))
+                    .visible_pages_at(next, (next.scale() * dpi) as f32)
                     .iter()
                     .any(|p| p.page_1based == 3000)
             );
@@ -376,15 +378,7 @@ fn dark_paper_preserves_photos_and_vector_colors() {
 }
 
 #[test]
-fn premultiplied_conversion_transparent_and_fractional() {
-    for (mut pixel, want) in [
-        ([0, 0, 0, 0], [0, 0, 0, 0]),
-        ([34, 17, 99, 255], [99, 17, 34, 255]),
-        ([64, 32, 128, 128], [254, 63, 127, 128]),
-    ] {
-        swap_rgba_pa_to_bgra(&mut pixel);
-        assert_eq!(pixel, want);
-    }
+fn fractional_alpha_raster_has_straight_bgra_channels() {
     let p = page(2., 2., Color::from_u8(250, 110, 50, 128));
     let pixels = draw(&p, PaperColorMode::Standard);
     assert_eq!(&pixels.pixels()[..4], &[49, 109, 249, 128]);
@@ -462,10 +456,13 @@ fn changing_worker_count_preserves_running_jobs_and_limits_new_dispatch() {
     );
     engine.publish(Some(book.clone()));
     until(&mut engine, |e| e.indexed());
-    engine.set_pressure(true);
+    engine.set_admission_policy(PreviewAdmissionPolicy {
+        allow_prefetch: false,
+        allow_thumbnails: false,
+    });
     engine.set_worker_count(usize::MAX);
     assert_eq!(RenderEngine::worker_count_range(), 1..=2);
-    engine.demand(demand(&book, 1, 1..=6), &[]);
+    engine.demand_native(demand(&book, 1, 1..=6), &[], 1.);
     engine.pump();
     assert_eq!(engine.stats().active_workers, 2);
     let reserved = engine.stats().reserved;
@@ -487,7 +484,7 @@ fn changing_worker_count_preserves_running_jobs_and_limits_new_dispatch() {
     assert_eq!(pages, [1, 2, 3, 4, 5, 6]);
     assert_eq!(engine.stats().reserved, 0);
     assert_eq!(engine.stats().stale_drops, 0);
-    engine.demand(demand(&book, 2, 7..=12), &[]);
+    engine.demand_native(demand(&book, 2, 7..=12), &[], 1.);
     engine.pump();
     assert_eq!(engine.stats().active_workers, 1);
     engine.set_worker_count(2);
@@ -507,7 +504,7 @@ fn editing_one_page_with_forced_structural_collision_reuses_all_others() {
     let before = snapshot(1, sheets);
     let visible = [1, 1428, 3000];
     engine.publish(Some(before.clone()));
-    engine.demand(demand(&before, 1, visible), &[]);
+    engine.demand_native(demand(&before, 1, visible), &[], 1.);
     let first = settle(&mut engine);
     assert!(first.len() >= 3 && first.len() <= 7);
     let old = engine.stats().raster_count;
@@ -518,7 +515,7 @@ fn editing_one_page_with_forced_structural_collision_reuses_all_others() {
     changed[1427].fill = Smart::Custom(Some(Color::RED.into()));
     let after = snapshot(2, changed);
     engine.publish(Some(after.clone()));
-    engine.demand(demand(&after, 2, visible), &[]);
+    engine.demand_native(demand(&after, 2, visible), &[], 1.);
     let results = settle(&mut engine);
     let changed_pages = (1..=3000)
         .filter(|&page| engine.digest(page).unwrap() != identities[page as usize - 1])
@@ -536,13 +533,13 @@ fn moved_duplicate_pages_and_pure_span_changes_cost_zero_new_rasters() {
     let sheet = decorated(0, Color::BLACK);
     let a = snapshot(1, vec![sheet.clone(); 3]);
     engine.publish(Some(a.clone()));
-    engine.demand(demand(&a, 1, 1..=3), &[]);
+    engine.demand_native(demand(&a, 1, 1..=3), &[], 1.);
     let old = settle(&mut engine);
     assert_eq!(old.len(), 1);
     let identity = engine.digest(2).unwrap();
     let b = snapshot(2, vec![decorated(345, Color::BLACK); 6]);
     engine.publish(Some(b.clone()));
-    engine.demand(demand(&b, 2, 1..=6), &[]);
+    engine.demand_native(demand(&b, 2, 1..=6), &[], 1.);
     assert!(settle(&mut engine).is_empty());
     assert_eq!(engine.stats().raster_count, 1);
     assert_eq!(engine.nearest(identity, 5), Some(5));
@@ -563,16 +560,16 @@ fn bounded_queue_drops_running_and_ready_work_on_epoch_change() {
     until(&mut engine, |e| e.indexed());
     let mut d = demand(&doc, 1, 1..=110);
     d.target_page = Some(120);
-    engine.demand(d, &[]);
+    engine.demand_native(d, &[], 1.);
     engine.pump();
     assert_eq!(engine.stats().active_workers + engine.stats().queued, 64);
-    engine.demand(demand(&doc, 2, 1..=100), &[]);
+    engine.demand_native(demand(&doc, 2, 1..=100), &[], 1.);
     until(&mut engine, |e| e.stats().ready_items == 8);
     assert!(engine.stats().stale_drops > 0);
     assert!(engine.take_ready(1).is_none());
-    engine.demand(demand(&doc, 3, [120]), &[]);
+    engine.demand_native(demand(&doc, 3, [120]), &[], 1.);
     assert_eq!(engine.stats().ready, 0);
-    engine.demand(demand(&doc, 1, [15]), &[]);
+    engine.demand_native(demand(&doc, 1, [15]), &[], 1.);
     let fresh = settle(&mut engine);
     assert!(
         fresh
@@ -722,12 +719,12 @@ fn fast_scroll_suspends_neighbors_then_resumes_and_allows_thumbnails() {
     let mut d = demand(&doc, 1, [6]);
     d.velocity = -3.5;
     let start = Instant::now();
-    engine.demand(d.clone(), &[12]);
+    engine.demand_native(d.clone(), &[12], 1.);
     engine.pump();
     let stats = engine.stats();
     assert_eq!(stats.active_workers + stats.queued, 1);
     d.velocity = 0.;
-    engine.demand(d, &[12]);
+    engine.demand_native(d, &[12], 1.);
     let results = settle(&mut engine);
     assert_eq!(results.len(), 6);
     assert_eq!(results[0].page_1based, 6);
@@ -748,7 +745,7 @@ fn cancellation_before_allocation_and_close_during_render() {
     let doc = snapshot(1, vec![p]);
     engine.publish(Some(doc.clone()));
     until(&mut engine, |e| e.indexed());
-    engine.demand(demand(&doc, 1, [1]), &[]);
+    engine.demand_native(demand(&doc, 1, [1]), &[], 1.);
     engine.pump();
     assert!(engine.stats().reserved > 0);
     engine.publish(None);
@@ -872,19 +869,22 @@ fn pressure_and_same_digest_low_resolution_fallback() {
             .collect(),
     );
     engine.publish(Some(doc.clone()));
-    engine.set_pressure(true);
+    engine.set_admission_policy(PreviewAdmissionPolicy {
+        allow_prefetch: false,
+        allow_thumbnails: false,
+    });
     let mut d = demand(&doc, 1, [4]);
     d.bucket = 24;
-    engine.demand(d.clone(), &[8]);
+    engine.demand_native(d.clone(), &[8], 64.);
     let result = settle(&mut engine);
-    assert_eq!(result.len(), 1);
+    assert_eq!(result.len(), 2);
     let hit = engine.lookup(4, d.bucket, false).unwrap();
-    assert!(hit.low_resolution);
-    assert_eq!(hit.key, result[0].key);
+    assert!(hit.is_fallback);
+    assert!(result.iter().any(|out| out.key == hit.key));
     assert!(engine.lookup(8, d.bucket, true).is_none());
     d.paper = PaperColorMode::DarkPaper;
     d.view_epoch = ViewEpoch(2);
-    engine.demand(d, &[]);
+    engine.demand_native(d, &[], 1.);
     assert!(engine.lookup(4, 24, false).is_none());
     let dark = settle(&mut engine);
     assert_ne!(dark[0].key.page_digest, hit.key.page_digest);
@@ -939,12 +939,12 @@ fn retiring_key_cannot_be_readmitted_before_ack() {
     assert_eq!(engine.stats().budget, 256 << 20);
     let doc = snapshot(1, vec![page(100., 100., Color::BLUE)]);
     engine.publish(Some(doc.clone()));
-    engine.demand(demand(&doc, 1, [1]), &[]);
+    engine.demand_native(demand(&doc, 1, [1]), &[], 1.);
     let result = settle(&mut engine);
     let key = result[0].key;
     assert!(engine.evict(key));
     assert_eq!(engine.take_retired(), Some(key));
-    engine.demand(demand(&doc, 2, [1]), &[]);
+    engine.demand_native(demand(&doc, 2, [1]), &[], 1.);
     engine.pump();
     assert_eq!(engine.stats().raster_count, 1);
     assert!(engine.lookup(1, 0, false).is_none());
@@ -980,55 +980,18 @@ fn oversize_embedded_draw(side: f64) -> Page {
 }
 
 #[test]
-fn scratch_fallback_is_charged_once_and_reused_at_actual_bucket() {
-    let sheet = oversize_embedded_draw(1900.);
-    let digest = visual_digest(&sheet, PaperColorMode::Standard);
-    let nominal = plan(&sheet, digest, 0, false).unwrap();
-    assert_eq!(nominal.dpi_bucket, 0);
-    // The 159x131 page fits easily. The 1900pt image alone exceeds the
-    // 32 MiB worker allowance at 1 px/pt, but fits one quarter octave down.
-    let expected = plan(&sheet, digest, -1, false).unwrap();
-    let doc = snapshot(1, vec![sheet.clone()]);
+fn oversize_draw_is_cropped_instead_of_reducing_the_page() {
+    let doc = snapshot(1, vec![oversize_embedded_draw(1900.)]);
     let mut engine = RenderEngine::try_default().unwrap();
     engine.publish(Some(doc.clone()));
-    engine.demand(demand(&doc, 1, [1]), &[]);
-    until(&mut engine, |e| e.stats().ready_items == 1);
-    let stats = engine.stats();
-    assert_eq!(stats.reserved, 0);
-    let bytes = expected.tile_rect.byte_len().unwrap();
-    let gpu = (expected.tile_rect.width as usize * 4).next_multiple_of(256)
-        * expected.tile_rect.height as usize;
-    assert_eq!(stats.ready, bytes + 1024 + gpu);
-    assert!(engine.take_ready(bytes - 1).is_none());
-    let result = engine.take_ready(bytes).unwrap();
-    assert_eq!(result.key, expected);
-    assert_eq!(result.buffer.width(), expected.tile_rect.width);
-    assert_eq!(result.buffer.height(), expected.tile_rect.height);
-    assert_eq!(&result.buffer.pixels()[..4], &[90, 60, 20, 255]);
-    assert_eq!(engine.stats().resident_cpu, bytes + 1024);
-    assert_eq!(engine.stats().gpu_logical, gpu);
-    assert_eq!(engine.stats().ready, 0);
-    assert_eq!(
-        engine.lookup(1, 0, false),
-        Some(CacheHit {
-            key: expected,
-            low_resolution: true
-        })
-    );
-    assert!(!engine.lookup(1, -1, false).unwrap().low_resolution);
-    engine.demand(demand(&doc, 2, [1]), &[]);
+    engine.demand_native(demand(&doc, 1, [1]), &[], 1.);
+    let results = settle(&mut engine);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].key.dpi_bucket, 0);
+    assert_eq!(&results[0].buffer.pixels()[..4], &[90, 60, 20, 255]);
+    assert!(!engine.lookup(1, 0, false).unwrap().is_fallback);
+    engine.demand_native(demand(&doc, 2, [1]), &[], 1.);
     assert!(settle(&mut engine).is_empty());
-    let next = snapshot(2, vec![sheet]);
-    engine.publish(Some(next.clone()));
-    engine.demand(demand(&next, 3, [1]), &[]);
-    assert!(settle(&mut engine).is_empty());
-    assert_eq!(engine.stats().raster_count, 1);
-    engine.publish(None);
-    assert_eq!(engine.take_retired(), Some(expected));
-    assert_eq!(engine.stats().retiring, stats.ready);
-    drop(result);
-    engine.ack_retired(expected);
-    assert_eq!(engine.stats().used(), 0);
 }
 
 #[test]
@@ -1036,32 +999,36 @@ fn scratch_fallback_thumbnail_reports_low_resolution_and_releases_ready_charge()
     let mut engine = RenderEngine::try_default().unwrap();
     let doc = snapshot(1, vec![oversize_embedded_draw(1900.)]);
     engine.publish(Some(doc.clone()));
-    engine.demand(demand(&doc, 1, []), &[1]);
+    engine.demand_native(demand(&doc, 1, []), &[1], 1.);
     until(&mut engine, |e| e.stats().ready_items == 1);
     assert_eq!(engine.stats().ready, engine.stats().thumbnails);
-    engine.demand(demand(&doc, 2, []), &[]);
+    engine.demand_native(demand(&doc, 2, []), &[], 1.);
     assert_eq!(engine.stats().used(), 0);
     assert_eq!(engine.stats().thumbnails, 0);
-    engine.demand(demand(&doc, 3, []), &[1]);
+    engine.demand_native(demand(&doc, 3, []), &[1], 1.);
     let results = settle(&mut engine);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].key.dpi_bucket, -1);
-    assert!(engine.lookup(1, 0, true).unwrap().low_resolution);
+    assert!(engine.lookup(1, 0, true).unwrap().is_fallback);
     assert_eq!(engine.stats().thumbnails, engine.stats().used());
 }
 
 #[test]
-fn impossible_embedded_draw_quiesces_after_single_admission() {
+fn impossible_embedded_draw_quiesces_after_bounded_attempts() {
     let doc = snapshot(1, vec![oversize_embedded_draw(1e60)]);
     let mut engine = RenderEngine::try_default().unwrap();
     engine.publish(Some(doc.clone()));
-    engine.demand(demand(&doc, 1, [1]), &[]);
+    engine.demand_native(demand(&doc, 1, [1]), &[], 1.);
     assert!(settle(&mut engine).is_empty());
+    let attempts = engine.stats().raster_count;
+    assert!(attempts <= 3);
+    assert_eq!(engine.unresolved_native_pages().collect::<Vec<_>>(), [1]);
+    assert_eq!(engine.failure_count() as u64, attempts);
     for epoch in 2..14 {
-        engine.demand(demand(&doc, epoch, [1]), &[]);
+        engine.demand_native(demand(&doc, epoch, [1]), &[], 1.);
         engine.pump();
         assert!(!engine.pending());
-        assert_eq!(engine.stats().raster_count, 1);
+        assert_eq!(engine.stats().raster_count, attempts);
         assert_eq!(engine.stats().used(), 0);
     }
     assert!(engine.lookup(1, 0, false).is_none());
@@ -1078,5 +1045,623 @@ fn whole_page_output_handles_exact_and_odd_byte_boundaries() {
         assert_eq!(actual, key);
         assert_eq!(buffer.pixels().len(), key.tile_rect.byte_len().unwrap());
         assert!(buffer.allocated_bytes() <= 32 << 20);
+    }
+}
+
+#[test]
+fn native_whole_pages_match_the_device_extent_at_fractional_dpi() {
+    let sheet = page(595., 842., Color::WHITE);
+    let plan = raster::OutputPlan::new(&sheet);
+    for (zoom, scale, expected) in [
+        (0.51, 1.5, (607, 859)),
+        (1., 1.25, (992, 1403)),
+        (1., 1.75, (1388, 1965)),
+        (1., 2.25, (1785, 2526)),
+    ] {
+        let view = Viewport {
+            zoom,
+            ..Default::default()
+        };
+        let p = (view.scale() * scale) as f32;
+        let grid = plan.native([1; 32], dpi_bucket(zoom, scale), p).unwrap();
+        assert!(!grid.tiled());
+        let key = grid
+            .tiles(TileRect {
+                x: 1,
+                y: 1,
+                width: 10,
+                height: 10,
+            })
+            .next()
+            .unwrap();
+        let (actual, buffer) =
+            raster::render_native(&sheet, key, PaperColorMode::Standard, p, &false.into()).unwrap();
+        assert_eq!(actual, key);
+        assert_eq!((buffer.width(), buffer.height()), expected);
+    }
+    for p in [0., -1., f32::NAN, f32::INFINITY] {
+        assert!(plan.native([1; 32], 0, p).is_none());
+    }
+}
+
+#[test]
+fn native_grid_renders_only_intersecting_translated_tiles_and_clips_edges() {
+    let mut sheet = page(595., 842., Color::WHITE);
+    // Straddle two grid seams at 300% and 2x (8 pixels/pt).
+    sheet.frame.push(
+        Point::new(Abs::pt(191.), Abs::pt(191.)),
+        FrameItem::Shape(
+            Geometry::Rect(Size::splat(Abs::pt(2.))).filled(Color::BLACK),
+            typst::syntax::Span::detached(),
+        ),
+    );
+    let plan = raster::OutputPlan::new(&sheet);
+    let p = (Viewport {
+        zoom: 3.,
+        ..Default::default()
+    }
+    .scale()
+        * 2.) as f32;
+    let grid = plan.native([2; 32], dpi_bucket(3., 2.), p).unwrap();
+    assert!(grid.tiled());
+    let region = TileRect {
+        x: 1535,
+        y: 1535,
+        width: 2,
+        height: 2,
+    };
+    let keys: Vec<_> = grid.tiles(region).collect();
+    assert_eq!(keys.len(), 4);
+    let key = keys[3];
+    assert_eq!(
+        key.tile_rect,
+        TileRect {
+            x: 1536,
+            y: 1536,
+            width: 1536,
+            height: 1536
+        }
+    );
+    let (_, buffer) =
+        raster::render_native(&sheet, key, PaperColorMode::Standard, p, &false.into()).unwrap();
+    assert_eq!((buffer.width(), buffer.height()), (1536, 1536));
+    assert_eq!(&buffer.pixels()[..4], &[0, 0, 0, 255]);
+    assert_eq!(&buffer.pixels()[28..32], &[0, 0, 0, 255]);
+    assert_eq!(&buffer.pixels()[32..36], &[255; 4]);
+    let edge = grid
+        .tiles(TileRect {
+            x: 4759,
+            y: 6735,
+            width: 80,
+            height: 80,
+        })
+        .next()
+        .unwrap();
+    assert_eq!(
+        edge.tile_rect,
+        TileRect {
+            x: 4608,
+            y: 6144,
+            width: 152,
+            height: 592
+        }
+    );
+    assert_eq!(grid.tiles(TileRect { x: 4760, ..region }).count(), 0);
+    assert_eq!(grid.tiles(TileRect { width: 0, ..region }).count(), 0);
+    // Exceeds only the byte budget, not the edge limit.
+    assert!(
+        raster::OutputPlan::new(&page(3000., 3000., Color::WHITE))
+            .native([0; 32], 0, 1.)
+            .unwrap()
+            .tiled()
+    );
+}
+
+#[test]
+fn native_cache_separates_same_bucket_densities_and_reuses_viewport_overlap() {
+    let doc = snapshot(1, vec![page(595., 842., Color::WHITE)]);
+    let mut engine = RenderEngine::try_default().unwrap();
+    engine.publish(Some(doc.clone()));
+    let request = |epoch, x| {
+        let mut d = demand(&doc, epoch, [1]);
+        d.bucket = dpi_bucket(3., 2.);
+        Arc::make_mut(&mut d.visible)[0].region.x = x;
+        d
+    };
+    engine.demand_native(request(1, 0), &[], 8.);
+    assert_eq!(settle(&mut engine).len(), 2); // whole backing + first tile
+    let first = engine.visible_tiles(1).next().unwrap();
+    let fallback = engine.lookup(1, 12, false).unwrap().key;
+    assert_ne!(fallback, first);
+    assert_eq!(fallback.tile_rect.width, 595);
+    engine.demand_native(request(2, 1500), &[], 8.);
+    assert!(settle(&mut engine).is_empty());
+    engine.demand_native(request(3, 1540), &[], 8.);
+    until(&mut engine, |e| e.stats().ready_items == 1);
+    engine.demand_native(request(4, 1550), &[], 8.);
+    let moved = settle(&mut engine);
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].view_epoch, ViewEpoch(4));
+    assert_eq!(moved[0].key.tile_rect.x, 1536);
+    assert_eq!(engine.stats().raster_count, 3);
+    engine.demand_native(request(5, 0), &[], 8.01);
+    let changed = settle(&mut engine);
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].key.tile_rect, first.tile_rect);
+    assert_ne!(changed[0].key, first);
+    engine.demand_native(request(6, 0), &[], 8.);
+    assert!(settle(&mut engine).is_empty());
+    assert_eq!(engine.lookup(1, 12, false).unwrap().key, fallback);
+    engine.publish(None);
+    while let Some(key) = engine.take_retired() {
+        engine.ack_retired(key);
+    }
+    assert_eq!(engine.stats().used(), 0);
+}
+
+#[test]
+fn exact_whole_page_wins_proximity_and_survives_recompile() {
+    let mut engine = RenderEngine::try_default().unwrap();
+    let doc = snapshot(1, vec![decorated(0, Color::BLUE)]);
+    engine.publish(Some(doc.clone()));
+    let mut last = None;
+    for (epoch, p) in [(1, 1.001), (2, 1.002)] {
+        engine.demand_native(demand(&doc, epoch, [1]), &[], p);
+        if epoch == 2 {
+            assert!(engine.lookup(1, 0, false).unwrap().is_fallback);
+        }
+        let out = settle(&mut engine);
+        let key = engine.lookup(1, 0, false).unwrap().key;
+        assert_eq!(out.len(), 1);
+        assert_eq!(key, out[0].key);
+        assert_ne!(last, Some(key));
+        last = Some(key);
+    }
+    let doc = snapshot(2, vec![decorated(99, Color::BLUE)]);
+    engine.publish(Some(doc.clone()));
+    engine.demand_native(demand(&doc, 3, [1]), &[], 1.002);
+    assert!(settle(&mut engine).is_empty());
+    assert_eq!(Some(engine.lookup(1, 0, false).unwrap().key), last);
+}
+
+#[test]
+fn extreme_zoom_does_not_allocate_textures_for_off_tile_embedded_images() {
+    let mut sheet = page(595., 842., Color::WHITE);
+    let image = oversize_embedded_draw(200.);
+    sheet
+        .frame
+        .push_frame(Point::new(Abs::pt(300.), Abs::pt(210.)), image.frame);
+    sheet.frame.push(
+        Point::zero(),
+        FrameItem::Shape(
+            Geometry::Rect(Size::splat(Abs::pt(1.))).filled(Color::BLACK),
+            typst::syntax::Span::detached(),
+        ),
+    );
+    let p = (Viewport {
+        zoom: 64.,
+        ..Default::default()
+    }
+    .scale()
+        * 2.) as f32;
+    let grid = raster::OutputPlan::new(&sheet)
+        .native([1; 32], dpi_bucket(64., 2.), p)
+        .unwrap();
+    let key = grid
+        .tiles(TileRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        })
+        .next()
+        .unwrap();
+    let (_, pixels) =
+        raster::render_native(&sheet, key, PaperColorMode::Standard, p, &false.into()).unwrap();
+    assert_eq!((pixels.width(), pixels.height()), (1536, 1536));
+    assert_eq!(&pixels.pixels()[..4], &[0, 0, 0, 255]);
+    assert_eq!(&pixels.pixels()[1024..1028], &[255; 4]);
+}
+
+#[test]
+fn last_device_pixel_is_visible_and_clickable_at_fractional_dpi() {
+    for (w, h) in [(658.5, 2000.), (2000., 658.5)] {
+        let sheet = page(w, h, Color::WHITE);
+        let index = LayoutIndex::new(snapshot(1, vec![sheet.clone()]).pages.clone());
+        let v = Viewport {
+            width: 3000.,
+            height: 3000.,
+            zoom: 1.,
+            ..Default::default()
+        };
+        let p = (v.scale() * 1.75) as f32;
+        let grid = raster::OutputPlan::new(&sheet)
+            .native([1; 32], dpi_bucket(1., 1.75), p)
+            .unwrap();
+        let device = index.device_page(0, v, 1.75, (0., 0.)).unwrap();
+        assert_eq!(device.full, grid.full.tile_rect);
+        assert_eq!(device.full.width.min(device.full.height), 1537);
+        let visible = index.visible_pages_at(v, p);
+        assert_eq!(visible[0].region, device.full);
+        let last = grid.tiles(visible[0].region).last().unwrap().tile_rect;
+        assert_eq!(last.x + last.width, device.full.width);
+        assert_eq!(last.y + last.height, device.full.height);
+        assert_eq!(last.width.min(last.height), 1);
+        let x = (device.x + f64::from(device.full.width) - 0.25) / 1.75;
+        let y = (device.y + f64::from(device.full.height) - 0.25) / 1.75;
+        let hit = index.hit_device(v, 1.75, (0., 0.), x, y).unwrap();
+        assert!((w - 0.25..w).contains(&hit.x_pt) && (h - 0.25..h).contains(&hit.y_pt));
+    }
+}
+
+#[test]
+fn visible_embedded_raster_at_150_percent_2x_stays_native() {
+    let mut sheet = oversize_embedded_draw(500.);
+    sheet.frame.set_size(Size::splat(Abs::pt(500.)));
+    let p = 4.;
+    let grid = raster::OutputPlan::new(&sheet)
+        .native([1; 32], dpi_bucket(1.5, 2.), p)
+        .unwrap();
+    assert!(grid.tiled());
+    assert!(grid.full.tile_rect.byte_len().unwrap() < raster::MAX_BYTES);
+    let mut area = 0;
+    for key in grid.tiles(grid.full.tile_rect) {
+        let (actual, buffer) =
+            raster::render_native(&sheet, key, PaperColorMode::Standard, p, &false.into()).unwrap();
+        assert_eq!(actual, key);
+        assert_eq!(&buffer.pixels()[..4], &[90, 60, 20, 255]);
+        assert_eq!(
+            &buffer.pixels()[buffer.pixels().len() - 4..],
+            &[90, 60, 20, 255]
+        );
+        area += buffer.width() * buffer.height();
+    }
+    assert_eq!(area, 2000 * 2000);
+}
+
+#[test]
+fn over_budget_grid_and_queue_backlog_reach_complete_native_coverage() {
+    for region in [
+        TileRect {
+            x: 1500,
+            y: 1500,
+            width: 3840,
+            height: 2160,
+        },
+        TileRect {
+            x: 0,
+            y: 0,
+            width: 100_000,
+            height: 8,
+        },
+    ] {
+        let doc = snapshot(1, vec![page(100_000., 8000., Color::WHITE)]);
+        let mut engine = RenderEngine::new(192).unwrap();
+        engine.publish(Some(doc.clone()));
+        let mut d = demand(&doc, 1, [1]);
+        Arc::make_mut(&mut d.visible)[0].region = region;
+        engine.demand_native(d, &[], 1.);
+        settle(&mut engine);
+        let keys = engine.visible_tiles(1).collect::<Vec<_>>();
+        if region.width > 4000 {
+            assert!(keys.len() > 64);
+        }
+        assert!(keys.iter().all(|&key| engine.pin(key)));
+        assert_eq!(
+            keys.iter()
+                .map(|key| key.tile_rect.width * key.tile_rect.height)
+                .sum::<u32>(),
+            region.width * region.height
+        );
+        invariant(engine.stats());
+    }
+}
+
+#[test]
+fn admission_tiers_can_be_disabled_independently() {
+    let doc = snapshot(
+        1,
+        (1..=6)
+            .map(|i| page(40. * f64::from(i), 30., Color::WHITE))
+            .collect(),
+    );
+    for allow_prefetch in [true, false] {
+        let mut engine = RenderEngine::new(192).unwrap();
+        engine.publish(Some(doc.clone()));
+        engine.demand_native(demand(&doc, 1, [1]), &[6], 1.);
+        let policy = PreviewAdmissionPolicy {
+            allow_prefetch,
+            allow_thumbnails: !allow_prefetch,
+        };
+        assert!(engine.set_admission_policy(policy));
+        assert!(!engine.set_admission_policy(policy));
+        let out = settle(&mut engine);
+        let has = |p| out.iter().any(|img| img.page_1based == p);
+        assert!(has(1));
+        assert_eq!(has(2), allow_prefetch);
+        assert_eq!(has(6), !allow_prefetch);
+    }
+}
+
+#[test]
+fn dark_gradient_preserves_pixels_across_tiling_threshold() {
+    use typst::{
+        layout::{Angle, Ratio},
+        visualize::{Gradient, LinearGradient, Paint, ProcessColorSpace},
+    };
+    let render = |width, tiled| {
+        let mut sheet = page(width, 64., Color::WHITE);
+        sheet.fill = Smart::Custom(Some(Paint::Gradient(Gradient::Linear(Arc::new(
+            LinearGradient {
+                stops: vec![(Color::WHITE, Ratio::zero()), (Color::BLACK, Ratio::one())],
+                angle: Angle::deg(90.),
+                space: ProcessColorSpace::Srgb.into(),
+                relative: Smart::Auto,
+                anti_alias: true,
+            },
+        )))));
+        let grid = raster::OutputPlan::new(&sheet)
+            .native([1; 32], 0, 1.)
+            .unwrap();
+        assert_eq!(grid.tiled(), tiled);
+        let key = grid.tiles(grid.full.tile_rect).next().unwrap();
+        let (_, buffer) =
+            raster::render_native(&sheet, key, PaperColorMode::DarkPaper, 1., &false.into())
+                .unwrap();
+        buffer
+            .pixels()
+            .chunks_exact(buffer.width() as usize * 4)
+            .flat_map(|row| row[..1024].iter().copied())
+            .collect::<Vec<_>>()
+    };
+    let a = render(4096., false);
+    let b = render(4100., true);
+    assert!(a.iter().zip(&b).all(|(a, b)| a == b));
+    assert_ne!(a[0], a[a.len() - 4]);
+}
+
+#[test]
+fn transformed_large_raster_keeps_texel_transition_in_translated_crop() {
+    use typst::{
+        foundations::Bytes,
+        layout::{GroupItem, Ratio, Transform},
+        syntax::Span,
+        visualize::{Image, ImageScaling, PixelEncoding, PixelFormat, RasterImage},
+    };
+    let mut sheet = page(550., 550., Color::WHITE);
+    let mut layer = Frame::hard(Size::splat(Abs::pt(250.)));
+    let src = RasterImage::plain(
+        Bytes::new(vec![255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255]),
+        PixelFormat {
+            width: 2,
+            height: 2,
+            encoding: PixelEncoding::Rgb8,
+        },
+    )
+    .unwrap();
+    layer.push(
+        Point::zero(),
+        FrameItem::Image(
+            Image::new(src, None, Smart::Custom(ImageScaling::Pixelated)),
+            layer.size(),
+            Span::detached(),
+        ),
+    );
+    let mut group = GroupItem::new(layer);
+    group.transform = Transform::scale(Ratio::new(2.), Ratio::new(2.));
+    sheet.frame.push(
+        Point::new(Abs::pt(25.), Abs::pt(25.)),
+        FrameItem::Group(group),
+    );
+    let mut grid = raster::OutputPlan::new(&sheet)
+        .native([1; 32], 8, 4.)
+        .unwrap();
+    assert!(grid.refine());
+    let key = grid
+        .tiles(TileRect {
+            x: 1030,
+            y: 40,
+            width: 400,
+            height: 250,
+        })
+        .next()
+        .unwrap();
+    let (_, buffer) =
+        raster::render_native(&sheet, key, PaperColorMode::Standard, 4., &false.into()).unwrap();
+    let pixel = |x: usize, y: usize| &buffer.pixels()[4 * (y * 400 + x)..4 * (y * 400 + x + 1)];
+    assert_eq!(pixel(0, 0), &[255, 255, 255, 255]);
+    assert_eq!(pixel(69, 100), &[0, 0, 255, 255]);
+    assert_eq!(pixel(70, 100), &[255, 0, 0, 255]);
+}
+
+#[test]
+fn fractional_scroll_keeps_last_physical_row_across_logical_page_end() {
+    let sheet = page(2000., 658.5, Color::WHITE);
+    let layout = LayoutIndex::new(snapshot(1, vec![sheet]).pages.clone());
+    let mut v = Viewport {
+        width: 800.,
+        height: 400.,
+        ..Viewport::default()
+    };
+    v.scroll_y = 24. + 658.5 * v.scale();
+    assert!(layout.visible(v).is_empty());
+    let visible = layout.visible_in_window(v, 1.75, (0., 0.3));
+    assert_eq!(visible[0].region.height, 1);
+    assert_eq!(visible[0].region.y, 1536);
+    assert!(layout.hit_device(v, 1.75, (0., 0.3), 25., 0.01).is_some());
+}
+
+#[derive(Clone, Copy)]
+enum ImageProbe {
+    Svg,
+    Translucent(usize),
+}
+
+fn probe_sheet(probe: ImageProbe) -> Page {
+    use typst::{
+        foundations::Bytes,
+        syntax::Span,
+        visualize::{Image, PixelEncoding, PixelFormat, RasterImage, SvgImage},
+    };
+    let mut sheet = page(500., 500., Color::WHITE);
+    let mut push = |image| {
+        sheet.frame.push(
+            Point::zero(),
+            FrameItem::Image(image, Size::splat(Abs::pt(500.)), Span::detached()),
+        );
+    };
+    match probe {
+        ImageProbe::Svg => {
+            let svg=SvgImage::new(Bytes::new(br#"<svg xmlns="http://www.w3.org/2000/svg" width="500" height="500"><rect width="500" height="500" fill="rgb(183,37,12)"/></svg>"#.to_vec())).unwrap();
+            push(Image::new(svg, None, Smart::Auto));
+        }
+        ImageProbe::Translucent(layers) => {
+            for i in 0..layers {
+                let rgba = [250 - i as u8 * 40, 40 + i as u8 * 50, 120, 128];
+                let raster = RasterImage::plain(
+                    Bytes::new(rgba.repeat(4)),
+                    PixelFormat {
+                        width: 2,
+                        height: 2,
+                        encoding: PixelEncoding::Rgba8,
+                    },
+                )
+                .unwrap();
+                push(Image::new(raster, None, Smart::Auto));
+            }
+        }
+    }
+    sheet
+}
+
+fn assert_native_probe(probe: ImageProbe, paper: PaperColorMode) {
+    let sheet = probe_sheet(probe);
+    // Uniform colors make the expected source-over result independent of
+    // scale. Compare the native tiles to Typst's own unsplit composition.
+    let reference = draw(&sheet, paper);
+    let expected = &reference.pixels()[..4];
+    assert_ne!(expected[0], expected[2]);
+    let doc = snapshot(1, vec![sheet]);
+    let mut engine = RenderEngine::new(192).unwrap();
+    engine.publish(Some(doc.clone()));
+    let mut request = demand(&doc, 1, [1]);
+    request.paper = paper;
+    request.bucket = dpi_bucket(1.5, 2.);
+    Arc::make_mut(&mut request.visible)[0].region = TileRect {
+        x: 0,
+        y: 0,
+        width: 512,
+        height: 512,
+    };
+    engine.demand_native(request.clone(), &[], 4.);
+    let results = settle(&mut engine);
+    assert!(!engine.pending());
+    assert_eq!(engine.unresolved_native_pages().count(), 0);
+    let keys = engine.visible_tiles(1).collect::<Vec<_>>();
+    assert!(!keys.is_empty());
+    assert!(engine.is_tiled(1));
+    let mut area = 0;
+    for &key in &keys {
+        assert_eq!(key.dpi_bucket, 8);
+        assert!(engine.pin(key));
+        let tile = key.tile_rect;
+        let buffer = &results.iter().find(|out| out.key == key).unwrap().buffer;
+        assert_eq!((buffer.width(), buffer.height()), (tile.width, tile.height));
+        let w = tile.width.min(512 - tile.x);
+        let h = tile.height.min(512 - tile.y);
+        area += w * h;
+        for y in [0, h / 2, h - 1] {
+            for x in [0, w / 2, w - 1] {
+                let i = 4 * (y * tile.width + x) as usize;
+                assert_eq!(&buffer.pixels()[i..i + 4], expected);
+            }
+        }
+    }
+    assert_eq!(area, 512 * 512);
+    if matches!(probe, ImageProbe::Translucent(4)) {
+        assert!(
+            keys.iter()
+                .all(|key| key.tile_rect.width <= 256 && key.tile_rect.height <= 256)
+        );
+    }
+    let rendered = engine.stats().raster_count;
+    request.view_epoch = ViewEpoch(2);
+    engine.demand_native(request, &[], 4.);
+    assert!(settle(&mut engine).is_empty());
+    assert_eq!(engine.stats().raster_count, rendered);
+    assert_eq!(engine.unresolved_native_pages().count(), 0);
+    assert_eq!(engine.stats().budget, 192 << 20);
+}
+
+#[test]
+fn audit_native_svg_light() {
+    assert_native_probe(ImageProbe::Svg, PaperColorMode::Standard);
+}
+#[test]
+fn audit_native_svg_dark() {
+    assert_native_probe(ImageProbe::Svg, PaperColorMode::DarkPaper);
+}
+#[test]
+fn audit_native_translucent_light() {
+    assert_native_probe(ImageProbe::Translucent(1), PaperColorMode::Standard);
+}
+#[test]
+fn audit_native_translucent_dark() {
+    assert_native_probe(ImageProbe::Translucent(1), PaperColorMode::DarkPaper);
+}
+#[test]
+fn audit_native_four_layers_light() {
+    assert_native_probe(ImageProbe::Translucent(4), PaperColorMode::Standard);
+}
+#[test]
+fn audit_native_four_layers_dark() {
+    assert_native_probe(ImageProbe::Translucent(4), PaperColorMode::DarkPaper);
+}
+
+#[test]
+fn svg_window_keeps_scaled_and_translated_vector_edges() {
+    use typst::{
+        foundations::Bytes,
+        layout::{GroupItem, Ratio, Transform},
+        syntax::Span,
+        visualize::{Image, SvgImage},
+    };
+    let mut sheet = page(600., 600., Color::WHITE);
+    let svg=SvgImage::new(Bytes::new(br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 100 100"><rect x="50" y="50" width="50" height="50" fill="red"/></svg>"#.to_vec())).unwrap();
+    let mut layer = Frame::hard(Size::splat(Abs::pt(250.)));
+    layer.push(
+        Point::zero(),
+        FrameItem::Image(
+            Image::new(svg, None, Smart::Auto),
+            layer.size(),
+            Span::detached(),
+        ),
+    );
+    let mut group = GroupItem::new(layer);
+    group.transform = Transform::scale(Ratio::new(2.), Ratio::new(2.));
+    sheet.frame.push(
+        Point::new(Abs::pt(25.), Abs::pt(35.)),
+        FrameItem::Group(group),
+    );
+    let mut grid = raster::OutputPlan::new(&sheet)
+        .native([1; 32], 8, 4.)
+        .unwrap();
+    assert!(grid.refine());
+    let key = grid
+        .tiles(TileRect {
+            x: 1030,
+            y: 1080,
+            width: 300,
+            height: 300,
+        })
+        .next()
+        .unwrap();
+    for paper in [PaperColorMode::Standard, PaperColorMode::DarkPaper] {
+        let (_, buffer) = raster::render_native(&sheet, key, paper, 4., &false.into()).unwrap();
+        let pixel = |x: usize, y: usize| &buffer.pixels()[4 * (y * 300 + x)..4 * (y * 300 + x + 1)];
+        assert_eq!(pixel(70, 60), &[0, 0, 255, 255]);
+        assert_eq!(pixel(69, 60), pixel(0, 0));
+        assert_eq!(pixel(70, 59), pixel(0, 0));
+        assert_ne!(pixel(70, 60), pixel(0, 0));
     }
 }

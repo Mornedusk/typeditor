@@ -7,10 +7,16 @@ use std::{
     io::{self, Read},
     path::{self, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+#[path = "probe/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "probe/windows.rs"]
+mod platform;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 const CAPTURE_LIMIT: usize = 8192;
@@ -95,6 +101,10 @@ pub(super) fn unavailable(message: &str) -> ProbeReport {
     }
 }
 
+pub(super) fn disabled() -> ProbeReport {
+    unavailable("助手已禁用，已跳过探测，未启动程序。")
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Check {
     Version,
@@ -106,6 +116,10 @@ pub(super) fn check(
     profile: &HarnessProfile,
     check: Check,
 ) -> ProbeReport {
+    // Built-ins can also be invoked directly through HarnessAdapter::probe.
+    if !profile.enabled {
+        return disabled();
+    }
     let Some(path) = profile
         .executable_path
         .clone()
@@ -125,7 +139,8 @@ pub(super) fn check(
 
 /// Execute a fixed probe command. Success describes this exit status only,
 /// not authentication, model access or a working agent session.
-pub fn probe_binary(path: &Path, args: &[&str], timeout: Duration) -> ProbeReport {
+#[cfg(test)]
+pub(super) fn probe_binary(path: &Path, args: &[&str], timeout: Duration) -> ProbeReport {
     run(path, None, args, timeout, Check::Version)
 }
 
@@ -153,13 +168,12 @@ fn run(
     let Ok(path) = path::absolute(path) else {
         return unavailable("无法解析程序路径。");
     };
-    let start = Instant::now();
-    let budget = || timeout.saturating_sub(start.elapsed());
-    let mut result = execute(&path, cwd, args, budget());
+    let deadline = Instant::now() + timeout;
+    let mut result = execute(&path, cwd, args, deadline);
     let retry = matches!(check, Check::VersionOrHelp)
         && matches!(&result, Err(Failure::Exit(status)) if status.code().is_some());
     if retry {
-        result = execute(&path, cwd, &["--help"], budget());
+        result = execute(&path, cwd, &["--help"], deadline);
     }
     match result {
         Ok(output) => ProbeReport {
@@ -176,7 +190,7 @@ fn run(
         Err(failure) => ProbeReport {
             resolved_path: Some(path),
             ..unavailable(&match failure {
-                Failure::Timeout => "探测超时，已停止等待。".into(),
+                Failure::Timeout => "探测超时，已终止探测。".into(),
                 Failure::Io(kind) => format!("无法启动程序或读取探测结果（{kind}）。"),
                 Failure::Exit(status) => format!("程序探测失败（{status}）。"),
             })
@@ -184,6 +198,7 @@ fn run(
     }
 }
 
+#[derive(Debug)]
 enum Failure {
     Timeout,
     Exit(ExitStatus),
@@ -196,17 +211,38 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// The group and direct child have exactly one owner on every return path.
+/// Release the group even after a successful exit: launchers can leave
+/// descendants holding copies of both write ends.
+struct Process {
+    child: Child,
+    group: Option<platform::Group>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        drop(self.group.take());
+        // Also covers a suspended Windows process whose job assignment failed.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, Failure> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(Failure::Timeout)
+    } else {
+        Ok(left)
+    }
+}
+
 fn execute(
     path: &Path,
     cwd: Option<&Path>,
     args: &[&str],
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Option<String>, Failure> {
-    if timeout.is_zero() {
-        return Err(Failure::Timeout);
-    }
-    let start = Instant::now();
-    let remaining = || timeout.saturating_sub(start.elapsed());
     let mut command = Command::new(path);
     command
         .args(args)
@@ -216,70 +252,67 @@ fn execute(
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command.spawn()?;
-    let result = wait_for_probe(&mut child, remaining);
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
+    run_command(&mut command, deadline)
 }
 
-fn wait_for_probe(
-    child: &mut Child,
-    remaining: impl Fn() -> Duration,
-) -> Result<Option<String>, Failure> {
-    let stdout = drain(child.stdout.take())?;
-    let stderr = drain(child.stderr.take())?;
+fn run_command(command: &mut Command, deadline: Instant) -> Result<Option<String>, Failure> {
+    remaining(deadline)?;
+    let mut process = platform::spawn(command, deadline)?;
+    let mut out = Capture::new(process.child.stdout.take())?;
+    let mut err = Capture::new(process.child.stderr.take())?;
+    // One bounded read per pipe per iteration. Even an endless stream on
+    // stdout cannot starve stderr, the child status check or the deadline.
+    let mut buf = [0; CAPTURE_LIMIT];
     loop {
-        if let Some(status) = child.try_wait()? {
+        remaining(deadline)?;
+        if let Some(status) = process.child.try_wait()? {
             if !status.success() {
                 return Err(Failure::Exit(status));
             }
             break;
         }
-        let left = remaining();
-        if left.is_zero() {
-            return Err(Failure::Timeout);
+        let stdout_ready = out.pump(&mut buf)?;
+        let stderr_ready = err.pump(&mut buf)?;
+        if !stdout_ready && !stderr_ready {
+            thread::sleep(remaining(deadline)?.min(Duration::from_millis(5)));
         }
-        thread::sleep(left.min(Duration::from_millis(5)));
     }
-    // A launcher may leave a descendant holding a pipe. Never join a reader
-    // unconditionally, even after the direct child has exited.
-    let read = |rx: Receiver<io::Result<Vec<u8>>>| -> Result<Vec<u8>, Failure> {
-        Ok(rx
-            .recv_timeout(remaining())
-            .map_err(|_| Failure::Timeout)??)
-    };
-    let out = read(stdout)?;
-    let err = read(stderr)?;
-    Ok(first_line(&out).or_else(|| first_line(&err)))
+    drop(process);
+    // All launcher output is already buffered. Don't wait for EOF: even a
+    // process outside the group holding a duplicate cannot block this probe.
+    let version = out
+        .finish(&mut buf, deadline)?
+        .or(err.finish(&mut buf, deadline)?);
+    remaining(deadline)?;
+    Ok(version)
 }
 
-// Drain both pipes concurrently even after the bounded prefix fills, so a
-// verbose CLI cannot deadlock on a full stdout or stderr pipe.
-fn drain(reader: Option<impl Read + Send + 'static>) -> io::Result<Receiver<io::Result<Vec<u8>>>> {
-    let mut reader = reader.ok_or(io::ErrorKind::BrokenPipe)?;
-    let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
-        .name("harness-output".into())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            let result = reader
-                .by_ref()
-                .take(CAPTURE_LIMIT as u64)
-                .read_to_end(&mut bytes)
-                .and_then(|_| io::copy(&mut reader, &mut io::sink()))
-                .map(|_| bytes);
-            let _ = tx.send(result);
-        })?;
-    Ok(rx)
+struct Capture<R> {
+    reader: R,
+    prefix: Vec<u8>,
+}
+
+impl<R: Read + platform::Pipe> Capture<R> {
+    fn new(reader: Option<R>) -> io::Result<Self> {
+        Ok(Self {
+            reader: reader.ok_or(io::ErrorKind::BrokenPipe)?,
+            prefix: Vec::new(),
+        })
+    }
+
+    fn pump(&mut self, buf: &mut [u8]) -> io::Result<bool> {
+        let n = platform::read_ready(&mut self.reader, buf)?;
+        self.prefix
+            .extend_from_slice(&buf[..n.min(CAPTURE_LIMIT - self.prefix.len())]);
+        Ok(n != 0)
+    }
+
+    fn finish(mut self, buf: &mut [u8], deadline: Instant) -> Result<Option<String>, Failure> {
+        while self.prefix.len() < CAPTURE_LIMIT && self.pump(buf)? {
+            remaining(deadline)?;
+        }
+        Ok(first_line(&self.prefix))
+    }
 }
 
 fn first_line(bytes: &[u8]) -> Option<String> {
@@ -313,51 +346,4 @@ fn first_line(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_is_one_printable_bounded_unicode_line() {
-        assert_eq!(
-            first_line(b" \r\n\x1b[32mtool 1.0\x1b[0m\x00 \nmore").as_deref(),
-            Some("tool 1.0")
-        );
-        assert_eq!(
-            first_line("\x1b]0;window title\x07\u{202e}版本 2".as_bytes()).as_deref(),
-            Some("版本 2")
-        );
-        assert_eq!(
-            first_line("汉".repeat(150).as_bytes()),
-            Some("汉".repeat(120))
-        );
-        assert_eq!(first_line(b"\x00 \n\r\t"), None);
-    }
-
-    #[test]
-    fn excessive_output_is_drained_but_not_retained() -> io::Result<()> {
-        let rx = drain(Some(io::repeat(b'x').take(1024 * 1024)))?;
-        let bytes = rx.recv_timeout(PROBE_BUDGET).map_err(io::Error::other)??;
-        assert_eq!(bytes.len(), CAPTURE_LIMIT);
-        Ok(())
-    }
-
-    #[test]
-    fn search_ignores_relative_directories_and_path_components() -> io::Result<()> {
-        let cwd = env::current_dir()?;
-        assert!(search([PathBuf::new(), ".".into()].into_iter(), &["rustc"]).is_none());
-        assert!(search([cwd].into_iter(), &[".", "..", "../bin/tool"]).is_none());
-        assert!(find_on_path(&[]).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn a_nonexistent_path_uses_the_first_installed_fallback() -> io::Result<()> {
-        let exe = env::current_exe()?;
-        let detected = detect(&[], [None, Some(env::current_dir()?), Some(exe.clone())]);
-        assert_eq!(
-            detected.map(|d| (d.executable_path, d.version)),
-            Some((exe, None))
-        );
-        Ok(())
-    }
-}
+mod tests;

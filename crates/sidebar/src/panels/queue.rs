@@ -5,9 +5,7 @@
 mod tests;
 
 use super::{
-    Chapters, List, Row, Sidebar, SidebarModel, TreeData,
-    index::{self, Projection},
-    outline::Categories,
+    Chapters, List, Row, Sidebar, SidebarModel, TreeData, index::Projection, outline::Categories,
 };
 use crate::contracts::{RowId, SidebarTab};
 use gpui::{AppContext, Context};
@@ -20,7 +18,7 @@ enum Target {
     // The file tree survives ordinary edits. A project switch invalidates it.
     Files(Option<u64>),
     Source(BuildId),
-    Layout(BuildId),
+    Layout(BuildId, u64),
     Filter(Option<u64>),
 }
 
@@ -38,11 +36,6 @@ enum Input {
         root: PathBuf,
         data: TreeData,
     },
-    Files {
-        root: PathBuf,
-        files: Arc<[PathBuf]>,
-        dependencies: Vec<PathBuf>,
-    },
     Source {
         source: Source,
         path: PathBuf,
@@ -51,6 +44,7 @@ enum Input {
     Layout {
         entries: Arc<[OutlineEntry]>,
         sources: Arc<SourceMap>,
+        total_pages: usize,
     },
     Reproject(Box<Prepared>),
     Filter(Arc<[Row]>),
@@ -98,17 +92,6 @@ impl Job {
             (Target::Files(_), Input::Tree { root, data }) => (None, data.nodes(&root)),
             (Target::Filter(_), Input::Filter(rows)) => (None, categories.nodes(&rows)),
             (
-                Target::Files(_),
-                Input::Files {
-                    root,
-                    files,
-                    dependencies,
-                },
-            ) => (
-                None,
-                index::files(&root, files.iter().cloned(), &dependencies),
-            ),
-            (
                 Target::Source(build),
                 Input::Source {
                     source,
@@ -120,8 +103,17 @@ impl Job {
                 let nodes = categories.nodes(&chapters.rows);
                 (Some(chapters), nodes)
             }
-            (Target::Layout(build), Input::Layout { entries, sources }) => {
-                let chapters = Chapters::prepare(build, &entries, &sources, &HashMap::new(), None);
+            (
+                Target::Layout(build, _),
+                Input::Layout {
+                    entries,
+                    sources,
+                    total_pages,
+                },
+            ) => {
+                let mut chapters =
+                    Chapters::prepare(build, &entries, &sources, &HashMap::new(), None);
+                chapters.total_pages = total_pages.max(chapters.total_pages);
                 let nodes = categories.nodes(&chapters.rows);
                 (Some(chapters), nodes)
             }
@@ -147,6 +139,7 @@ struct Lane {
 pub(super) struct Queues {
     files: Lane,
     outline: Lane,
+    publication: Option<(BuildId, u64)>,
 }
 
 impl Queues {
@@ -159,6 +152,18 @@ impl Queues {
 }
 
 impl SidebarModel {
+    /// Even a failed same-generation refresh supersedes pending layout jobs.
+    pub fn expect_publication(&mut self, build: BuildId, sequence: u64) {
+        if self.chapters.build == Some(build)
+            && self
+                .queue
+                .publication
+                .is_none_or(|(id, old)| id != build || old < sequence)
+        {
+            self.queue.publication = Some((build, sequence));
+        }
+    }
+
     pub(super) fn indexing(&self, tab: SidebarTab) -> bool {
         let lane = match tab {
             SidebarTab::Files => &self.queue.files,
@@ -189,7 +194,9 @@ impl SidebarModel {
                 wanted.map(|id| id.project_epoch) == epoch
             }
             Target::Source(build) => wanted == Some(build) && self.chapters.stale,
-            Target::Layout(build) => wanted == Some(build),
+            Target::Layout(build, sequence) => {
+                wanted == Some(build) && self.queue.publication == Some((build, sequence))
+            }
         }
     }
 
@@ -217,11 +224,12 @@ impl SidebarModel {
         }
         let lane = self.queue.lane(target);
         if let Target::Source(id) = target
-            && (lane.active.is_some_and(|t| t.target == Target::Layout(id))
-                || lane
-                    .pending
-                    .as_ref()
-                    .is_some_and(|r| r.ticket.target == Target::Layout(id)))
+            && (lane
+                .active
+                .is_some_and(|t| matches!(t.target,Target::Layout(build,_) if id == build))
+                || lane.pending.as_ref().is_some_and(
+                    |r| matches!(r.ticket.target,Target::Layout(build,_) if id == build),
+                ))
         {
             self.retire(input);
             return None;
@@ -329,47 +337,28 @@ impl Sidebar {
         // A lazy page is not proof that an unloaded main is missing. Only
         // explicit locate actions expand its parents.
         self.model.main = main.map(|p| root.join(p));
-        self.lazy = true;
         let epoch = self.model.chapters.build.map(|id| id.project_epoch);
         self.enqueue(Target::Files(epoch), Input::Tree { root, data }, cx);
         cx.notify()
     }
-    pub fn queue_files(
-        &mut self,
-        root: PathBuf,
-        files: Arc<[PathBuf]>,
-        main: PathBuf,
-        dependencies: Vec<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        self.lazy = false;
-        let model = &mut self.model;
-        model.file_project(&root, &main);
-        let epoch = model.chapters.build.map(|id| id.project_epoch);
-        self.enqueue(
-            Target::Files(epoch),
-            Input::Files {
-                root,
-                files,
-                dependencies,
-            },
-            cx,
-        );
-        cx.notify();
-    }
-
     /// Call after SidebarModel::expect_build. Layout instances take precedence
     /// over source-only rows even if source extraction finishes later.
     pub fn queue_outline(
         &mut self,
         build: BuildId,
+        sequence: u64,
         entries: Arc<[OutlineEntry]>,
         sources: Arc<SourceMap>,
+        total_pages: usize,
         cx: &mut Context<Self>,
     ) {
         self.enqueue(
-            Target::Layout(build),
-            Input::Layout { entries, sources },
+            Target::Layout(build, sequence),
+            Input::Layout {
+                entries,
+                sources,
+                total_pages,
+            },
             cx,
         );
     }

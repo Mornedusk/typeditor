@@ -11,7 +11,7 @@ use typst::{
     utils::LazyHash,
 };
 use typst_ide::{IdeWorld, Jump, Tooltip};
-use typst_syntax::{Lines, LinkedNode, Side, Source, Span, SyntaxKind, package::PackageSpec};
+use typst_syntax::{LinkedNode, Side, Source, Span, SyntaxKind, package::PackageSpec};
 
 /// Prefer matches in the visible range. Break ties by distance to the focused
 /// physical page, then by document order. All page numbers are one-based.
@@ -153,137 +153,9 @@ impl Compiler {
         })
     }
     fn check_lease(&self, lease: &IdeLease) -> Result<(), ServiceError> {
-        let now = self.ide_lease(lease.snapshot.id)?;
-        if !Arc::ptr_eq(&now.snapshot, &lease.snapshot) {
-            return Err(ServiceError::Stale);
-        }
-        Ok(())
+        self.ide_lease(lease.snapshot.id, lease.snapshot.sequence)
+            .map(|_| ())
     }
-
-    /// Use the displayed successful build ID and the *current* editor revision.
-    /// Supply all committed transactions for that file from the lease to now.
-    /// A missing revision, changed text at the target, or invalid UTF-8 boundary
-    /// returns Stale. No best-effort jumps into changed text.
-    pub fn jump_from_cursor_remapped(
-        &self,
-        mut q: CursorQuery,
-        edits: &[EditTxn],
-    ) -> Result<Vec<PagePosition>, ServiceError> {
-        let lease = self.ide_lease(q.build_id)?;
-        let (source, old) = source_version(&lease, q.file_id)?;
-        let text = replay(&source, old, q.rev, edits)?;
-        if !text.is_char_boundary(q.byte_offset) {
-            return Err(ServiceError::Stale);
-        }
-        for e in edits.iter().rev() {
-            q.byte_offset = translate(
-                q.byte_offset,
-                e.range_utf8.start,
-                e.inserted.len(),
-                e.range_utf8.len(),
-            )?;
-        }
-        let result = cursor_matches(&lease, &source, q.byte_offset)?;
-        self.check_lease(&lease)?;
-        Ok(result)
-    }
-
-    /// Rebase a file click and recompute its scalar row and column. Other
-    /// destinations are unchanged. Supply a contiguous history for the hit file.
-    pub fn jump_from_click_remapped(
-        &self,
-        q: ClickQuery,
-        rev: FileRev,
-        edits: &[EditTxn],
-    ) -> Result<JumpTarget, ServiceError> {
-        let lease = self.ide_lease(q.build_id)?;
-        let target = click(&lease, q.position)?;
-        let target = if let JumpTarget::File {
-            file_id,
-            path,
-            mut byte_offset,
-            ..
-        } = target
-        {
-            let (source, old) = source_version(&lease, file_id)?;
-            let text = replay(&source, old, rev, edits)?;
-            for e in edits {
-                byte_offset = translate(
-                    byte_offset,
-                    e.range_utf8.start,
-                    e.range_utf8.len(),
-                    e.inserted.len(),
-                )?;
-            }
-            let (line, col) = Lines::new(text)
-                .byte_to_line_column(byte_offset)
-                .ok_or(ServiceError::Stale)?;
-            JumpTarget::File {
-                file_id,
-                path,
-                byte_offset,
-                line,
-                col,
-            }
-        } else {
-            target
-        };
-        self.check_lease(&lease)?;
-        Ok(target)
-    }
-}
-
-fn translate(
-    offset: usize,
-    start: usize,
-    removed: usize,
-    inserted: usize,
-) -> Result<usize, ServiceError> {
-    if offset < start {
-        return Ok(offset);
-    }
-    let end = start.checked_add(removed).ok_or(ServiceError::Stale)?;
-    if offset < end {
-        return Err(ServiceError::Stale);
-    }
-    offset
-        .checked_sub(removed)
-        .and_then(|v| v.checked_add(inserted))
-        .ok_or(ServiceError::Stale)
-}
-
-fn replay(
-    source: &Source,
-    mut rev: FileRev,
-    target: FileRev,
-    edits: &[EditTxn],
-) -> Result<String, ServiceError> {
-    let mut text = source.text().to_owned();
-    // A batch has one baseline and one final snapshot. Its disjoint edits
-    // arrive in descending byte order, as applied by the VFS.
-    for batch in edits.chunk_by(|a, b| a.base_rev == b.base_rev && a.new_rev == b.new_rev) {
-        let mut limit = text.len();
-        for e in batch {
-            if e.id != source.id() || e.range_utf8.end > limit {
-                return Err(ServiceError::Stale);
-            }
-            e.validate(rev, &text).map_err(|_| ServiceError::Stale)?;
-            text.replace_range(e.range_utf8.clone(), &e.inserted);
-            limit = e.range_utf8.start;
-        }
-        if batch
-            .iter()
-            .filter_map(|e| e.rope_snapshot.as_ref())
-            .any(|s| s != text.as_str())
-        {
-            return Err(ServiceError::Stale);
-        }
-        rev = batch[0].new_rev;
-    }
-    if rev != target {
-        return Err(ServiceError::Stale);
-    }
-    Ok(text)
 }
 
 fn source_version(lease: &IdeLease, id: FileId) -> Result<(Source, FileRev), ServiceError> {
@@ -342,14 +214,10 @@ impl IdeService for Compiler {
                 q.byte_offset,
                 side,
             )?;
-            let (text, is_code) = match tip {
-                Tooltip::Code(t) => (t, true),
-                Tooltip::Text(t) => (t, false),
-            };
+            let (Tooltip::Code(text) | Tooltip::Text(text)) = tip;
             Some(HoverInfo {
                 range_utf8: leaf.range(),
                 text: text.to_string(),
-                is_code,
             })
         });
         self.require_current(q.build_id)?;
@@ -357,13 +225,13 @@ impl IdeService for Compiler {
     }
 
     fn jump_from_click(&self, q: ClickQuery) -> Result<JumpTarget, ServiceError> {
-        let lease = self.ide_lease(q.build_id)?;
+        let lease = self.ide_lease(q.build_id, q.sequence)?;
         let target = click(&lease, q.position)?;
         self.check_lease(&lease)?;
         Ok(target)
     }
     fn jump_from_cursor(&self, q: CursorQuery) -> Result<Vec<PagePosition>, ServiceError> {
-        let lease = self.ide_lease(q.build_id)?;
+        let lease = self.displayed_lease(q.build_id)?;
         let (source, rev) = source_version(&lease, q.file_id)?;
         if rev != q.rev {
             return Err(ServiceError::Stale);

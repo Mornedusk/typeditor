@@ -16,6 +16,8 @@ fn snapshot(project: &Project) -> (Source, PreviewSnapshot) {
         })
         .collect::<Vec<_>>();
     let snapshot = PreviewSnapshot {
+        compiled_at_unix_ms: 0,
+        sequence: 1,
         id: project.vfs.build_id(),
         pages: Arc::new(PageIndex::new(pages).expect("valid geometry")),
         doc: Arc::new(doc),

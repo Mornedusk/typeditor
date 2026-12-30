@@ -9,9 +9,10 @@
 //!   clone. This updates the persistent root immediately without parsing or
 //!   disk access. Send a compiler request only if the build ID changed.
 //! * Subscribe before sampling [Vfs::build_id]. On each capacity-one hint,
-//!   reread the ID and conflict flags. The watcher, package worker, and
+//!   reread the ID. Use [Vfs::subscribe_file_state] for editor reloads
+//!   and conflicts. The watcher, package worker, and
 //!   validation may also advance it. Use [Vfs::save_async] for Ctrl+S.
-//! * Headless callers can drive [Vfs::refresh_paths] or [Vfs::rescan]
+//! * Headless callers can drive [Vfs::rescan]
 //!   directly. Freeze on the compile worker and validate each attempt,
 //!   including errors, before publishing. Retry a conflict at the returned ID.
 
@@ -29,8 +30,8 @@ use crate::contracts::{
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 pub use dir::{DirEntryInfo, list_project_dir};
-pub use disk::inspect_path_for_editor;
 use disk::{DiskRead, Probe, Record};
+pub use disk::{canonical_root, inspect_path_for_editor};
 use parking_lot::Mutex;
 use resources::Packages;
 use rpds::HashTrieMapSync;
@@ -89,6 +90,7 @@ pub struct Vfs(Arc<Inner>);
 
 struct Inner {
     config: ProjectConfig,
+    #[cfg(test)]
     scan_system_fonts: bool,
     main: FileId,
     library: LazyHash<Library>,
@@ -128,6 +130,10 @@ struct State {
     // Single pinned entry: membership is the reverse FileId -> entry index.
     dependencies: HashSet<FileId>,
     signals: Subscribers,
+    file_signals: Subscribers,
+    watched: watch::PathIndex,
+    // A reopened file must not reuse a revision held by an old tab or world.
+    next_rev: HashMap<FileId, FileRev>,
 }
 
 #[derive(Default)]
@@ -160,23 +166,23 @@ impl State {
         self.build
     }
 
+    fn forget_record(&mut self, id: FileId) {
+        if let Some(old) = self.records.remove(&id) {
+            self.watched.remove(id, &old.probe);
+            if package(id).is_none() {
+                watch::remove_id(&mut self.aliases, &disk::key(&old.probe.real), id);
+            }
+        }
+    }
+
     fn record(&mut self, id: FileId, read: DiskRead) {
-        if package(id).is_none() {
-            if let Some(old) = self.records.get(&id) {
-                let key = disk::key(&old.probe.real);
-                if let Some(aliases) = self.aliases.get_mut(&key) {
-                    aliases.remove(&id);
-                    if aliases.is_empty() {
-                        self.aliases.remove(&key);
-                    }
-                }
-            }
-            if !read.probe.real.as_os_str().is_empty() {
-                self.aliases
-                    .entry(disk::key(&read.probe.real))
-                    .or_default()
-                    .insert(id);
-            }
+        self.forget_record(id);
+        self.watched.insert(id, &read.probe);
+        if package(id).is_none() && !read.probe.real.as_os_str().is_empty() {
+            self.aliases
+                .entry(disk::key(&read.probe.real))
+                .or_default()
+                .insert(id);
         }
         self.records.insert(id, Record::new(read));
     }
@@ -214,7 +220,6 @@ impl Vfs {
 
     /// Construct on a worker. Custom font paths take precedence and embedded
     /// fonts remain available even when system scanning is disabled.
-    /// The setting also applies to subsequent [Self::reload_fonts] calls.
     pub fn with_system_fonts(
         config: ProjectConfig,
         scan_system_fonts: bool,
@@ -231,6 +236,7 @@ impl Vfs {
 
     /// Use a caller-provided transport (e.g. for offline or proxy policy).
     /// Only the background install worker calls the supplied downloader.
+    #[cfg(test)]
     pub fn with_downloader(
         config: ProjectConfig,
         downloader: impl typst_kit::downloader::Downloader,
@@ -246,7 +252,7 @@ impl Vfs {
         if !config.root.is_absolute() || config.main.has_root() {
             return Err(VfsError::InvalidPath(config.root.join(&config.main)));
         }
-        config.root = disk::normal(&config.root.canonicalize()?);
+        config.root = canonical_root(&config.root)?;
         if !config.root.is_dir() {
             return Err(VfsError::InvalidPath(config.root));
         }
@@ -279,9 +285,13 @@ impl Vfs {
             aliases: HashMap::new(),
             dependencies: HashSet::from([main]),
             signals: Subscribers::default(),
+            file_signals: Subscribers::default(),
+            watched: watch::PathIndex::new(&packages),
+            next_rev: HashMap::new(),
         };
         let inner = Arc::new(Inner {
             config,
+            #[cfg(test)]
             scan_system_fonts,
             main,
             library,
@@ -309,8 +319,37 @@ impl Vfs {
         &self.0.config
     }
 
+    /// Capacity-one hints that the build ID has advanced.
     pub fn subscribe(&self) -> Receiver<()> {
         self.0.state.lock().signals.subscribe()
+    }
+
+    /// Capacity-one hints for disk reloads and conflicts, including tabs
+    /// outside the compile read set. Recheck revisions and conflict flags.
+    pub fn subscribe_file_state(&self) -> Receiver<()> {
+        self.0.state.lock().file_signals.subscribe()
+    }
+
+    /// On an I/O worker after closing a tab, release clean, unpinned data.
+    /// Frozen worlds retain their own immutable versions until retirement.
+    pub fn release_clean(&self, id: FileId) {
+        let _serial = self.0.io.lock();
+        let mut state = self.0.state.lock();
+        if state.dependencies.contains(&id) || state.records.get(&id).is_none_or(|r| r.dirty) {
+            return;
+        }
+        let Some(version) = state.snapshot.files.get(&id).cloned() else {
+            return;
+        };
+        state
+            .next_rev
+            .insert(id, FileRev(version.rev.0.saturating_add(1)));
+        state.snapshot.files.remove_mut(&id);
+        state.forget_record(id);
+        let discoveries = std::mem::take(&mut state.snapshot.discoveries);
+        drop(state);
+        drop(_serial);
+        drop((version, discoveries));
     }
 
     /// Worker-only preflight before opening a disk file with [Self::file_id].
@@ -348,6 +387,7 @@ impl Vfs {
 
     /// New-text ranges in replay order. Each range refers to the text after
     /// that operation. None until parsing finishes or when superseded.
+    #[cfg(test)]
     pub fn reparsed_ranges(&self, id: FileId, rev: FileRev) -> Option<Vec<std::ops::Range<usize>>> {
         let state = self.0.state.lock();
         state
@@ -372,8 +412,9 @@ impl Vfs {
             .lock()
             .records
             .get(&id)
-            .is_some_and(|r| r.conflict)
+            .is_some_and(|r| r.conflict.is_some())
     }
+    #[cfg(test)]
     pub fn is_dependency(&self, id: FileId) -> bool {
         self.0.state.lock().dependencies.contains(&id)
     }
@@ -384,6 +425,7 @@ impl Vfs {
 
     /// Apply disjoint ranges from one base revision to one target revision.
     /// Any supplied Rope must represent the complete post-batch text.
+    #[cfg(test)]
     pub fn apply_batch(&self, mut edits: Vec<EditTxn>) -> Result<BuildId, VfsError> {
         edits.sort_by_key(|e| std::cmp::Reverse(e.range_utf8.start));
         self.commit_edits(&edits)
@@ -422,6 +464,7 @@ impl Vfs {
     }
 
     /// Worker-only. Existing leases keep their font book.
+    #[cfg(test)]
     pub fn reload_fonts(&self) -> BuildId {
         let fonts = resources::fonts(&self.0.config.font_paths, self.0.scan_system_fonts, true);
         let mut state = self.0.state.lock();
@@ -492,10 +535,17 @@ impl Inner {
                 .is_none()
                 .then(|| snapshot.overlays.get(&disk::key(&read.probe.real)))
                 .flatten();
+            let rev = self
+                .state
+                .lock()
+                .next_rev
+                .get(&id)
+                .copied()
+                .unwrap_or_default();
             let version = Arc::new(
                 overlay
-                    .and_then(|v| v.alias(id, v.rev, path.clone()).ok())
-                    .unwrap_or_else(|| FileVersion::disk(id, FileRev(0), path, read.data.clone())),
+                    .and_then(|v| v.alias(id, v.rev.max(rev), path.clone()).ok())
+                    .unwrap_or_else(|| FileVersion::disk(id, rev, path, read.data.clone())),
             );
             let mut state = self.state.lock();
             // Unrelated edits can rotate the discovery table during I/O.
@@ -523,12 +573,14 @@ impl Inner {
                 let baseline = overlay
                     .and_then(|v| state.records.get(&v.id))
                     .map(|r| r.digest.clone());
+                state.next_rev.remove(&id);
                 state.record(id, read);
                 if let Some(digest) = baseline
                     && let Some(record) = state.records.get_mut(&id)
                 {
                     record.dirty = true;
-                    record.conflict = digest != record.digest;
+                    record.conflict = (digest != record.digest)
+                        .then(|| (record.digest.clone(), record.probe.real.clone()));
                     record.digest = digest;
                 }
                 state.snapshot.files.insert_mut(id, version.clone());

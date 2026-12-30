@@ -2,6 +2,7 @@
 use super::*;
 use chrome::icon;
 use settings::Label as L;
+use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
 
 const ACTIONS: [(K, &str); 4] = [
     (K::NewTypstProject, "new-folder"),
@@ -12,8 +13,8 @@ const ACTIONS: [(K, &str); 4] = [
 impl Workbench {
     fn home_action(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         match key {
-            K::NewTypstProject | K::WelcomeTemplates => self.welcome_tab = K::WelcomeTemplates,
-            K::WelcomeProjects | K::WelcomeCustomize => self.welcome_tab = key,
+            K::NewTypstProject | K::WelcomeTemplates => self.home.tab = K::WelcomeTemplates,
+            K::WelcomeProjects | K::WelcomeCustomize => self.home.tab = key,
             _ => self.command(key, w, cx),
         }
         cx.notify()
@@ -40,7 +41,7 @@ impl Workbench {
                     .px(px(18.))
                     .gap(px(6.))
                     .mb(px(20.))
-                    .child(icon("mark", 40., ui.accent_fg))
+                    .child(assets::BrandMark(40.))
                     .child(
                         col()
                             .line_height(px(18.))
@@ -62,12 +63,12 @@ impl Workbench {
                     self.action(
                         ("home-tab", key as usize),
                         self.t(key),
-                        key == self.welcome_tab,
+                        key == self.home.tab,
                         cx,
                         move |s, w, cx| s.home_action(key, w, cx),
                     )
                     .h(px(34.))
-                    .rounded_none()
+                    .rounded(px(TAB_RADIUS))
                     .justify_start()
                     .pl(px(16.))
                     .pr(px(12.))
@@ -98,7 +99,7 @@ impl Workbench {
                     )),
             );
         let body =
-            match self.welcome_tab {
+            match self.home.tab {
                 K::WelcomeTemplates => self.templates(cx),
                 K::WelcomeCustomize => col().px(px(32.)).py(px(28.)).gap(px(24.)).children(
                     [
@@ -185,7 +186,7 @@ impl Workbench {
                                 row()
                                     .justify_center()
                                     .size(px(48.))
-                                    .rounded(px(10.))
+                                    .rounded(px(ISLAND_RADIUS))
                                     .border_1()
                                     .border_color(rgb(ui.border_strong))
                                     .bg(rgb(ui.bg_elevated))
@@ -222,7 +223,7 @@ impl Workbench {
                     )
                     .aria_label(self.t(key))
                     .h(px(54.))
-                    .rounded(px(8.))
+                    .rounded(px(TAB_RADIUS))
                     .justify_start()
                     .gap(px(12.))
                     .child(icon(g, 24., self.theme.link()))
@@ -236,7 +237,7 @@ impl Workbench {
     }
     fn recents(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let query = self.welcome_search.read(cx).value().trim().to_lowercase();
+        let query = self.home.search.read(cx).value().trim().to_lowercase();
         let matches = self
             .settings
             .recent
@@ -258,7 +259,7 @@ impl Workbench {
                     .flex_1()
                     .min_w(px(90.))
                     .when(width <= 218., |d| d.min_w_full())
-                    .child(Input::new(&self.welcome_search)),
+                    .child(Input::new(&self.home.search)),
             )
             .children(ACTIONS.map(|(key, g)| {
                 let caption = self.t(key);
@@ -303,20 +304,13 @@ impl Workbench {
                         .id(("recent", i))
                         .group("recent")
                         .h(px(54.))
-                        .rounded(px(8.))
+                        .rounded(px(TAB_RADIUS))
                         .p(px(8.))
                         .gap(px(12.))
                         .cursor_pointer()
                         .hover(move |d| d.bg(rgb(ui.bg_elevated)))
                         .on_click(cx.listener(move |s, _, w, cx| s.open(open.clone(), w, cx)))
-                        .child(
-                            row()
-                                .justify_center()
-                                .size(px(32.))
-                                .rounded(px(6.))
-                                .bg(rgb(ui.accent_selected))
-                                .child(icon("mark", 20., ui.accent_fg)),
-                        )
+                        .child(assets::BrandMark(20.))
                         .child(
                             col()
                                 .flex_1()

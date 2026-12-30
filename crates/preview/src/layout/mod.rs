@@ -8,15 +8,15 @@
 //!
 //! Shell sequence
 //!
-//! 1. Create one engine with [RenderEngine::try_default] and retain it while
+//! 1. Create one engine with [RenderEngine::new] and retain it while
 //!    switching projects. Call publish(None) on close and continue pumping
 //!    until pending is false and all retired images have been acknowledged.
 //! 2. Before replacing a successful snapshot, capture [LayoutIndex::anchor]
 //!    and [RenderEngine::digest]. Restore using a source position resolved
 //!    against the new build. If unavailable, retry with [RenderEngine::nearest]
 //!    once indexing completes, only if the user hasn't moved in the meantime.
-//! 3. On viewport changes issue a new ViewEpoch with [LayoutIndex::visible_pages]
-//!    at [dpi_bucket]. Supply only visible and buffered thumbnail rows.
+//! 3. On viewport changes issue a new ViewEpoch with [LayoutIndex::visible_pages_at]
+//!    and [RenderEngine::demand_native] at the same physical density.
 //! 4. Each frame begin_frame, pin in-use fallback images, pump, then promote
 //!    take_ready buffers and lookup resident keys. Charge actual platform
 //!    uploads separately, including reuploads. Allow one whole page, then
@@ -26,9 +26,9 @@
 //!    Drain take_retired, release the corresponding platform images, and call
 //!    ack_retired only when no submitted draw can reference them.
 //!
-//! The pinned upstream renderer provides whole pages only. A lower bucket
-//! is reported through [CacheHit::low_resolution]. This module knows neither
-//! physical atlas occupancy nor presentation timings.
+//! Native demand uses [LayoutIndex::visible_pages_at] and
+//! [RenderEngine::demand_native]. Oversized pages are rendered into translated
+//! hard frames on a fixed device grid. Only whole pages enter proximity lookup.
 
 mod cache;
 mod digest;
@@ -37,12 +37,12 @@ mod geometry;
 mod raster;
 
 pub use cache::RenderStats;
-pub use digest::visual_digest;
-pub use engine::{CacheHit, RenderEngine};
+#[cfg(test)]
+use digest::visual_digest;
+pub use engine::{CacheHit, PreviewAdmissionPolicy, RenderEngine};
 pub use geometry::{Anchor, LayoutIndex, PaperRect, Viewport, dpi_bucket};
 #[cfg(feature = "canvas")]
 pub(crate) use raster::MAX_BYTES as MAX_RASTER_BYTES;
-pub use raster::swap_rgba_pa_to_bgra;
 
 #[cfg(test)]
 mod tests;

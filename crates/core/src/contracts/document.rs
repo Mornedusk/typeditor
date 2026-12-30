@@ -166,6 +166,11 @@ pub struct DiagnosticItem {
 #[derive(Debug, Clone)]
 pub struct PreviewSnapshot {
     pub id: BuildId,
+    /// Sequence of the successful publication that produced this snapshot.
+    /// A later failure retaining this snapshot does not change its sequence.
+    pub sequence: u64,
+    /// Milliseconds since the Unix epoch, recorded once by the compiler on success.
+    pub compiled_at_unix_ms: u64,
     pub doc: Arc<PagedDocument>,
     pub pages: Arc<PageIndex>,
     pub source_map: Arc<SourceMap>,
@@ -183,7 +188,6 @@ pub struct PerfSnapshot {
     pub cache_used_bytes: Option<u64>,
     pub cache_budget_bytes: Option<u64>,
     pub gpu_used_bytes: Option<u64>,
-    pub gpu_budget_bytes: Option<u64>,
     pub total_pages: Option<u32>,
     pub current_page: Option<u32>,
     pub active_workers: Option<u32>,

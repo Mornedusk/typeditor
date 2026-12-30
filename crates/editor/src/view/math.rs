@@ -24,19 +24,32 @@ pub(super) struct Compiler {
     fresh_compiles: u8,
 }
 
+pub(super) struct FormulaRequest<'a> {
+    pub source: &'a Source,
+    pub range: Range<usize>,
+    pub display: bool,
+    pub provider: Option<&'a dyn WorldProvider>,
+    pub build: BuildId,
+    pub size: f32,
+    pub fg: u32,
+    pub scale: f32,
+}
+
 impl Compiler {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn compile(
         &mut self,
-        source: &Source,
-        range: Range<usize>,
-        display: bool,
-        provider: Option<&dyn WorldProvider>,
-        build: BuildId,
-        size: f32,
-        fg: u32,
-        scale: f32,
+        request: FormulaRequest<'_>,
     ) -> Option<Arc<VectorMathDisplayList>> {
+        let FormulaRequest {
+            source,
+            range,
+            display,
+            provider,
+            build,
+            size,
+            fg,
+            scale,
+        } = request;
         if range.is_empty()
             || range.len() > MAX_FORMULA
             || !size.is_finite()

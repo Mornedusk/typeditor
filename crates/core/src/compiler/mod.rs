@@ -29,8 +29,7 @@
 //! Use a greater epoch for entry/root/config switches. Run [IdeService] on a
 //! query worker and check query ID, view epoch, revision and cursor again at
 //! application time. Pass only the successful snapshot to preview/export.
-//! Read [Compiler::memory_status] on subscriber wakes and forward OS pressure
-//! notifications via [Compiler::set_memory_pressure]. Shutdown is asynchronous.
+//! Read [Compiler::memory_status] on subscriber wakes. Shutdown is asynchronous.
 //! Release UI leases after removing their views so reclamation can finish.
 //!
 //! # Ownership and retirement
@@ -59,7 +58,7 @@ mod tests;
 
 pub use dag::{DependencyEdge, DependencyGraph, DependencyKind, DependencyNode};
 pub use ide::nearest_visible;
-pub use index::{DiagnosticIndex, SearchHit, SearchIndex, syntax_outline};
+pub use index::{SearchHit, SearchIndex, syntax_outline};
 pub use memory::{MemoryStatus, Pressure};
 
 use crate::contracts::*;
@@ -71,7 +70,7 @@ use process::Runtime;
 use rayon::ThreadPool;
 use std::{
     sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub struct Compiler {
@@ -82,7 +81,6 @@ struct Entry {
     runtime: Arc<Runtime>,
     state: Mutex<State>,
     latest: ArcSwapOption<Published>,
-    snapshot: ArcSwapOption<PreviewSnapshot>,
 }
 
 // A running job retains the project until after its Finished event. Shutdown
@@ -99,16 +97,8 @@ struct Published {
     publication: Arc<BuildPublication>,
     lease: Option<IdeLease>,
     world: Option<Arc<dyn FrozenWorld>>,
-    diagnostics: Arc<DiagnosticIndex>,
     search: Arc<SearchIndex>,
     graph: Arc<DependencyGraph>,
-    previous_graph: Option<Arc<DependencyGraph>>,
-}
-
-impl Published {
-    fn display_graph(&self) -> &Arc<DependencyGraph> {
-        self.previous_graph.as_ref().unwrap_or(&self.graph)
-    }
 }
 
 #[derive(Default)]
@@ -190,12 +180,9 @@ impl State {
 
 #[derive(Debug, Clone, Copy)]
 pub struct CompilerStatus {
-    pub wanted: Option<BuildId>,
     pub running: Option<BuildId>,
     pub pending: Option<BuildId>,
-    pub ewma_ms: Option<f64>,
     pub compile_threads: usize,
-    pub stopped: bool,
 }
 
 impl Compiler {
@@ -213,7 +200,6 @@ impl Compiler {
                 ..State::default()
             }),
             latest: ArcSwapOption::empty(),
-            snapshot: ArcSwapOption::empty(),
         });
         runtime.register(&entry);
         Ok(Self { entry })
@@ -222,12 +208,9 @@ impl Compiler {
     pub fn status(&self) -> CompilerStatus {
         let state = self.entry.state.lock();
         CompilerStatus {
-            wanted: state.wanted,
             running: state.running,
             pending: state.pending.map(|p| p.id),
-            ewma_ms: state.timing.ewma,
             compile_threads: self.entry.runtime.threads,
-            stopped: state.stopped,
         }
     }
     pub fn memory_status(&self) -> MemoryStatus {
@@ -246,21 +229,21 @@ impl Compiler {
         drop(state);
         self.entry.runtime.wake();
     }
+    #[cfg(test)]
     /// Process-wide signal. Send Normal when the operating system clears it.
     pub fn set_memory_pressure(&self, pressure: Pressure) {
         self.entry.runtime.send(Event::Alert(pressure))
     }
-    /// Prefer this entry when more than one project is due.
-    pub fn activate(&self) {
-        self.entry.state.lock().priority =
-            self.entry.runtime.priority.fetch_add(1, Ordering::Relaxed) + 1;
-        self.entry.runtime.wake()
+    /// Lease only the displayed success, including after a failed refresh.
+    pub fn ide_lease(&self, id: BuildId, sequence: u64) -> Result<IdeLease, ServiceError> {
+        let lease = self.displayed_lease(id)?;
+        if lease.snapshot.sequence != sequence {
+            return Err(ServiceError::Stale);
+        }
+        Ok(lease)
     }
-    pub fn snapshot(&self) -> Option<Arc<PreviewSnapshot>> {
-        let _state = self.entry.state.lock();
-        self.entry.snapshot.load_full()
-    }
-    pub fn ide_lease(&self, id: BuildId) -> Result<IdeLease, ServiceError> {
+
+    fn displayed_lease(&self, id: BuildId) -> Result<IdeLease, ServiceError> {
         let p = self
             .entry
             .latest
@@ -271,9 +254,6 @@ impl Compiler {
             return Err(ServiceError::Stale);
         }
         Ok(lease.clone())
-    }
-    pub fn diagnostics(&self, id: BuildId) -> Result<Arc<DiagnosticIndex>, ServiceError> {
-        Ok(self.published(id)?.diagnostics.clone())
     }
     pub fn search_index(&self, id: BuildId) -> Result<Arc<SearchIndex>, ServiceError> {
         Ok(self.published(id)?.search.clone())
@@ -288,13 +268,6 @@ impl Compiler {
         Ok(published.graph.clone())
     }
 
-    /// Prefer the last successful graph for this epoch while edits are broken.
-    /// Before the first success the latest validated partial graph is available.
-    pub fn latest_dependency_graph(&self) -> Option<Arc<DependencyGraph>> {
-        let published = self.entry.latest.load();
-        let graph = published.as_ref()?.display_graph();
-        graph.main.map(|_| graph.clone())
-    }
     fn published(&self, id: BuildId) -> Result<Arc<Published>, ServiceError> {
         let p = self
             .entry
@@ -389,7 +362,6 @@ impl Entry {
     }
 
     fn clear(&self) {
-        self.snapshot.store(None);
         if let Some(old) = self.latest.swap(None) {
             self.runtime.send(Event::Retire(old))
         }
@@ -465,7 +437,6 @@ impl Entry {
             let graph = dag::build(&*world, &sources, |id| syntax.dependencies(id));
             (Arc::new(search), Arc::new(graph))
         };
-        let intervals = Arc::new(DiagnosticIndex::new(id, &sources, diagnostics.clone()));
         if !self.state.lock().current(id) {
             return Err(ServiceError::Stale);
         }
@@ -488,9 +459,19 @@ impl Entry {
                 return Ok(());
             }
         }
-        let success = document.map(|(doc, pages)| {
-            Arc::new(PreviewSnapshot {
+        let mut s = self.state.lock();
+        if !s.current(id) {
+            return Err(ServiceError::Stale);
+        }
+        let sequence = s.sequence + 1;
+        let lease = if let Some((doc, pages)) = document {
+            let snapshot = Arc::new(PreviewSnapshot {
                 id,
+                sequence,
+                compiled_at_unix_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
                 doc: Arc::new(doc),
                 pages: Arc::new(pages),
                 source_map: sources.clone(),
@@ -498,15 +479,8 @@ impl Entry {
                 diagnostics: diagnostics.clone(),
                 compile_ms: ms,
                 is_incremental: incremental,
-            })
-        });
-        let mut s = self.state.lock();
-        if !s.current(id) {
-            return Err(ServiceError::Stale);
-        }
-        let lease = if let Some(snapshot) = success {
+            });
             s.timing.pages = snapshot.pages.len();
-            self.snapshot.store(Some(snapshot.clone()));
             Some(IdeLease {
                 snapshot,
                 world: world.clone(),
@@ -515,7 +489,7 @@ impl Entry {
             self.previous()
         };
         let publication = BuildPublication {
-            sequence: s.sequence + 1,
+            sequence,
             id,
             outcome,
             last_success: lease.as_ref().map(|l| l.snapshot.clone()),
@@ -529,10 +503,8 @@ impl Entry {
                 publication: Arc::new(publication),
                 lease,
                 world: Some(world),
-                diagnostics: intervals,
                 search,
                 graph,
-                previous_graph: None,
             },
         );
         Ok(())
@@ -545,7 +517,6 @@ impl Entry {
     fn fail(&self, s: &mut State, id: BuildId, message: String) {
         let diagnostics: Arc<[DiagnosticItem]> = Arc::from([index::project_error(message)]);
         let source_map = Arc::new(SourceMap::new());
-        let intervals = Arc::new(DiagnosticIndex::new(id, &source_map, diagnostics.clone()));
         let lease = self.previous();
         let publication = BuildPublication {
             sequence: s.sequence + 1,
@@ -562,25 +533,18 @@ impl Entry {
                 publication: Arc::new(publication),
                 lease,
                 world: None,
-                diagnostics: intervals,
                 search: Arc::default(),
                 graph: Arc::new(DependencyGraph {
                     build_id: id,
                     ..Default::default()
                 }),
-                previous_graph: None,
             },
         );
     }
 
-    fn publish(&self, s: &mut State, mut p: Published) {
-        if p.publication.outcome == CompileOutcome::Failure && p.lease.is_some() {
-            p.previous_graph = self
-                .latest
-                .load()
-                .as_ref()
-                .map(|last| last.display_graph().clone());
-        }
+    fn publish(&self, s: &mut State, p: Published) {
+        // A subscriber may immediately request another refresh of this ID.
+        s.running = None;
         s.sequence = p.publication.sequence;
         if let Some(old) = self.latest.swap(Some(Arc::new(p))) {
             self.runtime.send(Event::Retire(old))

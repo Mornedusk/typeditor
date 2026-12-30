@@ -12,6 +12,7 @@ use gpui::{
 use gpui_component::ActiveTheme;
 use std::{ops::Range, time::Duration};
 use typeditor_core::contracts::Severity;
+use typeditor_theme::contracts::ROW_RADIUS;
 
 struct EditorElement {
     view: Entity<EditorView>,
@@ -197,7 +198,7 @@ impl EditorView {
             pulse.and_then(|(byte, alpha)| projection.bounds(byte).map(|b| (b.top(), alpha)));
         let mut last = None;
         let font_size = px(self.palette.metrics.editor_font_size);
-        let dark = self.palette.dark;
+        let surfaces = self.palette.surfaces;
         let number_size = (font_size - px(1.)).max(px(1.));
         let reviewing = !self.review.0.is_empty() && !self.composing;
         let deletion = |row: &Row| {
@@ -273,17 +274,9 @@ impl EditorView {
             let inserted = row.kind == RowKind::Inserted;
             if inserted || deletion(row) {
                 let (bg, tint, sign) = if inserted {
-                    (
-                        if dark { 0x294436 } else { 0xbee6be },
-                        ui.diagnostic_success,
-                        "+",
-                    )
+                    (surfaces.diff_inserted, ui.diagnostic_success, "+")
                 } else {
-                    (
-                        if dark { 0x45302b } else { 0xffd5cc },
-                        ui.diagnostic_error,
-                        "−",
-                    )
+                    (surfaces.diff_deleted, ui.diagnostic_error, "−")
                 };
                 window.paint_quad(fill(
                     Bounds::new(
@@ -350,7 +343,7 @@ impl EditorView {
                 run.color = rgb(if active {
                     ui.text_primary
                 } else {
-                    if dark { 0x7f8389 } else { 0x737680 }
+                    surfaces.gutter_line_number
                 })
                 .into();
                 let mut line = window.text_system().shape_line(
@@ -397,7 +390,7 @@ impl EditorView {
                 point(viewport.left() - px(1.), viewport.top()),
                 size(px(1.), viewport.size.height),
             ),
-            rgb(if dark { 0x26282c } else { 0xebecf0 }),
+            rgb(surfaces.gutter_border),
         ));
         window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
             let x = projection.origin_x();
@@ -444,8 +437,7 @@ impl EditorView {
                                 size(px(piece.width), line.ascent + line.descent + px(2.)),
                             );
                             window.paint_quad(
-                                fill(area, rgb(if dark { 0x393b40 } else { 0xededed }))
-                                    .corner_radii(px(4.)),
+                                fill(area, rgb(surfaces.inlay_bg)).corner_radii(px(ROW_RADIUS)),
                             );
                             paint_text(line, left + px(6.), y, window, cx);
                         }
@@ -597,7 +589,6 @@ impl Render for EditorView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(ui.bg_editor))
             .cursor(if self.chrome.action_hover.is_some() {
                 gpui::CursorStyle::PointingHand
             } else if self.chrome.over_rail() {
@@ -619,7 +610,6 @@ impl Render for EditorView {
                 }
             }))
             .children(self.popup(cx))
-            .children(self.context_menu(cx))
             .when_some(notice, |d, key| {
                 d.child(
                     div()
@@ -628,7 +618,7 @@ impl Render for EditorView {
                         .right_2()
                         .rounded(px(6.))
                         .p_2()
-                        .bg(rgb(ui.bg_elevated))
+                        .bg(rgb(self.palette.surfaces.popup_bg))
                         .text_color(rgb(ui.diagnostic_warning))
                         .child(self.strings.text(key).to_owned()),
                 )

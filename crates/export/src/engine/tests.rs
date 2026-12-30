@@ -47,6 +47,8 @@ fn snapshot(pages: Vec<Page>) -> Arc<PreviewSnapshot> {
         .collect();
     Arc::new(PreviewSnapshot {
         id: BUILD,
+        sequence: 2,
+        compiled_at_unix_ms: 1_753_000_000_000,
         doc: Arc::new(PagedDocument::new(
             pages.into_iter().collect(),
             Default::default(),
@@ -73,7 +75,10 @@ fn job(dir: &Path, format: ExportFormat) -> ExportJobRequest {
             page(72., 36., [255, 0, 0, 128]),
             page(32., 24., [17, 34, 51, 255]),
         ]),
-        version: ExportVersion::Current(BUILD),
+        version: ExportVersion::Current {
+            id: BUILD,
+            sequence: 2,
+        },
         format,
         range: PageRangeSpec::All,
         output_path: dir.join(name),
@@ -303,18 +308,30 @@ fn previous_requires_exact_lease_epoch_order_count_and_time() {
     let previous =
         |requested, confirmed, page_count, compiled_at_unix_ms| ExportVersion::ConfirmedPrevious {
             requested,
+            requested_sequence: 3,
             confirmed,
+            confirmed_sequence: 2,
             page_count,
             compiled_at_unix_ms,
         };
     for invalid in [
-        ExportVersion::Current(current),
-        ExportVersion::Current(BuildId::new(6, 42)),
-        previous(BuildId::new(8, 43), BUILD, 3, 1),
-        previous(BUILD, BUILD, 3, 1),
-        previous(BuildId::new(7, 41), BUILD, 3, 1),
-        previous(current, BuildId::new(7, 41), 3, 1),
-        previous(current, BUILD, 2, 1),
+        ExportVersion::Current {
+            id: current,
+            sequence: 2,
+        },
+        ExportVersion::Current {
+            id: BUILD,
+            sequence: 1,
+        },
+        ExportVersion::Current {
+            id: BuildId::new(6, 42),
+            sequence: 2,
+        },
+        previous(BuildId::new(8, 43), BUILD, 3, 1_753_000_000_000),
+        previous(BuildId::new(7, 41), BUILD, 3, 1_753_000_000_000),
+        previous(current, BuildId::new(7, 41), 3, 1_753_000_000_000),
+        previous(current, BUILD, 2, 1_753_000_000_000),
+        previous(current, BUILD, 3, 1_753_000_000_001),
         previous(current, BUILD, 3, 0),
         previous(current, BUILD, 3, u64::MAX),
     ] {
@@ -331,6 +348,36 @@ fn previous_requires_exact_lease_epoch_order_count_and_time() {
     assert_eq!(final_event.job_id, 1428);
     assert_eq!(final_event.completed_files, 3);
     assert_eq!(final_event.stage, ExportStage::Finalizing);
+}
+
+#[test]
+fn failed_refresh_allows_only_exact_earlier_success_on_same_build() {
+    let _guard = ENGINE.lock();
+    let dir = tempdir().unwrap();
+    let mut request = job(dir.path(), ExportFormat::Svg);
+    let previous = |requested_sequence, confirmed_sequence| ExportVersion::ConfirmedPrevious {
+        requested: BUILD,
+        requested_sequence,
+        confirmed: BUILD,
+        confirmed_sequence,
+        page_count: 3,
+        compiled_at_unix_ms: 1_753_000_000_000,
+    };
+    for invalid in [previous(2, 2), previous(1, 2), previous(3, 1)] {
+        request.version = invalid;
+        assert!(matches!(
+            ExportEngine::new().submit(&request),
+            Err(ExportError::Version)
+        ));
+    }
+    request.version = previous(3, 2);
+    let files = completed(request);
+    assert_eq!(files.len(), 3);
+    assert!(
+        files
+            .iter()
+            .all(|path| std::fs::read_to_string(path).unwrap().contains("<svg"))
+    );
 }
 
 #[test]

@@ -10,7 +10,7 @@ impl Session {
         path: PathBuf,
         change: Option<Change>,
         save: bool,
-    ) -> gpui::Result<Value> {
+    ) -> gpui::Result<Payload> {
         let vfs = &self.engine.vfs;
         if !matches!(
             vfs.inspect_for_editor(&path, media::TEXT_LIMIT)?,
@@ -43,15 +43,21 @@ impl Session {
                 inserted: text.into(),
                 rope_snapshot: None,
             })?;
-            Ok(json!({"rev":next.0,"build_id":build_id}))
+            Ok(Payload::Edited {
+                rev: next.0,
+                build_id,
+            })
         } else if save {
             let saved = vfs.save_async(id)?.recv()??;
-            Ok(json!({"rev":saved.0}))
+            Ok(Payload::Saved { rev: saved.0 })
         } else {
-            Ok(json!({"rev":rev.0,"text":src.text()}))
+            Ok(Payload::Read {
+                rev: rev.0,
+                text: src.text().to_owned(),
+            })
         }
     }
-    pub(super) fn dependencies(&self) -> gpui::Result<Value> {
+    pub(super) fn dependencies(&self) -> gpui::Result<Payload> {
         let graph = self
             .engine
             .compiler
@@ -66,7 +72,11 @@ impl Session {
             .nodes
             .iter()
             .enumerate()
-            .map(|(id, n)| json!({"id":id,"path":n.path,"is_main":n.is_main}))
+            .map(|(id, n)| Node {
+                id,
+                path: n.path.clone(),
+                is_main: n.is_main,
+            })
             .collect::<Vec<_>>();
         let edges = graph
             .edges
@@ -79,18 +89,38 @@ impl Session {
                     DependencyKind::Image => "image",
                     DependencyKind::Asset => "asset",
                 };
-                json!({"from":ids.get(&e.from),"to":ids.get(&e.to),"kind":kind})
+                Edge {
+                    from: ids.get(&e.from).copied(),
+                    to: ids.get(&e.to).copied(),
+                    kind,
+                }
             })
             .collect::<Vec<_>>();
-        Ok(
-            json!({"build_id":graph.build_id,"main":graph.main.and_then(|id|ids.get(&id)),"nodes":nodes,"edges":edges}),
-        )
+        Ok(Payload::Dependencies {
+            build_id: graph.build_id,
+            main: graph.main.and_then(|id| ids.get(&id).copied()),
+            nodes,
+            edges,
+        })
     }
-    pub(super) fn click(&mut self, page_1based: u32, x_pt: f64, y_pt: f64) -> gpui::Result<Value> {
-        let build_id = self.current().ok_or(ServiceError::NotReady)?.id;
+    pub(super) fn click(
+        &mut self,
+        page_1based: u32,
+        x_pt: f64,
+        y_pt: f64,
+    ) -> gpui::Result<Payload> {
+        let current = self.current().ok_or(ServiceError::NotReady)?;
+        let build_id = current.id;
+        let sequence = current
+            .last_success
+            .as_ref()
+            .filter(|snapshot| snapshot.id == build_id)
+            .ok_or(ServiceError::NotReady)?
+            .sequence;
         self.query_id += 1;
         let target = self.engine.compiler.jump_from_click(ClickQuery {
             build_id,
+            sequence,
             query_id: self.query_id,
             view_epoch: ViewEpoch(0),
             position: PagePosition {
@@ -106,24 +136,29 @@ impl Session {
                 line,
                 col,
                 ..
-            } => json!({"kind":"file","file":path,"offset":byte_offset,"line":line,"column":col}),
+            } => Some(Target::File {
+                file: path,
+                offset: byte_offset,
+                line,
+                column: col,
+            }),
             JumpTarget::Page {
                 page_1based,
                 x_pt,
                 y_pt,
-            } => json!({"kind":"page","page":page_1based,"x_pt":x_pt,"y_pt":y_pt}),
-            JumpTarget::Url(url) => json!({"kind":"url","url":url}),
-            JumpTarget::None => Value::Null,
+            } => Some(Target::Page {
+                page: page_1based,
+                x_pt,
+                y_pt,
+            }),
+            JumpTarget::Url(url) => Some(Target::Url { url }),
+            JumpTarget::None => None,
         };
-        Ok(json!({"build_id":build_id,"target":target}))
+        Ok(Payload::Jump { build_id, target })
     }
-    pub(super) fn export(&self, format: &str, output: PathBuf) -> gpui::Result<Value> {
+    pub(super) fn export(&self, format: &str, output: PathBuf) -> gpui::Result<Payload> {
         let p = self.current().ok_or(ServiceError::NotReady)?;
-        let snapshot = p
-            .last_success
-            .as_ref()
-            .filter(|s| s.id == p.id)
-            .ok_or(ServiceError::NotReady)?;
+        let snapshot = project::current_success(&p).ok_or(ServiceError::NotReady)?;
         if !self.engine.compiler.memory_status().allow_export() {
             return Err(invalid("export paused").into());
         }
@@ -136,7 +171,10 @@ impl Session {
         let request = ExportJobRequest {
             job_id: 1,
             snapshot: snapshot.clone(),
-            version: ExportVersion::Current(p.id),
+            version: ExportVersion::Current {
+                id: p.id,
+                sequence: p.sequence,
+            },
             format,
             range: PageRangeSpec::All,
             output_path: self.engine.vfs.config().root.join(output),
@@ -147,28 +185,41 @@ impl Session {
             return Err(invalid("destination exists").into());
         }
         match engine.submit(&request)?.result.recv()? {
-            ExportOutcome::Completed { files } => Ok(json!({"files":files,"build_id":p.id})),
+            ExportOutcome::Completed { files } => Ok(Payload::Export {
+                build_id: p.id,
+                files,
+            }),
             outcome => Err(invalid(&format!("{outcome:?}")).into()),
         }
     }
-    pub(super) fn harnesses(&self, detect: bool) -> Value {
-        let installations =
-            detect.then(|| typeditor_ai::HarnessRegistry::with_builtins().detect_all());
+    pub(super) fn harnesses(&self, detect: bool) -> Payload {
+        let registry = typeditor_ai::HarnessRegistry::with_builtins();
         let rows = self
             .profiles
             .iter()
             .map(|p| {
-                let installation = installations
-                    .as_ref()
-                    .and_then(|v| v.iter().find(|(id, _)| *id == p.adapter_id))
-                    .and_then(|(_, entry)| entry.as_ref());
-                json!({
-                "id":p.id,"name":p.display_name,"adapter":p.adapter_id,"protocol":p.protocol,
-                "model":p.default_model,"enabled":p.enabled,"effort":p.effort,"fast":p.fast_mode,
-                "installation":installation
-                })
+                let installation = registry
+                    .get(&p.adapter_id)
+                    .filter(|_| detect && p.enabled)
+                    .and_then(|adapter| adapter.detect())
+                    .map(|entry| Installation {
+                        executable_path: entry.executable_path,
+                        version: entry.version,
+                        source: entry.source,
+                    });
+                Harness {
+                    id: p.id.clone(),
+                    name: p.display_name.clone(),
+                    adapter: p.adapter_id.clone(),
+                    protocol: p.protocol,
+                    model: p.default_model.clone(),
+                    enabled: p.enabled,
+                    effort: p.effort,
+                    fast: p.fast_mode,
+                    installation,
+                }
             })
-            .collect::<Vec<_>>();
-        json!({"harnesses":rows})
+            .collect();
+        Payload::Harnesses { harnesses: rows }
     }
 }

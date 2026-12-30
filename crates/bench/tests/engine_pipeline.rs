@@ -34,8 +34,8 @@ fn chapter_edits_keep_the_entry_and_export_bound_to_the_displayed_revision()
     };
     let first = compile(vfs.build_id(), BuildTrigger::Initial)?;
     assert_eq!(first.outcome, CompileOutcome::Success);
-    assert!(vfs.is_dependency(chapter));
-    assert!(!vfs.is_dependency(notes));
+    assert!(first.source_map.contains_key(&chapter));
+    assert!(!first.source_map.contains_key(&notes));
 
     let replace = |id, text: &str| -> Result<BuildId, Box<dyn Error>> {
         let (base_rev, source) = vfs.source(id)?;
@@ -65,7 +65,7 @@ fn chapter_edits_keep_the_entry_and_export_bound_to_the_displayed_revision()
 
     let text = "First\n#pagebreak()\n= Second";
     let updated = compile(replace(chapter, text)?, BuildTrigger::Edit)?;
-    let lease = compiler.ide_lease(updated.id)?;
+    let lease = compiler.ide_lease(updated.id, updated.sequence)?;
     assert_eq!(lease.world.main(), vfs.main());
     assert_eq!(lease.world.file(chapter)?.as_slice(), text.as_bytes());
     assert_eq!(lease.snapshot.pages.len(), 2);
@@ -85,6 +85,7 @@ fn chapter_edits_keep_the_entry_and_export_bound_to_the_displayed_revision()
     position.x_pt += 0.1;
     position.y_pt -= 1.;
     let click = compiler.jump_from_click(ClickQuery {
+        sequence: lease.snapshot.sequence,
         build_id: updated.id,
         query_id: 3,
         view_epoch: ViewEpoch(1),
@@ -107,7 +108,10 @@ fn chapter_edits_keep_the_entry_and_export_bound_to_the_displayed_revision()
     let mut request = ExportJobRequest {
         job_id: 1,
         snapshot: lease.snapshot.clone(),
-        version: ExportVersion::Current(failed.id),
+        version: ExportVersion::Current {
+            id: failed.id,
+            sequence: failed.sequence,
+        },
         format: ExportFormat::default(),
         range: PageRangeSpec::Current(2),
         output_path: output.clone(),
@@ -118,16 +122,19 @@ fn chapter_edits_keep_the_entry_and_export_bound_to_the_displayed_revision()
     assert!(!output.exists());
     request.version = ExportVersion::ConfirmedPrevious {
         requested: failed.id,
+        requested_sequence: failed.sequence,
         confirmed: updated.id,
+        confirmed_sequence: updated.sequence,
         page_count: 2,
-        compiled_at_unix_ms: 1_750_000_000_000,
+        compiled_at_unix_ms: lease.snapshot.compiled_at_unix_ms,
     };
     let handle = engine.submit(&request)?;
     let recovered = compile(replace(chapter, "Recovered")?, BuildTrigger::Edit)?;
     assert_eq!(recovered.outcome, CompileOutcome::Success);
     assert_eq!(
-        compiler
-            .snapshot()
+        recovered
+            .last_success
+            .as_ref()
             .ok_or("missing recovery snapshot")?
             .pages
             .len(),

@@ -4,10 +4,12 @@ use crate::panels::{RowKind, source_outline};
 use typeditor_core::contracts::{FileRev, SourceVersion};
 
 fn files(names: &[&str]) -> Input {
-    Input::Files {
+    Input::Tree {
         root: "book".into(),
-        files: names.iter().map(PathBuf::from).collect(),
-        dependencies: vec![],
+        data: TreeData {
+            pages: vec![names.iter().map(|p| (PathBuf::from(p), false)).collect()],
+            ..Default::default()
+        },
     }
 }
 fn source(text: &str) -> Input {
@@ -24,6 +26,7 @@ fn layout(text: &str, page: u32) -> Input {
         entry.page = Some(page);
     }
     Input::Layout {
+        total_pages: page as usize,
         entries: entries.into(),
         sources: Arc::new(SourceMap::from([(
             src.id(),
@@ -70,12 +73,13 @@ fn source_cannot_displace_pending_active_or_published_layout() {
     model.show(Outline);
     let build = BuildId::new(1, 7);
     model.expect_build(build);
+    model.expect_publication(build, 1);
     let raw = model
         .submit(Target::Source(build), source("= Raw"))
         .unwrap();
     assert!(
         model
-            .submit(Target::Layout(build), layout("= Placed", 1428))
+            .submit(Target::Layout(build, 1), layout("= Placed", 1428))
             .is_none()
     );
     assert!(
@@ -112,10 +116,12 @@ fn old_build_cannot_publish_or_evict_a_newer_pending_request() {
     let first = BuildId::new(3, 8);
     let next = BuildId::new(3, 9);
     model.expect_build(first);
+    model.expect_publication(first, 1);
     let stale = model
-        .submit(Target::Layout(first), layout("= Old", 1))
+        .submit(Target::Layout(first, 1), layout("= Old", 1))
         .unwrap();
     model.expect_build(next);
+    model.expect_publication(next, 1);
     assert!(
         model
             .submit(Target::Source(next), source("= Current"))
@@ -123,7 +129,7 @@ fn old_build_cannot_publish_or_evict_a_newer_pending_request() {
     );
     assert!(
         model
-            .submit(Target::Layout(first), layout("= Wrong", 2))
+            .submit(Target::Layout(first, 1), layout("= Wrong", 2))
             .is_none()
     );
     let job = model.finish(stale.run()).unwrap();
@@ -132,7 +138,7 @@ fn old_build_cannot_publish_or_evict_a_newer_pending_request() {
     assert_eq!(model.row(0).unwrap().title, "Current");
     assert!(model.chapters.stale && model.chapters.source_current);
     let stale = model
-        .submit(Target::Layout(next), layout("= Wrong", 5))
+        .submit(Target::Layout(next, 1), layout("= Wrong", 5))
         .unwrap();
     model.expect_build(BuildId::new(4, 0));
     assert!(model.finish(stale.run()).is_none());
@@ -193,10 +199,12 @@ fn ui_search_chunks_a_sparse_scan_and_restores_cached_tree() {
     let job = model
         .submit(
             Target::Files(None),
-            Input::Files {
+            Input::Tree {
                 root: "book".into(),
-                files: paths.into(),
-                dependencies: vec![],
+                data: TreeData {
+                    pages: vec![paths.into_iter().map(|p| (p, false)).collect()],
+                    ..Default::default()
+                },
             },
         )
         .unwrap();
@@ -223,17 +231,22 @@ fn filters_reproject_running_layout_and_never_evict_newer_builds() {
     model.show(Outline);
     let id = BuildId::new(8, 1);
     model.expect_build(id);
+    model.expect_publication(id, 1);
     let text = "= Root\n#figure(table([data]))\n#figure[data]";
     let src = model.submit(Target::Source(id), source(text)).unwrap();
     assert!(model.finish(src.run()).is_none());
     assert_eq!(model.len(), 1);
     model.categories.toggle(Table);
     let filter = model.refilter().unwrap();
-    assert!(model.submit(Target::Layout(id), layout(text, 12)).is_none());
+    assert!(
+        model
+            .submit(Target::Layout(id, 1), layout(text, 12))
+            .is_none()
+    );
     model.categories.toggle(Heading);
     assert!(model.refilter().is_none());
     let compiled = model.finish(filter.run()).unwrap();
-    assert_eq!(compiled.request.ticket.target, Target::Layout(id));
+    assert_eq!(compiled.request.ticket.target, Target::Layout(id, 1));
     let ready = compiled.run();
     model.categories.toggle(Figure);
     model.search("data".into());
@@ -271,6 +284,7 @@ fn hidden_late_search_anchor_survives_filter_delivery_and_query_clear() {
     model.show(Outline);
     let id = BuildId::new(7, 2);
     model.expect_build(id);
+    model.expect_publication(id, 1);
     let text = "= Chapter\n#table([item])\n".repeat(260);
     let job = model.submit(Target::Source(id), source(&text)).unwrap();
     model.categories.toggle(Table);
@@ -315,9 +329,12 @@ fn large_layout_preserves_fold_level_and_cursor_during_swap() {
     model.show(Outline);
     let id = BuildId::new(8, 1);
     model.expect_build(id);
+    model.expect_publication(id, 1);
     model.toggle_outline_kind(OutlineKind::Label);
     let text = "= First\n== Details\n=== Proof\n<ref>\n".repeat(300);
-    let job = model.submit(Target::Layout(id), layout(&text, 42)).unwrap();
+    let job = model
+        .submit(Target::Layout(id, 1), layout(&text, 42))
+        .unwrap();
     model.collapse_to(1);
     let retry = model.finish(job.run()).unwrap();
     let ready = retry.run();
@@ -331,4 +348,45 @@ fn large_layout_preserves_fold_level_and_cursor_during_swap() {
     assert_eq!(model.len(), 900);
     model.collapse_to(u32::MAX);
     assert_eq!(model.len(), 1200);
+}
+
+#[test]
+fn page_column_uses_the_document_length_and_survives_source_projections() {
+    let mut model = SidebarModel::default();
+    model.show(Outline);
+    let id = BuildId::new(3, 1);
+    model.expect_build(id);
+    model.expect_publication(id, 1);
+    let mut data = layout("= Introduction", 1);
+    if let Input::Layout { total_pages, .. } = &mut data {
+        *total_pages = 3000;
+    }
+    let layout = model.submit(Target::Layout(id, 1), data).unwrap();
+    assert!(model.finish(layout.run()).is_none());
+    assert_eq!(model.chapters.total_pages, 3000);
+    let next = BuildId::new(3, 2);
+    model.expect_build(next);
+    model.expect_publication(next, 1);
+    let draft = model
+        .submit(Target::Source(next), source("= Introduction"))
+        .unwrap();
+    assert!(model.finish(draft.run()).is_none());
+    assert_eq!(model.chapters.total_pages, 3000);
+    model.expect_build(BuildId::new(4, 1));
+    assert_eq!(model.chapters.total_pages, 0);
+}
+
+#[test]
+fn failed_refresh_rejects_earlier_same_build_outline() {
+    let mut model = SidebarModel::default();
+    let id = BuildId::new(1, 1);
+    model.expect_build(id);
+    model.expect_publication(id, 1);
+    let job = model
+        .submit(Target::Layout(id, 1), layout("= Earlier", 1))
+        .unwrap();
+    model.expect_publication(id, 2);
+    model.finish(job.run());
+    assert!(model.chapters.rows.is_empty());
+    assert!(!model.accepts(Target::Layout(id, 1)));
 }

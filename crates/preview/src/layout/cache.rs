@@ -35,6 +35,8 @@ impl RenderStats {
 pub(super) struct Charge {
     pub key: RasterKey,
     pub thumbnail: bool,
+    // Only complete pages can stand in for another density or a thumbnail.
+    pub whole_page: Option<Digest>,
     cpu: usize,
     gpu: usize,
 }
@@ -53,12 +55,13 @@ impl Charge {
         Some(Self {
             key,
             thumbnail,
+            whole_page: Some(key.page_digest),
             cpu,
             gpu,
         })
     }
 
-    fn total(self) -> usize {
+    pub(super) fn total(self) -> usize {
         self.cpu + self.gpu
     }
 }
@@ -107,6 +110,9 @@ impl Cache {
         }
     }
 
+    pub fn target(&self) -> usize {
+        self.target
+    }
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1)
     }
@@ -177,10 +183,12 @@ impl Cache {
         }
         self.retiring.insert(key, c);
         self.notifications.push_back(key);
-        if let Some(variants) = self.variants.get_mut(&key.page_digest) {
+        if let Some(digest) = c.whole_page
+            && let Some(variants) = self.variants.get_mut(&digest)
+        {
             variants.retain(|k| *k != key);
             if variants.is_empty() {
-                self.variants.remove(&key.page_digest);
+                self.variants.remove(&digest);
             }
         }
         true
@@ -315,10 +323,9 @@ impl Cache {
                     frame: self.frame,
                 },
             );
-            self.variants
-                .entry(c.key.page_digest)
-                .or_default()
-                .push(c.key);
+            if let Some(digest) = c.whole_page {
+                self.variants.entry(digest).or_default().push(c.key);
+            }
         } else {
             self.forget_limit(c.key);
             if c.thumbnail {

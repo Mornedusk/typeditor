@@ -1,11 +1,7 @@
 //! Shared menu commands for the native macOS menu and inline desktop menus.
 use super::*;
 use chrome::icon;
-use gpui_component::{
-    Sizable,
-    button::{Button, ButtonVariants},
-    menu::{DropdownMenu, PopupMenuItem},
-};
+use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
 
 #[derive(Default)]
@@ -110,7 +106,6 @@ const GROUPS: &[(L, &[MenuCommand])] = &[
             Run(K::SwitchMainEntry),
             Run(K::DrawerProblems),
             Run(K::DrawerBuildLog),
-            Run(K::DrawerTiming),
             Run(K::Export),
         ],
     ),
@@ -164,17 +159,17 @@ impl Workbench {
             Run(K::Save | K::SaveAs | K::FormatDocument | K::GoToLine | K::JumpToPreview) => {
                 self.active().is_some()
             }
-            _ => self.project.is_some(),
+            _ => self.session.project.is_some(),
         }
     }
     pub(super) fn menu_command(&mut self, command: &MenuCommand, w: &mut Window, cx: &mut Cx) {
-        if self.modal.is_some() || !self.available(*command) {
+        if self.overlay.modal.is_some() || !self.available(*command) {
             return;
         }
         match *command {
             Assistant => {
-                self.assistant_open = !self.assistant_open;
-                if !self.assistant_open {
+                self.assistant.open = !self.assistant.open;
+                if !self.assistant.open {
                     self.focus_editor(w, cx)
                 }
                 cx.notify()
@@ -182,57 +177,84 @@ impl Workbench {
             Run(k) => self.command(k, w, cx),
         }
     }
-    fn menu_button(
-        &self,
-        label: L,
-        items: &'static [MenuCommand],
-        cx: &Cx,
-    ) -> impl IntoElement + use<> {
-        let weak = cx.weak_entity();
-        let caption = self.settings.label(label);
-        Button::new(("title-menu", label as usize))
-            .ghost()
-            .small()
-            .compact()
-            .label(caption)
-            .dropdown_menu(move |mut menu, _, cx| {
-                let Some(entity) = weak.upgrade() else {
-                    return menu;
-                };
-                let shell = entity.read(cx);
-                for &op in items {
-                    let weak = weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(shell.menu_label(op))
-                            .disabled(!shell.available(op))
-                            .on_click(move |_, w, cx| {
-                                let _ = weak.update(cx, |s, cx| s.menu_command(&op, w, cx));
-                            }),
-                    );
-                }
-                menu
-            })
+    fn menu_button(&self, label: L, items: &'static [MenuCommand], cx: &mut Cx) -> Stateful<Div> {
+        self.action(
+            ("title-menu", label as usize),
+            self.settings.label(label),
+            false,
+            cx,
+            move |s, w, cx| {
+                let rows = items.iter().map(|&op| s.command_row(op, s.menu_label(op)));
+                s.open_menu(
+                    ContextMenu::new(
+                        point(w.mouse_position().x, px(METRICS.title_bar_height)),
+                        rows,
+                    ),
+                    w,
+                    cx,
+                )
+            },
+        )
+        .debug_selector(move || format!("title-menu-{}", label as usize))
+    }
+    fn command_row(&self, op: MenuCommand, label: String) -> MenuRow {
+        let glyph = match op {
+            Run(K::OpenFolder) => Some("folder-open"),
+            Run(K::OpenFile) => Some("document"),
+            Run(K::NewFile) => Some("new-file"),
+            Run(K::Settings) => Some("settings"),
+            Run(K::Export) => Some("export"),
+            Run(K::Compile) => Some("compiler"),
+            Run(K::DrawerProblems) => Some("problems"),
+            Run(K::DrawerBuildLog) => Some("build-log"),
+            Run(K::TogglePreview) => Some("preview-panel"),
+            Run(K::ToggleSidebar) => Some("left-panel"),
+            Run(K::ToggleDrawer) => Some("bottom-panel"),
+            Assistant => Some("assistant"),
+            _ => None,
+        };
+        MenuRow::new(label, glyph, Command::Title(op)).enabled(self.available(op))
+    }
+    fn more_menus(&mut self, w: &mut Window, cx: &mut Cx) {
+        let mut rows = Vec::new();
+        for &(label, items) in &GROUPS[1..] {
+            for (i, &op) in items.iter().enumerate() {
+                let text = format!("{}  /  {}", self.settings.label(label), self.menu_label(op));
+                rows.push(
+                    self.command_row(op, text)
+                        .divider(i == 0 && !rows.is_empty()),
+                );
+            }
+        }
+        self.open_menu(
+            ContextMenu::new(
+                point(w.mouse_position().x, px(METRICS.title_bar_height)),
+                rows,
+            ),
+            w,
+            cx,
+        );
     }
 
     pub(super) fn preview_shown(&self) -> bool {
-        match self.layout {
+        match self.layout.preset {
             LayoutPreset::Review => true,
-            LayoutPreset::Write => self.temporary,
+            LayoutPreset::Write => self.layout.temporary,
             LayoutPreset::Split => {
-                self.preview_visible && (self.fit >= METRICS.single_pane_below || self.temporary)
+                self.layout.preview_visible
+                    && (self.layout.fit >= METRICS.single_pane_below || self.layout.temporary)
             }
         }
     }
 
     pub(super) fn title(&self, width: f32, cx: &mut Cx) -> TitleBar {
         let ui = self.ui();
-        let mut bar =
-            row()
-                .w_full()
-                .min_w_0()
-                .gap(px(2.))
-                .pr(px(6.))
-                .child(icon("mark", 22., ui.accent_fg));
+        let mut bar = row()
+            .w_full()
+            .min_w_0()
+            .gap(px(2.))
+            .pr(px(6.))
+            .child(assets::BrandMark(22.));
         if !cfg!(target_os = "macos") {
             if width >= 850. {
                 for &(label, items) in GROUPS {
@@ -240,43 +262,13 @@ impl Workbench {
                 }
             } else {
                 bar = bar.child(self.menu_button(L::MenuFile, GROUPS[0].1, cx));
-                let weak = cx.weak_entity();
                 bar = bar.child(
-                    Button::new("more-menus")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .child(icon("more-horizontal", 16., ui.text_secondary))
-                        .dropdown_menu(move |mut menu, _, cx| {
-                            let Some(entity) = weak.upgrade() else {
-                                return menu;
-                            };
-                            let shell = entity.read(cx);
-                            for &(group, items) in &GROUPS[1..] {
-                                for &op in items {
-                                    let weak = weak.clone();
-                                    let label = format!(
-                                        "{}  /  {}",
-                                        shell.settings.label(group),
-                                        shell.menu_label(op)
-                                    );
-                                    menu = menu.item(
-                                        PopupMenuItem::new(label)
-                                            .disabled(!shell.available(op))
-                                            .on_click(move |_, w, cx| {
-                                                let _ = weak
-                                                    .update(cx, |s, cx| s.menu_command(&op, w, cx));
-                                            }),
-                                    );
-                                }
-                                menu = menu.separator();
-                            }
-                            menu
-                        }),
+                    self.action("more-menus", "", false, cx, Self::more_menus)
+                        .child(icon("more-horizontal", 16., ui.text_secondary)),
                 );
             }
         }
-        if let Some(project) = &self.project {
+        if let Some(project) = &self.session.project {
             bar = self.workspace_title(bar, name(project.root()), width, cx);
         }
         TitleBar::new()
@@ -298,12 +290,12 @@ impl Workbench {
                 (1, "forward", L::HistoryForward),
             ] {
                 let tip = self.settings.label(key);
-                let enabled = self.history.adjacent(delta).is_some();
+                let enabled = self.nav.history.adjacent(delta).is_some();
                 center = center.child(
                     self.action(glyph, "", false, cx, move |s, w, cx| {
-                        if let Some(i) = s.history.adjacent(delta) {
-                            s.history.cursor = i;
-                            s.select_tab(s.history.entries[i], w, cx)
+                        if let Some(i) = s.nav.history.adjacent(delta) {
+                            s.nav.history.cursor = i;
+                            s.select_tab(s.nav.history.entries[i], w, cx)
                         }
                     })
                     .size(px(25.))
@@ -333,20 +325,20 @@ impl Workbench {
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
         );
         bar = bar.child(center);
-        let side = self.sidebar.read(cx).model().placement();
+        let side = self.session.sidebar.read(cx).model().placement();
         for (op, glyph, active) in [
             (
                 Run(K::ToggleSidebar),
                 "left-panel",
-                self.layout == LayoutPreset::Split && side.visible,
+                self.layout.preset == LayoutPreset::Split && side.visible,
             ),
             (
                 Run(K::ToggleDrawer),
                 "bottom-panel",
-                self.drawer.open && self.layout != LayoutPreset::Write,
+                self.session.drawer.open && self.layout.preset != LayoutPreset::Write,
             ),
             (Run(K::TogglePreview), "preview-panel", self.preview_shown()),
-            (Assistant, "assistant", self.assistant_open),
+            (Assistant, "assistant", self.assistant.open),
         ] {
             let tip = self.menu_label(op);
             let enabled = self.available(op);

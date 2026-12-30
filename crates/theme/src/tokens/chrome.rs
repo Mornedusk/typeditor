@@ -1,22 +1,12 @@
 //! OpenIDEA geometry in logical pixels.
 use super::METRICS;
 use super::Theme;
+pub use crate::contracts::{
+    BUTTON_RADIUS, DIALOG_RADIUS, ISLAND_GAP, ISLAND_RADIUS, POPOVER_RADIUS, ROW_INSET, ROW_RADIUS,
+    TAB_RADIUS,
+};
 use crate::contracts::{Rgb, ThemeMode, ThemeProvider};
 use std::time::Duration;
-
-/// A black shadow centered horizontally on the surface, without spread.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Shadow {
-    pub offset_y: f32,
-    pub blur: f32,
-    pub opacity: f32,
-}
-
-pub const PAPER_SHADOW: Shadow = Shadow {
-    offset_y: 2.,
-    blur: 8.,
-    opacity: 0.14,
-};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PillMetrics {
@@ -25,7 +15,6 @@ pub struct PillMetrics {
     pub padding_x: f32,
     pub radius: f32,
     pub gap: f32,
-    pub border_width: f32,
 }
 
 /// Shared by file tabs, drawer tabs and layout switches.
@@ -35,7 +24,6 @@ pub const PILL: PillMetrics = PillMetrics {
     padding_x: 8.,
     radius: TAB_RADIUS,
     gap: 4.,
-    border_width: 1.,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,7 +42,7 @@ impl Theme {
         }
     }
     pub const fn popup_bg(self) -> Rgb {
-        self.pair(0x26282C, 0xFFFFFF)
+        self.0.surfaces().popup_bg
     }
     pub const fn dialog_bg(self) -> Rgb {
         self.pair(0x191A1C, 0xF7F8F9)
@@ -68,11 +56,11 @@ impl Theme {
     pub const fn tab_inactive_bg(self) -> Rgb {
         self.pair(0x26282C, 0xE9EAEE)
     }
-    pub const fn tree_selected_bg(self) -> Rgb {
-        self.pair(0x2A4371, 0xD0DFFE)
+    pub const fn selected_bg(self) -> Rgb {
+        self.0.surfaces().selection_bg
     }
-    pub const fn tree_selected_inactive_bg(self) -> Rgb {
-        self.pair(0x33353B, 0xE9EAEE)
+    pub const fn selected_fg(self) -> Rgb {
+        self.0.surfaces().selection_fg
     }
     pub const fn toolbar_hover_bg(self) -> Rgb {
         self.pair(0x2E2F30, 0xEDEDED)
@@ -80,17 +68,17 @@ impl Theme {
     pub const fn control_border(self) -> Rgb {
         self.pair(0x64676C, 0x929498)
     }
-    pub const fn link(self) -> Rgb {
-        self.pair(0x71A1FE, 0x2F5EB9)
+    pub fn link(self) -> Rgb {
+        self.syntax().link
     }
     pub const fn icon_fg(self) -> Rgb {
-        self.pair(0xCED0D6, 0x6C707E)
+        self.0.surfaces().file_icon_folder
     }
     pub const fn pdf_fg(self) -> Rgb {
-        self.pair(0xF06A6C, 0xD9383A)
+        self.0.surfaces().file_icon_pdf
     }
     pub const fn image_fg(self) -> Rgb {
-        self.pair(0x548AF7, 0x3574F0)
+        self.0.surfaces().file_icon_image
     }
     pub const fn primary_button_bg(self, hovered: bool) -> Rgb {
         if hovered {
@@ -117,60 +105,12 @@ impl Theme {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct IslandMetrics {
-    /// Inside the sidebar allocation, so it does not change window breakpoints.
-    pub margin: f32,
-    pub radius: f32,
-    pub border_width: f32,
-    pub shadow: Shadow,
-    pub header_height: f32,
-    pub padding_x: f32,
-    /// Reserve the trailing end of the header for the visible pin action.
-    pub pin_height: f32,
-    pub pin_padding_x: f32,
-}
-
-/// Use bg_sidebar, border_subtle and an accent_fg pin at top right.
-pub const SIDEBAR_ISLAND: IslandMetrics = IslandMetrics {
-    margin: WORKSPACE_GAP,
-    radius: ISLAND_RADIUS,
-    border_width: 0.,
-    shadow: Shadow {
-        offset_y: 6.,
-        blur: 20.,
-        opacity: 0.45,
-    },
-    header_height: 41.,
-    padding_x: ROW_INSET,
-    pin_height: 20.,
-    pin_padding_x: 8.,
-};
-
-pub const ICON_SIZE: f32 = 16.;
-pub const WORKSPACE_GAP: f32 = 6.;
-pub const CONTROL_MIN_SIZE: f32 = 24.;
 pub const RAIL_BUTTON_SIZE: f32 = 30.;
-/// Rows, inline badges and small actions share the innermost corner.
-pub const ROW_RADIUS: f32 = 4.;
-pub const ROW_INSET: f32 = 4.;
-pub const BUTTON_RADIUS: f32 = 4.;
-pub const ISLAND_RADIUS: f32 = 10.;
-pub const TAB_RADIUS: f32 = 6.;
 pub const FRAME_INSET_Y: f32 = 3.;
 /// The track nests inside the 36 px slot. Its inset is independent of the
 /// padding around each segment's text.
 pub const SEGMENT_TRACK_PADDING: f32 = 2.;
 pub const SEGMENT_TRACK_RADIUS: f32 = PILL.radius + SEGMENT_TRACK_PADDING;
-pub const POPOVER_RADIUS: f32 = 10.;
-pub const DIALOG_RADIUS: f32 = 10.;
-pub const DIALOG_TITLE_SIZE: f32 = 16.;
-pub const DIALOG_TITLE_LINE_HEIGHT: f32 = 24.;
-pub const SPLITTER_WIDTH: f32 = 1.;
-pub const SPLITTER_HIT_WIDTH: f32 = 8.;
-pub const THUMBNAIL_RAIL_WIDTH: f32 = 112.;
-pub const SCROLL_THUMB_MIN_HEIGHT: f32 = 28.;
-
 pub const fn hover_duration(reduced_motion: bool) -> Duration {
     if reduced_motion {
         Duration::ZERO

@@ -31,7 +31,9 @@ pub(super) fn into_image(buffer: BgraBuffer) -> Arc<RenderImage> {
 #[derive(Clone, Copy)]
 pub(super) struct Drawn {
     pub id: BuildId,
-    pub key: RasterKey,
+    pub sequence: u64,
+    // A tile is never a scalable backing for the whole page.
+    pub key: Option<RasterKey>,
     pub low: bool,
 }
 
@@ -59,8 +61,10 @@ impl Images {
         self.deferred = false;
     }
 
-    pub fn matches(&self, page: u32, id: BuildId) -> bool {
-        self.shown.get(&page).is_some_and(|drawn| drawn.id == id)
+    pub fn matches(&self, page: u32, id: BuildId, sequence: Option<u64>) -> bool {
+        self.shown
+            .get(&page)
+            .is_some_and(|drawn| drawn.id == id && Some(drawn.sequence) == sequence)
     }
 
     pub fn begin(&mut self) {
@@ -146,10 +150,26 @@ impl Images {
         true
     }
 
+    #[cfg(test)]
+    pub(super) fn shown_pixel(&self, page: u32) -> Option<[u8; 4]> {
+        let key = self.shown.get(&page)?.key?;
+        self.resident
+            .get(&key)?
+            .as_bytes(0)?
+            .get(..4)?
+            .try_into()
+            .ok()
+    }
+
+    pub fn warm(&self, key: RasterKey) -> bool {
+        self.previous.contains(&key) && self.resident.contains_key(&key)
+    }
+
     pub fn paint(
         &mut self,
         key: RasterKey,
         paper: Bounds<Pixels>,
+        backing: Option<gpui::Hsla>,
         engine: &mut RenderEngine,
         window: &mut Window,
     ) -> bool {
@@ -160,6 +180,11 @@ impl Images {
         let Some(image) = self.resident.get(&key) else {
             return false;
         };
+        // Transparent native tiles replace their backing instead of
+        // compositing the same glyphs twice at two different densities.
+        if let Some(color) = backing {
+            window.paint_quad(gpui::fill(paper, color));
+        }
         // No clock reads for warm draws. paint_image is synchronous and
         // cannot be interrupted, so elapsed time gates the next admission.
         let start = (before != self.uploaded).then(Instant::now);
@@ -220,19 +245,6 @@ impl PreviewCanvas {
             });
         })
         .detach();
-    }
-
-    /// Input handlers run between draws. GPUI drains next-frame callbacks
-    /// *before* drawing that frame, so cross one draw boundary before the
-    /// normal post-paint acknowledgement on a live device reset.
-    pub(super) fn retire_between_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.images
-            .retire(&mut self.engine, Some(window), cx, usize::MAX);
-        cx.on_next_frame(window, |this, window, cx| {
-            window.refresh();
-            this.after_frame(window, cx);
-        });
-        cx.notify();
     }
 
     pub(super) fn after_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {

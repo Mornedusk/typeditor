@@ -46,8 +46,10 @@ fn watch_packages(
 
 #[derive(Default)]
 pub(super) struct Batch {
-    paths: HashSet<PathBuf>,
-    rescan: bool,
+    // The latest event for each path. A global sequence alone cannot tell
+    // whether an older ancestor notification overlaps a later read.
+    paths: HashMap<PathBuf, u64>,
+    rescan: Option<u64>,
     tree_changed: bool,
 }
 
@@ -83,12 +85,14 @@ fn visible_in_tree(root: &Path, path: &Path) -> bool {
 }
 
 impl Batch {
-    pub(super) fn matches(&self, probe: &Probe) -> bool {
-        self.rescan
+    pub(super) fn matches_since(&self, probe: &Probe, sequence: u64) -> bool {
+        self.rescan.is_some_and(|last| last > sequence)
             || [&probe.path, &probe.real].into_iter().any(|path| {
-                disk::key(path)
-                    .ancestors()
-                    .any(|ancestor| self.paths.contains(ancestor))
+                disk::key(path).ancestors().any(|ancestor| {
+                    self.paths
+                        .get(ancestor)
+                        .is_some_and(|&last| last > sequence)
+                })
             })
     }
 }
@@ -106,14 +110,16 @@ impl Events {
     }
 
     pub fn changed_since(&self, seq: u64, probe: &Probe) -> bool {
-        self.sequence() != seq && self.pending.lock().matches(probe)
+        self.sequence() != seq && self.pending.lock().matches_since(probe, seq)
     }
 
     fn enqueue(&self, root: &Path, event: notify::Result<Event>) -> bool {
         let mut batch = self.pending.lock();
+        let seq = self.sequence() + 1;
         match event {
             Ok(event) if event.need_rescan() || event.paths.is_empty() => {
-                batch.rescan = true;
+                batch.rescan = Some(seq);
+                batch.paths.clear();
                 batch.tree_changed = true;
             }
             Ok(event) if matches!(event.kind, EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write)) =>
@@ -128,26 +134,31 @@ impl Events {
                         | EventKind::Modify(ModifyKind::Name(_))
                         | EventKind::Any
                 );
-                batch.rescan |= batch.paths.len().saturating_add(event.paths.len()) > 4096;
+                let overflow = batch.paths.len().saturating_add(event.paths.len()) > 4096;
+                if overflow {
+                    batch.rescan = Some(seq);
+                    batch.paths.clear();
+                }
                 for path in &event.paths {
-                    if batch.rescan && (!structural || batch.tree_changed) {
+                    if overflow && (!structural || batch.tree_changed) {
                         break;
                     }
                     let path = disk::key(path);
                     if structural && !batch.tree_changed && visible_in_tree(root, &path) {
                         batch.tree_changed = true;
                     }
-                    if !batch.rescan {
-                        batch.paths.insert(path);
+                    if !overflow {
+                        batch.paths.insert(path, seq);
                     }
                 }
             }
             Err(_) => {
-                batch.rescan = true;
+                batch.rescan = Some(seq);
+                batch.paths.clear();
                 batch.tree_changed = true;
             }
         }
-        self.sequence.fetch_add(1, Ordering::Release);
+        self.sequence.store(seq, Ordering::Release);
         true
     }
 }
@@ -245,6 +256,7 @@ impl Discard {
             state.record(version.id, read);
             state.snapshot.files.insert_mut(version.id, version);
         }
+        state.file_signals.notify();
         Ok(state.commit(rebuild))
     }
 }
@@ -299,9 +311,11 @@ impl Vfs {
                     if batch.tree_changed {
                         inner.events.tree.lock().notify();
                     }
-                    if (batch.rescan
+                    if (batch.rescan.is_some()
                         || inner.packages.directories().any(|root| {
-                            disk::key(root).ancestors().any(|p| batch.paths.contains(p))
+                            disk::key(root)
+                                .ancestors()
+                                .any(|p| batch.paths.contains_key(p))
                         }))
                         && let Some(watcher) = weak.upgrade()
                         && let Err(error) =
@@ -319,11 +333,12 @@ impl Vfs {
 
     /// Worker-only, deterministic equivalent of a debounced batch. Pass
     /// both the old and new path for a rename. Returns the latest target.
+    #[cfg(test)]
     pub fn refresh_paths<P: AsRef<Path>>(&self, paths: impl IntoIterator<Item = P>) -> BuildId {
         let batch = Batch {
             paths: paths
                 .into_iter()
-                .map(|p| disk::key(&self.0.config.root.join(p)))
+                .map(|p| (disk::key(&self.0.config.root.join(p)), 1))
                 .collect(),
             ..Batch::default()
         };
@@ -335,7 +350,7 @@ impl Vfs {
     pub fn rescan(&self) -> BuildId {
         let _serial = self.0.io.lock();
         self.0.refresh_batch(&Batch {
-            rescan: true,
+            rescan: Some(1),
             ..Batch::default()
         })
     }
@@ -367,32 +382,118 @@ impl Vfs {
     }
 }
 
+type Paths = HashMap<PathBuf, HashSet<FileId>>;
+
+pub(super) fn remove_id(paths: &mut Paths, key: &Path, id: FileId) {
+    if let Some(ids) = paths.get_mut(key) {
+        ids.remove(&id);
+        if ids.is_empty() {
+            paths.remove(key);
+        }
+    }
+}
+
+/// Index both lexical and resolved names, including directory prefixes so a
+/// directory rename finds just its descendants. Multiple aliases may share a key.
+pub(super) struct PathIndex {
+    paths: Paths,
+    package_bases: Vec<PathBuf>,
+    missing: Paths,
+}
+
+impl PathIndex {
+    pub fn new(packages: &Packages) -> Self {
+        Self {
+            paths: HashMap::new(),
+            package_bases: packages.directories().map(disk::key).collect(),
+            missing: HashMap::new(),
+        }
+    }
+
+    fn package_key(base: &Path, spec: &PackageSpec) -> PathBuf {
+        disk::key(
+            &base
+                .join(spec.namespace.as_str())
+                .join(spec.name.as_str())
+                .join(spec.version.to_string()),
+        )
+    }
+
+    // Every package input is indexed under both possible store roots.
+    // A completed download can reuse either root without scanning records.
+    pub fn package_inputs(&self, spec: &PackageSpec) -> Vec<FileId> {
+        self.package_bases
+            .first()
+            .and_then(|base| self.paths.get(&Self::package_key(base, spec)))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&id| package(id) == Some(spec))
+            .collect()
+    }
+
+    fn keys(&mut self, id: FileId, probe: &Probe, mut visit: impl FnMut(&mut Paths, &Path)) {
+        let mut index_path = |path: &Path| {
+            if !path.as_os_str().is_empty() {
+                for prefix in disk::key(path).ancestors() {
+                    visit(&mut self.paths, prefix);
+                }
+            }
+        };
+        index_path(&probe.path);
+        if probe.real != probe.path {
+            index_path(&probe.real);
+        }
+        if let Some(spec) = package(id) {
+            // Either store can gain precedence during a package install.
+            for base in &self.package_bases {
+                let root = Self::package_key(base, spec);
+                for prefix in root.ancestors() {
+                    visit(&mut self.paths, prefix);
+                }
+                if probe.missing_package() {
+                    visit(&mut self.missing, &root);
+                }
+            }
+        }
+    }
+
+    pub fn insert(&mut self, id: FileId, probe: &Probe) {
+        self.keys(id, probe, |paths, key| {
+            paths.entry(key.to_owned()).or_default().insert(id);
+        });
+    }
+
+    pub fn remove(&mut self, id: FileId, probe: &Probe) {
+        self.keys(id, probe, |paths, key| remove_id(paths, key, id));
+    }
+
+    fn affected<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> HashSet<FileId> {
+        let mut ids = HashSet::new();
+        for path in paths {
+            if let Some(matches) = self.paths.get(path) {
+                ids.extend(matches);
+            }
+            if !self.missing.is_empty() {
+                for prefix in path.ancestors() {
+                    if let Some(matches) = self.missing.get(prefix) {
+                        ids.extend(matches);
+                    }
+                }
+            }
+        }
+        ids
+    }
+}
+
 impl Inner {
     fn refresh_batch(&self, batch: &Batch) -> BuildId {
         let state = self.state.lock();
-        let package_roots: Vec<_> = self.packages.directories().map(disk::key).collect();
-        let ids: Vec<_> = state
-            .records
-            .iter()
-            .filter_map(|(&id, record)| {
-                // An installation can also change precedence from cache to
-                // data. Test both package roots without rereading other specs.
-                (batch.matches(&record.probe)
-                    || package(id).is_some_and(|spec| {
-                        package_roots.iter().any(|base| {
-                            let root = base
-                                .join(spec.namespace.as_str())
-                                .join(spec.name.as_str())
-                                .join(spec.version.to_string());
-                            let root = disk::key(&root);
-                            root.ancestors().any(|p| batch.paths.contains(p))
-                                || (record.probe.missing_package()
-                                    && batch.paths.iter().any(|p| p.starts_with(&root)))
-                        })
-                    }))
-                .then_some(id)
-            })
-            .collect();
+        let ids = if batch.rescan.is_some() {
+            state.records.keys().copied().collect()
+        } else {
+            state.watched.affected(batch.paths.keys())
+        };
         drop(state);
         self.refresh(ids, Refresh::Force)
     }
@@ -412,7 +513,7 @@ impl Inner {
             if mode == Refresh::Validate
                 && record.stable
                 && probe == record.probe
-                && !self.events.pending.lock().matches(&probe)
+                && !self.events.pending.lock().matches_since(&probe, 0)
             {
                 if probe.missing_package()
                     && let Some(spec) = package(id)
@@ -425,6 +526,10 @@ impl Inner {
             let read = DiskRead::read(self, id, &root);
             updates.push((id, root, read));
         }
+        self.apply_updates(updates)
+    }
+
+    fn apply_updates(&self, updates: Vec<(FileId, FileResult<PathBuf>, DiskRead)>) -> BuildId {
         let mut state = self.state.lock();
         let mut rebuild = false;
         let mut changed = false;
@@ -435,13 +540,19 @@ impl Inner {
             let Some(record) = state.records.get_mut(&id) else {
                 continue;
             };
-            let same = record.digest == read.digest
-                && record.probe.real == read.probe.real
-                && record.stable;
+            // Exhausted attempts are not an observed file transition. Keep
+            // the last verified bytes and force validation to retry, even
+            // if the next metadata stamp happens to equal the old one.
+            record.stable = read.stable;
+            if !read.stable {
+                continue;
+            }
+            let same = record.digest == read.digest && record.probe.real == read.probe.real;
             if record.dirty {
-                if record.conflict == same {
-                    record.conflict = !same;
-                    state.signals.notify();
+                let conflict = (!same).then_some((read.digest, read.probe.real));
+                if record.conflict != conflict {
+                    record.conflict = conflict;
+                    state.file_signals.notify();
                 }
                 continue;
             }
@@ -464,6 +575,7 @@ impl Inner {
             state.record(id, read);
         }
         if changed {
+            state.file_signals.notify();
             state.commit(rebuild)
         } else {
             state.build
@@ -488,8 +600,8 @@ impl Inner {
         let mut state = self.state.lock();
         let record = state.records.get_mut(&id).ok_or(VfsError::NotOpen)?;
         if !before.stable || before.digest != record.digest || path != record.probe.real {
-            record.conflict = true;
-            state.signals.notify();
+            record.conflict = Some((before.digest, path));
+            state.file_signals.notify();
             return Err(VfsError::Conflict);
         }
         if !record.dirty {
@@ -531,7 +643,7 @@ impl Inner {
             if let Some(r) = state.records.get_mut(&alias) {
                 r.digest = Ok(digest);
                 r.probe = probe;
-                r.conflict = false;
+                r.conflict = None;
                 r.dirty = !clean;
             }
         }
@@ -539,7 +651,7 @@ impl Inner {
             state.snapshot.overlays.remove_mut(&key);
             state.snapshot.discoveries = Arc::default();
         }
-        state.signals.notify();
+        state.file_signals.notify();
         Ok(version.rev)
     }
 }
@@ -592,7 +704,7 @@ mod tests {
             let ignored = batch(Event::new(create).add_path(path.clone()));
             assert!(!ignored.tree_changed);
             // Tree exclusions must never hide an explicit compiler input.
-            assert!(ignored.paths.contains(&disk::key(&path)));
+            assert!(ignored.paths.contains_key(&disk::key(&path)));
         }
         let outside = PathBuf::from("target/project-other/file.typ");
         let visible = root.join("targeted/file.typ");
@@ -616,6 +728,90 @@ mod tests {
             .tree_changed
         );
         assert!(batch(Event::new(rename).add_path(hidden).add_path(visible)).tree_changed);
+    }
+
+    #[test]
+    fn non_dependency_overlap_does_not_invalidate_a_verified_main() -> Result<(), VfsError> {
+        let (dir, vfs) = project("Main");
+        let inner = &vfs.0;
+        let root = &inner.config.root;
+        let notes = dir.path().join("notes.typ");
+        fs::write(&notes, "old")?;
+        let other = vfs.file_id(&notes)?;
+        let main = vfs.main();
+        let original = inner.current(main);
+        let build = vfs.build_id();
+        let builds = vfs.subscribe();
+        let files = vfs.subscribe_file_state();
+        let _serial = inner.io.lock();
+
+        // An earlier root notification requests a broad refresh. During
+        // each main read, only the unrelated notes path receives a write.
+        let event = |path: &Path| {
+            let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+            inner
+                .events
+                .enqueue(root, Ok(Event::new(write).add_path(path.to_owned())))
+        };
+        assert!(event(root));
+        fs::write(&notes, "changed")?;
+        let read = DiskRead::read_with(inner, main, &inner.root(main), |probe| {
+            let bytes = probe.load();
+            assert!(event(&notes));
+            bytes
+        });
+        let verified = read.stable;
+        inner.apply_updates(vec![(main, inner.root(main), read)]);
+        let batch = std::mem::take(&mut *inner.events.pending.lock());
+        assert_eq!(inner.refresh_batch(&batch), build);
+        assert!(verified);
+        assert_eq!(inner.current(other).source()?.text(), "changed");
+        assert!(files.try_recv().is_ok());
+
+        // A genuinely overlapping main event is inconclusive, not a
+        // transition to an error followed by a second transition to "Main".
+        let path = root.join("main.typ");
+        let torn = DiskRead::read_with(inner, main, &inner.root(main), |probe| {
+            let bytes = probe.load();
+            assert!(event(&path));
+            bytes
+        });
+        assert!(!torn.stable);
+        inner.apply_updates(vec![(main, inner.root(main), torn)]);
+        let batch = std::mem::take(&mut *inner.events.pending.lock());
+        assert_eq!(inner.refresh_batch(&batch), build);
+        assert!(Arc::ptr_eq(&original, &inner.current(main)));
+        assert!(builds.is_empty() && files.is_empty());
+
+        fs::write(&path, "real change")?;
+        assert_eq!(inner.refresh_batch(&batch).r#gen, build.r#gen + 1);
+        assert_eq!(inner.refresh_batch(&batch).r#gen, build.r#gen + 1);
+        assert_eq!(inner.current(main).source()?.text(), "real change");
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_batch_selects_only_matching_file_or_directory_descendants() -> Result<(), VfsError> {
+        let (dir, vfs) = project("Main");
+        fs::create_dir(dir.path().join("chapters"))?;
+        let a = vfs.file_id("chapters/a.typ")?;
+        let b = vfs.file_id("chapters/b.typ")?;
+        let other = vfs.file_id("other.typ")?;
+        let matches = |name: &str| {
+            let key = disk::key(&vfs.config().root.join(name));
+            vfs.0.state.lock().watched.affected([&key])
+        };
+        assert_eq!(matches("chapters/a.typ"), HashSet::from([a]));
+        assert_eq!(matches("chapters"), HashSet::from([a, b]));
+        assert_eq!(matches("other.typ"), HashSet::from([other]));
+        assert!(matches("chapters/unknown.typ").is_empty());
+        vfs.release_clean(a);
+        assert!(matches("chapters/a.typ").is_empty());
+        assert_eq!(matches("chapters"), HashSet::from([b]));
+        fs::write(dir.path().join("chapters/b.typ"), "created")?;
+        vfs.refresh_paths(["chapters"]);
+        assert_eq!(vfs.source(b)?.1.text(), "created");
+        Ok(())
     }
 
     fn capture(vfs: &Vfs) -> Save {

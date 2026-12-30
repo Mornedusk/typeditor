@@ -21,6 +21,11 @@ pub(super) fn normal(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Resolve an existing root on an I/O worker using the VFS and watcher path format.
+pub fn canonical_root(path: &Path) -> io::Result<PathBuf> {
+    Ok(normal(&path.canonicalize()?))
+}
+
 pub(super) fn key(path: &Path) -> PathBuf {
     let path = normal(path);
     #[cfg(windows)]
@@ -225,12 +230,21 @@ pub(super) struct DiskRead {
 
 impl DiskRead {
     pub fn read(inner: &Inner, id: FileId, root: &FileResult<PathBuf>) -> Self {
+        Self::read_with(inner, id, root, Probe::load)
+    }
+
+    pub(super) fn read_with(
+        inner: &Inner,
+        id: FileId,
+        root: &FileResult<PathBuf>,
+        mut load: impl FnMut(&Probe) -> FileResult<Bytes>,
+    ) -> Self {
         let mut probe = Probe::new(id, root);
         // A file may be replaced while the handle is open. Do not publish a
         // torn version. A continuously changing file forces another build.
         for _ in 0..3 {
             let seq = inner.events.sequence();
-            let data = probe.load();
+            let data = load(&probe);
             let after = Probe::new(id, root);
             if probe == after && !inner.events.changed_since(seq, &probe) {
                 let digest = data
@@ -263,7 +277,8 @@ pub(super) struct Record {
     pub digest: FileResult<blake3::Hash>,
     pub stable: bool,
     pub dirty: bool,
-    pub conflict: bool,
+    /// Latest conflicting disk state, separate from the save baseline.
+    pub conflict: Option<(FileResult<blake3::Hash>, PathBuf)>,
 }
 
 impl Record {
@@ -274,7 +289,7 @@ impl Record {
             digest: read.digest,
             stable: read.stable,
             dirty: false,
-            conflict: false,
+            conflict: None,
         }
     }
 }

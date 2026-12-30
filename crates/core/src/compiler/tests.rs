@@ -302,6 +302,7 @@ fn query(name: &str, offset: usize) -> CursorQuery {
 fn click(position: PagePosition) -> ClickQuery {
     ClickQuery {
         build_id: build(1),
+        sequence: 1,
         position,
         view_epoch: ViewEpoch(1),
         query_id: 5,
@@ -339,7 +340,10 @@ fn actual_single_flight_twenty_edits_only_latest_survives() {
     resume.send(()).unwrap();
     rx.recv_timeout(WAIT).unwrap();
     assert_eq!(c.latest().unwrap().sequence, 1);
-    assert_eq!(c.snapshot().unwrap().id, build(21));
+    assert_eq!(
+        c.latest().unwrap().last_success.as_ref().unwrap().id,
+        build(21)
+    );
     assert_eq!(*p.requests.lock(), [build(1), build(21)]);
     assert_eq!(
         *p.validations.lock(),
@@ -359,12 +363,18 @@ fn rejected_after_index_and_read_set_conflict() {
     resume.send(()).unwrap();
     rx.recv_timeout(WAIT).unwrap();
     assert_eq!(c.latest().unwrap().sequence, 1);
-    assert_eq!(c.snapshot().unwrap().id, build(2));
+    assert_eq!(
+        c.latest().unwrap().last_success.as_ref().unwrap().id,
+        build(2)
+    );
     *p.conflict.lock() = Some(build(4));
     c.request(build(3), BuildTrigger::Refresh).unwrap();
     rx.recv_timeout(WAIT).unwrap();
     assert_eq!(c.latest().unwrap().sequence, 2);
-    assert_eq!(c.snapshot().unwrap().id, build(4));
+    assert_eq!(
+        c.latest().unwrap().last_success.as_ref().unwrap().id,
+        build(4)
+    );
     assert_eq!(*p.requests.lock(), [build(1), build(2), build(3), build(4)]);
 }
 
@@ -379,20 +389,17 @@ fn failure_retains_only_same_epoch_and_wakes_coalesce() {
     assert_eq!(bad.outcome, CompileOutcome::Failure);
     assert_eq!(p.validations.lock()[1].1, CompileOutcome::Failure);
     assert!(Arc::ptr_eq(old, bad.last_success.as_ref().unwrap()));
-    assert_eq!(c.ide_lease(build(1)).unwrap().world.build_id(), build(1));
+    assert_eq!(c.ide_lease(build(1), 1).unwrap().world.build_id(), build(1));
     assert_eq!(bad.source_map[&file(MAIN)].rev, FileRev(2));
-    let ix = c.diagnostics(build(2)).unwrap();
-    let mut hits = vec![];
-    ix.visit(file(MAIN), FileRev(2), 2..3, |d| hits.push(d));
-    assert_eq!(hits.len(), 1);
-    assert_eq!((hits[0].line, hits[0].col), (Some(0), Some(1)));
-    ix.visit(file(MAIN), FileRev(1), 0..99, |_| panic!());
+    assert_eq!(bad.diagnostics.len(), 1);
+    let message = &bad.diagnostics[0];
+    assert_eq!((message.line, message.col), (Some(0), Some(1)));
     assert_eq!(slow.capacity(), Some(1));
     assert_eq!(slow.len(), 1);
     let next = BuildId::new(2, 0);
     c.request(next, BuildTrigger::Edit).unwrap();
-    assert!(c.snapshot().is_none() && c.latest().is_none());
-    assert!(c.ide_lease(build(1)).is_err());
+    assert!(c.latest().is_none());
+    assert!(c.ide_lease(build(1), 1).is_err());
     rx.recv_timeout(WAIT).unwrap();
     assert!(c.latest().unwrap().last_success.is_none());
     c.shutdown();
@@ -417,7 +424,7 @@ fn docs_sample_renders_and_jumps_to_calculated_value() {
     let (_, c, rx) = Provider::setup(sample, "");
     let p = publish(&c, &rx, build(1));
     assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
-    let snapshot = c.snapshot().unwrap();
+    let snapshot = p.last_success.as_ref().unwrap();
     let mut text = String::new();
     rendered(&snapshot.doc.pages()[0].frame, &mut text);
     assert!(text.contains("0.8862"), "{text}");
@@ -432,7 +439,7 @@ fn docs_sample_renders_and_jumps_to_calculated_value() {
 }
 
 #[test]
-fn repeated_chapter_exact_utf8_click_round_trip_and_remap() {
+fn repeated_chapter_exact_utf8_click_round_trip() {
     let chapter = "= Sample\n\nÉté Target";
     let main = "#include \"chapters/six.typ\"\n#include \"chapters/six.typ\"\n#pagebreak()\n#include \"chapters/six.typ\"";
     let (_, c, rx) = Provider::setup(main, chapter);
@@ -459,41 +466,13 @@ fn repeated_chapter_exact_utf8_click_round_trip_and_remap() {
             col: 6
         }
     );
-    let edit = EditTxn {
-        id: file(CHAPTER),
-        base_rev: FileRev(1),
-        new_rev: FileRev(2),
-        range_utf8: 0..0,
-        inserted: "汉\n".into(),
-        rope_snapshot: None,
-    };
     let new = CursorQuery {
         rev: FileRev(2),
         byte_offset: q.byte_offset + 4,
         ..q
     };
     assert!(matches!(c.jump_from_cursor(new), Err(ServiceError::Stale)));
-    assert_eq!(
-        c.jump_from_cursor_remapped(new, std::slice::from_ref(&edit))
-            .unwrap(),
-        matches
-    );
-    assert!(
-        matches!(c.jump_from_click_remapped(click(pos),FileRev(2),std::slice::from_ref(&edit)).unwrap(),
-        JumpTarget::File{line:3,col:6,byte_offset,..} if byte_offset==new.byte_offset)
-    );
-    assert!(
-        c.jump_from_cursor_remapped(
-            CursorQuery {
-                byte_offset: 3,
-                ..new
-            },
-            &[edit]
-        )
-        .is_err()
-    );
-    assert!(c.jump_from_cursor_remapped(new, &[]).is_err());
-    let s = c.snapshot().unwrap();
+    let s = p.last_success.as_ref().unwrap();
     let headings: Vec<_> = s
         .outline
         .iter()
@@ -565,7 +544,7 @@ fn resolved_table_kind_replaces_syntax_guess_and_preserves_reused_body() {
     let (_, c, rx) = Provider::setup(main, "");
     let p = publish(&c, &rx, build(1));
     assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
-    let s = c.snapshot().unwrap();
+    let s = p.last_success.as_ref().unwrap();
     assert_eq!(s.outline.len(), 2, "{:?}", s.outline);
     assert_eq!(s.outline[0].title, "Computed");
     for (i, e) in s.outline.iter().enumerate() {
@@ -586,7 +565,7 @@ $ x = 1 $ <eq>
     let (_, c, rx) = Provider::setup(main, "");
     let p = publish(&c, &rx, build(1));
     assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
-    let s = c.snapshot().unwrap();
+    let s = p.last_success.as_ref().unwrap();
     assert_eq!(&*s.pages.widths, &[220., 340.]);
     assert_eq!(&*s.pages.heights, &[300., 400.]);
     assert_ne!(s.pages.structural_hashes[0], s.pages.structural_hashes[1]);
@@ -697,6 +676,55 @@ fn deterministic_debounce_and_cap() {
     assert_eq!(state.pending.unwrap().due, start + ms(400));
     state.enqueue(build(21), BuildTrigger::Refresh, start + ms(381));
     assert_eq!(state.pending.unwrap().due, start + ms(381));
+}
+
+#[test]
+fn delayed_click_cannot_navigate_a_newer_same_build_link() {
+    let text = r#"#link("https://example.org/a")[Go]"#;
+    let (provider, compiler, wake) = Provider::setup(text, "");
+    let first = publish(&compiler, &wake, build(1));
+    let initial = first.last_success.as_ref().unwrap();
+    assert!(initial.compiled_at_unix_ms > 0);
+    let mut pos = compiler
+        .jump_from_cursor(query(MAIN, text.find("Go").unwrap() + 1))
+        .unwrap()[0];
+    pos.x_pt += 0.1;
+    pos.y_pt -= 1.;
+    let delayed = ClickQuery {
+        sequence: initial.sequence,
+        ..click(pos)
+    };
+    assert_eq!(
+        compiler.jump_from_click(delayed).unwrap(),
+        JumpTarget::Url("https://example.org/a".into())
+    );
+
+    provider.text.lock().0 = text.replace("/a", "/b");
+    let next = publish(&compiler, &wake, first.id);
+    assert!(matches!(
+        compiler.jump_from_click(delayed),
+        Err(ServiceError::Stale)
+    ));
+    let current = ClickQuery {
+        sequence: next.sequence,
+        ..delayed
+    };
+    assert_eq!(
+        compiler.jump_from_click(current).unwrap(),
+        JumpTarget::Url("https://example.org/b".into())
+    );
+
+    provider.text.lock().0 = "#unknown_variable".into();
+    let failed = publish(&compiler, &wake, first.id);
+    assert_eq!(failed.outcome, CompileOutcome::Failure);
+    assert_eq!(
+        failed.last_success.as_ref().unwrap().compiled_at_unix_ms,
+        next.last_success.as_ref().unwrap().compiled_at_unix_ms
+    );
+    assert_eq!(
+        compiler.jump_from_click(current).unwrap(),
+        JumpTarget::Url("https://example.org/b".into())
+    );
 }
 
 #[test]
@@ -812,18 +840,17 @@ fn independent_ui_leases_retire_on_maintenance_after_switch_and_shutdown() {
     fast.recv_timeout(WAIT).unwrap();
     let second_reader = c.latest().unwrap();
     assert!(Arc::ptr_eq(&first, &second_reader));
-    let snapshot = c.snapshot().unwrap();
+    let snapshot = first.last_success.clone().unwrap();
     let pages = snapshot.pages.clone();
     let outline = snapshot.outline.clone();
     let doc = snapshot.doc.clone();
     let sources = first.source_map.clone();
     let diagnostics = first.diagnostics.clone();
-    let tree = c.diagnostics(build(1)).unwrap();
     let search = c.search_index(build(1)).unwrap();
     let graph = c.dependency_graph(build(1)).unwrap();
     let nodes = graph.nodes.clone();
     let edges = graph.edges.clone();
-    let world = c.ide_lease(build(1)).unwrap().world;
+    let world = c.ide_lease(build(1), 1).unwrap().world;
     let publication = Arc::downgrade(&first);
     let preview = Arc::downgrade(&snapshot);
     drop(first);
@@ -854,7 +881,6 @@ fn independent_ui_leases_retire_on_maintenance_after_switch_and_shutdown() {
         }
     }
     release!(
-        tree,
         search,
         graph,
         nodes,
@@ -869,7 +895,6 @@ fn independent_ui_leases_retire_on_maintenance_after_switch_and_shutdown() {
     drop(resume);
     flush(&runtime);
     for n in [
-        tree.strong_count(),
         search.strong_count(),
         graph.strong_count(),
         nodes.strong_count(),
@@ -899,15 +924,13 @@ fn repeated_failures_share_one_success_without_pinning_failed_publications() {
     let (provider, c, rx) = Provider::setup("= Success", "");
     let first = publish(&c, &rx, build(1));
     let old = Arc::downgrade(first.last_success.as_ref().unwrap());
-    let world = Arc::downgrade(&c.ide_lease(build(1)).unwrap().world);
-    let graph = c.latest_dependency_graph().unwrap();
+    let world = Arc::downgrade(&c.ide_lease(build(1), 1).unwrap().world);
     drop(first);
     provider.text.lock().0 = "#unknown_variable".into();
     let mut failures = Vec::new();
     for n in 2..=21 {
         let failure = publish(&c, &rx, build(n));
         assert_eq!(failure.outcome, CompileOutcome::Failure);
-        assert!(Arc::ptr_eq(&graph, &c.latest_dependency_graph().unwrap()));
         assert_eq!(c.dependency_graph(build(n)).unwrap().build_id, build(n));
         assert!(matches!(
             c.dependency_graph(build(1)),
@@ -921,24 +944,18 @@ fn repeated_failures_share_one_success_without_pinning_failed_publications() {
             Arc::downgrade(&failure),
             Arc::downgrade(&failure.diagnostics),
             Arc::downgrade(&c.search_index(build(n)).unwrap()),
-            Arc::downgrade(&c.diagnostics(build(n)).unwrap()),
         ));
     }
     flush(&c.entry.runtime);
-    for (p, d, s, t) in &failures[..19] {
+    for (p, d, s) in &failures[..19] {
         assert_eq!(
-            (
-                p.strong_count(),
-                d.strong_count(),
-                s.strong_count(),
-                t.strong_count()
-            ),
-            (0, 0, 0, 0)
+            (p.strong_count(), d.strong_count(), s.strong_count(),),
+            (0, 0, 0)
         );
     }
-    // The live publication, snapshot slot, IDE lease and one pin. The
+    // The live publication, IDE lease and one pin. The
     // successful world is held only by the IDE lease and one pin.
-    assert_eq!(old.strong_count(), 4);
+    assert_eq!(old.strong_count(), 3);
     assert_eq!(world.strong_count(), 2);
     let late = c.latest().unwrap();
     c.shutdown();
@@ -958,7 +975,7 @@ fn late_world_drop_is_reaped_without_another_compiler_event() {
     let (sender, drops) = bounded(1);
     *provider.released.lock() = Some(sender);
     publish(&c, &rx, build(1));
-    let world = c.ide_lease(build(1)).unwrap().world;
+    let world = c.ide_lease(build(1), 1).unwrap().world;
     c.shutdown();
     flush(&c.entry.runtime);
     drop(c);
@@ -1008,39 +1025,63 @@ fn stale_inflight_build_cannot_publish_after_shutdown() {
     resume.send(()).unwrap();
     assert!(rx.recv_timeout(WAIT).is_err());
     assert!(c.latest().is_none());
-    assert!(c.status().stopped);
 }
 
 #[test]
-fn interval_tree_matches_linear_scan_for_nested_and_empty_ranges() {
-    let world = TestWorld::new(build(1), "", "", None);
-    let file = world.main();
-    let items: Arc<[_]> = (0..1000)
-        .map(|i| {
-            let mut d = index::project_error(i.to_string());
-            d.file_path = world.path_for(file);
-            let start = i * 971 % 1024;
-            d.byte_range = Some(start..start + (i % 27) * 8);
-            d
-        })
-        .collect();
-    let ix = DiagnosticIndex::new(build(1), &world.source_map(), items.clone());
-    for start in (0..1100).step_by(7) {
-        let window = start..start + 17;
-        let mut hits = vec![];
-        ix.visit(file, FileRev(1), window.clone(), |d| hits.push(&d.message));
-        let mut expected: Vec<_> = items
-            .iter()
-            .filter(|d| {
-                let range = d.byte_range.as_ref().unwrap();
-                range.start < window.end && range.end.max(range.start + 1) > window.start
-            })
-            .map(|d| &d.message)
-            .collect();
-        expected.sort_unstable();
-        hits.sort_unstable();
-        assert_eq!(hits, expected)
-    }
+fn same_generation_refresh_fences_lease_through_failure_and_recovery() {
+    let (provider, c, rx) = Provider::setup("First", "");
+    let id = build(1);
+    let first = publish(&c, &rx, id);
+    assert_eq!(first.sequence, 1);
+    let initial = c.ide_lease(id, first.sequence).unwrap();
+    assert_eq!(initial.snapshot.pages.len(), 1);
+    provider.text.lock().0 = "Changed #pagebreak() Second".into();
+    let changed = publish(&c, &rx, id);
+    assert_eq!(changed.sequence, 2);
+    let displayed = c.ide_lease(id, changed.sequence).unwrap();
+    assert_eq!(displayed.snapshot.pages.len(), 2);
+    assert!(matches!(
+        c.ide_lease(id, first.sequence),
+        Err(ServiceError::Stale)
+    ));
+    assert!(matches!(
+        c.ide_lease(build(2), changed.sequence),
+        Err(ServiceError::Stale)
+    ));
+
+    provider.text.lock().0 = "#unknown_variable".into();
+    let failed = publish(&c, &rx, id);
+    assert_eq!(failed.sequence, 3);
+    assert_eq!(failed.outcome, CompileOutcome::Failure);
+    assert!(Arc::ptr_eq(
+        failed.last_success.as_ref().unwrap(),
+        &displayed.snapshot
+    ));
+    assert!(matches!(
+        c.ide_lease(id, failed.sequence),
+        Err(ServiceError::Stale)
+    ));
+    assert!(Arc::ptr_eq(
+        &c.ide_lease(id, changed.sequence).unwrap().snapshot,
+        &displayed.snapshot
+    ));
+
+    provider.text.lock().0 = "Recovered".into();
+    let recovered = publish(&c, &rx, id);
+    assert_eq!(recovered.sequence, 4);
+    assert_eq!(recovered.outcome, CompileOutcome::Success);
+    assert_eq!(
+        c.ide_lease(id, recovered.sequence)
+            .unwrap()
+            .snapshot
+            .pages
+            .len(),
+        1
+    );
+    assert!(matches!(
+        c.ide_lease(id, changed.sequence),
+        Err(ServiceError::Stale)
+    ));
 }
 
 #[test]
@@ -1084,7 +1125,7 @@ fn one_span_wrapped_across_pages_only_returns_exact_cluster() {
     let (_, c, rx) = Provider::setup(&text, "");
     let p = publish(&c, &rx, build(1));
     assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
-    let lease = c.ide_lease(build(1)).unwrap();
+    let lease = c.ide_lease(build(1), 1).unwrap();
     let source = lease.world.source(file(MAIN)).unwrap();
     let offset = text.len() - 6;
     let native = typst_ide::jump_from_cursor(&*lease.snapshot.doc, &source, offset);

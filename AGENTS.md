@@ -16,9 +16,11 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
  ├── 工作台体验部 (Workbench Division · GPT-6.3-Astra Lead + Worker Pool)
  │    Owns: crates/theme/src/tokens, crates/sidebar/src/panels, crates/app/src/{shell,main.rs}
  ├── 智写产品部 (AI Writing Product Studio · GPT-6.3-Astra Lead + Worker Pool)
- │    Owns: docs/design/06–07 & AI prototype -> future crates/ai (thin multi-harness adapters)
- └── 美学规范院 (Visual Craft & Design Studio · GPT-6.3-Astra Lead + Worker Pool)
-      Owns: docs/design/08-design-system-audit-and-geometry.md & UI/UX visual audits
+ │    Owns: docs/design/06–07 & crates/ai (thin multi-harness plugin sockets)
+ ├── 美学规范院 (Visual Craft & Design Studio · GPT-6.3-Astra Lead + Worker Pool)
+ │    Owns: docs/design/08,10,11 & UI/UX pixel-level visual audits
+ └── 架构审计院 (Architecture & Code Quality Audit Division · GPT-6.3-Astra Lead + Worker Pool)
+      Owns: Independent Code Complete 2 structural audits, coupling/cohesion gates, and adversarial review before release
 ```
 
 ### Chief Architect & Engineering Discipline (Non-Negotiable)

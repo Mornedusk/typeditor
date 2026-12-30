@@ -1,9 +1,8 @@
 //! Single-flight background export of a successful document lease.
 //!
 //! The caller waits for the requested build and passes its snapshot, or obtains
-//! explicit consent for a previous success after a failed build. Keep the time
-//! of publication alongside that snapshot in the caller. The snapshot records
-//! duration, so the caller must attest to the displayed wall-clock timestamp.
+//! explicit consent for a previous success after a failed build. The
+//! confirmation must use the original snapshot's publication timestamp.
 //!
 //! Parse text with [`PageRangeSpec::parse`](crate::contracts::PageRangeSpec::parse).
 //! Run [`ExportEngine::preflight`] on a worker to warm the shared export thread,
@@ -238,17 +237,24 @@ fn selection(request: &ExportJobRequest) -> Result<RangeInclusive<u32>, ExportEr
     }
     let total = u32::try_from(count).map_err(|_| ExportError::Document)?;
     let matches = match request.version {
-        ExportVersion::Current(expected) => expected == snapshot.id,
+        ExportVersion::Current { id, sequence } => {
+            id == snapshot.id && sequence == snapshot.sequence
+        }
         ExportVersion::ConfirmedPrevious {
             requested,
+            requested_sequence,
             confirmed,
+            confirmed_sequence,
             page_count,
             compiled_at_unix_ms,
         } => {
             confirmed == snapshot.id
                 && requested.project_epoch == confirmed.project_epoch
-                && requested.r#gen > confirmed.r#gen
+                && requested.r#gen >= confirmed.r#gen
+                && confirmed_sequence == snapshot.sequence
+                && requested_sequence > confirmed_sequence
                 && page_count == total
+                && compiled_at_unix_ms == snapshot.compiled_at_unix_ms
                 && compiled_at_unix_ms > 0
                 && SystemTime::now()
                     .duration_since(UNIX_EPOCH)

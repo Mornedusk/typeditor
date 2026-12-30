@@ -1,6 +1,11 @@
 mod catalog;
+mod compiler;
+mod composer;
+mod controls;
+mod fonts;
 mod harnesses;
 mod runtime;
+pub(super) use composer::HarnessChoice;
 use harnesses::AgentSettings;
 #[cfg(test)]
 mod tests;
@@ -97,6 +102,16 @@ enum Standard {
     A3b,
 }
 
+/// Local to the settings dialog. Font enumeration is shared by the two
+/// searchable selectors and discarded when preferences are serialized.
+#[derive(Clone, Default)]
+pub(super) struct SettingsDialogState {
+    category: Category,
+    editing: EditField,
+    invalid: bool,
+    pub(super) system_fonts: Arc<[String]>,
+}
+
 /// User preferences only. Runtime state (including the open category and the
 /// parsed translation tables) is never part of the persisted settings file.
 #[derive(Clone, Serialize, Deserialize)]
@@ -110,8 +125,6 @@ pub(super) struct AppSettings {
     pub pinned: bool,
     pub assistant_width: f32,
     agent: AgentSettings,
-    #[serde(skip)]
-    pub system_fonts: Arc<[String]>,
     primary_font: String,
     fallback_fonts: Vec<String>,
     font_size_px: u8,
@@ -149,11 +162,7 @@ pub(super) struct AppSettings {
     pub recent: Vec<PathBuf>,
     pub workspace_mains: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
-    category: Category,
-    #[serde(skip)]
-    editing: EditField,
-    #[serde(skip)]
-    invalid: bool,
+    pub(super) dialog: SettingsDialogState,
     #[serde(skip)]
     translations: Option<Arc<(Catalog, I18nBundle)>>,
 }
@@ -177,7 +186,6 @@ impl Default for AppSettings {
             pinned: true,
             assistant_width: 340.,
             agent: AgentSettings::default(),
-            system_fonts: Arc::default(),
             primary_font: MONO.into(),
             fallback_fonts,
             font_size_px: 14,
@@ -211,9 +219,7 @@ impl Default for AppSettings {
             hud_details: true,
             recent: vec![],
             workspace_mains: Default::default(),
-            category: Category::General,
-            editing: EditField::None,
-            invalid: false,
+            dialog: SettingsDialogState::default(),
             translations: None,
         }
     }
@@ -249,7 +255,7 @@ impl AppSettings {
         }
     }
     pub fn show_shortcuts(&mut self) {
-        self.category = Category::Shortcuts;
+        self.dialog.category = Category::Shortcuts;
     }
     fn normalize(&mut self) {
         self.assistant_width = self.assistant_width.clamp(260., 620.);

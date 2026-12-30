@@ -26,7 +26,6 @@ typeditor-editor = { path = "crates/editor", default-features = false }
 typeditor-sidebar = { path = "crates/sidebar", default-features = false }
 typeditor-export = { path = "crates/export", default-features = false }
 typeditor-ai = { path = "crates/ai" }
-typeditor-app = { path = "crates/app", default-features = false }
 
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
@@ -53,7 +52,6 @@ clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
 image = { version = "0.25", default-features = false }
 lru = "0.19"
-lsp-types = "0.97"
 notify = "=8.2.2"
 parking_lot = "0.12"
 png = "0.18"

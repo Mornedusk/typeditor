@@ -12,8 +12,6 @@ pub enum WorkloadProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MeasurementSource {
-    Presented,
-    SubmissionProxy,
     Process,
     Internal,
 }
@@ -28,6 +26,3 @@ pub struct MetricSummary {
     pub p99_ms: Option<f64>,
     pub max_ms: Option<f64>,
 }
-
-#[cfg(feature = "window")]
-pub use typeditor_app::contracts::{FrameStage, ReplayAction, ReplayDriver, ReplayEvent};

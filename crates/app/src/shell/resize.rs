@@ -45,6 +45,7 @@ impl ResizableEdge {
     }
     pub fn handle(
         self,
+        theme: Theme,
         initial: f32,
         cx: &mut Cx,
         apply: impl Fn(&mut Workbench, f32) + 'static,
@@ -54,7 +55,7 @@ impl ResizableEdge {
             .debug_selector(|| self.id.into())
             .absolute()
             .rounded(px(ROW_RADIUS))
-            .hover(|s| s.bg(rgba(0x608FA055)));
+            .hover(move |s| s.bg(rgba(theme.mode().surfaces().resize_hover_rgba)));
         let handle = match self.axis {
             Axis::X => handle.w(px(8.)).h_full().cursor_col_resize(),
             Axis::Y => handle.h(px(8.)).w_full().cursor_row_resize(),
@@ -65,7 +66,7 @@ impl ResizableEdge {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    s.resize_origin = Some((e.position, initial));
+                    s.layout.resize_origin = Some((e.position, initial));
                     if e.click_count == 2
                         && let Some(value) = self.reset
                     {
@@ -78,7 +79,7 @@ impl ResizableEdge {
             .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<Self>, _, cx| {
                 // GPUI broadcasts drag moves to every listener of this payload type.
                 if e.drag(cx).id == self.id
-                    && let Some((point, start)) = s.resize_origin
+                    && let Some((point, start)) = s.layout.resize_origin
                 {
                     apply(s, self.size(start, e.event.position - point));
                     cx.notify();

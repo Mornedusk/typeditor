@@ -173,6 +173,7 @@ pub(super) struct Chapters {
     follow: Option<Follow>,
     pub(super) current: Option<RowId>,
     pub(super) pages: Arc<HashMap<RowId, u32>>,
+    pub(super) total_pages: usize,
     by_file: HashMap<FileId, Vec<(usize, RowId)>>,
     pub(super) by_page: Vec<(u32, f64, RowId)>,
     pub(super) build: Option<BuildId>,
@@ -244,6 +245,7 @@ impl Chapters {
             });
             let id = RowId(entry.id);
             if let Some(pos) = position {
+                chapters.total_pages = chapters.total_pages.max(pos.page_1based as usize);
                 pages.insert(id, pos.page_1based);
             }
             let kind = RowKind::Outline {
@@ -284,11 +286,6 @@ impl Chapters {
 }
 
 impl SidebarModel {
-    pub fn outline_kind_enabled(&self, kind: OutlineKind) -> bool {
-        self.categories.contains(kind)
-    }
-
-    /// Synchronous model API. The GPUI controls use the coalescing queue.
     pub fn toggle_outline_kind(&mut self, kind: OutlineKind) {
         self.categories.toggle(kind);
         let nodes = self.categories.nodes(&self.chapters.rows);
@@ -325,48 +322,13 @@ impl SidebarModel {
         self.chapters.build = Some(build);
     }
 
-    /// Source provided by the VFS already contains Typst's incremental tree.
-    pub fn set_source(&mut self, build: BuildId, source: &Source, path: &Path) -> bool {
-        if self
-            .chapters
-            .build
-            .is_some_and(|id| id != build || !self.chapters.stale)
-        {
-            return false;
-        }
-        let chapters = Chapters::from_source(build, source, path, &self.chapters.pages);
-        self.install_outline(chapters);
-        true
-    }
-
-    /// Pass an empty positions map when only physical page numbers are known.
-    /// Keys are layout instance IDs. Source navigation uses the UTF-8 offset.
-    pub fn set_outline(
-        &mut self,
-        build: BuildId,
-        entries: &[OutlineEntry],
-        sources: &SourceMap,
-        positions: &HashMap<u64, PagePosition>,
-    ) -> bool {
-        if self.chapters.build.is_some_and(|id| id != build) {
-            return false;
-        }
-        let chapters = Chapters::prepare(build, entries, sources, positions, None);
-        self.install_outline(chapters);
-        true
-    }
-
-    fn install_outline(&mut self, mut chapters: Chapters) {
-        let nodes = self.categories.nodes(&chapters.rows);
-        chapters.applied = self.categories;
-        self.list_mut(SidebarTab::Outline).replace(nodes);
-        self.swap_chapters(&mut chapters);
-        self.retire(chapters);
-    }
-
     pub(super) fn swap_chapters(&mut self, chapters: &mut Chapters) {
         // highlighted() resolves the instance even if headings are hidden now.
         chapters.current = self.chapters.current;
+        // A new source projection reuses the previous successful layout.
+        if chapters.stale {
+            chapters.total_pages = self.chapters.total_pages.max(chapters.total_pages);
+        }
         std::mem::swap(&mut self.chapters, chapters);
         // A cursor event may have arrived before this index existed.
         match chapters.follow {

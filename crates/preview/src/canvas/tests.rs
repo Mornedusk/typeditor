@@ -14,16 +14,23 @@ mod compile_status {
     use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
     use typeditor_core::contracts::{CompletionItem, CursorQuery, HoverInfo, ServiceError};
 
-    struct UnavailableIde;
-    impl IdeService for UnavailableIde {
+    #[derive(Default)]
+    struct TestIde {
+        click: Option<(BuildId, u64, SourceLocation)>,
+    }
+    impl IdeService for TestIde {
         fn complete(&self, _: CursorQuery, _: bool) -> Result<Vec<CompletionItem>, ServiceError> {
             Err(ServiceError::NotReady)
         }
         fn hover(&self, _: CursorQuery) -> Result<Option<HoverInfo>, ServiceError> {
             Err(ServiceError::NotReady)
         }
-        fn jump_from_click(&self, _: ClickQuery) -> Result<JumpTarget, ServiceError> {
-            Err(ServiceError::NotReady)
+        fn jump_from_click(&self, query: ClickQuery) -> Result<JumpTarget, ServiceError> {
+            self.click
+                .as_ref()
+                .filter(|(id, sequence, _)| (*id, *sequence) == (query.build_id, query.sequence))
+                .map(|(_, _, location)| location.clone().into())
+                .ok_or(ServiceError::NotReady)
         }
         fn jump_from_cursor(&self, _: CursorQuery) -> Result<Vec<PagePosition>, ServiceError> {
             Err(ServiceError::NotReady)
@@ -42,7 +49,7 @@ mod compile_status {
             let view = cx.new(|cx| {
                 let mut view = PreviewCanvas::new(
                     RenderEngine::try_default().unwrap(),
-                    Arc::new(UnavailableIde),
+                    Arc::new(TestIde::default()),
                     Instant::now() - Duration::from_secs(1),
                     cx,
                 );
@@ -62,25 +69,40 @@ mod compile_status {
                 visual.debug_bounds("preview-toolbar").unwrap().size.height,
                 px(41.)
             );
-            assert_eq!(
-                visual.debug_bounds("preview-next").unwrap().size,
-                size(px(24.), px(24.))
-            );
+            if width >= 316. {
+                assert_eq!(
+                    visual.debug_bounds("preview-next").unwrap().size,
+                    size(px(24.), px(24.))
+                );
+            }
         }
         (app, visual, canvas.unwrap())
     }
 
     #[cfg(debug_assertions)]
     #[test]
-    fn compact_toolbar_keeps_export_and_overflow_inside_the_pane() {
-        for width in [350., 352., 376., 450., 454.] {
+    fn compact_toolbar_keeps_primary_actions_without_duplicate_menus() {
+        for width in [212., 315., 316., 341., 342., 352., 393., 394., 450., 600.] {
             let (_app, mut visual, _canvas) = pending_at(width);
             let export = visual.debug_bounds("preview-export").unwrap();
-            let more = visual.debug_bounds("preview-more").unwrap();
-            let arrow = visual.debug_bounds("preview-export-format");
-            assert_eq!(arrow.is_some(), width >= 454.);
-            assert!(export.right() <= more.left());
-            assert!(more.right() <= px(width), "{width}: {more:?}");
+            let sync = visual.debug_bounds("preview-sync").unwrap();
+            let paper = visual.debug_bounds("preview-dark").unwrap();
+            let zoom = visual.debug_bounds("preview-zoom").unwrap();
+            assert_eq!(zoom.size.width, px(52.));
+            assert!(zoom.right() <= sync.left() && sync.right() <= paper.left());
+            assert!(
+                paper.right() <= export.left() && export.right() <= px(width),
+                "{width}: {export:?}"
+            );
+            assert_eq!(
+                visual.debug_bounds("preview-thumbnails").is_some(),
+                width >= 342.
+            );
+            for id in ["preview-fit-width", "preview-fit-page"] {
+                assert_eq!(visual.debug_bounds(id).is_some(), width >= 394.);
+            }
+            assert!(visual.debug_bounds("preview-more").is_none());
+            assert!(visual.debug_bounds("preview-export-format").is_none());
         }
     }
 
@@ -151,21 +173,21 @@ mod compile_status {
             .map(|i| (40. + i as f64, 20.))
             .collect::<Vec<_>>();
         let snap = sized_snapshot(&sizes);
-        let visible = LayoutIndex::new(snap.pages.clone()).visible_pages(
+        let visible = LayoutIndex::new(snap.pages.clone()).visible_pages_at(
             Viewport {
                 zoom: 1.,
                 width: 600.,
                 height: 4000.,
                 ..Default::default()
             },
-            0,
+            1.,
         );
         assert_eq!(visible.len(), count);
         visual.update(|window, cx| {
             canvas.update(cx, |view, cx| {
                 let engine = &mut view.engine;
                 engine.publish(Some(snap.clone()));
-                engine.demand(
+                engine.demand_native(
                     RenderDemand {
                         build_id: snap.id,
                         view_epoch: ViewEpoch(1),
@@ -176,6 +198,7 @@ mod compile_status {
                         paper: PaperColorMode::Standard,
                     },
                     &[],
+                    1.,
                 );
                 let start = Instant::now();
                 while engine.pending() {
@@ -197,6 +220,108 @@ mod compile_status {
         visual.run_until_parked();
         visual.update(|_, cx| assert_eq!(canvas.read(cx).images.retiring.len(), count));
         assert_eq!(frame(&mut visual), 0);
+    }
+
+    #[test]
+    fn same_generation_refresh_replaces_pixels_and_retains_them_through_failure() {
+        let (mut app, mut visual, canvas) = pending();
+        let first = snapshot();
+        let second = colored_snapshot(&[(40., 20.)], 2, 71);
+        let mut recovery = colored_snapshot(&[(40., 20.)], 4, 153);
+        let location = SourceLocation {
+            file_id: typst::syntax::Source::detached("test").id(),
+            path: "example.typ".into(),
+            byte_offset: 1,
+            line: 0,
+            col: 1,
+        };
+        Arc::get_mut(&mut recovery).unwrap().source_map = Arc::new(
+            [(
+                location.file_id,
+                typeditor_core::contracts::SourceVersion {
+                    path: location.path.clone(),
+                    rev: typeditor_core::contracts::FileRev(1),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let mut events = app.events::<CanvasEvent, _>(&canvas);
+        for (sequence, snap, red) in [
+            (1, &first, 25),
+            (2, &second, 71),
+            (3, &second, 71),
+            (4, &recovery, 153),
+        ] {
+            let failed = sequence == 3;
+            let publication = BuildPublication {
+                sequence,
+                id: snap.id,
+                last_success: Some(snap.clone()),
+                outcome: if failed {
+                    CompileOutcome::Failure
+                } else {
+                    CompileOutcome::Success
+                },
+                source_map: Arc::default(),
+                diagnostics: Arc::default(),
+                compile_ms: 0.,
+            };
+            canvas.update(&mut app, |view, cx| {
+                assert!(view.publish_build(&publication));
+                assert!(!view.publish_build(&publication));
+                view.publish(Some(first.clone()));
+                cx.notify();
+            });
+            let start = Instant::now();
+            loop {
+                visual.run_until_parked();
+                frame(&mut visual);
+                if app.read(|cx| {
+                    canvas
+                        .read(cx)
+                        .images
+                        .matches(1, snap.id, Some(snap.sequence))
+                }) {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "render timeout at {sequence}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            app.read(|cx| {
+                let view = canvas.read(cx);
+                assert_eq!(view.builds.sequence, Some(sequence));
+                assert_eq!(view.builds.failure.is_some(), failed);
+                assert_eq!(view.images.shown_pixel(1), Some([225, 100, red, 255]));
+                assert_eq!(view.images.stale, failed);
+                assert!(Arc::ptr_eq(&view.book.as_ref().unwrap().snapshot, snap));
+            });
+            #[cfg(debug_assertions)]
+            assert_eq!(visual.debug_bounds("preview-failure").is_some(), failed);
+        }
+        canvas.update(&mut app, |view, cx| {
+            view.ide = Arc::new(TestIde {
+                click: Some((recovery.id, recovery.sequence, location.clone())),
+            });
+            view.click(position(1), cx);
+        });
+        visual.run_until_parked();
+        let CanvasEvent::Source {
+            build_id,
+            sequence,
+            intent: AppIntent::JumpToSource(loc),
+            ..
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected reverse jump to the recovered snapshot");
+        };
+        assert_eq!(
+            (build_id, sequence, loc),
+            (recovery.id, recovery.sequence, location)
+        );
     }
 
     #[test]
@@ -597,10 +722,7 @@ fn render_image_keeps_allocation_and_gpui_channel_order_including_alpha() {
     let mut pixels = Vec::new();
     for a in 0..=255u8 {
         let mut actual = [a / 3, a / 2, a, a];
-        let mut expected = actual;
-        gpui::swap_rgba_pa_to_bgra(&mut expected);
-        crate::layout::swap_rgba_pa_to_bgra(&mut actual);
-        assert_eq!(actual, expected);
+        gpui::swap_rgba_pa_to_bgra(&mut actual);
         pixels.extend(actual);
     }
     let ptr = pixels.as_ptr();
@@ -653,15 +775,21 @@ fn snapshot() -> Arc<PreviewSnapshot> {
 }
 
 fn sized_snapshot(sizes: &[(f64, f64)]) -> Arc<PreviewSnapshot> {
+    colored_snapshot(sizes, 1, 25)
+}
+
+fn colored_snapshot(sizes: &[(f64, f64)], sequence: u64, red: u8) -> Arc<PreviewSnapshot> {
     let pages = sizes.iter().map(|&(width, height)| Page {
         frame: Frame::hard(Size::new(Abs::pt(width), Abs::pt(height))),
         bleed: Default::default(),
-        fill: Smart::Custom(Some(Color::from_u8(25, 100, 225, 255).into())),
+        fill: Smart::Custom(Some(Color::from_u8(red, 100, 225, 255).into())),
         numbering: None,
         supplement: Content::empty(),
         number: 1,
     });
     Arc::new(PreviewSnapshot {
+        compiled_at_unix_ms: 0,
+        sequence,
         id: BuildId::new(4, 1),
         pages: Arc::new(
             PageIndex::new(
@@ -700,17 +828,18 @@ fn hidpi_pages_promote_and_charge_one_per_frame_without_starvation() {
     let epoch = ViewEpoch(1);
     let mut engine = RenderEngine::try_default().unwrap();
     engine.publish(Some(s.clone()));
-    engine.demand(
+    engine.demand_native(
         RenderDemand {
             build_id: s.id,
             view_epoch: epoch,
-            visible: layout.visible_pages(view, bucket),
+            visible: layout.visible_pages_at(view, 2.),
             target_page: Some(1),
             bucket,
             velocity: 0.,
             paper: PaperColorMode::Standard,
         },
         &[],
+        2.,
     );
     let start = Instant::now();
     while engine.stats().ready_items < 2 {
@@ -723,14 +852,14 @@ fn hidpi_pages_promote_and_charge_one_per_frame_without_starvation() {
     images.promote(&mut engine, s.id, epoch);
     assert_eq!(engine.stats().ready_items, 1);
     let first = engine.lookup(1, bucket, false).unwrap();
-    assert!(!first.low_resolution);
+    assert!(!first.is_fallback);
 
     // Prefetch completes on the next frame. Both cold pages become visible together.
     images.begin();
     images.promote(&mut engine, s.id, epoch);
     assert_eq!(engine.stats().ready_items, 0);
     let second = engine.lookup(2, bucket, false).unwrap();
-    assert!(!second.low_resolution);
+    assert!(!second.is_fallback);
     assert!(images.charge(first.key));
     assert_eq!(images.uploaded, 1536 * 2432 * 4);
     assert!(!images.deferred);
@@ -788,17 +917,18 @@ fn real_layout_release_defers_accounting_until_after_last_draw() {
         ..Default::default()
     };
     engine.publish(Some(s.clone()));
-    engine.demand(
+    engine.demand_native(
         RenderDemand {
             build_id: s.id,
             view_epoch: ViewEpoch(1),
-            visible: layout.visible_pages(view, 0),
+            visible: layout.visible_pages_at(view, 1.),
             target_page: Some(1),
             bucket: 0,
             velocity: 0.,
             paper: PaperColorMode::Standard,
         },
         &[],
+        1.,
     );
     let mut images = Images::default();
     let start = Instant::now();
@@ -835,15 +965,26 @@ fn latest_click_has_to_match_every_generation_and_the_visible_frame() {
     let state = Publications {
         wanted: Some(build),
         success: Some(build),
+        success_sequence: Some(9),
         ..Default::default()
     };
     let query = ClickQuery {
         build_id: build,
+        sequence: 9,
         view_epoch: ViewEpoch(2),
         query_id: 3,
         position: position(42),
     };
     assert!(state.accepts_click(&query, 3, ViewEpoch(2), Some(build)));
+    assert!(!state.accepts_click(
+        &ClickQuery {
+            sequence: 8,
+            ..query
+        },
+        3,
+        ViewEpoch(2),
+        Some(build)
+    ));
     assert!(!state.accepts_click(&query, 4, ViewEpoch(2), Some(build)));
     assert!(!state.accepts_click(&query, 3, ViewEpoch(3), Some(build)));
     assert!(!state.accepts_click(&query, 3, ViewEpoch(2), Some(old)));
@@ -871,14 +1012,15 @@ fn latest_click_has_to_match_every_generation_and_the_visible_frame() {
         42,
         images::Drawn {
             id: old,
-            key,
+            sequence: 1,
+            key: Some(key),
             low: false,
         },
     );
-    assert!(!images.matches(42, build));
-    assert!(images.matches(42, old));
+    assert!(!images.matches(42, build, Some(1)));
+    assert!(images.matches(42, old, Some(1)));
     images.clear_frame();
-    assert!(!images.matches(42, old));
+    assert!(!images.matches(42, old, Some(1)));
 }
 
 #[test]
@@ -937,4 +1079,15 @@ fn explicit_beacon_recenters_even_inside_reading_band() {
     let end = nav.layout.point(nav.view, pos).unwrap().1;
     assert!(initial < mid && mid < end);
     assert!((end - nav.view.height * 0.5).abs() < 0.01);
+}
+
+#[test]
+fn preview_chrome_uses_shared_color_tokens() {
+    for source in [
+        include_str!("toolbar.rs"),
+        include_str!("viewport.rs"),
+        include_str!("thumbnails.rs"),
+    ] {
+        assert!(!source.contains("0x"));
+    }
 }

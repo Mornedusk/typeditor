@@ -5,7 +5,7 @@ use std::collections::HashSet;
 impl Workbench {
     pub(super) fn new_document(&mut self, w: &mut Window, cx: &mut Cx) {
         let title = self.settings.label(settings::Label::NewDocument);
-        let root = self.project.as_ref().map(|p| p.root().to_owned());
+        let root = self.session.project.as_ref().map(|p| p.root().to_owned());
         let root_for_picker = root.clone();
         work(
             w,
@@ -30,7 +30,8 @@ impl Workbench {
             move |s, result, w, cx| match result {
                 Some(Ok(path))
                     if root.as_ref().is_some_and(|dir| {
-                        path.starts_with(dir) && s.project.as_ref().is_some_and(|p| p.root() == dir)
+                        path.starts_with(dir)
+                            && s.session.project.as_ref().is_some_and(|p| p.root() == dir)
                     }) =>
                 {
                     s.navigate(path, None, w, cx)
@@ -68,8 +69,8 @@ impl Workbench {
         self.open_request(launch::Open::Path(path), w, cx)
     }
     pub(super) fn open_request(&mut self, request: launch::Open, w: &mut Window, cx: &mut Cx) {
-        self.nav_serial += 1;
-        let serial = self.nav_serial;
+        self.nav.nav_serial += 1;
+        let serial = self.nav.nav_serial;
         let mains = self.settings.workspace_mains.clone();
         work(
             w,
@@ -79,14 +80,14 @@ impl Workbench {
                 launch::Open::Exact(config) => project::explicit(config),
             },
             move |s, result, w, cx| {
-                if s.nav_serial != serial {
+                if s.nav.nav_serial != serial {
                     return;
                 }
                 match result {
                     Err(e) => s.notify_error(K::OpenFailed, e, cx),
                     Ok(Start::Media(file)) => s.open_attachment(file, w, cx),
                     Ok(Start::Project(plan))
-                        if s.project.as_ref().is_some_and(|p| {
+                        if s.session.project.as_ref().is_some_and(|p| {
                             plan.config.root == p.root()
                                 && plan
                                     .config
@@ -97,9 +98,12 @@ impl Workbench {
                     {
                         s.navigate(plan.config.main, None, w, cx)
                     }
-                    Ok(_) if s.export.busy() || s.tabs.iter().any(|t| t.dirty(cx)) => {
+                    Ok(_)
+                        if s.session.export.busy()
+                            || s.session.tabs.iter().any(|t| t.dirty(cx)) =>
+                    {
                         s.notify_error(
-                            if s.export.busy() {
+                            if s.session.export.busy() {
                                 K::ExportWriting
                             } else {
                                 K::SaveChanges
@@ -123,46 +127,48 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        if self.export.busy() {
+        if self.session.export.busy() {
             self.notify_error(K::ExportWriting, "", cx);
             return;
         }
         let plan = plan.into();
         let versions = self.tab_versions(cx);
         let overlays = if retain {
-            self.tabs
+            self.session
+                .tabs
                 .iter()
                 .map(|t| Overlay {
                     path: t.path.clone(),
                     id: t.id,
                     rev: t.view.read(cx).revision(),
                     disk: t.disk.clone(),
+                    saved: t.saved,
                     text: t.view.read(cx).snapshot(),
                 })
                 .collect()
         } else {
             vec![]
         };
-        self.loading = true;
-        self.generation += 1;
-        let serial = self.generation;
+        self.session.loading = true;
+        self.session.generation += 1;
+        let serial = self.session.generation;
         let settings = self.settings.clone();
         work(
             w,
             cx,
             move || Project::open(plan, overlays, settings),
             move |s, result, w, cx| {
-                if serial != s.generation {
+                if serial != s.session.generation {
                     retire(result, cx);
                     return;
                 }
-                s.loading = false;
+                s.session.loading = false;
                 cx.notify();
                 if s.tab_versions(cx) != versions
-                    || s.tabs.iter().any(|t| {
+                    || s.session.tabs.iter().any(|t| {
                         t.view.read(cx).is_composing(cx) || t.conflict || (!retain && t.dirty(cx))
                     })
-                    || s.export.busy()
+                    || s.session.export.busy()
                 {
                     retire(result, cx);
                     s.sync_files(cx);
@@ -184,7 +190,8 @@ impl Workbench {
         cx.notify()
     }
     fn tab_versions(&self, cx: &App) -> Vec<(FileId, FileRev, FileRev)> {
-        self.tabs
+        self.session
+            .tabs
             .iter()
             .map(|t| (t.id, t.view.read(cx).revision(), t.saved))
             .collect()
@@ -192,64 +199,70 @@ impl Workbench {
 
     pub(super) fn install(
         &mut self,
-        p: Project,
+        mut p: Project,
         doc: Opened,
         retain: bool,
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        self.notice = None;
-        self.close_queue.clear();
-        self.close_after_save = None;
-        self.nav_serial += 1;
-        self.follow_serial += 1;
-        self.settled = None;
-        self.perf = PerfSnapshot::default();
-        self.memory = MemoryStatus::default();
-        self.drawer = Drawer::default();
-        self.export = Export::default();
+        self.overlay.notice = None;
+        self.session.close_queue.clear();
+        self.session.closing = None;
+        self.dismiss_menu(w, cx);
+        self.nav.nav_serial += 1;
+        self.nav.follow_serial += 1;
+        self.nav.settled = None;
+        self.activity.perf = PerfSnapshot::default();
+        self.activity.memory = MemoryStatus::default();
+        self.session.drawer = Drawer::default();
+        self.session.export = Export::default();
+        self.rotate_assistant(p.root(), w, cx);
         if !retain {
-            self.references.clear();
-            self.history = title::History::default();
-            self.tabs.clear();
+            self.nav.history = title::History::default();
+            self.session.tabs.clear();
             self.clear_media(w, cx);
-            self.active = None;
+            self.session.active = None;
         }
-        for t in &self.tabs {
+        for t in &mut self.session.tabs {
             t.view.update(cx, |v, cx| {
+                if let Some((rev, doc)) = p.rebased.remove(&t.id) {
+                    v.reload_document(doc, cx);
+                    t.saved = rev;
+                }
                 v.set_preview_snapshot(None, cx);
                 v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
                 v.set_ide(Some(p.compiler.clone()), cx);
                 v.set_build(p.wanted, cx);
             })
         }
-        self.folder = None;
+        self.session.folder = None;
         self.settings.remember_main(p.root(), p.main());
         self.settings.recent.retain(|path| path != &doc.path);
         self.settings.recent.insert(0, doc.path.clone());
         self.settings.recent.truncate(6);
         w.set_window_title(&format!("{} · {}", p.main().display(), self.t(K::AppName)));
         let build = p.wanted;
-        let previous = self.project.replace(p);
+        let previous = self.session.project.replace(p);
         retire(previous, cx);
         self.start_canvas(w, cx);
-        self.sidebar.update(cx, |side, cx| {
+        self.session.sidebar.update(cx, |side, cx| {
             side.update_model(cx, |m| m.expect_build(build))
         });
         self.sync_files(cx);
-        if self.tabs.iter().all(|t| t.id != doc.id) {
+        if self.session.tabs.iter().all(|t| t.id != doc.id) {
             self.add_tab(doc, w, cx)
         }
-        if (!retain || self.active.is_none())
-            && let Some(p) = &self.project
+        if (!retain || self.session.active.is_none())
+            && let Some(p) = &self.session.project
         {
             self.activate(p.vfs.main(), w, cx)
         }
         self.listen_project(w, cx);
+        self.refresh_file_state(w, cx);
         cx.notify()
     }
     pub(super) fn add_tab(&mut self, doc: Opened, w: &mut Window, cx: &mut Cx) {
-        let Some(p) = self.project.as_ref() else {
+        let Some(p) = self.session.project.as_ref() else {
             return;
         };
         let view = cx.new(|cx| EditorView::new(doc.doc, &self.settings.editor_theme(), w, cx));
@@ -264,13 +277,13 @@ impl Workbench {
         });
         let subs = vec![
             cx.subscribe_in(&view, w, |s, view, event: &EditorEvent, w, cx| {
-                if !s.tabs.iter().any(|t| t.view == *view) {
+                if !s.session.tabs.iter().any(|t| t.view == *view) {
                     return;
                 }
                 match event {
                     EditorEvent::Committed(edit) => s.commit(edit.clone(), w, cx),
                     EditorEvent::SelectionChanged(sel)
-                        if Some(TabId::Text(sel.file_id)) == s.active =>
+                        if Some(TabId::Text(sel.file_id)) == s.session.active =>
                     {
                         s.stop_follow(cx);
                         s.selection(cx);
@@ -278,6 +291,28 @@ impl Workbench {
                     }
                     EditorEvent::Intent(intent) => s.intent(intent.clone(), w, cx),
                     _ => {}
+                }
+            }),
+            cx.subscribe_in(
+                &view,
+                w,
+                |s, view, event: &EditorContextMenuRequested, w, cx| {
+                    if s.editor().as_ref() == Some(view) {
+                        s.editor_menu(view, event, w, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(&view, w, |s, view, event: &SaveAborted, _, cx| {
+                if s.session
+                    .tabs
+                    .iter()
+                    .any(|t| t.view == *view && t.id == event.file_id)
+                    && s.session
+                        .closing
+                        .as_ref()
+                        .is_some_and(|op| op.includes(event.file_id))
+                {
+                    s.abort_close(cx);
                 }
             }),
             cx.subscribe_in(&view, w, |s, view, ready: &SaveReady, w, cx| {
@@ -298,10 +333,10 @@ impl Workbench {
                 }
             }),
         ];
-        self.sidebar.update(cx, |s, cx| {
+        self.session.sidebar.update(cx, |s, cx| {
             s.queue_source(p.wanted, doc.source, doc.path.clone(), cx)
         });
-        self.tabs.push(Tab {
+        self.session.tabs.push(Tab {
             id: doc.id,
             path: doc.path,
             disk: view.read(cx).snapshot(),
@@ -313,20 +348,20 @@ impl Workbench {
     }
 
     fn commit(&mut self, edit: EditTxn, w: &mut Window, cx: &mut Cx) {
-        let Some(p) = self.project.as_ref() else {
+        let Some(p) = self.session.project.as_ref() else {
             return;
         };
         let id = edit.id;
         let rev = edit.new_rev;
         match p.vfs.apply_edit(edit) {
             Ok(build) => {
-                self.replay.committed(build, rev);
+                self.activity.replay.committed(build, rev);
                 if build != p.wanted {
                     self.expect(build, BuildTrigger::Edit, w, cx)
                 }
             }
             Err(e) => {
-                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                if let Some(tab) = self.session.tabs.iter_mut().find(|t| t.id == id) {
                     tab.conflict = true
                 }
                 self.notify_error(K::FileChanged, e, cx)
@@ -342,7 +377,7 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let Some(p) = self.project.as_mut() else {
+        let Some(p) = self.session.project.as_mut() else {
             return;
         };
         if build < p.wanted {
@@ -356,13 +391,14 @@ impl Workbench {
             return;
         }
         let vfs = p.vfs.clone();
-        for t in &self.tabs {
+        for t in &self.session.tabs {
             t.view.update(cx, |v, cx| v.set_build(build, cx))
         }
-        self.sidebar
+        self.session
+            .sidebar
             .update(cx, |s, cx| s.update_model(cx, |m| m.expect_build(build)));
         #[cfg(feature = "desktop")]
-        if let Some(canvas) = &self.canvas {
+        if let Some(canvas) = &self.session.canvas {
             canvas.update(cx, |v, cx| {
                 v.set_compile_deferred(deferred, cx);
                 if !deferred {
@@ -384,16 +420,17 @@ impl Workbench {
                 }
                 let result = cx.background_spawn(async move { vfs.source(id) }).await;
                 if let Ok((rev, source)) = result {
-                    let _ = this.update_in(cx, |s, _, cx| {
-                        if s.project
-                            .as_ref()
-                            .is_some_and(|p| p.wanted == build && p.vfs.revision(id) == Some(rev))
-                            && s.active == Some(TabId::Text(id))
-                        {
-                            s.sidebar
-                                .update(cx, |side, cx| side.queue_source(build, source, path, cx))
-                        }
-                    });
+                    let _ =
+                        this.update_in(cx, |s, _, cx| {
+                            if s.session.project.as_ref().is_some_and(|p| {
+                                p.wanted == build && p.vfs.revision(id) == Some(rev)
+                            }) && s.session.active == Some(TabId::Text(id))
+                            {
+                                s.session.sidebar.update(cx, |side, cx| {
+                                    side.queue_source(build, source, path, cx)
+                                })
+                            }
+                        });
                 }
             })
             .detach();
@@ -402,13 +439,16 @@ impl Workbench {
     }
 
     fn listen_project(&mut self, w: &mut Window, cx: &mut Cx) {
-        let Some(p) = &self.project else { return };
+        let Some(p) = &self.session.project else {
+            return;
+        };
         let signals = p.signals.receiver.clone();
         let epoch = p.wanted.project_epoch;
-        self.updates = Some(cx.spawn_in(w, async move |view, cx| {
+        self.session.updates = Some(cx.spawn_in(w, async move |view, cx| {
             while let Ok(event) = signals.recv().await {
                 let result = view.update_in(cx, |s, w, cx| {
-                    if s.project
+                    if s.session
+                        .project
                         .as_ref()
                         .is_none_or(|p| p.wanted.project_epoch != epoch)
                     {
@@ -420,6 +460,7 @@ impl Workbench {
                             s.sample(cx);
                         }
                         project::Signal::Tree => s.refresh_files(w, cx),
+                        project::Signal::FileState => s.refresh_file_state(w, cx),
                     }
                     true
                 });
@@ -434,7 +475,7 @@ impl Workbench {
     }
 
     pub(super) fn refresh_project(&mut self, w: &mut Window, cx: &mut Cx) {
-        let Some(p) = self.project.as_ref() else {
+        let Some(p) = self.session.project.as_ref() else {
             return;
         };
         let build = p.vfs.build_id();
@@ -442,8 +483,10 @@ impl Workbench {
             self.expect(build, BuildTrigger::ExternalChange, w, cx);
             return;
         }
-        if self.replay.running.is_some() && p.compiler.status().running == Some(build) {
-            self.replay.stage(FrameStage::CompileStarted, Some(build));
+        if self.activity.replay.running.is_some() && p.compiler.status().running == Some(build) {
+            self.activity
+                .replay
+                .stage(FrameStage::CompileStarted, Some(build));
         }
         if let Some(next) = p.compiler.latest().filter(|b| {
             b.id == build
@@ -455,7 +498,7 @@ impl Workbench {
         }
     }
     fn refresh_files(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(p) = self.project.as_mut() {
+        if let Some(p) = self.session.project.as_mut() {
             if p.scanning {
                 p.rescan = true;
                 return;
@@ -475,6 +518,7 @@ impl Workbench {
                 },
                 move |s, (files, missing), w, cx| {
                     let Some(p) = s
+                        .session
                         .project
                         .as_mut()
                         .filter(|p| p.wanted.project_epoch == build.project_epoch)
@@ -509,47 +553,50 @@ impl Workbench {
     }
 
     fn publish(&mut self, next: Arc<BuildPublication>, w: &mut Window, cx: &mut Cx) {
-        let Some(p) = self.project.as_mut() else {
+        let Some(p) = self.session.project.as_mut() else {
             return;
         };
         let build = next.id;
-        if p.vfs.build_id() != build {
+        let sequence = next.sequence;
+        if p.vfs.build_id() != build
+            || p.latest
+                .as_ref()
+                .is_some_and(|old| old.sequence >= sequence)
+        {
             return;
         }
-        if let Some(snapshot) = &next.last_success
-            && snapshot.id == build
-        {
-            p.success_time = Some((
-                build,
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-            ));
-            self.sidebar.update(cx, |s, cx| {
+        self.session.sidebar.update(cx, |s, cx| {
+            s.update_model(cx, |m| m.expect_publication(build, sequence))
+        });
+        if let Some(snapshot) = project::current_success(&next) {
+            self.session.sidebar.update(cx, |s, cx| {
                 s.queue_outline(
                     build,
+                    sequence,
                     snapshot.outline.clone(),
                     snapshot.source_map.clone(),
+                    snapshot.pages.len(),
                     cx,
                 )
             });
         }
-        for tab in &self.tabs {
+        for tab in &self.session.tabs {
             tab.view.update(cx, |v, cx| {
                 // EditorView::publish installs the compiler-issued preview lease.
                 v.publish(&next, w, cx);
             })
         }
         #[cfg(feature = "desktop")]
-        if let Some(canvas) = &self.canvas {
+        if let Some(canvas) = &self.session.canvas {
             canvas.update(cx, |v, cx| {
                 v.publish_build(&next);
                 cx.notify()
             })
         }
-        self.replay.stage(FrameStage::CompileFinished, Some(build));
-        self.drawer.record(&next);
+        self.activity
+            .replay
+            .stage(FrameStage::CompileFinished, Some(build));
+        self.session.drawer.record(&next);
         let old = p.latest.replace(next.clone());
         retire(old, cx);
         let compiler = p.compiler.clone();
@@ -579,97 +626,100 @@ impl Workbench {
                 (deps, problems)
             },
             move |s, (deps, problems), w, cx| {
-                if let Some(p) = s.project.as_mut().filter(|p| p.wanted == build) {
+                if let Some(p) = s.session.project.as_mut().filter(|p| {
+                    p.current()
+                        .is_some_and(|pubn| (pubn.id, pubn.sequence) == (build, sequence))
+                }) {
                     let changed = p.dependencies != deps;
                     p.dependencies = deps;
-                    s.drawer.apply(build, problems);
+                    s.session.drawer.apply(build, problems);
                     if changed {
                         s.sync_files(cx)
                     }
-                    if matches!(s.modal, Some(Modal::Palette)) {
+                    if matches!(s.overlay.modal, Some(Modal::Palette)) {
                         s.search(w, cx)
                     }
                     cx.notify()
                 }
             },
         );
-        if let Some(query) = self.settled.take() {
+        if let Some(query) = self.nav.settled.take() {
             self.resolve_jump(query, w, cx)
         }
         self.selection(cx);
         cx.notify()
     }
 
-    fn save_ready(&mut self, view: &Editor, ready: &SaveReady, w: &mut Window, cx: &mut Cx) {
-        let Some(p) = &self.project else { return };
-        let id = ready.file_id;
-        let rev = ready.rev;
-        if !self.tabs.iter().any(|t| t.view == *view && !t.conflict)
-            || view.read(cx).revision() != rev
-            || p.vfs.revision(id) != Some(rev)
-        {
-            self.notify_error(K::FileChanged, "", cx);
+    /// Reconcile file-state wakes independently of compiler dependency wakes.
+    pub(super) fn refresh_file_state(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(p) = &mut self.session.project else {
             return;
-        }
-        let rx = match p.vfs.save_async(id) {
-            Ok(rx) => rx,
-            Err(e) => {
-                self.notify_error(K::SaveFailed, e, cx);
-                return;
-            }
         };
-        let disk = ready.text.clone();
-        let editor = view.clone();
-        work(
-            w,
-            cx,
-            move || {
-                rx.recv()
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()))
-            },
-            move |s, result, w, cx| {
-                let Some(t) = s.tabs.iter_mut().find(|t| t.view == editor) else {
-                    return;
-                };
-                let close = s.close_after_save == Some(id);
-                if close {
-                    s.close_after_save = None
-                }
-                match result {
-                    Ok(saved) if saved == rev && saved >= t.saved => {
-                        t.saved = saved;
-                        t.disk = disk;
-                        s.notice = None;
-                        s.compile_after_save(w, cx);
-                        if close && editor.read(cx).revision() == rev {
-                            s.remove_tab(id, w, cx);
-                            s.close_next(w, cx)
-                        } else if close {
-                            s.close_queue.clear()
-                        }
-                        cx.notify()
-                    }
-                    Ok(_) => s.notify_error(K::FileChanged, "", cx),
-                    Err(e) => s.notify_error(K::SaveFailed, e, cx),
-                }
-            },
-        )
-    }
-    pub(super) fn check_conflicts(&mut self, cx: &mut Cx) {
-        let Some(p) = &self.project else { return };
-        for t in &mut self.tabs {
-            if !t.conflict
-                && (p.vfs.has_conflict(t.id)
-                    || p.vfs.revision(t.id) != Some(t.view.read(cx).revision()))
+        let epoch = p.wanted.project_epoch;
+        let mut reload = Vec::new();
+        for t in &mut self.session.tabs {
+            let current = t.view.read(cx).revision();
+            let changed = p.vfs.revision(t.id) != Some(current);
+            if p.vfs.has_conflict(t.id)
+                || (changed && (t.dirty(cx) || t.view.read(cx).is_composing(cx)))
             {
                 t.conflict = true;
                 cx.notify();
+            } else if changed && !t.conflict {
+                reload.push((t.id, t.path.clone(), current, t.view.clone()));
             }
+        }
+        for (id, path, expected, view) in reload {
+            let task = p.tab_task(cx, move |vfs| Opened::inspect(vfs, &path));
+            deliver(w, cx, task, move |s, result, w, cx| {
+                let Some(p) = s
+                    .session
+                    .project
+                    .as_ref()
+                    .filter(|p| p.wanted.project_epoch == epoch)
+                else {
+                    return;
+                };
+                let Some(t) = s
+                    .session
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.view == view && t.saved == expected)
+                else {
+                    return;
+                };
+                let Ok(project::TabContent::Document(doc)) = result else {
+                    t.conflict = true;
+                    cx.notify();
+                    return;
+                };
+                if doc.id != id || p.vfs.revision(id) != Some(doc.rev) {
+                    return;
+                }
+                if t.dirty(cx)
+                    || t.conflict
+                    || view.read(cx).is_composing(cx)
+                    || p.vfs.has_conflict(id)
+                {
+                    t.conflict = true;
+                    cx.notify();
+                    return;
+                }
+                t.saved = doc.rev;
+                view.update(cx, |v, cx| {
+                    v.reload_document(doc.doc, cx);
+                    v.set_build(p.wanted, cx);
+                    let old = std::mem::replace(&mut t.disk, v.snapshot());
+                    cx.background_spawn(async move { drop(old) }).detach();
+                });
+                view.update(cx, |v, cx| s.style_editor(v, w, cx));
+                s.selection(cx);
+                cx.notify();
+            });
         }
     }
     pub(super) fn close_tab(&mut self, id: FileId, discard: bool, w: &mut Window, cx: &mut Cx) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+        let Some(tab) = self.session.tabs.iter().find(|t| t.id == id) else {
             return;
         };
         if tab.dirty(cx) || tab.conflict {
@@ -677,7 +727,9 @@ impl Workbench {
                 self.show(Modal::Unsaved(Some(id)), w, cx);
                 return;
             }
-            let Some(p) = &self.project else { return };
+            let Some(p) = &self.session.project else {
+                return;
+            };
             let vfs = p.vfs.clone();
             let Some(rev) = vfs.revision(id) else { return };
             let view = tab.view.clone();
@@ -688,11 +740,12 @@ impl Workbench {
                 move || vfs.discard(id, rev),
                 move |s, result, w, cx| {
                     if let Err(e) = result {
-                        s.close_queue.clear();
+                        s.session.close_queue.clear();
                         s.notify_error(K::FileChanged, e, cx);
                         return;
                     }
-                    if view.read(cx).revision() == edit_rev && s.tabs.iter().any(|t| t.view == view)
+                    if view.read(cx).revision() == edit_rev
+                        && s.session.tabs.iter().any(|t| t.view == view)
                     {
                         s.remove_tab(id, w, cx);
                         s.close_next(w, cx);
@@ -703,20 +756,27 @@ impl Workbench {
             self.remove_tab(id, w, cx)
         }
     }
-    fn remove_tab(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
-        self.history.remove(TabId::Text(id));
-        self.tabs.retain(|t| t.id != id);
-        if self.active == Some(TabId::Text(id)) {
+    pub(super) fn remove_tab(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
+        if let Some(p) = &mut self.session.project {
+            p.tab_task(cx, move |vfs| vfs.release_clean(id)).detach();
+        }
+        self.nav.history.remove(TabId::Text(id));
+        self.session.tabs.retain(|t| t.id != id);
+        if self.session.active == Some(TabId::Text(id)) {
             self.select_remaining(w, cx);
         }
         cx.notify()
     }
     pub(super) fn can_close(&mut self, w: &mut Window, cx: &mut Cx) -> bool {
-        if self.export.busy() {
+        if self.session.closing.is_some() {
+            return false;
+        }
+        if self.session.export.busy() {
             self.show(Modal::Export, w, cx);
             return false;
         }
         if self
+            .session
             .tabs
             .iter()
             .any(|t| t.dirty(cx) || t.view.read(cx).is_composing(cx))

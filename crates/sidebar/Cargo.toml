@@ -17,13 +17,7 @@ gpui-component.workspace = true
 typst-syntax.workspace = true
 typst-library.workspace = true
 typst-kit.workspace = true
-tracing.workspace = true
-thiserror.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-parking_lot.workspace = true
-crossbeam-channel.workspace = true
-rustc-hash.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

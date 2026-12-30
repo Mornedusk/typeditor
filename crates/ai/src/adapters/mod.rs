@@ -79,6 +79,8 @@ impl HarnessRegistry {
             .collect()
     }
 
+    /// Discover default installations only. This never consults saved paths
+    /// or starts a program, including when a user disables a profile.
     pub fn detect_all(&self) -> Vec<(String, Option<DetectedInstallation>)> {
         self.adapters
             .iter()
@@ -87,6 +89,10 @@ impl HarnessRegistry {
     }
 
     pub fn probe_profile(&self, profile: &HarnessProfile) -> ProbeReport {
+        // Enforce the policy before dispatch, including for external adapters.
+        if !profile.enabled {
+            return probe::disabled();
+        }
         match self.get(&profile.adapter_id) {
             Some(adapter) => adapter.probe(profile),
             None => probe::unavailable("未注册此助手，请检查配置。"),

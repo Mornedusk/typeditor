@@ -106,13 +106,6 @@ impl Node {
     }
 }
 
-pub(super) fn files(
-    root: &Path,
-    files: impl IntoIterator<Item = PathBuf>,
-    dependencies: &[PathBuf],
-) -> Vec<Node> {
-    project_nodes(root, files, dependencies, &HashSet::new())
-}
 pub(super) fn project_nodes(
     root: &Path,
     files: impl IntoIterator<Item = PathBuf>,

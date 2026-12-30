@@ -42,20 +42,7 @@ pub(super) fn entry_path(config: &ProjectConfig) -> io::Result<PathBuf> {
     Ok(file)
 }
 
-// Match VFS's canonical, non-verbatim Windows spelling for path comparison.
-fn canonical_root(path: &Path) -> io::Result<PathBuf> {
-    let path = path.canonicalize()?;
-    #[cfg(windows)]
-    if let Some(s) = path.to_str() {
-        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-            return Ok(PathBuf::from(format!(r"\\{unc}")));
-        }
-        if let Some(p) = s.strip_prefix(r"\\?\") {
-            return Ok(p.into());
-        }
-    }
-    Ok(path)
-}
+use typeditor_core::vfs::canonical_root;
 
 // Only score admitted files. Inspect a short syntax prefix to distinguish
 // top-level document markup from examples or headings inside #let bodies.

@@ -16,8 +16,6 @@ gpui.workspace = true
 gpui-component.workspace = true
 typst.workspace = true
 typst-syntax.workspace = true
-typst-library.workspace = true
-typst-layout.workspace = true
 typst-ide.workspace = true
 typst-kit.workspace = true
 typstyle-core.workspace = true
@@ -26,12 +24,8 @@ ttf-parser.workspace = true
 image.workspace = true
 unicode-segmentation.workspace = true
 tracing.workspace = true
-thiserror.workspace = true
 parking_lot.workspace = true
-crossbeam-channel.workspace = true
-smallvec.workspace = true
 rustc-hash.workspace = true
-lsp-types.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

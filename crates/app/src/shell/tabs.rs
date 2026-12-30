@@ -1,20 +1,22 @@
 //! Editor and attachment tabs share close, navigation and clipboard actions.
 use super::*;
 use chrome::icon;
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use menus::{Command, ContextMenu, MenuRow};
 
 impl Workbench {
     fn tab_paths(&self) -> impl Iterator<Item = (TabId, &Path)> {
-        self.tabs
+        self.session
+            .tabs
             .iter()
             .map(|t| (TabId::Text(t.id), t.path.as_path()))
             .chain(
-                self.media
+                self.session
+                    .media
                     .iter()
                     .map(|t| (TabId::Media(t.id), t.file.path.as_path())),
             )
     }
-    fn tab_action(&mut self, id: TabId, key: K, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn tab_action(&mut self, id: TabId, key: K, w: &mut Window, cx: &mut Cx) {
         let Some(path) = self
             .tab_paths()
             .find_map(|(tid, path)| (tid == id).then(|| path.to_owned()))
@@ -29,14 +31,15 @@ impl Workbench {
                     .map(|(tid, _)| tid)
                     .filter(|tid| key == K::CloseAll || *tid != id)
                     .collect::<Vec<_>>();
-                self.close_queue = ids.into();
+                self.session.close_queue = ids.into();
                 self.close_next(w, cx)
             }
             K::CopyPath | K::CopyRelativePath => {
                 let text = if key == K::CopyPath {
                     path.display().to_string()
                 } else {
-                    self.project
+                    self.session
+                        .project
                         .as_ref()
                         .and_then(|p| path.strip_prefix(p.root()).ok())
                         .unwrap_or(&path)
@@ -65,8 +68,9 @@ impl Workbench {
         }
     }
     pub(super) fn close_next(&mut self, w: &mut Window, cx: &mut Cx) {
-        while let Some(tid) = self.close_queue.pop_front() {
+        while let Some(tid) = self.session.close_queue.pop_front() {
             let dirty = self
+                .session
                 .tabs
                 .iter()
                 .any(|t| TabId::Text(t.id) == tid && (t.dirty(cx) || t.conflict));
@@ -92,8 +96,8 @@ impl Workbench {
             .bg(rgb(ui.bg_sidebar))
             .overflow_x_scroll()
             .children(self.tab_paths().enumerate().map(|(i, (id, path))| {
-                let active = self.active == Some(id);
-                let dirty = self.tabs.get(i).is_some_and(|t| t.dirty(cx));
+                let active = self.session.active == Some(id);
+                let dirty = self.session.tabs.get(i).is_some_and(|t| t.dirty(cx));
                 let hint = path.display().to_string();
                 let label = if dirty {
                     format!("{} · {}", name(path), self.t(K::Unsaved))
@@ -120,7 +124,6 @@ impl Workbench {
                     }
                     _ => ("file-generic", th.icon_fg()),
                 };
-                let weak = cx.weak_entity();
                 self.pill(("file", i), active)
                     .debug_selector(move || format!("file-tab-{i}"))
                     .group("file-tab")
@@ -128,7 +131,7 @@ impl Workbench {
                     .py_0()
                     .pr(px(2.))
                     .gap(px(6.))
-                    .when(active && !self.window_active, |d| {
+                    .when(active && !self.layout.window_active, |d| {
                         d.bg(rgb(th.tab_inactive_bg()))
                             .border_color(rgb(ui.border_strong))
                     })
@@ -148,7 +151,7 @@ impl Workbench {
                         .w(px(16.))
                         .h(px(20.))
                         .mr(px(2.))
-                        .rounded(px(4.))
+                        .rounded(px(ROW_RADIUS))
                         .px_0()
                         .aria_label(self.t(K::CloseTab))
                         .when(dirty && !active, |d| {
@@ -168,44 +171,32 @@ impl Workbench {
                                 .child(icon("x", 11., ui.text_secondary)),
                         ),
                     )
-                    .context_menu(move |mut m, _, cx| {
-                        let Some(shell) = weak.upgrade() else {
-                            return m;
-                        };
-                        let view = shell.read(cx);
-                        for (key, glyph) in [
-                            (K::CloseTab, "x"),
-                            (K::CloseOthers, "circle-x"),
-                            (K::CloseAll, "collapse-all"),
-                            (K::CopyPath, "copy"),
-                            (K::CopyRelativePath, "link"),
-                            (K::RevealInFileManager, "folder-open"),
-                            (K::SetAsMainEntry, "pin"),
-                            (K::JumpToPreview, "preview"),
-                        ] {
-                            if key == K::CopyPath || key == K::SetAsMainEntry {
-                                m = m.separator()
-                            }
-                            let weak = weak.clone();
-                            m = m.item(
-                                PopupMenuItem::new(view.t(key))
-                                    .icon(
-                                        gpui_component::Icon::default()
-                                            .path(format!("icons/{glyph}.svg")),
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            let items = [
+                                (K::CloseTab, "x"),
+                                (K::CloseOthers, "circle-x"),
+                                (K::CloseAll, "collapse-all"),
+                                (K::CopyPath, "copy"),
+                                (K::CopyRelativePath, "link"),
+                                (K::RevealInFileManager, "folder-open"),
+                                (K::SetAsMainEntry, "pin"),
+                                (K::JumpToPreview, "preview"),
+                            ]
+                            .map(|(key, glyph)| {
+                                MenuRow::new(s.t(key), Some(glyph), Command::Tab(id, key))
+                                    .divider(matches!(key, K::CopyPath | K::SetAsMainEntry))
+                                    .enabled(
+                                        !matches!((key, id), (K::JumpToPreview, TabId::Media(_)))
+                                            && (key != K::SetAsMainEntry || typ),
                                     )
-                                    .disabled(
-                                        (key == K::SetAsMainEntry && !typ)
-                                            || (key == K::JumpToPreview
-                                                && matches!(id, TabId::Media(_))),
-                                    )
-                                    .on_click(move |_, w, cx| {
-                                        let _ =
-                                            weak.update(cx, |s, cx| s.tab_action(id, key, w, cx));
-                                    }),
-                            );
-                        }
-                        m
-                    })
+                            });
+                            s.open_menu(ContextMenu::new(e.position, items), w, cx);
+                        }),
+                    )
             }))
     }
 }

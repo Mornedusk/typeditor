@@ -333,7 +333,7 @@ fn inlays_occupy_pixels_only_and_toggle_without_editing() {
                 assert_eq!(projection.hit(pt), p.source.start);
             }
             view.select(0, text.len(), false, w, cx);
-            view.copy_selection(false, w, cx);
+            view.copy(cx);
             view.set_inlay_hints(
                 InlayHintsConfig {
                     enabled: false,
@@ -341,7 +341,7 @@ fn inlays_occupy_pixels_only_and_toggle_without_editing() {
                 },
                 cx,
             );
-            assert!(!view.inlay_hints_config().enabled);
+            assert!(!view.hint_config.enabled);
             assert_eq!(view.revision(), FileRev(1));
             assert!(view.replace(0..0, "中", None, w, cx));
             view.history_step(true, w, cx);
@@ -477,4 +477,89 @@ fn inline_diff_batch_one_transaction_and_conflict_invalidation() {
             assert_eq!(v.snapshot(), "甲δbcXuserZ!");
         })
     });
+}
+
+#[test]
+fn editor_chrome_uses_shared_color_tokens() {
+    for source in [
+        include_str!("paint.rs"),
+        include_str!("chrome.rs"),
+        include_str!("projection/shape.rs"),
+    ] {
+        assert!(!source.contains("0x"));
+    }
+}
+
+#[test]
+fn interrupted_format_save_and_ime_rejection_abort_close() {
+    let (mut app, mut visual, editor) = mounted("#let x=1");
+    let mut aborted = app.events::<SaveAborted, _>(&editor);
+    let mut ready = app.events::<SaveReady, _>(&editor);
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            view.set_format_on_save(true, cx);
+            assert!(view.request_save(w, cx));
+            view.replace(0..0, "a", None, w, cx);
+        })
+    });
+    visual.run_until_parked();
+    assert!(aborted.try_recv().is_ok());
+    assert!(ready.try_recv().is_err());
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            view.composing = true;
+            assert!(!view.request_save(w, cx));
+        })
+    });
+    assert!(aborted.try_recv().is_ok());
+    assert!(ready.try_recv().is_err());
+}
+
+#[test]
+fn reload_moves_prepared_rope_and_clamps_selection_without_editing() {
+    let (mut app, mut visual, editor) = mounted("abcdef");
+    let mut events = app.events::<EditorEvent, _>(&editor);
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            view.select(2, 6, false, w, cx);
+            let rope = Rope::from("中a");
+            let doc = EditorDocument::from_rope(
+                "test.typ",
+                FileRev(9),
+                BuildId::new(1, 9),
+                Source::detached("中a"),
+                rope,
+            );
+            view.reload_document(doc, cx);
+            assert_eq!(view.selection().anchor_utf8, 0);
+            assert_eq!(view.selection().head_utf8, 4);
+            assert_eq!(view.snapshot().to_string(), "中a");
+            assert_eq!(view.revision(), FileRev(9));
+        })
+    });
+    visual.run_until_parked();
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, EditorEvent::Committed(_)));
+    }
+}
+
+#[test]
+fn context_request_carries_window_position_and_shell_action_state() {
+    let (mut app, mut visual, editor) = mounted("selected text");
+    let mut requests = app.events::<EditorContextMenuRequested, _>(&editor);
+    let position = visual.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            v.select_all(window, cx);
+            v.copy(cx);
+            let y = v.projection.rows().next().unwrap().1;
+            gpui::point(v.projection.origin_x() + gpui::px(3.), y + gpui::px(4.))
+        })
+    });
+    visual.simulate_mouse_down(position, gpui::MouseButton::Right, Default::default());
+    visual.run_until_parked();
+    let event = requests.try_recv().unwrap();
+    assert_eq!(event.position, position);
+    assert!(event.has_selection && event.can_paste && event.inline_math && event.minimap);
+    assert!(!event.has_cursor_jump);
+    assert!(requests.try_recv().is_err());
 }

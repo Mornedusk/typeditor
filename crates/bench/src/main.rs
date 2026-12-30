@@ -18,7 +18,7 @@ enum Command {
         #[command(flatten)]
         workload: Workload,
         /// An empty directory, or an identical previously validated fixture.
-        #[arg(long, alias = "output")]
+        #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long, default_value_t=600_000, value_parser=clap::value_parser!(u64).range(1..))]
         timeout_ms: u64,

@@ -51,26 +51,6 @@ pub struct HarnessProfile {
     pub builtin: bool,
 }
 
-/// A malformed profile may contain private arguments. Report its location
-/// without echoing the offending JSON value into diagnostics or logs.
-#[derive(Debug, thiserror::Error)]
-#[error("invalid harness profile at line {line}, column {column}")]
-pub struct ProfileDecodeError {
-    pub line: usize,
-    pub column: usize,
-}
-
-impl HarnessProfile {
-    pub fn from_json(json: &str) -> Result<Self, ProfileDecodeError> {
-        serde_json::from_str(json).map_err(|error| {
-            let line = error.line();
-            let column = error.column();
-            tracing::debug!(line, column, "failed to decode harness profile");
-            ProfileDecodeError { line, column }
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedInstallation {
     pub executable_path: PathBuf,
@@ -127,18 +107,10 @@ mod contracts {
             "enabled": true,
             "builtin": false
         });
-        let profile = HarnessProfile::from_json(&json.to_string()).unwrap();
+        let profile: HarnessProfile = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(profile.protocol, ProtocolKind::AppServerJsonl);
         assert_eq!(profile.effort, ThinkingEffort::XHigh);
         assert_eq!(profile.extra_args, ["--profile", "long document"]);
         assert_eq!(serde_json::to_value(profile).unwrap(), json);
-    }
-
-    #[test]
-    fn invalid_profile_diagnostics_do_not_echo_argument_values() {
-        let error = HarnessProfile::from_json(r#"{"extra_args":"private-value"}"#).unwrap_err();
-        assert_eq!(error.line, 1);
-        assert!(!error.to_string().contains("private-value"));
-        assert!(!format!("{error:?}").contains("private-value"));
     }
 }

@@ -19,16 +19,16 @@ fn standalone(
     equation: &str,
 ) -> Option<Arc<VectorMathDisplayList>> {
     let source = Source::detached(text);
-    compiler.compile(
-        &source,
-        range(&source, equation),
-        equation.starts_with("$ "),
-        None,
-        BuildId::default(),
-        16.0,
-        0xd8dee9,
-        1.0,
-    )
+    compiler.compile(crate::view::math::FormulaRequest {
+        source: &source,
+        range: range(&source, equation),
+        display: equation.starts_with("$ "),
+        provider: None,
+        build: BuildId::default(),
+        size: 16.0,
+        fg: 0xd8dee9,
+        scale: 1.0,
+    })
 }
 
 #[test]
@@ -178,16 +178,16 @@ fn cache_reuses_shifted_formula_and_quantized_size_across_vector_dpi() {
     let source = Source::detached("中文 $x$");
     let mut render = |size, color| {
         compiler
-            .compile(
-                &source,
-                range(&source, "$x$"),
-                false,
-                None,
-                BuildId::new(0, 3),
+            .compile(crate::view::math::FormulaRequest {
+                source: &source,
+                range: range(&source, "$x$"),
+                display: false,
+                provider: None,
+                build: BuildId::new(0, 3),
                 size,
-                color,
-                2.0,
-            )
+                fg: color,
+                scale: 2.0,
+            })
             .expect("compiled")
     };
     assert!(Arc::ptr_eq(&first, &render(16.001, 0xd8dee9)));
@@ -241,20 +241,19 @@ fn frozen_chapter_rechecks_transitive_imports_and_rejects_stale_builds() {
     let (_, source) = vfs.source(chapter).expect("chapter");
     let mut compiler = Compiler::default();
     let mut render = |source: &Source, build| {
-        compiler.compile(
+        compiler.compile(crate::view::math::FormulaRequest {
             source,
-            range(source, "$alias$"),
-            false,
-            Some(&vfs),
+            range: range(source, "$alias$"),
+            display: false,
+            provider: Some(&vfs),
             build,
-            16.0,
-            0xd8dee9,
-            1.0,
-        )
+            size: 16.0,
+            fg: 0xd8dee9,
+            scale: 1.0,
+        })
     };
     let first = render(&source, build).expect("relative import");
     assert!(Arc::ptr_eq(&first, &render(&source, build).expect("hit")));
-    assert!(!vfs.is_dependency(chapter) && !vfs.is_dependency(data));
     assert_eq!(replace(&vfs, data, "#let seed = 12345"), build);
     let changed = render(&source, build).expect("recompiled");
     assert!(changed.advance > first.advance * 3.0);
@@ -318,16 +317,16 @@ fn wildcard_replay_revalidates_real_template_exports_and_falls_back_on_failure()
     let (_, source) = vfs.source(chapter).expect("paper");
     let mut compiler = Compiler::default();
     let mut render = |eq: &str| {
-        compiler.compile(
-            &source,
-            range(&source, eq),
-            false,
-            Some(&vfs),
-            vfs.build_id(),
-            16.,
-            0xd8dee9,
-            1.,
-        )
+        compiler.compile(crate::view::math::FormulaRequest {
+            source: &source,
+            range: range(&source, eq),
+            display: false,
+            provider: Some(&vfs),
+            build: vfs.build_id(),
+            size: 16.,
+            fg: 0xd8dee9,
+            scale: 1.,
+        })
     };
     assert!(render("$plasma$").is_some());
     let standard = "$sqrt(k_parallel^2 + k_perp^2)$";

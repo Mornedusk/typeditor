@@ -36,7 +36,7 @@ pub fn list_project_dir(
     rel_dir: impl AsRef<Path>,
     include_ignored: bool,
 ) -> Result<Vec<DirEntryInfo>, VfsError> {
-    let root = disk::normal(&root.canonicalize()?);
+    let root = disk::canonical_root(root)?;
     list(&root, rel_dir.as_ref(), include_ignored)
 }
 

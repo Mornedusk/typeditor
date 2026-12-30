@@ -4,7 +4,6 @@ use std::{
     cell::LazyCell,
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
-    ops::Range,
     path::PathBuf,
     sync::Arc,
 };
@@ -94,115 +93,6 @@ pub(super) fn diagnostic(world: &dyn FrozenWorld, d: &SourceDiagnostic) -> Diagn
                 location: resolve(h.span),
             })
             .collect(),
-    }
-}
-
-#[derive(Clone)]
-struct Interval {
-    start: usize,
-    end: usize,
-    item: usize,
-}
-struct Node {
-    center: usize,
-    by_start: Vec<Interval>,
-    by_end: Vec<Interval>,
-    left: Option<Box<Node>>,
-    right: Option<Box<Node>>,
-}
-
-impl Node {
-    // Input sorted by start. Every interval crosses exactly one split point.
-    fn build(items: Vec<Interval>) -> Option<Box<Self>> {
-        let center = items.get(items.len() / 2)?.start;
-        let (mut left, mut right, mut by_start) = (vec![], vec![], vec![]);
-        for i in items {
-            if i.end <= center {
-                left.push(i)
-            } else if i.start > center {
-                right.push(i)
-            } else {
-                by_start.push(i)
-            }
-        }
-        let mut by_end = by_start.clone();
-        by_end.sort_unstable_by_key(|i| std::cmp::Reverse(i.end));
-        Some(Box::new(Self {
-            center,
-            by_start,
-            by_end,
-            left: Self::build(left),
-            right: Self::build(right),
-        }))
-    }
-    fn visit(&self, range: &Range<usize>, hit: &mut impl FnMut(usize)) {
-        if range.start <= self.center {
-            for i in self.by_start.iter().take_while(|i| i.start < range.end) {
-                hit(i.item)
-            }
-            if range.start < self.center
-                && let Some(l) = &self.left
-            {
-                l.visit(range, hit)
-            }
-        } else {
-            for i in self.by_end.iter().take_while(|i| i.end > range.start) {
-                hit(i.item)
-            }
-        }
-        if range.end > self.center
-            && let Some(r) = &self.right
-        {
-            r.visit(range, hit)
-        }
-    }
-}
-
-/// Per-file centered interval trees, including zero-width insertion errors.
-pub struct DiagnosticIndex {
-    pub id: BuildId,
-    items: Arc<[DiagnosticItem]>,
-    files: HashMap<FileId, (FileRev, Box<Node>)>,
-}
-impl DiagnosticIndex {
-    pub fn new(id: BuildId, sources: &SourceMap, items: Arc<[DiagnosticItem]>) -> Self {
-        let mut groups: HashMap<_, Vec<_>> = HashMap::new();
-        for (item, d) in items.iter().enumerate() {
-            if let (Some(path), Some(range)) = (&d.file_path, &d.byte_range)
-                && range.start < usize::MAX
-                && range.start <= range.end
-            {
-                groups.entry(path).or_default().push(Interval {
-                    start: range.start,
-                    end: range.end.max(range.start + 1),
-                    item,
-                });
-            }
-        }
-        let files = sources
-            .iter()
-            .filter_map(|(file, s)| {
-                let mut intervals = groups.get(&s.path)?.clone();
-                intervals.sort_unstable_by_key(|i| i.start);
-                Some((*file, (s.rev, Node::build(intervals)?)))
-            })
-            .collect();
-        Self { id, items, files }
-    }
-    /// Visits only intersecting diagnostics. A stale file revision yields no marks.
-    pub fn visit<'a>(
-        &'a self,
-        file: FileId,
-        rev: FileRev,
-        visible: Range<usize>,
-        mut hit: impl FnMut(&'a DiagnosticItem),
-    ) {
-        if !visible.is_empty()
-            && let Some((r, tree)) = self.files.get(&file)
-            && *r == rev
-        {
-            tree.visit(&visible, &mut |i| hit(&self.items[i]))
-        }
     }
 }
 

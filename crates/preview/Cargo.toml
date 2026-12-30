@@ -16,8 +16,6 @@ canvas = [
     "dep:typeditor-theme",
     "typeditor-theme/tokens",
 ]
-region = ["layout"]
-atlas = ["canvas"]
 
 [dependencies]
 typeditor-core.workspace = true
@@ -30,11 +28,8 @@ typst-library.workspace = true
 typst-layout.workspace = true
 typst-render.workspace = true
 blake3.workspace = true
-arc-swap.workspace = true
 rayon.workspace = true
 tracing.workspace = true
-thiserror.workspace = true
-parking_lot.workspace = true
 crossbeam-channel.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true

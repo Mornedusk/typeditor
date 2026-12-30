@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Instant};
 use typeditor_core::contracts::PageIndex;
 use typeditor_preview::{
     contracts::PreviewViewMode,
-    layout::{LayoutIndex, Viewport, dpi_bucket},
+    layout::{LayoutIndex, Viewport},
 };
 
 #[derive(Debug, Default, Clone, Copy, ValueEnum)]
@@ -44,7 +44,12 @@ impl Cadence {
 
     // Virtual clock only. Time the same geometry queries a canvas would use,
     // excluding paint, GPU submission, presentation and any sleeping.
-    pub(super) fn sweep(self, pages: Arc<PageIndex>, timings: &mut Timings) -> Result<Value> {
+    pub(super) fn sweep(
+        self,
+        pages: Arc<PageIndex>,
+        window_scale: f64,
+        timings: &mut Timings,
+    ) -> Result<Value> {
         let layout = LayoutIndex::new(pages.clone());
         let mut over_budget = 0;
         let mut over_period = 0;
@@ -67,7 +72,7 @@ impl Cadence {
             let progress = step as f64 / (half - 1) as f64;
             let start = Instant::now();
             view.scroll_y = progress * (layout.extent(view).1 - view.height).max(0.);
-            let visible = layout.visible_pages(view, dpi_bucket(view.zoom, 1.));
+            let visible = layout.visible_pages_at(view, (view.scale() * window_scale) as f32);
             let current = layout.current_page(view);
             let ms = start.elapsed().as_secs_f64() * 1000.;
             if visible.is_empty() || current.is_none() {
@@ -125,7 +130,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         )?;
         let mut timings = Timings::default();
-        let result = Cadence::default().sweep(Arc::new(pages), &mut timings)?;
+        let result = Cadence::default().sweep(Arc::new(pages), 1.25, &mut timings)?;
         assert_eq!(result["distinct_pages"], 3000);
         assert_eq!(result["clock"], "simulated");
         let metrics = timings.finish();

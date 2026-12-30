@@ -104,7 +104,8 @@ impl BgraBuffer {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
-    pub fn allocated_bytes(&self) -> usize {
+    #[cfg(all(test, feature = "layout"))]
+    pub(crate) fn allocated_bytes(&self) -> usize {
         self.pixels.capacity()
     }
     pub fn into_pixels(self) -> Vec<u8> {
@@ -140,32 +141,6 @@ pub trait PreviewController {
     fn publish(&mut self, snapshot: Option<Arc<PreviewSnapshot>>);
     fn command(&mut self, command: PreviewCommand);
     fn current_page(&self) -> Option<u32>;
-}
-
-/// For shell wiring tests before attaching a GPUI canvas.
-#[derive(Default)]
-pub struct RecordingPreview {
-    pub build_id: Option<BuildId>,
-    pub last_command: Option<PreviewCommand>,
-    pub page: Option<u32>,
-}
-
-impl PreviewController for RecordingPreview {
-    fn publish(&mut self, snapshot: Option<Arc<PreviewSnapshot>>) {
-        self.build_id = snapshot.as_ref().map(|s| s.id);
-        self.page = snapshot.filter(|s| !s.pages.is_empty()).map(|_| 1);
-    }
-
-    fn command(&mut self, command: PreviewCommand) {
-        self.last_command = Some(command);
-        if let PreviewCommand::Jump(pos) = command {
-            self.page = Some(pos.page_1based);
-        }
-    }
-
-    fn current_page(&self) -> Option<u32> {
-        self.page
-    }
 }
 
 #[cfg(test)]

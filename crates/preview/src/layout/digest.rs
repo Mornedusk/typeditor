@@ -21,7 +21,8 @@ const VERSION: &[u8] = b"typst-render/0.15.1;bleed=off;colors=2;commands=1";
 
 /// Renderer-specific normalized drawing identity. Run on a background worker.
 /// Page numbering, source spans, labels, and interactive links are excluded.
-pub fn visual_digest(page: &Page, paper: PaperColorMode) -> Digest {
+#[cfg(test)]
+pub(super) fn visual_digest(page: &Page, paper: PaperColorMode) -> Digest {
     let cancel = AtomicBool::new(false);
     let mut resources = Resources::default();
     colored(
@@ -240,6 +241,18 @@ impl Digests {
     ) -> Option<RasterKey> {
         let id = self.identity(page)?;
         id.plan.key(self.pixels(page, paper)?, bucket, thumbnail)
+    }
+
+    pub fn native(
+        &self,
+        page: u32,
+        paper: PaperColorMode,
+        bucket: i16,
+        p: f32,
+    ) -> Option<super::raster::NativePage> {
+        self.identity(page)?
+            .plan
+            .native(self.pixels(page, paper)?, bucket, p)
     }
 
     pub fn get(&self, page: u32) -> Option<Digest> {

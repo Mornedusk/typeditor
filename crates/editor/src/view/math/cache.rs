@@ -126,16 +126,16 @@ mod tests {
     use crate::view::math::{BuildId, Compiler, Source};
 
     fn render(compiler: &mut Compiler, color: u32) -> Option<Arc<VectorMathDisplayList>> {
-        compiler.compile(
-            &Source::detached("$x$"),
-            0..3,
-            false,
-            None,
-            BuildId::default(),
-            16.0,
-            color,
-            1.0,
-        )
+        compiler.compile(crate::view::math::FormulaRequest {
+            source: &Source::detached("$x$"),
+            range: 0..3,
+            display: false,
+            provider: None,
+            build: BuildId::default(),
+            size: 16.0,
+            fg: color,
+            scale: 1.0,
+        })
     }
 
     #[test]

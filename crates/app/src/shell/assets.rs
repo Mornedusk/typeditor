@@ -1,8 +1,64 @@
-use gpui::{AssetSource, SharedString};
-use std::borrow::Cow;
+use gpui::{
+    App, Asset, AssetLogger, AssetSource, DevicePixels, ParsedSvg, RenderImage, SharedString,
+    SvgSize, Window, div, img, prelude::*, px, size,
+};
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
-/// The shell owns a small monochrome stroke set. GPUI tints the mask with
-/// the current foreground token, including the native caption hit targets.
+/// These complete SVGs own their fills, unlike the tintable stroke set below.
+const MARK_BRAND: &[u8] = include_str!("../../assets/icons/mark-brand.svg").as_bytes();
+const MARK: &[u8] = include_str!("../../assets/icons/mark.svg").as_bytes();
+const ARTWORK: &[(&str, &[u8])] = &[("mark-brand", MARK_BRAND), ("mark", MARK)];
+
+/// GPUI deduplicates background loads and caches each physical size per app.
+/// All sizes share one parsed, immutable vector, including across DPI changes.
+struct BrandImage;
+impl Asset for BrandImage {
+    type Source = DevicePixels;
+    type Output = Result<Arc<RenderImage>, String>;
+
+    fn load(
+        edge: DevicePixels,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            static VECTOR: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
+            let svg = VECTOR
+                .get_or_init(|| renderer.parse_svg(MARK_BRAND).map_err(|e| e.to_string()))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            renderer
+                .render_parsed(svg, SvgSize::ExactSize(size(edge, edge)))
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct BrandMark(pub(super) f32);
+
+impl BrandMark {
+    fn physical_edge(&self, scale: f32) -> DevicePixels {
+        DevicePixels((self.0 * scale).round() as i32)
+    }
+}
+
+impl RenderOnce for BrandMark {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let edge = self.physical_edge(window.scale_factor());
+        match window.use_asset::<AssetLogger<BrandImage>>(&edge, cx) {
+            Some(Ok(image)) => img(image)
+                .size(px(self.0))
+                .flex_shrink_0()
+                .into_any_element(),
+            _ => div().size(px(self.0)).flex_shrink_0().into_any_element(),
+        }
+    }
+}
+
 pub struct Assets;
 
 const SHAPES: &[(&str, &str)] = &[
@@ -24,10 +80,37 @@ const SHAPES: &[(&str, &str)] = &[
         "M9.5 2h4.5v4.5M14 2 6.5 9.5M6.5 3.5H2.5v10h10v-4",
     ),
     ("image", "M2 3h12v10H2zM2 11l4-4 3 3 2-2 3 3M10 5.5h.5"),
+    ("bolt", "M9.5 1.5 2.5 9H7l-.5 5.5L13.5 7H9z"),
     (
-        "mark",
-        "M2.5 5.5V3.5h10.5v2M8 3.5v9.5M5.5 12.5h5.5M3.5 8h1.5m6.5 0h1.5",
+        "brain",
+        "M8 4a2.5 2.5 0 0 0-5 0Q1 5 2 8q-1.5 2 1 4a2.5 2.5 0 0 0 5 0V4a2.5 2.5 0 0 1 5 0q2 1 1 4 1.5 2-1 4a2.5 2.5 0 0 1-5 0M3 4q2 0 2 2m8-2q-2 0-2 2M3 12q0-2 2-2m8 2q0-2-2-2",
     ),
+    (
+        "paperclip",
+        "M13 7.5 7 13.5a3.5 3.5 0 0 1-5-5L8.5 2a2.5 2.5 0 0 1 3.5 3.5L5.5 12a1.25 1.25 0 0 1-1.75-1.75L9 5",
+    ),
+    (
+        "heading",
+        "M3.5 2.5v11M12.5 2.5v11M3.5 8h9M2 2.5h3M11 2.5h3M2 13.5h3M11 13.5h3",
+    ),
+    (
+        "figure",
+        "M2 2.5h12v11H2zM2 11.5 5.5 8l3 3L11 8.5l3 3M11.5 5.5a1 1 0 1 1-2 0 1 1 0 1 1 2 0",
+    ),
+    (
+        "table",
+        "M1.5 2.5h13v11h-13zM1.5 6h13M1.5 10h13M6 6v7.5M10 6v7.5",
+    ),
+    ("equation", "M12.5 4V2.5H3.5L9 8l-5.5 5.5h9V12"),
+    (
+        "tag",
+        "M2 2h6l6.5 6.5-6 6L2 8zM6.5 5.5a1 1 0 1 1-2 0 1 1 0 1 1 2 0",
+    ),
+    (
+        "keybindings",
+        "M1.5 3.5h13v9h-13zM4 6h.2M6.5 6h.2M9 6h.2M11.5 6h.2M4 8.5h.2M6.5 8.5h.2M9 8.5h.2M11.5 8.5h.2M5.5 10.5h5",
+    ),
+    ("diff", "M2 2h12v12H2zM4.5 5.5h3M6 4v3M8.5 10.5h3"),
     (
         "files",
         "M6 2h4.5l2.5 2.5v7.5H6z M10.5 2v3.5h2.5 M3.5 4.5H2.5v9.5h7.5v-0.5",
@@ -74,7 +157,6 @@ const SHAPES: &[(&str, &str)] = &[
         "M6.5 1.5h3L10 3l2 1 1.5-.5L15 6l-1.5 1v2l1.5 1-1.5 2.5L12 12l-2 1-.5 1.5h-3L6 13l-2-1-1.5.5L1 10l1.5-1V7L1 6l1.5-2.5L4 4l2-1zM10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0",
     ),
     ("pin", "M5.5 2h5.5m-4.5 0v4.5l-2 2.5h8l-2-2.5V2m-2 7.5v4.5"),
-    ("split", "M2 2.5h12v10.5H2z M8 2.5v10.5"),
     (
         "write",
         "M2.5 13.5l0.5-3.5L11.5 2l2.5 2.5-8 8z M9.5 4l2.5 2.5",
@@ -91,10 +173,6 @@ const SHAPES: &[(&str, &str)] = &[
         "search",
         "M11.5 7a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M10 10l4 4",
     ),
-    ("window-minimize", "M2.5 8h10.5"),
-    ("window-maximize", "M3.5 3.5h9.5v9.5H3.5z"),
-    ("window-restore", "M2.5 5.5h8v8H2.5z M5.5 4V2.5h8v8h-1.5"),
-    ("window-close", "M3.5 3.5l9.5 9.5M3.5 12.5L12.5 3.5"),
     ("x", "M4 4l8 8M4 12L12 4"),
     ("chevron-down", "M3.5 6l4.5 4.5 4.5-4.5"),
     ("chevron-right", "M6 3.5l4.5 4.5-4.5 4.5"),
@@ -111,11 +189,6 @@ const SHAPES: &[(&str, &str)] = &[
     ("collapse-all", "M2 5h9v9H2zM5 2h9v9M4.5 9.5h4"),
     ("expand-selected", "M2 5h9v9H2zM5 2h9v9M4.5 9.5h4m-2-2v4"),
     ("filter", "M2 3h12l-5 6v4l-2 1V9z"),
-    (
-        "scope-dag",
-        "M2 2h4v4H2zM4 6v6h6M4 8h7V6M9 2h5v4H9zM10 10h4v4h-4z",
-    ),
-    ("scope-project", "M2 4h12v10H2zM5 4V2h6v2M2 8h12"),
     ("unpin", "M2 2l12 12M6 2h5m-1 0v4l2 3M4 6l-2 3h7M7 9v5"),
     ("new-file", "M9 14H3V2h6l4 4v2M9 2v4h4M10 12h5m-2.5-2.5v5"),
     ("new-folder", "M8 13H1V3h5l2 2h6v3M9 12h6m-3-3v6"),
@@ -168,9 +241,6 @@ const SHAPES: &[(&str, &str)] = &[
     ("more-horizontal", "M3 8h.5M8 8h.5M13 8h.5"),
     ("problems", "M2 4h2m3 0h7M2 8h2m3 0h7M2 12h2m3 0h7"),
     ("build-log", "M2 3h12v10H2zM4 6l2 2-2 2M8 10h3"),
-    ("timing", "M13 9a5 5 0 1 1-10 0 5 5 0 1 1 10 0M8 9V6M6 1h4"),
-    ("export-log", "M2 3h8M2 7h6M2 11h4M11 6v8m-3-3 3 3 3-3"),
-    ("send-to-ai", "M1 2l14 6-14 6 3-6zM4 8h10"),
     ("warning", "M1 14L8 2l7 12zM8 6v3M8 11.5v.2"),
     ("info", "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M8 7v4M8 5v.1"),
     ("success", "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M5 8l2 2 4-4"),
@@ -192,7 +262,6 @@ const SHAPES: &[(&str, &str)] = &[
         "link",
         "M6 5l2-2a3 3 0 0 1 5 5l-2 2M5 6 3 8a3 3 0 0 0 5 5l2-2M6 10l4-4",
     ),
-    ("trash", "M3 4h10M6 2h4M4 4l1 10h6l1-10M7 7v4m2-4v4"),
     (
         "completion-path",
         "M2 4q0-1.5 1.5-1.5h3.5l1.5 2h4.5q1.5 0 1.5 1.5v6.5H2z",
@@ -219,6 +288,32 @@ const SHAPES: &[(&str, &str)] = &[
     ),
 ];
 
+fn mask_svg(id: &str, path: &str) -> Vec<u8> {
+    let rail_icon = matches!(
+        id,
+        "files"
+            | "outline"
+            | "packages"
+            | "symbols"
+            | "assistant"
+            | "settings"
+            | "preview"
+            | "thumbnails"
+            | "build-log"
+            | "problems"
+    );
+    let (fill, stroke) = match id {
+        "dirty" => ("black", 0.),
+        _ if rail_icon || id.starts_with("chevron-") || id == "x" => ("none", 1.5),
+        _ => ("none", 1.25),
+    };
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+        <path d="{path}" fill="{fill}" stroke="black" stroke-width="{stroke}" stroke-linejoin="round" stroke-linecap="round"/>
+        </svg>"#
+    ).into_bytes()
+}
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let Some(id) = path
@@ -227,22 +322,21 @@ impl AssetSource for Assets {
         else {
             return Ok(None);
         };
-        Ok(SHAPES.iter().find(|(name, _)| *name == id).map(|(_, d)| {
-            let stroke = if id.starts_with("chevron-") || matches!(id, "files" | "outline" | "packages" | "symbols" | "assistant" | "settings" | "preview" | "thumbnails" | "build-log" | "problems" | "timing") { 1.5 } else { 1.25 };
-            let fill = if id=="dirty" { "black" } else { "none" };
-            let stroke = if id=="dirty" {0.} else {stroke};
-            let svg = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-                <path d="{d}" fill="{fill}" stroke="black" stroke-width="{stroke}" stroke-linejoin="round" stroke-linecap="round"/>
-                </svg>"#
-            );
-            Cow::Owned(svg.into_bytes())
-        }))
+        if let Some((_, data)) = ARTWORK.iter().find(|(name, _)| *name == id) {
+            return Ok(Some(Cow::Borrowed(data)));
+        }
+        Ok(SHAPES
+            .iter()
+            .find(|(name, _)| *name == id)
+            .map(|(_, path)| Cow::Owned(mask_svg(id, path))))
     }
+
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(SHAPES
             .iter()
-            .map(|(name, _)| format!("icons/{name}.svg"))
+            .map(|(name, _)| name)
+            .chain(ARTWORK.iter().map(|(name, _)| name))
+            .map(|name| format!("icons/{name}.svg"))
             .filter(|s| s.starts_with(path))
             .map(Into::into)
             .collect())
@@ -272,4 +366,79 @@ fn optical_masks_are_addressable_and_unique() {
         );
         assert!(String::from_utf8_lossy(&mask).contains("0 0 16 16"));
     }
+}
+
+#[test]
+fn brand_artwork_retains_its_original_fills() -> gpui::Result<()> {
+    let listed = Assets.list("icons/mark")?;
+    assert_eq!(listed.len(), 2);
+    for &(id, svg) in ARTWORK {
+        let path = format!("icons/{id}.svg");
+        assert!(listed.iter().any(|s| s.as_ref() == path));
+        assert_eq!(Assets.load(&path)?.as_deref(), Some(svg));
+    }
+    let renderer = gpui::SvgRenderer::new(Arc::new(Assets));
+    let edge = DevicePixels(16);
+    let image = renderer.render_parsed(
+        &renderer.parse_svg(MARK)?,
+        SvgSize::ExactSize(size(edge, edge)),
+    )?;
+    let pixels = image.as_bytes(0).expect("monochrome frame");
+    let mut bounds = [16, 16, 0, 0];
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[3] >= 128 {
+            let (x, y) = (i % 16, i / 16);
+            bounds = [
+                bounds[0].min(x),
+                bounds[1].min(y),
+                bounds[2].max(x),
+                bounds[3].max(y),
+            ];
+        }
+    }
+    assert_eq!(bounds, [1, 2, 13, 13]);
+    Ok(())
+}
+
+#[test]
+fn brand_cache_reuses_physical_sizes_across_fractional_scales() {
+    let app = gpui::TestAppContext::single();
+    let load = |logical, scale, expected| {
+        let key = BrandMark(logical).physical_edge(scale);
+        assert_eq!(key, DevicePixels(expected));
+        let fetch = |cx: &mut App| cx.fetch_asset::<AssetLogger<BrandImage>>(&key);
+        app.update(fetch);
+        app.run_until_parked();
+        let image = app
+            .update(fetch)
+            .expect("completed asset")
+            .expect("brand image");
+        assert_eq!(image.size(0), size(key, key));
+        let pixels = image.as_bytes(0).expect("BGRA frame");
+        assert_eq!(pixels[3], 0, "transparent outer corner");
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[1].saturating_sub(p[2]) >= 60 && p[3] == 255),
+            "teal sheet"
+        );
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0].saturating_sub(p[1]) >= 90 && p[3] == 255),
+            "blue fold"
+        );
+        image
+    };
+    let welcome = load(40., 1., 40);
+    assert!(Arc::ptr_eq(&welcome, &load(20., 2., 40)));
+    let _compact = load(20., 1.25, 25);
+    let title = load(22., 1.25, 28);
+    assert!(!Arc::ptr_eq(&title, &load(22., 1.5, 33)));
+    assert!(Arc::ptr_eq(&title, &load(22., 1.25, 28)));
+    app.quit();
 }

@@ -13,6 +13,104 @@ pub enum ThemeMode {
 /// Opaque sRGB in 0xRRGGBB format, suitable for gpui::rgb.
 pub type Rgb = u32;
 
+/// Shared workbench dimensions in logical pixels.
+pub const ISLAND_RADIUS: f32 = 10.;
+pub const ISLAND_GAP: f32 = 6.;
+pub const ROW_INSET: f32 = 4.;
+pub const ROW_RADIUS: f32 = 4.;
+pub const BUTTON_RADIUS: f32 = 4.;
+pub const TAB_RADIUS: f32 = 6.;
+pub const POPOVER_RADIUS: f32 = 10.;
+pub const DIALOG_RADIUS: f32 = 10.;
+
+/// Resolved surface and icon colors. Fields ending in `_rgba` store
+/// 0xRRGGBBAA overlays for gpui::rgba. All other colors are opaque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceTokens {
+    pub popup_bg: Rgb,
+    pub popup_border: Rgb,
+    pub toolbar_hover_rgba: u32,
+    pub toolbar_selected: Rgb,
+    pub toolbar_selected_hover: Rgb,
+    pub tree_selected_inactive: Rgb,
+    pub selection_bg: Rgb,
+    pub selection_fg: Rgb,
+    pub diff_inserted: Rgb,
+    /// Removed text uses the low-saturation red conflict surface.
+    pub diff_deleted: Rgb,
+    /// Composited over the editor background, including the light overlay.
+    pub inlay_bg: Rgb,
+    pub inlay_fg: Rgb,
+    pub gutter_line_number: Rgb,
+    pub gutter_border: Rgb,
+    pub dark_paper_bg: Rgb,
+    pub file_icon_folder: Rgb,
+    pub file_icon_typst: Rgb,
+    pub file_icon_bib: Rgb,
+    pub file_icon_image: Rgb,
+    pub file_icon_pdf: Rgb,
+    pub primary_button_fg: Rgb,
+    pub resize_hover_rgba: u32,
+    pub modal_scrim_rgba: u32,
+}
+
+impl ThemeMode {
+    pub const fn surfaces(self) -> SurfaceTokens {
+        match self {
+            Self::Dark => SurfaceTokens {
+                popup_bg: 0x26282C,
+                popup_border: 0x33353B,
+                toolbar_hover_rgba: 0xFFFFFF17,
+                toolbar_selected: 0x2E4D89,
+                toolbar_selected_hover: 0x2F5EB9,
+                tree_selected_inactive: 0x33353B,
+                selection_bg: 0x2A4371,
+                selection_fg: 0xDFE1E5,
+                diff_inserted: 0x294436,
+                diff_deleted: 0x45302B,
+                inlay_bg: 0x393B40,
+                inlay_fg: 0xA2A5AA,
+                gutter_line_number: 0x7F8389,
+                gutter_border: 0x26282C,
+                dark_paper_bg: 0x191A1C,
+                file_icon_folder: 0xCED0D6,
+                file_icon_typst: 0x70CDD5,
+                file_icon_bib: 0x71A1FE,
+                file_icon_image: 0x548AF7,
+                file_icon_pdf: 0xF06A6C,
+                primary_button_fg: 0xFFFFFF,
+                resize_hover_rgba: 0x3871E155,
+                modal_scrim_rgba: 0x00000066,
+            },
+            Self::Light => SurfaceTokens {
+                popup_bg: 0xFFFFFF,
+                popup_border: 0xD1D3D9,
+                toolbar_hover_rgba: 0x00000012,
+                toolbar_selected: 0xD0DFFE,
+                toolbar_selected_hover: 0xBDD3FF,
+                tree_selected_inactive: 0xE9EAEE,
+                selection_bg: 0xE3EBFE,
+                selection_fg: 0x000000,
+                diff_inserted: 0xBEE6BE,
+                diff_deleted: 0xFFD5CC,
+                inlay_bg: 0xEDEDED,
+                inlay_fg: 0x696B71,
+                gutter_line_number: 0x737680,
+                gutter_border: 0xEBECF0,
+                dark_paper_bg: 0x191A1C,
+                file_icon_folder: 0x6C707E,
+                file_icon_typst: 0x006A75,
+                file_icon_bib: 0x2F5EB9,
+                file_icon_image: 0x3574F0,
+                file_icon_pdf: 0xD9383A,
+                primary_button_fg: 0xFFFFFF,
+                resize_hover_rgba: 0x3871E144,
+                modal_scrim_rgba: 0x00000033,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiColorTokens {
     pub bg_window: Rgb,
@@ -121,4 +219,57 @@ pub trait ThemeProvider {
     fn ui(&self) -> &UiColorTokens;
     fn syntax(&self) -> &SyntaxColorTokens;
     fn metrics(&self) -> &LayoutMetrics;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surfaces_resolve_opaque_colors_and_alpha_overlays_by_mode() {
+        const DARK: SurfaceTokens = ThemeMode::Dark.surfaces();
+        const LIGHT: SurfaceTokens = ThemeMode::Light.surfaces();
+        assert_eq!((DARK.popup_bg, LIGHT.popup_bg), (0x26282C, 0xFFFFFF));
+        assert_eq!(
+            (DARK.selection_bg, LIGHT.selection_bg),
+            (0x2A4371, 0xE3EBFE)
+        );
+        assert_eq!(
+            (DARK.selection_fg, LIGHT.selection_fg),
+            (0xDFE1E5, 0x000000)
+        );
+        assert_eq!((DARK.inlay_bg, LIGHT.inlay_bg), (0x393B40, 0xEDEDED));
+        assert_eq!(
+            (DARK.diff_deleted, LIGHT.diff_deleted),
+            (0x45302B, 0xFFD5CC)
+        );
+        assert_eq!(
+            (DARK.file_icon_typst, LIGHT.file_icon_typst),
+            (0x70CDD5, 0x006A75)
+        );
+        assert_eq!(
+            (DARK.toolbar_hover_rgba, LIGHT.toolbar_hover_rgba),
+            (0xFFFFFF17, 0x00000012)
+        );
+        assert_eq!(
+            (DARK.resize_hover_rgba, LIGHT.resize_hover_rgba),
+            (0x3871E155, 0x3871E144)
+        );
+        assert_eq!(
+            (DARK.modal_scrim_rgba, LIGHT.modal_scrim_rgba),
+            (0x00000066, 0x00000033)
+        );
+        for surface in [DARK, LIGHT] {
+            assert_eq!(surface.dark_paper_bg, 0x191A1C);
+            assert_eq!(surface.primary_button_fg, 0xFFFFFF);
+        }
+    }
+
+    #[test]
+    fn islands_and_inset_rows_have_concentric_corners() {
+        assert_eq!(ISLAND_RADIUS - ISLAND_GAP, ROW_RADIUS);
+        assert_eq!((ISLAND_RADIUS, ISLAND_GAP, ROW_INSET), (10., 6., 4.));
+        assert_eq!((ROW_RADIUS, BUTTON_RADIUS, TAB_RADIUS), (4., 4., 6.));
+        assert_eq!((POPOVER_RADIUS, DIALOG_RADIUS), (10., 10.));
+    }
 }

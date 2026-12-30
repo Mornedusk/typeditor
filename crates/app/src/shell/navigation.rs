@@ -30,9 +30,9 @@ fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
 
 impl Workbench {
     pub(super) fn layout(&mut self, preset: LayoutPreset, w: &mut Window, cx: &mut Cx) {
-        self.layout = preset;
-        self.temporary = false;
-        self.hud = false;
+        self.layout.preset = preset;
+        self.layout.temporary = false;
+        self.overlay.hud = false;
         self.preview(
             PreviewCommand::SetMode(if self.settings.spread || preset == LayoutPreset::Review {
                 PreviewViewMode::TwoPageSpread
@@ -50,21 +50,22 @@ impl Workbench {
     }
     pub(super) fn focus_preview(&self, w: &mut Window, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
-        if let Some(v) = &self.canvas {
+        if let Some(v) = &self.session.canvas {
             w.focus(&v.focus_handle(cx), cx);
             return;
         }
         w.focus(&self.focus, cx)
     }
     pub(super) fn show_preview(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.preview_visible = true;
-        self.temporary = self.layout == LayoutPreset::Write
-            || (self.layout == LayoutPreset::Split && self.fit < METRICS.single_pane_below);
+        self.layout.preview_visible = true;
+        self.layout.temporary = self.layout.preset == LayoutPreset::Write
+            || (self.layout.preset == LayoutPreset::Split
+                && self.layout.fit < METRICS.single_pane_below);
         self.focus_preview(w, cx);
         cx.notify()
     }
     pub(super) fn intent(&mut self, intent: AppIntent, w: &mut Window, cx: &mut Cx) {
-        if let Some(folder) = &self.folder
+        if let Some(folder) = &self.session.folder
             && let AppIntent::OpenFile(path) | AppIntent::SetMainEntry(path) = &intent
             && project::is_typ(path)
             && let Ok(rel) = path.strip_prefix(&folder.root)
@@ -79,7 +80,9 @@ impl Workbench {
         match intent {
             AppIntent::OpenFile(path) => self.navigate(path, None, w, cx),
             AppIntent::SetMainEntry(path) => {
-                let Some(p) = &self.project else { return };
+                let Some(p) = &self.session.project else {
+                    return;
+                };
                 let root = p.root().to_owned();
                 let entry = path.strip_prefix(&root).unwrap_or(&path);
                 if entry != p.main() {
@@ -99,7 +102,7 @@ impl Workbench {
                 }
             }
             AppIntent::InsertImport(text) => {
-                let (Some(p), Some(tab)) = (&self.project, self.active()) else {
+                let (Some(p), Some(tab)) = (&self.session.project, self.active()) else {
                     return;
                 };
                 let id = tab.id;
@@ -146,17 +149,18 @@ impl Workbench {
         self.select_tab(TabId::Text(id), w, cx);
     }
     pub(super) fn select_tab(&mut self, id: TabId, w: &mut Window, cx: &mut Cx) {
-        self.history.visit(id);
-        self.nav_serial += 1;
+        self.nav.history.visit(id);
+        self.nav.nav_serial += 1;
         self.stop_follow(cx);
-        self.active = Some(id);
-        self.temporary = false;
-        if self.layout == LayoutPreset::Review
-            || matches!(id, TabId::Media(_)) && self.layout == LayoutPreset::Write
+        self.session.active = Some(id);
+        self.layout.temporary = false;
+        if self.layout.preset == LayoutPreset::Review
+            || matches!(id, TabId::Media(_)) && self.layout.preset == LayoutPreset::Write
         {
             self.layout(LayoutPreset::Split, w, cx)
         }
-        self.sidebar
+        self.session
+            .sidebar
             .update(cx, |s, cx| s.update_model(cx, |m| m.dismiss_overlay()));
         self.selection(cx);
         self.focus_editor(w, cx);
@@ -170,7 +174,7 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let Some(p) = &self.project else {
+        let Some(p) = &mut self.session.project else {
             self.open(path, w, cx);
             return;
         };
@@ -184,7 +188,7 @@ impl Workbench {
             self.notify_error(K::WaitingForLayout, "", cx);
             return;
         }
-        if let Some(tab) = self.tabs.iter().find(|t| t.path == path) {
+        if let Some(tab) = self.session.tabs.iter().find(|t| t.path == path) {
             if jump.is_some()
                 && (tab.conflict || p.vfs.revision(tab.id) != Some(tab.view.read(cx).revision()))
             {
@@ -197,44 +201,44 @@ impl Workbench {
             }
             return;
         }
-        let vfs = p.vfs.clone();
-        self.nav_serial += 1;
-        let serial = self.nav_serial;
-        work(
-            w,
-            cx,
-            move || Opened::inspect(&vfs, &path),
-            move |s, result, w, cx| {
-                if s.nav_serial != serial {
+        self.nav.nav_serial += 1;
+        let serial = self.nav.nav_serial;
+        // Capture the UI publication synchronously. A compiler wake can
+        // arrive before this read finishes, even for an unchanged BuildId.
+        let displayed = jump.and_then(|_| p.displayed_snapshot());
+        let task = p.tab_task(cx, move |vfs| Opened::inspect(vfs, &path));
+        deliver(w, cx, task, move |s, result, w, cx| {
+            if s.nav.nav_serial != serial {
+                return;
+            }
+            let Some(p) = &s.session.project else { return };
+            let doc = match result {
+                Ok(project::TabContent::Document(doc)) => doc,
+                Ok(project::TabContent::Attachment(file)) => {
+                    return s.open_attachment(file, w, cx);
+                }
+                Err(e) => {
+                    s.notify_error(K::OpenFailed, e, cx);
                     return;
                 }
-                let Some(p) = &s.project else { return };
-                let doc = match result {
-                    Ok(project::TabContent::Document(doc)) => doc,
-                    Ok(project::TabContent::Attachment(file)) => {
-                        return s.open_attachment(file, w, cx);
-                    }
-                    Err(e) => {
-                        s.notify_error(K::OpenFailed, e, cx);
-                        return;
-                    }
-                };
-                if (jump.is_some() && p.vfs.build_id() != build)
-                    || p.vfs.revision(doc.id) != Some(doc.rev)
-                {
-                    s.notify_error(K::WaitingForLayout, "", cx);
-                    return;
-                }
-                let id = doc.id;
-                if s.tabs.iter().all(|t| t.id != id) {
-                    s.add_tab(doc, w, cx)
-                }
-                s.activate(id, w, cx);
-                if let Some((byte, at)) = jump {
-                    s.jump(byte, at, w, cx)
-                }
-            },
-        )
+            };
+            if (jump.is_some()
+                && (p.vfs.build_id() != build
+                    || displayed.is_some_and(|key| !p.accepts_source(key))))
+                || p.vfs.revision(doc.id) != Some(doc.rev)
+            {
+                s.notify_error(K::WaitingForLayout, "", cx);
+                return;
+            }
+            let id = doc.id;
+            if s.session.tabs.iter().all(|t| t.id != id) {
+                s.add_tab(doc, w, cx)
+            }
+            s.activate(id, w, cx);
+            if let Some((byte, at)) = jump {
+                s.jump(byte, at, w, cx)
+            }
+        })
     }
 
     pub(super) fn jump(&mut self, byte: usize, at: u64, w: &mut Window, cx: &mut Cx) {
@@ -267,7 +271,7 @@ impl Workbench {
             SyntaxMode::Code => InsertionMode::Code,
             SyntaxMode::Math => InsertionMode::Math,
         });
-        self.sidebar.update(cx, |s, cx| {
+        self.session.sidebar.update(cx, |s, cx| {
             s.update_model(cx, |m| {
                 m.set_target(mode);
                 if let Some(sel) = sel {
@@ -277,17 +281,17 @@ impl Workbench {
         })
     }
     pub(super) fn stop_follow(&mut self, cx: &mut Cx) {
-        self.follow_serial += 1;
-        self.settled = None;
+        self.nav.follow_serial += 1;
+        self.nav.settled = None;
         #[cfg(feature = "desktop")]
-        if let (Some(v), Some(p)) = (&self.canvas, &self.project) {
+        if let (Some(v), Some(p)) = (&self.session.canvas, &self.session.project) {
             v.update(cx, |v, _| v.follow(p.wanted, None))
         }
         #[cfg(not(feature = "desktop"))]
         let _ = cx;
     }
     pub(super) fn jump_to_preview(&mut self, w: &mut Window, cx: &mut Cx) {
-        let (Some(editor), Some(project)) = (self.editor(), &self.project) else {
+        let (Some(editor), Some(project)) = (self.editor(), &self.session.project) else {
             return;
         };
         let sel = editor.read(cx).selection();
@@ -296,7 +300,7 @@ impl Workbench {
                 file_id: sel.file_id,
                 byte_offset: sel.head_utf8,
                 rev: sel.rev,
-                query_id: self.follow_serial.wrapping_add(1),
+                query_id: self.nav.follow_serial.wrapping_add(1),
                 build_id: project.wanted,
             },
             true,
@@ -306,7 +310,11 @@ impl Workbench {
     }
 
     pub(super) fn follow(&mut self, q: CursorQuery, explicit: bool, w: &mut Window, cx: &mut Cx) {
-        if self.project.as_ref().is_none_or(|p| p.wanted != q.build_id)
+        if self
+            .session
+            .project
+            .as_ref()
+            .is_none_or(|p| p.wanted != q.build_id)
             || self.editor().is_none_or(|editor| {
                 let v = editor.read(cx);
                 let sel = v.selection();
@@ -319,7 +327,7 @@ impl Workbench {
             return;
         }
         #[cfg(feature = "desktop")]
-        if let Some(canvas) = &self.canvas {
+        if let Some(canvas) = &self.session.canvas {
             match canvas.read(cx).sync() {
                 SyncLockState::ClickOnly if !explicit => return,
                 SyncLockState::PausedByScroll => {
@@ -330,7 +338,12 @@ impl Workbench {
         }
         if explicit {
             self.show_preview(w, cx);
-            if self.project.as_ref().is_some_and(|p| p.current().is_none()) {
+            if self
+                .session
+                .project
+                .as_ref()
+                .is_some_and(|p| p.current().is_none())
+            {
                 self.compile_now(w, cx);
             }
         }
@@ -343,42 +356,52 @@ impl Workbench {
         let _ = (q, explicit, w, cx);
         #[cfg(feature = "desktop")]
         {
-            let (Some(canvas), Some(p)) = (&self.canvas, &self.project) else {
+            let (Some(canvas), Some(p)) = (&self.session.canvas, &self.session.project) else {
                 return;
             };
             if (!explicit && canvas.read(cx).sync() != SyncLockState::Following)
                 || q.build_id != p.wanted
-                || self.active != Some(TabId::Text(q.file_id))
+                || self.session.active != Some(TabId::Text(q.file_id))
             {
                 return;
             }
-            if p.current().is_none() {
-                self.settled = Some(jump);
+            let Some(sequence) = p
+                .current()
+                .and_then(|b| b.last_success.as_ref())
+                .filter(|snapshot| snapshot.id == q.build_id)
+                .map(|snapshot| snapshot.sequence)
+            else {
+                self.nav.settled = Some(jump);
                 return;
-            }
-            self.follow_serial += 1;
-            let serial = self.follow_serial;
+            };
+            self.nav.follow_serial += 1;
+            let serial = self.nav.follow_serial;
             let compiler = p.compiler.clone();
             let page = canvas.read(cx).current_page().unwrap_or(1);
             work(
                 w,
                 cx,
                 move || {
-                    compiler.jump_from_cursor(q).ok().and_then(|hits| {
-                        typeditor_core::compiler::nearest_visible(&hits, page..=page, page)
-                    })
+                    compiler.ide_lease(q.build_id, sequence).ok()?;
+                    let hits = compiler.jump_from_cursor(q).ok()?;
+                    compiler.ide_lease(q.build_id, sequence).ok()?;
+                    typeditor_core::compiler::nearest_visible(&hits, page..=page, page)
                 },
                 move |s, pos, _, cx| {
                     let (Some(canvas), Some(editor), Some(p), Some(pos)) =
-                        (&s.canvas, s.editor(), &s.project, pos)
+                        (&s.session.canvas, s.editor(), &s.session.project, pos)
                     else {
                         return;
                     };
                     let v = editor.read(cx);
                     let sel = v.selection();
-                    if s.follow_serial != serial
+                    if s.nav.follow_serial != serial
                         || p.vfs.build_id() != q.build_id
-                        || p.current().is_none()
+                        || p.current()
+                            .and_then(|b| b.last_success.as_ref())
+                            .is_none_or(|snapshot| {
+                                (snapshot.id, snapshot.sequence) != (q.build_id, sequence)
+                            })
                         || sel.file_id != q.file_id
                         || sel.rev != q.rev
                         || sel.head_utf8 != q.byte_offset
@@ -401,7 +424,9 @@ impl Workbench {
         self.close_canvas(w, cx);
         #[cfg(feature = "desktop")]
         {
-            let Some(p) = &self.project else { return };
+            let Some(p) = &self.session.project else {
+                return;
+            };
             let compiler = p.compiler.clone();
             let engine = match RenderEngine::new(self.settings.budget) {
                 Ok(e) => e,
@@ -410,13 +435,15 @@ impl Workbench {
                     return;
                 }
             };
-            let canvas = cx.new(|cx| PreviewCanvas::new(engine, compiler, self.started, cx));
+            let canvas =
+                cx.new(|cx| PreviewCanvas::new(engine, compiler, self.activity.started, cx));
             canvas.update(cx, |v, cx| {
                 v.set_appearance(&self.theme, Arc::new(self.tr.clone()), self.settings.reduce);
                 v.command(PreviewCommand::SetPaper(self.settings.paper()));
                 v.command(PreviewCommand::SetSync(self.settings.sync()));
                 self.settings.configure_canvas(v);
-                if self.settings.spread || self.layout == LayoutPreset::Review {
+                self.apply_preview_budget(v, cx);
+                if self.settings.spread || self.layout.preset == LayoutPreset::Review {
                     v.command(PreviewCommand::SetMode(PreviewViewMode::TwoPageSpread))
                 }
                 v.set_compile_deferred(p.deferred, cx);
@@ -426,7 +453,7 @@ impl Workbench {
                 cx.notify()
             });
             cx.subscribe_in(&canvas, w, |s, v, event: &CanvasEvent, w, cx| {
-                if s.canvas.as_ref() != Some(v) {
+                if s.session.canvas.as_ref() != Some(v) {
                     return;
                 }
                 match event {
@@ -434,10 +461,12 @@ impl Workbench {
                         intent: AppIntent::JumpToSource(loc),
                         pulse,
                         build_id,
+                        sequence,
                     } => {
-                        if s.project
+                        if s.session
+                            .project
                             .as_ref()
-                            .is_some_and(|p| p.vfs.build_id() == *build_id)
+                            .is_some_and(|p| p.accepts_source((*build_id, *sequence)))
                         {
                             s.navigate(
                                 loc.path.clone(),
@@ -455,17 +484,14 @@ impl Workbench {
                     }
                     CanvasEvent::RetryCompile => s.compile_now(w, cx),
                     CanvasEvent::Problems => s.command(K::DrawerProblems, w, cx),
-                    CanvasEvent::Export { format, range, .. } => s.start_export(
-                        match format {
-                            ExportPreset::Pdf => s.settings.pdf(),
-                            ExportPreset::Png => s.settings.png(),
-                            ExportPreset::Svg => ExportFormat::Svg,
-                        },
-                        *range,
-                        w,
-                        cx,
-                    ),
-                    CanvasEvent::Sync(_) => s.stop_follow(cx),
+                    CanvasEvent::ExportRequested => {
+                        s.start_export(s.settings.pdf(), PageRangeSpec::All, w, cx)
+                    }
+                    CanvasEvent::SyncChanged(follow) => {
+                        s.settings.click_only = !follow;
+                        s.settings.persist(cx);
+                        s.stop_follow(cx)
+                    }
                     CanvasEvent::Paper(mode) => {
                         s.settings.dark_paper = *mode == PaperColorMode::DarkPaper;
                         s.settings.persist(cx)
@@ -474,20 +500,21 @@ impl Workbench {
             })
             .detach();
             cx.observe(&canvas, |s, v, cx| {
-                if s.canvas.as_ref() == Some(&v)
-                    && (s.page(cx) != s.perf.current_page
-                        || s.perf.cache_used_bytes != Some(v.read(cx).stats().used() as u64))
+                if s.session.canvas.as_ref() == Some(&v)
+                    && (s.page(cx) != s.activity.perf.current_page
+                        || s.activity.perf.cache_used_bytes
+                            != Some(v.read(cx).stats().used() as u64))
                 {
                     s.sample(cx);
                 }
             })
             .detach();
-            self.canvas = Some(canvas);
+            self.session.canvas = Some(canvas);
         }
     }
     pub(super) fn close_canvas(&mut self, w: &mut Window, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
-        if let Some(canvas) = self.canvas.take() {
+        if let Some(canvas) = self.session.canvas.take() {
             canvas.update(cx, |v, cx| v.close(w, cx))
         }
         #[cfg(not(feature = "desktop"))]
@@ -495,7 +522,7 @@ impl Workbench {
     }
     pub(super) fn preview(&mut self, command: PreviewCommand, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
-        if let Some(canvas) = &self.canvas {
+        if let Some(canvas) = &self.session.canvas {
             canvas.update(cx, |v, cx| {
                 v.command(command);
                 cx.notify()
@@ -506,14 +533,15 @@ impl Workbench {
     }
     pub(super) fn page(&self, cx: &App) -> Option<u32> {
         #[cfg(feature = "desktop")]
-        if let Some(v) = &self.canvas {
+        if let Some(v) = &self.session.canvas {
             return v.read(cx).current_page();
         }
         let _ = cx;
         None
     }
     pub(super) fn total(&self) -> Option<u32> {
-        self.project
+        self.session
+            .project
             .as_ref()?
             .latest
             .as_ref()?

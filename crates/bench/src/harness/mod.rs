@@ -43,10 +43,11 @@ impl Project {
     fn request(&self, trigger: BuildTrigger) -> Result<Arc<BuildPublication>> {
         let start = Instant::now();
         let id = self.vfs.build_id();
+        let previous = self.compiler.latest().map_or(0, |p| p.sequence);
         self.compiler.request(id, trigger)?;
         loop {
             if let Some(p) = self.compiler.latest() {
-                if p.id == id {
+                if p.id == id && p.sequence > previous {
                     return Ok(p);
                 }
                 if p.id > id {
@@ -63,6 +64,7 @@ impl Project {
         if p.outcome == CompileOutcome::Success
             && let Some(snapshot) = &p.last_success
             && snapshot.id == p.id
+            && snapshot.sequence == p.sequence
         {
             return Ok(snapshot.clone());
         }

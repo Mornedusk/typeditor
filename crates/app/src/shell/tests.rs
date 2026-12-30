@@ -2,12 +2,12 @@ use super::{
     K, Settings,
     chrome::split_width,
     dialogs::fuzzy,
-    drawer::{LOG_LIMIT, TIMING_LIMIT, push},
+    drawer::{LOG_LIMIT, push},
     export::Export,
     navigation::coordinates,
     project::{self, Overlay, Project, Start},
 };
-use crate::contracts::{FrameStage, ReplayAction, ReplayDriver};
+use crate::contracts::{ReplayAction, ReplayDriver};
 use std::{
     collections::VecDeque,
     fs,
@@ -27,11 +27,11 @@ use typeditor_export::{
 // These workflows share the process-wide compiler, export slot, and memory
 // pressure monitor. Running a 3,000-page build alongside a small edit can
 // legitimately suspend the background edit until pressure recovers.
-static WORKFLOW: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(super) static WORKFLOW: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
             "typeditor-workbench-{}-{}",
             std::process::id(),
@@ -77,7 +77,7 @@ fn wait(p: &Project, id: BuildId) -> Arc<BuildPublication> {
 }
 // GPUI records debug selectors only in debug builds with test-support.
 #[cfg(all(feature = "desktop", debug_assertions))]
-fn project_window(
+pub(super) fn project_window(
     source: &str,
 ) -> (
     Temp,
@@ -137,8 +137,8 @@ fn project_window(
         assert_eq!(w.viewport_size(), viewport);
         shell.update(cx, |s, cx| {
             s.install(project, doc, false, w, cx);
-            assert!(s.editor().is_some() && s.canvas.is_some());
-            assert!(s.sidebar.read(cx).model().placement().pinned);
+            assert!(s.editor().is_some() && s.session.canvas.is_some());
+            assert!(s.session.sidebar.read(cx).model().placement().pinned);
         });
     });
     visual.run_until_parked();
@@ -158,7 +158,7 @@ fn settled_cursor_resumes_scroll_pause_and_explicit_jump_overrides_click_only() 
             shell.update(cx, |s, cx| {
                 s.jump(byte, s.now(), w, cx);
                 s.preview(PreviewCommand::SetSync(mode), cx);
-                let build_id = s.project.as_ref().unwrap().wanted;
+                let build_id = s.session.project.as_ref().unwrap().wanted;
                 s.editor().unwrap().update(cx, |editor, cx| {
                     let sel = editor.selection();
                     assert_eq!(sel.head_utf8, byte);
@@ -177,8 +177,11 @@ fn settled_cursor_resumes_scroll_pause_and_explicit_jump_overrides_click_only() 
     let state = |visual: &mut gpui::VisualTestContext| {
         visual.update(|_, cx| {
             let s = shell.read(cx);
-            assert!(!s.activity_pending);
-            (s.canvas.as_ref().unwrap().read(cx).sync(), s.page(cx))
+            assert!(!s.activity.pending);
+            (
+                s.session.canvas.as_ref().unwrap().read(cx).sync(),
+                s.page(cx),
+            )
         })
     };
     emit(
@@ -248,7 +251,7 @@ fn open_project_stretches_workspace_to_window_height() {
     // A floating sidebar preserves its height and releases its entire dock.
     visual.update(|_, cx| {
         shell.update(cx, |s, cx| {
-            s.sidebar.update(cx, |side, cx| {
+            s.session.sidebar.update(cx, |side, cx| {
                 side.update_model(cx, |m| m.set_pinned(false))
             });
             cx.notify();
@@ -264,8 +267,8 @@ fn open_project_stretches_workspace_to_window_height() {
     // height below the editor and preview without shortening the sidebars.
     visual.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.assistant_open = true;
-            s.drawer.show(K::DrawerProblems);
+            s.assistant.open = true;
+            s.session.drawer.show(K::DrawerProblems);
             assert!(s.settings.needs_harness_detection());
             s.show(super::Modal::Settings, w, cx);
             assert!(!s.settings.needs_harness_detection());
@@ -273,21 +276,25 @@ fn open_project_stretches_workspace_to_window_height() {
     });
     visual.run_until_parked();
     let assistant = bounds(&mut visual, "assistant-panel");
-    for (first, second) in [
-        ("assistant-profile", "assistant-model"),
-        ("assistant-effort", "assistant-fast"),
-    ] {
-        let left = visual.debug_bounds(first).unwrap();
-        let right = visual.debug_bounds(second).unwrap();
-        assert_eq!(left.top(), right.top());
-        assert!(left.right() < right.left() && right.right() <= assistant.right());
-    }
+    assert_composer(&mut visual);
     let workspace = bounds(&mut visual, "workspace");
     assert!(workspace.right() <= assistant.left());
     let panes = visual.debug_bounds("workspace-panes").unwrap();
     let drawer = visual.debug_bounds("bottom-drawer").unwrap();
+    assert!(visual.debug_bounds("drawer-problems").is_some());
+    assert!(visual.debug_bounds("drawer-log").is_some());
+    assert!(visual.debug_bounds("drawer-timing").is_none());
     assert!(panes.size.height > px(400.) && drawer.size.height >= px(120.));
     assert!(panes.bottom() <= drawer.top() && drawer.bottom() <= workspace.bottom());
+    let nav = visual.debug_bounds("settings-nav").unwrap();
+    let first = visual.debug_bounds("settings-tab-0").unwrap();
+    let second = visual.debug_bounds("settings-tab-1").unwrap();
+    assert_eq!(first.left() - nav.left(), px(8.));
+    assert_eq!(first.size.height, px(30.));
+    assert_eq!(second.top() - first.bottom(), px(2.));
+    let mark = visual.debug_bounds("settings-indicator-0").unwrap();
+    assert_eq!(mark.origin - first.origin, gpui::point(px(4.), px(7.)));
+    assert_eq!(mark.size, gpui::size(px(2.), px(16.)));
     let columns = visual.debug_bounds("settings-columns").unwrap();
     assert!(columns.size.height > px(500.));
     for part in ["settings-nav", "settings-content"] {
@@ -317,6 +324,152 @@ fn open_project_stretches_workspace_to_window_height() {
     visual.run_until_parked();
     click(&mut visual, "settings-tab-1");
     assert!(visual.debug_bounds("primary-font").is_some());
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+fn assert_composer(v: &mut gpui::VisualTestContext) {
+    use gpui::px;
+    let card = v.debug_bounds("assistant-composer").unwrap();
+    let footer = v.debug_bounds("assistant-actions").unwrap();
+    let thread = v.debug_bounds("assistant-thread").unwrap();
+    assert!((px(72.)..=px(200.)).contains(&card.size.height), "{card:?}");
+    assert!(thread.bottom() <= card.top() && footer.bottom() <= card.bottom());
+    assert_eq!(footer.size.height, px(30.));
+    let mut end = footer.left();
+    for selector in [
+        "attach-current",
+        "assistant-model",
+        "assistant-effort",
+        "assistant-fast",
+        "preview-edit",
+        "copy-draft",
+    ] {
+        let b = v
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        assert!(
+            end <= b.left() && b.right() <= footer.right(),
+            "{selector} {b:?} after {end:?} in {footer:?}"
+        );
+        assert_eq!(b.center().y, footer.center().y, "{selector}");
+        end = b.right();
+    }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn right_rail_outline_and_hud_have_distinct_bounded_surfaces() {
+    use gpui::{px, size};
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut v, shell) = project_window("= Heading");
+    for selector in [
+        "right-tool-thumbnails",
+        "right-tool-assistant",
+        "right-tool-problems",
+        "right-tool-build-log",
+    ] {
+        assert_eq!(
+            v.debug_bounds(selector).unwrap().size,
+            size(px(30.), px(30.))
+        );
+    }
+    assert!(
+        v.debug_bounds("right-tool-timing").is_none()
+            && v.debug_bounds("right-tool-preview").is_none()
+    );
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.session.sidebar.update(cx, |side, cx| {
+                side.update_model(cx, |m| m.show(super::SidebarTab::Outline))
+            })
+        })
+    });
+    v.run_until_parked();
+    let filters = v.debug_bounds("outline-filters").unwrap();
+    assert_eq!(filters.size.height, px(32.));
+    let mut x = filters.left() + px(8.);
+    for id in [
+        "outline-filter-heading",
+        "outline-filter-figure",
+        "outline-filter-table",
+        "outline-filter-equation",
+        "outline-filter-tag",
+    ] {
+        let b = v.debug_bounds(id).unwrap();
+        assert_eq!(b.size, size(px(24.), px(24.)));
+        assert_eq!(b.left(), x);
+        x = b.right() + px(2.);
+    }
+    // GPUI debug selectors are static, while outline row IDs are content-derived.
+    static BADGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let id = v.update(|_, cx| {
+        shell
+            .read(cx)
+            .session
+            .sidebar
+            .read(cx)
+            .model()
+            .row(0)
+            .unwrap()
+            .id
+            .0
+    });
+    let badge = v
+        .debug_bounds(BADGE.get_or_init(|| format!("outline-page-{id}")))
+        .unwrap();
+    assert_eq!(badge.size.height, px(16.));
+    assert!(badge.right() <= filters.right());
+    let trigger = v.debug_bounds("perf-trigger").unwrap();
+    assert_eq!(trigger.right(), px(1430.));
+    v.simulate_click(trigger.center(), Default::default());
+    v.run_until_parked();
+    let hud = v.debug_bounds("performance-hud").unwrap();
+    assert_eq!(hud.bottom_right(), gpui::point(px(1430.), px(862.)));
+    assert_eq!(hud.size.width, px(360.));
+    let label = v.debug_bounds("perf-label-0").unwrap();
+    let value = v.debug_bounds("perf-value-0").unwrap();
+    assert_eq!(label.size.width, px(142.));
+    assert_eq!(value.left() - label.right(), px(12.));
+    assert!(value.right() <= hud.right() - px(12.));
+    v.simulate_resize(size(px(340.), px(320.)));
+    v.run_until_parked();
+    let compact = v.debug_bounds("performance-hud").unwrap();
+    let value = v.debug_bounds("perf-value-0").unwrap();
+    assert_eq!(compact.size.width, px(320.));
+    assert!(value.right() <= compact.right() - px(12.) && compact.top() >= px(10.));
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.overlay.notice = Some(K::FileChanged);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    let close = v.debug_bounds("close-hud").unwrap();
+    v.simulate_click(close.center(), Default::default());
+    v.run_until_parked();
+    assert!(v.debug_bounds("performance-hud").is_none());
+    v.update(|_, cx| assert_eq!(shell.read(cx).overlay.notice, Some(K::FileChanged)));
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn tab_popup_uses_compact_rows_and_dismisses_with_escape() {
+    use gpui::{MouseButton, px};
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut v, _shell) = project_window("= Heading");
+    let tab = v.debug_bounds("file-tab-0").unwrap();
+    v.simulate_mouse_down(tab.center(), MouseButton::Right, Default::default());
+    v.simulate_mouse_up(tab.center(), MouseButton::Right, Default::default());
+    v.run_until_parked();
+    let menu = v.debug_bounds("workbench-menu").unwrap();
+    let first = v.debug_bounds("menu-row-0").unwrap();
+    assert_eq!(first.top() - menu.top(), px(7.));
+    assert_eq!(first.size.height, px(24.));
+    v.simulate_keystrokes("down escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("workbench-menu").is_none());
     app.quit();
 }
 
@@ -490,6 +643,7 @@ fn live_overlay_survives_entry_switch_but_changed_disk_rejects_transfer() {
             path: path.clone(),
             id,
             rev: FileRev(7),
+            saved: FileRev(0),
             disk: Rope::from_str("original"),
             text: Rope::from_str("unsaved"),
         }]
@@ -511,10 +665,7 @@ fn live_overlay_survives_entry_switch_but_changed_disk_rejects_transfer() {
     assert!(next().is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "external");
 }
-#[test]
-fn failed_compile_retains_snapshot_and_save_refuses_external_change() {
-    let _lane = WORKFLOW.lock();
-    let temp = Temp::new();
+fn failed_after_success(temp: &Temp) -> (Project, Arc<BuildPublication>, Arc<BuildPublication>) {
     let path = temp.0.join("main.typ");
     fs::write(&path, "= 标题").unwrap();
     let project = temp.open();
@@ -536,6 +687,51 @@ fn failed_compile_retains_snapshot_and_save_refuses_external_change() {
     let error = wait(&project, wanted);
     assert_eq!(error.outcome, CompileOutcome::Failure);
     assert_eq!(error.last_success.as_ref().unwrap().id, old.id);
+    (project, old, error)
+}
+#[test]
+fn coalesced_failure_exports_retained_success_with_its_producer_timestamp() {
+    let _lane = WORKFLOW.lock();
+    let temp = Temp::new();
+    let (project, old, error) = failed_after_success(&temp);
+    assert!(matches!(
+        super::export::export_snapshot(&error, None),
+        Err(K::ConfirmOldVersion)
+    ));
+    // The shell did not observe the success before this failure arrived.
+    assert!(project.latest.is_none());
+    let (snapshot, version) = super::export::export_snapshot(&error, Some(error.sequence)).unwrap();
+    let success = old.last_success.as_ref().unwrap();
+    assert!(
+        matches!(&version, ExportVersion::ConfirmedPrevious { compiled_at_unix_ms, confirmed_sequence, .. }
+        if *compiled_at_unix_ms == success.compiled_at_unix_ms && *confirmed_sequence == success.sequence)
+    );
+    let request = ExportJobRequest {
+        job_id: 1,
+        snapshot,
+        version,
+        format: ExportFormat::default(),
+        range: PageRangeSpec::All,
+        output_path: temp.0.join("retained.pdf"),
+        overwrite: Arc::from([]),
+    };
+    let result = ExportEngine::new()
+        .submit(&request)
+        .unwrap()
+        .result
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    assert!(matches!(result, ExportOutcome::Completed { .. }));
+
+    assert!(temp.0.join("retained.pdf").is_file());
+}
+#[test]
+fn failed_compile_retains_snapshot_and_save_refuses_external_change() {
+    let _lane = WORKFLOW.lock();
+    let temp = Temp::new();
+    let (project, _, _) = failed_after_success(&temp);
+    let id = project.vfs.main();
+    let path = temp.0.join("main.typ");
     fs::write(&path, "outside").unwrap();
     let result = project
         .vfs
@@ -579,7 +775,10 @@ fn export_unsaved_revision_rejects_unapproved_overwrite() {
         let request = ExportJobRequest {
             job_id: 1,
             snapshot: snapshot.clone(),
-            version: ExportVersion::Current(wanted),
+            version: ExportVersion::Current {
+                id: wanted,
+                sequence: snapshot.sequence,
+            },
             format,
             range: PageRangeSpec::Current(2),
             output_path: path.with_extension(ext),
@@ -637,14 +836,13 @@ fn split_clamps_without_changing_saved_preference() {
 }
 #[test]
 fn drawer_storage_remains_bounded() {
-    for cap in [LOG_LIMIT, TIMING_LIMIT] {
-        let mut items = VecDeque::new();
-        for i in 0..5000 {
-            push(&mut items, i, cap)
-        }
-        assert_eq!(items.len(), cap);
-        assert_eq!(items[0], 5000 - cap);
+    let cap = LOG_LIMIT;
+    let mut items = VecDeque::new();
+    for i in 0..5000 {
+        push(&mut items, i, cap)
     }
+    assert_eq!(items.len(), cap);
+    assert_eq!(items[0], 5000 - cap);
 }
 #[test]
 fn fuzzy_search_handles_cjk_and_relative_paths() {
@@ -660,7 +858,6 @@ fn connected_replay_records_only_observed_events() {
     driver.drain_events(&mut |e| stages.push(e.stage));
     assert!(stages.is_empty());
     assert_eq!(driver.performance().raster_ms, None);
-    assert!(!stages.contains(&FrameStage::Presented));
     port.update_perf(&typeditor_core::contracts::PerfSnapshot {
         total_pages: Some(3),
         ..Default::default()
@@ -934,10 +1131,10 @@ fn compile_pause_and_deferred_preview_offer_a_real_retry() {
         shell.update(cx, |s, cx| {
             s.settings =
                 serde_json::from_str(r#"{"compile_mode":"manual","reduce_motion":true}"#).unwrap();
-            let id = s.project.as_ref().unwrap().wanted;
+            let id = s.session.project.as_ref().unwrap().wanted;
             s.expect(id, BuildTrigger::Edit, w, cx);
             s.start_canvas(w, cx);
-            let project = s.project.as_ref().unwrap();
+            let project = s.session.project.as_ref().unwrap();
             assert!(project.deferred);
             assert_eq!(s.compile_badge(project).0, s.t(K::CompileDeferred));
         })
@@ -956,7 +1153,7 @@ fn compile_pause_and_deferred_preview_offer_a_real_retry() {
                 cx,
             );
             assert_eq!(
-                s.compile_badge(s.project.as_ref().unwrap()).0,
+                s.compile_badge(s.session.project.as_ref().unwrap()).0,
                 s.t(K::MemoryPaused)
             );
         })
@@ -967,9 +1164,13 @@ fn compile_pause_and_deferred_preview_offer_a_real_retry() {
     visual.run_until_parked();
     visual.update(|_, cx| {
         shell.update(cx, |s, cx| {
-            let p = s.project.as_ref().unwrap();
+            let p = s.session.project.as_ref().unwrap();
             assert!(!p.deferred);
-            assert_eq!(p.compiler.status().wanted, Some(p.wanted));
+            assert!(
+                p.compiler.latest().is_some_and(|b| b.id == p.wanted)
+                    || p.compiler.status().pending == Some(p.wanted)
+                    || p.compiler.status().running == Some(p.wanted)
+            );
             s.apply_memory(super::MemoryStatus::default(), cx);
         })
     });
@@ -985,7 +1186,7 @@ fn disclosure_loads_one_directory_without_switching_the_main() {
     let (_temp, app, mut visual, shell) = project_window("#include \"src/chapter.typ\"");
     visual.update(|_, cx| {
         shell.update(cx, |s, cx| {
-            let m = s.sidebar.read(cx).model();
+            let m = s.session.sidebar.read(cx).model();
             assert_eq!(m.len(), 2);
             assert_eq!(m.row(0).unwrap().title, "main.typ");
             assert_eq!(m.row(1).unwrap().title, "chapter.typ");
@@ -995,7 +1196,7 @@ fn disclosure_loads_one_directory_without_switching_the_main() {
     visual.run_until_parked();
     visual.update(|_, cx| {
         let s = shell.read(cx);
-        let m = s.sidebar.read(cx).model();
+        let m = s.session.sidebar.read(cx).model();
         assert_eq!(m.len(), 2);
         let row = m.row(0).unwrap();
         assert_eq!(row.title, "src");
@@ -1007,14 +1208,14 @@ fn disclosure_loads_one_directory_without_switching_the_main() {
     visual.run_until_parked();
     visual.update(|_, cx| {
         let s = shell.read(cx);
-        let m = s.sidebar.read(cx).model();
+        let m = s.session.sidebar.read(cx).model();
         let labels = m
             .rows(0..m.len())
             .map(|r| r.title.as_str())
             .collect::<Vec<_>>();
         assert_eq!(labels, ["src", "deeper", "chapter.typ", "main.typ"]);
         assert_eq!(
-            s.project.as_ref().unwrap().main(),
+            s.session.project.as_ref().unwrap().main(),
             std::path::Path::new("main.typ")
         );
     });
@@ -1026,7 +1227,7 @@ fn disclosure_loads_one_directory_without_switching_the_main() {
     visual.run_until_parked();
     visual.update(|_, cx| {
         let s = shell.read(cx);
-        let m = s.sidebar.read(cx).model();
+        let m = s.session.sidebar.read(cx).model();
         assert_eq!(m.len(), 2);
         assert_eq!(m.row(0).unwrap().title, "main.typ");
         assert_eq!(m.row(1).unwrap().title, "chapter.typ");
@@ -1064,7 +1265,8 @@ fn assistant_stages_and_reviews_the_real_editor_buffer() {
     visual.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.attach_reference(cx);
-            s.draft
+            s.assistant
+                .draft
                 .update(cx, |draft, cx| draft.set_value("Proposed", w, cx));
             cx.notify()
         })
@@ -1083,6 +1285,11 @@ fn assistant_stages_and_reviews_the_real_editor_buffer() {
             (view.inline_diff_count(), view.snapshot().to_string())
         })
     };
+    click(&mut visual, "assistant-model");
+    assert!(visual.debug_bounds("workbench-menu").is_some());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("workbench-menu").is_none());
     click(&mut visual, "preview-edit");
     assert_eq!(content(&mut visual), (1, "Original".into()));
     click(&mut visual, "reject-all");
@@ -1092,6 +1299,335 @@ fn assistant_stages_and_reviews_the_real_editor_buffer() {
     let (count, text) = content(&mut visual);
     assert_eq!(count, 0);
     assert!(text.contains("Proposed"));
+    for width in [260., 620.] {
+        visual.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.settings.assistant_width = width;
+                s.assistant
+                    .draft
+                    .update(cx, |d, cx| d.set_value("line\n".repeat(30), w, cx));
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        assert_composer(&mut visual);
+    }
     drop(visual);
     drop(app);
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn saved_tab_repins_cleanly_reloads_external_text_and_reopens_after_release() {
+    let _lane = WORKFLOW.lock();
+    let (temp, app, mut visual, shell) = project_window("First");
+    let path = temp.0.join("main.typ");
+    visual.update(|w, cx| {
+        shell.read(cx).editor().unwrap().update(cx, |v, cx| {
+            v.set_format_on_save(false, cx);
+            assert!(v.insert_text(Some(0..5), "Saved", w, cx));
+        });
+    });
+    visual.update(|w, cx| shell.update(cx, |s, cx| s.command(K::Save, w, cx)));
+    visual.run_until_parked();
+    let overlay = visual.update(|_, cx| {
+        let t = shell.read(cx).active().unwrap();
+        assert!(!t.dirty(cx));
+        assert!(t.saved.0 > 0);
+        Overlay {
+            path: t.path.clone(),
+            id: t.id,
+            rev: t.view.read(cx).revision(),
+            saved: t.saved,
+            disk: t.disk.clone(),
+            text: t.view.read(cx).snapshot(),
+        }
+    });
+    let id = overlay.id;
+    let (next, doc) = Project::open(
+        ProjectConfig::new(&temp.0, "src/chapter.typ"),
+        vec![overlay],
+        Settings::default(),
+    )
+    .unwrap();
+    let vfs = next.vfs.clone();
+    assert!(!vfs.is_dirty(id));
+    visual.update(|w, cx| shell.update(cx, |s, cx| s.install(next, doc, true, w, cx)));
+    visual.run_until_parked();
+    fs::write(&path, "External change").unwrap();
+    vfs.rescan();
+    visual.update(|w, cx| shell.update(cx, |s, cx| s.refresh_file_state(w, cx)));
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let t = s.active().unwrap();
+            assert_eq!(t.view.read(cx).snapshot().to_string(), "External change");
+            assert!(!t.dirty(cx) && !t.conflict);
+            assert_eq!(vfs.revision(id), Some(t.saved));
+            s.close_tab(id, false, w, cx);
+            assert!(s.session.tabs.iter().all(|t| t.id != id));
+            s.navigate(path, None, w, cx);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let t = shell.read(cx).active().unwrap();
+        assert_eq!(t.id, id);
+        assert!(!t.dirty(cx) && !vfs.is_dirty(id) && !vfs.has_conflict(id));
+        assert_eq!(vfs.revision(id), Some(t.saved));
+    });
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn edit_during_format_aborts_close_and_later_save_does_not_close() {
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window("#let a=1");
+    let editor = visual.update(|w, cx| {
+        let editor = shell.read(cx).editor().unwrap();
+        editor.update(cx, |v, cx| {
+            v.set_format_on_save(true, cx);
+            assert!(v.insert_text(Some(0..0), " ", w, cx));
+        });
+        editor
+    });
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let id = s.active().unwrap().id;
+            s.save_and_close(Some(id), w, cx);
+            assert!(s.session.closing.is_some());
+            editor.update(cx, |v, cx| assert!(v.insert_text(Some(0..0), " ", w, cx)));
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.session.closing.is_none());
+            assert!(s.active().unwrap().dirty(cx));
+            s.command(K::Save, w, cx);
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| assert!(!shell.read(cx).active().unwrap().dirty(cx)));
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn assistant_draft_and_references_rotate_on_folder_change() {
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window("Original");
+    let other = Temp::new();
+    let tree = super::explorer::Explorer::open(&other.0, None).unwrap();
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.attach_reference(cx);
+            assert_eq!(s.assistant.references.len(), 1);
+            let first = s.assistant.draft.clone();
+            first.update(cx, |draft, cx| draft.set_value("private", w, cx));
+            s.browse(tree, w, cx);
+            assert_ne!(s.assistant.draft, first);
+            assert!(s.assistant.draft.read(cx).value().is_empty());
+            assert!(s.assistant.references.is_empty());
+            assert_eq!(s.assistant.origin.as_ref(), Some(&other.0));
+        })
+    });
+    app.quit();
+}
+
+#[test]
+fn same_build_retained_snapshot_is_not_a_success_even_if_source_id_matches() {
+    let _lane = WORKFLOW.lock();
+    let t = Temp::new();
+    fs::write(t.0.join("main.typ"), "Success").unwrap();
+    let project = t.open();
+    let mut publication = (*wait(&project, project.wanted)).clone();
+    assert!(project::current_success(&publication).is_some());
+    publication.outcome = CompileOutcome::Failure;
+    assert!(project::current_success(&publication).is_none());
+    publication.outcome = CompileOutcome::Success;
+    publication.sequence += 1;
+    assert!(project::current_success(&publication).is_none());
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn editor_and_file_menus_isolate_editor_input_and_restore_focus() {
+    use gpui::{Focusable, point, px};
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window("Original");
+    let pos = point(px(400.), px(150.));
+    let rev = visual.update(|w, cx| {
+        let view = shell.read(cx).editor().unwrap();
+        w.focus(&view.focus_handle(cx), cx);
+        view.read(cx).revision()
+    });
+    visual.update(|w, cx| {
+        let view = shell.read(cx).editor().unwrap();
+        view.update(cx, |v, cx| {
+            v.select_all(w, cx);
+            cx.emit(super::EditorContextMenuRequested {
+                position: pos,
+                has_selection: true,
+                has_cursor_jump: true,
+                can_paste: false,
+                inline_math: true,
+                minimap: true,
+            });
+        });
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("workbench-menu").is_some());
+    for key in ["delete", "backspace", "x", "left", "right"] {
+        visual.simulate_keystrokes(key);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("workbench-menu").is_some());
+        visual.update(|w, cx| {
+            let view = shell.read(cx).editor().unwrap();
+            assert!(!view.focus_handle(cx).is_focused(w));
+            assert_eq!(view.read(cx).snapshot().to_string(), "Original");
+            assert_eq!(view.read(cx).revision(), rev);
+        });
+    }
+    visual.simulate_keystrokes("down down enter");
+    visual.update(|w, cx| {
+        assert!(
+            shell
+                .read(cx)
+                .editor()
+                .unwrap()
+                .focus_handle(cx)
+                .is_focused(w)
+        )
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("workbench-menu").is_none());
+    visual.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(
+            s.editor().unwrap().read(cx).snapshot().to_string(),
+            "Original"
+        );
+        let sidebar = s.session.sidebar.clone();
+        let id = sidebar.read(cx).model().row(0).unwrap().id;
+        let path = s.active().unwrap().path.clone();
+        sidebar.update(cx, |_, cx| {
+            cx.emit(super::SidebarEvent::FileMenu {
+                position: pos,
+                id,
+                kind: typeditor_sidebar::panels::FileKind::Typst,
+                path,
+            })
+        });
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("workbench-menu").is_some());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("workbench-menu").is_none());
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn window_save_and_close_commits_both_tabs_before_removing_window() {
+    let _lane = WORKFLOW.lock();
+    let (temp, app, mut v, shell) = project_window("Original");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.navigate("src/chapter.typ".into(), None, w, cx)
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.session.tabs.len(), 2);
+        let views = s
+            .session
+            .tabs
+            .iter()
+            .map(|t| t.view.clone())
+            .collect::<Vec<_>>();
+        for view in views {
+            view.update(cx, |e, cx| {
+                e.set_format_on_save(false, cx);
+                assert!(e.insert_text(Some(0..0), "New ", w, cx));
+            });
+        }
+    });
+    v.update(|w, cx| shell.update(cx, |s, cx| s.save_and_close(None, w, cx)));
+    app.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(temp.0.join("main.typ")).unwrap(),
+        "New Original"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.0.join("src/chapter.typ")).unwrap(),
+        "New = Nested"
+    );
+    app.update(|cx| assert!(cx.windows().is_empty()));
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn reverse_jump_requires_the_displayed_sequence_even_for_an_unchanged_build() {
+    use typeditor_core::contracts::{AppIntent, EditorPulseTarget, SourceLocation};
+    use typeditor_preview::canvas::CanvasEvent;
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window("Original");
+    let (build_id, sequence) = visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.refresh_project(w, cx);
+            s.jump(0, s.now(), w, cx);
+            s.session
+                .project
+                .as_ref()
+                .unwrap()
+                .displayed_snapshot()
+                .unwrap()
+        })
+    });
+    for (sent, expected) in [(sequence.wrapping_sub(1), 0), (sequence, 4)] {
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            let tab = s.active().unwrap();
+            let event = CanvasEvent::Source {
+                intent: AppIntent::JumpToSource(SourceLocation {
+                    file_id: tab.id,
+                    path: tab.path.clone(),
+                    byte_offset: 4,
+                    line: 0,
+                    col: 4,
+                }),
+                pulse: EditorPulseTarget {
+                    file_path: tab.path.clone(),
+                    line_0based: 0,
+                    started_at_ms: s.now(),
+                },
+                build_id,
+                sequence: sent,
+            };
+            s.session
+                .canvas
+                .clone()
+                .unwrap()
+                .update(cx, |_, cx| cx.emit(event));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(
+                shell
+                    .read(cx)
+                    .editor()
+                    .unwrap()
+                    .read(cx)
+                    .selection()
+                    .head_utf8,
+                expected
+            )
+        });
+    }
+    app.quit();
 }

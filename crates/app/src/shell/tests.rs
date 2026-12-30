@@ -48,13 +48,19 @@ fn every_text_key_has_a_production_reference() -> std::io::Result<()> {
             for line in src.lines() {
                 let code = line.trim_start();
                 let indent = line.len() - code.len();
-                if test_indent.is_some() {
-                    if test_indent == Some(indent)
-                        && (code == "}" || code.starts_with("mod ") && code.ends_with(';'))
-                    {
-                        test_indent = None;
+                if let Some(level) = test_indent {
+                    // cfg(test) can guard one field in a production struct or
+                    // initializer, one statement, or a complete item/block.
+                    if code.is_empty() || indent > level {
+                        continue;
                     }
-                    continue;
+                    if indent == level {
+                        if code == "}" || code.ends_with([',', ';']) {
+                            test_indent = None;
+                        }
+                        continue;
+                    }
+                    test_indent = None;
                 }
                 if [
                     "#[cfg(test",
@@ -68,9 +74,7 @@ fn every_text_key_has_a_production_reference() -> std::io::Result<()> {
                     test_indent = Some(indent);
                     continue;
                 }
-                if code.starts_with("//") {
-                    continue;
-                }
+                let code = code.split_once("//").map_or(code, |(head, _)| head);
                 for token in
                     code.split(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '_')
                 {

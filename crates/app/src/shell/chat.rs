@@ -214,12 +214,7 @@ struct Timeline {
     by_id: HashMap<String, usize>,
 }
 impl Timeline {
-    fn observe(&mut self, id: Option<String>, name: String, detail: String, done: bool) {
-        let step = ToolStep {
-            name: name.into(),
-            detail: detail.into(),
-            done,
-        };
+    fn observe(&mut self, id: Option<String>, step: ToolStep) {
         let index = id.map(|key| *self.by_id.entry(key).or_insert(self.rows.len()));
         if let Some(row) = index.and_then(|i| self.rows.get_mut(i)) {
             *row = step;
@@ -249,10 +244,32 @@ impl Timeline {
     }
 }
 
+#[derive(Default)]
 struct ToolStep {
     done: bool,
     name: SharedString,
     detail: SharedString,
+    status: Option<SharedString>,
+    input: Option<SharedString>,
+    output: Option<SharedString>,
+    exit_code: Option<i32>,
+}
+
+impl ToolStep {
+    fn summary(&self) -> SharedString {
+        if !self.detail.is_empty() {
+            return self.detail.clone();
+        }
+        if let Some(code) = self.exit_code {
+            return format!("{} ({code})", self.status.as_deref().unwrap_or(&self.name)).into();
+        }
+        self.status
+            .as_ref()
+            .or(self.output.as_ref())
+            .or(self.input.as_ref())
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 impl Message {
     fn duration_label(&self, en: bool) -> String {
@@ -777,7 +794,7 @@ impl Workbench {
                                         } else {
                                             ui.accent_fg
                                         }))
-                                        .child(step.detail.clone()),
+                                        .child(step.summary()),
                                 )
                         }))
                     })
@@ -927,15 +944,27 @@ fn wave6_chat_renders_selectable_markdown_copies_and_opens_local_lines() {
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn wave6_tool_calls_keep_order_across_parallel_updates() {
+    let read = |detail: &str, done| ToolStep {
+        name: "read".into(),
+        detail: detail.to_owned().into(),
+        done,
+        input: Some("main.typ".into()),
+        output: done.then(|| "hello".into()),
+        status: Some(if done { "completed" } else { "running" }.into()),
+        exit_code: done.then_some(0),
+    };
     let mut single = Timeline::default();
     for done in [false, true] {
-        single.observe(Some("one".into()), "read".into(), String::new(), done);
+        single.observe(Some("one".into()), read("", done));
     }
     assert_eq!(single.label(true), "1 tool call");
     assert!(single.rows[0].done);
+    assert_eq!(single.rows[0].summary().as_ref(), "completed (0)");
+    assert_eq!(single.rows[0].input.as_deref(), Some("main.typ"));
+    assert_eq!(single.rows[0].output.as_deref(), Some("hello"));
     let mut steps = Timeline::default();
     for (id, done) in [("a", false), ("b", false), ("a", true)] {
-        steps.observe(Some(id.into()), "read".into(), id.into(), done);
+        steps.observe(Some(id.into()), read(id, done));
     }
     assert_eq!(steps.label(true), "2 tool calls");
     assert_eq!(steps.rows.len(), 2);
@@ -943,7 +972,7 @@ fn wave6_tool_calls_keep_order_across_parallel_updates() {
     assert_eq!(steps.rows[0].detail.as_ref(), "a");
     let mut anon = Timeline::default();
     for done in [false, true] {
-        anon.observe(None, "read".into(), String::new(), done);
+        anon.observe(None, read("", done));
     }
     assert_eq!(anon.label(true), "2 events");
 }

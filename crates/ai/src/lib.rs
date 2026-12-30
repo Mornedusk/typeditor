@@ -227,15 +227,22 @@ pub enum SessionEvent {
     TurnStarted {
         turn_id: Option<String>,
     },
-    /// Only the public progress summary exposed by the harness.
+    /// Markdown progress or reasoning text explicitly streamed by the harness.
     ThinkingDelta(String),
     TextDelta(String),
-    /// Within a turn, updates with the same call ID describe one tool invocation.
+    /// Replacement snapshot keyed by call ID within a turn. Output includes
+    /// streamed data so far, superseded by the peer's final aggregate if present.
+    /// Display snippets are redacted and limited to 16 KiB each. Never execute
+    /// or apply them as edits.
     ToolActivity {
         call_id: Option<String>,
         name: String,
         detail: String,
         done: bool,
+        status: Option<String>,
+        input: Option<String>,
+        output: Option<String>,
+        exit_code: Option<i32>,
     },
     /// Proposed changes require review. Byte ranges are half-open UTF-8 offsets.
     ProposedEdit {

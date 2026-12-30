@@ -479,7 +479,22 @@ impl Workbench {
                 name,
                 detail,
                 done,
-            } => m.steps.observe(call_id, name, detail, done),
+                status,
+                input,
+                output,
+                exit_code,
+            } => m.steps.observe(
+                call_id,
+                ToolStep {
+                    name: name.into(),
+                    detail: detail.into(),
+                    done,
+                    status: status.map(Into::into),
+                    input: input.map(Into::into),
+                    output: output.map(Into::into),
+                    exit_code,
+                },
+            ),
             Ev::ProposedEdit {
                 file,
                 start_utf8: start,

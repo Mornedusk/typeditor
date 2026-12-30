@@ -4,6 +4,7 @@ mod codex_app_server;
 mod edits;
 mod jsonrpc;
 mod raw_cli;
+mod tools;
 
 use super::{probe, process};
 use crate::{
@@ -222,6 +223,57 @@ impl Ui {
             }
         }
         Ok(())
+    }
+}
+
+/// Deltas can split words and blank lines anywhere. Only introduce a paragraph
+/// break between distinct reasoning parts, preserving peer-supplied whitespace.
+#[derive(Default)]
+struct Thinking {
+    part: Option<(String, Option<i64>, bool)>,
+    trailing: usize,
+    interrupted: bool,
+}
+
+impl Thinking {
+    fn push(
+        &mut self,
+        ui: &mut Ui,
+        text: &str,
+        id: &str,
+        index: Option<i64>,
+        summary: bool,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let id = &id[..id.floor_char_boundary(512.min(id.len()))];
+        if self.interrupted
+            || !matches!(&self.part, Some((i, n, s)) if i == id && *n == index && *s == summary)
+        {
+            if self.part.is_some() {
+                // Leading line endings can arrive one at a time. Wait for
+                // the first non-break before supplying any missing newline.
+                let body = text.trim_start_matches(['\r', '\n']);
+                let leading = text[..text.len() - body.len()]
+                    .bytes()
+                    .filter(|b| *b == b'\n')
+                    .count();
+                let breaks = (self.trailing + leading).min(2);
+                if body.is_empty() {
+                    self.interrupted = true;
+                    self.trailing = breaks;
+                    return ui.delta(text, true);
+                }
+                ui.delta(&"\n\n"[breaks..], true)?;
+            }
+            self.part = Some((id.into(), index, summary));
+            self.interrupted = false;
+        }
+        let suffix = text.trim_end_matches(['\r', '\n']).len();
+        let breaks = text[suffix..].bytes().filter(|b| *b == b'\n').count();
+        self.trailing = (if suffix == 0 { self.trailing } else { 0 } + breaks).min(2);
+        ui.delta(text, true)
     }
 }
 

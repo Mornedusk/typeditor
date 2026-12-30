@@ -1,6 +1,10 @@
 //! Standard ACP over JSON-RPC. Keep the source of each config choice so
 //! extended model/mode selectors round-trip through their original methods.
-use super::{Cmd, Event, Fault, INVALID, Result, compose, jsonrpc::*};
+use super::{
+    Cmd, Event, Fault, INVALID, Result, Thinking, compose,
+    jsonrpc::*,
+    tools::{self, ToolCalls},
+};
 use crate::{
     ApprovalKind, ApprovalOption, ApprovalRequest, CommandKind, ConfigCategory as Cat,
     ConfigChoice, ConfigOption, SessionCapabilities, SlashCommand,
@@ -63,6 +67,8 @@ pub(super) struct Acp {
     native: Vec<ConfigOption>,
     extensions: Vec<ConfigOption>,
     approvals: HashMap<String, (RpcId, Vec<String>)>,
+    tools: ToolCalls,
+    thinking: Thinking,
 }
 impl Acp {
     pub(super) fn new(agent: String) -> Self {
@@ -77,6 +83,8 @@ impl Acp {
             native: vec![],
             extensions: vec![],
             approvals: HashMap::new(),
+            tools: ToolCalls::default(),
+            thinking: Thinking::default(),
         }
     }
     fn open(&mut self, r: &mut Wire, id: Option<String>) -> Result<()> {
@@ -225,18 +233,24 @@ impl Acp {
             {
                 if let Some(text) = u["content"]["text"].as_str() {
                     self.accepted(r)?;
-                    r.ui.delta(text, u["sessionUpdate"] == "agent_thought_chunk")?;
+                    if u["sessionUpdate"] == "agent_thought_chunk" {
+                        self.thinking.push(
+                            r.ui,
+                            text,
+                            u["messageId"].as_str().unwrap_or_default(),
+                            None,
+                            false,
+                        )?;
+                    } else {
+                        self.thinking.interrupted = true;
+                        r.ui.delta(text, false)?;
+                    }
                 }
             }
-            Some("tool_call" | "tool_call_update") => {
+            Some("tool_call" | "tool_call_update") if self.turn != Turn::Cancelling => {
                 self.accepted(r)?;
-                let status = string(u, "status");
-                r.ui.emit(Event::ToolActivity {
-                    call_id: u["toolCallId"].as_str().map(str::to_owned),
-                    name: string(u, "title"),
-                    done: matches!(status.as_str(), "completed" | "failed" | "cancelled"),
-                    detail: status,
-                })?;
+                self.thinking.interrupted = true;
+                tool_update(&mut self.tools, r.ui, u)?;
                 if self.turn == Turn::Streaming && super::edits::unapplied(u) {
                     for diff in items(&u["content"]).filter(|c| c["type"] == "diff") {
                         super::edits::publish(r.ui, diff)?;
@@ -249,6 +263,68 @@ impl Acp {
         publish_usage(r, &u["_meta"]["turnUsage"])
     }
 }
+
+fn tool_update(tools: &mut ToolCalls, ui: &mut super::Ui, u: &Value) -> Result<()> {
+    let status = u["status"].as_str();
+    let done = matches!(status, Some("completed" | "failed" | "cancelled"));
+    tools.update(ui, u["toolCallId"].as_str(), done, |call| {
+        if let Some(name) = u["title"].as_str().or_else(|| u["name"].as_str()) {
+            call.name = tools::header(name);
+        }
+        if let Some(status) = status {
+            call.status = Some(tools::header(status));
+        }
+        let input = &u["rawInput"];
+        let output = &u["rawOutput"];
+        if !input.is_null() {
+            call.input = tools::snippet(input);
+        }
+        if !output.is_null() {
+            call.output = tools::snippet(output);
+        }
+        if u["locations"].is_array() {
+            call.locations = tools::snippet(&u["locations"]);
+        }
+        if u["content"].is_array() {
+            call.content =
+                tools::lines(items(&u["content"]).filter_map(
+                    |block| match block["type"].as_str()? {
+                        "content" => block["content"]["text"].as_str(),
+                        "text" => block["text"].as_str(),
+                        "terminal" => block["output"].as_str().or_else(|| block["text"].as_str()),
+                        "diff" => block["path"].as_str(),
+                        _ => None,
+                    },
+                ));
+        }
+        if let Some(detail) = input["command"]
+            .as_str()
+            .or_else(|| input["path"].as_str())
+            .or_else(|| input["query"].as_str())
+            .or_else(|| input.as_str())
+            .or_else(|| u["locations"][0]["path"].as_str())
+            .or_else(|| items(&u["content"]).find_map(|b| b["path"].as_str()))
+        {
+            call.detail = tools::header(detail);
+        }
+        if let Some(code) = tools::exit_code(&output["exitCode"])
+            .or_else(|| tools::exit_code(&output["exit_code"]))
+            .or_else(|| tools::exit_code(&output["exitStatus"]["exitCode"]))
+            .or_else(|| {
+                items(&u["content"])
+                    .filter(|b| b["type"] == "terminal")
+                    .find_map(|b| {
+                        tools::exit_code(&b["exitStatus"]["exitCode"])
+                            .or_else(|| tools::exit_code(&b["exitCode"]))
+                    })
+            })
+        {
+            call.exit_code = Some(code);
+        }
+        true
+    })
+}
+
 fn cancelled(r: &Wire, id: &RpcId) -> Result<()> {
     r.reply(id, json!({"outcome":{"outcome":"cancelled"}}))
 }
@@ -318,6 +394,8 @@ impl Client for Acp {
                     Pending::Prompt,
                 )?;
                 self.turn = Turn::Awaiting;
+                self.tools = ToolCalls::default();
+                self.thinking = Thinking::default();
                 Ok(())
             }
             Cmd::SetConfigOption {
@@ -357,6 +435,8 @@ impl Client for Acp {
         }
         if matches!(req, Pending::Prompt) {
             self.approvals.clear();
+            self.tools = ToolCalls::default();
+            self.thinking = Thinking::default();
             let cancelled = self.turn == Turn::Cancelling
                 || result.is_some_and(|v| v["stopReason"] == "cancelled");
             if result.is_some() && !cancelled {
@@ -421,6 +501,8 @@ impl Client for Acp {
                 let mut early = self.opening.take().ok_or(INVALID)?;
                 let buffered = early.by_session.remove(&sid).unwrap_or_default();
                 self.active_session_id = Some(sid.clone());
+                self.tools = ToolCalls::default();
+                self.thinking = Thinking::default();
                 self.native = parse_options(&v["configOptions"]);
                 self.extensions = extensions(v);
                 r.ui.emit(Event::Connected {

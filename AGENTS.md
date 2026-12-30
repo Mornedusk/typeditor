@@ -8,22 +8,22 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
 
 ```text
 总架构院 (Chief Architect · Antigravity · Gemini 4 Neon High)
-  — Owner interaction, system architecture, contract freeze, strict review & release
- ├── W01 · 契约与清单官 — Cargo.toml, Cargo.lock, crates/*/src/{lib.rs,contracts/**}, build.rs, assets/icons/*
- ├── 引擎内核部 — crates/core/src/{vfs,compiler,outline.rs}, crates/export/src/engine, crates/bench
- ├── 编辑渲染引擎部 — crates/preview/src/{layout,canvas}, crates/editor/src/view
- ├── 工作台体验部 — crates/theme/src/tokens, crates/sidebar/src/panels, crates/app/src/{shell,main.rs}
- ├── 智写产品部 — docs/design/06–07, crates/ai/src/adapters/**
- ├── 美学规范院 — docs/design/08,10–15+ & mandatory live-screenshot visual audits (PASS/REJECT veto)
+  — Owner interaction, system architecture, contract freeze, review & release
+ ├── 契约集成部 — Cargo.toml, Cargo.lock, crates/*/src/{lib.rs,contracts/**}, build.rs, assets/icons/*, multi-worktree merge & integration
+ ├── 编译内核部 — crates/core/src/{vfs,compiler,search,outline.rs}, crates/export/src/engine, crates/bench
+ ├── 编辑预览部 — crates/editor/src/view, crates/preview/src/{layout,canvas}
+ ├── 工作台界面部 — crates/theme/src/tokens, crates/sidebar/src/panels, crates/app/src/{shell,main.rs}
+ ├── AI 接入部 — docs/design/06–07, crates/ai/src/adapters/**
+ ├── 视觉设计院 — docs/design/08,10–16+ & mandatory live-screenshot visual audits (PASS/REJECT veto)
  └── 架构审计院 — independent read-only architecture, probe & gate audits (PASS/REJECT veto)
 ```
 
 - **First-Principles Concept → Architecture → Code**: Every subsystem MUST maintain an explicit, cohesive tree hierarchy (`WindowFrame → ChromeStrips + WorkspacePaneGrid → Pane(IslandFrame + PaneHeader + PaneViewport)`, constraint-based layout solver, layered `AssetSource`, single-source `SurfaceTokens`/`MotionTokens`, thin AI JSON-RPC passthrough). Always challenge tree structure and abstraction boundaries before patching line-level symptoms.
-- **Dual-Gate Release Authority**: No UI or engine release ships without BOTH **(1) 架构审计院 `PASS`** AND **(2) 美学规范院 multi-state Release live-screenshot `PASS`** across every affected and sibling interactive surface (Dark & Light).
+- **Dual-Gate Release Authority**: No UI or engine release ships without BOTH **(1) 架构审计院 `PASS`** AND **(2) 视觉设计院 multi-state Release live-screenshot `PASS`** across every affected and sibling interactive surface (Dark & Light).
 - **Grow From Architecture · Delete First · Refactor Ruthlessly**: Band-aid patches and legacy compatibility shims are forbidden. Delete dead code first; refactor cleanly when requirements outgrow a module's shape.
 - **Systemic Generalization (举一反三)**: Whenever a defect is uncovered in one surface or subsystem, immediately sweep and fix the entire architectural class across all siblings in the same pass.
 - **Human-Readable Conventional Commits**: Every Git commit message MUST be concise, human-readable Conventional Commits (`fix(editor,preview): ...`, `feat(search): ...`, `perf(preview): ...`). NEVER put internal sprint/wave labels (`Wave 7H`, etc.) in commits or public docs.
-- **Strict Ownership & Locked Verification**: Never edit outside owned directories; escalate manifest/contract edits to Chief Architect / `W01`. Every deliverable must pass `cargo test --locked`, `cargo clippy --locked -- -D warnings`, and `cargo fmt --all -- --check` with real evidence (zero `#[allow]`, zero `todo!()`, zero production mocks, zero `unwrap()` on user/file input).
+- **Strict Ownership & Locked Verification**: Never edit outside owned directories; shared manifest/contract edits & multi-worktree merges belong to **契约集成部** (isolated feature worktrees may update their branch's own contracts/deps when explicitly scoped). Every deliverable must pass `cargo test --locked`, `cargo clippy --locked -- -D warnings`, and `cargo fmt --all -- --check` with real evidence (zero `#[allow]`, zero `todo!()`, zero production mocks, zero `unwrap()` on user/file input).
 
 ---
 
@@ -31,17 +31,17 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
 
 Every dispatched agent MUST ground decisions in canonical engineering & design theory — never ad-hoc intuition — and execute autonomously:
 
-1. **W01 · 契约与清单官**
-   - **Principles**: Parnas Information Hiding, minimal algebraic public contracts (illegal states unrepresentable), strict layered DAG, lockfile hygiene.
-   - **Method**: Freeze contracts before downstream edits; reuse locked crates offline (`cargo metadata --locked --offline`) with zero unnecessary downloads; report exact downstream migration `file:line` sites.
-   - **Acceptance**: Minimal `Cargo.lock` diff, `cargo tree` proves zero GPUI in `core`/`export`/`ai`/`theme --no-default-features`, strict Clippy & `fmt` pass.
+1. **契约集成部**
+   - **Principles**: Parnas Information Hiding, minimal algebraic public contracts (illegal states unrepresentable), strict layered DAG, lockfile & multi-worktree merge hygiene.
+   - **Method**: Freeze shared contracts before downstream edits; reuse locked crates offline (`cargo metadata --locked --offline`) with zero unnecessary downloads; execute clean multi-worktree branch merges/cherry-picks (`Cargo.toml`, `Cargo.lock`, contracts, cross-crate integration) and report exact downstream migration `file:line` sites.
+   - **Acceptance**: Conflict-free merge commit, minimal `Cargo.lock` diff, `cargo tree` proves zero GPUI in `core`/`export`/`ai`/`theme --no-default-features`, locked check + strict Clippy & `fmt` pass.
 
-2. **引擎内核部**
+2. **编译内核部**
    - **Principles**: Single-flight monotonic generation fencing, bounded backpressure, incremental `comemo` memoization, off-thread `Drop` reclamation, Amdahl-aware parallelism (`rayon` / `ignore::WalkParallel`).
    - **Method**: Pure Rust (zero GPUI); cancellation-safe cooperative watch loop; calm Tinymist live debounce (`250–450 ms`, `1000 ms` cap; `Initial`/`Manual`/`Refresh` `0 ms`); real multi-core `crates/bench` proofs (3,000p docs, long wrapped CJK lines, ripgrep workspace search).
    - **Acceptance**: Locked tests + Clippy `-D warnings` + `fmt` + zero GPUI + concrete timing/memory evidence.
 
-3. **编辑渲染引擎部**
+3. **编辑预览部**
    - **Principles**: Persistent incremental trees (`Rope` + balanced `RowTree::edit` `O(log N)` splice), **Viewport-Invariant Double-Buffered Rendering** (never bind transient scroll/scrub/build/rev state into paint keys; never clear visual buffers before replacements are ready), 256-level analytic AA + physical-pixel snapping + perceptual stem darkening, space-for-time bounded LRU with explicit `cx.drop_image` GPU retirement.
    - **Method**:
      - **Editor**: Incremental `RowTree::edit` (NEVER `tree.reset()` on typing or digit-boundary gutter reflow); in-place UTF-8 span/fold/hint/atom shifting (NEVER `.clear()`); 3-layer zero-flicker concealment (`typst-render` crisp math + monotonic `SemanticLabelTable` + content-verified `AtomStore`). Always test on realistic multi-paragraph wrapped CJK docs at mid-file scroll positions.
@@ -49,17 +49,17 @@ Every dispatched agent MUST ground decisions in canonical engineering & design t
      - **Minimap & Sync**: `256`-chunk (`16,384`-row) warm cache with `stale` retain-until-replaced; real `typst_ide` bidirectional jump — silent cursor follow while typing, vermilion `SurfaceTokens.jump_beacon` on explicit jumps & accepted reverse clicks.
    - **Acceptance**: `|Δscroll_y| < 0.5 px`, zero blank/black-hole frames, zero GPU image leaks, locked tests + Clippy + `fmt` pass.
 
-4. **工作台体验部**
+4. **工作台界面部**
    - **Principles**: Constraint-based single-source responsive `PaneGrid`, composable DRY primitives (zero hardcoded magic widths/padding), explicit dirty-retrigger async FSMs (zero dropped work on `if busy { return; }`), WCAG 2.1 AA keyboard-first accessibility, Layer-0 i18n (`TextKey`/`I18nBundle`), Swiss restraint.
    - **Method**: Build exclusively from shared primitives — responsive `PaneGrid` across ALL 4 docks (Sidebar / Assistant / Drawer / Split; double-click resets to auto), single `ChannelGrip` centered in `6px` `ISLAND_GAP`, symmetric auto-fit buttons, shared `30px R8` auto-fit floating toolbars (all-or-none labels, zero inline shortcuts), uniform action rows with hover `Tooltip`, `has_icons` dynamic menu gutters, `TextViewStyle::from_theme` + `syntect` syntax highlighting, schema-safe settings migrations.
    - **Acceptance**: Real GPUI layout/overlap/contrast/streaming/DPI/CN+EN regressions + zero unused `TextKey`/`Label` + locked tests + Clippy + `fmt` pass.
 
-5. **智写产品部**
+5. **AI 接入部**
    - **Principles**: Thin persistent bidirectional JSON-RPC passthrough (zero capability/option fabrication), trust-boundary separation (untrusted `prior_context` strictly isolated from active user prompt triggers), boundary credential redaction, OS process-tree ownership (Job Object / process group).
    - **Method**: Standard **ACP** (`agy acp`, `dsh --profile acp`, future ACP agents) and **Codex App-Server** (`codex app-server`); Raw CLI strictly as `Custom` fallback. 100% live passthrough of models, options, triggers (`/` & `$`), approvals, questions, and context usage.
    - **Acceptance**: Isolated local-peer subprocess tests (multi-turn same-PID reuse, cancellation, switch rejection, multi-position triggers, secret redaction) + zero GPUI.
 
-6. **美学规范院**
+6. **视觉设计院**
    - **Objective Beauty Standard (Non-Negotiable)**:
      - **Beautiful** = strictly conforming to **JetBrains New UI (CLion / PyCharm / IntelliJ IDEA)** modern industrial keyboard-and-mouse desktop craft: crisp precision, high signal density, clean modern geometry, restrained desaturated chrome.
      - **Ugly** = ANY deviation — soft iOS/mobile touch UI (pill toggles stranded 600px on the right, sprawling divider-per-row lists, bloated touch row heights), retro heavy-bevel skeumorphism, mixed action bars, clipped text, dead whitespace, or weak contrast.

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::{ops::Range, path::PathBuf};
 
+pub const BUNDLED_TINYMIST_VERSION: &str = "0.15.14";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LspConfig {
@@ -169,6 +171,8 @@ pub struct LspFileTextEdit {
     pub path: PathBuf,
     /// Open document version, if supplied by the server.
     pub version: Option<i64>,
+    /// BLAKE3 of the exact UTF-8 snapshot used to decode the edit ranges.
+    pub base_digest: Option<[u8; 32]>,
     /// Ascending and non-overlapping. Apply in reverse order.
     pub edits: Vec<LspTextEdit>,
 }

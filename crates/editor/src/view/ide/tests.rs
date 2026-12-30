@@ -252,6 +252,7 @@ fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
             changes: vec![LspFileTextEdit {
                 path: "test.typ".into(),
                 version: Some(1),
+                base_digest: None,
                 edits: vec![LspTextEdit {
                     range_utf8: 4..6,
                     new_text: "text".into(),

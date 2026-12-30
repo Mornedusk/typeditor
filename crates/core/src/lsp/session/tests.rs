@@ -10,6 +10,9 @@ struct Peer {
 
 impl Peer {
     fn new() -> Self {
+        Self::with_config(LspConfig::default(), None)
+    }
+    fn with_config(config: LspConfig, replay: Option<PathBuf>) -> Self {
         let (commands, rx) = bounded(8);
         let (stop, shutdown) = bounded(1);
         let (wake, cancel) = bounded(1);
@@ -20,14 +23,12 @@ impl Peer {
             stop,
             wake,
         };
-        let mut session = Session::new(
-            std::env::temp_dir(),
-            LspConfig::default(),
-            state,
-            rx,
-            shutdown,
-            cancel,
-        );
+        let mut session = Session::new(std::env::temp_dir(), config, state, rx, shutdown, cancel);
+        if let Some(path) = replay {
+            session
+                .document(Command::Open(path, Rope::from("unsaved")), None)
+                .unwrap();
+        }
         let (outgoing, from_client) = bounded(64);
         let (to_client, incoming) = bounded(64);
         let join = thread::spawn(move || session.serve(&Transport { outgoing, incoming }));
@@ -170,13 +171,53 @@ fn configuration_supersession_explicit_cancel_and_shutdown() {
 }
 
 #[test]
-fn rejects_incompatible_server_and_detects_crash() {
-    let peer = Peer::new();
-    peer.init("0.14.0");
-    assert!(matches!(
-        peer.join.join().unwrap(),
-        Err(LspStatus::Unavailable { .. })
-    ));
+fn bundled_patch_is_checked_before_initialized_replay_and_ready() {
+    let custom = Some(std::env::current_exe().unwrap());
+    for (override_path, version, accepted) in [
+        (None, "0.15.13", false),
+        (Some(PathBuf::new()), "0.15.13", false),
+        (None, "0.15.14", true),
+        (custom.clone(), "0.15.13", true),
+        (custom, "0.14.0", false),
+    ] {
+        let peer = Peer::with_config(
+            LspConfig {
+                override_path,
+                ..Default::default()
+            },
+            Some(std::env::temp_dir().join("main.typ")),
+        );
+        peer.init(version);
+        if accepted {
+            assert_eq!(peer.next()["method"], "initialized");
+            assert_eq!(peer.next()["method"], "textDocument/didOpen");
+            peer.client.shutdown();
+        }
+        let shutdown = peer.next();
+        assert_eq!(shutdown["method"], "shutdown");
+        peer.send(json!({"id":shutdown["id"],"result":null}));
+        assert_eq!(peer.next()["method"], "exit");
+        drop(peer.to_client);
+        let result = peer.join.join().unwrap();
+        if accepted {
+            assert_eq!(result, Ok(true));
+            assert_eq!(
+                peer.client.status(),
+                LspStatus::Ready {
+                    version: version.into()
+                }
+            );
+        } else {
+            assert!(
+                matches!(result, Err(LspStatus::Unavailable { reason }) if reason.contains(version))
+            );
+            assert!(!matches!(peer.client.status(), LspStatus::Ready { .. }));
+        }
+    }
+}
+
+#[test]
+fn detects_crash() {
     let peer = Peer::new();
     peer.init("0.15.14");
     assert_eq!(peer.next()["method"], "initialized");

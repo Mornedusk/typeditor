@@ -1140,6 +1140,7 @@ mod tests {
         LspFileTextEdit {
             path,
             version: None,
+            base_digest: None,
             edits: vec![LspTextEdit {
                 range_utf8: 0..end,
                 new_text: "New".into(),

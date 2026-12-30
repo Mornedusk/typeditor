@@ -477,8 +477,7 @@ impl Sidebar {
         self.shortcut(command, window, cx);
     }
 
-    fn pill(&self, id: impl Into<ElementId>, label: String, active: bool) -> Stateful<Div> {
-        let ui = self.ui;
+    fn bar_button(id: impl Into<ElementId>, label: String, ui: UiColorTokens) -> Stateful<Div> {
         div()
             .id(id)
             .role(Role::Button)
@@ -495,16 +494,27 @@ impl Sidebar {
             .border_color(transparent_black())
             .whitespace_nowrap()
             .text_color(rgb(ui.text_secondary))
-            .when(active, |d| {
-                d.bg(rgb(ui.bg_elevated))
-                    .border_color(rgb(ui.border_subtle))
-                    .text_color(rgb(ui.text_primary))
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(!active, |d| {
-                d.hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
-            })
             .child(label)
+    }
+
+    fn bar_action(&self, id: impl Into<ElementId>, label: String) -> Stateful<Div> {
+        let ui = self.ui;
+        Self::bar_button(id, label, ui)
+            .hover(move |s| s.bg(rgb(ui.bg_elevated)).text_color(rgb(ui.text_primary)))
+    }
+
+    fn package_toggle(
+        mode: ThemeMode,
+        id: &'static str,
+        label: String,
+        active: bool,
+    ) -> Stateful<Div> {
+        let ui = *typeditor_theme::tokens::Theme::new(mode).ui();
+        let button = Self::bar_button(id, label, ui).when(active, |d| {
+            d.text_color(rgb(ui.text_primary))
+                .font_weight(FontWeight::SEMIBOLD)
+        });
+        typeditor_theme::tokens::toggle_frame(button, mode, ui.bg_sidebar, active)
     }
 
     pub fn show_scope_menu(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -752,7 +762,7 @@ impl Sidebar {
             SidebarTab::Outline => {
                 if !self.model.has_headings() && self.model.mode.is_some() {
                     return bar.child(
-                        self.pill("heading", self.text(Key::InsertHeading), false)
+                        self.bar_action("heading", self.text(Key::InsertHeading))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.perform(None, Command::InsertHeading, w, cx)
                             })),
@@ -768,7 +778,7 @@ impl Sidebar {
                         .text(Key::CollapseToLevel)
                         .replace("{level}", &level.to_string());
                     bar = bar.child(
-                        self.pill(("depth", level as usize), format!("H{level}"), false)
+                        self.bar_action(("depth", level as usize), format!("H{level}"))
                             .px_0()
                             .w(px(level_width))
                             .h(px(24.))
@@ -785,7 +795,7 @@ impl Sidebar {
                 }
                 let hint = self.text(Key::ExpandAll);
                 bar.child(
-                    self.pill("expand", String::new(), false)
+                    self.bar_action("expand", String::new())
                         .px_0()
                         .size(px(26.))
                         .absolute()
@@ -804,7 +814,8 @@ impl Sidebar {
                 let hint = self.text(Key::PackageRegistry);
                 let refresh = self.text(Key::Refresh);
                 bar.child(
-                    self.pill(
+                    Self::package_toggle(
+                        self.mode,
                         "cache",
                         self.text(Key::CachedPackages),
                         !self.model.registry,
@@ -814,15 +825,20 @@ impl Sidebar {
                     ),
                 )
                 .child(
-                    self.pill("registry", "@preview".into(), self.model.registry)
-                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.update_model(cx, |m| m.show_registry(true));
-                            s.reload_packages(s.paths.clone(), true, cx);
-                        })),
+                    Self::package_toggle(
+                        self.mode,
+                        "registry",
+                        "@preview".into(),
+                        self.model.registry,
+                    )
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.update_model(cx, |m| m.show_registry(true));
+                        s.reload_packages(s.paths.clone(), true, cx);
+                    })),
                 )
                 .child(
-                    self.pill("refresh", String::new(), false)
+                    self.bar_action("refresh", String::new())
                         .aria_label(refresh.clone())
                         .child(rows::icon("retry"))
                         .tooltip(move |w, cx| Tooltip::new(refresh.clone()).build(w, cx))
@@ -1081,6 +1097,53 @@ impl Render for Sidebar {
 mod tests {
     use super::{ISLAND_RADIUS, ROW_RADIUS, Sidebar, SidebarModel, SidebarTab, inset_padding};
     use typeditor_theme::contracts::{ISLAND_GAP, ROW_INSET};
+
+    #[test]
+    fn package_controls_have_contrasting_edges_inside_and_out() {
+        use gpui::{Styled, rgb};
+        use typeditor_theme::{
+            contracts::{ThemeMode, ThemeProvider},
+            tokens::Theme,
+        };
+
+        fn luminance(color: u32) -> f64 {
+            let linear = |channel| {
+                let c = f64::from(channel) / 255.;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let [_, r, g, b] = color.to_be_bytes();
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::new(mode);
+            let ui = theme.ui();
+            let active = theme.active_surface(ui.bg_sidebar);
+            let edge = theme.control_border();
+            for id in ["cache", "registry"] {
+                let mut toggle = Sidebar::package_toggle(mode, id, id.into(), true);
+                assert_eq!(toggle.style().background, Some(rgb(active).into()));
+                assert_eq!(toggle.style().border_color, Some(rgb(edge).into()));
+            }
+            let mut version = super::rows::package_version(mode);
+            assert_eq!(version.style().border_color, Some(rgb(edge).into()));
+            assert_eq!(version.style().background, Some(rgb(ui.bg_window).into()));
+            for bg in [
+                ui.bg_sidebar,
+                active,
+                ui.bg_window,
+                theme.hover_surface(ui.bg_sidebar),
+            ] {
+                let (a, b) = (luminance(edge), luminance(bg));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 3.11, "#{edge:06x} on #{bg:06x}: {ratio}");
+            }
+        }
+    }
 
     #[test]
     fn outline_filters_share_neutral_ink_and_an_outlined_sidebar_selection() {

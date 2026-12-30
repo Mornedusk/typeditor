@@ -55,6 +55,12 @@ impl Element for EditorElement {
     ) {
         self.view.update(cx, |view, cx| {
             view.ide.bounds = Some(bounds);
+            if std::mem::take(&mut view.pending_input) {
+                window.notify_text_input_changed(&view.focus);
+            }
+            if std::mem::take(&mut view.pending_selection) {
+                window.notify_text_selection_changed(&view.focus);
+            }
             view.scale = window.scale_factor();
             if bounds.size.height <= px(0.) || bounds.size.width <= px(0.) {
                 return;
@@ -457,6 +463,47 @@ impl EditorView {
                             rect(row.width, f32::from(font_size) * 0.5),
                             rgb(ui.accent_selected),
                         ));
+                    }
+                }
+                if row.kind == RowKind::Source {
+                    let visible = self.preedit.as_ref().map_or_else(
+                        || row.source.clone(),
+                        |p| p.source_window(self.committed.len(), row.source.clone()),
+                    );
+                    let beacon = Hsla::from(rgb(surfaces.jump_beacon));
+                    for (r, active) in self.find.result.touching(visible) {
+                        let projected;
+                        let r = if let Some(pre) = &self.preedit {
+                            let Some(range) = pre.projected_range(self.committed.len(), r) else {
+                                continue;
+                            };
+                            projected = range;
+                            &projected
+                        } else {
+                            r
+                        };
+                        let mut paint = |left, width| {
+                            let bounds = rect(left, width);
+                            window.paint_quad(fill(
+                                bounds,
+                                beacon.opacity(if active { 0.27 } else { 0.15 }),
+                            ));
+                            if active {
+                                window.paint_quad(
+                                    outline(bounds, beacon, Default::default())
+                                        .corner_radii(px(2.)),
+                                );
+                            }
+                        };
+                        fragments(row, r, &mut paint);
+                        if row.end_of_line && r.start <= row.source.end && r.end > row.source.end {
+                            paint(row.width, f32::from(font_size) * 0.5);
+                        } else if r.is_empty()
+                            && (row.source.contains(&r.start)
+                                || row.end_of_line && r.start == row.source.end)
+                        {
+                            paint(row.caret(r.start), 2.);
+                        }
                     }
                 }
                 for piece in &row.pieces {

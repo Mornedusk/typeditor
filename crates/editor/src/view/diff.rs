@@ -22,21 +22,13 @@ impl Review {
     }
 
     // Drop proposals that conflict with edits and translate unaffected suffixes.
-    pub fn edit(&mut self, old: Range<usize>, len: usize) {
+    pub fn edit(&mut self, edit: &buffer::EditShift) {
         self.0.retain_mut(|h| {
             let r = &mut h.replace_utf8;
-            if r.start == r.end && r.start == old.start {
+            if r.start == r.end && r.start == edit.removed.start {
                 return false;
             }
-            if r.end <= old.start {
-                return true;
-            }
-            if r.start < old.end {
-                return false;
-            }
-            r.start = r.start - old.len() + len;
-            r.end = r.end - old.len() + len;
-            true
+            edit.range(r)
         });
     }
 }

@@ -100,7 +100,8 @@ impl Index {
 
     /// Translate the already disjoint summaries. A replacement invalidates
     /// only the corresponding source locations, never the entire index.
-    pub fn edit(&mut self, edit: &buffer::EditShift, row_delta: isize, lines: usize) {
+    pub fn edit(&mut self, edit: &buffer::EditShift, row_delta: isize, text: &Rope) {
+        let lines = text.lines_len();
         self.runs.retain_mut(|(range, _)| edit.range(range));
         if self.rows.iter().all(Vec::is_empty) {
             return;
@@ -115,9 +116,14 @@ impl Index {
                 if !edit.range(&mut source) {
                     return false;
                 }
-                if after {
-                    interval.start = interval.start.saturating_add_signed(row_delta);
-                    interval.end = interval.end.saturating_add_signed(row_delta);
+                if after || !edit.gaps.is_empty() {
+                    let shift = if after {
+                        row_delta
+                    } else {
+                        text.offset_to_point(source.start).row as isize - interval.start as isize
+                    };
+                    interval.start = interval.start.saturating_add_signed(shift);
+                    interval.end = interval.end.saturating_add_signed(shift);
                     let item = Arc::make_mut(item);
                     // The tooltip derives the exact updated line and column
                     // from the translated byte offset only when hovered.

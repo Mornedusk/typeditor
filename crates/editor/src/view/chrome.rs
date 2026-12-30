@@ -1,7 +1,7 @@
 //! The overview shares the projection's measured scroll extent. The parser
 //! builds a bounded set of projected textures off-thread.
 use super::*;
-use gpui::{Bounds, Hsla, MouseDownEvent, Pixels, Point, black, fill, point, px, size, white};
+use gpui::{Bounds, Hsla, MouseDownEvent, Pixels, Point, black, fill, point, px, rgb, size, white};
 
 use typeditor_theme::{
     contracts::{SCROLLBAR_TRACK_WIDTH as TRACK, ThemeMode},
@@ -82,6 +82,59 @@ impl Chrome {
 }
 
 impl EditorView {
+    /// Overlay the full-document track independently of the sliding glyph
+    /// tiles. Skip a whole device pixel's worth of hits with a binary seek.
+    fn find_ticks(&self, travel: usize, mut emit: impl FnMut(usize, bool)) {
+        let hits = &self.find.result;
+        let rows = self.projection.minimap_rows();
+        if rows == 0 || hits.matches.is_empty() {
+            return;
+        }
+        let last = rows.saturating_sub(1).max(1);
+        let text = self.text();
+        let source = |row| {
+            let byte = self.projection.minimap_row_start(text, row);
+            self.preedit.as_ref().map_or(byte, |p| {
+                p.source_window(self.committed.len(), byte..byte).start
+            })
+        };
+        let mut i = 0;
+        let mut active = None;
+        let mut low = 0;
+        while let Some(hit) = hits.matches.get(i) {
+            let mut high = rows;
+            while low + 1 < high {
+                let mid = (low + high) / 2;
+                if source(mid) <= hit.start {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            let y = (low * travel + last / 2) / last;
+            if y == travel {
+                high = rows;
+            } else {
+                high = ((y + 1) * last - last / 2).div_ceil(travel);
+            }
+            let next = if high >= rows {
+                hits.matches.len()
+            } else {
+                let limit = source(high);
+                i + 1 + hits.matches[i + 1..].partition_point(|r| r.start < limit)
+            };
+            if hits.active.is_some_and(|index| (i..next).contains(&index)) {
+                active = Some(y);
+            } else {
+                emit(y, false);
+            }
+            low = high;
+            i = next;
+        }
+        if let Some(y) = active {
+            emit(y, true);
+        }
+    }
     /// Limit the overview in logical pixels. Narrow panes still use the
     /// proportional cap and only whole character cells are reserved.
     pub fn set_minimap_max_width(&mut self, max_width_px: f32, cx: &mut Context<Self>) {
@@ -160,6 +213,20 @@ impl EditorView {
                     .corner_radii(px(2.)),
                 );
             }
+            let scale = window.scale_factor();
+            let travel = (f32::from(b.size.height) * scale - 2.).max(0.) as usize;
+            self.find_ticks(travel, |y, active| {
+                let w = if active { 10. } else { 5. };
+                let color = if active {
+                    self.palette.surfaces.jump_beacon
+                } else {
+                    self.palette.surfaces.inlay_fg
+                };
+                window.paint_quad(fill(
+                    rect(x - px(w), y as f32 / scale, w, 2. / scale),
+                    rgb(color),
+                ));
+            });
         }
         paint_vertical_scrollbar(
             window,
@@ -302,6 +369,33 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimap_ticks_cover_document_and_active_wins_collisions() {
+        let (_, mut visual, editor) = crate::view::tests::mounted("a a\nx\na\nx\na");
+        visual.update(|_, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_find_query(
+                    Some(FindQuery {
+                        pattern: "a".into(),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                let ticks = |view: &EditorView, height| {
+                    let mut result = vec![];
+                    view.find_ticks(height, |y, active| result.push((y, active)));
+                    result
+                };
+                assert_eq!(ticks(v, 100), [(50, false), (100, false), (0, true)]);
+                v.find_prev(cx);
+                assert_eq!(ticks(v, 100), [(0, false), (50, false), (100, true)]);
+                assert_eq!(ticks(v, 0), [(0, true)]);
+                v.set_find_query(None, cx);
+                assert!(ticks(v, 100).is_empty());
+            })
+        });
+    }
 
     #[test]
     fn resizing_keeps_text_minimap_and_scrollbar_hit_regions_adjacent() {

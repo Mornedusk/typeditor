@@ -435,7 +435,7 @@ fn inlays_occupy_pixels_only_and_toggle_without_editing() {
     app.read(|cx| assert!(editor.read(cx).analysis.hints.is_empty()));
 }
 #[test]
-fn ime_hides_projected_hints_and_diffs_until_unmarked() {
+fn ime_projects_hints_but_suspends_review_until_unmarked() {
     let text = "#rgb(1,2,3)\nbody";
     let (mut app, mut visual, editor) = mounted(text);
     editor.update(&mut app, |v, cx| {
@@ -451,13 +451,14 @@ fn ime_hides_projected_hints_and_diffs_until_unmarked() {
                     .any(|(r, _)| r.kind == projection::RowKind::Inserted),
                 expected
             );
-            assert_eq!(
-                v.projection.rows().any(|(r, _)| r
-                    .pieces
-                    .iter()
-                    .any(|p| matches!(p.ink, projection::Ink::Hint(_)))),
-                expected
-            );
+            let hints = v
+                .projection
+                .rows()
+                .flat_map(|(r, _)| &r.pieces)
+                .filter(|p| matches!(p.ink, projection::Ink::Hint(_)))
+                .map(|p| p.source.start)
+                .collect::<Vec<_>>();
+            assert_eq!(hints, if expected { [5, 7, 9] } else { [8, 10, 12] });
             assert_eq!(v.snapshot(), text);
         })
     };
@@ -465,10 +466,75 @@ fn ime_hides_projected_hints_and_diffs_until_unmarked() {
     visual.update(|w, cx| editor.update(cx, |v, cx| v.ime_update(5..5, "文", None, w, cx)));
     visual.run_until_parked();
     check(false);
-    visual.update(|w, cx| editor.update(cx, |v, cx| v.cancel_preedit(w, cx)));
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            assert!(!v.accept_diff_hunk(1, w, cx));
+            assert!(!v.reject_diff_hunk(1, cx));
+            v.reject_all_diff_hunks(cx);
+            v.cancel_preedit(w, cx)
+        })
+    });
     visual.run_until_parked();
     check(true);
 }
+#[test]
+fn multiline_preedit_projects_gutter_diagnostics_and_bracket_anchors() {
+    let src = "abc\n#rgb(1,2,3)\n= Section\nbody\n";
+    let (app, mut visual, editor) = mounted(src);
+    let open = src.find('(').unwrap();
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.select(open, open, false, w, cx);
+            let item = |range, message: &str| DiagnosticItem {
+                file_path: Some(v.path.clone()),
+                severity: Severity::Warning,
+                line: None,
+                col: None,
+                byte_range: Some(range),
+                message: message.into(),
+                hints: vec![],
+            };
+            v.diagnostics = Arc::new(diagnostics::Index::build(
+                &v.path,
+                &v.committed,
+                &[item(0..3, "touched"), item(5..8, "after")],
+            ));
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            assert!(v.pair.is_some());
+            v.ime_update(1..2, "拼\n音", None, w, cx);
+        })
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        let v = editor.read(cx);
+        let diagnostic = |row| {
+            v.diagnostics
+                .visible(row..row + 1, &v.committed, v.preedit.as_ref())
+        };
+        assert!(diagnostic(0).is_none() && diagnostic(1).is_none());
+        assert_eq!(diagnostic(2).unwrap().message.as_str(), "after");
+        assert_eq!(v.fold_state(3), Some(false));
+        let shift = v.display_shift();
+        for r in v.pair.as_ref().unwrap() {
+            assert_eq!(shift.projected_range(r), Some(r.start + 6..r.end + 6));
+        }
+    });
+    visual.update(|w, cx| editor.update(cx, |v, cx| v.cancel_preedit(w, cx)));
+    visual.run_until_parked();
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert_eq!(
+            v.diagnostics.first(0..1).unwrap().message.as_str(),
+            "touched"
+        );
+        assert_eq!(v.fold_state(2), Some(false));
+    });
+}
+
 fn proposal(id: u64, replace_utf8: Range<usize>, inserted: &str) -> InlineDiffHunk {
     InlineDiffHunk {
         id,

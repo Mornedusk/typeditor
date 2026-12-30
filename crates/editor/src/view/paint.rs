@@ -250,6 +250,11 @@ impl EditorView {
         let projection = &self.projection;
         let viewport = projection.viewport;
         let (a, h) = (self.selection.anchor_utf8, self.selection.head_utf8);
+        let shift = self.display_shift();
+        let diagnostic = |row: &Row| {
+            self.diagnostics
+                .visible(row.lines.clone(), &self.committed, self.preedit.as_ref())
+        };
         let selected = a.min(h)..a.max(h);
         let caret = projection.bounds(h);
         let pulse_row =
@@ -371,10 +376,7 @@ impl EditorView {
                 continue;
             }
             last = Some(row.lines.start);
-            if !self.composing
-                && !reviewing
-                && let Some(closed) = self.fold_state(row.lines.start)
-            {
+            if !reviewing && let Some(closed) = self.fold_state(row.lines.start) {
                 let center = point(viewport.left() - px(6.), top + px(row.height * 0.5));
                 let mut path = gpui::PathBuilder::stroke(px(1.5));
                 let corners = if closed {
@@ -427,9 +429,7 @@ impl EditorView {
                 window,
                 cx,
             );
-            if !self.composing
-                && let Some(item) = self.diagnostics.first(row.lines.clone())
-            {
+            if let Some(item) = diagnostic(row) {
                 let dot = Bounds::new(
                     point(bounds.left() + px(4.), top + px(row.height * 0.5 - 3.5)),
                     size(px(7.), px(7.)),
@@ -477,22 +477,14 @@ impl EditorView {
                         ));
                     }
                 }
+                let visible = self.preedit.as_ref().map_or_else(
+                    || row.source.clone(),
+                    |p| p.source_window(self.committed.len(), row.source.clone()),
+                );
                 if row.kind == RowKind::Source {
-                    let visible = self.preedit.as_ref().map_or_else(
-                        || row.source.clone(),
-                        |p| p.source_window(self.committed.len(), row.source.clone()),
-                    );
-                    for (r, active) in self.find.result.touching(visible) {
-                        let r = &r;
-                        let projected;
-                        let r = if let Some(pre) = &self.preedit {
-                            let Some(range) = pre.projected_range(self.committed.len(), r) else {
-                                continue;
-                            };
-                            projected = range;
-                            &projected
-                        } else {
-                            r
+                    for (r, active) in self.find.result.touching(visible.clone()) {
+                        let Some(r) = shift.projected_range(&r) else {
+                            continue;
                         };
                         let mut paint = |left, width| {
                             let bounds = rect(left, width);
@@ -507,7 +499,7 @@ impl EditorView {
                                 );
                             }
                         };
-                        fragments(row, r, &mut paint);
+                        fragments(row, &r, &mut paint);
                         if row.end_of_line && r.start <= row.source.end && r.end > row.source.end {
                             paint(row.width, f32::from(font_size) * 0.5);
                         } else if r.is_empty()
@@ -572,12 +564,9 @@ impl EditorView {
                         )
                     });
                 }
-                if self.composing {
-                    continue;
-                }
                 if row.end_of_line
                     && x + px(row.width + 52.) < viewport.right()
-                    && let Some(item) = self.diagnostics.first(row.lines.clone())
+                    && let Some(item) = diagnostic(row)
                 {
                     let mut cached = row.diagnostic.borrow_mut();
                     if cached
@@ -608,7 +597,10 @@ impl EditorView {
                 }
                 if let Some(pair) = &self.pair {
                     for range in pair {
-                        fragments(row, range, |l, w| {
+                        let Some(range) = shift.projected_range(range) else {
+                            continue;
+                        };
+                        fragments(row, &range, |l, w| {
                             window.paint_quad(
                                 outline(rect(l, w), accent, Default::default())
                                     .corner_radii(px(2.)),
@@ -618,18 +610,20 @@ impl EditorView {
                 }
                 let runs = &self.diagnostics.runs;
                 let spans = &self.spans;
-                let start = spans.partition_point(|s| s.range_utf8.end <= row.source.start);
+                let start = spans.partition_point(|s| s.range_utf8.end <= visible.start);
                 for s in spans[start..]
                     .iter()
-                    .take_while(|s| s.range_utf8.start < row.source.end)
+                    .take_while(|s| s.range_utf8.start < visible.end)
                 {
-                    if s.role == super::SyntaxRole::Error {
+                    if s.role == super::SyntaxRole::Error
+                        && let Some(range) = shift.projected_range(&s.range_utf8)
+                    {
                         let style = UnderlineStyle {
                             thickness: px(1.),
                             wavy: true,
                             color: Some(rgb(ui.diagnostic_error).into()),
                         };
-                        fragments(row, &s.range_utf8, |l, w| {
+                        fragments(row, &range, |l, w| {
                             window.paint_underline(
                                 point(x + px(l), baseline + px(2.)),
                                 px(w),
@@ -638,17 +632,20 @@ impl EditorView {
                         });
                     }
                 }
-                let i = runs.partition_point(|(r, _)| r.end <= row.source.start);
+                let i = runs.partition_point(|(r, _)| r.end <= visible.start);
                 for (range, severity) in &runs[i..] {
-                    if range.start >= row.source.end {
+                    if range.start >= visible.end {
                         break;
                     }
+                    let Some(range) = shift.projected_range(range) else {
+                        continue;
+                    };
                     let style = UnderlineStyle {
                         thickness: px(1.),
                         wavy: true,
                         color: Some(diagnostics::color(ui, *severity)),
                     };
-                    fragments(row, range, |l, w| {
+                    fragments(row, &range, |l, w| {
                         window.paint_underline(point(x + px(l), baseline + px(2.)), px(w), &style)
                     });
                 }

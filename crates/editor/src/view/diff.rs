@@ -80,6 +80,9 @@ impl EditorView {
         self.replace(h.replace_utf8, &h.inserted, None, window, cx)
     }
     pub fn reject_diff_hunk(&mut self, hunk_id: u64, cx: &mut Context<Self>) -> bool {
+        if self.composing {
+            return false;
+        }
         let Some(i) = self.review.0.iter().position(|h| h.id == hunk_id) else {
             return false;
         };
@@ -109,7 +112,7 @@ impl EditorView {
         count
     }
     pub fn reject_all_diff_hunks(&mut self, cx: &mut Context<Self>) {
-        if !self.review.0.is_empty() {
+        if !self.composing && !self.review.0.is_empty() {
             self.review.0.clear();
             self.chrome.action_hover = None;
             self.projection.invalidate();

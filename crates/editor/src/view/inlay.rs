@@ -7,6 +7,8 @@ use typst_syntax::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(super) const MAX_HINTS: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlayHintsConfig {
     pub enabled: bool,
@@ -214,7 +216,7 @@ impl Walk<'_> {
         })
     }
     fn emit(&mut self, at: usize, label: String) {
-        if self.range.contains(&at) && self.out.len() < 1024 {
+        if self.range.contains(&at) && self.out.len() < MAX_HINTS {
             let mut count = 0;
             let label: String = label
                 .graphemes(true)
@@ -232,7 +234,7 @@ impl Walk<'_> {
     fn visit(&mut self, node: &LinkedNode<'_>) {
         let start = self.base + node.offset();
         if start >= self.range.end
-            || self.out.len() >= 1024
+            || self.out.len() >= MAX_HINTS
             || matches!(node.kind(), K::Equation | K::Math | K::Error)
         {
             return;

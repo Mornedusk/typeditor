@@ -179,6 +179,39 @@ pub(super) fn color(ui: UiColorTokens, severity: Severity) -> gpui::Hsla {
     .into()
 }
 
+impl Index {
+    pub fn visible(
+        &self,
+        lines: Range<usize>,
+        committed: &Rope,
+        pre: Option<&buffer::Preedit>,
+    ) -> Option<&DiagnosticItem> {
+        if self.rows.iter().all(Vec::is_empty) {
+            return None;
+        }
+        let Some(pre) = pre else {
+            return self.first(lines);
+        };
+        let bytes =
+            pre.text.line_start_offset(lines.start)..text::line_end(&pre.text, lines.end - 1);
+        let source = pre.source_window(committed.len(), bytes.clone());
+        let first = committed.offset_to_point(source.start).row;
+        let last = committed.offset_to_point(source.end).row;
+        let shift = pre.shift(committed.len());
+        self.rows.iter().find_map(|set| {
+            let i = set.partition_point(|(r, _)| r.end <= first);
+            set[i..]
+                .iter()
+                .take_while(|(r, _)| r.start <= last)
+                .find_map(|(_, item)| {
+                    let r = shift.projected_range(item.byte_range.as_ref()?)?;
+                    (r.start <= bytes.end && (r.end > bytes.start || r.start == bytes.start))
+                        .then_some(item.as_ref())
+                })
+        })
+    }
+}
+
 impl EditorView {
     pub(super) fn clear_diagnostics(&mut self) {
         self.diagnostics_serial += 1;

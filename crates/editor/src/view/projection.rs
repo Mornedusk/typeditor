@@ -2,6 +2,8 @@
 //! measurements. Only the viewport retains shaped text and vector resources.
 pub(super) mod shape;
 mod tree;
+#[cfg(test)]
+mod typing;
 
 // Keep GPUI and access to the private row index out of the headless binary.
 #[cfg(test)]
@@ -91,12 +93,10 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
     if !view.composing {
         result.retain(|r| view.review.touching(r.source.clone()).is_empty());
     }
+    let shift = view.display_shift();
     if !view.clusters.ranges.is_empty() {
         result.extend(view.clusters.ranges.iter().filter_map(|range| {
-            let source = match &view.preedit {
-                Some(p) => p.projected_range(view.committed.len(), range)?,
-                None => range.clone(),
-            };
+            let source = shift.projected_range(range)?;
             Some(Replacement {
                 source,
                 visual: ReplacementKind::Cluster,
@@ -104,24 +104,25 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
         }));
         outermost(result);
     }
-    if !view.composing {
-        let count = result.len();
-        for hint in &view.analysis.hints {
-            let at = hint.at;
-            let i = result[..count].partition_point(|r| r.source.end <= at);
-            if (i < count && result[i].source.start <= at)
-                || !view.review.touching(at..at).is_empty()
-            {
-                continue;
-            }
-            result.push(Replacement {
-                source: at..at,
-                visual: ReplacementKind::Atom(AtomVisual::Hint(hint.label.clone())),
-            });
+    let count = result.len();
+    for hint in &view.analysis.hints {
+        let mut at = hint.at;
+        if !shift.hint(&mut at) {
+            continue;
         }
-        if result.len() > count {
-            result.sort_unstable_by_key(|r| r.source.start);
+        let i = result[..count].partition_point(|r| r.source.end <= at);
+        if (i < count && result[i].source.start <= at)
+            || (!view.composing && !view.review.touching(at..at).is_empty())
+        {
+            continue;
         }
+        result.push(Replacement {
+            source: at..at,
+            visual: ReplacementKind::Atom(AtomVisual::Hint(hint.label.clone())),
+        });
+    }
+    if result.len() > count {
+        result.sort_unstable_by_key(|r| r.source.start);
     }
 }
 

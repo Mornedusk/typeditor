@@ -35,11 +35,11 @@ impl EditShift<'_> {
         (span.end <= base + gap.len && span.start < base + gap.len)
             .then_some(target + (span.start - base))
     }
-    pub fn anchor(&self, at: &mut usize) -> bool {
+    pub fn hint(&self, at: &mut usize) -> bool {
         if *at >= self.removed.end {
             *at = *at - self.removed.len() + self.inserted;
             true
-        } else if *at < self.removed.start {
+        } else if *at <= self.removed.start {
             true
         } else if let Some(mapped) = self.gap(*at..*at) {
             *at = mapped;
@@ -62,6 +62,43 @@ impl EditShift<'_> {
         } else {
             false
         }
+    }
+
+    /// Syntax is provisional ink, unlike a source-verified atom. Keep the
+    /// surviving sides of a token and let an enclosing token own new bytes.
+    /// At a shared edge only the token on the left can grow.
+    fn syntax(&self, span: &mut SyntaxSpan) -> bool {
+        let r = &mut span.range_utf8;
+        let old = &self.removed;
+        if old.is_empty()
+            && r.end == old.start
+            && !matches!(
+                span.role,
+                SyntaxRole::Text
+                    | SyntaxRole::Punctuation
+                    | SyntaxRole::MathDelimiter
+                    | SyntaxRole::MathOperator
+                    | SyntaxRole::Error
+            )
+        {
+            r.end += self.inserted;
+        } else if self.range(r) {
+            return true;
+        } else if r.start <= old.start && old.end <= r.end {
+            r.end = r.end - old.len() + self.inserted;
+        } else if r.start < old.start {
+            r.end = old.start;
+        } else if r.end > old.end {
+            r.start = old.start + self.inserted;
+            r.end = r.end - old.len() + self.inserted;
+        } else {
+            return false;
+        }
+        r.start < r.end
+    }
+    pub fn projected_range(&self, source: &Range<usize>) -> Option<Range<usize>> {
+        let mut range = source.clone();
+        self.range(&mut range).then_some(range)
     }
     /// A fold spans half-open rows. Its body may change without touching
     /// the heading. Translate start and end boundaries independently.
@@ -160,6 +197,7 @@ impl History {
 pub(super) struct Preedit {
     pub text: Rope,
     pub original: Ends,
+    pub spans: Vec<SyntaxSpan>,
     unchanged: text::Unchanged,
 }
 impl Preedit {
@@ -182,22 +220,24 @@ impl Preedit {
         Self {
             text: source.clone(),
             original,
+            spans: Vec::new(),
             unchanged: Default::default(),
         }
     }
-    pub fn projected_range(
-        &self,
-        committed_len: usize,
-        range: &Range<usize>,
-    ) -> Option<Range<usize>> {
+    pub fn shift(&self, committed_len: usize) -> EditShift<'static> {
         let (old, new) = self.unchanged.ranges(committed_len, self.text.len());
-        if range.end <= old.start {
-            return Some(range.clone());
+        EditShift {
+            removed: old,
+            inserted: new.len(),
+            ..Default::default()
         }
-        if range.start < old.end {
-            return None;
-        }
-        Some(range.start - old.len() + new.len()..range.end - old.len() + new.len())
+    }
+    pub fn project_spans(&mut self, committed_len: usize, spans: &[SyntaxSpan]) {
+        // Always project from source, even when the marked range moves or
+        // analysis of the last committed revision finishes during preedit.
+        let shift = self.shift(committed_len);
+        spans.clone_into(&mut self.spans);
+        self.spans.retain_mut(|s| shift.syntax(s));
     }
     fn update(&mut self, range: Range<usize>, value: &str) -> Option<Range<usize>> {
         let suffix = self.text.len().checked_sub(range.end)?;
@@ -213,6 +253,12 @@ impl Preedit {
 }
 
 impl EditorView {
+    pub(super) fn display_shift(&self) -> EditShift<'static> {
+        self.preedit
+            .as_ref()
+            .map(|p| p.shift(self.committed.len()))
+            .unwrap_or_default()
+    }
     pub(super) fn selected_range(&self) -> Range<usize> {
         let (a, b) = self.ends();
         a.min(b)..a.max(b)
@@ -343,7 +389,7 @@ impl EditorView {
         self.clusters.edit(range.clone(), inserted.len(), &next);
         self.projection.edit(&self.committed, range, &next);
         self.folded.retain_mut(|r| edit.range(r));
-        self.spans.retain_mut(|s| edit.range(&mut s.range_utf8));
+        self.spans.retain_mut(|s| edit.syntax(s));
         self.pair = self
             .pair
             .take()
@@ -466,6 +512,7 @@ impl EditorView {
         let Some(mark) = p.update(range.clone(), s) else {
             return;
         };
+        p.project_spans(self.committed.len(), &self.spans);
         let base = p.text.offset_to_offset_utf16(mark.start);
         let offset = |n: usize| {
             base.checked_add(n)
@@ -508,6 +555,38 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ink_survives_utf8_splices_without_overlapping_its_neighbours() {
+        let ink = |removed, inserted, range_utf8| {
+            let shift = EditShift {
+                removed,
+                inserted,
+                ..Default::default()
+            };
+            let mut s = SyntaxSpan {
+                range_utf8,
+                role: SyntaxRole::Comment,
+            };
+            shift.syntax(&mut s).then_some(s.range_utf8)
+        };
+        assert_eq!(ink(4..4, 3, 1..7), Some(1..10));
+        assert_eq!(ink(7..7, 3, 1..7), Some(1..10));
+        assert_eq!(ink(7..7, 3, 7..11), Some(10..14));
+        assert_eq!(ink(4..7, 0, 1..10), Some(1..7));
+        assert_eq!(ink(4..7, 4, 1..10), Some(1..11));
+        assert_eq!(ink(4..10, 3, 1..7), Some(1..4));
+        assert_eq!(ink(4..10, 3, 7..13), Some(7..10));
+        assert_eq!(ink(4..10, 0, 4..10), None);
+        let edit = EditShift {
+            removed: 4..10,
+            inserted: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            [1, 4, 7, 10, 13].map(|mut at| edit.hint(&mut at).then_some(at)),
+            [Some(1), Some(4), None, Some(7), Some(10)]
+        );
+    }
     #[test]
     fn ime_replacements_are_one_undoable_commit() {
         let initial = Rope::from("甲🙂乙");

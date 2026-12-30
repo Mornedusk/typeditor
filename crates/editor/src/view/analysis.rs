@@ -79,7 +79,8 @@ pub(super) struct State {
     provider: Option<Arc<dyn WorldProvider>>,
     snapshot: Option<Arc<PreviewSnapshot>>,
     config: ConcealmentConfig,
-    parsed: Option<(FileRev, Range<usize>, usize)>,
+    // A decoration-only request during IME leaves cursor metadata pending.
+    parsed: Option<(FileRev, Range<usize>, Option<usize>)>,
     desired: Option<Range<usize>>,
     viewport: Range<usize>,
     ready: Option<(Range<usize>, u32)>,
@@ -111,7 +112,7 @@ impl State {
     }
     pub fn edit(&mut self, edit: &buffer::EditShift, cx: &mut App) {
         self.refresh();
-        self.hints.retain_mut(|hint| edit.anchor(&mut hint.at));
+        self.hints.retain_mut(|hint| edit.hint(&mut hint.at));
         self.images.retain_mut(|(source, _)| edit.range(source));
         if edit.gaps.is_empty() {
             self.atoms.edit(edit.removed.clone(), edit.inserted, cx);
@@ -184,6 +185,75 @@ fn exposed(range: Range<usize>, folds: &[Range<usize>]) -> Vec<Range<usize>> {
         visible.push(at..range.end);
     }
     visible
+}
+
+/// Typst may absorb otherwise intact siblings into an unclosed call,
+/// string or block. Use shifted ink only inside those damaged expressions.
+/// Fresh siblings, newly exposed bytes and new error markers still publish.
+fn preserve_incomplete(
+    result: &mut syntax::Analysis,
+    previous: &[SyntaxSpan],
+    hints: &mut Vec<inlay::Hint>,
+    old_hints: &[inlay::Hint],
+) {
+    if result.incomplete.is_empty() {
+        return;
+    }
+    let mut retained = Vec::new();
+    for part in &result.incomplete {
+        let i = old_hints.partition_point(|h| h.at < part.start);
+        for hint in old_hints[i..].iter().take_while(|h| h.at < part.end) {
+            let j = hints.partition_point(|h| h.at < hint.at);
+            if hints.get(j).is_none_or(|h| h.at != hint.at) {
+                retained.push(hint.clone());
+            }
+        }
+    }
+    hints.extend(retained);
+    hints.sort_by_key(|h| h.at);
+    hints.truncate(inlay::MAX_HINTS);
+
+    let mut ink = Vec::with_capacity(result.spans.len());
+    let mut old = previous;
+    let mut parts = result.incomplete.as_slice();
+    for mut span in result.spans.drain(..) {
+        let r = &mut span.range_utf8;
+        while let (Some(prior), Some(part)) = (old.first(), parts.first()) {
+            let p = &prior.range_utf8;
+            if p.end <= r.start || matches!(prior.role, SyntaxRole::Text | SyntaxRole::Error) {
+                old = &old[1..];
+            } else if part.end <= r.start {
+                parts = &parts[1..];
+            } else if p.start >= r.end || part.start >= r.end {
+                break;
+            } else if p.end <= part.start {
+                old = &old[1..];
+            } else if part.end <= p.start {
+                parts = &parts[1..];
+            } else {
+                let start = r.start.max(p.start).max(part.start);
+                let end = r.end.min(p.end).min(part.end);
+                if r.start < start {
+                    ink.push(SyntaxSpan {
+                        range_utf8: r.start..start,
+                        role: span.role,
+                    });
+                }
+                ink.push(SyntaxSpan {
+                    range_utf8: start..end,
+                    role: prior.role,
+                });
+                r.start = end;
+                if end == r.end {
+                    break;
+                }
+            }
+        }
+        if r.start < r.end {
+            ink.push(span);
+        }
+    }
+    result.spans = ink;
 }
 
 #[derive(Default)]
@@ -428,31 +498,44 @@ impl EditorView {
         Some((path.clone(), self.analysis.provider.clone()?))
     }
     pub(super) fn analyze(&mut self, visible: Range<usize>, cx: &mut Context<Self>) {
-        if self.composing {
-            return;
-        }
         let src = &self.committed;
+        // An edit immediately followed by preedit may still need its first
+        // parse. Never send temporary bytes or projected offsets to Typst.
+        let visible = match &self.preedit {
+            Some(p) => p.source_window(src.len(), visible),
+            None => visible,
+        };
         let first = src.offset_to_point(visible.start.min(src.len())).row;
         let last = src.offset_to_point(visible.end.min(src.len())).row;
         let range = analysis_range(src, &visible, first..last + 1);
-        let request = (self.rev, range.clone(), self.selection.head_utf8);
-        self.chrome.set_projection(&self.projection, src);
-        let mini = self.chrome.request(
-            first..last + 1,
-            src.lines_len(),
-            self.scale,
-            self.palette.syntax,
-            self.typography.as_ref().map_or(2, |t| t.tab_width),
-        );
+        let cursor = self.selection().head_utf8;
+        let request = (self.rev, range.clone(), (!self.composing).then_some(cursor));
+        let mini = if self.composing {
+            None
+        } else {
+            self.chrome.set_projection(&self.projection, src);
+            self.chrome.request(
+                first..last + 1,
+                src.lines_len(),
+                self.scale,
+                self.palette.syntax,
+                self.typography.as_ref().map_or(2, |t| t.tab_width),
+            )
+        };
         let state = &mut self.analysis;
         state.viewport = visible;
         if state.desired.as_ref() != Some(&range) {
             state.cancel();
             state.desired = Some(range.clone());
         }
-        let need_visual = state.ready.as_ref() != Some(&(range.clone(), self.scale.to_bits()))
+        let need_visual = !self.composing
+            && state.ready.as_ref() != Some(&(range.clone(), self.scale.to_bits()))
             && state.active.is_none();
-        if state.parsed.as_ref() == Some(&request) && !need_visual && mini.is_none() {
+        if state.parsed.as_ref().is_some_and(|(rev, window, head)| {
+            *rev == self.rev && *window == range && (self.composing || *head == Some(cursor))
+        }) && !need_visual
+            && mini.is_none()
+        {
             return;
         }
         let Some(mut parser) = self.parser.take() else {
@@ -461,7 +544,7 @@ impl EditorView {
         state.parsed = Some(request);
         let q = syntax::Request {
             rev: self.rev,
-            cursor: self.selection.head_utf8,
+            cursor,
             visible: exposed(range.clone(), &self.folded),
         };
         let epoch = self.document_epoch;
@@ -516,7 +599,7 @@ impl EditorView {
             (parser, a, f, visual, mini, hints, clusters)
         });
         cx.spawn(async move |view, cx| {
-            let (parser, result, folds, visual, mini, hints, clusters) = work.await;
+            let (parser, mut result, folds, visual, mini, mut hints, clusters) = work.await;
             let _ = view.update(cx, move |this, cx| {
                 if this.document_epoch != epoch {
                     cx.background_spawn(async move { drop(parser) }).detach();
@@ -536,12 +619,23 @@ impl EditorView {
                     if let Some(folds) = folds {
                         this.folds = folds
                     }
-                    if !this.composing && this.analysis.desired.as_ref() == Some(&range) {
+                    if this.analysis.desired.as_ref() == Some(&range) {
+                        preserve_incomplete(
+                            &mut result,
+                            &this.spans,
+                            &mut hints,
+                            &this.analysis.hints,
+                        );
                         if this.hint_config == hint_config {
                             this.analysis.hints = hints;
                         }
                         this.spans = result.spans;
-                        if this.selection.head_utf8 == result.request.cursor {
+                        if let Some(pre) = &mut this.preedit {
+                            pre.project_spans(this.committed.len(), &this.spans);
+                            if let Some((_, _, head)) = &mut this.analysis.parsed {
+                                *head = None;
+                            }
+                        } else if this.selection.head_utf8 == result.request.cursor {
                             this.pair = result.pair;
                             if this.selection.mode != result.mode {
                                 this.selection.mode = result.mode;
@@ -549,11 +643,16 @@ impl EditorView {
                             }
                         }
                         if let Some(jobs) = visual
+                            && !this.composing
                             && this.analysis.config == config
                             && this.analysis.parsed.is_some()
                         {
                             this.start_visuals(range, jobs, cx);
                         }
+                    } else {
+                        // The parser advanced, but this frame never published.
+                        // Request it again after a scroll back.
+                        this.analysis.parsed = None;
                     }
                 }
                 cx.notify();

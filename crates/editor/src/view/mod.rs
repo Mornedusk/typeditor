@@ -689,10 +689,31 @@ impl EditorView {
         true
     }
     fn fold_state(&self, line: usize) -> Option<bool> {
-        self.folds
+        if self.folds.is_empty() {
+            return None;
+        }
+        // The gutter is indexed by displayed lines. Resolve the heading
+        // back to source, including when a multiline preedit precedes it.
+        let line = if let Some(pre) = &self.preedit {
+            let at = text::line_end(&pre.text, line);
+            let byte = pre.source_window(self.committed.len(), at..at).end;
+            let source_line = self.committed.offset_to_point(byte).row;
+            if text::line_end(&self.committed, source_line) != byte {
+                return None;
+            }
+            source_line
+        } else {
+            line
+        };
+        let idx = self
+            .folds
             .binary_search_by_key(&line, |f| f.start_line)
             .ok()?;
         let start = text::line_end(&self.committed, line);
+        if self.preedit.is_some() {
+            let end = text::line_end(&self.committed, self.folds[idx].end_line.saturating_sub(1));
+            self.display_shift().projected_range(&(start..end))?;
+        }
         Some(
             self.folded
                 .binary_search_by_key(&start, |f| f.start)
@@ -700,20 +721,18 @@ impl EditorView {
         )
     }
     fn visible_folds(&self) -> impl Iterator<Item = Range<usize>> {
+        let shift = self.display_shift();
         self.folded
             .iter()
-            .filter(|r| !self.composing && !intersects(&self.selection, r))
-            .cloned()
+            .filter_map(move |r| shift.projected_range(r))
+            .filter(|r| !intersects(&self.selection, r))
     }
     // A broad diagnostic on a broken parent should not uncover every
     // verified child. Edits retire touched content in AtomStore instead.
     fn visible_atoms(&self) -> impl Iterator<Item = ProjectedAtom<'_>> {
+        let shift = self.display_shift();
         self.analysis.atoms.iter().filter_map(move |a| {
-            let source = if let Some(pre) = &self.preedit {
-                pre.projected_range(self.committed.len(), &a.source)?
-            } else {
-                a.source.clone()
-            };
+            let source = shift.projected_range(&a.source)?;
             (!intersects(&self.selection, &source)).then_some(ProjectedAtom {
                 source,
                 visual: &a.visual,

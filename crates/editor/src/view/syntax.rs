@@ -17,6 +17,9 @@ pub(super) struct Analysis {
     pub reparsed: Option<Range<usize>>,
     pub request: Request,
     pub spans: Vec<SyntaxSpan>,
+    /// Exposed portions of malformed top-level expressions. Recovery may
+    /// reinterpret all subsequent arguments or even whole paragraphs.
+    pub incomplete: Vec<Range<usize>>,
     pub mode: SyntaxMode,
     pub pair: Option<[Range<usize>; 2]>,
 }
@@ -82,16 +85,21 @@ impl Parser {
         }
         self.rev = Some(request.rev);
         let mut spans = Vec::new();
+        let mut incomplete = Vec::new();
         for range in &request.visible {
             if !range.is_empty() {
                 let (root, base) = self.window(range.clone());
-                collect(
-                    &LinkedNode::new(&root),
-                    base,
-                    range,
-                    SyntaxRole::Text,
-                    &mut spans,
-                );
+                let linked = LinkedNode::new(&root);
+                if root.diagnosis().errors {
+                    for node in linked.children().filter(|n| n.diagnosis().errors) {
+                        let start = base + node.offset();
+                        let part = start.max(range.start)..(start + node.len()).min(range.end);
+                        if !part.is_empty() {
+                            incomplete.push(part);
+                        }
+                    }
+                }
+                collect(&linked, base, range, SyntaxRole::Text, &mut spans);
             }
         }
         let cursor = request.cursor.min(text.len());
@@ -113,6 +121,7 @@ impl Parser {
                 reparsed,
                 request,
                 spans,
+                incomplete,
                 mode,
                 pair,
             },

@@ -273,7 +273,7 @@ impl<'a> Shaper<'a> {
                 f32::INFINITY
             },
             colors: view.palette.syntax,
-            spans: if view.composing { &[] } else { &view.spans },
+            spans: view.preedit.as_ref().map_or(&view.spans, |p| &p.spans),
             items,
             ascent: f32::from(system.ascent(id, px(size_px))),
             descent: f32::from(system.descent(id, px(size_px))),

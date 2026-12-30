@@ -563,6 +563,69 @@ fn title_keeps_command_and_file_shortcuts_without_a_search_box() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn filled_tabs_and_toggles_paint_the_host_wash_without_a_bottom_dash() {
+    use gpui::{px, rgb, size};
+    use typeditor_theme::contracts::{ThemeMode, ThemeProvider};
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("= Heading");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.session.sidebar.update(cx, |side, cx| {
+                side.update_model(cx, |m| m.show(super::SidebarTab::Outline))
+            });
+            s.show_drawer(K::DrawerProblems, w, cx);
+        })
+    });
+    for (key, mode) in [
+        (K::ThemeDark, ThemeMode::Dark),
+        (K::ThemeLight, ThemeMode::Light),
+    ] {
+        v.update(|w, cx| shell.update(cx, |s, cx| s.command(key, w, cx)));
+        v.run_until_parked();
+        let ui = v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.theme.mode(), mode);
+            s.ui()
+        });
+        for filter in ["drawer-filter-error", "drawer-filter-warning"] {
+            let button = v.debug_bounds(filter).expect("drawer filter");
+            v.simulate_click(button.center(), Default::default());
+            v.run_until_parked();
+            let (quads, scale) = v.update(|w, _| (w.painted_quads(), w.scale_factor()));
+            for (selector, host) in [
+                ("file-tab-0", ui.bg_sidebar),
+                ("title-toggle-left-panel", ui.bg_window),
+                ("title-toggle-bottom-panel", ui.bg_window),
+                ("title-toggle-preview-panel", ui.bg_window),
+                (filter, ui.bg_sidebar),
+                ("outline-filter-heading", ui.bg_sidebar),
+            ] {
+                let bounds = v
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("missing {selector}"))
+                    .scale(scale);
+                let wash = mode.surfaces().active_bg(host);
+                assert_ne!(wash, host);
+                assert!(
+                    quads
+                        .iter()
+                        .any(|q| q.bounds == bounds && q.background == rgb(wash).into()),
+                    "{mode:?} {selector} missing active fill at {bounds:?}"
+                );
+                assert!(
+                    !quads.iter().any(|q| bounds.contains(&q.bounds.center())
+                        && q.bounds.size == size(px(14.), px(2.)).scale(scale)),
+                    "{mode:?} {selector} painted a redundant dash"
+                );
+            }
+        }
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn status_problems_and_rail_toggle_only_the_visible_drawer_tab() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
@@ -1711,9 +1774,11 @@ fn deep_breadcrumb_keeps_the_extension_when_the_filename_shrinks() {
 
 #[cfg(all(feature = "desktop", debug_assertions, not(target_os = "macos")))]
 #[test]
-fn view_menu_fits_the_full_chinese_drawer_label_at_fractional_dpi() {
+fn title_menus_clear_the_brand_mark_and_fit_the_chinese_drawer_label_at_fractional_dpi() {
     use super::{settings::Label, surface::advance, title::MenuCommand};
     use gpui::px;
+    static FILE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuFile as usize));
     static VIEW: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuView as usize));
     let _lane = WORKFLOW.lock();
@@ -1721,6 +1786,9 @@ fn view_menu_fits_the_full_chinese_drawer_label_at_fractional_dpi() {
     for scale in [1.25, 1.5] {
         v.simulate_scale_factor_change(scale);
         v.run_until_parked();
+        let brand = v.debug_bounds("title-brand-mark").expect("brand mark");
+        let file = v.debug_bounds(&FILE).expect("File menu");
+        assert!(file.left() - brand.right() >= px(8.), "{brand:?} {file:?}");
         let button = v.debug_bounds(&VIEW).unwrap();
         v.simulate_click(button.center(), Default::default());
         v.run_until_parked();

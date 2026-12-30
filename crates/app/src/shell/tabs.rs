@@ -261,16 +261,12 @@ impl Workbench {
             .py_0()
             .px(px(8.))
             .border_0()
-            .relative()
             .h(px(28.))
             .rounded(px(TAB_RADIUS))
             .text_size(px(13.))
             .font_weight(FontWeight::NORMAL)
             .gap(px(6.))
-            .when(active, |d| {
-                d.bg(rgb(palette.active_bg(ui.bg_sidebar)))
-                    .child(title::bottom_indicator(palette.blue))
-            })
+            .when(active, |d| d.bg(rgb(palette.active_bg(ui.bg_sidebar))))
             .on_click(cx.listener(move |s, _, w, cx| s.select_tab(id, w, cx)))
             .on_mouse_down(
                 MouseButton::Middle,

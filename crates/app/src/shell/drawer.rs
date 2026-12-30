@@ -570,12 +570,11 @@ impl Workbench {
                             cx.notify()
                         },
                     )
+                    .debug_selector(move || format!("drawer-filter-{label}"))
                     .tab_index(0)
                     .icon_hint(self.settings.label(hint))
-                    .relative()
                     .size(px(24.))
                     .p_0()
-                    .when(active, |d| d.child(title::bottom_indicator(palette.blue)))
                     .child(chrome::icon(label, 14., tint)),
                 );
             }

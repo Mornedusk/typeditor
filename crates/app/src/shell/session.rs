@@ -402,6 +402,16 @@ impl Workbench {
         p.wanted = build;
         let deferred = p.missing || !self.settings.should_compile(trigger);
         p.deferred = deferred;
+        #[cfg(feature = "desktop")]
+        if let Some(canvas) = &self.session.canvas {
+            canvas.update(cx, |v, cx| {
+                v.set_compile_deferred(deferred, cx);
+                if !deferred || trigger == BuildTrigger::Refresh {
+                    v.expect_build(build, trigger == BuildTrigger::Edit);
+                }
+                cx.notify()
+            })
+        }
         if !deferred && let Err(e) = p.compiler.request(build, trigger) {
             self.notify_error(K::CompileFailed, e, cx);
             return;
@@ -413,16 +423,6 @@ impl Workbench {
         self.session
             .sidebar
             .update(cx, |s, cx| s.update_model(cx, |m| m.expect_build(build)));
-        #[cfg(feature = "desktop")]
-        if let Some(canvas) = &self.session.canvas {
-            canvas.update(cx, |v, cx| {
-                v.set_compile_deferred(deferred, cx);
-                if !deferred {
-                    v.expect_build(build, trigger == BuildTrigger::Edit);
-                }
-                cx.notify()
-            })
-        }
         if let Some(tab) = self.active() {
             let path = tab.path.clone();
             let id = tab.id;
@@ -585,6 +585,9 @@ impl Workbench {
             s.update_model(cx, |m| m.expect_publication(build, sequence))
         });
         if let Some(snapshot) = project::current_success(&next) {
+            if let Ok(index) = p.compiler.search_index(build) {
+                retire(p.last_search_index.replace(index), cx);
+            }
             self.session.sidebar.update(cx, |s, cx| {
                 s.queue_outline(
                     build,
@@ -615,14 +618,19 @@ impl Workbench {
         self.session.drawer.record(&next);
         let old = p.latest.replace(next.clone());
         retire(old, cx);
-        let compiler = p.compiler.clone();
+        // A failed compile may only have reached a fraction of the inputs.
+        // Allow this partial graph to seed a new project, never replace a tree.
+        let graph = if next.outcome == CompileOutcome::Success || p.dependencies.is_empty() {
+            p.compiler.dependency_graph(build).ok()
+        } else {
+            None
+        };
         let main = p.root().join(p.main());
         work(
             w,
             cx,
             move || {
-                let deps =
-                    explorer::reachable(compiler.dependency_graph(next.id).ok().as_deref(), main);
+                let deps = graph.as_deref().map(|g| explorer::reachable(Some(g), main));
                 let mut seen = HashSet::new();
                 let mut items = next
                     .diagnostics
@@ -646,10 +654,11 @@ impl Workbench {
                     p.current()
                         .is_some_and(|pubn| (pubn.id, pubn.sequence) == (build, sequence))
                 }) {
-                    let changed = p.dependencies != deps;
-                    p.dependencies = deps;
                     s.session.drawer.apply(build, problems);
-                    if changed {
+                    if let Some(deps) = deps
+                        && p.dependencies != deps
+                    {
+                        p.dependencies = deps;
                         s.sync_files(cx)
                     }
                     if matches!(s.overlay.modal, Some(Modal::Palette)) {

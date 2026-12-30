@@ -67,7 +67,7 @@ impl Workbench {
             group = group.child(
                 self.status_button(K::DrawerProblems, String::new(), cx)
                     .debug_selector(|| "status-problems".into())
-                    .aria_label(self.t(K::DrawerProblems))
+                    .icon_hint(self.t(K::DrawerProblems))
                     .aria_toggled(self.drawer_tab_active(K::DrawerProblems).into())
                     .gap_1()
                     .child(chrome::icon("error", 16., ui.diagnostic_error))
@@ -79,7 +79,7 @@ impl Workbench {
         if width > 1050. {
             group = group.child(
                 self.status_button(K::SwitchMainEntry, String::new(), cx)
-                    .aria_label(self.t(K::SwitchMainEntry))
+                    .icon_hint(self.t(K::SwitchMainEntry))
                     .flex_shrink(1.)
                     .min_w_0()
                     .max_w(px(180.))

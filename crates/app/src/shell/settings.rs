@@ -140,7 +140,11 @@ pub(super) struct AppSettings {
     pub json: Option<String>,
     #[serde(rename = "sidebar_pinned")]
     pub pinned: bool,
-    pub assistant_width: f32,
+    #[serde(default)]
+    layout_schema: u32,
+    pub sidebar_width: Option<f32>,
+    pub assistant_width: Option<f32>,
+    pub drawer_height: Option<f32>,
     agent: AgentSettings,
     primary_font: String,
     fallback_fonts: Vec<String>,
@@ -204,7 +208,10 @@ impl Default for AppSettings {
             english: false,
             json: None,
             pinned: true,
-            assistant_width: pane_grid::DEFAULT_ASSISTANT,
+            layout_schema: 1,
+            sidebar_width: None,
+            assistant_width: None,
+            drawer_height: None,
             agent: AgentSettings::default(),
             primary_font: MONO.into(),
             fallback_fonts,
@@ -290,7 +297,18 @@ impl AppSettings {
         self.dialog.category = Category::Shortcuts;
     }
     fn normalize(&mut self) {
-        self.assistant_width = self.assistant_width.max(pane_grid::MIN_ASSISTANT);
+        if self.layout_schema == 0 {
+            // The original format persisted fixed defaults even without a drag.
+            self.sidebar_width = self.sidebar_width.filter(|&w| w != 240.);
+            self.assistant_width = self.assistant_width.filter(|&w| w != 340.);
+            self.drawer_height = self.drawer_height.filter(|&h| h != METRICS.drawer_height);
+            self.layout_schema = 1;
+        }
+        self.sidebar_width = self.sidebar_width.map(|w| w.max(METRICS.sidebar_min_width));
+        self.assistant_width = self
+            .assistant_width
+            .map(|w| w.max(pane_grid::MIN_ASSISTANT));
+        self.drawer_height = self.drawer_height.map(|h| h.max(METRICS.drawer_min_height));
         self.agent.normalize();
         let d = &mut self.dialog;
         let count = self.agent.current().map_or(0, |p| p.extra_args.len());

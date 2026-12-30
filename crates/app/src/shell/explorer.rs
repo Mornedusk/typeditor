@@ -199,7 +199,13 @@ impl Workbench {
                 .session
                 .project
                 .as_ref()
-                .map(|p| p.dependencies.clone())
+                .map(|p| {
+                    if p.dependencies.is_empty() {
+                        reachable(None, p.root().join(p.main()))
+                    } else {
+                        p.dependencies.clone()
+                    }
+                })
                 .unwrap_or_default(),
         };
         self.session.sidebar.update(cx, |s, cx| {

@@ -761,15 +761,15 @@ fn live_debounce_override_reschedules_only_edits_and_restores_ewma() {
     let due = || compiler.entry.state.lock().pending.unwrap().due;
     {
         let mut state = compiler.entry.state.lock();
-        state.timing.sample(600.);
+        state.timing.sample(1000.);
         state.enqueue(build(2), BuildTrigger::Edit, start);
         state.enqueue(build(3), BuildTrigger::ExternalChange, start + ms(10));
     }
     assert_eq!(due(), start + ms(47));
     compiler.set_debounce(None);
-    assert_eq!(due(), start + ms(130));
+    assert_eq!(due(), start + ms(360));
     compiler.set_debounce(Some(Duration::MAX));
-    assert_eq!(due(), start + ms(400));
+    assert_eq!(due(), start + ms(1000));
     compiler.set_debounce(Some(Duration::ZERO));
     assert_eq!(due(), start + ms(10));
 
@@ -788,24 +788,55 @@ fn deterministic_debounce_and_cap() {
     let mut state = State::default();
     let start = Instant::now();
     let ms = Duration::from_millis;
-    assert_eq!(state.timing.debounce(), ms(50));
+    assert_eq!(state.timing.debounce(), ms(250));
     state.timing.pages = 1000;
-    assert_eq!(state.timing.debounce(), ms(80));
+    assert_eq!(state.timing.debounce(), ms(250));
     state.timing.pages = 0;
     state.timing.sample(100.);
     state.timing.sample(500.);
     assert_eq!(state.timing.ewma, Some(200.));
-    assert_eq!(state.timing.debounce(), ms(80));
-    state.timing.sample(1800.);
-    assert_eq!(state.timing.debounce(), ms(120));
+    assert_eq!(state.timing.debounce(), ms(250));
+    state.timing.sample(3400.);
+    assert_eq!(state.timing.debounce(), ms(350));
     state.timing.sample(10000.);
-    assert_eq!(state.timing.debounce(), ms(180));
+    assert_eq!(state.timing.debounce(), ms(450));
     for i in 0..20 {
-        state.enqueue(build(i), BuildTrigger::Edit, start + ms(i * 20));
+        state.enqueue(build(i), BuildTrigger::Edit, start + ms(i * 50));
+        assert_eq!(
+            state.pending.unwrap().due,
+            start + ms((i * 50 + 450).min(1000))
+        );
     }
-    assert_eq!(state.pending.unwrap().due, start + ms(400));
-    state.enqueue(build(21), BuildTrigger::Refresh, start + ms(381));
-    assert_eq!(state.pending.unwrap().due, start + ms(381));
+}
+
+#[test]
+fn typing_waits_for_a_pause_but_initial_and_manual_compile_are_immediate() {
+    // Hold the scheduler so we can inspect deadlines without timing a sleep.
+    let (provider, busy, wake) = Provider::setup("Occupy scheduler", "");
+    let (gate, entered, resume) = Gate::new();
+    *provider.gate.lock() = Some(gate);
+    busy.request(build(1), BuildTrigger::Initial).unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    // The manual Compile command uses Refresh in the service contract.
+    for trigger in [BuildTrigger::Initial, BuildTrigger::Refresh] {
+        let (_, compiler, _) = Provider::setup("$ x $", "");
+        let pending = || compiler.entry.state.lock().pending.unwrap();
+        let id = build(1);
+        compiler.request(id, BuildTrigger::Edit).unwrap();
+        let edit = pending();
+        assert_eq!(
+            edit.due - edit.debounced_at.unwrap(),
+            Duration::from_millis(250)
+        );
+        let before = Instant::now();
+        compiler.request(id, trigger).unwrap();
+        let immediate = pending();
+        assert!(immediate.debounced_at.is_none());
+        assert!((before..=Instant::now()).contains(&immediate.due));
+        assert_eq!(immediate.force, trigger == BuildTrigger::Refresh);
+    }
+    resume.send(()).unwrap();
+    wake.recv_timeout(WAIT).unwrap();
 }
 
 #[test]

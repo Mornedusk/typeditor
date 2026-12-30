@@ -76,6 +76,7 @@ impl Sidebar {
                 s.bg(rgb(ui.accent_selected))
                     .text_color(rgb(ui.text_primary))
             })
+            .aria_label(text.clone())
             .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| {
                 cx.stop_propagation();
@@ -133,7 +134,7 @@ impl Sidebar {
             .h(px(Self::height(tab)))
             .when(!tree, |d| d.gap(px(4.)))
             .pl(px(indent + pad))
-            .pr(px(pad))
+            .pr(px(pad + typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH))
             .rounded(px(ROW_RADIUS))
             .border_1()
             .border_color(transparent_black())
@@ -183,9 +184,14 @@ impl Sidebar {
         let ui = self.ui;
         if row.has_children {
             let open = self.model.active_list().open(id);
+            let hint = format!("{} · {}", self.text(Key::ToggleFolder), row.title);
             line = line.child(
                 div()
                     .id(("disclosure", id.0))
+                    .role(Role::Button)
+                    .aria_expanded(open)
+                    .aria_label(hint.clone())
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                     .debug_selector(|| format!("disclose-{}", row.title))
                     .rounded(px(ROW_RADIUS))
                     .hover(move |s| s.bg(rgb(ui.accent_selected)))
@@ -265,6 +271,7 @@ impl Sidebar {
             line = line.child(
                 div()
                     .id(("dependency", id.0))
+                    .aria_label(hint.clone())
                     .flex()
                     .text_color(rgb(ui.text_primary))
                     .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
@@ -347,7 +354,9 @@ impl Sidebar {
             .child(title(&row.title).ml(px(ROW_INSET)).mr(px(8.)))
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx));
 
-        line.child(badge).into_any_element()
+        line.debug_selector(|| format!("outline-row-{}", row.title))
+            .child(badge)
+            .into_any_element()
     }
 
     fn page_badge(

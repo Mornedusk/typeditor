@@ -136,6 +136,25 @@ impl Default for Navigation {
     }
 }
 
+pub(super) fn point_target(pos: PagePosition, now: u64) -> BeaconTarget {
+    BeaconTarget {
+        page_1based: pos.page_1based,
+        x_pt: pos.x_pt,
+        y_pt: pos.y_pt,
+        width_pt: 0.,
+        height_pt: 0.,
+        started_at_ms: now,
+    }
+}
+
+fn position(mark: BeaconTarget) -> PagePosition {
+    PagePosition {
+        page_1based: mark.page_1based,
+        x_pt: mark.x_pt,
+        y_pt: mark.y_pt,
+    }
+}
+
 impl Navigation {
     fn set_beacon(&mut self, mark: Option<BeaconTarget>) {
         self.beacon = mark;
@@ -207,7 +226,7 @@ impl Navigation {
         if displayed == Some(id) && self.view.width > 0. && self.view.height > 0. {
             // Manual page navigation remains available on the last successful
             // layout during a build failure. Never queue against that layout.
-            self.apply(destination, now);
+            self.apply(destination, now, builds.current(id));
         } else if builds.current(id) {
             self.pending = Some((id, destination));
         }
@@ -226,12 +245,19 @@ impl Navigation {
         self.request(destination, builds, displayed, now);
     }
 
-    fn apply(&mut self, destination: Destination, now: u64) {
+    fn apply(&mut self, destination: Destination, now: u64, current: bool) {
         match destination {
-            Destination::Jump(pos) => self.jump(pos, None, now),
-            Destination::Beacon(mark) | Destination::Follow(mark) => {
-                self.beacon_to(mark, now, matches!(destination, Destination::Follow(_)));
+            Destination::Jump(pos) => {
+                // Page navigation keeps the page-top landing, even on a
+                // retained layout. Only current mappings may highlight it.
+                self.jump(pos, None, now);
+                if current {
+                    self.mark_point(pos, now);
+                }
             }
+            Destination::Beacon(_) | Destination::Follow(_) if !current => {}
+            Destination::Beacon(mark) => self.show_beacon(mark, now),
+            Destination::Follow(mark) => self.navigate(position(mark), None, now, true),
             Destination::Fit { whole_page } => {
                 let page = self.current().unwrap_or(1);
                 let v = self.view;
@@ -425,6 +451,8 @@ impl Navigation {
         };
         self.focus = Some(pos.page_1based);
         self.target = self.focus;
+        // A follow uses the same centered landing as an explicit jump,
+        // but never starts a highlight or a text-line probe.
         self.set_beacon(mark);
         self.automatic = automatic;
         self.motion = None;
@@ -437,17 +465,18 @@ impl Navigation {
         {
             return;
         }
+        let centered = automatic || mark.is_some();
         let left = if (0.0..v.width).contains(&x) {
             x
-        } else if pos.x_pt == 0. && mark.is_none() {
+        } else if pos.x_pt == 0. && !centered {
             24.
         } else {
             v.width / 2.
         };
-        let top = if mark.is_some() { v.height / 2. } else { 24. };
+        let top = if centered { v.height / 2. } else { 24. };
         let to = self.layout.clamp(self.layout.place(v, pos, left, top));
         let distance = (v.scroll_y - to.scroll_y).hypot(v.scroll_x - to.scroll_x);
-        if self.reduced || distance < 1. || (distance > v.height && mark.is_none()) {
+        if self.reduced || distance < 1. || (distance > v.height && !centered) {
             self.view = to;
         } else {
             // Skip distant intermediate pages. Animate the landing in a
@@ -465,25 +494,24 @@ impl Navigation {
         }
     }
 
-    pub fn show_beacon(&mut self, mark: BeaconTarget, now: u64) {
-        self.beacon_to(mark, now, false);
+    /// Highlight an already positioned point without moving the viewport,
+    /// advancing its epoch or initiating another source lookup.
+    pub fn mark_point(&mut self, pos: PagePosition, now: u64) {
+        if !self.scrubbing()
+            && pos.x_pt.is_finite()
+            && pos.y_pt.is_finite()
+            && self.layout.point(self.view, pos).is_some()
+        {
+            self.set_beacon(Some(point_target(pos, now)));
+        }
     }
 
-    fn beacon_to(&mut self, mut mark: BeaconTarget, now: u64, automatic: bool) {
+    pub fn show_beacon(&mut self, mut mark: BeaconTarget, now: u64) {
         if !mark.width_pt.is_finite() || !mark.height_pt.is_finite() {
             return;
         }
         mark.started_at_ms = now;
-        self.navigate(
-            PagePosition {
-                page_1based: mark.page_1based,
-                x_pt: mark.x_pt,
-                y_pt: mark.y_pt,
-            },
-            Some(mark),
-            now,
-            automatic,
-        );
+        self.jump(position(mark), Some(mark), now);
     }
 
     /// A first raster can arrive substantially later than the hit or layout.

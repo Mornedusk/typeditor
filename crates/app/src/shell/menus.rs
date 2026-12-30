@@ -21,6 +21,7 @@ pub(super) enum Command {
     Harness(settings::HarnessChoice),
     Attach(FileId, PathBuf),
     PinSelection(motion::SelectionKey),
+    Toolbar(surface::RunAction),
 }
 
 #[derive(Clone)]
@@ -82,6 +83,7 @@ impl MenuRow {
         i: usize,
         active: bool,
         interactive: bool,
+        has_icons: bool,
         theme: Theme,
         cx: &mut Cx,
     ) -> Stateful<Div> {
@@ -92,13 +94,21 @@ impl MenuRow {
             return row()
                 .id(("group", i))
                 .debug_selector(move || format!("menu-heading-{i}"))
-                .px_2()
-                .h(px(22.))
-                .text_xs()
+                .px(px(10.))
+                .pt(px(6.))
+                .pb(px(4.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.))
                 .text_color(rgb(theme.ui().text_secondary))
-                .child(self.label.clone());
+                .child(
+                    div()
+                        .debug_selector(move || format!("menu-heading-label-{i}"))
+                        .child(self.label.clone()),
+                );
         }
         Self::frame(("menu-row", i), theme, active)
+            .px(px(10.))
             .debug_selector(move || format!("menu-row-{i}"))
             .role(Role::MenuItem)
             .aria_label(self.label.clone())
@@ -114,18 +124,25 @@ impl MenuRow {
                     s.finish_menu(Some(command.clone()), w, cx);
                 }))
             })
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex_shrink_0()
-                    .when_some(self.glyph, |d, g| {
-                        d.child(chrome::icon(g, 16., theme.icon_fg()))
-                    }),
-            )
+            .when(has_icons, |d| {
+                d.child(
+                    div()
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .when_some(self.glyph, |d, g| {
+                            d.child(chrome::icon(g, 16., theme.icon_fg()))
+                        }),
+                )
+            })
             .child(
                 col()
                     .flex_1()
-                    .child(div().truncate().child(self.label.clone()))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("menu-option-label-{i}"))
+                            .truncate()
+                            .child(self.label.clone()),
+                    )
                     .when_some(self.description.clone(), |d, text| {
                         d.child(
                             div()
@@ -187,6 +204,7 @@ impl ContextMenu {
         w: &Window,
         cx: &mut Cx,
     ) -> Deferred {
+        let has_icons = self.items.iter().any(|item| item.glyph.is_some());
         let body = col()
             .id("menu-body")
             .min_h_0()
@@ -203,7 +221,14 @@ impl ContextMenu {
                                 .bg(rgb(theme.mode().surfaces().popup_border)),
                         )
                     })
-                    .child(item.render(i, self.selected == Some(i), focus.is_some(), theme, cx))
+                    .child(item.render(
+                        i,
+                        self.selected == Some(i),
+                        focus.is_some(),
+                        has_icons,
+                        theme,
+                        cx,
+                    ))
             }));
         let card = surface::popover(
             theme,
@@ -348,6 +373,7 @@ impl Workbench {
             Some(Command::Title(op)) => self.menu_command(&op, w, cx),
             Some(Command::Harness(choice)) => self.select_harness(choice, w, cx),
             Some(Command::Attach(id, path)) => self.attach_file(id, path, w, cx),
+            Some(Command::Toolbar(run)) => run(self, w, cx),
             Some(Command::PinSelection(key)) => {
                 if self.selection_key(cx) == Some(key) {
                     self.add_to_chat(w, cx)

@@ -29,7 +29,6 @@ pub(super) struct Resize {
     edge: ChannelGrip,
     point: Point<Pixels>,
     initial: f32,
-    dirty: bool,
     dragging: bool,
 }
 
@@ -49,22 +48,7 @@ impl Workbench {
                 let axis = ch.axis;
                 let edge = ChannelGrip::for_grip(id, axis, ch.grip, ch.dock);
                 let dragging = self.layout.resize.is_some_and(|r| r.edge.id == id);
-                let handle =
-                    edge.handle(self.theme, ch, dragging, cx, move |s, value, cx| {
-                        match ch.dock {
-                            None => {
-                                if let pane_grid::Center::Pair(split) = s.layout.grid.panes {
-                                    s.layout.fraction = value / split.usable
-                                }
-                            }
-                            Some(Dock::Sidebar) => s
-                                .session
-                                .sidebar
-                                .update(cx, |side, cx| side.update_model(cx, |m| m.resize(value))),
-                            Some(Dock::Assistant) => s.settings.assistant_width = value,
-                            Some(Dock::Drawer) => s.session.drawer.height = value,
-                        }
-                    });
+                let handle = edge.handle(self.theme, ch, dragging, cx);
                 let hit = px(ch.hit);
                 match axis {
                     Axis::Vertical => handle.left(hit).top(px(ch.span_start)).h(px(ch.span_len)),
@@ -76,7 +60,7 @@ impl Workbench {
     pub(super) fn finish_resize(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(resize) = self.layout.resize.take() {
             cx.stop_active_drag(w);
-            if resize.dirty && resize.edge.dock == Some(Dock::Assistant) {
+            if resize.dragging && resize.edge.dock.is_some() {
                 self.settings.persist(cx);
             }
         }
@@ -104,7 +88,6 @@ struct ChannelGrip {
     min: f32,
     max: f32,
     sign: f32,
-    reset: Option<f32>,
     dock: Option<Dock>,
 }
 
@@ -116,14 +99,12 @@ impl ChannelGrip {
             min,
             max: max.max(min),
             sign: 1.,
-            reset: None,
             dock: None,
         }
     }
     fn for_grip(id: &'static str, axis: Axis, grip: pane_grid::Grip, dock: Option<Dock>) -> Self {
         let mut edge = Self::new(id, axis, grip.min, grip.max);
         edge.dock = dock;
-        edge.reset = grip.reset;
         if matches!(dock, Some(Dock::Assistant | Dock::Drawer)) {
             edge = edge.reversed();
         }
@@ -146,7 +127,6 @@ impl ChannelGrip {
         channel: pane_grid::Channel,
         dragging: bool,
         cx: &mut Cx,
-        apply: impl Fn(&mut Workbench, f32, &mut Cx) + 'static,
     ) -> Stateful<Div> {
         let initial = channel.grip.initial;
         let ink = rgb(theme.ui().accent_brand);
@@ -155,7 +135,7 @@ impl ChannelGrip {
             .rounded(px(1.))
             .when(dragging, |d| d.bg(ink))
             .when(!dragging, |d| {
-                d.group_hover(self.id, move |d| d.bg(ink.opacity(0.65)))
+                d.group_hover(self.id, move |d| d.bg(rgb(theme.grip_hover())))
             });
         let handle = div()
             .id(self.id)
@@ -178,44 +158,33 @@ impl ChannelGrip {
                     .w_full(),
             ),
         };
-        let apply = move |s: &mut Workbench, value: f32, cx: &mut Cx| {
-            apply(s, value, cx);
-            if let Some(dock) = self.dock {
-                dock.track(&mut s.motion)
-                    .snap(value + typeditor_theme::contracts::ISLAND_GAP);
-            }
-            if let Some(resize) = &mut s.layout.resize {
-                resize.dirty = true;
-            }
-            cx.notify();
-        };
-        let apply = std::rc::Rc::new(apply);
-        let press = apply.clone();
         handle
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                     s.finish_resize(w, cx);
-                    let start = if e.click_count == 2 {
-                        self.reset.unwrap_or(initial)
-                    } else {
-                        initial
-                    };
-                    let start = start.clamp(self.min, self.max);
+                    if e.click_count == 2 {
+                        if let Some(dock) = self.dock {
+                            dock.set_size(&mut s.settings, None);
+                            s.settings.persist(cx);
+                        } else {
+                            s.layout.fraction = METRICS.editor_fraction;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    let start = initial.clamp(self.min, self.max);
                     s.layout.resize = Some(Resize {
                         edge: self,
                         point: e.position,
                         initial: start,
-                        dirty: false,
                         dragging: false,
                     });
-                    if start != initial
-                        || self
-                            .dock
-                            .is_some_and(|dock| dock.track(&mut s.motion).is_active())
-                    {
-                        press(s, start, cx);
+                    if let Some(dock) = self.dock {
+                        dock.track(&mut s.motion)
+                            .snap(start + typeditor_theme::contracts::ISLAND_GAP);
                     }
+                    cx.notify();
                 }),
             )
             .on_drag(self, |_, _, _, cx| cx.new(|_| Empty))
@@ -231,12 +200,15 @@ impl ChannelGrip {
                     && resize.edge.id == self.id
                 {
                     resize.dragging = true;
-                    let resize = *resize;
-                    apply(
-                        s,
-                        self.size(resize.initial, e.event.position - resize.point),
-                        cx,
-                    );
+                    let value = self.size(resize.initial, e.event.position - resize.point);
+                    if let Some(dock) = self.dock {
+                        dock.set_size(&mut s.settings, Some(value));
+                        dock.track(&mut s.motion)
+                            .snap(value + typeditor_theme::contracts::ISLAND_GAP);
+                    } else if let pane_grid::Center::Pair(split) = s.layout.grid.panes {
+                        s.layout.fraction = value / split.usable;
+                    }
+                    cx.notify();
                 }
             }))
     }

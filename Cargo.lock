@@ -7957,6 +7957,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "syntect",
  "time",
  "tracing",
  "tracing-subscriber",

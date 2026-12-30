@@ -282,6 +282,9 @@ impl PreviewCanvas {
     pub fn sync(&self) -> SyncLockState {
         self.nav.sync
     }
+    pub fn beacon_active(&self) -> bool {
+        self.nav.beacon.is_some()
+    }
     pub fn paper(&self) -> PaperColorMode {
         self.paper
     }
@@ -356,7 +359,12 @@ impl PreviewCanvas {
     /// Invalidate click results before compile debounce. Active edits restore
     /// a paused lock and leave the user's explicit click-only choice intact.
     pub fn expect_build(&mut self, id: BuildId, active_edit: bool) {
-        if self.builds.wanted.is_some_and(|old| id <= old) {
+        // An explicit refresh may reuse the generation of a pending edit.
+        if self
+            .builds
+            .wanted
+            .is_some_and(|old| id < old || (id == old && active_edit))
+        {
             return;
         }
         self.switch_epoch(id);
@@ -553,13 +561,15 @@ impl PreviewCanvas {
                             .and_then(|b| b.snapshot.source_map.get(&file_id))
                             .is_some_and(|s| s.path == path)
                         {
+                            let now = this.now();
+                            this.nav.mark_point(query.position, now);
                             cx.emit(CanvasEvent::Source {
                                 build_id,
                                 sequence,
                                 pulse: EditorPulseTarget {
                                     file_path: path.clone(),
                                     line_0based: line,
-                                    started_at_ms: this.now(),
+                                    started_at_ms: now,
                                 },
                                 intent: AppIntent::JumpToSource(SourceLocation {
                                     file_id,
@@ -580,14 +590,14 @@ impl PreviewCanvas {
                     }) => {
                         let now = this.now();
                         this.nav.show_beacon(
-                            BeaconTarget {
-                                page_1based,
-                                x_pt,
-                                y_pt,
-                                width_pt: 0.,
-                                height_pt: 0.,
-                                started_at_ms: now,
-                            },
+                            navigation::point_target(
+                                PagePosition {
+                                    page_1based,
+                                    x_pt,
+                                    y_pt,
+                                },
+                                now,
+                            ),
                             now,
                         );
                     }

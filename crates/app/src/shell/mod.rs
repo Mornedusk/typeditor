@@ -4,6 +4,7 @@ mod assets;
 mod assistant;
 mod chat;
 mod chrome;
+use chrome::IconHint;
 mod dialogs;
 mod drawer;
 mod menus;

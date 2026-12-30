@@ -372,6 +372,9 @@ impl PreviewCanvas {
         };
         div()
             .id(("preview-control", key as usize))
+            .when(key == K::ViewProblems, |d| {
+                d.debug_selector(|| "preview-problems".into())
+            })
             .when(key == K::RetryCompile, |d| {
                 d.debug_selector(|| "preview-retry".into())
                     .flex_none()
@@ -760,12 +763,9 @@ impl PreviewCanvas {
                     )
                     .into_any_element(),
             );
-        } else if let Some(failure) = &self.builds.failure {
-            let state = if total == 0 {
-                K::CompileFailed
-            } else {
-                K::LastSuccess
-            };
+        } else if total == 0
+            && let Some(failure) = &self.builds.failure
+        {
             let mut banner = panel()
                 .debug_selector(|| "preview-failure".into())
                 .top(px(HEIGHT + 6.))
@@ -776,16 +776,11 @@ impl PreviewCanvas {
                 .gap(px(6.))
                 .child(
                     div()
-                        .when(total > 0, |d| {
-                            d.debug_selector(|| "preview-last-success".into())
-                        })
                         .text_color(rgb(ui.diagnostic_error))
-                        .child(text(state)),
+                        .child(text(K::CompileFailed)),
                 )
                 .child(self.tr.fmt_errors(failure.count));
-            if total == 0
-                && let Some(message) = &failure.message
-            {
+            if let Some(message) = &failure.message {
                 banner = banner.child(div().flex_1().min_w_0().truncate().child(message.clone()));
             }
             items.push(

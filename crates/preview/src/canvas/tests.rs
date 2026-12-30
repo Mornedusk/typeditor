@@ -353,24 +353,36 @@ pub(super) mod compile_status {
                 assert_eq!(view.builds.sequence, Some(sequence));
                 assert_eq!(view.builds.failure.is_some(), failed);
                 assert_eq!(view.images.shown_pixel(1), Some([225, 100, red, 255]));
-                assert_eq!(view.images.stale, failed);
                 assert!(Arc::ptr_eq(&view.book.as_ref().unwrap().snapshot, snap));
             });
             #[cfg(debug_assertions)]
-            assert_eq!(visual.debug_bounds("preview-failure").is_some(), failed);
+            assert!(visual.debug_bounds("preview-failure").is_none());
             #[cfg(debug_assertions)]
-            assert_eq!(
-                visual.debug_bounds("preview-last-success").is_some(),
-                failed
-            );
+            assert!(visual.debug_bounds("preview-last-success").is_none());
         }
-        canvas.update(&mut app, |view, cx| {
+        let before_click = canvas.update(&mut app, |view, cx| {
             view.ide = Arc::new(TestIde {
                 click: Some((recovery.id, recovery.sequence, location.clone())),
             });
-            view.click(position(1), cx);
+            let before = (view.nav.view, view.nav.epoch);
+            view.click(
+                PagePosition {
+                    page_1based: 1,
+                    x_pt: 12.,
+                    y_pt: 8.,
+                },
+                cx,
+            );
+            before
         });
         visual.run_until_parked();
+        app.read(|cx| {
+            let view = canvas.read(cx);
+            assert!(view.beacon_active());
+            assert_eq!((view.nav.view, view.nav.epoch), before_click);
+            let mark = view.nav.beacon.unwrap();
+            assert_eq!((mark.page_1based, mark.x_pt, mark.y_pt), (1, 12., 8.));
+        });
         let CanvasEvent::Source {
             build_id,
             sequence,
@@ -384,6 +396,68 @@ pub(super) mod compile_status {
             (build_id, sequence, loc),
             (recovery.id, recovery.sequence, location)
         );
+    }
+
+    #[test]
+    fn explicit_jumps_mark_the_published_page_while_follow_and_stale_targets_stay_quiet() {
+        let (mut app, mut visual, canvas) = pending();
+        let doc = sized_snapshot(&[(595., 842.); 2]);
+        canvas.update(&mut app, |view, cx| {
+            view.publish(Some(doc.clone()));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |view| {
+            view.images.shown_pixel(1).is_some()
+        });
+        let page = PagePosition {
+            page_1based: 2,
+            x_pt: 0.,
+            y_pt: 0.,
+        };
+        let target = BeaconTarget {
+            width_pt: 0.,
+            height_pt: 0.,
+            ..mark(2)
+        };
+        canvas.update(&mut app, |view, cx| {
+            view.follow(doc.id, Some(target));
+            assert!(!view.beacon_active());
+            view.command(PreviewCommand::Jump(page));
+            assert!(view.beacon_active());
+            cx.notify();
+        });
+        visual.run_until_parked();
+        canvas.update(&mut app, |view, cx| {
+            assert!(view.beacon_active());
+            view.follow(doc.id, Some(target));
+            assert!(!view.beacon_active());
+            view.command(PreviewCommand::Beacon(target));
+            assert!(view.beacon_active());
+            cx.notify();
+        });
+        visual.run_until_parked();
+        canvas.update(&mut app, |view, _| {
+            assert!(view.beacon_active());
+            let id = BuildId::new(4, 2);
+            view.expect_build(id, true);
+            for failed in [false, true] {
+                if failed {
+                    assert!(view.publish_build(&BuildPublication {
+                        sequence: 2,
+                        id,
+                        last_success: Some(doc.clone()),
+                        outcome: CompileOutcome::Failure,
+                        source_map: Arc::default(),
+                        diagnostics: Arc::default(),
+                        compile_ms: 0.,
+                    }));
+                }
+                for cmd in [PreviewCommand::Jump(page), PreviewCommand::Beacon(target)] {
+                    view.command(cmd);
+                    assert!(!view.beacon_active());
+                }
+            }
+        });
     }
 
     fn wait_for(
@@ -598,6 +672,83 @@ pub(super) mod compile_status {
     }
 
     #[test]
+    fn edit_and_manual_failures_leave_the_last_good_scene_unchanged() {
+        let (mut app, mut visual, canvas) = pending();
+        let snap = snapshot();
+        canvas.update(&mut app, |v, cx| {
+            v.publish(Some(snap.clone()));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            !v.engine.pending() && v.images.shown_pixel(1).is_some()
+        });
+        let failure = |generation| BuildPublication {
+            sequence: generation,
+            id: BuildId::new(4, generation),
+            last_success: Some(snap.clone()),
+            outcome: CompileOutcome::Failure,
+            source_map: Arc::default(),
+            diagnostics: Arc::default(),
+            compile_ms: 0.,
+        };
+        idle(&mut visual, &canvas);
+        let quads = visual.update(|w, _| w.painted_quads().len());
+        for (generation, edit) in [(2, true), (3, false)] {
+            let publication = failure(generation);
+            canvas.update(&mut app, |view, cx| {
+                view.expect_build(publication.id, edit);
+                assert!(view.publish_build(&publication));
+                cx.notify();
+            });
+            visual.run_until_parked();
+            idle(&mut visual, &canvas);
+            visual.update(|w, cx| {
+                let view = canvas.read(cx);
+                assert!(view.builds.failure.is_some());
+                assert!(!view.builds.current(snap.id));
+                assert_eq!(view.images.shown_pixel(1), Some([225, 100, 25, 255]));
+                // A dimming overlay would add a quad even without a banner.
+                assert_eq!(w.painted_quads().len(), quads);
+            });
+            #[cfg(debug_assertions)]
+            {
+                assert!(visual.debug_bounds("preview-failure").is_none());
+                assert!(visual.debug_bounds("preview-last-success").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn first_failure_without_a_book_is_immediate_even_for_an_edit() {
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |v, cx| {
+            let id = BuildId::new(4, 2);
+            v.expect_build(id, true);
+            assert!(v.publish_build(&BuildPublication {
+                sequence: 2,
+                id,
+                last_success: None,
+                outcome: CompileOutcome::Failure,
+                source_map: Arc::default(),
+                diagnostics: Arc::default(),
+                compile_ms: 0.,
+            }));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        app.read(|cx| assert!(canvas.read(cx).builds.failure.is_some()));
+        #[cfg(debug_assertions)]
+        {
+            assert!(visual.debug_bounds("preview-failure").is_some());
+            let mut events = app.events::<CanvasEvent, _>(&canvas);
+            let button = visual.debug_bounds("preview-problems").unwrap();
+            visual.simulate_click(button.center(), Default::default());
+            visual.run_until_parked();
+            assert!(matches!(events.try_recv(), Ok(CanvasEvent::Problems)));
+        }
+    }
+
+    #[test]
     fn typing_keeps_previous_pixels_without_dimming_or_last_success_badge() {
         let (mut app, mut visual, canvas) = pending();
         canvas.update(&mut app, |v, cx| {
@@ -621,7 +772,6 @@ pub(super) mod compile_status {
         #[cfg(debug_assertions)]
         assert!(visual.debug_bounds("preview-last-success").is_none());
         canvas.update(&mut app, |v, cx| {
-            assert!(!v.images.stale);
             assert_eq!(v.images.shown_pixel(1), Some([225, 100, 25, 255]));
             let mut doc = colored_snapshot(&[(40., 20.)], 2, 71);
             Arc::get_mut(&mut doc).unwrap().id = next;
@@ -635,7 +785,6 @@ pub(super) mod compile_status {
             frame(&mut visual);
             app.read(|cx| {
                 let v = canvas.read(cx);
-                assert!(!v.images.stale);
                 assert_eq!(v.images.shown_pixel(1), Some([225, 100, 25, 255]));
                 assert!(!v.images.matches(1, next, Some(2)));
             });
@@ -829,7 +978,7 @@ fn programmatic_jump_never_pauses_and_manual_scroll_cancels_motion() {
 }
 
 #[test]
-fn beacon_inside_band_stays_put_and_expires_at_750ms() {
+fn automatic_follow_stays_quiet_and_only_explicit_jump_starts_a_beacon() {
     let mut nav = nav(2);
     let b = BeaconTarget {
         page_1based: 1,
@@ -842,9 +991,14 @@ fn beacon_inside_band_stays_put_and_expires_at_750ms() {
     let initial = nav.view;
     let id = BuildId::new(1, 3);
     nav.follow(id, Some(b), &published(id), Some(id), 40);
+    assert!(nav.beacon.is_none());
+    assert!(!nav.begin_beacon(40));
+    assert!(!nav.tick(40));
+    assert_eq!(nav.view, initial);
+    nav.request(Destination::Beacon(b), &published(id), Some(id), 40);
+    assert!(nav.beacon.is_some());
     assert!(nav.begin_beacon(40));
     nav.tick(415);
-    assert_eq!(nav.view, initial);
     assert_eq!(nav.beacon_alpha(415), 0.25);
     nav.tick(790);
     assert!(nav.beacon.is_none());
@@ -885,7 +1039,7 @@ fn settled_follow_has_no_second_debounce_and_rejects_late_queries() {
     let builds = published(id);
     nav.follow(id, Some(mark(9)), &builds, Some(id), 120);
     assert_eq!(nav.current(), Some(9));
-    assert_eq!(nav.beacon.unwrap().started_at_ms, 120);
+    assert!(nav.beacon.is_none());
     nav.follow(BuildId::new(1, 41), Some(mark(2)), &builds, Some(id), 121);
     assert_eq!(nav.current(), Some(9));
     nav.set_sync(SyncLockState::PausedByScroll);

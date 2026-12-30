@@ -245,7 +245,7 @@ impl<'a> Shaper<'a> {
         let id = system.resolve_font(&font);
         let advance = |ch| f32::from(system.layout_width(id, px(size_px), ch));
         let digit = ('0'..='9').map(advance).fold(1., f32::max);
-        let digits = (text.lines_len().max(1).ilog10() + 1).max(3);
+        let digits = (text.lines_len().max(1).ilog10() + 1).max(4);
         let review = (!view.composing && !view.review.0.is_empty()).then_some(&view.review);
         let gutter = px(
             (41. + (digit * digits as f32).max(16.)).max(if review.is_some() { 80. } else { 52. }),

@@ -160,9 +160,9 @@ impl Timing {
     fn debounce(&self) -> Duration {
         let ms = self.ewma.unwrap_or_default();
         if self.pages >= 1000 || ms >= 200.0 {
-            Duration::from_secs_f64((0.2 * ms).clamp(80., 180.) / 1000.)
+            Duration::from_secs_f64((0.35 * ms).clamp(250., 450.) / 1000.)
         } else {
-            Duration::from_millis(50)
+            Duration::from_millis(250)
         }
     }
 }
@@ -189,7 +189,7 @@ impl State {
         self.reschedule();
     }
     fn reschedule(&mut self) {
-        const MAX_WINDOW: Duration = Duration::from_millis(400);
+        const MAX_WINDOW: Duration = Duration::from_secs(1);
         if let Some(pending) = &mut self.pending
             && let Some(last) = pending.debounced_at
         {
@@ -245,7 +245,7 @@ impl Compiler {
     }
     /// Set a fixed edit delay for this entry, or restore adaptive timing with
     /// `None`. Recompute any pending deadline from the last change, preserving
-    /// the 400 ms coalescing limit. Initial builds and refreshes stay immediate.
+    /// the one-second coalescing limit. Initial builds and refreshes stay immediate.
     pub fn set_debounce(&self, override_debounce: Option<Duration>) {
         let mut state = self.entry.state.lock();
         if state.override_debounce == override_debounce {
@@ -390,7 +390,11 @@ impl Entry {
                 s.timing = Timing::default();
             } else if newest == id
                 && (s.active() == Some(id)
-                    || (s.pending.is_some() && trigger != BuildTrigger::Refresh))
+                    || s.pending.is_some_and(|pending| match trigger {
+                        BuildTrigger::Refresh => false,
+                        BuildTrigger::Initial => pending.debounced_at.is_none(),
+                        BuildTrigger::Edit | BuildTrigger::ExternalChange => true,
+                    }))
             {
                 return Ok(());
             }

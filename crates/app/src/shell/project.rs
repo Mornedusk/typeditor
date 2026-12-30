@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{self, Write},
 };
-use typeditor_core::vfs::WatchGuard;
+use typeditor_core::{compiler::SearchIndex, vfs::WatchGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Signal {
@@ -106,6 +106,8 @@ pub(super) struct Project {
     pub tree: explorer::Explorer,
     pub wanted: BuildId,
     pub latest: Option<Arc<BuildPublication>>,
+    /// Display-only fallback. Commands and jumps still require the current build.
+    pub last_search_index: Option<Arc<SearchIndex>>,
     pub dependencies: explorer::Dependencies,
     pub missing: bool,
     pub deferred: bool,
@@ -216,7 +218,6 @@ impl Project {
             _ => explorer::Explorer::open(&vfs.config().root, Some(&vfs))?,
         }
         .for_project(&vfs.config().main);
-        let dependencies = vec![(vfs.config().root.join(&vfs.config().main), "")].into();
         let wanted = vfs.build_id();
         let deferred = !settings.should_compile(BuildTrigger::Initial);
         if !deferred {
@@ -233,7 +234,8 @@ impl Project {
                 tree,
                 wanted,
                 latest: None,
-                dependencies,
+                last_search_index: None,
+                dependencies: Arc::default(),
                 missing: false,
                 deferred,
                 tab_io: None,

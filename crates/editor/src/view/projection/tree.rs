@@ -67,10 +67,16 @@ pub(super) struct RowTree {
     root: Link,
     step: f64,
     seed: u64,
+    #[cfg(test)]
+    pub(super) resets: usize,
 }
 
 impl RowTree {
     pub fn reset(&mut self, text: &Rope, step: f64) {
+        #[cfg(test)]
+        {
+            self.resets += 1;
+        }
         self.step = step;
         self.root = self.estimate(text, 0..text.lines_len());
     }
@@ -152,8 +158,13 @@ impl RowTree {
     }
 
     pub fn edit(&mut self, old: &Rope, replaced: Range<usize>, new: &Rope) -> Range<usize> {
-        let start = old.offset_to_point(replaced.start).row.saturating_sub(1);
-        let end = (old.offset_to_point(replaced.end).row + 2).min(old.lines_len());
+        let start = old.offset_to_point(replaced.start).row;
+        let last = old.offset_to_point(replaced.end);
+        let inserted_end = new.len() - (old.len() - replaced.end);
+        // At a line boundary the entire following line survives if the
+        // replacement also ends at a boundary (including whole-line paste).
+        let intact = last.column == 0 && new.offset_to_point(inserted_end).column == 0;
+        let end = last.row + usize::from(!intact);
         let suffix = old.lines_len() - end;
         let replacement = self.estimate(new, start..new.lines_len() - suffix);
         self.splice(old, start..end, replacement);

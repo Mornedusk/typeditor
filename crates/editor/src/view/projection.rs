@@ -269,6 +269,32 @@ struct Group {
 }
 
 impl Group {
+    // Shaped glyph positions and caret stops are relative to each piece.
+    // Only source coordinates and cached line numbers depend on the prefix.
+    fn rebase(&mut self, bytes: isize, lines: isize) {
+        let shift = |r: &mut Range<usize>, delta| {
+            *r = r.start.saturating_add_signed(delta)..r.end.saturating_add_signed(delta);
+        };
+        self.first = self.first.saturating_add_signed(lines);
+        shift(&mut self.band, bytes);
+        for span in &mut self.spans {
+            shift(&mut span.range_utf8, bytes);
+        }
+        for item in &mut self.items {
+            shift(&mut item.source, bytes);
+        }
+        for row in &mut self.rows {
+            if lines != 0 {
+                shift(&mut row.lines, lines);
+                row.labels = Default::default();
+            }
+            shift(&mut row.source, bytes);
+            for piece in &mut row.pieces {
+                shift(&mut piece.source, bytes);
+            }
+        }
+    }
+
     fn row(&self, offset: usize, upstream: bool) -> &Row {
         let i = self.rows.partition_point(|r| {
             r.kind == RowKind::Source
@@ -276,6 +302,16 @@ impl Group {
         });
         &self.rows[i.saturating_sub(1)]
     }
+}
+
+/// The next layout must distinguish an intentional scroll offset from the
+/// absence of an anchor. Retained groups still have their pre-edit tops.
+#[derive(Default, Debug, Copy, Clone, PartialEq)]
+enum ViewAnchor {
+    #[default]
+    Infer,
+    KeepScroll,
+    Pin(usize, f64),
 }
 
 #[derive(Default)]
@@ -291,16 +327,14 @@ pub(super) struct SourceProjection {
     last_hit: Cell<Option<usize>>,
     scroll_y: f64,
     scroll_x: f32,
-    manual: bool,
     pending: Option<(usize, bool)>,
-    anchor: Option<(usize, f64)>,
+    anchor: ViewAnchor,
     dirty: bool,
     caret: usize,
     pub viewport: Bounds<Pixels>,
     pub gutter: f32,
     scale: f32,
     font: Option<gpui::Font>,
-    revision: u64,
 }
 
 impl SourceProjection {
@@ -340,8 +374,7 @@ impl SourceProjection {
 
     pub fn scroll(&mut self, dx: f32, dy: f32) {
         self.pending = None;
-        self.anchor = None;
-        self.manual = true;
+        self.anchor = ViewAnchor::KeepScroll;
         self.scroll_y = (self.scroll_y + f64::from(dy)).clamp(0., self.max_scroll());
         self.scroll_x = (self.scroll_x + dx).clamp(0., self.max_x());
     }
@@ -379,26 +412,52 @@ impl SourceProjection {
     }
 
     pub fn edit(&mut self, old: &Rope, replaced: Range<usize>, new: &Rope) {
-        let anchor = self.anchor.or_else(|| self.lock(self.caret));
-        self.anchor = anchor.map(|(byte, y)| {
-            let mapped = if byte < replaced.start {
-                byte
-            } else {
-                new.len()
-                    .saturating_sub(old.len().saturating_sub(byte.max(replaced.end)))
+        // Keep the viewport fixed for local typing, paste and history. Only
+        // offscreen changes should translate a surviving screen anchor.
+        let visible = self
+            .rows()
+            .any(|(row, _)| row.source.start <= replaced.end && replaced.start <= row.source.end);
+        self.anchor = if visible || self.anchor == ViewAnchor::KeepScroll {
+            ViewAnchor::KeepScroll
+        } else {
+            let lock = match self.anchor {
+                ViewAnchor::Pin(byte, baseline) => Some((byte, baseline)),
+                _ => self.lock(self.caret),
             };
-            (mapped, y)
-        });
-        self.frame.clear();
-        self.tops.clear();
+            match lock {
+                Some((byte, y)) if byte < replaced.start => ViewAnchor::Pin(byte, y),
+                Some((byte, y)) if byte > replaced.end => {
+                    ViewAnchor::Pin(new.len() - (old.len() - byte), y)
+                }
+                _ => ViewAnchor::KeepScroll,
+            }
+        };
         self.last_hit.set(None);
         self.upstream = None;
         let total = self.tree.total();
         if self.dirty || total.lines != old.lines_len() || total.bytes != old.len() {
+            self.frame.clear();
+            self.tops.clear();
             self.dirty = true;
             return;
         }
         let affected = self.tree.edit(old, replaced, new);
+        let bytes = new.len() as isize - old.len() as isize;
+        let lines = new.lines_len() as isize - old.lines_len() as isize;
+        let first = self
+            .frame
+            .partition_point(|g| g.first + g.metrics.lines <= affected.start);
+        let end = self.frame.partition_point(|g| g.first < affected.end);
+        self.frame.drain(first..end);
+        self.tops.drain(first..end);
+        if bytes != 0 || lines != 0 {
+            for g in self.frame.iter_mut().skip(first) {
+                // next_frame releases its references at the end of layout.
+                Rc::get_mut(g)
+                    .expect("exclusive frame between layouts")
+                    .rebase(bytes, lines);
+            }
+        }
         // The tree retains the suffix by relative length. Rebase only
         // the sparse set of multiline replacements, never every source line.
         let shift = |line| new.lines_len() - (total.lines - line);
@@ -412,6 +471,20 @@ impl SourceProjection {
             *lines = shift(lines.start)..shift(lines.end);
             true
         });
+    }
+
+    /// A conflicting edit can remove virtual review rows anchored much
+    /// farther down the document than the edited line.
+    pub fn forget_proposal(&mut self, text: &Rope, offset: usize) {
+        if self.dirty || self.tree.total().lines != text.lines_len() {
+            return;
+        }
+        let line = text.offset_to_point(offset).row;
+        self.tree.forget(text, line..line + 1);
+        if let Ok(i) = self.frame.binary_search_by_key(&line, |g| g.first) {
+            self.frame.remove(i);
+            self.tops.remove(i);
+        }
     }
 
     pub fn origin_x(&self) -> Pixels {
@@ -478,15 +551,16 @@ impl SourceProjection {
     }
 
     fn lock(&self, caret: usize) -> Option<(usize, f64)> {
-        if self.manual {
-            return None;
-        }
         if let Some((row, y)) = self.locate(caret)
             && y + f64::from(row.height) > 0.
             && y < f64::from(f32::from(self.viewport.size.height))
         {
             return Some((caret, y + f64::from(row.baseline)));
         }
+        self.first_lock()
+    }
+
+    fn first_lock(&self) -> Option<(usize, f64)> {
         self.rows().next().map(|(row, top)| {
             (
                 row.source.start,
@@ -558,6 +632,22 @@ impl SourceProjection {
         group
     }
 
+    /// Prepend one group and return the correction to positions below it.
+    /// The caller chooses whether to apply it to content or to scroll.
+    fn prepend_group(
+        &mut self,
+        shape: &Shaper,
+        frame: &mut VecDeque<Rc<Group>>,
+        start: &mut Metrics,
+    ) -> f64 {
+        let previous = self.tree.line(shape.text, start.lines - 1);
+        let group = self.measure(previous.lines, shape, f64::INFINITY, None);
+        let delta = previous.height + group.metrics.height - start.height;
+        *start = previous;
+        frame.push_front(group);
+        delta
+    }
+
     pub fn layout(
         &mut self,
         view: &EditorView,
@@ -567,25 +657,32 @@ impl SourceProjection {
     ) -> Range<usize> {
         let text = view.text();
         let head = view.selection.head_utf8.min(text.len());
-        let lock = self.anchor.take().or_else(|| self.lock(head));
         let mut items = std::mem::take(&mut self.replacements);
         replacements(view, &mut items);
         let shape = Shaper::new(view, window, bounds, font.clone(), &items);
+        let resized = self.viewport.size.width != shape.viewport.size.width;
+        let anchor = std::mem::take(&mut self.anchor);
+        let lock = match anchor {
+            ViewAnchor::KeepScroll => None,
+            ViewAnchor::Pin(byte, y) => Some((byte, y)),
+            ViewAnchor::Infer if resized => self.first_lock(),
+            ViewAnchor::Infer => self.lock(head),
+        };
         let total = self.tree.total();
         if self.dirty
             || total.lines != text.lines_len()
             || total.bytes != text.len()
-            || self.viewport.size.width != shape.viewport.size.width
             || self.font.as_ref() != Some(&font)
             || self.scale != window.scale_factor()
         {
             self.frame.clear();
             self.joined.clear();
             self.tree.reset(text, f64::from(shape.step));
-        }
-        if self.revision != view.revision().0 {
+        } else if resized {
+            // Old heights are the best estimates until each line is shaped
+            // at its new width. Only the viewport owns actual glyph buffers.
             self.frame.clear();
-            self.revision = view.revision().0;
+            self.upstream = None;
         }
         self.font = Some(font);
         self.scale = window.scale_factor();
@@ -598,12 +695,22 @@ impl SourceProjection {
         let margin = f64::from(shape.step) * 2.;
         let reveal = self.pending.take();
         let target = reveal.map(|(b, _)| b).or_else(|| lock.map(|(b, _)| b));
-        let prefix = if let Some(byte) = target {
+        let mut prefix = if let Some(byte) = target {
             self.tree
                 .line(text, text.offset_to_point(byte.min(text.len())).row)
         } else {
             self.tree.y(text, self.scroll_y.min(self.max_scroll()))
         };
+        let mut frame = std::mem::take(&mut self.next_frame);
+        let mut start = prefix;
+        if anchor == ViewAnchor::KeepScroll && reveal.is_some_and(|(_, center)| !center) {
+            // Resolve edited or rewrapped rows above the caret before deciding
+            // whether it overflows. Bound the work even for a very large paste.
+            let guard = self.scroll_y.max(prefix.height - height) - margin;
+            while start.lines > 0 && start.height > guard {
+                prefix.height += self.prepend_group(&shape, &mut frame, &mut start);
+            }
+        }
         let focus = target
             .filter(|_| view.soft_wrap || reveal.is_some())
             .map(|byte| {
@@ -644,13 +751,9 @@ impl SourceProjection {
             // viewport shrinks. Don't shape the entire newly exposed gap.
             self.scroll_y = self.scroll_y.min(prefix.height + group.metrics.height - 1.);
         }
-        self.manual = false;
         self.scroll_y = self.scroll_y.clamp(0., self.max_scroll());
-        let mut first = prefix.lines;
-        let mut next = first + group.metrics.lines;
-        let mut y = prefix.height;
-        let mut bottom = y + group.metrics.height;
-        let mut frame = std::mem::take(&mut self.next_frame);
+        let mut next = prefix.lines + group.metrics.lines;
+        let mut bottom = prefix.height + group.metrics.height;
         frame.push_back(group);
         while next < text.lines_len() && bottom < self.scroll_y + height + margin {
             let g = self.measure(next, &shape, self.scroll_y - bottom, None);
@@ -659,14 +762,9 @@ impl SourceProjection {
             frame.push_back(g);
         }
         self.scroll_y = self.scroll_y.min(self.max_scroll());
-        while first > 0 && y > self.scroll_y - margin {
-            let before = self.tree.line(text, first - 1);
-            let g = self.measure(before.lines, &shape, f64::INFINITY, None);
+        while start.lines > 0 && start.height > self.scroll_y - margin {
             // Preserve every on-screen baseline as estimates above resolve.
-            self.scroll_y += before.height + g.metrics.height - y;
-            y = before.height;
-            first = before.lines;
-            frame.push_front(g);
+            self.scroll_y += self.prepend_group(&shape, &mut frame, &mut start);
         }
         items.clear();
         self.replacements = items;
@@ -674,6 +772,7 @@ impl SourceProjection {
         frame.clear();
         self.next_frame = frame;
         self.tops.clear();
+        let mut y = start.height;
         for g in &self.frame {
             self.tops.push(y);
             y += g.metrics.height;
@@ -828,13 +927,13 @@ mod tests {
         projection.scroll(-120., -20.5);
         assert_eq!(projection.scroll_y, 40.75);
         assert_eq!(projection.origin_x(), px(40.));
-        projection.anchor = Some((8, 33.5));
+        projection.anchor = ViewAnchor::Pin(8, 33.5);
         projection.edit(&old, 2..2, &new);
-        assert_eq!(projection.anchor, Some((12, 33.5)));
+        assert_eq!(projection.anchor, ViewAnchor::Pin(12, 33.5));
         assert_eq!(projection.tree.total().height, 150.);
         projection.scroll(1000., 1000.);
         assert_eq!(projection.scroll_y, 100.);
-        assert!(projection.anchor.is_none());
+        assert_eq!(projection.anchor, ViewAnchor::KeepScroll);
         projection.edit(&new, 2..6, &old);
         projection.scroll(0., 0.);
         assert_eq!(projection.scroll_y, 80.);

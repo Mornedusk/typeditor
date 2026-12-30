@@ -180,6 +180,7 @@ impl Workbench {
         i: usize,
         j: usize,
         r: &Request,
+        w: &mut Window,
         cx: &mut Cx,
     ) -> impl IntoElement + use<> {
         let ui = self.ui();
@@ -199,6 +200,7 @@ impl Workbench {
                 cx,
                 move |s, w, cx| s.answer_request((g, i, &id), choice, w, cx),
             )
+            .text_size(px(12.))
             .debug_selector(move || selector.clone())
             .tab_index(0)
         };
@@ -215,7 +217,7 @@ impl Workbench {
             .rounded(px(8.))
             .bg(rgb(ui.bg_elevated))
             .border_1()
-            .border_color(rgb(ui.border_strong))
+            .border_color(rgb(self.theme.action_border()))
             .when(r.open(), |d| d.opacity(p))
             .child(
                 div()
@@ -227,98 +229,150 @@ impl Workbench {
                     .bg(rgb(accent)),
             );
         let frame = if p > 0. {
-            let body = col().gap_1().p_2().max_h(px(440. * p)).overflow_hidden();
+            let body = col().w_full().gap(px(8.)).p(px(10.));
             let body = match &r.content {
                 Content::Approval(a) => body
-                    .child(a.title.clone())
-                    .child(
-                        div()
-                            .id("details")
-                            .max_h(px(120.))
-                            .overflow_y_scroll()
-                            .font_family("monospace")
-                            .bg(rgb(ui.bg_canvas))
-                            .child(
-                                gpui_component::text::TextView::markdown(
-                                    "detail",
-                                    a.detail
-                                        .lines()
-                                        .map(|line| format!("    {line}\n"))
-                                        .collect::<String>(),
-                                )
-                                .selectable(true),
+                    .when(!a.title.trim().is_empty(), |d| d.child(a.title.clone()))
+                    .when(!a.detail.trim().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p(px(8.))
+                                .rounded(px(4.))
+                                .id("details")
+                                .max_h(px(120.))
+                                .overflow_y_scroll()
+                                .font_family("monospace")
+                                .bg(rgb(ui.bg_canvas))
+                                .child(
+                                    gpui_component::text::TextView::markdown(
+                                        "detail",
+                                        a.detail
+                                            .lines()
+                                            .map(|line| format!("    {line}\n"))
+                                            .collect::<String>(),
+                                    )
+                                    .selectable(true),
+                                ),
+                        )
+                    })
+                    .when(!a.options.is_empty(), |d| {
+                        d.child(
+                            row().justify_end().flex_wrap().gap(px(8.)).children(
+                                a.options
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, o)| button(Some(i), o.label.clone(), o.allow)),
                             ),
-                    )
-                    .child(
-                        row().flex_wrap().gap_1().children(
-                            a.options
-                                .iter()
-                                .enumerate()
-                                .map(|(i, o)| button(Some(i), o.label.clone(), o.allow)),
-                        ),
-                    ),
+                        )
+                    }),
                 Content::Question {
                     request: q,
                     selected,
                     custom,
                 } => body
-                    .child(q.prompt.clone())
-                    .child(
-                        col()
-                            .id("answers")
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .children(q.options.iter().enumerate().map(|(i, o)| {
-                                col()
-                                    .child(
-                                        row()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .size(px(14.))
-                                                    .rounded(px(if q.multi_select {
-                                                        4.
-                                                    } else {
-                                                        7.
-                                                    }))
-                                                    .border_1()
-                                                    .border_color(rgb(ui.text_secondary))
-                                                    .when(selected[i], |d| {
-                                                        d.child(chrome::icon(
-                                                            "check",
-                                                            12.,
-                                                            ui.text_primary,
-                                                        ))
-                                                    }),
-                                            )
-                                            .child(
-                                                button(Some(i), o.label.clone(), selected[i])
-                                                    .role(if q.multi_select {
-                                                        Role::CheckBox
-                                                    } else {
-                                                        Role::RadioButton
-                                                    })
-                                                    .aria_toggled(selected[i].into()),
-                                            ),
-                                    )
-                                    .when_some(o.description.clone(), |d, h| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(ui.text_secondary))
-                                                .child(h),
+                    .when(!q.prompt.trim().is_empty(), |d| d.child(q.prompt.clone()))
+                    .when(!q.options.is_empty(), |d| {
+                        d.child(
+                            col()
+                                .gap(px(4.))
+                                .id("answers")
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .children(q.options.iter().enumerate().map(|(i, o)| {
+                                    col()
+                                        .min_h(px(32.))
+                                        .flex_shrink_0()
+                                        .p(px(6.))
+                                        .gap(px(4.))
+                                        .rounded(px(6.))
+                                        .child(
+                                            row()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .size(px(16.))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(if q.multi_select {
+                                                            4.
+                                                        } else {
+                                                            7.
+                                                        }))
+                                                        .border_1()
+                                                        .border_color(rgb(ui.text_secondary))
+                                                        .when(selected[i], |d| {
+                                                            d.child(chrome::icon(
+                                                                "check",
+                                                                12.,
+                                                                ui.text_primary,
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    button(Some(i), o.label.clone(), selected[i])
+                                                        .min_w_0()
+                                                        .flex_shrink(1.)
+                                                        .h_auto()
+                                                        .min_h(px(20.))
+                                                        .py_0()
+                                                        .px_0()
+                                                        .whitespace_normal()
+                                                        .role(if q.multi_select {
+                                                            Role::CheckBox
+                                                        } else {
+                                                            Role::RadioButton
+                                                        })
+                                                        .aria_toggled(selected[i].into()),
+                                                ),
                                         )
-                                    })
-                            })),
-                    )
-                    .when_some(custom.as_ref(), |d, input| d.child(Input::new(input)))
+                                        .when_some(o.description.clone(), |d, h| {
+                                            d.child(
+                                                div()
+                                                    .pl(px(24.))
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(ui.text_secondary))
+                                                    .child(h),
+                                            )
+                                        })
+                                })),
+                        )
+                    })
+                    .when_some(custom.as_ref(), |d, input| {
+                        d.child(div().p(px(2.)).child(Input::new(input)))
+                    })
                     .child(
                         row()
                             .justify_end()
                             .child(button(None, self.t(K::Confirm), true)),
                     ),
             };
-            frame.child(surface::interactive(body.opacity(p), r.open()))
+            if p >= 1. {
+                frame.child(surface::interactive(body, r.open()))
+            } else {
+                // Measure at the same column width used by the settled card.
+                // Only the moving window clips; the controls keep their full size.
+                let mut content = surface::interactive(body.opacity(p), r.open());
+                let width = (self.chat_width() - px(2.)).max(px(0.));
+                let full = content.layout_as_root(
+                    size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
+                    w,
+                    cx,
+                );
+                frame.child(
+                    div().h(full.height * p).overflow_hidden().child(
+                        canvas(
+                            move |bounds, w, cx| {
+                                content.prepaint_at(bounds.origin, w, cx);
+                                content
+                            },
+                            |_, mut content, w, cx| content.paint(w, cx),
+                        )
+                        .size_full(),
+                    ),
+                )
+            }
         } else {
             frame
         };
@@ -326,6 +380,8 @@ impl Workbench {
             d.child(
                 div()
                     .pl_2()
+                    .text_size(px(12.))
+                    .text_color(rgb(ui.text_secondary))
                     .truncate()
                     .debug_selector(move || format!("{key}-settled"))
                     .child(if status.is_empty() {

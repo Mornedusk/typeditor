@@ -48,7 +48,6 @@ pub(super) struct Images {
     pub retiring: Vec<RasterKey>,
     pub uploaded: usize,
     pub deferred: bool,
-    pub stale: bool,
     pub low: bool,
 }
 
@@ -56,7 +55,6 @@ impl Images {
     pub fn clear_frame(&mut self) {
         self.shown.clear();
         self.low = false;
-        self.stale = false;
         self.deferred = false;
     }
 
@@ -69,7 +67,6 @@ impl Images {
     pub fn begin(&mut self) {
         self.uploaded = 0;
         self.deferred = false;
-        self.stale = false;
         self.low = false;
     }
 

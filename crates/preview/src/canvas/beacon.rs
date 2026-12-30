@@ -50,7 +50,7 @@ impl PreviewCanvas {
                     this.nav.probe.limits = Some(limits);
                     cx.notify();
                 } else {
-                    // A point in empty space is still a valid navigation.
+                    // The point lies outside the published page.
                     this.nav.beacon = None;
                 }
             });
@@ -158,12 +158,15 @@ fn resolve(frame: &Frame, mut mark: BeaconTarget) -> Option<(BeaconTarget, Range
         .filter_map(|run| Some((run.distance(point)?, run)))
         .min_by_key(|&(distance, _)| distance)
     else {
-        // A caller with measured dimensions can still supply a baseline
-        // when a font has no usable glyphs. Never invent a size for a point.
-        if mark.width_pt <= 0. || mark.height_pt <= 0. {
+        // Graphics, outlines at the page origin and empty margins have
+        // no text baseline. Keep zero-size targets as points for painting.
+        if mark.width_pt > 0. && mark.height_pt > 0. {
+            mark.y_pt -= 0.82 * mark.height_pt;
+        } else if !(0.0..=frame.width().to_pt()).contains(&mark.x_pt)
+            || !(0.0..=frame.height().to_pt()).contains(&mark.y_pt)
+        {
             return None;
         }
-        mark.y_pt -= 0.82 * mark.height_pt;
         return Some((mark, 0.0..frame.height().to_pt()));
     };
 
@@ -240,9 +243,10 @@ mod tests {
     }
 
     #[test]
-    fn blank_point_has_no_band_and_measured_fallback_uses_baseline() {
+    fn blank_point_keeps_its_position_and_measured_fallback_uses_baseline() {
         let frame = Frame::hard(Size::splat(Abs::pt(200.)));
-        assert!(resolve(&frame, at(12., 48.)).is_none());
+        assert_eq!(resolve(&frame, at(12., 48.)).unwrap().0, at(12., 48.));
+        assert!(resolve(&frame, at(201., 48.)).is_none());
         let mark = BeaconTarget {
             width_pt: 29.,
             height_pt: 10.,

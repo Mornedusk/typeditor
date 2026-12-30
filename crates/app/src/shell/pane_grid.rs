@@ -11,8 +11,33 @@ fn snap(x: f32, scale: f32) -> f32 {
 
 pub(super) const SWITCHER_HEIGHT: f32 = 36.;
 pub(super) const WRITE_HEADER_HEIGHT: f32 = 48.;
-pub(super) const DEFAULT_ASSISTANT: f32 = 340.;
 pub(super) const MIN_ASSISTANT: f32 = 260.;
+
+impl Dock {
+    // Resolve preferences against the full window before applying the grid's
+    // temporary space constraints. Only a user drag writes a pixel preference.
+    fn preferred(self, settings: &super::Settings, width: f32, height: f32) -> f32 {
+        match self {
+            Self::Sidebar => settings
+                .sidebar_width
+                .unwrap_or((width * 0.165).clamp(METRICS.sidebar_width, 340.)),
+            Self::Assistant => settings
+                .assistant_width
+                .unwrap_or((width * 0.24).clamp(320., 480.)),
+            Self::Drawer => settings
+                .drawer_height
+                .unwrap_or((height * 0.26).clamp(METRICS.drawer_height, 320.)),
+        }
+    }
+
+    pub(super) fn set_size(self, settings: &mut super::Settings, value: Option<f32>) {
+        match self {
+            Self::Sidebar => settings.sidebar_width = value,
+            Self::Assistant => settings.assistant_width = value,
+            Self::Drawer => settings.drawer_height = value,
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) enum Axis {
     Vertical,
@@ -75,7 +100,6 @@ pub(super) struct Grip {
     pub initial: f32,
     pub min: f32,
     pub max: f32,
-    pub reset: Option<f32>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Split {
@@ -197,19 +221,16 @@ impl PaneGrid {
                 initial: self.dock - self.gap,
                 min: SidebarModel::MIN_WIDTH,
                 max: self.sidebar_max,
-                reset: Some(METRICS.sidebar_width),
             },
             Dock::Assistant => Grip {
                 initial: self.assistant_slot - self.gap,
                 min: MIN_ASSISTANT,
                 max: self.assistant_max,
-                reset: Some(DEFAULT_ASSISTANT),
             },
             Dock::Drawer => Grip {
                 initial: self.drawer_slot - self.gap,
                 min: METRICS.drawer_min_height,
                 max: self.drawer_max,
-                reset: None,
             },
         }
     }
@@ -386,7 +407,6 @@ impl PaneGrid {
                     initial: editor,
                     min: METRICS.editor_min_width,
                     max: usable - METRICS.preview_min_width,
-                    reset: Some(usable * METRICS.editor_fraction),
                 },
             }),
         };
@@ -405,28 +425,39 @@ impl super::Workbench {
                 LayoutPreset::Review => true,
             };
         let old = layout.grid;
+        let width = f32::from(size.width);
+        let height = f32::from(size.height);
+        let preferred = |dock: Dock| dock.preferred(&self.settings, width, height);
+        let sidebar = self.session.sidebar.read(cx).model().preferred_placement();
         let mut grid = PaneGrid::solve(
-            f32::from(size.width),
+            width,
             if project {
                 layout.preset
             } else {
                 LayoutPreset::Split
             },
             preview,
-            self.session.sidebar.read(cx).model().preferred_placement(),
-            self.assistant.open.then_some(self.settings.assistant_width),
+            Placement {
+                width: preferred(Dock::Sidebar),
+                ..sidebar
+            },
+            self.assistant.open.then(|| preferred(Dock::Assistant)),
             layout.resize.and_then(super::resize::Resize::dock),
         );
-        if old.sidebar_max != grid.sidebar_max || old.center == 0. {
+        let side_width = grid.sidebar_width.max(SidebarModel::MIN_WIDTH);
+        if old.sidebar_max != grid.sidebar_max || old.center == 0. || sidebar.width != side_width {
             self.session.sidebar.update(cx, |side, cx| {
-                side.update_model(cx, |m| m.fit(grid.sidebar_max))
+                side.update_model(cx, |m| {
+                    m.fit(grid.sidebar_max);
+                    m.resize(side_width);
+                })
             });
         }
         grid.assistant_docked &= project;
         if !self.assistant.open {
             grid.assistant_width = old.assistant_width;
         }
-        grid.height = (f32::from(size.height)
+        grid.height = (height
             - METRICS.title_bar_height
             - if project && layout.preset == LayoutPreset::Write {
                 0.
@@ -442,11 +473,8 @@ impl super::Workbench {
         let space = grid.height - WORKSPACE_MIN_HEIGHT - GAP;
         grid.drawer_overlay = space < METRICS.drawer_min_height;
         grid.drawer_max = space.max(METRICS.drawer_min_height);
-        grid.drawer_height = self
-            .session
-            .drawer
-            .height
-            .clamp(METRICS.drawer_min_height, grid.drawer_max);
+        grid.drawer_height =
+            preferred(Dock::Drawer).clamp(METRICS.drawer_min_height, grid.drawer_max);
         let font = self.settings.editor_theme().metrics().editor_font_size;
         let target = if project {
             grid.preview_target(layout, font)
@@ -478,6 +506,58 @@ impl super::Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_dock_defaults_migrate_once_and_custom_sizes_are_preserved() {
+        let dir = crate::shell::tests::Temp::new();
+        let path = dir.0.join("settings.json");
+        let load = || crate::shell::Settings::load_from(path.clone());
+        for width in [340., 412.] {
+            std::fs::write(&path, serde_json::json!({
+                "sidebar_width":240., "assistant_width":width, "drawer_height":METRICS.drawer_height
+            }).to_string()).unwrap();
+            let mut settings = load();
+            assert_eq!(
+                (settings.sidebar_width, settings.drawer_height),
+                (None, None)
+            );
+            for (w, auto) in [(1680., 403.2), (1920., 460.8), (2560., 480.)] {
+                let expected = if width == 340. { auto } else { width };
+                assert!((Dock::Assistant.preferred(&settings, w, 1080.) - expected).abs() < 0.001);
+            }
+            settings.assistant_width = Some(340.);
+            std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(load().assistant_width, Some(340.));
+        }
+    }
+
+    #[test]
+    fn automatic_dock_sizes_track_the_viewport_until_dragged_and_resume_on_reset() {
+        let mut settings = crate::shell::Settings::default();
+        let panels = [Dock::Sidebar, Dock::Assistant, Dock::Drawer];
+        let windows = [
+            (1280., 720., [240., 320., 187.2]),
+            (1680., 1050., [277.2, 403.2, 273.]),
+            (1920., 1080., [316.8, 460.8, 280.8]),
+            (2560., 1440., [340., 480., 320.]),
+        ];
+        for manual in [None, Some([385., 540., 367.]), None] {
+            for (i, dock) in panels.into_iter().enumerate() {
+                dock.set_size(&mut settings, manual.map(|values| values[i]));
+            }
+            for (width, height, auto) in windows {
+                for (dock, expected) in panels.into_iter().zip(manual.unwrap_or(auto)) {
+                    let actual = dock.preferred(&settings, width, height);
+                    assert!(
+                        (actual - expected).abs() < 0.001,
+                        "{width}×{height}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+        assert_eq!(METRICS.editor_fraction, 0.5);
+    }
+
     #[test]
     fn four_panes_reserve_gaps_and_shrink_only_to_usable_limits() {
         let grid = |w, priority| {

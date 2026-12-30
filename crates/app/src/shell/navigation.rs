@@ -16,7 +16,12 @@ pub(super) struct ForwardJump {
     pub explicit: bool,
 }
 
-#[cfg(feature = "desktop")]
+#[derive(Clone, Copy)]
+pub(super) enum SourceJump {
+    Explicit(usize),
+    FromPreview { byte: usize, at: u64 },
+}
+
 fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
     BeaconTarget {
         page_1based: pos.page_1based,
@@ -26,6 +31,70 @@ fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
         height_pt: 0.,
         started_at_ms,
     }
+}
+
+#[cfg(feature = "desktop")]
+fn resolve_position(
+    compiler: &Compiler,
+    lease: &IdeLease,
+    mut q: CursorQuery,
+    page: u32,
+    explicit: bool,
+) -> Option<PagePosition> {
+    let hit = |query| {
+        let hits = compiler.jump_from_cursor(query).ok()?;
+        typeditor_core::compiler::nearest_visible(&hits, page..=page, page)
+    };
+    let snapshot = &lease.snapshot;
+    q.build_id = snapshot.id;
+    let exact = hit(q);
+    if !explicit || exact.is_some() {
+        return exact;
+    }
+
+    // Heading markers and diagnostic spans can be non-printing syntax.
+    // Resolve them only within the leased, displayed document.
+    let heading = snapshot
+        .outline
+        .iter()
+        .filter(|e| e.file_id == q.file_id && e.byte_offset <= q.byte_offset && e.page.is_some())
+        .max_by_key(|e| e.byte_offset);
+    let source = lease.world.source(q.file_id).ok()?;
+    q.rev = snapshot.source_map.get(&q.file_id)?.rev;
+    let offset = source
+        .text()
+        .floor_char_boundary(q.byte_offset.min(source.text().len()));
+    let root = typst_syntax::LinkedNode::new(source.root());
+    let leaf = root
+        .leaf_at(offset, typst_syntax::Side::After)
+        .or_else(|| root.leaf_at(offset, typst_syntax::Side::Before))?;
+    let next = std::iter::successors(Some(leaf.clone()), |n| n.next_leaf());
+    let prev = std::iter::successors(Some(leaf), |n| n.prev_leaf());
+    [
+        next.take(24)
+            .find(|n| n.kind() == typst_syntax::SyntaxKind::Text),
+        prev.take(24)
+            .find(|n| n.kind() == typst_syntax::SyntaxKind::Text),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|n| n.offset().abs_diff(offset))
+    .and_then(|node| {
+        hit(CursorQuery {
+            byte_offset: node.offset(),
+            ..q
+        })
+    })
+    .filter(|pos| {
+        heading.is_none_or(|h| h.byte_offset != offset || h.page == Some(pos.page_1based))
+    })
+    .or_else(|| {
+        Some(PagePosition {
+            page_1based: heading?.page?,
+            x_pt: 0.,
+            y_pt: 0.,
+        })
+    })
 }
 
 impl Workbench {
@@ -89,12 +158,10 @@ impl Workbench {
                     self.load(ProjectConfig::new(root, entry), true, w, cx)
                 }
             }
-            AppIntent::JumpToSource(loc) => {
-                self.navigate(loc.path, Some((loc.byte_offset, self.now())), w, cx)
-            }
+            AppIntent::JumpToSource(loc) => self.navigate(loc.path, Some(loc.byte_offset), w, cx),
             AppIntent::JumpToPage(pos) => {
                 self.show_preview(w, cx);
-                self.preview(PreviewCommand::Jump(pos), cx)
+                self.preview(PreviewCommand::Beacon(beacon(pos, self.now())), cx)
             }
             AppIntent::InsertText(text) => {
                 if let Some(v) = self.editor() {
@@ -122,7 +189,9 @@ impl Workbench {
                             && editor.read(cx).revision() == rev
                         {
                             match edit {
-                                ImportEdit::Locate(byte) => s.jump(byte, s.now(), w, cx),
+                                ImportEdit::Locate(byte) => {
+                                    s.jump(byte, s.now(), w, cx);
+                                }
                                 ImportEdit::Insert { byte_offset, text } => {
                                     editor.update(cx, |v, cx| {
                                         v.insert_text(Some(byte_offset..byte_offset), &text, w, cx)
@@ -175,11 +244,11 @@ impl Workbench {
     pub(super) fn navigate(
         &mut self,
         path: PathBuf,
-        jump: Option<(usize, u64)>,
+        byte: Option<usize>,
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        self.navigate_target(path, jump, None, w, cx)
+        self.navigate_target(path, byte.map(SourceJump::Explicit), None, w, cx)
     }
     fn reveal_lines(&mut self, lines: (usize, usize), w: &mut Window, cx: &mut Cx) {
         let Some(view) = self.editor() else { return };
@@ -195,7 +264,7 @@ impl Workbench {
     pub(super) fn navigate_target(
         &mut self,
         path: PathBuf,
-        jump: Option<(usize, u64)>,
+        jump: Option<SourceJump>,
         lines: Option<(usize, usize)>,
         w: &mut Window,
         cx: &mut Cx,
@@ -225,8 +294,8 @@ impl Workbench {
             if let Some(lines) = lines {
                 self.reveal_lines(lines, w, cx);
             }
-            if let Some((byte, at)) = jump {
-                self.jump(byte, at, w, cx)
+            if let Some(target) = jump {
+                self.reveal_source(target, w, cx)
             }
             return;
         }
@@ -267,17 +336,47 @@ impl Workbench {
             if let Some(lines) = lines {
                 s.reveal_lines(lines, w, cx);
             }
-            if let Some((byte, at)) = jump {
-                s.jump(byte, at, w, cx)
+            if let Some(target) = jump {
+                s.reveal_source(target, w, cx)
             }
         })
     }
 
-    pub(super) fn jump(&mut self, byte: usize, at: u64, w: &mut Window, cx: &mut Cx) {
-        let Some(tab) = self.active() else { return };
+    fn reveal_source(&mut self, target: SourceJump, w: &mut Window, cx: &mut Cx) {
+        let byte = match target {
+            SourceJump::FromPreview { byte, at } => {
+                self.jump(byte, at, w, cx);
+                return;
+            }
+            SourceJump::Explicit(byte) => byte,
+        };
+        if !self.jump(byte, self.now(), w, cx) {
+            return;
+        }
+        // SelectionChanged cancels old follow requests. Start this explicit
+        // request only after that event, including when a tab was just loaded.
+        let serial = self.nav.nav_serial;
+        let weak = cx.weak_entity();
+        w.defer(cx, move |w, cx| {
+            let _ = weak.update(cx, |s, cx| {
+                if s.nav.nav_serial == serial
+                    && s.editor()
+                        .is_some_and(|e| e.read(cx).selection().head_utf8 == byte)
+                {
+                    s.jump_to_preview(w, cx);
+                    s.focus_editor(w, cx);
+                }
+            });
+        });
+    }
+
+    pub(super) fn jump(&mut self, byte: usize, at: u64, w: &mut Window, cx: &mut Cx) -> bool {
+        let Some(tab) = self.active() else {
+            return false;
+        };
         let Some((line, col)) = coordinates(&tab.view.read(cx).snapshot(), byte) else {
             self.notify_error(K::WaitingForLayout, "", cx);
-            return;
+            return false;
         };
         let loc = SourceLocation {
             file_id: tab.id,
@@ -293,7 +392,7 @@ impl Workbench {
         };
         let now = self.now();
         tab.view
-            .update(cx, |v, cx| v.jump_to(&loc, &pulse, now, w, cx));
+            .update(cx, |v, cx| v.jump_to(&loc, &pulse, now, w, cx))
     }
 
     pub(super) fn selection(&self, cx: &mut Cx) {
@@ -397,11 +496,11 @@ impl Workbench {
             {
                 return;
             }
-            let Some(sequence) = p
+            let Some((build, sequence)) = p
                 .current()
                 .and_then(|b| b.last_success.as_ref())
-                .filter(|snapshot| snapshot.id == q.build_id)
-                .map(|snapshot| snapshot.sequence)
+                .filter(|snapshot| explicit || snapshot.id == q.build_id)
+                .map(|snapshot| (snapshot.id, snapshot.sequence))
             else {
                 self.nav.settled = Some(jump);
                 return;
@@ -414,10 +513,10 @@ impl Workbench {
                 w,
                 cx,
                 move || {
-                    compiler.ide_lease(q.build_id, sequence).ok()?;
-                    let hits = compiler.jump_from_cursor(q).ok()?;
-                    compiler.ide_lease(q.build_id, sequence).ok()?;
-                    typeditor_core::compiler::nearest_visible(&hits, page..=page, page)
+                    let lease = compiler.ide_lease(build, sequence).ok()?;
+                    let pos = resolve_position(&compiler, &lease, q, page, explicit);
+                    compiler.ide_lease(build, sequence).ok()?;
+                    pos
                 },
                 move |s, pos, _, cx| {
                     let (Some(canvas), Some(editor), Some(p), Some(pos)) =
@@ -432,7 +531,7 @@ impl Workbench {
                         || p.current()
                             .and_then(|b| b.last_success.as_ref())
                             .is_none_or(|snapshot| {
-                                (snapshot.id, snapshot.sequence) != (q.build_id, sequence)
+                                (snapshot.id, snapshot.sequence) != (build, sequence)
                             })
                         || sel.file_id != q.file_id
                         || sel.rev != q.rev
@@ -444,7 +543,11 @@ impl Workbench {
                     }
                     let target = beacon(pos, s.now());
                     canvas.update(cx, |v, cx| {
-                        v.command(PreviewCommand::Beacon(target));
+                        if explicit {
+                            v.command(PreviewCommand::Beacon(target));
+                        } else {
+                            v.follow(q.build_id, Some(target));
+                        }
                         cx.notify()
                     });
                 },
@@ -500,9 +603,13 @@ impl Workbench {
                             .as_ref()
                             .is_some_and(|p| p.accepts_source((*build_id, *sequence)))
                         {
-                            s.navigate(
+                            s.navigate_target(
                                 loc.path.clone(),
-                                Some((loc.byte_offset, pulse.started_at_ms)),
+                                Some(SourceJump::FromPreview {
+                                    byte: loc.byte_offset,
+                                    at: pulse.started_at_ms,
+                                }),
+                                None,
                                 w,
                                 cx,
                             )

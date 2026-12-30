@@ -9,10 +9,14 @@ use typeditor_editor::view::{
     MathDialect, MathSnippetCompiler, MathSnippetKey, RenderedMathSnippet,
 };
 const LIMIT: usize = 192;
+// Plans are requested by the virtual list, so visiting a turn promotes
+// its markup and all of its fences together.
+const MAX_PLANS: usize = 64;
 pub(in crate::shell) struct MathCache {
     compiler: Arc<Mutex<MathSnippetCompiler>>,
     rendered: LruCache<Arc<MathSnippetKey>, RenderedMathSnippet>,
-    plans: HashMap<usize, Plan>,
+    plans: LruCache<usize, Plan>,
+    highlight_bytes: usize,
     scanning: HashSet<usize>,
     visible: HashSet<Arc<MathSnippetKey>>,
     compiling: bool,
@@ -26,7 +30,8 @@ impl Default for MathCache {
             last_scroll: Default::default(),
             compiler: Default::default(),
             rendered: LruCache::new(NonZeroUsize::new(LIMIT).expect("non-zero cache capacity")),
-            plans: Default::default(),
+            plans: LruCache::new(NonZeroUsize::new(MAX_PLANS).expect("non-zero plan capacity")),
+            highlight_bytes: 0,
             scanning: Default::default(),
             visible: Default::default(),
             compiling: false,
@@ -35,12 +40,25 @@ impl Default for MathCache {
     }
 }
 struct Plan {
-    source: SharedString,
+    fences: highlight::Fences,
+    highlighter: Option<highlight::Highlighter>,
+    source_len: usize,
     markup: SharedString,
     formulas: Arc<Vec<(Arc<MathSnippetKey>, String)>>,
     style: (u32, u32),
 }
-fn code_ranges(node: &Node, out: &mut Vec<Range<usize>>) {
+fn code_ranges(
+    node: &Node,
+    out: &mut Vec<Range<usize>>,
+    fences: &mut highlight::Fences,
+    previous: &highlight::Fences,
+    theme: Theme,
+) {
+    if let Node::Code(code) = node
+        && let Some(lang) = code.lang.as_deref()
+    {
+        fences.add(previous, lang, &code.value, *theme.syntax());
+    }
     if matches!(
         node,
         Node::Code(_) | Node::InlineCode(_) | Node::Link(_) | Node::Image(_)
@@ -50,15 +68,21 @@ fn code_ranges(node: &Node, out: &mut Vec<Range<usize>>) {
         }
     } else if let Some(children) = node.children() {
         for child in children {
-            code_ranges(child, out)
+            code_ranges(child, out, fences, previous, theme)
         }
     }
 }
-fn scan(source: SharedString, style: (u32, u32)) -> Plan {
+fn scan(
+    source: SharedString,
+    style: (u32, u32),
+    theme: Theme,
+    previous: highlight::Fences,
+) -> Plan {
+    let mut fences = highlight::Fences::default();
     use std::fmt::Write;
     let mut ranges = Vec::new();
     if let Ok(tree) = markdown::to_mdast(&source, &markdown::ParseOptions::default()) {
-        code_ranges(&tree, &mut ranges)
+        code_ranges(&tree, &mut ranges, &mut fences, &previous, theme)
     }
     let mut spans = ranges.into_iter().peekable();
     let mut formulas = vec![];
@@ -133,15 +157,31 @@ fn scan(source: SharedString, style: (u32, u32)) -> Plan {
         formulas.push((Arc::new(key), source[i..start].to_string()));
         i = start;
     }
-    markup.push_str(&source[start..]);
+    if !formulas.is_empty() {
+        markup.push_str(&source[start..]);
+    }
     Plan {
-        source,
+        highlighter: fences.callback(),
+        fences,
+        source_len: source.len(),
         markup: markup.into(),
         style,
         formulas: Arc::new(formulas),
     }
 }
 impl MathCache {
+    fn remember(&mut self, i: usize, plan: Plan) {
+        self.highlight_bytes += plan.fences.bytes;
+        if let Some((_, old)) = self.plans.push(i, plan) {
+            self.highlight_bytes -= old.fences.bytes;
+        }
+        while self.highlight_bytes > highlight::MAX_HIGHLIGHT_CACHE_BYTES {
+            let Some((_, old)) = self.plans.pop_lru() else {
+                break;
+            };
+            self.highlight_bytes -= old.fences.bytes;
+        }
+    }
     pub(super) fn clear(&mut self, w: &mut Window, cx: &mut App) {
         self.retire(Some(w), cx)
     }
@@ -150,6 +190,7 @@ impl MathCache {
             snippet.retire(w.as_deref_mut(), cx)
         }
         self.plans.clear();
+        self.highlight_bytes = 0;
         self.cancel_pending();
     }
     pub(super) fn cancel_pending(&mut self) {
@@ -158,6 +199,9 @@ impl MathCache {
         self.unsupported.clear();
         self.compiling = false;
     }
+    pub(super) fn highlighter(&self, i: usize) -> Option<highlight::Highlighter> {
+        self.plans.peek(&i)?.highlighter.clone()
+    }
     pub(super) fn extensions(
         &self,
         i: usize,
@@ -165,16 +209,16 @@ impl MathCache {
         weak: WeakEntity<Workbench>,
         ext: MarkdownExtensions,
     ) -> (SharedString, MarkdownExtensions) {
-        let Some(plan) = self.plans.get(&i) else {
+        let Some(plan) = self.plans.peek(&i) else {
             return (source, ext);
         };
-        if plan.formulas.is_empty() || source.len() < plan.source.len() {
+        if plan.formulas.is_empty() || source.len() < plan.source_len {
             return (source, ext);
         }
-        let markup = if source.len() == plan.source.len() {
+        let markup = if source.len() == plan.source_len {
             plan.markup.clone()
         } else {
-            format!("{}{}", plan.markup, &source[plan.source.len()..]).into()
+            format!("{}{}", plan.markup, &source[plan.source_len..]).into()
         };
         let plugin = |block| MathRun {
             block,
@@ -196,23 +240,33 @@ impl Workbench {
         let c = &mut chat.math;
         if m.text.is_empty()
             || c.plans.get(&i).is_some_and(|p| {
-                p.style == style && p.source.len() == m.text.tail.len() + m.text.frozen.len()
+                p.style == style && p.source_len == m.text.tail.len() + m.text.frozen.len()
             })
             || !c.scanning.insert(i)
         {
             return;
         }
         let source = m.text.display();
+        let previous = c
+            .plans
+            .get(&i)
+            .filter(|plan| plan.style.0 == style.0)
+            .map(|plan| plan.fences.clone())
+            .unwrap_or_default();
+        let theme = self.theme;
         let generation = self.live.generation;
         work(
             w,
             cx,
-            move || scan(source, style),
-            move |s, plan, _, cx| {
+            move || scan(source, style, theme, previous),
+            move |s, plan, w, cx| {
                 if s.live.generation == generation {
                     let c = &mut s.assistant.chat.math;
                     c.scanning.remove(&i);
-                    c.plans.insert(i, plan);
+                    c.remember(i, plan);
+                    // Compare the finished scan with the latest tail and style.
+                    // prepare_math is idempotent when no delta arrived.
+                    s.prepare_math(i, w, cx);
                     cx.notify();
                 }
             },
@@ -227,13 +281,13 @@ impl Workbench {
             c.unsupported.clear();
             c.last_scroll = offset;
         }
-        let visible = std::mem::take(&mut c.visible);
-        c.unsupported.retain(|key| visible.contains(key));
         if c.compiling {
             return;
         }
-        let missing: Vec<_> = visible
-            .into_iter()
+        c.unsupported.retain(|key| c.visible.contains(key));
+        let missing: Vec<_> = c
+            .visible
+            .drain()
             .filter(|key| !c.rendered.promote(key) && !c.unsupported.contains(key))
             .collect();
         if missing.is_empty() {
@@ -272,6 +326,9 @@ impl Workbench {
                     } else {
                         c.unsupported.insert(key);
                     }
+                }
+                if !c.visible.is_empty() {
+                    s.compile_visible(w, cx);
                 }
                 cx.notify();
             },
@@ -371,7 +428,7 @@ impl MarkdownPlugin for MathRun {
             .inset_0(),
         );
         if !self.block {
-            return body.into_any_element();
+            return body.px(px(prompt::INLINE_GAP)).into_any_element();
         }
         row()
             .w_full()
@@ -446,6 +503,75 @@ impl MathCache {
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 #[::core::prelude::v1::test]
+fn streaming_scans_and_inflight_batches_converge_on_every_formula() {
+    use super::super::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Math");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(600.);
+            s.assistant.chat.messages.push(Message::default());
+            let chunks = [
+                r"$$\nabla \cdot \mathbf{E} = \rho / \varepsilon_0$$",
+                "\n\n",
+                r"$$\nabla \cdot \mathbf{B} = 0$$",
+                "\n\n",
+                r"$c = (\mu_0\varepsilon_0)^{-1/2}$",
+                r" and $\mathbf{E}$",
+                r" and $\mathbf{B}$",
+            ];
+            for chunk in chunks {
+                s.assistant.chat.messages[0].text.tail.push_str(chunk);
+                s.prepare_math(0, w, cx);
+            }
+            assert!(s.assistant.chat.math.scanning.contains(&0));
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let c = &mut s.assistant.chat.math;
+            let formulas = c.plans.peek(&0).unwrap().formulas.clone();
+            assert_eq!(formulas.len(), 5);
+            assert_eq!(
+                c.plans.peek(&0).unwrap().source_len,
+                s.assistant.chat.messages[0].text.display().len()
+            );
+            for (k, _) in formulas.iter() {
+                let c = &mut s.assistant.chat.math;
+                c.rendered
+                    .pop(k)
+                    .expect("compiled on first paint")
+                    .retire(Some(w), cx);
+                c.visible.insert(k.clone());
+                s.compile_visible(w, cx);
+            }
+            assert!(s.assistant.chat.math.compiling);
+            assert_eq!(s.assistant.chat.math.visible.len(), 4);
+        })
+    });
+    v.run_until_parked();
+    for id in [
+        "vector-formula-0",
+        "vector-formula-1",
+        "vector-formula-2",
+        "vector-formula-3",
+        "vector-formula-4",
+    ] {
+        assert!(v.debug_bounds(id).is_some(), "{id}");
+    }
+    v.update(|_, cx| {
+        let c = &shell.read(cx).assistant.chat.math;
+        assert_eq!(c.rendered.len(), 5);
+        assert!(c.visible.is_empty() && !c.compiling && c.scanning.is_empty());
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
 fn visible_math_rehydrates_when_scrolling_across_capacity_dpi_and_theme() {
     use super::super::tests::{WORKFLOW, project_window};
     let _lane = WORKFLOW.lock();
@@ -453,7 +579,7 @@ fn visible_math_rehydrates_when_scrolling_across_capacity_dpi_and_theme() {
     v.update(|_, cx| {
         shell.update(cx, |s, cx| {
             s.assistant.open = true;
-            s.settings.assistant_width = 520.;
+            s.settings.assistant_width = Some(520.);
             for i in 0..30 {
                 let source = (i * 10..i * 10 + 10)
                     .map(|j| format!("$x + {j}$"))
@@ -486,8 +612,8 @@ fn visible_math_rehydrates_when_scrolling_across_capacity_dpi_and_theme() {
         v.update(|_, cx| {
             let c = &shell.read(cx).assistant.chat.math;
             assert!(c.rendered.len() <= LIMIT);
-            assert_eq!(c.plans[&i].formulas.len(), 10);
-            for (k, _) in c.plans[&i].formulas.iter() {
+            assert_eq!(c.plans.peek(&i).unwrap().formulas.len(), 10);
+            for (k, _) in c.plans.peek(&i).unwrap().formulas.iter() {
                 assert!(c.rendered.contains(k), "scroll to {i}, missing {k:?}");
             }
         });
@@ -508,14 +634,138 @@ fn visible_math_rehydrates_when_scrolling_across_capacity_dpi_and_theme() {
         v.update(|_, cx| {
             let s = shell.read(cx);
             let c = &s.assistant.chat.math;
-            assert_eq!(c.plans[&0].style, (s.ui().text_primary, scale.to_bits()));
+            assert_eq!(
+                c.plans.peek(&0).unwrap().style,
+                (s.ui().text_primary, scale.to_bits())
+            );
             assert!(
-                c.plans[&0]
+                c.plans
+                    .peek(&0)
+                    .unwrap()
                     .formulas
                     .iter()
                     .all(|(k, _)| c.rendered.contains(k))
             );
             assert!(c.rendered.len() <= LIMIT);
+        });
+    }
+    app.quit();
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn python_fence_keeps_distinct_themed_spans() {
+    let code = "def greet():\n    # note\n    return '世界', 42";
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let theme = Theme::new(mode);
+        let plan = scan(
+            format!("~~~python\n{code}\n~~~").into(),
+            (theme.ui().text_primary, 1f32.to_bits()),
+            theme,
+            Default::default(),
+        );
+        let block = gpui_base::text::CodeBlock::from_code(code, Some("python"));
+        let spans = plan.highlighter.unwrap()(&block);
+        let c = theme.syntax();
+        for (token, color) in [
+            ("def", c.keyword),
+            ("greet", c.function),
+            ("note", c.comment),
+            ("世界", c.string),
+            ("42", c.number),
+        ] {
+            let offset = code.find(token).unwrap();
+            let style = spans
+                .iter()
+                .find(|(range, _)| range.contains(&offset))
+                .unwrap()
+                .1;
+            assert_eq!(style.color, Some(rgb(color).into()), "{token}: {spans:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn plan_lru_accounts_replacement_and_evicts_by_fence_bytes() {
+    let theme = Theme::new(ThemeMode::Dark);
+    let mut cache = MathCache::default();
+    let style = (theme.ui().text_primary, 1f32.to_bits());
+    let code = "let x = 42;\n".repeat(96);
+    let block =
+        gpui_base::text::CodeBlock::from_code(format!("// 0\n{}", code.trim_end()), Some("rust"));
+    let mut stale = None;
+    for i in 0..32 {
+        let plan = scan(
+            format!("~~~rust\n// {i}\n{code}~~~").into(),
+            style,
+            theme,
+            Default::default(),
+        );
+        assert!(plan.fences.bytes > 0 && plan.markup.is_empty());
+        cache.remember(i, plan);
+        if i == 0 {
+            stale = cache.highlighter(0);
+            assert!(!stale.as_ref().unwrap()(&block).is_empty());
+        }
+        assert!(cache.highlight_bytes <= highlight::MAX_HIGHLIGHT_CACHE_BYTES);
+    }
+    assert!(!cache.plans.contains(&0));
+    assert!(stale.unwrap()(&block).is_empty());
+    let previous = cache.highlight_bytes;
+    let cost = cache.plans.peek(&31).unwrap().fences.bytes;
+    cache.remember(31, scan("plain".into(), style, theme, Default::default()));
+    assert_eq!(cache.highlight_bytes, previous - cost);
+    assert!(cache.highlighter(31).is_none());
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn revisiting_evicted_turn_regenerates_both_math_and_code() {
+    use super::super::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Math");
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(520.);
+            for i in 0..MAX_PLANS + 8 {
+                s.assistant.chat.messages.push(Message {
+                    text: Block {
+                        frozen: format!("$x + {i}$\n\n~~~python\nvalue = {i}\n~~~").into(),
+                        ..Default::default()
+                    },
+                    completed: Some((Duration::ZERO, "10:00".into())),
+                    ..Default::default()
+                });
+            }
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    for i in (0..MAX_PLANS + 8).chain([0]) {
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant.chat.scroll.scroll_to(ListOffset {
+                    item_ix: i,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let c = &shell.read(cx).assistant.chat.math;
+            assert!(c.plans.len() <= MAX_PLANS);
+            if i == MAX_PLANS + 7 {
+                assert!(!c.plans.contains(&0));
+            }
+            let plan = c.plans.peek(&i).unwrap();
+            assert_eq!(plan.formulas.len(), 1);
+            assert!(c.rendered.contains(&plan.formulas[0].0));
+            let block =
+                gpui_base::text::CodeBlock::from_code(format!("value = {i}"), Some("python"));
+            assert!(!c.highlighter(i).unwrap()(&block).is_empty());
         });
     }
     app.quit();

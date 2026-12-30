@@ -266,8 +266,9 @@ impl EditorView {
             .merge(range.start, self.committed.len() - range.end);
         if !self.review.0.is_empty() {
             self.chrome.action_hover = None;
-            self.review.edit(range.clone(), inserted.len());
-            self.projection.invalidate();
+            self.review.edit(range.clone(), inserted.len(), |at| {
+                self.projection.forget_proposal(&self.committed, at);
+            });
         }
         self.chrome.map.edit(&self.committed, range.clone(), &next);
         self.clusters.edit(range.clone(), inserted.len(), &next);
@@ -354,7 +355,8 @@ impl EditorView {
         if let Some(p) = self.preedit.take() {
             self.marked = None;
             self.composing = false;
-            self.projection.invalidate();
+            let (_, projected) = p.unchanged.ranges(self.committed.len(), p.text.len());
+            self.projection.edit(&p.text, projected, &self.committed);
             self.select(p.original.0, p.original.1, false, w, cx);
             w.notify_text_input_changed(&self.focus);
         }
@@ -375,7 +377,8 @@ impl EditorView {
         let p = self
             .preedit
             .get_or_insert_with(|| Preedit::new(&self.committed, original));
-        let Some(mark) = p.update(range, s) else {
+        let old = p.text.clone();
+        let Some(mark) = p.update(range.clone(), s) else {
             return;
         };
         let base = p.text.offset_to_offset_utf16(mark.start);
@@ -388,7 +391,7 @@ impl EditorView {
         let (a, h) = selected.map_or((mark.end, mark.end), |r| (offset(r.start), offset(r.end)));
         self.composing = true;
         self.marked = Some(mark);
-        self.projection.invalidate();
+        self.projection.edit(&old, range, &p.text);
         self.select(a, h, false, w, cx);
         w.notify_text_input_changed(&self.focus);
     }
@@ -404,7 +407,8 @@ impl EditorView {
             self.composing = false;
             self.selection.anchor_utf8 = p.original.0;
             self.selection.head_utf8 = p.original.1;
-            self.projection.invalidate();
+            let (_, projected) = p.unchanged.ranges(self.committed.len(), p.text.len());
+            self.projection.edit(&p.text, projected, &self.committed);
             let Some(mark) = p.update(range, value) else {
                 cx.notify();
                 return;

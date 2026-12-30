@@ -66,6 +66,7 @@ rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 smallvec = "1"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tempfile = "3"
 thiserror = "2"

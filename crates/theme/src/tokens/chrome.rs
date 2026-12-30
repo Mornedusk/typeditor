@@ -74,6 +74,13 @@ impl Theme {
     pub const fn toolbar_hover_bg(self) -> Rgb {
         self.pair(0x2E2F30, 0xEDEDED)
     }
+    /// Solid ink sits on the window channel, independently of pane materials.
+    pub const fn grip_hover(self) -> Rgb {
+        self.pair(0x5B8FF9, 0x2459C7)
+    }
+    pub const fn action_border(self) -> Rgb {
+        self.pair(0x777C85, 0x81858D)
+    }
     pub const fn control_border(self) -> Rgb {
         self.pair(0x64676C, 0x929498)
     }

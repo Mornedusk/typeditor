@@ -699,9 +699,7 @@ impl Sidebar {
                 .when(active, |d| {
                     d.bg(rgb(surface.selection_bg)).text_color(rgb(indicator))
                 })
-                .when(!active, |d| {
-                    d.hover(move |d| d.bg(rgba(surface.toolbar_hover_rgba)))
-                })
+                .hover(move |d| d.bg(rgba(surface.toolbar_hover_rgba)))
                 .child(rows::icon(glyph));
             if focus.is_focused(window) && window.last_input_was_keyboard() {
                 let view = tip(label.clone()).build(window, cx);
@@ -801,6 +799,7 @@ impl Sidebar {
                 )
                 .child(
                     self.pill("refresh", String::new(), false)
+                        .aria_label(refresh.clone())
                         .child(rows::icon("retry"))
                         .tooltip(move |w, cx| Tooltip::new(refresh.clone()).build(w, cx))
                         .on_click(cx.listener(|s, _, _, cx| {

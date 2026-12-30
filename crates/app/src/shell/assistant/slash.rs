@@ -196,7 +196,7 @@ impl Workbench {
                                     .child(
                                         div()
                                             .rounded(px(4.))
-                                            .text_size(px(10.5))
+                                            .text_size(px(12.))
                                             .px_1()
                                             .flex_shrink_0()
                                             .bg(rgb(ui.bg_elevated))
@@ -213,7 +213,7 @@ impl Workbench {
                                         d.child(
                                             div()
                                                 .truncate()
-                                                .text_xs()
+                                                .text_size(px(12.))
                                                 .text_color(rgb(muted))
                                                 .child(h),
                                         )
@@ -221,7 +221,7 @@ impl Workbench {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.))
                                     .line_height(px(14.))
                                     .text_color(rgb(muted))
                                     .truncate()

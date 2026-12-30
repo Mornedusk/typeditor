@@ -29,8 +29,8 @@ impl Workbench {
         }
         editor.read(cx).selection_pill_anchor().filter(|a| {
             Some(SelectionKey::from(a)) != self.motion.dismissed_selection
-                && a.text_bounds.right().floor() - a.text_bounds.left().ceil() >= px(64.)
-                && a.text_bounds.bottom().floor() - a.text_bounds.top().ceil() >= px(30.)
+                && a.text_bounds.right().floor() - a.text_bounds.left().ceil() >= px(43.)
+                && a.text_bounds.bottom().floor() - a.text_bounds.top().ceil() >= px(38.)
         })
     }
 }

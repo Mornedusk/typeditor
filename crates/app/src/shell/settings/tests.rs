@@ -144,8 +144,8 @@ fn preference_file_is_replaced_without_leaving_temporary_files() {
 #[test]
 fn assistant_preferences_round_trip_without_transient_ui() {
     let mut cfg = AppSettings::default();
-    assert_eq!(cfg.assistant_width, 340.);
-    cfg.assistant_width = 730.;
+    assert_eq!(cfg.assistant_width, None);
+    cfg.assistant_width = Some(730.);
     cfg.agent.active = "custom".into();
     cfg.agent.current_mut().unwrap().effort = typeditor_ai::ThinkingEffort::XHigh;
     cfg.agent.current_mut().unwrap().fast_mode = true;
@@ -167,9 +167,9 @@ fn assistant_preferences_round_trip_without_transient_ui() {
         restored.agent.field_value(EditField::AgentCommand),
         "C:/Program Files/tools/agent.exe"
     );
-    restored.assistant_width = 42.;
+    restored.assistant_width = Some(42.);
     restored.normalize();
-    assert_eq!(restored.assistant_width, 260.);
+    assert_eq!(restored.assistant_width, Some(260.));
 }
 
 #[test]
@@ -494,7 +494,7 @@ fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
     for label in ["o3", "a-very-long-custom-model-name-that-must-ellipsize"] {
         v.update(|_, cx| {
             shell.update(cx, |s, cx| {
-                s.settings.assistant_width = 700.;
+                s.settings.assistant_width = Some(700.);
                 s.assistant.open = true;
                 s.live.snapshot.options[0].choices[0].label = label.to_owned();
                 cx.notify();

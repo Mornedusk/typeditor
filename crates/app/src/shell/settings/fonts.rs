@@ -198,7 +198,7 @@ impl Workbench {
                 })
                 .size(px(24.))
                 .px_0()
-                .aria_label(cfg.label(label))
+                .icon_hint(cfg.label(label))
                 .child(chrome::icon(glyph, 14., self.ui().text_secondary)),
             );
         }
@@ -219,6 +219,11 @@ impl Workbench {
                 self.setting("height-down", "", false, cx, |c| {
                     c.line_height = ((c.line_height * 100.).round() - 1.) / 100.
                 })
+                .icon_hint(format!(
+                    "{} · {}",
+                    cfg.label(L::LineHeight),
+                    self.t(K::ZoomOut)
+                ))
                 .child(chrome::icon("zoom-out", 16., self.ui().text_secondary)),
             )
             .child(format!("{:.2} ×", cfg.line_height))
@@ -226,6 +231,11 @@ impl Workbench {
                 self.setting("height-up", "", false, cx, |c| {
                     c.line_height = ((c.line_height * 100.).round() + 1.) / 100.
                 })
+                .icon_hint(format!(
+                    "{} · {}",
+                    cfg.label(L::LineHeight),
+                    self.t(K::ZoomIn)
+                ))
                 .child(chrome::icon("zoom-in", 16., self.ui().text_secondary)),
             )
             .child(self.setting("height-default", "1.57", false, cx, |c| {

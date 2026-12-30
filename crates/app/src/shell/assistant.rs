@@ -534,47 +534,55 @@ impl Workbench {
                 let alpha = state.track.value();
                 let last = state.last_bounds.clone();
                 let remove = remove_label.clone();
-                state
-                    .pill(ui)
+                chat::prompt::inline_wrap()
                     .id(id.clone())
-                    .relative()
+                    .debug_selector(move || format!("composer-wrap-{pos}"))
                     .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |b, _, w, _| {
-                                last.set(b.intersects(&w.content_mask().bounds).then_some(b))
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .debug_selector(move || format!("inline-reference-{pos}"))
-                    .max_w(token.available_width().min(px(220.)))
-                    .opacity(alpha)
-                    .child(
-                        div()
-                            .id(("remove-reference", pos))
-                            .role(Role::Button)
-                            .aria_label(remove.clone())
-                            .tooltip(move |w, cx| Tooltip::new(remove.clone()).build(w, cx))
-                            .size(px(12.))
-                            .flex_shrink_0()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .child(icon("x", 12., ui.text_secondary))
-                            .on_click(move |_, w, cx| {
-                                cx.stop_propagation();
-                                draft.update(cx, |d, cx| {
-                                    if d.tokens()
-                                        .iter()
-                                        .any(|t| t.range() == range && *t.token().id() == id)
-                                    {
-                                        d.set_selected_range(range.clone(), cx);
-                                        d.replace("", w, cx)
-                                    }
-                                });
-                            }),
+                        state
+                            .pill(ui)
+                            .id("token")
+                            .relative()
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |b, _, w, _| {
+                                        last.set(
+                                            b.intersects(&w.content_mask().bounds).then_some(b),
+                                        )
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .debug_selector(move || format!("inline-reference-{pos}"))
+                            .max_w(
+                                (token.available_width() - px(2. * chat::prompt::INLINE_GAP))
+                                    .clamp(px(0.), px(220.)),
+                            )
+                            .opacity(alpha)
+                            .child(
+                                div()
+                                    .id(("remove-reference", pos))
+                                    .icon_hint(remove)
+                                    .hover(move |s| s.bg(rgb(ui.bg_elevated)))
+                                    .size(px(12.))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .child(icon("x", 12., ui.text_secondary))
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        draft.update(cx, |d, cx| {
+                                            if d.tokens().iter().any(|t| {
+                                                t.range() == range && *t.token().id() == id
+                                            }) {
+                                                d.set_selected_range(range.clone(), cx);
+                                                d.replace("", w, cx)
+                                            }
+                                        });
+                                    }),
+                            ),
                     )
             })
             .appearance(false)
@@ -835,8 +843,10 @@ impl Workbench {
     fn review_controls(&self, count: usize, cx: &mut Cx) -> Div {
         row()
             .flex_wrap()
-            .gap_1()
-            .child(icon("diff", 16., self.ui().text_secondary))
+            .gap(px(8.))
+            .text_size(px(12.))
+            .text_color(rgb(self.ui().text_secondary))
+            .child(icon("diff", 14., self.ui().text_secondary))
             .child(format!("{} · {count}", self.settings.label(L::PreviewDiff)))
             .child(
                 self.action(
@@ -888,7 +898,7 @@ impl Workbench {
             .gap(px(3.))
             .h(px(22.))
             .aria_label(text.clone())
-            .child(icon("assistant", 16., fg).opacity(cycle.pulse()))
+            .child(icon("assistant", 14., fg).opacity(cycle.pulse()))
             .child(
                 row()
                     .min_w_0()
@@ -922,26 +932,10 @@ impl Workbench {
             (L::Disconnected, ui.diagnostic_error)
         };
         let hint = self.settings.label(status);
-        let control =
+        let mut control =
             |id: &'static str, glyph, key, callback: fn(&mut Workbench, &mut Window, &mut Cx)| {
-                let label = self.t(key);
-                row()
-                    .id(id)
-                    .role(Role::Button)
-                    .tab_index(0)
-                    .size(px(24.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .justify_center()
-                    .hover({
-                        let hover = self.theme.toolbar_hover_bg();
-                        move |d| d.bg(rgb(hover))
-                    })
+                self.icon_button(id, glyph, self.t(key), false, cx, callback)
                     .debug_selector(move || id.into())
-                    .aria_label(label.clone())
-                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                    .child(icon(glyph, 14., ui.text_secondary))
-                    .on_click(cx.listener(move |s, _, w, cx| callback(s, w, cx)))
             };
         row()
             .relative()
@@ -1084,7 +1078,7 @@ impl Workbench {
                             .flex_shrink_0()
                             .mx(px(PANEL_INSET))
                             .text_size(px(12.))
-                            .gap_1()
+                            .gap(px(8.))
                             .child(
                                 div()
                                     .flex_1()
@@ -1114,7 +1108,7 @@ impl Workbench {
                         div()
                             .debug_selector(|| "assistant-session-notice".into())
                             .mx_2()
-                            .text_xs()
+                            .text_size(px(12.))
                             .text_color(rgb(self.ui().text_secondary))
                             .child(e.clone()),
                     )

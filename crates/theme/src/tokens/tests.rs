@@ -15,12 +15,12 @@ const ROLES: [(SyntaxRole, Rgb, Rgb); 19] = [
     (SyntaxRole::Number, 0x2AACB8, 0x1750EB),
     (SyntaxRole::Keyword, 0xCF8E6D, 0x0033B3),
     (SyntaxRole::Function, 0x56A8F5, 0x00627A),
-    (SyntaxRole::String, 0x6AAB73, 0x067D17),
-    (SyntaxRole::Comment, 0x7E8289, 0x767676),
+    (SyntaxRole::String, 0x6AAB73, 0x046812),
+    (SyntaxRole::Comment, 0x7E8289, 0x595959),
     (SyntaxRole::Raw, 0xBCBEC4, 0x080808),
     (SyntaxRole::Link, 0x71A1FE, 0x2F5EB9),
     (SyntaxRole::Punctuation, 0x9FA2A8, 0x5F6269),
-    (SyntaxRole::Error, 0xF57E84, 0xC54E58),
+    (SyntaxRole::Error, 0xF57E84, 0xB23B4A),
 ];
 const MODES: [Theme; 2] = [Theme::new(ThemeMode::Dark), Theme::new(ThemeMode::Light)];
 #[test]
@@ -132,10 +132,20 @@ fn label_matrix() {
     }
 }
 #[test]
+fn opaque_grip_hover_contrasts_with_window_channel() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let t = Theme::new(mode);
+        assert_contrast(t.grip_hover(), t.ui().bg_window, 3.0);
+    }
+}
+
+#[test]
 fn syntax_contrast() {
     for t in MODES {
         for (role, _, _) in ROLES {
-            assert_contrast(t.syntax().color(role), t.ui().bg_editor, 4.5);
+            for bg in [t.ui().bg_editor, t.ui().bg_canvas] {
+                assert_contrast(t.syntax().color(role), bg, 4.5);
+            }
         }
     }
 }
@@ -153,7 +163,7 @@ fn frame_metrics() {
             m.breadcrumb_height,
             m.drawer_height
         ),
-        (40., 32., 40., 40., 24., 18., 24., 200.)
+        (40., 32., 40., 40., 24., 18., 24., 180.)
     );
 }
 #[test]

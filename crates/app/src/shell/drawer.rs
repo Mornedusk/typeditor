@@ -128,7 +128,6 @@ impl DiagnosticDetail {
 
 pub(super) struct Drawer {
     pub open: bool,
-    pub height: f32,
     pub(super) tab: K,
     filter: Option<Severity>,
     build: Option<BuildId>,
@@ -140,7 +139,6 @@ impl Default for Drawer {
     fn default() -> Self {
         Self {
             open: false,
-            height: METRICS.drawer_height,
             tab: K::DrawerProblems,
             filter: None,
             build: None,
@@ -437,53 +435,56 @@ impl Workbench {
         } = detail;
         let build = d.build;
         Some(
-            base.text_color(rgb(color))
-                .gap_1()
-                .child(chrome::icon(
-                    match item.severity {
-                        Severity::Error => "error",
-                        Severity::Warning => "warning",
-                        Severity::Info => "info",
-                    },
-                    16.,
-                    color,
-                ))
-                .child(div().flex_1().truncate().child(message.clone()))
-                .when(
-                    matches!(visible, ProblemRow::Item(_)) && item.severity == Severity::Error,
-                    |row| {
-                        row.child(
-                            self.icon_action(
-                                ("fix-diagnostic", idx),
-                                "assistant",
-                                self.settings.label(L::AskFix),
-                                false,
-                                cx,
-                                move |s, w, cx| {
-                                    if s.session.drawer.build == build {
-                                        s.prepare_fix(Some(idx), w, cx)
-                                    }
-                                },
-                            )
-                            .h(px(22.)),
+            base.when(matches!(visible, ProblemRow::Item(_)), |d| {
+                d.debug_selector(move || format!("problem-item-{idx}"))
+            })
+            .text_color(rgb(color))
+            .gap_1()
+            .child(chrome::icon(
+                match item.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    Severity::Info => "info",
+                },
+                16.,
+                color,
+            ))
+            .child(div().flex_1().truncate().child(message.clone()))
+            .when(
+                matches!(visible, ProblemRow::Item(_)) && item.severity == Severity::Error,
+                |row| {
+                    row.child(
+                        self.icon_action(
+                            ("fix-diagnostic", idx),
+                            "assistant",
+                            self.settings.label(L::AskFix),
+                            false,
+                            cx,
+                            move |s, w, cx| {
+                                if s.session.drawer.build == build {
+                                    s.prepare_fix(Some(idx), w, cx)
+                                }
+                            },
                         )
-                    },
-                )
-                .tooltip(move |w, cx| Tooltip::new(message.clone()).build(w, cx))
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    if let Some((path, byte)) = &location {
-                        if s.session
-                            .project
-                            .as_ref()
-                            .is_some_and(|p| Some(p.vfs.build_id()) == build)
-                        {
-                            s.navigate(path.clone(), Some((*byte, s.now())), w, cx)
-                        } else {
-                            s.notify_error(K::WaitingForBuild, "", cx)
-                        }
+                        .h(px(22.)),
+                    )
+                },
+            )
+            .tooltip(move |w, cx| Tooltip::new(message.clone()).build(w, cx))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if let Some((path, byte)) = &location {
+                    if s.session
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| Some(p.vfs.build_id()) == build)
+                    {
+                        s.navigate(path.clone(), Some(*byte), w, cx)
+                    } else {
+                        s.notify_error(K::WaitingForBuild, "", cx)
                     }
-                }))
-                .into_any_element(),
+                }
+            }))
+            .into_any_element(),
         )
     }
     fn drawer_header(&self, cx: &mut Cx) -> Div {
@@ -548,31 +549,36 @@ impl Workbench {
                 .into_iter()
                 .enumerate()
             {
-                head = head.child(
-                    self.action(
-                        ("filter", i),
-                        "",
-                        d.filter == Some(filter),
-                        cx,
-                        move |s, _, cx| {
-                            let d = &mut s.session.drawer;
-                            d.filter = (d.filter != Some(filter)).then_some(filter);
-                            d.problems.rebuild(d.filter);
-                            cx.notify()
-                        },
-                    )
-                    .child(chrome::icon(label, 16., self.ui().text_secondary)),
-                )
+                head = head.child(self.icon_button(
+                    ("filter", i),
+                    label,
+                    self.settings.label(if filter == Severity::Error {
+                        L::FilterErrors
+                    } else {
+                        L::FilterWarnings
+                    }),
+                    d.filter == Some(filter),
+                    cx,
+                    move |s, _, cx| {
+                        let d = &mut s.session.drawer;
+                        d.filter = (d.filter != Some(filter)).then_some(filter);
+                        d.problems.rebuild(d.filter);
+                        cx.notify()
+                    },
+                ))
             }
         }
         if d.tab == K::DrawerBuildLog {
             head = head.child(self.log_actions(cx));
         }
-        head.child(
-            self.button(K::CloseDrawer, "", false, cx)
-                .aria_label(self.t(K::CloseDrawer))
-                .child(chrome::icon("x", 14., self.ui().text_secondary)),
-        )
+        head.child(self.icon_button(
+            "close-drawer",
+            "x",
+            self.t(K::CloseDrawer),
+            false,
+            cx,
+            |s, w, cx| s.command(K::CloseDrawer, w, cx),
+        ))
     }
 
     fn log_actions(&self, cx: &mut Cx) -> Stateful<Div> {
@@ -586,7 +592,7 @@ impl Workbench {
             (L::CopyLog, "copy"),
             (L::AskFix, "assistant"),
         ] {
-            actions = actions.child(self.icon_action(
+            actions = actions.child(self.icon_button(
                 ("log", key as usize),
                 glyph,
                 self.settings.label(key),
@@ -601,12 +607,17 @@ impl Workbench {
                 },
             ));
         }
-        actions.child(
-            self.action("clear-log", self.t(K::ClearLog), false, cx, |s, _, cx| {
+        actions.child(self.icon_button(
+            "clear-log",
+            "clear-log",
+            self.t(K::ClearLog),
+            false,
+            cx,
+            |s, _, cx| {
                 s.session.drawer.logs.clear();
                 cx.notify()
-            }),
-        )
+            },
+        ))
     }
 
     pub(super) fn drawer_body(&self, cx: &mut Cx) -> Div {

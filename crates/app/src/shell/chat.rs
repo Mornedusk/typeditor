@@ -5,6 +5,7 @@ use settings::Label as L;
 use typeditor_ai::{QuoteAnchor, SessionCommand, SessionEvent};
 mod cards;
 mod handoff;
+mod highlight;
 mod live;
 mod math;
 mod proposals;
@@ -58,6 +59,8 @@ struct CopyText {
     label: String,
     copied: String,
     color: u32,
+    code: bool,
+    hover: u32,
     caption: bool,
     reduced: bool,
 }
@@ -79,10 +82,15 @@ impl RenderOnce for CopyText {
             .cursor_pointer()
             .h(px(20.))
             .min_w(px(20.))
+            .rounded(px(4.))
+            .when(!self.code, |d| d.size(px(24.)))
+            .hover(move |d| d.bg(rgb(self.hover)))
+            .when(self.caption, |d| d.px(px(6.)))
             .justify_center()
-            .gap_1()
-            .text_xs()
-            .aria_label(label.clone())
+            .gap(px(4.))
+            .text_size(px(12.))
+            .text_color(rgb(self.color))
+            .icon_hint(label.clone())
             .child(
                 div()
                     .relative()
@@ -196,7 +204,7 @@ struct Message {
     error: Option<SharedString>,
     // A boundary belongs to the preceding turn. It never consumes a turn
     // index, so quotes, tool cards, math plans and review anchors stay valid.
-    dividers_after: Vec<SharedString>,
+    divider_after: Option<SharedString>,
     unaccepted: bool,
 }
 
@@ -294,7 +302,7 @@ impl Block {
 impl Conversation {
     fn mark_switch(&mut self, label: String) {
         if let Some(message) = self.messages.last_mut() {
-            message.dividers_after.push(label.into());
+            message.divider_after = Some(label.into());
             self.scroll.set_follow_mode(FollowMode::Tail);
         }
     }
@@ -313,13 +321,62 @@ impl Conversation {
     }
 }
 impl Workbench {
+    fn chat_action(
+        &self,
+        id: impl Into<ElementId>,
+        glyph: &'static str,
+        label: impl Into<SharedString>,
+        active: bool,
+        cx: &mut Cx,
+        callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        let label = label.into();
+        self.action(id, "", active, cx, callback)
+            .aria_label(label.clone())
+            .text_size(px(12.))
+            .text_color(rgb(self.ui().text_secondary))
+            .gap(px(4.))
+            .h(px(24.))
+            .line_height(px(18.))
+            .rounded(px(4.))
+            .child(chrome::icon(glyph, 14., self.ui().text_secondary).flex_shrink_0())
+            .when(!label.is_empty(), |d| {
+                d.child(div().min_w_0().truncate().child(label))
+            })
+    }
+
+    fn chat_width(&self) -> Pixels {
+        px(
+            (self.layout.grid.assistant_width - 2. * typeditor_theme::contracts::PANE_PADDING_X)
+                .max(0.),
+        )
+    }
+
+    fn inline_code_style(&self) -> StyleRefinement {
+        // TextView paints the whole padded code fragment, ignoring margins.
+        // A solid, zero-blur inset plate leaves real transparent edges without
+        // inserting spacer characters or replacing selectable text with objects.
+        let gap = px(prompt::INLINE_GAP);
+        StyleRefinement::default()
+            .px(px(4.) + gap)
+            .py(gap)
+            .bg(transparent_black())
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(0.), rgb(self.ui().bg_elevated).into())
+                    .spread_radius(-gap),
+            ])
+            .rounded(px(4.))
+            .font_family("monospace")
+            .text_size(px(12.))
+    }
+
     fn markdown_style(&self, cx: &App) -> gpui_base::text::TextViewStyle {
         let ui = self.ui();
-        gpui_base::text::TextViewStyle::default()
+        gpui_base::text::TextViewStyle::from_theme(cx.global::<gpui_base::Theme>())
+            .with_code_background(transparent_black())
             .with_paragraph_gap(rems(0.5))
             .with_foreground(rgb(ui.text_primary).into())
             .with_muted_foreground(rgb(ui.text_secondary).into())
-            .with_selection(cx.global::<gpui_base::Theme>().tokens.colors.selection)
             .with_link(rgb(self.theme.link()).into())
             .with_border(rgb(ui.border_subtle).into())
             .with_heading(|level| {
@@ -337,7 +394,7 @@ impl Workbench {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(rgb(ui.border_subtle))
-                    .pt(px(26.))
+                    .pt(px(38.))
                     .text_size(px(12.))
                     .line_height(px(19.))
                     .px(px(10.))
@@ -359,6 +416,9 @@ impl Workbench {
         let generation = self.live.generation;
         let reduced = self.settings.reduce;
         let code_label = self.t(K::CopyCode);
+        let border = self.theme.action_border();
+        let column = self.chat_width();
+        let hover = self.theme.toolbar_hover_bg();
         let copied = self.t(K::Copied);
         let extensions = MarkdownExtensions::default().raw_html(false);
         let (source, extensions) = if let Some(p) = prompt {
@@ -385,26 +445,48 @@ impl Workbench {
                     .with_stream_fade(Duration::from_millis(u64::from(!self.settings.reduce) * 90)),
             )
             .style(self.markdown_style(cx))
-            .inline_code_style(
-                StyleRefinement::default()
-                    .bg(rgb(ui.bg_elevated))
-                    .rounded(px(4.))
-                    .font_family("monospace")
-                    .text_size(px(12.)),
+            .inline_code_style(self.inline_code_style())
+            .when_some(
+                prompt
+                    .is_none()
+                    .then(|| self.assistant.chat.math.highlighter(id.1))
+                    .flatten(),
+                |view, highlighter| view.shared_code_block_highlighter(highlighter),
             )
-            .code_block_actions(move |block, _, _| {
+            .code_block_actions(move |block, w, _| {
+                let measure = |text: &str| surface::advance(w, text, 12.);
+                // Leave the same room for the copy confirmation as the resting label.
+                let copy_width =
+                    px(16. + 4. + 12. + 14. + 4.) + measure(&code_label).max(measure(&copied));
                 row()
-                    .gap_1()
-                    .text_xs()
+                    .debug_selector(|| "code-actions".into())
+                    .h(px(24.))
+                    .p(px(1.))
+                    .rounded(px(6.))
+                    .bg(rgb(ui.bg_elevated))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
                     .text_color(rgb(ui.text_secondary))
-                    .child(block.lang().unwrap_or_default())
+                    .when_some(
+                        block.lang().filter(|lang| {
+                            !lang.is_empty() && column >= copy_width + px(13.) + measure(lang)
+                        }),
+                        |bar, lang| {
+                            bar.child(div().flex_shrink_0().px(px(6.)).child(lang))
+                                .child(div().w(px(1.)).h(px(14.)).bg(rgb(border)))
+                        },
+                    )
                     .child(CopyText {
                         key: "copy-code".into(),
+                        hover,
+                        code: true,
                         text: block.code(),
                         color: ui.text_secondary,
                         label: code_label.clone(),
                         copied: copied.clone(),
-                        caption: true,
+                        caption: column >= copy_width,
                         reduced,
                     })
             })
@@ -416,6 +498,7 @@ impl Workbench {
                     if s.live.generation != generation {
                         return;
                     }
+                    let item = s.assistant.chat.scroll.bounds_for_item(id.1);
                     let review = &mut s.assistant.review;
                     if sel.is_none()
                         && review
@@ -426,7 +509,7 @@ impl Workbench {
                         return;
                     }
                     review.selection = sel.filter(|sel| !sel.text.is_empty()).map(|sel| {
-                        Excerpt::reply(
+                        let mut excerpt = Excerpt::reply(
                             id.1,
                             sel.source_range
                                 .as_ref()
@@ -434,7 +517,15 @@ impl Workbench {
                                 .filter(|raw| raw.trim() == sel.text)
                                 .map_or_else(|| sel.text.clone(), str::to_owned),
                             sel.position.unwrap_or_else(|| w.mouse_position()),
-                        )
+                        );
+                        excerpt.locate(
+                            review
+                                .drag_start
+                                .filter(|(i, _)| *i == id.1)
+                                .map(|(_, p)| p),
+                            item,
+                        );
+                        excerpt
                     });
                     cx.notify();
                 });
@@ -474,9 +565,11 @@ impl Workbench {
         CopyText {
             key: id.into(),
             text,
-            color: self.ui().text_muted,
+            color: self.ui().text_secondary,
             label: self.t(K::Copy),
             copied: self.t(K::Copied),
+            code: false,
+            hover: self.theme.toolbar_hover_bg(),
             caption: false,
             reduced: self.settings.reduce,
         }
@@ -493,18 +586,18 @@ impl Workbench {
         list(chat.scroll.clone(), move |i, w, cx| {
             weak.update(cx, |s, cx| {
                 s.prepare_math(i, w, cx);
-                s.message_view(i, cx).into_any_element()
+                s.message_view(i, w, cx).into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())
         })
         .size_full()
     }
-    fn message_view(&self, i: usize, cx: &mut Cx) -> Div {
+    fn message_view(&self, i: usize, w: &mut Window, cx: &mut Cx) -> Div {
         let chat = &self.assistant.chat;
         let ui = self.ui();
         let mut list = col()
             .pb_2()
-            .gap_2()
+            .gap(px(6.))
             .min_w_0()
             .w_full()
             .text_size(px(13.))
@@ -542,7 +635,7 @@ impl Workbench {
                         .group("user-message")
                         .w_full()
                         .justify_end()
-                        .gap_1()
+                        .gap(px(8.))
                         .mt_2()
                         .child(
                             div()
@@ -593,13 +686,17 @@ impl Workbench {
                 .when(m.summary.is_empty() && m.completed.is_some(), |d| {
                     d.child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(ui.text_muted))
+                            .text_size(px(12.))
+                            .text_color(rgb(ui.text_secondary))
+                            .h(px(24.))
+                            .line_height(px(18.))
+                            .flex()
+                            .items_center()
                             .child(duration.clone()),
                     )
                 })
                 .when(!m.summary.is_empty(), |d| {
-                    d.child(row().child(self.icon_action(
+                    d.child(row().child(self.chat_action(
                         ("thinking", i),
                         if expanded {
                             "chevron-down"
@@ -636,7 +733,7 @@ impl Workbench {
                 })
                 .when(!m.steps.rows.is_empty(), |d| {
                     let label = m.steps.label(self.settings.english);
-                    d.child(row().child(self.icon_action(
+                    d.child(row().child(self.chat_action(
                         ("tool-toggle", i),
                         if m.tools_open {
                             "chevron-down"
@@ -661,10 +758,12 @@ impl Workbench {
                         d.children(m.steps.rows.iter().map(|step| {
                             row()
                                 .opacity(tools)
-                                .h(px(22. * tools))
+                                .h(px(24. * tools))
+                                .line_height(px(18.))
                                 .overflow_hidden()
-                                .text_xs()
-                                .gap_2()
+                                .text_size(px(12.))
+                                .gap(px(8.))
+                                .text_color(rgb(ui.text_secondary))
                                 .child(div().flex_1().min_w_0().truncate().child(step.name.clone()))
                                 .child(
                                     div()
@@ -674,9 +773,9 @@ impl Workbench {
                                         .px_1()
                                         .rounded(px(4.))
                                         .text_color(rgb(if step.done {
-                                            ui.text_muted
-                                        } else {
                                             ui.text_secondary
+                                        } else {
+                                            ui.accent_fg
                                         }))
                                         .child(step.detail.clone()),
                                 )
@@ -687,12 +786,23 @@ impl Workbench {
                     m.requests
                         .iter()
                         .enumerate()
-                        .map(|(j, r)| self.request_card(i, j, r, cx)),
+                        .map(|(j, r)| self.request_card(i, j, r, w, cx)),
                 )
                 .when(!m.text.is_empty(), |d| {
                     d.child(
                         div()
                             .debug_selector(move || format!("assistant-prose-{i}"))
+                            .capture_any_mouse_down(cx.listener(
+                                move |s, e: &MouseDownEvent, _, cx| {
+                                    if e.button == MouseButton::Left {
+                                        let r = &mut s.assistant.review;
+                                        r.drag_start = Some((i, e.position));
+                                        if r.selection.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    }
+                                },
+                            ))
                             .w_full()
                             .min_w_0()
                             .line_height(px(21.))
@@ -702,36 +812,40 @@ impl Workbench {
                 .when_some(m.completed.as_ref(), |d, (_, stamp)| {
                     d.child(
                         row()
-                            .h(px(22.))
-                            .gap_1()
-                            .text_xs()
-                            .text_color(rgb(ui.text_muted))
+                            .h(px(24.))
+                            .line_height(px(18.))
+                            .gap(px(4.))
+                            .text_size(px(12.))
+                            .text_color(rgb(ui.text_secondary))
                             .when(!m.text.is_empty(), |d| {
                                 d.child(self.chat_copy(format!("copy-reply-{i}"), m.text.display()))
-                                    .child(self.reply_action(i, false, cx))
-                                    .child(self.full_quote_action(i, cx))
-                                    .child(self.reply_action(i, true, cx))
+                                    .children(self.footer_actions(i, cx))
                             })
-                            .child(stamp.clone()),
+                            .child(
+                                div()
+                                    .ml(px(4.))
+                                    .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+                                    .child(stamp.clone()),
+                            ),
                     )
                 })
                 .when_some(m.error.as_ref(), |d, e| {
                     d.child(div().text_color(rgb(ui.diagnostic_error)).child(e.clone()))
                 })
-                .children(m.dividers_after.iter().enumerate().map(|(j, label)| {
+                .children(m.divider_after.iter().map(|label| {
                     let rule = || div().flex_1().h(px(1.)).bg(rgb(ui.border_subtle));
                     row()
-                        .debug_selector(move || format!("chat-divider-{i}-{j}"))
+                        .debug_selector(move || format!("chat-divider-{i}-0"))
                         .w_full()
-                        .gap(px(6.))
+                        .gap(px(8.))
                         .justify_center()
                         .child(rule())
                         .child(
                             div()
-                                .debug_selector(move || format!("chat-divider-label-{i}-{j}"))
+                                .debug_selector(move || format!("chat-divider-label-{i}-0"))
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(12.))
                                 .text_color(rgb(ui.text_secondary))
                                 .px(px(6.))
                                 .rounded(px(4.))
@@ -865,7 +979,7 @@ fn wave6_frozen_references_distinguish_literals_folders_duplicate_names_and_sele
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.assistant.open = true;
-            s.settings.assistant_width = 620.;
+            s.settings.assistant_width = Some(620.);
             s.assistant
                 .draft
                 .update(cx, |d, cx| d.insert("@main.typ ", w, cx));
@@ -909,6 +1023,10 @@ fn wave6_frozen_references_distinguish_literals_folders_duplicate_names_and_sele
     });
     v.run_until_parked();
     assert!(v.debug_bounds("history-file-generic-0").is_none());
+    let wrap = v.debug_bounds("history-wrap-1").unwrap();
+    let pill = v.debug_bounds("history-file-generic-1").unwrap();
+    assert_eq!(pill.left() - wrap.left(), px(3.));
+    assert_eq!(wrap.right() - pill.right(), px(3.));
     for id in [
         "history-file-generic-1",
         "history-file-generic-2",

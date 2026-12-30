@@ -113,7 +113,7 @@ impl Default for SidebarModel {
             placement: Placement {
                 visible: true,
                 pinned: true,
-                width: 240.,
+                width: typeditor_theme::tokens::METRICS.sidebar_width,
             },
             wide_visibility: None,
             available: f32::INFINITY,
@@ -134,7 +134,12 @@ impl Default for SidebarModel {
 impl SidebarModel {
     pub const MIN_WIDTH: f32 = 184.;
     fn available_width(&self) -> f32 {
-        self.available.max(Self::MIN_WIDTH)
+        if self.placement().pinned {
+            self.available.max(Self::MIN_WIDTH)
+        } else {
+            // The floating sidebar is constrained by the window, not dock space.
+            f32::INFINITY
+        }
     }
 
     pub fn active(&self) -> SidebarTab {
@@ -395,7 +400,7 @@ impl SidebarModel {
                     position: Some(pos),
                     ..
                 },
-                Command::Preview,
+                Command::Preview | Command::Enter,
             ) => AppIntent::JumpToPage(*pos),
             (RowKind::Symbol { glyph }, Command::Copy) => return Some(Action::Copy(glyph.clone())),
             (RowKind::Symbol { glyph }, Command::Enter) => {

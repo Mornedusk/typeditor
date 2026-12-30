@@ -306,7 +306,7 @@ impl Workbench {
                 .size(px(18.))
                 .rounded(px(ROW_RADIUS))
                 .px_0()
-                .aria_label(self.t(K::CloseTab))
+                .icon_hint(self.t(K::CloseTab))
                 .when(dirty && !active, |d| {
                     d.child(
                         div()

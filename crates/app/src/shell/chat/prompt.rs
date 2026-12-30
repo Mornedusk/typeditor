@@ -73,6 +73,11 @@ impl Prompt {
     }
 }
 
+pub(in crate::shell) const INLINE_GAP: f32 = 3.;
+pub(in crate::shell) fn inline_wrap() -> Div {
+    row().px(px(INLINE_GAP))
+}
+
 pub(in crate::shell) fn inline_pill() -> Div {
     row()
         .h(px(18.))
@@ -134,11 +139,15 @@ impl MarkdownPlugin for References {
         let index = *index;
         let glyph = kind.icon();
         let path = node.as_text().to_owned();
-        pill(self.ui, *kind, label.clone().into())
-            .max_w(px(190.))
-            .debug_selector(move || format!("history-{glyph}-{index}"))
-            .id(("history-reference", index))
-            .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
+        inline_wrap()
+            .debug_selector(move || format!("history-wrap-{index}"))
+            .child(
+                pill(self.ui, *kind, label.clone().into())
+                    .max_w(px(190.))
+                    .debug_selector(move || format!("history-{glyph}-{index}"))
+                    .id(("history-reference", index))
+                    .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx)),
+            )
             .into_any_element()
     }
 }

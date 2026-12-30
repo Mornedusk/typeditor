@@ -233,6 +233,17 @@ impl Workbench {
                 self.submit_prompt(false, w, cx);
                 return;
             }
+            if m.alt && !m.control && !m.platform && !m.shift && matches!(key, "left" | "right") {
+                let command = if key == "left" {
+                    title::MenuCommand::Back
+                } else {
+                    title::MenuCommand::Forward
+                };
+                self.menu_command(&command, w, cx);
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             let cmd = if m.secondary(cx) && !m.alt {
                 match (m.shift, key) {
                     (false, "l") if self.editor().is_some() => {
@@ -668,7 +679,7 @@ impl Workbench {
                     .as_ref()
                     .is_some_and(|p| p.wanted == id) =>
             {
-                self.navigate(path, Some((byte, self.now())), w, cx)
+                self.navigate(path, Some(byte), w, cx)
             }
             Hit::Source(..) => self.notify_error(K::WaitingForLayout, "", cx),
             Hit::Reference(key) => self.intent(AppIntent::InsertText(format!("@{key}")), w, cx),
@@ -722,7 +733,7 @@ impl Workbench {
                                 self.now(),
                                 w,
                                 cx,
-                            )
+                            );
                         }
                     }
                     _ => self.notify_error(
@@ -916,7 +927,7 @@ impl Workbench {
             .child(spacer())
             .child(
                 self.button(K::Close, "", false, cx)
-                    .aria_label(self.t(K::Close))
+                    .icon_hint(self.t(K::Close))
                     .child(chrome::icon("x", 14., ui.text_primary)),
             );
         let frame = col()

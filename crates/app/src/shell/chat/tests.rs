@@ -11,7 +11,7 @@ fn live_commands_use_advertised_prefixes_and_utf8_cursor_ranges() {
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.assistant.open = true;
-            s.settings.assistant_width = 520.;
+            s.settings.assistant_width = Some(520.);
             w.focus(&s.assistant.draft.focus_handle(cx), cx);
             let commands = [('/', "/review"), ('$', "$skill_name"), ('※', "总结")]
                 .into_iter()
@@ -101,7 +101,7 @@ fn confirmed_model_change_adds_one_divider_without_restarting_the_thread() {
                 s.live.test_commands.as_ref().unwrap().try_recv(),
                 Ok(Cmd::SetConfigOption { .. })
             ));
-            assert!(s.assistant.chat.messages[0].dividers_after.is_empty());
+            assert!(s.assistant.chat.messages[0].divider_after.is_none());
             let mut opts = s.live.snapshot.options.clone();
             opts[0].current_value = "on".into();
             opts[0].choices[1].label = "Live Model".into();
@@ -113,8 +113,7 @@ fn confirmed_model_change_adds_one_divider_without_restarting_the_thread() {
             let m = &s.assistant.chat.messages[0];
             assert_eq!(m.prompt.plain, "Hello");
             assert_eq!(m.text.display(), "Answer 世界");
-            assert_eq!(m.dividers_after.len(), 1);
-            assert!(m.dividers_after[0].contains("Live Model"));
+            assert!(m.divider_after.as_ref().unwrap().contains("Live Model"));
             cx.notify();
         })
     });
@@ -136,6 +135,7 @@ fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
             completed_chat(s, w, cx);
             compose_with_comment(s, w, cx);
             let generation = s.live.generation;
+            s.assistant.chat.mark_switch("Previous switch".into());
             s.select_harness(settings::HarnessChoice::Profile("dsh".into()), w, cx);
             s.sync_chat(w, cx);
             assert!(s.live.generation > generation && !s.live.connected());
@@ -143,7 +143,12 @@ fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
             assert_eq!(s.assistant.chat.messages.len(), 1);
             let m = &s.assistant.chat.messages[0];
             assert_eq!(m.text.display(), "Answer 世界");
-            assert!(m.dividers_after[0].contains(name));
+            let expected = if s.settings.english {
+                format!("Switched to {name}")
+            } else {
+                format!("已切换至 {name}")
+            };
+            assert_eq!(m.divider_after.as_deref(), Some(expected.as_str()));
             s.test_live(w, cx);
             assert_unsent(s, cx);
             cx.notify();
@@ -240,6 +245,14 @@ fn chat_math_selection_is_translucent_after_theme_changes() {
                     Hsla::from(rgb(s.ui().accent_brand)).opacity(alpha)
                 );
                 assert_eq!(s.markdown_style(cx).selection(), selection);
+                assert_eq!(s.markdown_style(cx).code_background(), transparent_black());
+                let code = s.inline_code_style();
+                let plate = &code.box_shadow.as_ref().unwrap()[0];
+                assert_eq!(plate.color, Hsla::from(rgb(s.ui().bg_elevated)));
+                assert_eq!(plate.blur_radius, px(0.));
+                assert_eq!(plate.spread_radius, px(-3.));
+                assert_eq!(code.padding.left, Some(px(7.).into()));
+                assert_eq!(code.padding.right, code.padding.left);
             }
         });
     });
@@ -253,7 +266,7 @@ fn wave7_live_slash_options_usage_and_session_fence() {
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.assistant.open = true;
-            s.settings.assistant_width = 480.;
+            s.settings.assistant_width = Some(480.);
             s.consume(
                 Ev::UsageUpdated(ContextUsage {
                     used_tokens: 950,
@@ -333,7 +346,7 @@ fn wave7_interactive_requests_review_and_vector_math() {
     let (_dir, app, mut v, shell) = project_window("Hello");
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.settings.assistant_width = 520.;
+            s.settings.assistant_width = Some(520.);
             s.assistant.open = true;
             s.settings.reduce = true;
             s.assistant.draft.update(cx, |d, cx| d.insert("Hi", w, cx));
@@ -411,7 +424,17 @@ fn wave7_interactive_requests_review_and_vector_math() {
         px(18.)
     );
     click(&mut v, "comment-0");
-    assert!(v.debug_bounds("comment-entry").is_some());
+    let card = v.debug_bounds("comment-entry").unwrap();
+    let excerpt = v.debug_bounds("comment-excerpt").unwrap();
+    let input = v.debug_bounds("comment-input-ring").unwrap();
+    let actions = v.debug_bounds("comment-actions").unwrap();
+    assert!(input.top() - excerpt.bottom() >= px(8.));
+    assert!(actions.top() - input.bottom() >= px(8.));
+    assert_eq!(card.bottom() - actions.bottom(), px(11.));
+    assert!(
+        v.debug_bounds("submit-comment").unwrap().left()
+            > v.debug_bounds("cancel-comment").unwrap().right()
+    );
     v.simulate_keystrokes("a b enter");
     v.run_until_parked();
     assert!(v.debug_bounds("pending-review").is_some());
@@ -434,6 +457,76 @@ fn wave7_interactive_requests_review_and_vector_math() {
     assert!(v.debug_bounds("sent-quote-1-1").is_some());
     assert!(v.debug_bounds("pending-review").is_none());
     app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn comment_with_six_lines_stays_inside_short_chat_viewport() {
+    let _lane = WORKFLOW.lock();
+    for (english, width, scale) in [(true, 260., 1.), (false, 320., 1.5)] {
+        let (_dir, app, mut v, shell) = project_window("Hi");
+        v.simulate_scale_factor_change(scale);
+        v.simulate_resize(size(px(1440.), px(400.)));
+        let body = if english {
+            "This excerpt wraps to a second line in the narrow assistant panel."
+        } else {
+            "这是一个较长的回复段落， 需要在窄面板中显示为两行， 以供用户批注并检查输入框周围的间距。 此处为第二行摘录。"
+        };
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                start(s, w, cx);
+                s.settings.english = english;
+                s.tr = s.settings.bundle();
+                s.settings.assistant_width = Some(width);
+                s.consume(Ev::TextDelta(body.into()), w, cx);
+                s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+                cx.notify();
+            })
+        });
+        click_chat(&mut v, "comment-0");
+        v.simulate_keystrokes(
+            "a shift-enter b shift-enter c shift-enter d shift-enter e shift-enter f",
+        );
+        v.run_until_parked();
+        let viewport = v.update(|_, cx| shell.read(cx).assistant.chat.scroll.viewport_bounds());
+        let card = v.debug_bounds("comment-entry").unwrap();
+        let excerpt = v.debug_bounds("comment-excerpt").unwrap();
+        let ring = v.debug_bounds("comment-input-ring").unwrap();
+        let actions = v.debug_bounds("comment-actions").unwrap();
+        let composer = v.debug_bounds("assistant-composer").unwrap();
+        assert!(
+            card.top() >= viewport.top() && card.bottom() <= viewport.bottom(),
+            "{scale} {card:?} {viewport:?}"
+        );
+        assert!(excerpt.size.height >= px(35.), "{scale} {excerpt:?}");
+        assert!(ring.size.height >= px(34.) && ring.size.height < px(114.));
+        eprintln!(
+            "{scale}× width {width}, viewport {viewport:?}, card {card:?}, ring {ring:?}, actions {actions:?}"
+        );
+        assert!(
+            ring.top() - excerpt.bottom() >= px(8.) && actions.top() - ring.bottom() >= px(8.),
+            "{scale} {excerpt:?} {ring:?} {actions:?}"
+        );
+        for id in ["submit-comment", "cancel-comment"] {
+            let button = v.debug_bounds(id).unwrap();
+            assert!(
+                button.bottom() <= composer.top()
+                    && button.bottom() <= card.bottom()
+                    && button.top() >= actions.top(),
+                "{scale} {card:?} {button:?} {composer:?}"
+            );
+        }
+        click_chat(&mut v, "submit-comment");
+        v.update(|_, cx| {
+            assert_eq!(
+                shell.read(cx).assistant.review.comments[0]
+                    .anchor
+                    .comment
+                    .as_deref(),
+                Some("a\nb\nc\nd\ne\nf")
+            )
+        });
+        app.quit();
+    }
 }
 
 #[::core::prelude::v1::test]
@@ -478,6 +571,18 @@ fn wave7_selection_popover_freezes_only_the_highlighted_excerpt() {
     assert!(!selected.is_empty() && !selected.contains("delta"));
     let bar = v.debug_bounds("quote-selection").unwrap();
     let button = v.debug_bounds("selection-quote").unwrap();
+    let end = v.debug_bounds("selection-copy").unwrap();
+    let middle = v.debug_bounds("selection-comment").unwrap();
+    let labelled = v.debug_bounds("selection-comment-label").is_some();
+    for id in ["selection-copy-label", "selection-quote-label"] {
+        assert_eq!(v.debug_bounds(id).is_some(), labelled);
+    }
+    assert_eq!(button.left() - bar.left(), px(3.));
+    assert_eq!(bar.right() - end.right(), px(3.));
+    assert_eq!(middle.left() - button.right(), px(1.));
+    assert_eq!(end.left() - middle.right(), px(1.));
+    assert_eq!(middle.top() - bar.top(), px(3.));
+    assert_eq!(bar.bottom() - middle.bottom(), px(3.));
     assert!(bar.contains(&button.center()));
     v.simulate_click(button.center(), Default::default());
     v.run_until_parked();
@@ -546,7 +651,7 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
 
 fn start(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
     s.assistant.open = true;
-    s.settings.assistant_width = 520.;
+    s.settings.assistant_width = Some(520.);
     s.assistant
         .draft
         .update(cx, |d, cx| d.insert("Hello", w, cx));
@@ -660,7 +765,7 @@ fn edit_event_resolves_utf8_and_posts_review_anchor() {
                 cx,
             );
             s.assistant.open = true;
-            s.settings.assistant_width = 500.;
+            s.settings.assistant_width = Some(500.);
             s.assistant
                 .draft
                 .update(cx, |d, cx| d.insert("Hello", w, cx));
@@ -788,9 +893,57 @@ fn quote_keeps_long_first_paragraph_and_offers_full_reply() {
     app.quit();
 }
 
+#[::core::prelude::v1::test]
+fn compact_footer_keeps_full_quote_available_and_code_controls_inside_header() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    let reply = "First\n\n~~~python\nprint(42)\n~~~";
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            s.settings.english = true;
+            s.tr = s.settings.bundle();
+            s.settings.assistant_width = Some(260.);
+            s.consume(Ev::TextDelta(reply.into()), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    let bar = v.debug_bounds("code-actions").unwrap();
+    let copy = v.debug_bounds("copy-code").unwrap();
+    assert_eq!(bar.size.height, px(24.));
+    assert_eq!(copy.size.height, px(20.));
+    assert_eq!(bar.center().y, copy.center().y);
+    assert!(v.debug_bounds("quote-0").is_some());
+    assert!(v.debug_bounds("comment-0").is_some());
+    let mut end = None;
+    for (name, tip) in [
+        ("copy-reply-0", "icon-hint-Copy"),
+        ("quote-0", "icon-hint-Quote"),
+        ("quote-full-0", "icon-hint-Quote all"),
+        ("comment-0", "icon-hint-Add comment"),
+    ] {
+        let b = v.debug_bounds(name).unwrap();
+        assert_eq!(b.size, size(px(24.), px(24.)), "{name}");
+        if let Some(x) = end {
+            assert_eq!(b.left() - x, px(4.));
+        }
+        end = Some(b.right());
+        v.simulate_mouse_move(b.center(), None, Default::default());
+        v.run_until_parked();
+        v.executor().advance_clock(Duration::from_millis(1));
+        v.run_until_parked();
+        assert!(v.debug_bounds(tip).is_some(), "{name} shows {tip}");
+    }
+    click_chat(&mut v, "quote-full-0");
+    v.update(|_, cx| assert_eq!(shell.read(cx).assistant.review.quotes[0].excerpt, reply));
+    app.quit();
+}
+
 fn compose_with_comment(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
     s.assistant.open = true;
-    s.settings.assistant_width = 520.;
+    s.settings.assistant_width = Some(520.);
     s.assistant
         .draft
         .update(cx, |d, cx| d.set_value("Continue", w, cx));
@@ -1142,7 +1295,7 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.assistant.open = true;
-            s.settings.assistant_width = 540.;
+            s.settings.assistant_width = Some(540.);
             let choices = [
                 ("allow_all", "Default", None),
                 ("custom", "Plan", None),
@@ -1172,7 +1325,13 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
         })
     });
     click_chat(&mut v, "assistant-mode");
-    assert!(v.debug_bounds("menu-heading-0").is_some());
+    let heading = v.debug_bounds("menu-heading-0").unwrap();
+    let label = v.debug_bounds("menu-heading-label-0").unwrap();
+    assert_eq!(label.left(), heading.left() + px(10.));
+    assert_eq!(
+        label.left(),
+        v.debug_bounds("menu-option-label-1").unwrap().left()
+    );
     assert!(v.debug_bounds("menu-row-0").is_none());
     assert!(v.debug_bounds("menu-description-1").is_none());
     assert!(v.debug_bounds("menu-description-2").is_none());

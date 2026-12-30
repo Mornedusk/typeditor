@@ -266,3 +266,222 @@ fn paste_and_undo_publish_only_current_cluster_boundaries() {
         assert_eq!(view.text().to_string(), "text\nend");
     });
 }
+
+#[test]
+fn wrapped_paragraph_typing_preserves_scroll_and_measured_prefixes() {
+    let text = format!("{}\n", "wrapped words ".repeat(26)).repeat(55);
+    with_editor(&text, |view, w, cx| {
+        view.set_soft_wrap(true, w, cx);
+        for line in 0..=40 {
+            let byte = view.text().line_start_offset(line) + 4;
+            view.select(byte, byte, false, w, cx);
+            view.projection.reveal(byte, true);
+            draw(view, w, 500.);
+        }
+        let at = view.text().line_start_offset(40) + 4;
+        let scroll = view.projection.scroll_y;
+        let prefixes = |v: &EditorView| {
+            (0..=40)
+                .map(|i| v.projection.tree.line(v.text(), i))
+                .collect::<Vec<_>>()
+        };
+        let measured = prefixes(view);
+        assert!(
+            measured
+                .windows(2)
+                .all(|rows| rows[1].rows >= rows[0].rows + 4)
+        );
+        for i in 0..10 {
+            let (end, insert) = if i % 2 == 0 { (at, "x") } else { (at + 1, "") };
+            assert!(view.insert_text(Some(at..end), insert, w, cx));
+            assert_eq!(prefixes(view), measured);
+            draw(view, w, 500.);
+            assert_eq!(prefixes(view), measured);
+            assert!((view.projection.scroll_y - scroll).abs() < 0.5);
+            round_trip(&view.projection, at + insert.len());
+        }
+    });
+}
+
+#[test]
+fn whole_line_splice_reuses_rebased_suffix_glyphs_and_hit_stops() {
+    with_editor("one\ntwo\nthree\nfour\nfive\n", |view, w, cx| {
+        view.set_soft_wrap(true, w, cx);
+        draw(view, w, 500.);
+        let at = view.text().line_start_offset(2);
+        let retained = Rc::as_ptr(&view.projection.frame[2]);
+        let paste = "新增\n";
+        for (end, insert, line) in [(at, paste, 3), (at + paste.len(), "", 2)] {
+            assert!(view.insert_text(Some(at..end), insert, w, cx));
+            let start = at + insert.len();
+            let group = view
+                .projection
+                .frame
+                .iter()
+                .find(|g| g.first == line)
+                .unwrap();
+            assert_eq!(Rc::as_ptr(group), retained);
+            assert_eq!(group.band, start..start + 5);
+            assert_eq!(group.rows[0].lines, line..line + 1);
+            assert_eq!(group.rows[0].source, start..start + 5);
+            assert_eq!(group.rows[0].pieces[0].source, start..start + 5);
+            draw(view, w, 500.);
+            assert_eq!(Rc::as_ptr(&view.projection.frame[line]), retained);
+            round_trip(&view.projection, start + 2);
+        }
+    });
+}
+
+#[test]
+fn typing_across_a_visible_wrap_moves_only_the_caret() {
+    let text = format!("{}\n", "x".repeat(320)).repeat(8);
+    with_editor(&text, |view, w, cx| {
+        view.set_soft_wrap(true, w, cx);
+        let start = view.text().line_start_offset(3);
+        view.select(start, start, false, w, cx);
+        view.projection.reveal(start, true);
+        draw(view, w, 500.);
+        let at = view
+            .projection
+            .frame
+            .iter()
+            .find(|g| g.first == 3)
+            .unwrap()
+            .rows[0]
+            .source
+            .end
+            - 1;
+        view.select(at, at, false, w, cx);
+        draw(view, w, 500.);
+        let scroll = view.projection.scroll_y;
+        let before = view.projection.bounds(at).unwrap();
+        assert!(view.insert_text(None, "xx", w, cx));
+        draw(view, w, 500.);
+        assert!((view.projection.scroll_y - scroll).abs() < 0.5);
+        let after = view.projection.bounds(at + 2).unwrap();
+        assert!(after.top() > before.top());
+        round_trip(&view.projection, at + 2);
+    });
+}
+
+fn measure_to(
+    view: &mut EditorView,
+    w: &mut Window,
+    cx: &mut Context<EditorView>,
+    line: usize,
+) -> usize {
+    view.set_soft_wrap(true, w, cx);
+    for i in 0..=line {
+        let byte = view.text().line_start_offset(i);
+        view.select(byte, byte, false, w, cx);
+        view.projection.reveal(byte, true);
+        draw(view, w, 500.);
+    }
+    assert!(view.projection.tree.line(view.text(), line).rows >= 4 * line);
+    view.text().line_start_offset(line)
+}
+
+fn assert_stable_edit(view: &mut EditorView, w: &Window, scroll: f64, resets: usize) {
+    draw(view, w, 500.);
+    let p = &view.projection;
+    assert_eq!(p.tree.resets, resets);
+    let caret = p.bounds(view.selection.head_utf8).unwrap();
+    assert!(caret.top() >= p.viewport.top() && caret.bottom() <= p.viewport.bottom());
+    assert!(
+        (p.scroll_y - scroll).abs() < 0.5,
+        "scroll {scroll} -> {}",
+        p.scroll_y
+    );
+}
+
+#[test]
+fn whole_line_edits_and_history_keep_visible_caret_scroll() {
+    let source = format!(
+        "{}alpha\n{}",
+        format!("{}\n", "x".repeat(300)).repeat(20),
+        "tail\n".repeat(20)
+    );
+    for (removed, inserted) in [(0, "a\nb\n"), ("alpha\n".len(), "")] {
+        with_editor(&source, |view, w, cx| {
+            let at = measure_to(view, w, cx, 20);
+            let scroll = view.projection.scroll_y;
+            let resets = view.projection.tree.resets;
+            assert!(view.insert_text(Some(at..at + removed), inserted, w, cx));
+            assert_stable_edit(view, w, scroll, resets);
+            for undo in [true, false] {
+                view.history_step(undo, w, cx);
+                assert_stable_edit(view, w, scroll, resets);
+            }
+        });
+    }
+}
+
+#[test]
+fn gutter_digit_transitions_remeasure_only_the_visible_window() {
+    for count in [999, 9999] {
+        let source = format!(
+            "{}{}",
+            format!("{}\n", "x".repeat(320)).repeat(41),
+            "tail\n".repeat(count - 42)
+        );
+        with_editor(&source, |view, w, cx| {
+            assert_eq!(view.text().lines_len(), count);
+            let at = measure_to(view, w, cx, 40);
+            let scroll = view.projection.scroll_y;
+            let resets = view.projection.tree.resets;
+            let before = view.projection.tree.line(view.text(), 11);
+            let gutter = view.projection.gutter;
+            for step in 0..3 {
+                if step == 0 {
+                    assert!(view.insert_text(Some(at..at), "\n", w, cx));
+                } else {
+                    view.history_step(step == 1, w, cx);
+                }
+                assert_stable_edit(view, w, scroll, resets);
+                assert_eq!(view.text().lines_len(), count + usize::from(step != 1));
+                assert_eq!(view.projection.tree.line(view.text(), 11), before);
+                assert_eq!(view.projection.gutter > gutter, count == 9999 && step != 1);
+            }
+        });
+    }
+}
+
+#[test]
+fn resize_pins_first_visible_source_row_without_losing_distant_measurements() {
+    let source = format!("{}\n", "x".repeat(320)).repeat(60);
+    with_editor(&source, |view, w, cx| {
+        measure_to(view, w, cx, 40);
+        let resets = view.projection.tree.resets;
+        let measured = view.projection.tree.line(view.text(), 11);
+        let (row, y) = view.projection.rows().next().unwrap();
+        let at = row.source.start;
+        draw(view, w, 360.);
+        assert_eq!(view.projection.tree.resets, resets);
+        assert_eq!(view.projection.tree.line(view.text(), 11), measured);
+        let anchored = view.projection.bounds(at).unwrap();
+        assert!((f32::from(anchored.top() - y)).abs() < 0.5);
+    });
+}
+
+#[test]
+fn paste_scrolls_only_until_the_overflowing_caret_is_fully_visible() {
+    let source = format!(
+        "{}alpha\n{}",
+        format!("{}\n", "x".repeat(300)).repeat(20),
+        "tail\n".repeat(20)
+    );
+    with_editor(&source, |view, w, cx| {
+        let at = measure_to(view, w, cx, 20);
+        let scroll = view.projection.scroll_y;
+        let resets = view.projection.tree.resets;
+        assert!(view.insert_text(Some(at..at), &"line\n".repeat(7), w, cx));
+        draw(view, w, 500.);
+        let p = &view.projection;
+        assert!(p.scroll_y > scroll);
+        let caret = p.bounds(view.selection.head_utf8).unwrap();
+        assert!(f32::from(caret.bottom() - p.viewport.bottom()).abs() < 0.5);
+        let revealed = p.scroll_y;
+        view.history_step(true, w, cx);
+        assert_stable_edit(view, w, revealed, resets);
+    });
+}

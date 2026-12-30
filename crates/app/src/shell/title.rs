@@ -52,8 +52,10 @@ impl History {
 pub(super) enum MenuCommand {
     Run(K),
     Assistant,
+    Back,
+    Forward,
 }
-use MenuCommand::{Assistant, Run};
+use MenuCommand::{Assistant, Back, Forward, Run};
 
 const GROUPS: &[(L, &[MenuCommand])] = &[
     (
@@ -92,6 +94,8 @@ const GROUPS: &[(L, &[MenuCommand])] = &[
     (
         L::MenuGo,
         &[
+            Back,
+            Forward,
             Run(K::QuickOpen),
             Run(K::GoToLine),
             Run(K::JumpToPage),
@@ -115,6 +119,8 @@ const GROUPS: &[(L, &[MenuCommand])] = &[
 impl Workbench {
     fn menu_label(&self, command: MenuCommand) -> String {
         let label = match command {
+            Back => L::HistoryBack,
+            Forward => L::HistoryForward,
             Assistant => L::ToggleAssistant,
             Run(K::NewFile) => L::NewDocument,
             Run(K::JumpToPreview) if self.tr.text(K::JumpToPreview) == K::JumpToPreview.zh_cn() => {
@@ -147,6 +153,8 @@ impl Workbench {
     }
     fn available(&self, command: MenuCommand) -> bool {
         match command {
+            Back => self.nav.history.adjacent(-1).is_some(),
+            Forward => self.nav.history.adjacent(1).is_some(),
             Run(K::StopCompile) => self.compiling(),
             Assistant
             | Run(
@@ -169,6 +177,15 @@ impl Workbench {
             return;
         }
         match *command {
+            Back | Forward => {
+                let history = &mut self.nav.history;
+                let delta = if *command == Back { -1 } else { 1 };
+                if let Some(index) = history.adjacent(delta) {
+                    history.cursor = index;
+                    let id = history.entries[index];
+                    self.select_tab(id, w, cx);
+                }
+            }
             Assistant => {
                 self.assistant.open = !self.assistant.open;
                 if self.assistant.open && self.settings.needs_harness_detection() {
@@ -208,6 +225,8 @@ impl Workbench {
     }
     fn command_row(&self, op: MenuCommand, label: String) -> MenuRow {
         let glyph = match op {
+            Back => Some("back"),
+            Forward => Some("forward"),
             Run(K::OpenFolder) => Some("folder-open"),
             Run(K::OpenFile) => Some("document"),
             Run(K::NewFile) => Some("new-file"),
@@ -225,9 +244,9 @@ impl Workbench {
         };
         MenuRow::new(label, glyph, Command::Title(op)).enabled(self.available(op))
     }
-    fn more_menus(&mut self, w: &mut Window, cx: &mut Cx) {
+    fn more_menus(&mut self, file_visible: bool, w: &mut Window, cx: &mut Cx) {
         let mut rows = Vec::new();
-        for &(label, items) in &GROUPS[1..] {
+        for &(label, items) in GROUPS.iter().skip(usize::from(file_visible)) {
             for (i, &op) in items.iter().enumerate() {
                 let text = format!("{}  /  {}", self.settings.label(label), self.menu_label(op));
                 rows.push(
@@ -258,7 +277,6 @@ impl Workbench {
     }
 
     pub(super) fn title(&self, width: f32, cx: &mut Cx) -> TitleBar {
-        let ui = self.ui();
         let mut bar = row()
             .w_full()
             .min_w_0()
@@ -270,14 +288,30 @@ impl Workbench {
                 for &(label, items) in GROUPS {
                     bar = bar.child(self.menu_button(label, items, cx))
                 }
+            } else if width > 720. {
+                bar = bar
+                    .child(self.menu_button(L::MenuFile, GROUPS[0].1, cx))
+                    .child(
+                        self.action(
+                            "more-menus",
+                            self.settings.label(L::MoreMenus),
+                            false,
+                            cx,
+                            |s, w, cx| s.more_menus(true, w, cx),
+                        )
+                        .h(px(26.))
+                        .px(px(5.))
+                        .text_size(px(13.)),
+                    );
             } else {
-                if width > 720. {
-                    bar = bar.child(self.menu_button(L::MenuFile, GROUPS[0].1, cx));
-                }
-                bar = bar.child(
-                    self.action("more-menus", "", false, cx, Self::more_menus)
-                        .child(icon("more-horizontal", 16., ui.text_secondary)),
-                );
+                bar = bar.child(self.icon_button(
+                    "more-menus",
+                    "more-horizontal",
+                    self.settings.label(L::MoreMenus),
+                    false,
+                    cx,
+                    |s, w, cx| s.more_menus(false, w, cx),
+                ));
             }
         }
         if let Some(project) = &self.session.project {
@@ -403,39 +437,6 @@ impl Workbench {
                     .child(icon("chevron-down", 12., ui.text_muted).flex_shrink_0())
                     .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx)),
             );
-        }
-        if width >= 840. {
-            let mut history = row().gap(px(2.)).ml(px(8.)).flex_shrink_0();
-            for (delta, glyph, key) in [
-                (-1, "back", L::HistoryBack),
-                (1, "forward", L::HistoryForward),
-            ] {
-                let tip = self.settings.label(key);
-                let index = self.nav.history.adjacent(delta);
-                let button = row()
-                    .id(glyph)
-                    .justify_center()
-                    .size(px(24.))
-                    .rounded(px(4.))
-                    .aria_label(tip.clone())
-                    .child(icon(glyph, 16., ui.text_secondary));
-                history = history.child(if let Some(i) = index {
-                    button
-                        .cursor_pointer()
-                        .role(Role::Button)
-                        .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            if let Some(id) = s.nav.history.entries.get(i).copied() {
-                                s.nav.history.cursor = i;
-                                s.select_tab(id, w, cx)
-                            }
-                        }))
-                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                } else {
-                    button.opacity(0.45)
-                });
-            }
-            bar = bar.child(history);
         }
         // The native TitleBar owns drag handling throughout this empty span.
         let left = bar.w_auto().flex_shrink_0();

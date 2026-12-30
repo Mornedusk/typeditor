@@ -15,6 +15,29 @@ pub(super) fn breadcrumb_segments(path: &str) -> impl Iterator<Item = &str> {
     path.split(['/', '\\']).filter(|s| !s.is_empty())
 }
 
+/// Icon-only actions expose the same localized name to screen readers and hover.
+pub(super) trait IconHint {
+    fn icon_hint(self, label: impl Into<SharedString>) -> Self;
+}
+impl IconHint for Stateful<Div> {
+    fn icon_hint(self, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        self.role(Role::Button)
+            .aria_label(label.clone())
+            .tooltip(move |w, cx| {
+                let text = label.clone();
+                Tooltip::element(move |_, _| {
+                    let hint = text.clone();
+                    div()
+                        .debug_selector(move || format!("icon-hint-{hint}"))
+                        .child(text.clone())
+                })
+                .build(w, cx)
+            })
+            .tooltip_show_delay(Duration::ZERO)
+    }
+}
+
 fn icon_caption(
     button: Stateful<Div>,
     glyph: &'static str,
@@ -35,11 +58,11 @@ impl Workbench {
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         active: bool,
+        hover: u32,
         cx: &mut Cx,
         callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
         let ui = self.ui();
-        let hover = self.theme.toolbar_hover_bg();
         row()
             .id(id)
             .role(Role::Button)
@@ -56,9 +79,7 @@ impl Workbench {
                     .text_color(rgb(ui.text_primary))
                     .font_weight(FontWeight::SEMIBOLD)
             })
-            .when(!active, |button| {
-                button.hover(move |d| d.bg(rgb(hover)).text_color(rgb(ui.text_primary)))
-            })
+            .when(callback.is_some(), |d| d.hover(move |d| d.bg(rgb(hover))))
             .map(|button| {
                 let Some(callback) = callback else {
                     return button.cursor_default().opacity(0.45);
@@ -85,8 +106,33 @@ impl Workbench {
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
         let label = label.into();
-        self.action_frame(id, label.clone(), active, cx, Some(callback))
-            .when(!label.is_empty(), |d| d.child(label))
+        self.action_frame(
+            id,
+            label.clone(),
+            active,
+            self.theme.toolbar_hover_bg(),
+            cx,
+            Some(callback),
+        )
+        .when(!label.is_empty(), |d| d.child(label))
+    }
+
+    pub(super) fn icon_button(
+        &self,
+        id: impl Into<ElementId>,
+        glyph: &'static str,
+        label: impl Into<SharedString>,
+        active: bool,
+        cx: &mut Cx,
+        callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        self.action(id, "", active, cx, callback)
+            .icon_hint(label)
+            .tab_index(0)
+            .size(px(24.))
+            .p_0()
+            .rounded(px(4.))
+            .child(icon(glyph, 14., self.ui().text_secondary))
     }
 
     pub(super) fn icon_action(
@@ -99,7 +145,14 @@ impl Workbench {
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
         let label = label.into();
-        let button = self.action_frame(id, label.clone(), active, cx, Some(callback));
+        let button = self.action_frame(
+            id,
+            label.clone(),
+            active,
+            self.theme.toolbar_hover_bg(),
+            cx,
+            Some(callback),
+        );
         icon_caption(button, glyph, label, self.ui().text_primary)
     }
 
@@ -122,10 +175,16 @@ impl Workbench {
         cx: &mut Cx,
         callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
-        let enabled = callback.is_some();
         let theme = self.theme;
         let label = label.into();
-        let button = self.action_frame(id, label.clone(), true, cx, callback);
+        let button = self.action_frame(
+            id,
+            label.clone(),
+            true,
+            theme.primary_button_bg(true),
+            cx,
+            callback,
+        );
         icon_caption(
             button,
             glyph,
@@ -134,9 +193,6 @@ impl Workbench {
         )
         .text_color(rgb(theme.mode().surfaces().primary_button_fg))
         .bg(rgb(theme.primary_button_bg(false)))
-        .when(enabled, |button| {
-            button.hover(move |d| d.bg(rgb(theme.primary_button_bg(true))))
-        })
     }
     pub(super) fn button(
         &self,
@@ -322,13 +378,20 @@ impl Workbench {
                 .child(separator())
                 .child(div().min_w_0().truncate().child(part.to_owned()));
         }
-        if let Ok(index) = p.compiler.search_index(p.wanted)
-            && let Some(h) =
-                index.heading_at_source(tab.id, tab.view.read(cx).selection().head_utf8)
+        let offset = tab.view.read(cx).selection().head_utf8;
+        // Even a published error can have an index with only a partial read set.
+        let current = p.compiler.search_index(p.wanted).ok();
+        if let Some(h) = current
+            .iter()
+            .chain(&p.last_search_index)
+            .find_map(|index| index.heading_at_source(tab.id, offset))
         {
-            trail = trail
-                .child(separator())
-                .child(div().truncate().child(h.title.clone()));
+            trail = trail.child(separator()).child(
+                div()
+                    .debug_selector(|| "breadcrumb-heading".into())
+                    .truncate()
+                    .child(h.title.clone()),
+            );
         }
         row()
             .h(px(METRICS.breadcrumb_height))
@@ -719,32 +782,11 @@ impl Workbench {
     fn selection_pill(
         &self,
         anchor: &typeditor_editor::view::SelectionAnchor,
+        w: &Window,
         cx: &mut Cx,
     ) -> AnyElement {
         let track = self.motion.selection_pill;
         let identity = motion::SelectionKey::from(anchor);
-        // Lay out inside the integer envelope. GPUI rounds positions, while
-        // the glyph origin can sit on a fractional logical pixel.
-        let bounds = anchor.text_bounds;
-        let preferred = if self.tr.text(K::AddToChat) == K::AddToChat.zh_cn() {
-            264.
-        } else {
-            312.
-        };
-        let compact = bounds.right().floor() - bounds.left().ceil() < px(preferred);
-        let width = if compact { 64. } else { preferred };
-        let x = (anchor.first_row.center().x - px(width * 0.5))
-            .clamp(bounds.left().ceil(), bounds.right().floor() - px(width));
-        let above = anchor.first_row.top() - px(36.);
-        let y = if above >= bounds.top() {
-            above
-        } else {
-            anchor.last_row.bottom() + px(6.)
-        };
-        let dy = motion::offset(typeditor_theme::contracts::MotionKind::Popover, track);
-        let y =
-            f32::from((y - px(dy)).clamp(bounds.top().ceil(), bounds.bottom().floor() - px(30.)))
-                + dy;
         let guarded = move |action: fn(&mut Self, &mut Window, &mut Cx)| {
             move |s: &mut Self, w: &mut Window, cx: &mut Cx| {
                 if s.selection_key(cx) == Some(identity)
@@ -754,56 +796,36 @@ impl Workbench {
                 }
             }
         };
-        let add = format!("{}  {}", self.t(K::AddToChat), dialogs::keys("Ctrl+L"));
-        let preview = self.t(K::JumpToPreview);
-        let pill = surface::popover(self.theme, track, surface::PopoverOrigin::AnchoredTop(y))
-            .debug_selector(|| "selection-pill".into())
-            .occlude()
-            .left(x)
-            .w(px(width))
-            .h(px(30.))
-            .rounded(px(8.))
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .child(
-                self.icon_action(
-                    "add-to-chat",
-                    "assistant",
-                    if compact { String::new() } else { add.clone() },
-                    false,
-                    cx,
-                    guarded(Self::add_to_chat),
-                )
-                .aria_label(add)
-                .debug_selector(|| "add-to-chat".into())
-                .h(px(26.))
-                .px_1(),
-            )
-            .child(
-                self.icon_action(
-                    "selection-preview",
-                    "preview",
-                    if compact {
-                        String::new()
-                    } else {
-                        preview.to_string()
-                    },
-                    false,
-                    cx,
-                    guarded(Self::jump_to_preview),
-                )
-                .aria_label(preview)
-                .h(px(26.))
-                .px_1(),
-            );
-        surface::interactive(pill, track.effectively_open())
+        let mut add = surface::ToolbarAction::new(
+            "add-to-chat",
+            "assistant",
+            self.t(K::AddToChat),
+            guarded(Self::add_to_chat),
+        );
+        add.shortcut = Some(dialogs::keys("Ctrl+L"));
+        let mut preview = surface::ToolbarAction::new(
+            "selection-preview",
+            "preview",
+            self.t(K::JumpToPreview),
+            guarded(Self::jump_to_preview),
+        );
+        preview.shortcut = Some(dialogs::keys("F4"));
+        self.floating_toolbar(
+            "selection-pill",
+            surface::AnchorArea {
+                first: anchor.first_row,
+                last: anchor.last_row,
+                bounds: anchor.text_bounds,
+            },
+            track,
+            vec![add, preview],
+            w,
+            cx,
+        )
     }
     fn overlays(&self, mut root: Stateful<Div>, w: &mut Window, cx: &mut Cx) -> Stateful<Div> {
-        let ui = self.ui();
         if let Some(anchor) = &self.motion.selection_anchor {
-            root = root.child(self.selection_pill(anchor, cx));
+            root = root.child(self.selection_pill(anchor, w, cx));
         }
         if self.selection_key(cx).is_some() && self.motion.dismissed_selection.is_none() {
             // Editor projection is committed during layout, after shell render.
@@ -832,7 +854,10 @@ impl Workbench {
                 .size_0(),
             );
         }
-        if self.motion.loading.value() > 0. || self.session.loading {
+        let anchored = self.motion.selection_pill.mounted()
+            || self.motion.selection.track.mounted()
+            || self.motion.comment.track.mounted();
+        if !anchored && (self.motion.loading.value() > 0. || self.session.loading) {
             root = root.child(
                 surface::popover(
                     self.theme,
@@ -840,6 +865,8 @@ impl Workbench {
                     surface::PopoverOrigin::AnchoredTop(METRICS.title_bar_height),
                 )
                 .right(px(14.))
+                .max_w((w.viewport_size().width - px(28.)).max(px(0.)))
+                .border_color(rgb(self.theme.action_border()))
                 .p_2()
                 .child(self.t(K::Indexing)),
             )
@@ -855,7 +882,7 @@ impl Workbench {
                 self.overlay.modal.is_some(),
             ))
         }
-        if let Some(key) = self.motion.notice_key {
+        if !anchored && let Some(key) = self.motion.notice_key {
             root = root.child(surface::interactive(
                 surface::popover(
                     self.theme,
@@ -865,17 +892,22 @@ impl Workbench {
                 .flex_row()
                 .items_center()
                 .right(px(12.))
+                .max_w((w.viewport_size().width - px(24.)).max(px(0.)))
+                .border_color(rgb(self.theme.action_border()))
                 .p_2()
                 .gap_2()
-                .child(self.t(key))
-                .child(
-                    self.action("dismiss-notice", "", false, cx, |s, _, cx| {
+                .child(div().min_w_0().child(self.t(key)))
+                .child(self.icon_button(
+                    "dismiss-notice",
+                    "x",
+                    self.t(K::Close),
+                    false,
+                    cx,
+                    |s, _, cx| {
                         s.overlay.notice = None;
                         cx.notify()
-                    })
-                    .rounded(px(ROW_RADIUS))
-                    .child(icon("x", 14., ui.text_secondary)),
-                ),
+                    },
+                )),
                 self.overlay.notice.is_some(),
             ))
         }

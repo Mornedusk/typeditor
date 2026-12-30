@@ -251,11 +251,12 @@ impl Workbench {
             .aria_label(title.clone())
             .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
             .child(chrome::icon(glyph, 14., tint).flex_shrink_0())
+            .when(width <= 36., |d| d.justify_center())
             .when(width > 36., |d| {
                 d.child(div().min_w_0().truncate().text_size(px(12.)).child(label))
             })
             .when(pending, |d| d.child("…"))
-            .when(arrow && !pending && width >= 36., |d| {
+            .when(arrow && !pending && width > 36., |d| {
                 d.child(chrome::icon("chevron-down", 12., tint).flex_shrink_0())
             })
             .when(locked, |d| d.opacity(0.55).cursor_default())
@@ -287,17 +288,32 @@ impl Workbench {
         let compact = space < 28. * controls.len() as f32;
         let n = if compact { 1 } else { controls.len() };
         let extra = ((space - 28. * n as f32) / (n + 1) as f32).max(0.);
+        // Keep all adjacent option triggers in the same representation.
+        let show_labels = !compact && (n == 0 || extra > 12.);
         let mut bar = row().gap(px(4.)).min_w_0().child(self.option_button(
             &models,
             true,
-            (36. + extra).min(168.),
+            if show_labels {
+                (36. + extra).min(168.)
+            } else {
+                24.
+            },
             cx,
         ));
         if compact {
             bar = bar.child(self.option_button(&controls, false, 24., cx));
         } else {
             for o in controls {
-                bar = bar.child(self.option_button(&[o], false, (24. + extra).min(94.), cx));
+                bar = bar.child(self.option_button(
+                    &[o],
+                    false,
+                    if show_labels {
+                        (24. + extra).min(94.)
+                    } else {
+                        24.
+                    },
+                    cx,
+                ));
             }
         }
         bar

@@ -64,6 +64,227 @@ impl Element for PaintOnly {
     }
 }
 
+/// Selection and comment overlays share positioning in window coordinates.
+/// Use the measured content height, including wrapped action rows.
+#[derive(Clone, Copy)]
+pub(super) struct AnchorArea {
+    pub first: Bounds<Pixels>,
+    pub last: Bounds<Pixels>,
+    pub bounds: Bounds<Pixels>,
+}
+impl AnchorArea {
+    pub fn inset(mut self, w: &Window) -> Self {
+        self.bounds = self
+            .bounds
+            .intersect(&Bounds::new(Default::default(), w.viewport_size()))
+            .inset(px(4.));
+        self
+    }
+    pub fn place(self, child: impl IntoElement, track: motion::Track, enabled: bool) -> AnyElement {
+        let mut child = interactive(child, enabled);
+        canvas(
+            move |_, w, cx| {
+                let b = self.bounds;
+                let sz = child.layout_as_root(
+                    size(
+                        AvailableSpace::MaxContent,
+                        AvailableSpace::Definite(b.size.height.max(px(0.))),
+                    ),
+                    w,
+                    cx,
+                );
+                let shift = px(motion::offset(
+                    typeditor_theme::contracts::MotionKind::Popover,
+                    track,
+                ));
+                let x = (self.first.center().x - sz.width * 0.5)
+                    .clamp(b.left(), (b.right() - sz.width).max(b.left()));
+                let above = self.first.top() - b.top();
+                let below = b.bottom() - self.last.bottom();
+                let need = sz.height + px(6.);
+                let top = if above >= need {
+                    self.first.top() - need + shift
+                } else if below >= need || self.last.center().y < b.center().y {
+                    self.last.bottom() + px(6.) - shift
+                } else {
+                    self.last.top() - need + shift
+                };
+                let y = top.clamp(b.top(), (b.bottom() - sz.height).max(b.top()));
+                child.prepaint_at(point(x, y), w, cx);
+                child
+            },
+            |_, mut child, w, cx| child.paint(w, cx),
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
+    }
+}
+
+pub(super) type RunAction = std::rc::Rc<dyn Fn(&mut Workbench, &mut Window, &mut Cx)>;
+pub(super) struct ToolbarAction {
+    id: &'static str,
+    glyph: &'static str,
+    label: String,
+    pub shortcut: Option<String>,
+    run: RunAction,
+}
+impl ToolbarAction {
+    pub fn new(
+        id: &'static str,
+        glyph: &'static str,
+        label: String,
+        run: impl Fn(&mut Workbench, &mut Window, &mut Cx) + 'static,
+    ) -> Self {
+        Self {
+            id,
+            glyph,
+            label,
+            shortcut: None,
+            run: std::rc::Rc::new(run),
+        }
+    }
+}
+pub(super) fn advance(w: &Window, text: &str, font_size: f32) -> Pixels {
+    w.text_system()
+        .shape_line(
+            text.to_owned().into(),
+            px(font_size),
+            &[w.text_style().to_run(text.len())],
+            None,
+        )
+        .width
+        .ceil()
+}
+impl Workbench {
+    pub(super) fn floating_toolbar(
+        &self,
+        id: &'static str,
+        area: AnchorArea,
+        track: motion::Track,
+        mut actions: Vec<ToolbarAction>,
+        w: &Window,
+        cx: &mut Cx,
+    ) -> AnyElement {
+        let area = area.inset(w);
+        let width = area.bounds.size.width;
+        if width < px(35.) || area.bounds.size.height < px(30.) || actions.is_empty() {
+            return div().into_any_element();
+        }
+        let ui = self.ui();
+        let mut bar = row()
+            .id(id)
+            .debug_selector(move || id.into())
+            .occlude()
+            .h(px(30.))
+            .border_1()
+            .border_color(rgb(self.theme.action_border()))
+            .p(px(2.))
+            .rounded(px(8.))
+            .bg(rgb(self.theme.popup_bg()))
+            .opacity(track.value())
+            .shadow(vec![
+                BoxShadow::new(
+                    px(0.),
+                    px(2.),
+                    black().opacity(if self.theme.mode() == ThemeMode::Dark {
+                        0.20
+                    } else {
+                        0.10
+                    }),
+                )
+                .blur_radius(px(8.)),
+            ])
+            .text_color(rgb(ui.text_secondary))
+            .text_size(px(12.))
+            .line_height(px(16.));
+        let minimum = px(5. + 30. * actions.len() as f32);
+        if width < minimum {
+            let more = if self.settings.english {
+                "More"
+            } else {
+                "更多"
+            };
+            actions = vec![ToolbarAction::new(
+                "selection-more",
+                "more-horizontal",
+                more.into(),
+                move |s, w, cx| {
+                    let rows = actions.iter().map(|a| {
+                        menus::MenuRow::new(
+                            a.label.clone(),
+                            Some(a.glyph),
+                            menus::Command::Toolbar(a.run.clone()),
+                        )
+                    });
+                    s.open_menu(menus::ContextMenu::new(w.mouse_position(), rows), w, cx)
+                },
+            )];
+        }
+        // A row is either fully labelled or entirely icon-only.
+        let required = actions.iter().fold(px(5.), |width, a| {
+            width + px(35.) + advance(w, &a.label, 12.)
+        });
+        let show_labels = required <= width;
+        for (i, a) in actions.into_iter().enumerate() {
+            if i > 0 {
+                bar = bar.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .bg(rgb(self.theme.action_border())),
+                );
+            }
+            let run = a.run;
+            let mouse = run.clone();
+            let tooltip = a
+                .shortcut
+                .as_ref()
+                .map_or_else(|| a.label.clone(), |key| format!("{}  {key}", a.label));
+            let hover = self.theme.toolbar_hover_bg();
+            let button = row()
+                .id(a.id)
+                .debug_selector(move || a.id.into())
+                .tab_index(0)
+                .icon_hint(tooltip)
+                .h(px(24.))
+                .px(px(6.))
+                .border_2()
+                .border_color(transparent_black())
+                .rounded(px(5.))
+                .gap(px(5.))
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .hover(move |d| d.bg(rgb(hover)))
+                .focus_visible(move |d| d.border_color(rgb(ui.accent_fg)))
+                .child(chrome::icon(a.glyph, 13., ui.text_secondary))
+                .when(show_labels, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(move || format!("{}-label", a.id))
+                            .child(a.label),
+                    )
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, _, w, cx| {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        mouse(s, w, cx)
+                    }),
+                )
+                .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        run(s, w, cx)
+                    }
+                }));
+            bar = bar.child(button);
+        }
+        area.place(bar, track, track.effectively_open())
+    }
+}
+
 pub(super) enum PopoverOrigin {
     Top,
     Bottom,

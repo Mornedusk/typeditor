@@ -79,18 +79,25 @@ impl Workbench {
                     .px(px(4.))
                     .gap_1()
                     .flex_wrap()
-                    .child(
-                        self.button(K::Settings, "", false, cx)
-                            .aria_label(self.t(K::Settings))
-                            .child(icon("settings", 18., ui.text_secondary)),
-                    )
-                    .child(
-                        self.button(K::SwitchTheme, "", false, cx)
-                            .aria_label(self.t(K::SwitchTheme))
-                            .child(icon("appearance", 18., ui.text_secondary)),
-                    )
-                    .child(self.action(
+                    .child(self.icon_button(
+                        "home-settings",
+                        "settings",
+                        self.t(K::Settings),
+                        false,
+                        cx,
+                        |s, w, cx| s.command(K::Settings, w, cx),
+                    ))
+                    .child(self.icon_button(
+                        "home-appearance",
+                        "appearance",
+                        self.t(K::SwitchTheme),
+                        false,
+                        cx,
+                        |s, w, cx| s.command(K::SwitchTheme, w, cx),
+                    ))
+                    .child(self.icon_button(
                         "home-language",
+                        "language",
                         self.t(language),
                         false,
                         cx,
@@ -345,7 +352,7 @@ impl Workbench {
                                     },
                                 )
                             })
-                            .aria_label(self.t(K::RevealInFileManager))
+                            .icon_hint(self.t(K::RevealInFileManager))
                             .child(icon("external", 16., ui.text_secondary))
                             .invisible()
                             .group_hover("recent", |d| d.visible()),
@@ -358,7 +365,7 @@ impl Workbench {
                                     cx.notify()
                                 }
                             })
-                            .aria_label(self.t(K::RemoveRecent))
+                            .icon_hint(self.t(K::RemoveRecent))
                             .child(icon("x", 14., ui.text_secondary))
                             .invisible()
                             .group_hover("recent", |d| d.visible()),

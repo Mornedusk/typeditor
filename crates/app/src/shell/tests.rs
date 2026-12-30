@@ -59,10 +59,17 @@ impl Drop for Temp {
     }
 }
 fn wait(p: &Project, id: BuildId) -> Arc<BuildPublication> {
+    wait_after(p, id, None)
+}
+fn wait_after(p: &Project, id: BuildId, after: Option<u64>) -> Arc<BuildPublication> {
     let rx = p.compiler.subscribe();
     let until = Instant::now() + Duration::from_secs(90);
     loop {
-        if let Some(result) = p.compiler.latest().filter(|b| b.id == id) {
+        if let Some(result) = p
+            .compiler
+            .latest()
+            .filter(|b| b.id == id && after.is_none_or(|seq| b.sequence > seq))
+        {
             return result;
         }
         if let Err(e) = rx.recv_deadline(until) {
@@ -153,6 +160,71 @@ pub(super) fn project_window(
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn outline_source_page_and_problem_clicks_beacon_even_in_click_only_mode() {
+    use typeditor_core::contracts::SyncLockState;
+    use typeditor_preview::contracts::PreviewCommand;
+    let _lane = WORKFLOW.lock();
+    for (selector, page) in [
+        ("outline-row-Nested", 2),
+        ("problem-item-0", 3),
+        ("outline-page", 2),
+    ] {
+        let source = "First page\n#pagebreak()\n#include \"src/chapter.typ\"\n#pagebreak()\nThird page\n#set text(font: \"NoSuchTypeditorFont\")\nDiagnostic";
+        let (_dir, app, mut v, shell) = project_window(source);
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.preview(PreviewCommand::SetSync(SyncLockState::ClickOnly), cx);
+                if selector.starts_with("outline") {
+                    s.session.sidebar.update(cx, |side, cx| {
+                        side.update_model(cx, |m| m.show(super::SidebarTab::Outline))
+                    });
+                } else {
+                    s.show_drawer(K::DrawerProblems, w, cx);
+                }
+                cx.notify()
+            })
+        });
+        v.run_until_parked();
+        static BADGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let selector = if selector == "outline-page" {
+            let id = v.update(|_, cx| {
+                shell
+                    .read(cx)
+                    .session
+                    .sidebar
+                    .read(cx)
+                    .model()
+                    .row(0)
+                    .unwrap()
+                    .id
+                    .0
+            });
+            BADGE.get_or_init(|| format!("outline-page-{id}")).as_str()
+        } else {
+            selector
+        };
+        let b = v
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        v.simulate_click(b.center(), Default::default());
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.page(cx), Some(page), "{selector}");
+            assert!(
+                s.session.canvas.as_ref().unwrap().read(cx).beacon_active(),
+                "{selector}"
+            );
+            if selector == "outline-row-Nested" {
+                assert!(s.active().unwrap().path.ends_with("chapter.typ"));
+            }
+        });
+        app.quit();
+    }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn settled_cursor_resumes_scroll_pause_and_explicit_jump_overrides_click_only() {
     use typeditor_core::contracts::{CursorQuery, SyncLockState};
     use typeditor_preview::contracts::PreviewCommand;
@@ -184,10 +256,8 @@ fn settled_cursor_resumes_scroll_pause_and_explicit_jump_overrides_click_only() 
         visual.update(|_, cx| {
             let s = shell.read(cx);
             assert!(!s.activity.pending);
-            (
-                s.session.canvas.as_ref().unwrap().read(cx).sync(),
-                s.page(cx),
-            )
+            let canvas = s.session.canvas.as_ref().unwrap().read(cx);
+            (canvas.sync(), s.page(cx), canvas.beacon_active())
         })
     };
     emit(
@@ -195,12 +265,21 @@ fn settled_cursor_resumes_scroll_pause_and_explicit_jump_overrides_click_only() 
         source.find("paragraph").unwrap() + 2,
         SyncLockState::PausedByScroll,
     );
-    assert_eq!(state(&mut visual), (SyncLockState::Following, Some(3)));
+    assert_eq!(
+        state(&mut visual),
+        (SyncLockState::Following, Some(3), false)
+    );
     emit(&mut visual, 2, SyncLockState::ClickOnly);
-    assert_eq!(state(&mut visual), (SyncLockState::ClickOnly, Some(3)));
+    assert_eq!(
+        state(&mut visual),
+        (SyncLockState::ClickOnly, Some(3), false)
+    );
     visual.simulate_keystrokes("f4");
     visual.run_until_parked();
-    assert_eq!(state(&mut visual), (SyncLockState::ClickOnly, Some(1)));
+    assert_eq!(
+        state(&mut visual),
+        (SyncLockState::ClickOnly, Some(1), true)
+    );
     app.quit();
 }
 
@@ -420,6 +499,40 @@ fn file_header_opens_only_the_two_creation_commands() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn tab_history_works_without_title_bar_arrows() {
+    use super::settings::Label;
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Hello");
+    v.simulate_accessibility_activation();
+    let path = dir.0.join("src/chapter.typ");
+    v.update(|w, cx| shell.update(cx, |s, cx| s.navigate(path.clone(), None, w, cx)));
+    v.run_until_parked();
+    for (key, expected) in [("alt-left", dir.0.join("main.typ")), ("alt-right", path)] {
+        v.update(|w, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.session.tabs.len(), 2);
+            let tree: serde_json::Value =
+                serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+            for label in [Label::HistoryBack, Label::HistoryForward] {
+                let name = s.settings.label(label);
+                assert!(
+                    !tree["nodes"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .any(|node| node["aria"]["label"] == name)
+                );
+            }
+        });
+        v.simulate_keystrokes(key);
+        v.run_until_parked();
+        v.update(|_, cx| assert_eq!(shell.read(cx).active().unwrap().path, expected));
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn title_keeps_command_and_file_shortcuts_without_a_search_box() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
@@ -620,7 +733,12 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
         .debug_bounds(BADGE.get_or_init(|| format!("outline-page-{id}")))
         .unwrap();
     assert_eq!(badge.size.height, px(16.));
-    assert!(badge.right() <= filters.right());
+    assert!(
+        badge.right()
+            <= filters.right()
+                - px(typeditor_theme::contracts::PANE_PADDING_X
+                    + typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH)
+    );
     let trigger = v.debug_bounds("perf-trigger").unwrap();
     assert_eq!(trigger.right(), px(1430.));
     v.simulate_click(trigger.center(), Default::default());
@@ -1382,6 +1500,88 @@ fn compile_pause_and_deferred_preview_offer_a_real_retry() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn pending_edits_and_failed_builds_preserve_breadcrumb_and_dependency_tree() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("= 引言\nBody\n#include \"src/chapter.typ\"");
+    let (mut live, initial, deps) = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            // Hold the edited build unpublished until the pending frame has rendered.
+            let manual = serde_json::from_str(
+                r#"{"compile_mode":"manual","auto_save":false,"reduce_motion":true}"#,
+            )
+            .unwrap();
+            let live = std::mem::replace(&mut s.settings, manual);
+            s.jump("= 引言\nBody".len(), s.now(), w, cx);
+            let p = s.session.project.as_ref().unwrap();
+            assert_eq!(p.dependencies.len(), 2);
+            let heading = p
+                .last_search_index
+                .as_ref()
+                .unwrap()
+                .heading_at_source(p.vfs.main(), 0)
+                .unwrap();
+            assert_eq!(heading.title, "引言");
+            (live, p.wanted, p.dependencies.clone())
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("breadcrumb-heading").is_some());
+    v.simulate_input("x");
+    v.run_until_parked();
+    assert!(v.debug_bounds("breadcrumb-heading").is_some());
+    v.update(|w, cx| {
+        let editor = shell.update(cx, |s, cx| {
+            let p = s.session.project.as_ref().unwrap();
+            assert_ne!(p.wanted, initial);
+            assert!(p.compiler.search_index(p.wanted).is_err());
+            live.auto_save = false;
+            s.settings = live;
+            cx.notify();
+            s.editor().unwrap()
+        });
+        editor.update(cx, |e, cx| {
+            // Force an incomplete read set and a failed index without any heading.
+            assert!(e.insert_text(Some(0..e.snapshot().len()), "$1/21321", w, cx));
+        });
+    });
+    let publish_failure = |v: &mut gpui::VisualTestContext, after| {
+        let seq = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let p = s.session.project.as_ref().unwrap();
+                let failed = wait_after(p, p.wanted, after);
+                assert_eq!(failed.outcome, CompileOutcome::Failure);
+                s.refresh_project(w, cx);
+                failed.sequence
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("breadcrumb-heading").is_some());
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let p = s.session.project.as_ref().unwrap();
+            assert_eq!(p.current().unwrap().sequence, seq);
+            assert!(s.session.drawer.counts(p.wanted).unwrap().0 > 0);
+            assert_eq!(p.dependencies, deps);
+            assert_eq!(
+                s.session.sidebar.read(cx).model().row(1).unwrap().title,
+                "chapter.typ"
+            );
+        });
+        seq
+    };
+    let failed = publish_failure(&mut v, None);
+    assert!(v.debug_bounds("preview-failure").is_none());
+    v.simulate_keystrokes("f5");
+    // A same-revision manual retry reports errors immediately in Problems
+    // while the last good preview stays unobstructed.
+    assert!(publish_failure(&mut v, Some(failed)) > failed);
+    assert!(v.debug_bounds("status-problems").is_some());
+    assert!(v.debug_bounds("preview-failure").is_none());
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn disclosure_loads_one_directory_without_switching_the_main() {
     let _lane = WORKFLOW.lock();
     let (_temp, app, mut visual, shell) = project_window("#include \"src/chapter.typ\"");
@@ -1557,7 +1757,7 @@ fn assistant_reviews_proposed_changes_to_the_real_editor_buffer() {
     for width in [260., 620.] {
         visual.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                s.settings.assistant_width = width;
+                s.settings.assistant_width = Some(width);
                 s.assistant
                     .draft
                     .update(cx, |d, cx| d.set_value("line\n".repeat(30), w, cx));
@@ -2183,6 +2383,7 @@ mod motion_tests {
         });
         settle(&mut v, &shell);
         let grip = v.debug_bounds("assistant-resize").unwrap().center();
+        let initial = v.debug_bounds("assistant-panel").unwrap().size.width;
         v.simulate_mouse_down(grip, MouseButton::Left, Default::default());
         for dx in [10., 30.] {
             v.simulate_mouse_move(
@@ -2193,7 +2394,7 @@ mod motion_tests {
         }
         v.run_until_parked();
         let width = v.update(|_, cx| shell.read(cx).settings.assistant_width);
-        assert_eq!(width, 370.);
+        assert_eq!(width, Some(f32::from(initial) + 30.));
         change(&mut v, &shell, |s, w, cx| {
             s.menu_command(&MenuCommand::Assistant, w, cx)
         });
@@ -2230,7 +2431,9 @@ mod motion_tests {
         frame(&mut v, 24);
         let painted = v.debug_bounds("assistant-dock").unwrap().size.width;
         v.simulate_resize(gpui::size(gpui::px(1800.), gpui::px(900.)));
-        change(&mut v, &shell, |s, _, _| s.settings.assistant_width = 420.);
+        change(&mut v, &shell, |s, _, _| {
+            s.settings.assistant_width = Some(420.)
+        });
         assert_eq!(
             v.debug_bounds("assistant-dock").unwrap().size.width,
             painted
@@ -2251,7 +2454,7 @@ mod motion_tests {
         v.update(|_, cx| {
             let s = shell.read(cx);
             assert!(s.layout.resize.is_none());
-            assert_eq!(s.settings.assistant_width, 462.);
+            assert_eq!(s.settings.assistant_width, Some(462.));
         });
         app.quit();
     }
@@ -2700,6 +2903,29 @@ fn selection_pill_freezes_lines_and_focuses_a_deduplicated_composer() {
     let pill = v.debug_bounds("selection-pill").unwrap();
     assert_eq!(pill.size.height, px(30.));
     let add = v.debug_bounds("add-to-chat").unwrap();
+    let preview = v.debug_bounds("selection-preview").unwrap();
+    assert_eq!(add.left() - pill.left(), px(3.));
+    assert_eq!(pill.right() - preview.right(), px(3.));
+    assert_eq!(add.top() - pill.top(), px(3.));
+    assert_eq!(pill.bottom() - preview.bottom(), px(3.));
+    assert_eq!(preview.left() - add.right(), px(1.));
+    for (button, hint) in [
+        (
+            add,
+            if cfg!(target_os = "macos") {
+                "icon-hint-添加到对话  ⌘+L"
+            } else {
+                "icon-hint-添加到对话  Ctrl+L"
+            },
+        ),
+        (preview, "icon-hint-跳转到预览  F4"),
+    ] {
+        v.simulate_mouse_move(button.center(), None, Default::default());
+        v.run_until_parked();
+        v.executor().advance_clock(Duration::from_millis(1));
+        v.run_until_parked();
+        assert!(v.debug_bounds(hint).is_some(), "{hint}");
+    }
     v.simulate_click(add.center(), Default::default());
     v.run_until_parked();
     v.update(|w, cx| {
@@ -2720,6 +2946,9 @@ fn selection_pill_freezes_lines_and_focuses_a_deduplicated_composer() {
     v.run_until_parked();
     let card = v.debug_bounds("assistant-composer").unwrap();
     let chips = v.debug_bounds("inline-reference-0").unwrap();
+    let wrap = v.debug_bounds("composer-wrap-0").unwrap();
+    assert_eq!(chips.left() - wrap.left(), px(3.));
+    assert_eq!(wrap.right() - chips.right(), px(3.));
     assert_eq!(chips.size.height, px(18.));
     assert!(chips.top() > card.top() && chips.bottom() < card.bottom());
     v.simulate_keystrokes("shift-enter");
@@ -2766,9 +2995,9 @@ fn pane_grid_keeps_four_minima_at_boundary_and_recovers_preferred_widths() {
             assert_eq!(ai.left() - preview.right(), px(6.));
             assert_eq!(
                 side.size.width,
-                px(if width == 1234. { 184. } else { 240. })
+                px(if width == 1234. { 184. } else { 264. })
             );
-            assert_eq!(ai.size.width, px(if width == 1234. { 260. } else { 340. }));
+            assert_eq!(ai.size.width, px(if width == 1234. { 260. } else { 384. }));
             assert!(ed.size.width >= px(400.) && preview.size.width >= px(320.));
         } else {
             assert!(v.debug_bounds("sidebar-island").is_none());
@@ -2792,6 +3021,21 @@ fn selection_actions_stay_inside_text_and_escape_is_per_range() {
         v.simulate_resize(size(px(width), px(900.)));
         v.run_until_parked();
         let b = v.debug_bounds("selection-pill").unwrap();
+        for (id, label_id) in [
+            ("add-to-chat", "add-to-chat-label"),
+            ("selection-preview", "selection-preview-label"),
+        ] {
+            let button = v.debug_bounds(id).unwrap();
+            let label = v.debug_bounds(label_id);
+            assert_eq!(
+                label.is_some(),
+                v.debug_bounds("add-to-chat-label").is_some()
+            );
+            assert_eq!(
+                button.size.width,
+                px(29.) + label.map_or(px(0.), |l| l.size.width + px(5.))
+            );
+        }
         let a = v.update(|_, cx| {
             shell
                 .read(cx)
@@ -3029,6 +3273,56 @@ mod wave6 {
         app.quit();
         assert!(failures.is_empty(), "{failures:#?}");
     }
+    #[test]
+    fn double_click_restores_automatic_sizing_on_all_four_channels() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Test");
+        v.simulate_resize(gpui::size(px(1920.), px(1080.)));
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant.open = true;
+                s.session.drawer.show(K::DrawerProblems);
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        for (id, dx, dy) in [
+            ("sidebar-width", 35., 0.),
+            ("assistant-resize", -35., 0.),
+            ("drawer-resize", 0., -35.),
+            ("split-resize", 35., 0.),
+        ] {
+            let origin = v.debug_bounds(id).unwrap().center();
+            let delta = point(px(dx), px(dy));
+            v.simulate_mouse_down(origin, MouseButton::Left, Default::default());
+            for p in [origin + delta * 0.5, origin + delta] {
+                v.simulate_mouse_move(p, MouseButton::Left, Default::default());
+            }
+            v.simulate_mouse_up(origin + delta, MouseButton::Left, Default::default());
+            v.run_until_parked();
+            let position = v.debug_bounds(id).unwrap().center();
+            assert_ne!(origin, position, "{id}");
+            v.simulate_event(gpui::MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 2,
+                modifiers: Default::default(),
+                first_mouse: false,
+            });
+            v.simulate_mouse_up(position, MouseButton::Left, Default::default());
+            v.run_until_parked();
+            assert_eq!(v.debug_bounds(id).unwrap().center(), origin, "{id}");
+        }
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.layout.fraction, 0.5);
+            assert_eq!(s.settings.sidebar_width, None);
+            assert_eq!(s.settings.assistant_width, None);
+            assert_eq!(s.settings.drawer_height, None);
+        });
+        app.quit();
+    }
+
     #[test]
     fn channels_are_centered_and_drawer_reaches_dynamic_limit() {
         let _lane = WORKFLOW.lock();

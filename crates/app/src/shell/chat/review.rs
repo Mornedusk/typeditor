@@ -7,6 +7,7 @@ use typeditor_ai::QuoteRole;
 pub(in crate::shell) struct Excerpt {
     pub anchor: QuoteAnchor,
     at: Point<Pixels>,
+    rows: Option<(Point<Pixels>, Point<Pixels>)>,
 }
 impl Excerpt {
     pub(super) fn reply(turn_index: usize, excerpt: String, at: Point<Pixels>) -> Self {
@@ -18,6 +19,12 @@ impl Excerpt {
                 comment: None,
             },
             at,
+            rows: None,
+        }
+    }
+    pub(super) fn locate(&mut self, start: Option<Point<Pixels>>, item: Option<Bounds<Pixels>>) {
+        if let Some(b) = item {
+            self.rows = Some((start.unwrap_or(self.at) - b.origin, self.at - b.origin));
         }
     }
 }
@@ -25,6 +32,7 @@ impl Excerpt {
 pub(in crate::shell) struct CommentEditor {
     excerpt: Excerpt,
     id: Option<u64>,
+    restore: Option<WeakFocusHandle>,
     draft: Entity<TextareaState>,
 }
 #[derive(Clone)]
@@ -35,6 +43,7 @@ pub(in crate::shell) struct Comment {
 #[derive(Default)]
 pub(in crate::shell) struct Review {
     pub selection: Option<Excerpt>,
+    pub(super) drag_start: Option<(usize, Point<Pixels>)>,
     pub editor: Option<CommentEditor>,
     pub comments: Arc<Vec<Comment>>,
     pub expanded: bool,
@@ -66,31 +75,7 @@ fn quote_preview(excerpt: &str) -> String {
     preview
 }
 impl Workbench {
-    pub(super) fn full_quote_action(&self, i: usize, cx: &mut Cx) -> Stateful<Div> {
-        let generation = self.live.generation;
-        let label = if self.settings.english {
-            "Quote all"
-        } else {
-            "引用全文"
-        };
-        self.action(("quote-full", i), label, false, cx, move |s, w, cx| {
-            if generation == s.live.generation
-                && let Some(m) = s.assistant.chat.messages.get(i)
-            {
-                let x = Excerpt::reply(i, m.text.display().to_string(), w.mouse_position());
-                s.annotate(x, false, None, w, cx);
-            }
-        })
-        .h(px(22.))
-        .px_1()
-        .debug_selector(move || format!("quote-full-{i}"))
-    }
-    pub(super) fn reply_action(&self, i: usize, comment: bool, cx: &mut Cx) -> Stateful<Div> {
-        let (id, key) = if comment {
-            ("comment", K::AddComment)
-        } else {
-            ("quote", K::QuoteReply)
-        };
+    pub(super) fn footer_actions(&self, i: usize, cx: &mut Cx) -> [Stateful<Div>; 3] {
         let generation = self.live.generation;
         let selected = self
             .assistant
@@ -98,22 +83,32 @@ impl Workbench {
             .selection
             .clone()
             .filter(|s| s.anchor.turn_index == i);
-        self.icon_action((id, i), id, self.t(key), false, cx, move |s, w, cx| {
-            if generation != s.live.generation {
-                return;
-            }
-            let Some(m) = s.assistant.chat.messages.get(i) else {
-                return;
-            };
-            let excerpt = selected.clone().unwrap_or_else(|| {
-                Excerpt::reply(i, first_paragraph(&m.text.display()), w.mouse_position())
-            });
-            s.annotate(excerpt, comment, None, w, cx)
+
+        [
+            ("quote", "quote", self.t(K::QuoteReply)),
+            ("quote-full", "document", self.settings.label(L::QuoteAll)),
+            ("comment", "comment", self.t(K::AddComment)),
+        ]
+        .map(|(id, glyph, label)| {
+            let selected = selected.clone();
+            self.icon_button((id, i), glyph, label, false, cx, move |s, w, cx| {
+                if generation != s.live.generation {
+                    return;
+                }
+                let Some(m) = s.assistant.chat.messages.get(i) else {
+                    return;
+                };
+                let excerpt = if id == "quote-full" {
+                    Excerpt::reply(i, m.text.display().to_string(), w.mouse_position())
+                } else {
+                    selected.clone().unwrap_or_else(|| {
+                        Excerpt::reply(i, first_paragraph(&m.text.display()), w.mouse_position())
+                    })
+                };
+                s.annotate(excerpt, id == "comment", None, w, cx)
+            })
+            .debug_selector(move || format!("{id}-{i}"))
         })
-        .h(px(22.))
-        .px_1()
-        .debug_selector(move || format!("{id}-{i}"))
-        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
     }
     fn annotate(
         &mut self,
@@ -129,9 +124,12 @@ impl Workbench {
             if let Some(t) = &x.anchor.comment {
                 draft.update(cx, |d, cx| d.set_value(t.clone(), w, cx))
             }
+            cx.observe(&draft, |_, _, cx| cx.notify()).detach();
+            let restore = w.focused(cx).map(|f| f.downgrade());
             w.focus(&draft.focus_handle(cx), cx);
             self.assistant.review.editor = Some(CommentEditor {
                 excerpt: x,
+                restore,
                 id,
                 draft,
             });
@@ -177,12 +175,23 @@ impl Workbench {
             return false;
         }
         match key {
-            "escape" => review.editor = None,
+            "escape" => self.cancel_comment(w, cx),
             "enter" => self.save_comment(w, cx),
             _ => return false,
         }
         cx.notify();
         true
+    }
+    fn cancel_comment(&mut self, w: &mut Window, cx: &mut Cx) {
+        let focus = self
+            .assistant
+            .review
+            .editor
+            .take()
+            .and_then(|ed| ed.restore?.upgrade())
+            .filter(|f| f.is_rendered(w))
+            .unwrap_or_else(|| self.assistant.draft.focus_handle(cx));
+        w.focus(&focus, cx);
     }
     fn save_comment(&mut self, w: &mut Window, cx: &mut Cx) {
         let review = &mut self.assistant.review;
@@ -213,30 +222,44 @@ impl Workbench {
     }
     pub(in crate::shell) fn review_overlays(&self, w: &Window, cx: &mut Cx) -> Vec<AnyElement> {
         let mut out = self.token_exits();
-        let frame = |p: Point<Pixels>, width: f32, height: f32, track| {
-            let size = w.viewport_size();
-            let right = (f32::from(size.width) - 18.).max(6.);
-            let left = (right - self.layout.grid.assistant_width + 24.).clamp(6., right);
-            let width = width.min(right - left);
-            let x = (f32::from(p.x) - width * 0.5).clamp(left, (right - width).max(left));
-            let above = f32::from(p.y) - height - 6.;
-            let y = if above >= 46. {
-                above
-            } else {
-                (f32::from(p.y) + 6.).min((f32::from(size.height) - height - 6.).max(6.))
-            };
-            surface::popover(self.theme, track, surface::PopoverOrigin::AnchoredTop(y))
-                .w(px(width))
-                .left(px(x))
-                .rounded(px(8.))
-        };
         let review = &self.assistant.review;
-        if let Some(x) = self.motion.selection.visible() {
+        let scroll = &self.assistant.chat.scroll;
+        let mut bounds = scroll.viewport_bounds();
+        bounds.size.width -= px(typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH);
+        let area = |x: &Excerpt| {
+            let row =
+                |p: Point<Pixels>| Bounds::new(point(p.x, p.y - px(10.5)), size(px(1.), px(21.)));
+            if let Some((a, b)) = x.rows {
+                let item = scroll.bounds_for_item(x.anchor.turn_index)?;
+                let (a, b) = if a.y < b.y { (a, b) } else { (b, a) };
+                let mut first = row(item.origin + a);
+                let last = row(item.origin + b);
+                if last.bottom() < bounds.top() || first.top() > bounds.bottom() {
+                    return None;
+                }
+                if (a.y - b.y).abs() < px(10.) {
+                    first.origin.x = item.left() + (a.x + b.x) * 0.5;
+                }
+                Some(surface::AnchorArea {
+                    first,
+                    last,
+                    bounds,
+                })
+            } else {
+                Some(surface::AnchorArea {
+                    first: row(x.at),
+                    last: row(x.at),
+                    bounds,
+                })
+            }
+        };
+        if let Some(x) = self.motion.selection.visible()
+            && let Some(area) = area(x)
+        {
             let generation = self.live.generation;
-            let button = |id: &'static str, glyph: &'static str, key| {
+            let button = |id, glyph, key| {
                 let frozen = x.clone();
-                let label = self.t(key);
-                let apply = move |s: &mut Workbench, w: &mut Window, cx: &mut Cx| {
+                surface::ToolbarAction::new(id, glyph, self.t(key), move |s, w, cx| {
                     if generation != s.live.generation {
                         return;
                     }
@@ -245,102 +268,161 @@ impl Workbench {
                     } else {
                         s.annotate(frozen.clone(), key == K::AddComment, None, w, cx)
                     }
-                };
-                row()
-                    .id(id)
-                    .debug_selector(move || id.into())
-                    .h(px(20.))
-                    .justify_center()
-                    .px_1()
-                    .role(Role::Button)
-                    .rounded(px(4.))
-                    .tab_index(0)
-                    .aria_label(label.clone())
-                    .gap_1()
-                    .cursor_pointer()
-                    .hover({
-                        let hover = self.theme.toolbar_hover_bg();
-                        move |d| d.bg(rgb(hover))
-                    })
-                    .child(chrome::icon(glyph, 13., self.ui().text_secondary))
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener({
-                            let apply = apply.clone();
-                            move |s, _, w, cx| {
-                                w.prevent_default();
-                                cx.stop_propagation();
-                                apply(s, w, cx)
-                            }
-                        }),
-                    )
-                    .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
-                        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                            apply(s, w, cx)
-                        }
-                    }))
+                })
             };
-            let bar = frame(
-                x.at,
-                if self.settings.english { 286. } else { 216. },
-                28.,
+            out.push(self.floating_toolbar(
+                "quote-selection",
+                area,
                 self.motion.selection.track,
-            )
-            .id("selection-actions")
-            .occlude()
-            .h(px(28.))
-            .text_size(px(12.))
-            .debug_selector(|| "quote-selection".into())
-            .child(
-                row()
-                    .size_full()
-                    .justify_center()
-                    .child(button("selection-quote", "quote", K::QuoteReply))
-                    .child(button("selection-comment", "comment", K::AddComment))
-                    .child(button("selection-copy", "copy", K::Copy)),
-            );
-            out.push(surface::interactive(bar, review.selection.is_some()));
+                vec![
+                    button("selection-quote", "quote", K::QuoteReply),
+                    button("selection-comment", "comment", K::AddComment),
+                    button("selection-copy", "copy", K::Copy),
+                ],
+                w,
+                cx,
+            ));
         }
         if let Some(ed) = self.motion.comment.visible() {
-            let card = frame(ed.excerpt.at, 360., 180., self.motion.comment.track)
+            let area = area(&ed.excerpt)
+                .unwrap_or_else(|| {
+                    let row = Bounds::new(ed.excerpt.at, Default::default());
+                    surface::AnchorArea {
+                        first: row,
+                        last: row,
+                        bounds,
+                    }
+                })
+                .inset(w);
+            let ui = self.ui();
+            let track = self.motion.comment.track;
+            let width = area.bounds.size.width.min(px(360.)).max(px(0.));
+            // Reserve the focus ring, input padding and the entire action row
+            // before allocating complete lines to the scrolling textarea.
+            let height = area.bounds.size.height;
+            let gap = px(8.);
+            let cancel_label = self.t(K::Cancel);
+            let submit_label = self.t(K::AddComment);
+            let labels =
+                surface::advance(w, &cancel_label, 12.) + surface::advance(w, &submit_label, 12.);
+            let pad_x = px(10.);
+            let inner = width - (pad_x + px(1.)) * 2.;
+            let button_pad = ((inner - gap - labels) / 4.).floor().clamp(px(4.), px(12.));
+            let wraps = labels + button_pad * 4. + gap > inner;
+            let button_height = px(28.);
+            let actions_h = if wraps {
+                button_height * 2. + gap
+            } else {
+                button_height
+            };
+            let line = px(20.);
+            let input_pad = px(5.);
+            let focus_width = px(2.);
+            let input_chrome = (input_pad + focus_width) * 2.;
+            let fixed = actions_h + input_chrome + gap * 2. + px(2.);
+            let room = height - fixed - line;
+            let excerpt_line = px(18.);
+            let excerpt_lines = if room >= excerpt_line * 2. + pad_x * 2. {
+                2
+            } else {
+                1
+            };
+            let excerpt_h = excerpt_line * excerpt_lines as f32;
+            let pad_y = ((room - excerpt_h) * 0.5).floor().clamp(px(0.), px(10.));
+            let available = height - fixed - pad_y * 2. - excerpt_h;
+            let max_input = line * (available / line).floor().clamp(1., 5.);
+            let can_send = !ed.draft.read(cx).value().trim().is_empty();
+            let cancel = self
+                .action("cancel-comment", cancel_label, false, cx, |s, w, cx| {
+                    s.cancel_comment(w, cx);
+                    cx.notify();
+                })
+                .debug_selector(|| "cancel-comment".into())
+                .h(button_height)
+                .px(button_pad - px(1.))
+                .border_1()
+                .border_color(rgb(self.theme.action_border()))
+                .bg(rgb(ui.bg_elevated));
+            let submit = self
+                .action(
+                    "submit-comment",
+                    submit_label,
+                    false,
+                    cx,
+                    Self::save_comment,
+                )
+                .debug_selector(|| "submit-comment".into())
+                .h(button_height)
+                .px(button_pad)
+                .bg(rgb(ui.accent_brand))
+                .text_color(white())
+                .when(!can_send, |d| d.opacity(0.45).cursor_default());
+            let focused = ed.draft.focus_handle(cx).is_focused(w);
+            let card = typeditor_theme::tokens::popup_frame(self.theme.mode())
+                .id("comment-entry")
+                .debug_selector(|| "comment-entry".into())
+                .occlude()
                 .flex()
                 .flex_col()
-                .rounded(px(6.))
-                .p(px(8.))
-                .bg(rgb(self.ui().bg_canvas))
-                .border_color(rgb(self.ui().border_subtle))
-                .debug_selector(|| "comment-entry".into())
-                .child(div().truncate().child(ed.excerpt.anchor.excerpt.clone()))
+                .gap(gap)
+                .px(pad_x)
+                .py(pad_y)
+                .max_h(height.max(px(0.)))
+                .overflow_hidden()
+                .w(width)
+                .bg(rgb(ui.bg_canvas))
+                .border_color(rgb(self.theme.action_border()))
+                .opacity(track.value())
+                .text_size(px(12.))
+                .line_height(px(18.))
                 .child(
-                    Textarea::new(&ed.draft)
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .min_h(px(30.))
-                        .max_h(px(110.)),
+                    div()
+                        .debug_selector(|| "comment-excerpt".into())
+                        .line_clamp(excerpt_lines)
+                        .max_h(excerpt_h)
+                        .overflow_hidden()
+                        .text_color(rgb(ui.text_secondary))
+                        .child(ed.excerpt.anchor.excerpt.clone()),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "comment-input-ring".into())
+                        .rounded(px(8.))
+                        .border(focus_width)
+                        .border_color(if focused {
+                            rgb(ui.accent_brand).into()
+                        } else {
+                            transparent_black()
+                        })
+                        .child(
+                            div()
+                                .rounded(px(6.))
+                                .bg(rgb(ui.bg_editor))
+                                .py(input_pad)
+                                .px(px(6.))
+                                .child(
+                                    Textarea::new(&ed.draft)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(px(13.))
+                                        .line_height(line)
+                                        .min_h(line)
+                                        .max_h(max_input),
+                                ),
+                        ),
                 )
                 .child(
                     row()
-                        .child(self.action(
-                            "submit-comment",
-                            self.t(K::AddComment),
-                            true,
-                            cx,
-                            Self::save_comment,
-                        ))
-                        .child(self.action(
-                            "cancel-comment",
-                            self.t(K::Cancel),
-                            false,
-                            cx,
-                            |s, _, cx| {
-                                s.assistant.review.editor = None;
-                                cx.notify()
-                            },
-                        )),
+                        .debug_selector(|| "comment-actions".into())
+                        .flex_shrink_0()
+                        .gap(gap)
+                        .justify_end()
+                        .flex_wrap()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(cancel)
+                        .child(surface::interactive(submit, can_send)),
                 );
-            out.push(surface::interactive(card, review.editor.is_some()));
+            out.push(area.place(card, track, review.editor.is_some()));
         }
         out
     }
@@ -366,7 +448,7 @@ impl Workbench {
             .enumerate()
             .map(|(i, hunk_id)| {
                 let editor = e.clone();
-                self.icon_action(
+                self.chat_action(
                     ("diff-comment", i),
                     "comment",
                     format!("{} #{}", self.t(K::AddComment), i + 1),
@@ -409,6 +491,7 @@ impl Workbench {
                                     comment: None,
                                 },
                                 at: w.mouse_position(),
+                                rows: None,
                             },
                             true,
                             None,
@@ -435,6 +518,8 @@ impl Workbench {
         );
         col()
             .debug_selector(|| "pending-review".into())
+            .text_size(px(12.))
+            .text_color(rgb(self.ui().text_secondary))
             .opacity(self.motion.review_mount.value())
             .flex_shrink_0()
             .h(px(self.review_height()))
@@ -444,7 +529,7 @@ impl Workbench {
                     .h(px(26.))
                     .flex_shrink_0()
                     .child(
-                        self.icon_action(
+                        self.chat_action(
                             "review-toggle",
                             if review.expanded {
                                 "chevron-down"
@@ -459,58 +544,65 @@ impl Workbench {
                                 cx.notify()
                             },
                         )
+                        .h(px(24.))
                         .flex_shrink(1.)
                         .min_w_0(),
                     )
                     .child(spacer())
                     .child(
-                        self.action(
+                        self.chat_action(
                             "submit-review",
+                            "send",
                             self.t(K::SubmitComments),
                             false,
                             cx,
                             |s, w, cx| s.submit_prompt(true, w, cx),
                         )
+                        .h(px(24.))
                         .debug_selector(|| "submit-review".into()),
                     ),
             )
             .when(self.motion.review.mounted(), |d| {
-                d.child(col().id("comments").overflow_y_scroll().children(
-                    comments.iter().enumerate().map(|(i, r)| {
-                        let id = r.id;
-                        let ui = self.ui();
-                        row()
-                            .gap_1()
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(px(6.))
-                            .bg(rgb(ui.bg_canvas))
-                            .flex_shrink_0()
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .border_l(px(3.))
-                                            .border_color(rgb(ui.accent_brand))
-                                            .pl_1()
-                                            .text_xs()
-                                            .text_color(rgb(ui.text_secondary))
-                                            .child(r.anchor.excerpt.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .child(r.anchor.comment.clone().unwrap_or_default()),
-                                    ),
-                            )
-                            .child(
-                                self.icon_action(
+                d.child(surface::interactive(
+                    col()
+                        .id("comments")
+                        .gap(px(8.))
+                        .overflow_y_scroll()
+                        .children(comments.iter().enumerate().map(|(i, r)| {
+                            let id = r.id;
+                            let ui = self.ui();
+                            row()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .bg(rgb(ui.bg_canvas))
+                                .flex_shrink_0()
+                                .child(
+                                    col()
+                                        .gap(px(4.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .border_l(px(3.))
+                                                .border_color(rgb(ui.accent_brand))
+                                                .pl_1()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(ui.text_secondary))
+                                                .child(r.anchor.excerpt.clone()),
+                                        )
+                                        .child(
+                                            div().truncate().child(
+                                                r.anchor.comment.clone().unwrap_or_default(),
+                                            ),
+                                        ),
+                                )
+                                .child(self.icon_button(
                                     ("edit-comment", i),
                                     "editor",
-                                    "",
+                                    self.settings.label(L::MenuEdit),
                                     false,
                                     cx,
                                     move |s, w, cx| {
@@ -521,6 +613,7 @@ impl Workbench {
                                                 Excerpt {
                                                     anchor: r.anchor.clone(),
                                                     at: w.mouse_position(),
+                                                    rows: None,
                                                 },
                                                 true,
                                                 Some(id),
@@ -529,16 +622,11 @@ impl Workbench {
                                             )
                                         }
                                     },
-                                )
-                                .size(px(20.))
-                                .p_0()
-                                .aria_label(self.settings.label(L::MenuEdit)),
-                            )
-                            .child(
-                                self.icon_action(
+                                ))
+                                .child(self.icon_button(
                                     ("delete-comment", i),
                                     "x",
-                                    "",
+                                    self.t(K::HarnessDelete),
                                     false,
                                     cx,
                                     move |s, _, cx| {
@@ -547,12 +635,9 @@ impl Workbench {
                                         review.expanded = !review.comments.is_empty();
                                         cx.notify()
                                     },
-                                )
-                                .size(px(20.))
-                                .p_0()
-                                .aria_label(self.t(K::HarnessDelete)),
-                            )
-                    }),
+                                ))
+                        })),
+                    review.expanded,
                 ))
             })
     }

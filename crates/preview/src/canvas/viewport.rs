@@ -172,6 +172,23 @@ fn beacon_bounds(
     let right = left + mark.width_pt * scale;
     let bottom = top + mark.height_pt * scale;
     let clip = paper.intersect(&well);
+    if mark.width_pt <= 0. || mark.height_pt <= 0. {
+        // A screen-sized point marks non-text targets even at the page
+        // origin. Keep the full marker inside the paper when possible.
+        let radius = f64::from(ROW_RADIUS);
+        let x = (left - radius)
+            .min(f64::from(paper.right()) - 2. * radius)
+            .max(x);
+        let y = (top - radius)
+            .min(f64::from(paper.bottom()) - 2. * radius)
+            .max(y);
+        let dot = Bounds::from_corners(
+            point(snap(x), snap(y)),
+            point(snap(x + 2. * radius), snap(y + 2. * radius)),
+        )
+        .intersect(&clip);
+        return (!dot.is_empty()).then_some(dot);
+    }
     if right <= f64::from(clip.left())
         || left >= f64::from(clip.right())
         || bottom <= f64::from(clip.top())
@@ -331,7 +348,7 @@ impl PreviewCanvas {
         let now = self.now();
         let v = self.nav.view;
         let bucket = dpi_bucket(v.zoom, self.nav.scale);
-        let old_flags = (self.images.stale, self.images.low);
+        let old_low = self.images.low;
         self.images.begin();
         self.engine.begin_frame();
         let well = self.area.paper;
@@ -455,7 +472,7 @@ impl PreviewCanvas {
             || self.engine.has_retirements()
             || self.book.is_some() && self.engine.pending()
             || self.images.deferred
-            || old_flags != (self.images.stale, self.images.low)
+            || old_low != self.images.low
             || self.restore.is_some() && self.engine.indexed()
         {
             window.request_animation_frame();
@@ -582,10 +599,6 @@ impl PreviewCanvas {
                     },
                 ));
             }
-        }
-        if self.builds.failure.is_some() {
-            self.images.stale = true;
-            window.paint_quad(fill(bounds, gpui::black().opacity(0.06)));
         }
         window.paint_quad(
             outline(bounds, gpui::black().opacity(0.09), Default::default()).corner_radii(px(2.)),
@@ -830,6 +843,24 @@ mod tests {
             let hidden = BeaconTarget { y_pt: 0., ..mark };
             assert!(beacon_bounds(hidden, &(0.0..500.), paper, well, scale, device).is_none());
         }
+    }
+
+    #[test]
+    fn point_beacons_stay_visible_at_the_page_origin_and_clip_to_the_well() {
+        let paper = Bounds::new(point(px(20.), px(30.)), size(px(300.), px(500.)));
+        let point_mark = super::super::navigation::point_target(
+            PagePosition {
+                page_1based: 1,
+                x_pt: 0.,
+                y_pt: 0.,
+            },
+            0,
+        );
+        let dot = beacon_bounds(point_mark, &(0.0..500.), paper, paper, 1., 1.5).unwrap();
+        assert_eq!(dot.origin, paper.origin);
+        assert_eq!(dot.size, size(px(2. * ROW_RADIUS), px(2. * ROW_RADIUS)));
+        let below = Bounds::new(point(px(20.), px(40.)), paper.size);
+        assert!(beacon_bounds(point_mark, &(0.0..500.), paper, below, 1., 1.5).is_none());
     }
 
     #[test]

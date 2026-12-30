@@ -251,7 +251,7 @@ impl Workbench {
             .debug_selector(|| "close-hud".into())
             .size(px(24.))
             .px_0()
-            .aria_label(self.t(K::Close))
+            .icon_hint(self.t(K::Close))
             .child(chrome::icon("x", 14., self.ui().text_secondary));
         surface::popover(
             self.theme,

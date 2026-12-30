@@ -88,6 +88,10 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ("send", "M8 14V2M2.5 7.5L8 2l5.5 5.5"),
     ("play", "M4 2.5L13 8L4 13.5Z"),
     ("stop", "M4 4h8v8H4z"),
+    (
+        "language",
+        "M1 3h8M5 1v2M7 3c0 4-2 6-6 8M3 5c1 2 2 4 5 5M8 15l3.5-9 3.5 9M9 12h5",
+    ),
     ("plus", "M8 2v12M2 8h12"),
     ("minus", "M2 8h12"),
     ("left-panel", "M2 2.5h12v10.5H2zM6 2.5v10.5"),
@@ -258,6 +262,10 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ("thumbnails", "M2 2h4v5H2zM2 9h4v5H2zM9 2h5v12H9z"),
     ("sync-lock", "M5 7V5a3 3 0 0 1 6 0v2M3 7h10v7H3zM8 10v1"),
     ("dark-paper", "M3 2h10v12H3zM8 5a3 3 0 1 0 3 4Q7 9 8 5z"),
+    (
+        "clear-log",
+        "M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M7 7v4M9 7v4",
+    ),
     ("more-horizontal", "M3 8h.5M8 8h.5M13 8h.5"),
     ("problems", "M2 4h2m3 0h7M2 8h2m3 0h7M2 12h2m3 0h7"),
     ("build-log", "M2 3h12v10H2zM4 6l2 2-2 2M8 10h3"),

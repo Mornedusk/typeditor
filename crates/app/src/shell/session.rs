@@ -294,10 +294,12 @@ impl Workbench {
                 }
                 match event {
                     EditorEvent::Committed(edit) => s.commit(edit.clone(), w, cx),
-                    EditorEvent::SelectionChanged(sel)
-                        if Some(TabId::Text(sel.file_id)) == s.session.active =>
+                    EditorEvent::SelectionChanged(_) | EditorEvent::SyntaxModeChanged
+                        if s.editor().as_ref() == Some(view) =>
                     {
-                        s.stop_follow(cx);
+                        if matches!(event, EditorEvent::SelectionChanged(_)) {
+                            s.stop_follow(cx);
+                        }
                         s.selection(cx);
                         cx.notify()
                     }

@@ -611,7 +611,7 @@ impl EditorView {
                             this.pair = result.pair;
                             if this.selection.mode != result.mode {
                                 this.selection.mode = result.mode;
-                                cx.emit(EditorEvent::SelectionChanged(this.selection));
+                                cx.emit(EditorEvent::SyntaxModeChanged);
                             }
                         }
                         if let Some(jobs) = visual

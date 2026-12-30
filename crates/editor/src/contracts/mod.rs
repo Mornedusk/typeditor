@@ -32,6 +32,8 @@ pub struct EditorSelection {
 pub enum EditorEvent {
     Committed(EditTxn),
     SelectionChanged(EditorSelection),
+    /// Analysis updated the insertion context without moving the selection.
+    SyntaxModeChanged,
     Intent(AppIntent),
 }
 

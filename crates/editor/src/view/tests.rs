@@ -690,6 +690,24 @@ fn interrupted_format_save_and_ime_rejection_abort_close() {
 }
 
 #[test]
+fn syntax_analysis_does_not_repeat_caret_movement() {
+    let (mut app, mut visual, editor) = mounted("Markup\n#set text(font: \"Example\")");
+    let mut events = app.events::<EditorEvent, _>(&editor);
+    visual.update(|w, cx| editor.update(cx, |view, cx| view.select(23, 23, false, w, cx)));
+    visual.run_until_parked();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(EditorEvent::SelectionChanged(_))
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(EditorEvent::SyntaxModeChanged)
+    ));
+    assert!(events.try_recv().is_err());
+    app.read(|cx| assert_eq!(editor.read(cx).selection().mode, SyntaxMode::Code));
+}
+
+#[test]
 fn reload_moves_prepared_rope_and_clamps_selection_without_editing() {
     let (mut app, mut visual, editor) = mounted("abcdef");
     let mut events = app.events::<EditorEvent, _>(&editor);

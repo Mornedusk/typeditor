@@ -9,7 +9,9 @@ use std::{
     io::{self, Write},
 };
 use typeditor_core::lsp::{LspClient, apply_text_edits};
-use typeditor_editor::view::LspEditorEvent;
+use typeditor_editor::view::{
+    LspEditorEvent, WorkspaceBufferEdit, WorkspaceHistoryAction, WorkspaceHistoryRequest,
+};
 
 pub(super) enum LspUpdate {
     Open(PathBuf, Rope),
@@ -34,6 +36,7 @@ impl LspUpdate {
 
 #[derive(Default)]
 pub(super) struct LanguageService {
+    history: WorkspaceEditHistory,
     stop: Option<crossbeam_channel::Sender<()>>,
     pending: Arc<parking_lot::Mutex<VecDeque<LspUpdate>>>,
 }
@@ -279,8 +282,115 @@ struct BufferEdit {
     id: FileId,
     revision: FileRev,
     range: std::ops::Range<usize>,
-    replacement: String,
+    replacement: Arc<str>,
 }
+
+struct FileImage {
+    text: Arc<str>,
+    digest: [u8; 32],
+}
+
+struct HistoryFile {
+    path: PathBuf,
+    pre: FileImage,
+    post: FileImage,
+    committed: Option<(FileId, FileRev)>,
+    prefix: usize,
+    suffix: usize,
+}
+
+impl HistoryFile {
+    // Preserve the original splice boundaries in both directions. Replaying
+    // the whole document would unnecessarily invalidate unrelated syntax.
+    fn replay(&self, undo: bool) -> LspFileTextEdit {
+        let (from, to) = if undo {
+            (&self.post, &self.pre)
+        } else {
+            (&self.pre, &self.post)
+        };
+        LspFileTextEdit {
+            path: self.path.clone(),
+            base_digest: Some(from.digest),
+            version: None,
+            edits: vec![LspTextEdit {
+                range_utf8: self.prefix..from.text.len() - self.suffix,
+                new_text: to.text[self.prefix..to.text.len() - self.suffix].to_owned(),
+            }],
+        }
+    }
+}
+
+struct WorkspaceEntry {
+    id: u64,
+    files: Vec<HistoryFile>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct WorkspaceEditHistory {
+    next: u64,
+    undo: VecDeque<Arc<WorkspaceEntry>>,
+    redo: Vec<Arc<WorkspaceEntry>>,
+    busy: bool,
+    pending: VecDeque<(String, WorkspaceOperation)>,
+}
+
+impl WorkspaceEditHistory {
+    fn top(&self, undo: bool) -> Option<&Arc<WorkspaceEntry>> {
+        if undo {
+            self.undo.back()
+        } else {
+            self.redo.last()
+        }
+    }
+
+    // Keep the newest transaction even if it alone exceeds the byte budget.
+    // Moving between stacks never duplicates images or increases the total.
+    fn commit(&mut self, action: WorkspaceHistoryAction, tx: &mut Transaction, cx: &mut Cx) {
+        use WorkspaceHistoryAction::*;
+        match action {
+            Local => {}
+            Record(_) if tx.history.is_empty() => {}
+            Record(id) => {
+                let files = std::mem::take(&mut tx.history);
+                retire(std::mem::take(&mut self.redo), cx);
+                let bytes = files
+                    .iter()
+                    .map(|f| f.pre.text.len() + f.post.text.len())
+                    .sum();
+                self.undo
+                    .push_back(Arc::new(WorkspaceEntry { id, files, bytes }));
+                let mut total: usize = self.undo.iter().map(|e| e.bytes).sum();
+                while self.undo.len() > 32 || self.undo.len() > 1 && total > 64 * 1024 * 1024 {
+                    if let Some(old) = self.undo.pop_front() {
+                        total -= old.bytes;
+                        retire(old, cx);
+                    }
+                }
+            }
+            Undo(_) => {
+                if let Some(entry) = self.undo.pop_back() {
+                    self.redo.push(entry);
+                }
+            }
+            Redo(_) => {
+                if let Some(entry) = self.redo.pop() {
+                    self.undo.push_back(entry);
+                }
+            }
+        }
+    }
+}
+
+enum WorkspaceOperation {
+    Apply(LspWorkspaceEdit),
+    Replay {
+        entry: Arc<WorkspaceEntry>,
+        undo: bool,
+        active: PathBuf,
+    },
+}
+
 struct StagedFile(PathBuf);
 impl Drop for StagedFile {
     fn drop(&mut self) {
@@ -306,8 +416,8 @@ impl StagedFile {
 }
 struct DiskEdit {
     path: PathBuf,
-    before: String,
-    after: String,
+    before: Arc<str>,
+    after: Arc<str>,
     next: StagedFile,
     backup: StagedFile,
     written: bool,
@@ -315,7 +425,7 @@ struct DiskEdit {
 impl Drop for DiskEdit {
     fn drop(&mut self) {
         if self.written
-            && fs::read_to_string(&self.path).as_ref().ok() == Some(&self.after)
+            && fs::read_to_string(&self.path).as_deref().ok() == Some(self.after.as_ref())
             && let Err(error) = fs::rename(&self.backup.0, &self.path)
         {
             tracing::error!("Workspace rollback: {error}");
@@ -326,6 +436,7 @@ impl Drop for DiskEdit {
 struct Transaction {
     buffers: Vec<BufferEdit>,
     files: Vec<DiskEdit>,
+    history: Vec<HistoryFile>,
 }
 type OpenBuffers = HashMap<PathBuf, (FileId, FileRev, Rope)>;
 impl Transaction {
@@ -350,56 +461,76 @@ impl Transaction {
             if !path.starts_with(&root) || !seen.insert(path.clone()) || !path.is_file() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            let apply = |text: &str| {
-                if change
-                    .base_digest
-                    .is_some_and(|base| blake3::hash(text.as_bytes()).as_bytes() != &base)
-                {
+            let open = buffers.remove(&path);
+            let (bytes, permissions) = if let Some((_, _, rope)) = &open {
+                (rope.to_string().into_bytes(), None)
+            } else {
+                if change.version.is_some() {
                     return Err(io::ErrorKind::ResourceBusy.into());
                 }
-                apply_text_edits(text, &change.edits).map_err(io::Error::other)
+                (fs::read(&path)?, Some(path.metadata()?.permissions()))
             };
-            if let Some((id, revision, rope)) = buffers.remove(&path) {
-                let before = rope.to_string();
-                let after = apply(&before)?;
-                if before == after {
-                    continue;
-                }
-                // One contiguous replacement per document gives one undo step.
-                let start = change
-                    .edits
-                    .iter()
-                    .map(|e| e.range_utf8.start)
-                    .min()
-                    .unwrap_or(0);
-                let end = change
-                    .edits
-                    .iter()
-                    .map(|e| e.range_utf8.end)
-                    .max()
-                    .unwrap_or(0);
-                let replacement = after[start..after.len() - (before.len() - end)].to_owned();
+            let digest = *blake3::hash(&bytes).as_bytes();
+            if change.base_digest.is_some_and(|base| base != digest) {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            let before: Arc<str> = String::from_utf8(bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .into();
+            let after: Arc<str> = apply_text_edits(&before, &change.edits)
+                .map_err(io::Error::other)?
+                .into();
+            if before == after {
+                continue;
+            }
+            let start = change
+                .edits
+                .iter()
+                .map(|e| e.range_utf8.start)
+                .min()
+                .unwrap_or(0);
+            let end = change
+                .edits
+                .iter()
+                .map(|e| e.range_utf8.end)
+                .max()
+                .unwrap_or(0);
+            let suffix = before.len() - end;
+            let committed = if let Some((id, revision, _)) = open {
+                let next = revision
+                    .0
+                    .checked_add(1)
+                    .ok_or(io::ErrorKind::InvalidData)?;
                 transaction.buffers.push(BufferEdit {
                     id,
                     revision,
                     range: start..end,
-                    replacement,
+                    replacement: after[start..after.len() - suffix].into(),
                 });
+                Some((id, FileRev(next)))
             } else {
-                if change.version.is_some() {
-                    return Err(io::Error::other("Document closed"));
-                }
-                let permissions = path.metadata()?.permissions();
+                None
+            };
+            if let Some(permissions) = permissions {
                 if permissions.readonly() {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
-                let before = fs::read_to_string(&path)?;
-                let after = apply(&before)?;
-                if before == after {
-                    continue;
-                }
-                pending.push((path, before, after, permissions));
+                pending.push((path.clone(), before.clone(), after.clone(), permissions));
             }
+            transaction.history.push(HistoryFile {
+                path,
+                pre: FileImage {
+                    text: before,
+                    digest,
+                },
+                post: FileImage {
+                    digest: *blake3::hash(after.as_bytes()).as_bytes(),
+                    text: after,
+                },
+                committed,
+                prefix: start,
+                suffix,
+            });
         }
         // No temporary files until every decoded snapshot and range has passed.
         for (path, before, after, permissions) in pending {
@@ -417,7 +548,7 @@ impl Transaction {
     fn publish(mut self) -> io::Result<Self> {
         for item in &mut self.files {
             if item.path.canonicalize()? != item.path
-                || fs::read_to_string(&item.path)? != item.before
+                || fs::read_to_string(&item.path)? != item.before.as_ref()
             {
                 return Err(io::ErrorKind::ResourceBusy.into());
             }
@@ -441,11 +572,82 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        self.run_workspace_operation(title, WorkspaceOperation::Apply(edit), w, cx);
+    }
+
+    pub(super) fn workspace_history_request(
+        &mut self,
+        view: &Editor,
+        request: &WorkspaceHistoryRequest,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(tab) = self.active().filter(|t| &t.view == view) else {
+            return;
+        };
+        let Some(entry) = self
+            .session
+            .project
+            .as_ref()
+            .and_then(|p| p.language.history.top(request.undo))
+            .cloned()
+        else {
+            return;
+        };
+        if request.transaction.is_some_and(|id| id != entry.id) {
+            self.workspace_changed(cx);
+            return;
+        }
+        let active = tab.path.clone();
+        let title = if request.undo {
+            self.bilingual("撤销", "Undo")
+        } else {
+            self.bilingual("重做", "Redo")
+        };
+        self.run_workspace_operation(
+            title.into(),
+            WorkspaceOperation::Replay {
+                entry,
+                undo: request.undo,
+                active,
+            },
+            w,
+            cx,
+        );
+    }
+
+    fn run_workspace_operation(
+        &mut self,
+        title: String,
+        operation: WorkspaceOperation,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        use WorkspaceHistoryAction::*;
         let Some(p) = &mut self.session.project else {
             return;
         };
+        let history = &mut p.language.history;
+        if history.busy {
+            history.pending.push_back((title, operation));
+            return;
+        }
+        history.busy = true;
+        let action = match &operation {
+            WorkspaceOperation::Apply(edit) if edit.changes.len() > 1 => {
+                history.next += 1;
+                Record(history.next)
+            }
+            WorkspaceOperation::Apply(_) => Local,
+            WorkspaceOperation::Replay {
+                entry, undo: true, ..
+            } => Undo(entry.id),
+            WorkspaceOperation::Replay {
+                entry, undo: false, ..
+            } => Redo(entry.id),
+        };
         let epoch = p.wanted.project_epoch;
-        let open = self
+        let open: OpenBuffers = self
             .session
             .tabs
             .iter()
@@ -462,21 +664,85 @@ impl Workbench {
             .iter()
             .map(|t| t.view.entity_id())
             .collect();
+        let still_current = match &operation {
+            WorkspaceOperation::Replay { entry, undo, .. } => history
+                .top(*undo)
+                .is_some_and(|top| Arc::ptr_eq(top, entry)),
+            WorkspaceOperation::Apply(_) => true,
+        };
         let task = p.tab_task(cx, move |vfs| {
-            Transaction::stage(&vfs.config().root, open, edit).and_then(Transaction::publish)
+            if !still_current {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            let edit = match operation {
+                WorkspaceOperation::Apply(edit) => edit,
+                WorkspaceOperation::Replay {
+                    entry,
+                    undo,
+                    active,
+                } => {
+                    let Some((id, rev, _)) = open.get(&active) else {
+                        return Ok(None);
+                    };
+                    let active = active.canonicalize()?;
+                    if !entry.files.iter().any(|f| f.path == active) {
+                        return Ok(None);
+                    }
+                    // A matching marker/revision identifies the normal path.
+                    // Reopened tabs and local undo may have a different rev.
+                    // Both cases still go through full digest verification.
+                    for file in &entry.files {
+                        if file.path.canonicalize()? != file.path
+                            || (undo && file.committed == Some((*id, *rev)) && file.path != active)
+                        {
+                            return Err(io::ErrorKind::ResourceBusy.into());
+                        }
+                    }
+                    LspWorkspaceEdit {
+                        changes: entry.files.iter().map(|file| file.replay(undo)).collect(),
+                    }
+                }
+            };
+            let tx = Transaction::stage(&vfs.config().root, open, edit)?;
+            if tx
+                .buffers
+                .iter()
+                .any(|b| vfs.has_conflict(b.id) || vfs.revision(b.id) != Some(b.revision))
+            {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            tx.publish().map(Some)
         });
         deliver(w, cx, task, move |s, result, w, cx| {
             let Some(p) = s
                 .session
                 .project
-                .as_ref()
+                .as_mut()
                 .filter(|p| p.wanted.project_epoch == epoch)
             else {
                 retire(result, cx);
                 return;
             };
+            // Run queued work after Committed events have updated the VFS.
+            // Never carry a queued operation across a project switch.
+            p.language.history.busy = false;
+            if let Some((title, operation)) = p.language.history.pending.pop_front() {
+                let weak = cx.weak_entity();
+                w.defer(cx, move |w, cx| {
+                    let _ = weak.update(cx, |s, cx| {
+                        if s.session
+                            .project
+                            .as_ref()
+                            .is_some_and(|p| p.wanted.project_epoch == epoch)
+                        {
+                            s.run_workspace_operation(title, operation, w, cx);
+                        }
+                    });
+                });
+            }
             let mut tx = match result {
-                Ok(tx) => tx,
+                Ok(Some(tx)) => tx,
+                Ok(None) => return,
                 Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
                     s.workspace_changed(cx);
                     return;
@@ -501,7 +767,11 @@ impl Workbench {
                                 && p.vfs.revision(t.id) == Some(edit.revision)
                                 && !p.vfs.has_conflict(t.id)
                         })
-                        .map(|t| t.view.clone())
+                        .map(|t| WorkspaceBufferEdit {
+                            view: t.view.clone(),
+                            range: edit.range.clone(),
+                            replacement: edit.replacement.clone(),
+                        })
                 })
                 .collect();
             let Some(views) =
@@ -511,17 +781,12 @@ impl Workbench {
                 s.workspace_changed(cx);
                 return;
             };
-            // No event dispatch between validation and insertion. Ranges were
-            // validated against these exact UTF-8 snapshots during staging.
-            for (view, change) in views.iter().zip(&tx.buffers) {
-                if !view.update(cx, |v, cx| {
-                    v.insert_text(Some(change.range.clone()), &change.replacement, w, cx)
-                }) {
-                    retire(tx, cx);
-                    s.workspace_changed(cx);
-                    return;
-                }
+            if !EditorView::apply_workspace_edits(views, action, cx) {
+                retire(tx, cx);
+                s.workspace_changed(cx);
+                return;
             }
+            p.language.history.commit(action, &mut tx, cx);
             for file in &mut tx.files {
                 file.written = false;
             }
@@ -1433,6 +1698,147 @@ mod tests {
                 v.update(|_, cx| editor.read(cx).snapshot().to_string()),
                 "Old text"
             );
+            app.quit();
+            Ok(())
+        }
+
+        #[::core::prelude::v1::test]
+        fn workspace_undo_redo_validates_two_tabs_and_closed_disk_as_one() -> io::Result<()> {
+            let _guard = WORKFLOW.lock();
+            let (temp, app, mut v, shell) = project_window("Old text");
+            let main = temp.0.join("main.typ");
+            let chapter = temp.0.join("src/chapter.typ");
+            let disk = temp.0.join("src/deeper/part.typ");
+            // Switching tabs normally flushes auto-save. Isolate disk writes
+            // made by this transaction from that independent user preference.
+            v.update(|_, cx| shell.update(cx, |s, _| s.settings.auto_save = false));
+            let first = v.update(|_, cx| shell.read(cx).editor().expect("main"));
+            v.update(|w, cx| shell.update(cx, |s, cx| s.navigate(chapter.clone(), Some(0), w, cx)));
+            v.run_until_parked();
+            let second = v.update(|_, cx| shell.read(cx).editor().expect("chapter"));
+            let contents = |v: &mut gpui::VisualTestContext| {
+                v.update(|_, cx| {
+                    [
+                        first.read(cx).snapshot().to_string(),
+                        second.read(cx).snapshot().to_string(),
+                        fs::read_to_string(&disk).unwrap(),
+                    ]
+                })
+            };
+            let before = contents(&mut v);
+            assert_eq!(before, ["Old text", "= Nested", "= Later"]);
+            let apply = |v: &mut gpui::VisualTestContext, batch| {
+                v.update(|_, cx| {
+                    second.update(cx, |_, cx| {
+                        cx.emit(LspEditorEvent::ApplyWorkspaceEdit {
+                            title: "Rename".into(),
+                            edit: LspWorkspaceEdit { changes: batch },
+                        });
+                    })
+                });
+                v.run_until_parked();
+            };
+            // A stale open document must cancel even a valid earlier disk edit.
+            let mut stale = edit(chapter.clone(), 1);
+            stale.base_digest = Some(*blake3::hash(b"= Older").as_bytes());
+            apply(&mut v, vec![edit(disk.clone(), 1), stale]);
+            assert_eq!(contents(&mut v), before);
+            v.update(|_, cx| {
+                shell.update(cx, |s, _| {
+                    assert_eq!(s.overlay.notice.take(), Some(K::WorkspaceChanged));
+                    assert_eq!(
+                        s.session.drawer.service.notice.take(),
+                        Some(s.t(K::WorkspaceChanged))
+                    );
+                })
+            });
+            apply(
+                &mut v,
+                vec![
+                    edit(main.clone(), 3),
+                    edit(chapter.clone(), 1),
+                    edit(disk.clone(), 1),
+                ],
+            );
+            let after = contents(&mut v);
+            assert_eq!(after, ["New text", "New Nested", "New Later"]);
+            let undo = if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            };
+            let redo = if cfg!(target_os = "macos") {
+                "cmd-shift-z"
+            } else {
+                "ctrl-shift-z"
+            };
+            v.simulate_keystrokes(undo);
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), before);
+            fs::write(&disk, "external")?;
+            v.simulate_keystrokes(redo);
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), ["Old text", "= Nested", "external"]);
+            v.update(|_, cx| {
+                shell.update(cx, |s, _| {
+                    assert_eq!(s.overlay.notice.take(), Some(K::WorkspaceChanged))
+                })
+            });
+            fs::write(&disk, &before[2])?;
+            v.simulate_keystrokes(redo);
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), after);
+            // A later local edit stays above the workspace step. The
+            // subsequent digest match must work despite a newer revision.
+            v.update(|w, cx| {
+                second.update(cx, |e, cx| assert!(e.insert_text(Some(0..0), "!", w, cx)))
+            });
+            v.run_until_parked();
+            v.simulate_keystrokes(undo);
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), after);
+            v.update(|w, cx| {
+                second.read(cx).focus_handle(cx).dispatch_action(
+                    &gpui_component::input::Undo,
+                    w,
+                    cx,
+                )
+            });
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), before);
+            v.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-y"
+            } else {
+                "ctrl-y"
+            });
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), after);
+            // An independently edited sibling also fences the entire batch.
+            v.update(|w, cx| {
+                first.update(cx, |e, cx| assert!(e.insert_text(Some(0..0), "!", w, cx)))
+            });
+            v.run_until_parked();
+            v.update(|w, cx| shell.update(cx, |s, cx| s.focus_editor(w, cx)));
+            v.simulate_keystrokes(undo);
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), ["!New text", "New Nested", "New Later"]);
+            v.update(|w, cx| {
+                shell.update(cx, |s, _| {
+                    assert_eq!(s.overlay.notice.take(), Some(K::WorkspaceChanged))
+                });
+                shell.update(cx, |s, cx| s.navigate(main.clone(), Some(0), w, cx));
+            });
+            v.run_until_parked();
+            v.simulate_keystrokes(undo);
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), after);
+            fs::write(&disk, "newer")?;
+            v.simulate_keystrokes(undo);
+            v.run_until_parked();
+            assert_eq!(contents(&mut v), ["New text", "New Nested", "newer"]);
+            v.update(|_, cx| assert_eq!(shell.read(cx).overlay.notice, Some(K::WorkspaceChanged)));
+            assert_eq!(fs::read_to_string(main)?, "Old text");
+            assert_eq!(fs::read_to_string(chapter)?, "= Nested");
             app.quit();
             Ok(())
         }

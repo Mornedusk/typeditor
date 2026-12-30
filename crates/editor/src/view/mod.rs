@@ -62,6 +62,7 @@ use typeditor_theme::contracts::{
 use typst_syntax::Source;
 
 pub use crate::{InlayHintsConfig, LspEditorEvent};
+pub use buffer::{WorkspaceBufferEdit, WorkspaceHistoryAction, WorkspaceHistoryRequest};
 pub use diff::InlineDiffHunk;
 pub use find::{FindMatches, FindQuery, FindStatus, ReplaceOptions};
 pub use format::{FormatStatus, SaveReady};

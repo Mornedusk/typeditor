@@ -161,37 +161,108 @@ impl Change {
     }
 }
 
+/// A workspace step is a barrier in local history. Only the owner of the
+/// complete transaction may move it, after checking every participant.
+enum Entry {
+    Local(Change),
+    Workspace(u64),
+}
+impl Entry {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Local(c) => c.weight(),
+            Self::Workspace(_) => 0,
+        }
+    }
+}
+
+pub struct WorkspaceHistoryRequest {
+    pub undo: bool,
+    /// A freshly reopened document has no marker. The owner can still
+    /// recognize it by canonical path and content.
+    pub transaction: Option<u64>,
+}
+impl EventEmitter<WorkspaceHistoryRequest> for EditorView {}
+
+#[derive(Clone, Copy)]
+pub enum WorkspaceHistoryAction {
+    Local,
+    Record(u64),
+    Undo(u64),
+    Redo(u64),
+}
+
+pub struct WorkspaceBufferEdit {
+    pub view: gpui::Entity<EditorView>,
+    pub range: Range<usize>,
+    pub replacement: Arc<str>,
+}
+
 #[derive(Default)]
 pub(super) struct History {
-    undo: VecDeque<Change>,
-    redo: Vec<Change>,
+    undo: VecDeque<Entry>,
+    redo: Vec<Entry>,
     bytes: usize,
 }
 impl History {
     fn push(&mut self, c: Change) {
         self.redo.clear();
-        self.bytes += c.weight();
-        self.undo.push_back(c);
+        self.append(Entry::Local(c));
+    }
+    fn append(&mut self, entry: Entry) {
+        self.bytes += entry.weight();
+        self.undo.push_back(entry);
         while self.undo.len() > 512 || self.undo.len() > 1 && self.bytes > 8 * 1024 * 1024 {
             if let Some(expired) = self.undo.pop_front() {
                 self.bytes -= expired.weight();
             }
         }
     }
-    fn step(&mut self, undo: bool) -> Option<Change> {
-        let c = if undo {
-            self.undo.pop_back()?
-        } else {
-            self.redo.pop()?
-        };
+    fn top(&self, undo: bool) -> Option<&Entry> {
         if undo {
-            self.bytes -= c.weight();
-            self.redo.push(c.clone());
+            self.undo.back()
         } else {
-            self.bytes += c.weight();
-            self.undo.push_back(c.clone());
+            self.redo.last()
         }
-        Some(c)
+    }
+    fn step(&mut self, undo: bool) -> Option<Change> {
+        let Entry::Local(c) = self.top(undo)? else {
+            return None;
+        };
+        let change = c.clone();
+        if undo {
+            self.bytes -= change.weight();
+            self.redo.push(self.undo.pop_back()?);
+        } else {
+            let entry = self.redo.pop()?;
+            self.append(entry);
+        }
+        Some(change)
+    }
+    fn accept(&mut self, action: WorkspaceHistoryAction, change: Change) {
+        use WorkspaceHistoryAction::*;
+        match action {
+            Local => self.push(change),
+            Record(id) => {
+                self.redo.clear();
+                self.append(Entry::Workspace(id));
+            }
+            Undo(id) | Redo(id) => {
+                let undo = matches!(action, Undo(_));
+                // A reopened or independently reconstructed snapshot has no
+                // corresponding local step. Never replay offsets across it.
+                if !matches!(self.top(undo), Some(Entry::Workspace(token)) if *token == id) {
+                    *self = Self::default();
+                }
+                if undo {
+                    self.undo.pop_back();
+                    self.redo.push(Entry::Workspace(id));
+                } else {
+                    self.redo.pop();
+                    self.append(Entry::Workspace(id));
+                }
+            }
+        }
     }
 }
 pub(super) struct Preedit {
@@ -335,20 +406,76 @@ impl EditorView {
         true
     }
     pub(super) fn history_step(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.composing
-            && let Some(change) = self.history.step(undo)
-        {
+        if self.composing {
+            return;
+        }
+        if let Some(change) = self.history.step(undo) {
             self.commit(&change, undo, Some(window), cx);
+        } else {
+            let transaction = match self.history.top(undo) {
+                Some(Entry::Workspace(id)) => Some(*id),
+                _ => None,
+            };
+            cx.emit(WorkspaceHistoryRequest { undo, transaction });
         }
     }
+
+    /// Prepare every rope before emitting any event. The commit loop is
+    /// infallible and does not yield focus or dispatch typing completions.
+    pub fn apply_workspace_edits(
+        edits: Vec<WorkspaceBufferEdit>,
+        action: WorkspaceHistoryAction,
+        cx: &mut App,
+    ) -> bool {
+        let mut prepared = Vec::with_capacity(edits.len());
+        let mut seen = std::collections::HashSet::new();
+        for WorkspaceBufferEdit {
+            view,
+            range,
+            replacement,
+        } in edits
+        {
+            let editor = view.read(cx);
+            if !seen.insert(view.entity_id())
+                || editor.composing
+                || editor.rev.0 == u64::MAX
+                || range.start > range.end
+                || !text::valid(&editor.committed, range.start)
+                || !text::valid(&editor.committed, range.end)
+            {
+                return false;
+            }
+            let end = range.start + replacement.len();
+            let change = Change {
+                start: range.start,
+                removed: editor.committed.slice(range).to_string().into(),
+                inserted: replacement,
+                before: editor.ends(),
+                after: (end, end),
+                gaps: None,
+            };
+            let Some(next) = change.apply(&editor.committed, false) else {
+                return false;
+            };
+            prepared.push((view, change, next));
+        }
+        for (view, change, next) in prepared {
+            view.update(cx, |editor, cx| {
+                editor.commit_prepared(&change, false, next, None, cx);
+                editor.history.accept(action, change);
+            });
+        }
+        true
+    }
+
     fn commit(
         &mut self,
         c: &Change,
         undo: bool,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(rev) = self.rev.0.checked_add(1) else {
+        if self.rev.0 == u64::MAX {
             return false;
         };
         let Some((next, (a, h))) = c.apply(&self.committed, undo) else {
@@ -357,6 +484,18 @@ impl EditorView {
         if !text::valid(&next, a) || !text::valid(&next, h) {
             return false;
         }
+        self.commit_prepared(c, undo, (next, (a, h)), window, cx);
+        true
+    }
+
+    fn commit_prepared(
+        &mut self,
+        c: &Change,
+        undo: bool,
+        (next, (a, h)): (Rope, Ends),
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let range = c.range(undo);
         let inserted = if undo {
             c.removed.clone()
@@ -366,7 +505,7 @@ impl EditorView {
         let tx = EditTxn {
             id: self.id,
             base_rev: self.rev,
-            new_rev: FileRev(rev),
+            new_rev: FileRev(self.rev.0 + 1),
             range_utf8: range.clone(),
             inserted: inserted.clone(),
             rope_snapshot: Some(next.clone()),
@@ -415,7 +554,6 @@ impl EditorView {
         } else {
             self.pending_input = true;
         }
-        true
     }
     pub(super) fn select(
         &mut self,

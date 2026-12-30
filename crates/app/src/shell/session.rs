@@ -279,6 +279,7 @@ impl Workbench {
         });
         let subs = vec![
             cx.subscribe_in(&view, w, Self::lsp_editor_event),
+            cx.subscribe_in(&view, w, Self::workspace_history_request),
             cx.observe_in(&view, w, |s, view, w, cx| {
                 s.resume_auto_save(&view, w, cx);
                 if s.editor().as_ref() == Some(&view) {

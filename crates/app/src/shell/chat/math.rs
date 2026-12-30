@@ -486,7 +486,9 @@ impl MarkdownPlugin for MathRun {
             .map(RenderedMathSnippet::baseline);
         let el = InlineElement::new(self.render(node, w, cx));
         Some(if let Some(b) = baseline {
-            el.with_baseline(px(b))
+            // GPUI snaps the box height to device pixels. A fractional baseline
+            // below that snapped edge makes TextView discard the entire element.
+            el.with_baseline(w.pixel_snap(px(b)))
         } else {
             el
         })
@@ -498,6 +500,70 @@ impl MathCache {
     pub(super) fn assert_rendered(&self) {
         assert_eq!(self.rendered.len(), 3);
         assert!(self.unsupported.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn narrow_maxwell_message_renders_every_inline_field() {
+    use super::super::tests::{WORKFLOW, project_window};
+    const MESSAGE: &str = r"以下是麦克斯韦方程组微分形式与行内公式检查：
+
+$$
+\nabla \cdot \mathbf{E} = \frac{\rho}{\varepsilon_0}, \qquad \nabla \times \mathbf{B} = \mu_0 \mathbf{J} + \mu_0 \varepsilon_0 \frac{\partial \mathbf{E}}{\partial t}
+$$
+
+真空光速满足 $c = (\mu_0 \varepsilon_0)^{-1/2}$，其中 $\mathbf{E}$ 为电场强度，$\mathbf{B}$ 为磁感应强度。";
+    let _lane = WORKFLOW.lock();
+    for scale in [1.25, 1.] {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let (_dir, app, mut v, shell) = project_window("Math");
+            v.simulate_scale_factor_change(scale);
+            v.update(|_, cx| {
+                shell.update(cx, |s, cx| {
+                    s.theme = Theme::new(mode);
+                    typeditor_theme::sync_gpui_theme!(cx, &s.theme);
+                    s.assistant.open = true;
+                    s.settings.assistant_width = Some(340.);
+                    s.assistant.chat.messages.push(Message {
+                        text: Block {
+                            frozen: MESSAGE.into(),
+                            ..Default::default()
+                        },
+                        completed: Some((Duration::ZERO, "10:00".into())),
+                        ..Default::default()
+                    });
+                    cx.notify();
+                })
+            });
+            v.run_until_parked();
+            let panel = v.debug_bounds("assistant-panel").unwrap();
+            assert!((panel.size.width - px(340.)).abs() <= px(0.5));
+            let painted = [
+                "vector-formula-0",
+                "vector-formula-1",
+                "vector-formula-2",
+                "vector-formula-3",
+            ]
+            .map(|id| v.debug_bounds(id).filter(|b| !b.is_empty()));
+            v.update(|w, cx| {
+                let s = shell.read(cx);
+                let c = &s.assistant.chat.math;
+                let plan = c.plans.peek(&0).unwrap();
+                assert_eq!(plan.style, (s.ui().text_primary, scale.to_bits()));
+                assert_eq!(plan.formulas.len(), painted.len());
+                assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+                for ((key, raw), bounds) in plan.formulas.iter().zip(painted) {
+                    let snippet = c.rendered.peek(key).expect("compiled");
+                    assert_eq!(
+                        bounds.map(|b| b.size.height),
+                        Some(w.pixel_snap(px(snippet.height()))),
+                        "{mode:?} {scale}x {raw}"
+                    );
+                }
+            });
+            app.quit();
+        }
     }
 }
 

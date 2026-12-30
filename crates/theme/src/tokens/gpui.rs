@@ -18,8 +18,7 @@ pub fn popup_frame(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
 
 #[cfg(feature = "gpui")]
 pub fn popup_frame_compact(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
-    use ::gpui::Styled;
-    popup_frame(mode).rounded(::gpui::px(crate::contracts::TAB_RADIUS))
+    popup_frame(mode)
 }
 
 /// Style the actual frame. Input's inherent h() only configures multiline editors.
@@ -27,7 +26,7 @@ pub fn popup_frame_compact(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
 pub fn input_frame<T: ::gpui::Styled>(input: T) -> T {
     input
         .h(::gpui::px(30.))
-        .rounded(::gpui::px(crate::contracts::TAB_RADIUS))
+        .rounded(::gpui::px(crate::contracts::CONTROL_RADIUS))
 }
 
 /// Synchronize gpui-component 1.2 after its init and on theme or locale changes.
@@ -87,7 +86,7 @@ macro_rules! sync_gpui_theme {
             c.primary = color(palette.primary_button_bg(false));
             c.primary_foreground = color(provider.mode().surfaces().primary_button_fg);
             c.primary_hover = color(palette.primary_button_bg(true));
-            c.primary_active = color(ui.accent_selected);
+            c.primary_active = color(provider.mode().surfaces().primary_pressed);
             c.button_primary = c.primary;
             c.button_primary_foreground = c.primary_foreground;
             c.button_primary_hover = c.primary_hover;
@@ -105,16 +104,16 @@ macro_rules! sync_gpui_theme {
             });
             c.popover = color(palette.popup_bg());
             c.popover_foreground = c.foreground;
-            c.secondary_hover = c.popover;
+            c.secondary_hover = color(ui.bg_elevated);
             c.secondary_active = c.accent;
             c.button = c.secondary;
             c.button_foreground = c.foreground;
-            c.button_hover = c.popover;
+            c.button_hover = c.secondary_hover;
             c.button_active = c.accent;
             c.sidebar = c.secondary;
             c.sidebar_border = c.border;
             c.sidebar_foreground = c.foreground;
-            c.sidebar_accent = c.accent;
+            c.sidebar_accent = color(palette.active_surface(ui.bg_sidebar));
             c.sidebar_accent_foreground = c.foreground;
             c.sidebar_primary = c.primary;
             c.sidebar_primary_foreground = c.primary_foreground;
@@ -122,7 +121,7 @@ macro_rules! sync_gpui_theme {
             c.list_head = c.sidebar;
             c.list_even = c.sidebar;
             c.list_hover = color(palette.toolbar_hover_bg());
-            c.list_active = c.accent;
+            c.list_active = c.sidebar_accent;
             c.list_active_border = c.ring;
             c.list_highlight_foreground = c.ring;
             c.tab = theme.transparent;

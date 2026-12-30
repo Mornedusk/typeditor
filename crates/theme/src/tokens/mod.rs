@@ -98,93 +98,79 @@ pub const METRICS: LayoutMetrics = LayoutMetrics {
     focus_ring_width: 2.,
 };
 
-pub const DARK_UI: UiColorTokens = UiColorTokens {
-    bg_window: 0x26282C,
-    bg_sidebar: 0x191A1C,
-    bg_editor: 0x191A1C,
-    bg_canvas: 0x131417,
-    bg_paper: 0xFFFFFF,
-    bg_elevated: 0x212326,
-    border_subtle: 0x26282C,
-    border_strong: 0x40434A,
-    text_primary: 0xD1D3D9,
-    text_secondary: 0x9FA2A8,
-    text_muted: 0x8C8F95,
-    accent_brand: 0x3871E1,
-    accent_fg: 0x70CDD5,
-    accent_selected: 0x2A4371,
-    diagnostic_error: 0xF57E84,
-    diagnostic_warning: 0xD59637,
-    diagnostic_info: 0x548AF7,
-    diagnostic_success: 0x6DB083,
-};
+pub const DARK_UI: UiColorTokens = palette(ThemeMode::Dark);
+pub const LIGHT_UI: UiColorTokens = palette(ThemeMode::Light);
 
-pub const LIGHT_UI: UiColorTokens = UiColorTokens {
-    bg_window: 0xEBECF0,
-    bg_sidebar: 0xFFFFFF,
-    bg_editor: 0xFFFFFF,
-    bg_canvas: 0xE6E8EC,
-    bg_paper: 0xFFFFFF,
-    bg_elevated: 0xF7F8F9,
-    border_subtle: 0xE9EAEE,
-    border_strong: 0xD1D3D9,
-    text_primary: 0x000000,
-    text_secondary: 0x5F6269,
-    text_muted: 0x6C707E,
-    accent_brand: 0x3871E1,
-    accent_fg: 0x006A75,
-    accent_selected: 0xD0DFFE,
-    diagnostic_error: 0xC54E58,
-    diagnostic_warning: 0xA56906,
-    diagnostic_info: 0x3871E1,
-    diagnostic_success: 0x338555,
-};
+const fn palette(mode: ThemeMode) -> UiColorTokens {
+    let s = mode.surfaces();
+    let (
+        bg_window,
+        bg_sidebar,
+        bg_editor,
+        bg_elevated,
+        bg_canvas,
+        text_primary,
+        text_muted,
+        hairline,
+    ) = match mode {
+        ThemeMode::Dark => (
+            0x1E2024, 0x23252A, 0x27292E, 0x2D3036, 0x17191E, 0xDFE3EB, 0xADB7C7, 0x41454E,
+        ),
+        ThemeMode::Light => (
+            0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xE6E9EF, 0x222630, 0x495460, 0xD1D6DF,
+        ),
+    };
+    UiColorTokens {
+        bg_window,
+        bg_sidebar,
+        bg_editor,
+        bg_elevated,
+        bg_canvas,
+        bg_paper: 0xFFFFFF,
+        border_subtle: hairline,
+        border_strong: s.control_border,
+        text_primary,
+        text_secondary: s.neutral,
+        text_muted,
+        accent_brand: s.blue,
+        accent_fg: s.teal,
+        accent_selected: s.active_bg(bg_editor),
+        diagnostic_error: s.crimson,
+        diagnostic_warning: s.amber,
+        diagnostic_info: s.azure,
+        diagnostic_success: s.emerald,
+    }
+}
 
-pub const DARK_SYNTAX: SyntaxColorTokens = SyntaxColorTokens {
-    current_line: 0x1F2024,
-    text: 0xBCBEC4,
-    heading: 0xCF8E6D,
-    strong: 0xDFE1E5,
-    emphasis: 0xCF8E6D,
-    reference: 0x71A1FE,
-    label: 0x71A1FE,
-    math_delimiter: 0xCF8E6D,
-    math_operator: 0x56A8F5,
-    math_symbol: 0x2AACB8,
-    math_variable: 0xBCBEC4,
-    number: 0x2AACB8,
-    keyword: 0xCF8E6D,
-    function: 0x56A8F5,
-    string: 0x6AAB73,
-    comment: 0x7E8289,
-    raw: 0xBCBEC4,
-    link: 0x71A1FE,
-    punctuation: 0x9FA2A8,
-    error: 0xF57E84,
-};
+pub const DARK_SYNTAX: SyntaxColorTokens = syntax(ThemeMode::Dark);
+pub const LIGHT_SYNTAX: SyntaxColorTokens = syntax(ThemeMode::Light);
 
-pub const LIGHT_SYNTAX: SyntaxColorTokens = SyntaxColorTokens {
-    current_line: 0xF5F8FE,
-    text: 0x080808,
-    heading: 0x871094,
-    strong: 0x000000,
-    emphasis: 0x871094,
-    reference: 0x2F5EB9,
-    label: 0x2F5EB9,
-    math_delimiter: 0x0033B3,
-    math_operator: 0x00627A,
-    math_symbol: 0x1750EB,
-    math_variable: 0x080808,
-    number: 0x1750EB,
-    keyword: 0x0033B3,
-    function: 0x00627A,
-    string: 0x046812,
-    comment: 0x595959,
-    raw: 0x080808,
-    link: 0x2F5EB9,
-    punctuation: 0x5F6269,
-    error: 0xB23B4A,
-};
+const fn syntax(mode: ThemeMode) -> SyntaxColorTokens {
+    let ui = palette(mode);
+    let s = mode.surfaces();
+    SyntaxColorTokens {
+        current_line: ui.bg_elevated,
+        text: ui.text_primary,
+        heading: s.blue,
+        strong: ui.text_primary,
+        emphasis: s.sand,
+        reference: s.blue,
+        label: s.teal,
+        math_delimiter: s.violet,
+        math_operator: s.azure,
+        math_symbol: s.teal,
+        math_variable: ui.text_primary,
+        number: s.teal,
+        keyword: s.violet,
+        function: s.azure,
+        string: s.emerald,
+        comment: ui.text_muted,
+        raw: ui.text_primary,
+        link: s.azure,
+        punctuation: ui.text_secondary,
+        error: s.crimson,
+    }
+}
 
 impl SyntaxColorTokens {
     /// Roles already reflect the innermost Markup, Math or Code context.

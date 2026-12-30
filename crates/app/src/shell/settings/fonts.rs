@@ -78,40 +78,69 @@ impl AppSettings {
 }
 
 impl Workbench {
-    pub(super) fn fonts(&self, narrow: bool, w: &mut Window, cx: &mut Cx) -> Div {
-        let cfg = &self.settings;
-        col()
-            .child(self.font_sample())
-            .child(self.field(
-                cfg.label(L::PrimaryFont),
-                L::FontHint,
-                self.font_select(EditField::Primary, w, cx),
-                narrow,
-            ))
-            .when(cfg.dialog.editing == EditField::Primary, |d| {
-                d.child(self.edit_control(cx))
-            })
-            .child(self.field(
-                cfg.label(L::FallbackFonts),
-                L::FontPriority,
-                self.font_select(EditField::Fallback, w, cx),
-                narrow,
-            ))
-            .children(
-                cfg.fallback_fonts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| self.fallback_row(i, name, cx)),
-            )
-            .when(cfg.dialog.editing == EditField::Fallback, |d| {
-                d.child(self.edit_control(cx))
-            })
-            .child(self.typography(narrow, cx))
-            .child(self.editor_options(narrow, cx))
-            .child(self.inline_options(narrow, cx))
+    pub(super) fn editor_control(&self, field: catalog::Field, w: &mut Window, cx: &mut Cx) -> Div {
+        use catalog::Field as F;
+        let c = &self.settings;
+        match field {
+            F::Primary | F::Fallback => {
+                let which = if field == F::Primary {
+                    EditField::Primary
+                } else {
+                    EditField::Fallback
+                };
+                col()
+                    .gap(px(6.))
+                    .child(self.font_select(which, w, cx))
+                    .when(c.dialog.editing == which, |d| {
+                        d.child(self.edit_control(cx))
+                    })
+                    .when(field == F::Fallback && !c.fallback_fonts.is_empty(), |d| {
+                        d.child(
+                            col().max_w(px(400.)).children(
+                                c.fallback_fonts
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, name)| self.fallback_row(i, name, cx)),
+                            ),
+                        )
+                    })
+            }
+            F::Typography => self.typography(w, cx),
+            F::MinimapWidth => self.select(
+                "minimap-width",
+                c.minimap_max_width,
+                MINIMAP_WIDTHS.map(|v| (v, format!("{v} px"))),
+                cx,
+                |c, v| {
+                    if c.minimap_enabled {
+                        c.minimap_max_width = v
+                    }
+                },
+            ),
+            F::Tab => self.select(
+                "tab-width",
+                c.tab_width,
+                [2, 4].map(|v| (v, v.to_string())),
+                cx,
+                |c, v| c.tab_width = v,
+            ),
+            F::Math => self.select(
+                "math-mode",
+                c.inline_math_mode,
+                [
+                    (InlineMathMode::All, L::AllMath),
+                    (InlineMathMode::DisplayOnly, L::DisplayMath),
+                    (InlineMathMode::Off, L::MathOff),
+                ]
+                .map(|(v, k)| (v, c.label(k))),
+                cx,
+                |c, v| c.inline_math_mode = v,
+            ),
+            _ => unreachable!(),
+        }
     }
 
-    fn font_sample(&self) -> Div {
+    pub(super) fn font_sample(&self) -> Div {
         let cfg = &self.settings;
         let mut sample_font = font(cfg.primary_font.clone());
         sample_font.fallbacks = Some(FontFallbacks::from_fonts(cfg.fallback_fonts.clone()));
@@ -122,12 +151,17 @@ impl Workbench {
                 .collect(),
         ));
         col()
-            .rounded(px(POPOVER_RADIUS))
+            .debug_selector(|| "font-sample".into())
+            .h(px(60.))
+            .flex_shrink_0()
+            .justify_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .rounded(px(typeditor_theme::contracts::CARD_RADIUS))
             .border_1()
             .border_color(rgb(self.ui().border_subtle))
-            .bg(rgb(self.ui().bg_editor))
+            .bg(rgb(self.ui().bg_canvas))
             .px_3()
-            .py_2()
             .font(sample_font)
             .text_size(px(f32::from(cfg.font_size_px)))
             .line_height(px(cfg.editor_theme().metrics().editor_line_height))
@@ -160,242 +194,147 @@ impl Workbench {
                 });
             }
         });
-        col()
-            .gap_1()
-            .w(px(220.))
-            .child(select)
-            .child(
-                row()
-                    .justify_end()
-                    .child(self.edit_field(which, cfg.label(L::OtherFont), cx)),
+        choices().child(select).child(
+            self.form_button(
+                SharedString::from(format!("edit-{which:?}")),
+                "write",
+                cfg.label(L::OtherFont),
+                true,
+                cx,
+                move |s, w, cx| s.start_edit(which, w, cx),
             )
+            .debug_selector(move || format!("other-{which:?}")),
+        )
     }
 
     fn fallback_row(&self, i: usize, font: &str, cx: &mut Cx) -> Div {
         let cfg = &self.settings;
         let mut line = row()
-            .h(px(28.))
-            .pl(px(22.))
-            .gap_1()
+            .h(px(26.))
+            .flex_shrink_0()
+            .gap(px(2.))
             .child(
                 div()
+                    .w(px(20.))
                     .text_color(rgb(self.ui().text_muted))
                     .child((i + 1).to_string()),
             )
-            .child(div().flex_1().truncate().child(font.to_owned()));
-        for operation in [
+            .child(div().min_w_0().flex_1().truncate().child(font.to_owned()));
+        for op in [
             FallbackAction::Earlier,
             FallbackAction::Later,
             FallbackAction::Remove,
         ] {
-            if !operation.available(i, cfg.fallback_fonts.len()) {
-                continue;
+            let (glyph, label) = op.caption();
+            if op.available(i, cfg.fallback_fonts.len()) {
+                line = line.child(self.form_button(
+                    (glyph, i),
+                    glyph,
+                    cfg.label(label),
+                    false,
+                    cx,
+                    move |s, w, cx| {
+                        s.change_settings(w, cx, |c| op.apply(i, &mut c.fallback_fonts))
+                    },
+                ));
+            } else {
+                line = line.child(
+                    row()
+                        .size(px(24.))
+                        .justify_center()
+                        .opacity(0.45)
+                        .child(chrome::icon(glyph, 14., self.ui().text_muted)),
+                );
             }
-            let (glyph, label) = operation.caption();
-            line = line.child(
-                self.setting((glyph, i), "", false, cx, move |c| {
-                    operation.apply(i, &mut c.fallback_fonts);
-                })
-                .size(px(24.))
-                .px_0()
-                .icon_hint(cfg.label(label))
-                .child(chrome::icon(glyph, 14., self.ui().text_secondary)),
-            );
         }
         line
     }
 
-    fn typography(&self, narrow: bool, cx: &mut Cx) -> Div {
-        let cfg = &self.settings;
+    fn typography(&self, w: &mut Window, cx: &mut Cx) -> Div {
+        let c = &self.settings;
         let size = self.select(
             "font-size",
-            cfg.font_size_px,
+            c.font_size_px,
             (12..=24).map(|v| (v, format!("{v} px"))),
             cx,
             |c, v| c.font_size_px = v,
         );
-        let leading = choices()
-            .child(
-                self.setting("height-down", "", false, cx, |c| {
-                    c.line_height = ((c.line_height * 100.).round() - 1.) / 100.
-                })
-                .icon_hint(format!(
-                    "{} · {}",
-                    cfg.label(L::LineHeight),
-                    self.t(K::ZoomOut)
-                ))
-                .child(chrome::icon("zoom-out", 16., self.ui().text_secondary)),
-            )
-            .child(format!("{:.2} ×", cfg.line_height))
-            .child(
-                self.setting("height-up", "", false, cx, |c| {
-                    c.line_height = ((c.line_height * 100.).round() + 1.) / 100.
-                })
-                .icon_hint(format!(
-                    "{} · {}",
-                    cfg.label(L::LineHeight),
-                    self.t(K::ZoomIn)
-                ))
-                .child(chrome::icon("zoom-in", 16., self.ui().text_secondary)),
-            )
-            .child(self.setting("height-default", "1.57", false, cx, |c| {
-                c.line_height = 1.57
-            }));
-        col()
-            .child(self.field(self.t(K::FontSize), L::SizeHint, size, narrow))
-            .child(self.field(cfg.label(L::LineHeight), L::LeadingHint, leading, narrow))
-            .child(self.toggle(
-                cfg.label(L::Ligatures),
-                L::LigatureHint,
-                cfg.ligatures,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.ligatures = !c.ligatures),
-            ))
-            .child(self.toggle(
-                self.t(K::WordWrap),
-                L::WrapHint,
-                cfg.soft_wrap,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.soft_wrap = !c.soft_wrap),
-            ))
-    }
-
-    fn editor_options(&self, narrow: bool, cx: &mut Cx) -> Div {
-        let cfg = &self.settings;
-        col()
-            .child(self.toggle(
-                cfg.label(L::Minimap),
-                L::MinimapHint,
-                cfg.minimap_enabled,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.minimap_enabled = !c.minimap_enabled),
-            ))
-            .child(self.field(
-                cfg.label(L::MinimapWidth),
-                L::MinimapWidthHint,
-                self.select(
-                    "minimap-width",
-                    cfg.minimap_max_width,
-                    MINIMAP_WIDTHS.map(|v| (v, format!("{v} px"))),
-                    cx,
-                    |c, v| c.minimap_max_width = v,
-                ),
-                narrow,
-            ))
-            .child(self.toggle(
-                self.t(K::InlayHints),
-                L::InlayHint,
-                cfg.inlay,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.inlay = !c.inlay),
-            ))
-            .child(self.toggle(
-                self.t(K::InlayParameterHints),
-                L::ParamHint,
-                cfg.parameters,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.parameters = !c.parameters),
-            ))
-            .child(self.toggle(
-                self.t(K::InlayTypeHints),
-                L::TypeHint,
-                cfg.inferred,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.inferred = !c.inferred),
-            ))
-            .child(self.field(
-                cfg.label(L::TabWidth),
-                L::TabHint,
-                self.select(
-                    "tab-width",
-                    cfg.tab_width,
-                    [2, 4].map(|v| (v, v.to_string())),
-                    cx,
-                    |c, v| c.tab_width = v,
-                ),
-                narrow,
-            ))
-            .child(self.toggle(
-                cfg.label(L::AutoSave),
-                L::AutoSaveHint,
-                cfg.auto_save,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.auto_save = !c.auto_save),
-            ))
-            .child(self.toggle(
-                self.t(K::FormatOnSave),
-                L::FormatHint,
-                cfg.format,
-                narrow,
-                cx,
-                |s, w, cx| s.command(K::FormatOnSave, w, cx),
-            ))
-    }
-
-    fn inline_options(&self, narrow: bool, cx: &mut Cx) -> Div {
-        let cfg = &self.settings;
-        let modes = [
-            (InlineMathMode::All, L::AllMath),
-            (InlineMathMode::DisplayOnly, L::DisplayMath),
-            (InlineMathMode::Off, L::MathOff),
-        ];
-        col()
+        let owner = cx.weak_entity();
+        let current = format!("{:.2}", c.line_height);
+        let binding = w.use_keyed_state("line-height-input", cx, |w, cx: &mut Context<Leading>| {
+            let input = cx.new(|cx| InputState::new(w, cx).default_value(current.clone()));
+            let events = cx.subscribe_in(&input, w, move |_, input, event: &InputEvent, w, cx| {
+                let _ = owner.update(cx, |s, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && !input.read(cx).is_composing()
+                        && let Some(v) = parse_leading(&input.read(cx).value())
+                        && s.settings.line_height != v
+                    {
+                        s.change_settings(w, cx, |c| c.line_height = v);
+                    }
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        let text = format!("{:.2}", s.settings.line_height);
+                        input.update(cx, |i, cx| i.set_value(text, w, cx));
+                    }
+                });
+            });
+            Leading {
+                input,
+                _events: events,
+            }
+        });
+        let input = binding.read(cx).input.clone();
+        if !input.focus_handle(cx).is_focused(w) && input.read(cx).value().as_ref() != current {
+            input.update(cx, |i, cx| i.set_value(current, w, cx));
+        }
+        let label = c.label(L::LineHeight);
+        let leading = row()
+            .gap(px(6.))
+            .max_w_full()
+            .child(label.clone())
             .child(
                 div()
-                    .mt_3()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(cfg.label(L::InlineRendering)),
+                    .debug_selector(|| "line-height".into())
+                    .w(px(76.))
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .child(
+                        controls::input_frame(&input, self.ui().bg_elevated, 26.).aria_label(label),
+                    ),
             )
-            .child(self.field(
-                cfg.label(L::MathRendering),
-                L::MathHint,
-                self.select(
-                    "math-mode",
-                    cfg.inline_math_mode,
-                    modes.map(|(v, k)| (v, cfg.label(k))),
+            .child(
+                self.form_button(
+                    "height-default",
+                    "restore",
+                    c.label(L::ResetHeight),
+                    false,
                     cx,
-                    |c, v| c.inline_math_mode = v,
-                ),
-                narrow,
-            ))
-            .child(self.toggle(
-                cfg.label(L::InlineReferences),
-                L::RefHint,
-                cfg.inline_refs_citations,
-                narrow,
-                cx,
-                |s, w, cx| {
-                    s.change_settings(w, cx, |c| {
-                        c.inline_refs_citations = !c.inline_refs_citations
-                    })
-                },
-            ))
-            .child(self.toggle(
-                cfg.label(L::InlineFootnotes),
-                L::FootnoteHint,
-                cfg.inline_footnotes,
-                narrow,
-                cx,
-                |s, w, cx| s.change_settings(w, cx, |c| c.inline_footnotes = !c.inline_footnotes),
-            ))
-            .child(self.toggle(
-                cfg.label(L::ImageHover),
-                L::ImageHint,
-                cfg.image_hover_preview,
-                narrow,
-                cx,
-                |s, w, cx| {
-                    s.change_settings(w, cx, |c| c.image_hover_preview = !c.image_hover_preview)
-                },
-            ))
+                    move |s, w, cx| {
+                        s.change_settings(w, cx, |c| {
+                            c.line_height = AppSettings::default().line_height
+                        });
+                        input.update(cx, |i, cx| {
+                            i.set_value(format!("{:.2}", s.settings.line_height), w, cx)
+                        });
+                    },
+                )
+                .debug_selector(|| "height-default".into()),
+            );
+        row().gap(px(16.)).flex_wrap().child(size).child(leading)
     }
+}
+
+struct Leading {
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
+fn parse_leading(text: &str) -> Option<f32> {
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| (1.2..=2.).contains(v))
+        .map(|v| (v * 100.).round() / 100.)
 }
 
 #[cfg(test)]

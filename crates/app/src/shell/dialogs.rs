@@ -920,13 +920,14 @@ impl Workbench {
         let header = row()
             .child(
                 div()
-                    .text_size(px(if settings { 14. } else { 16. }))
+                    .text_size(px(if settings { 15. } else { 16. }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.t(title)),
             )
             .child(spacer())
             .child(
                 self.button(K::Close, "", false, cx)
+                    .when(settings, |d| d.size(px(24.)).p_0().tab_index(0))
                     .icon_hint(self.t(K::Close))
                     .child(chrome::icon("x", 14., ui.text_primary)),
             );
@@ -941,17 +942,21 @@ impl Workbench {
         let dialog = if settings {
             frame
                 .debug_selector(|| "settings-dialog".into())
-                .w(px(980.))
-                .h(px(720.))
+                .w(px(920.))
+                .h(px(660.))
+                .max_w(w.viewport_size().width - px(32.))
+                .max_h(w.viewport_size().height - px(32.))
                 .p_0()
                 .gap_0()
                 .overflow_hidden()
                 .child(
                     header
                         .debug_selector(|| "settings-header".into())
-                        .h(px(44.))
+                        .h(px(40.))
+                        .line_height(px(20.))
                         .flex_shrink_0()
-                        .px(px(16.))
+                        .pl(px(16.))
+                        .pr(px(8.))
                         .border_b_1()
                         .border_color(rgb(ui.border_subtle)),
                 )

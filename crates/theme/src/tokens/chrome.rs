@@ -1,6 +1,6 @@
 //! OpenIDEA geometry in logical pixels.
 use super::METRICS;
-use super::Theme;
+use super::{Theme, palette};
 pub use crate::contracts::{
     BUTTON_RADIUS, CARD_RADIUS, CHECKBOX_RADIUS, CONTROL_RADIUS, DIALOG_RADIUS, ISLAND_GAP,
     ISLAND_RADIUS, MODAL_RADIUS, PAPER_RADIUS, POPOVER_RADIUS, ROW_INSET, ROW_RADIUS, TAB_RADIUS,
@@ -44,42 +44,45 @@ impl Theme {
             ThemeMode::Light => light,
         }
     }
+    pub const fn active_surface(self, base_bg: Rgb) -> Rgb {
+        self.0.surfaces().active_bg(base_bg)
+    }
     pub fn input_muted(self) -> Rgb {
-        self.pair(0xA9B0BB, self.ui().text_secondary)
+        self.ui().text_muted
     }
     pub fn success_on_selection(self) -> Rgb {
-        self.pair(0x92E1AD, 0x22633B)
+        self.0.surfaces().emerald
     }
     pub const fn popup_bg(self) -> Rgb {
         self.0.surfaces().popup_bg
     }
     pub const fn dialog_bg(self) -> Rgb {
-        self.pair(0x191A1C, 0xF7F8F9)
+        palette(self.0).bg_sidebar
     }
     pub const fn tab_selected_bg(self) -> Rgb {
-        self.pair(0x233558, 0xE3EBFE)
+        self.active_surface(palette(self.0).bg_editor)
     }
     pub const fn tab_selected_border(self) -> Rgb {
-        self.pair(0x2E4D89, 0xA7C5FF)
+        self.0.surfaces().blue
     }
     pub const fn tab_inactive_bg(self) -> Rgb {
-        self.pair(0x26282C, 0xE9EAEE)
+        palette(self.0).bg_window
     }
     pub const fn selected_bg(self) -> Rgb {
-        self.0.surfaces().selection_bg
+        self.active_surface(self.popup_bg())
     }
     pub const fn selected_fg(self) -> Rgb {
-        self.0.surfaces().selection_fg
+        palette(self.0).text_primary
     }
     pub const fn toolbar_hover_bg(self) -> Rgb {
-        self.pair(0x2E2F30, 0xEDEDED)
+        palette(self.0).bg_elevated
     }
     /// Solid ink sits on the window channel, independently of pane materials.
     pub const fn grip_hover(self) -> Rgb {
-        self.pair(0x5B8FF9, 0x2459C7)
+        self.0.surfaces().blue
     }
     pub const fn action_border(self) -> Rgb {
-        self.pair(0x777C85, 0x81858D)
+        self.control_border()
     }
     pub const fn control_border(self) -> Rgb {
         self.0.surfaces().control_border
@@ -88,13 +91,13 @@ impl Theme {
         self.syntax().link
     }
     pub const fn icon_fg(self) -> Rgb {
-        self.0.surfaces().file_icon_folder
+        self.0.surfaces().sand
     }
     pub const fn pdf_fg(self) -> Rgb {
-        self.0.surfaces().file_icon_pdf
+        self.0.surfaces().crimson
     }
     pub const fn image_fg(self) -> Rgb {
-        self.0.surfaces().file_icon_image
+        self.0.surfaces().emerald
     }
     pub const fn primary_button_bg(self, hovered: bool) -> Rgb {
         let surface = self.0.surfaces();

@@ -11,19 +11,107 @@ fn prefix(s: &str, limit: usize) -> &str {
     &s[..s.floor_char_boundary(limit.min(s.len()))]
 }
 
+// Match keys, never arbitrary prose containing those keys. Suffixes cover
+// namespaced variables (FOO_TOKEN) and camelCase JSON keys (accessToken).
+fn credential_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let key = lower.replace(['-', '_'], "");
+    matches!(
+        lower.rsplit(['-', '_']).next(),
+        Some("auth" | "pwd" | "pass" | "sig" | "signature")
+    ) || matches!(key.as_str(), "key" | "session" | "bearer")
+        || [
+            "password",
+            "passwd",
+            "passphrase",
+            "token",
+            "apikey",
+            "accesskey",
+            "authorization",
+            "cookie",
+            "secret",
+            "privatekey",
+            "credential",
+            "credentials",
+            "authkey",
+            "sessionid",
+            "xauth",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
+#[derive(PartialEq)]
+enum FlagValue {
+    Next,
+    Attached,
+}
+
+fn credential_flag(arg: &str) -> Option<FlagValue> {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (key, value) = long
+            .split_once('=')
+            .map_or((long, FlagValue::Next), |(k, _)| (k, FlagValue::Attached));
+        if !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        return (matches!(key, "user" | "proxy-user") || credential_key(key)).then_some(value);
+    }
+    if arg.starts_with("-u") || arg.starts_with("-p") {
+        return Some(if arg.len() == 2 {
+            FlagValue::Next
+        } else {
+            FlagValue::Attached
+        });
+    }
+    None
+}
+
+fn assignment(s: &str) -> bool {
+    s.match_indices(['=', ':']).any(|(i, _)| {
+        let left = s[..i].trim_end().trim_end_matches(['"', '\'']);
+        let key = left
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .next()
+            .unwrap_or_default();
+        !key.is_empty() && credential_key(key)
+    })
+}
+
+fn authority(url: &str) -> &str {
+    url.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+        .next()
+        .unwrap_or_default()
+}
+
+// Before an authority terminator arrives even ":123" could be a password.
+// Keep the candidate out of snapshots until a path, port or '@' resolves it.
+fn open_authority(s: &str) -> bool {
+    s.rsplit_once("://")
+        .is_some_and(|(_, rest)| rest.contains(':') && authority(rest) == rest)
+}
+
+const AUTH_MARKERS: [&str; 3] = ["basic", "bearer", "authorization"];
+
 // Reject the whole free-text field on credential indicators. Trying to find
 // the end of a quoted shell value, PEM block or header risks exposing its tail.
 fn sensitive(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    // Do not wait for '@' to arrive in a later output delta before masking
-    // user:password in an authority component.
-    if lower.split("://").skip(1).any(|url| {
-        let authority = url
-            .split(['/', '?', '#', ' ', '\n'])
-            .next()
-            .unwrap_or_default();
-        authority.contains('@') || authority.contains(':')
-    }) || lower.contains("-----begin")
+    lower.split("://").skip(1).any(|url| {
+        let host = authority(url);
+        host.contains('@')
+            || (!host.starts_with('[')
+                && host
+                    .split_once(':')
+                    .is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit())))
+    }) || s
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')'))
+        .any(|word| credential_flag(word).is_some())
+        || assignment(s)
+        || lower.contains("-----begin")
         || lower
             .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
             .filter(|word| word.len() >= 3)
@@ -49,48 +137,18 @@ fn sensitive(s: &str) -> bool {
                 .any(|prefix| word.starts_with(prefix))
             })
         || s.contains("ASIA")
-        || lower.contains("basic ")
-        || lower.contains("basic\t")
-        || lower.contains(" -u ")
-        || lower.contains(" --user ")
-        || lower.contains(" --user=")
-        || lower.contains(" --auth ")
-        || lower.contains(" --key ")
-        || lower.contains(" --pass ")
-    {
-        return true;
-    }
-    let normalized = lower.replace(['-', '_', ' '], "");
-    [
-        "password",
-        "passwd",
-        "pass=",
-        "passphrase",
-        "pwd=",
-        "auth=",
-        "key=",
-        "token",
-        "apikey",
-        "accesskey",
-        "authorization",
-        "bearer",
-        "cookie",
-        "secret",
-        "privatekey",
-        "credential",
-        "authkey",
-        "sessionid",
-        "xauth",
-        "signature=",
-        "sig=",
-    ]
-    .iter()
-    .any(|key| normalized.contains(key))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| AUTH_MARKERS.contains(&word))
 }
 
 fn safe(s: &str) -> &str {
-    let s = prefix(s, LIMIT);
-    if sensitive(s) { REDACTED } else { s }
+    let text = prefix(s, LIMIT);
+    if sensitive(text) || (text.len() < s.len() && open_authority(text)) {
+        REDACTED
+    } else {
+        text
+    }
 }
 
 pub(super) fn header(s: &str) -> String {
@@ -114,12 +172,7 @@ impl Serialize for DisplayJson<'_> {
                     if key == "_meta" {
                         continue;
                     }
-                    if sensitive(prefix(key, LIMIT))
-                        || matches!(
-                            prefix(key, LIMIT).to_ascii_lowercase().as_str(),
-                            "auth" | "pwd" | "pass" | "key" | "session" | "sig" | "signature"
-                        )
-                    {
+                    if credential_key(prefix(key, LIMIT)) || sensitive(prefix(key, LIMIT)) {
                         out.serialize_entry(REDACTED, REDACTED)?;
                     } else {
                         out.serialize_entry(key, &DisplayJson(value))?;
@@ -132,17 +185,17 @@ impl Serialize for DisplayJson<'_> {
                 let mut out = serializer.serialize_seq(None)?;
                 let mut hide_next = false;
                 for v in a {
-                    if hide_next {
+                    let flag = v
+                        .as_str()
+                        .and_then(|arg| credential_flag(prefix(arg, LIMIT)));
+                    if hide_next || flag == Some(FlagValue::Attached) {
                         out.serialize_element(REDACTED)?;
+                    } else if flag == Some(FlagValue::Next) {
+                        out.serialize_element(v)?;
                     } else {
                         out.serialize_element(&DisplayJson(v))?;
                     }
-                    // An argv array can put a flag and its value in separate entries.
-                    hide_next = v.as_str().is_some_and(|arg| {
-                        arg.starts_with('-')
-                            && (matches!(arg, "-u" | "--user" | "--auth" | "--key" | "--pass")
-                                || sensitive(prefix(arg, LIMIT)))
-                    });
+                    hide_next = flag == Some(FlagValue::Next);
                 }
                 out.end()
             }
@@ -175,6 +228,11 @@ pub(super) fn lines<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<Stri
     join(parts.into_iter().map(safe))
 }
 
+pub(super) fn command_input(command: &Value, cwd: Option<&str>) -> Option<String> {
+    let command = snippet(command);
+    join(command.as_deref().into_iter().chain(cwd.map(safe)))
+}
+
 fn join<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut out = None;
     for part in parts {
@@ -195,6 +253,60 @@ pub(super) fn exit_code(value: &Value) -> Option<i32> {
     value.as_i64().and_then(|n| n.try_into().ok())
 }
 
+// ACP fields replace their previous snapshot. Carry just the trailing word
+// across text fragments so a split authorization marker cannot expose its value.
+#[derive(Default)]
+struct HeaderGuard {
+    tail: String,
+    masked: bool,
+}
+
+impl HeaderGuard {
+    fn display<'a>(&mut self, text: &'a str) -> &'a str {
+        if self.masked {
+            return REDACTED;
+        }
+        let fragment = prefix(text, LIMIT).to_ascii_lowercase();
+        let boundary = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_');
+        let mut words = fragment.split(boundary);
+        let first = words.next().unwrap_or_default();
+        let mut joined = std::mem::take(&mut self.tail);
+        let continued = !joined.is_empty();
+        joined.push_str(first);
+        let trailing = fragment.trim_end();
+        let last = trailing
+            .trim_end_matches([':', '='])
+            .trim_end()
+            .rsplit(boundary)
+            .next()
+            .unwrap_or_default();
+        let pending =
+            |key: &str, assigned| AUTH_MARKERS.contains(&key) || (assigned && credential_key(key));
+        self.masked = pending(last, trailing.ends_with([':', '=']))
+            || (continued
+                && pending(
+                    &joined,
+                    fragment[first.len()..].trim_start().starts_with([':', '=']),
+                ));
+        if !self.masked {
+            // Keep only a possible marker prefix, never a previous value.
+            let tail = words.next_back().unwrap_or(&joined);
+            let partial = |word: &str| {
+                AUTH_MARKERS
+                    .iter()
+                    .chain(["x-api-key", "api_key", "cookie"].iter())
+                    .any(|marker| marker.starts_with(word))
+            };
+            if partial(tail) {
+                self.tail.push_str(tail);
+            } else if partial(last) {
+                self.tail.push_str(last);
+            }
+        }
+        if self.masked { REDACTED } else { safe(text) }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Call {
     pub name: String,
@@ -206,10 +318,33 @@ pub(super) struct Call {
     // ACP updates replace these arrays independently of rawInput/rawOutput.
     pub locations: Option<String>,
     pub content: Option<String>,
+    output_guard: HeaderGuard,
+    content_guard: HeaderGuard,
     output_full: bool,
 }
 
 impl Call {
+    pub fn acp_output(&mut self, value: &Value) {
+        self.output = match value {
+            Value::String(text) => Some(self.output_guard.display(text).to_owned()),
+            _ => snippet(value),
+        };
+    }
+
+    pub fn acp_content<'a>(&mut self, parts: impl Iterator<Item = &'a str>) {
+        self.content = join(parts.map(|text| self.content_guard.display(text)));
+    }
+
+    fn displayed_output(&self, done: bool) -> Option<&str> {
+        self.output.as_deref().map(|s| {
+            if (!done || self.output_full) && open_authority(s) {
+                REDACTED
+            } else {
+                s
+            }
+        })
+    }
+
     fn delta(&mut self, delta: &str) -> bool {
         if self.output_full || delta.is_empty() {
             return false;
@@ -218,6 +353,7 @@ impl Call {
         if s == REDACTED {
             return false;
         }
+        let was_hidden = open_authority(s);
         let room = LIMIT - s.len();
         s.push_str(prefix(delta, room));
         self.output_full = delta.len() >= room;
@@ -225,7 +361,7 @@ impl Call {
         if sensitive(s) {
             *s = REDACTED.into();
         }
-        true
+        !was_hidden || self.displayed_output(false) != Some(REDACTED)
     }
 }
 
@@ -278,7 +414,11 @@ impl ToolCalls {
             done,
             status: call.status.clone(),
             input: join(call.input.iter().chain(&call.locations).map(String::as_str)),
-            output: join(call.output.iter().chain(&call.content).map(String::as_str)),
+            output: join(
+                call.displayed_output(done)
+                    .into_iter()
+                    .chain(call.content.as_deref()),
+            ),
             exit_code: call.exit_code,
         };
         if done && let Some(id) = id {
@@ -319,11 +459,73 @@ mod tests {
     }
 
     #[test]
+    fn acp_header_fragments_are_isolated_by_output_field() {
+        for (first, second) in [
+            ("A", "Bearer "),
+            ("Author", "ization: "),
+            ("X-Api-", "Key: "),
+            ("X-Api-K", "ey: value"),
+        ] {
+            let mut call = Call::default();
+            for part in [first, second, "SENTINEL"] {
+                call.acp_content(std::iter::once(part));
+            }
+            call.acp_output(&json!("token count: 27"));
+            assert_eq!(call.content.as_deref(), Some(REDACTED));
+            assert_eq!(call.output.as_deref(), Some("token count: 27"));
+        }
+    }
+
+    #[test]
+    fn port_or_numeric_password_stays_hidden_until_resolved() {
+        let mut call = Call::default();
+        assert!(call.delta("http://localhost:"));
+        assert_eq!(call.displayed_output(false), Some(REDACTED));
+        call.delta("8080");
+        assert_eq!(call.displayed_output(false), Some(REDACTED));
+        assert_eq!(call.displayed_output(true), Some("http://localhost:8080"));
+        assert!(call.delta("/info"));
+        assert_eq!(
+            call.displayed_output(false),
+            Some("http://localhost:8080/info")
+        );
+
+        let mut call = Call::default();
+        call.delta("https://user:1234");
+        assert_eq!(call.displayed_output(false), Some(REDACTED));
+        call.delta("@host/path");
+        assert_eq!(call.displayed_output(true), Some(REDACTED));
+    }
+
+    #[test]
+    fn only_the_credential_argument_is_consumed() {
+        let input = json!({
+            "argv": ["--user=u:SENTINEL", "first", "-pSENTINEL", "second", "--token", "SENTINEL", "third"],
+            "token_count": 27, "maxTokens": 200000, "url": "http://[::1]:8080/info",
+            "text": "token count: 27, max tokens: 200000",
+        });
+        let text = snippet(&input).expect("argument snapshot");
+        let actual: Value = serde_json::from_str(&text).expect("short JSON");
+        let mut expected = input;
+        for index in [0, 2, 5] {
+            expected["argv"][index] = json!(REDACTED);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn streamed_secret_detection_survives_split_and_stays_redacted() {
-        for (first, second) in [("Bea", "rer "), ("https://user", ":"), ("API_", "KEY=")] {
+        for (first, second) in [
+            ("Bea", "rer "),
+            ("Author", "ization: "),
+            ("https://user", ":"),
+            ("API_", "KEY="),
+            ("curl -", "u"),
+        ] {
             let mut call = Call::default();
             assert!(call.delta(first));
             assert!(call.delta(second));
+            assert_eq!(call.displayed_output(false), Some(REDACTED));
             assert!(!call.delta("SENTINEL"));
             assert_eq!(call.output.as_deref(), Some(REDACTED));
         }

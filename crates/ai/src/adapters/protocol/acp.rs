@@ -280,22 +280,21 @@ fn tool_update(tools: &mut ToolCalls, ui: &mut super::Ui, u: &Value) -> Result<(
             call.input = tools::snippet(input);
         }
         if !output.is_null() {
-            call.output = tools::snippet(output);
+            call.acp_output(output);
         }
         if u["locations"].is_array() {
             call.locations = tools::snippet(&u["locations"]);
         }
         if u["content"].is_array() {
-            call.content =
-                tools::lines(items(&u["content"]).filter_map(
-                    |block| match block["type"].as_str()? {
-                        "content" => block["content"]["text"].as_str(),
-                        "text" => block["text"].as_str(),
-                        "terminal" => block["output"].as_str().or_else(|| block["text"].as_str()),
-                        "diff" => block["path"].as_str(),
-                        _ => None,
-                    },
-                ));
+            call.acp_content(items(&u["content"]).filter_map(
+                |block| match block["type"].as_str()? {
+                    "content" => block["content"]["text"].as_str(),
+                    "text" => block["text"].as_str(),
+                    "terminal" => block["output"].as_str().or_else(|| block["text"].as_str()),
+                    "diff" => block["path"].as_str(),
+                    _ => None,
+                },
+            ));
         }
         if let Some(detail) = input["command"]
             .as_str()

@@ -748,7 +748,7 @@ impl Codex {
                     }
                     (
                         command,
-                        tools::lines(command.into_iter().chain(cwd)),
+                        tools::command_input(&item["command"], cwd),
                         tools::snippet(&item["aggregatedOutput"]),
                     )
                 }

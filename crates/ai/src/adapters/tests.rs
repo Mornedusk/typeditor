@@ -316,6 +316,16 @@ fn stderr_can_report_a_version_but_nonzero_exit_never_succeeds() -> std::io::Res
     Ok(())
 }
 
+fn write_executable(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 fn script(dir: &TempDir, body: &str) -> io::Result<HarnessProfile> {
     #[cfg(windows)]
     let (name, code) = (
@@ -325,12 +335,7 @@ fn script(dir: &TempDir, body: &str) -> io::Result<HarnessProfile> {
     #[cfg(unix)]
     let (name, code) = ("launch", format!("#!/bin/sh\n{body}\n"));
     let program = dir.0.join(name);
-    fs::write(&program, code)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
-    }
+    write_executable(&program, code.as_bytes())?;
     let mut profile = CustomHarness.default_profile();
     profile.executable_path = Some(program);
     Ok(profile)
@@ -446,9 +451,9 @@ fn main()->io::Result<()>{
     Ok(())
 }
 "#;
-fn peer(dir: &TempDir, mut profile: HarnessProfile, steps: &str) -> io::Result<LiveSession> {
+fn compile_peer() -> io::Result<Vec<u8>> {
+    let dir = TempDir::new()?;
     let path = dir.0.join(format!("peer{}", env::consts::EXE_SUFFIX));
-    fs::write(dir.0.join("steps"), steps)?;
     let src = dir.0.join("peer.rs");
     fs::write(&src, PEER)?;
     let status = std::process::Command::new("rustc")
@@ -458,8 +463,33 @@ fn peer(dir: &TempDir, mut profile: HarnessProfile, steps: &str) -> io::Result<L
         .arg(&path)
         .status()?;
     assert!(status.success());
+    fs::read(path)
+}
+
+fn peer(dir: &TempDir, mut profile: HarnessProfile, steps: &str) -> io::Result<LiveSession> {
+    // Compile once and stagger process-tree startup. Each test still owns its
+    // executable, directory and session, and protocol exchanges run in parallel.
+    static BINARY: std::sync::LazyLock<io::Result<Vec<u8>>> =
+        std::sync::LazyLock::new(compile_peer);
+    static STARTUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _startup = STARTUP.lock().expect("peer startup lock");
+    let path = dir.0.join(format!("peer{}", env::consts::EXE_SUFFIX));
+    fs::write(dir.0.join("steps"), steps)?;
+    let bytes = BINARY
+        .as_ref()
+        .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+    write_executable(&path, bytes)?;
     profile.executable_path = Some(path);
-    open(&profile, dir)
+    let session = open(&profile, dir)?;
+    let ready = dir.0.join("ready");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.try_exists()? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "peer startup"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(session)
 }
 fn trace(dir: &TempDir) -> io::Result<Vec<Value>> {
     let mut pid = None;
@@ -493,6 +523,215 @@ fn begin_tool_turn(s: &LiveSession) -> io::Result<()> {
     send(s, prompt("inspect"))?;
     assert!(matches!(next(s)?, E::TurnStarted { .. }));
     Ok(())
+}
+
+const LOCAL_URL: &str = "http://localhost:8080/info";
+const USAGE: &str = "token count: 27";
+
+// Every case gets its own display field so one match cannot hide a missed flag.
+fn tool_cases() -> Vec<(String, Value)> {
+    let mut cases = vec![];
+    for (flag, value) in [
+        ("--user", "u:FAKE_SENTINEL"),
+        ("-u", "user:FAKE_SENTINEL"),
+        ("-p", "FAKE_SENTINEL"),
+        ("--token", "FAKE_SENTINEL"),
+        ("--password", "FAKE_SENTINEL"),
+        ("--api-key", "FAKE_SENTINEL"),
+        ("--secret", "FAKE_SENTINEL"),
+        ("--auth", "FAKE_SENTINEL"),
+        ("-H", "Authorization: Bearer FAKE_SENTINEL"),
+    ] {
+        let quoted = if value.contains(' ') {
+            format!(r#""{value}""#)
+        } else {
+            value.to_owned()
+        };
+        cases.push((
+            format!("curl {flag} {quoted}"),
+            json!(["curl", flag, value, LOCAL_URL, USAGE]),
+        ));
+        let separator = if flag.starts_with("--") { "=" } else { "" };
+        let attached = format!("{flag}{separator}{value}");
+        cases.push((
+            format!("curl {flag}{separator}{quoted}"),
+            json!(["curl", attached, LOCAL_URL, USAGE]),
+        ));
+    }
+    for text in [
+        "https://u:FAKE_SENTINEL@example.com/p",
+        "FOO_TOKEN=FAKE_SENTINEL",
+        "token=FAKE_SENTINEL",
+        "api_key: FAKE_SENTINEL",
+        "Bearer FAKE_SENTINEL",
+        LOCAL_URL,
+        "https://127.0.0.1:3000/api",
+        USAGE,
+        "max tokens: 200000",
+    ] {
+        cases.push((text.to_owned(), json!([text, LOCAL_URL, USAGE])));
+    }
+    cases
+}
+
+fn tool_snapshot(s: &LiveSession, id: &str, done: bool) -> io::Result<E> {
+    let event = next(s)?;
+    assert!(
+        !format!("{event:?}").contains("FAKE_SENTINEL"),
+        "leak in {id}"
+    );
+    assert!(
+        matches!(&event, E::ToolActivity {call_id:Some(actual),done:finished,..} if actual == id && *finished == done)
+    );
+    Ok(event)
+}
+
+fn check_tool_case(event: E, command: &str, structured: bool) {
+    let E::ToolActivity {
+        detail,
+        input: Some(input),
+        output,
+        done,
+        ..
+    } = event
+    else {
+        panic!("missing tool input")
+    };
+    let expected = if command.contains("FAKE_SENTINEL") {
+        "[REDACTED]"
+    } else {
+        command
+    };
+    if structured {
+        assert!(
+            input.contains(LOCAL_URL) && input.contains(USAGE),
+            "{input}"
+        );
+        assert!(input.contains(expected), "{input}");
+    } else {
+        assert_eq!(detail, expected);
+        assert!(input.contains(expected), "{input}");
+    }
+    if done {
+        assert_eq!(output.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn acp_tool_credentials_and_safe_text() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let mut steps = String::from(
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1}}
+>
+{"id":2,"result":{"sessionId":"s"}}
+>
+"#,
+    );
+    let cases = tool_cases();
+    let mut update = |u: Value| {
+        let frame = json!({"method":"session/update","params":{"sessionId":"s","update":u}});
+        steps.push_str(&format!("{frame}\n"));
+    };
+    for (i, (command, argv)) in cases.iter().enumerate() {
+        let id = i.to_string();
+        update(
+            json!({"sessionUpdate":"tool_call","toolCallId":id,"title":command,
+            "rawInput":{"command":command,"args":argv}}),
+        );
+        update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed",
+            "rawInput":{"command":command,"args":argv},"rawOutput":command}),
+        );
+    }
+    for (kind, text) in [
+        ("tool_call", "Bea"),
+        ("tool_call_update", "rer "),
+        ("tool_call_update", "FAKE_SENTINEL"),
+    ] {
+        update(
+            json!({"sessionUpdate":kind,"toolCallId":"split","rawOutput":text,
+            "content":[{"type":"text","text":text}]}),
+        );
+    }
+    steps.push_str(r#"{"id":3,"result":{"stopReason":"end_turn"}}"#);
+    let s = peer(&dir, DshHarness.default_profile(), &steps)?;
+    begin_tool_turn(&s)?;
+    for (i, (command, _)) in cases.iter().enumerate() {
+        for done in [false, true] {
+            let event = tool_snapshot(&s, &i.to_string(), done)?;
+            check_tool_case(event, command, true);
+        }
+    }
+    for expected in [
+        "Bea\nBea",
+        "[REDACTED]\n[REDACTED]",
+        "[REDACTED]\n[REDACTED]",
+    ] {
+        assert!(
+            matches!(tool_snapshot(&s,"split",false)?, E::ToolActivity {output:Some(o),..} if o==expected)
+        );
+    }
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn codex_tool_credentials_and_safe_text() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let mut steps = String::from(
+        r#"
+>
+{"id":1,"result":{}}
+>
+>
+>
+>
+>
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[]}}
+{"id":5,"result":{}}
+{"id":4,"result":{"thread":{"id":"t"}}}
+>
+{"id":6,"result":{"turn":{"id":"a"}}}
+"#,
+    );
+    let cases = tool_cases();
+    for (i, (command, argv)) in cases.iter().enumerate() {
+        for item in [
+            json!({"type":"commandExecution","id":format!("cmd{i}"),"command":command,"aggregatedOutput":command}),
+            json!({"type":"commandExecution","id":format!("argv{i}"),"command":argv,"aggregatedOutput":command}),
+            json!({"type":"mcpToolCall","id":format!("mcp{i}"),"arguments":{"command":command,"args":argv},"result":command}),
+        ] {
+            let frame = json!({"method":"item/completed","params":{"threadId":"t","turnId":"a","item":item}});
+            steps.push_str(&format!("{frame}\n"));
+        }
+    }
+    steps.push_str(r#"{"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"a","itemId":"split","delta":"Bea"}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"a","itemId":"split","delta":"rer "}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"a","itemId":"split","delta":"FAKE_SENTINEL"}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"split","type":"commandExecution"}}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}
+"#);
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    begin_tool_turn(&s)?;
+    for (i, (command, _)) in cases.iter().enumerate() {
+        for kind in ["cmd", "argv", "mcp"] {
+            check_tool_case(
+                tool_snapshot(&s, &format!("{kind}{i}"), true)?,
+                command,
+                kind != "cmd",
+            );
+        }
+    }
+    for (done, expected) in [(false, "Bea"), (false, "[REDACTED]"), (true, "[REDACTED]")] {
+        assert!(
+            matches!(tool_snapshot(&s,"split",done)?, E::ToolActivity {output:Some(o),..} if o==expected)
+        );
+    }
+    assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    verify_teardown(&dir, s)
 }
 
 // Batching depends on pipe timing. Assert the reconstructed Markdown stream.

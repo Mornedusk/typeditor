@@ -111,8 +111,7 @@ const SHELL: f32 = 2. * (PADDING + 1.);
 #[derive(Default)]
 pub(super) struct HudSamples {
     inflight: bool,
-    resources: [Option<u64>; 4],
-    children: Vec<Process>,
+    processes: Vec<Process>,
     frames: VecDeque<Duration>,
     refreshed: Option<Instant>,
     over_budget: bool,
@@ -136,36 +135,48 @@ impl HudSamples {
         &mut self,
         now: Instant,
         rows: impl FnOnce(Option<f64>) -> Vec<(SharedString, SharedString)>,
-    ) {
+    ) -> bool {
         if self
             .refreshed
-            .is_none_or(|last| now.saturating_duration_since(last) >= REFRESH)
+            .is_some_and(|last| now.saturating_duration_since(last) < REFRESH)
         {
-            let p99 = self.p99();
-            self.over_budget = p99.is_some_and(|ms| ms > UI_BUDGET_MS);
-            self.rows = rows(p99);
-            self.refreshed = Some(now);
+            return false;
         }
+        let p99 = self.p99();
+        let over_budget = p99.is_some_and(|ms| ms > UI_BUDGET_MS);
+        let rows = rows(p99);
+        let changed = self.rows != rows || self.over_budget != over_budget;
+        self.over_budget = over_budget;
+        self.rows = rows;
+        self.refreshed = Some(now);
+        changed
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProcessKind {
+    App,
+    Tinymist,
+    Assistant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Process {
-    name: &'static str,
+    kind: ProcessKind,
     pid: u32,
-    start: u64,
     rss: u64,
 }
-const SERVICE: &str = "Tinymist LSP";
-#[derive(PartialEq, Eq, Clone)]
-struct ChildQuery {
+
+#[derive(PartialEq, Eq)]
+struct ProcessQuery {
     service: Option<u32>,
-    harness: Option<PathBuf>,
+    harness: Option<(String, Option<PathBuf>)>,
     generation: u64,
 }
-impl ChildQuery {
-    fn capture(s: &Workbench) -> Self {
-        Self {
+
+impl ProcessQuery {
+    fn capture(s: &Workbench) -> Option<Self> {
+        s.settings.hud_details.then(|| Self {
             service: s
                 .session
                 .project
@@ -176,77 +187,123 @@ impl ChildQuery {
                 .settings
                 .current_profile()
                 .filter(|_| s.live.connected())
-                .and_then(|p| p.executable_path.clone()),
+                .map(|p| (p.adapter_id.clone(), p.executable_path.clone())),
             generation: s.live.generation,
-        }
+        })
     }
+
+    // Discovery, filesystem access and all sysinfo work stay in the background task.
     fn sample(&self) -> Vec<Process> {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-        let pids = self.service.map(|pid| [Pid::from_u32(pid)]);
-        let executable = self.harness.as_ref().and_then(|p| p.canonicalize().ok());
-        let mut kind = ProcessRefreshKind::nothing().with_memory().without_tasks();
-        let scope = if executable.is_some() {
-            kind = kind.with_exe(UpdateKind::Always);
-            ProcessesToUpdate::All
-        } else if let Some(pids) = &pids {
-            ProcessesToUpdate::Some(pids)
-        } else {
-            return vec![];
+        use sysinfo::{
+            Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
         };
+        use typeditor_ai::HarnessRegistry;
+
+        let app = Pid::from_u32(std::process::id());
+        let service = self.service.map(Pid::from_u32);
+        let executable = self.harness.as_ref().and_then(|(adapter, path)| {
+            path.clone()
+                .or_else(|| {
+                    HarnessRegistry::with_builtins()
+                        .get(adapter)?
+                        .detect()
+                        .map(|d| d.executable_path)
+                })?
+                .canonicalize()
+                .ok()
+        });
         let Ok(mut system) = System::new() else {
             return Vec::new();
         };
-        system.refresh_processes_specifics(scope, true, kind);
-        let parent = Pid::from_u32(std::process::id());
-        let mut children = Vec::new();
-        for (&pid, p) in system.processes() {
-            if p.parent() != Some(parent) {
+        let mut pids = vec![app];
+        pids.extend(service);
+        let mut kind = ProcessRefreshKind::nothing().without_tasks();
+        if executable.is_some() {
+            // LiveSession exposes no PID. Discover the parent graph without reading
+            // arguments or opening executables of unrelated processes.
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+            let mut descendants = HashMap::<Pid, Vec<Pid>>::new();
+            for (&pid, process) in system.processes() {
+                if pid != app
+                    && Some(pid) != service
+                    && let Some(parent) = process.parent()
+                {
+                    descendants.entry(parent).or_default().push(pid);
+                }
+            }
+            let mut pending = vec![app];
+            while let Some(parent) = pending.pop() {
+                if let Some(children) = descendants.remove(&parent) {
+                    pids.extend_from_slice(&children);
+                    pending.extend(children);
+                }
+            }
+            kind = kind
+                .with_exe(UpdateKind::Always)
+                .with_cmd(UpdateKind::Always);
+        }
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            kind.with_memory(),
+        );
+        let mut processes = Vec::new();
+        let mut assistant = std::collections::HashSet::new();
+        // Parents precede their children. Each PID contributes to at most one group.
+        for pid in pids {
+            let Some(p) = system.process(pid) else {
+                continue;
+            };
+            if matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie) {
                 continue;
             }
-            let pid = pid.as_u32();
-            let name = if self.service == Some(pid) {
-                SERVICE
-            } else if executable.is_some()
-                && p.exe().and_then(|v| v.canonicalize().ok()) == executable
+            let kind = if pid == app {
+                ProcessKind::App
+            } else if p.parent() == Some(app) && service == Some(pid) {
+                ProcessKind::Tinymist
+            } else if p.parent().is_some_and(|parent| assistant.contains(&parent))
+                || (p.parent() == Some(app)
+                    && executable.as_ref().is_some_and(|path| is_harness(p, path)))
             {
-                "AI Harness"
+                assistant.insert(pid);
+                ProcessKind::Assistant
             } else {
                 continue;
             };
-            children.push(Process {
-                name,
-                pid,
-                start: p.start_time(),
+            processes.push(Process {
+                kind,
+                pid: pid.as_u32(),
                 rss: p.memory(),
             });
         }
-        children.sort_by_key(|p| (p.name != SERVICE, p.pid));
-        children
+        processes.sort_unstable_by_key(|p| (p.kind, p.pid));
+        processes
     }
 }
 
-fn resources(p: &PerfSnapshot, children: &[Process]) -> [Option<u64>; 4] {
-    [
-        p.rss_bytes,
-        p.cache_used_bytes
-            .zip(p.gpu_used_bytes)
-            .and_then(|(used, gpu)| used.checked_sub(gpu)),
-        p.gpu_used_bytes,
-        children.iter().find(|p| p.name == SERVICE).map(|p| p.rss),
-    ]
-}
-fn resource_colors(theme: Theme) -> [u32; 4] {
-    let palette = theme.mode().surfaces();
-    let gpu_slate = theme.pair(0x8A919F, 0x707782);
-    [
-        palette.blue,
-        palette.neutral,
-        gpu_slate,
-        theme.ui().text_primary,
-    ]
+fn is_harness(process: &sysinfo::Process, executable: &Path) -> bool {
+    // A script (including a Windows .cmd launcher) runs under its interpreter.
+    process.exe().and_then(|p| p.canonicalize().ok()).as_deref() == Some(executable)
+        || process.cmd().iter().take(6).any(|arg| {
+            let path = Path::new(arg);
+            path.is_absolute() && path.canonicalize().ok().as_deref() == Some(executable)
+        })
 }
 
-fn segments(data: [Option<u64>; 4], width: u32) -> Vec<(usize, u32)> {
+fn resources(processes: &[Process]) -> [Option<u64>; 3] {
+    let mut rss = [None; 3];
+    for process in processes {
+        *rss[process.kind as usize].get_or_insert(0) += process.rss;
+    }
+    rss
+}
+
+fn resource_colors(theme: Theme) -> [u32; 3] {
+    let palette = theme.mode().surfaces();
+    [palette.blue, palette.teal, palette.violet]
+}
+
+fn segments(data: [Option<u64>; 3], width: u32) -> Vec<(usize, u32)> {
     let weights = data.map(|v| u128::from(v.unwrap_or_default()));
     let total: u128 = weights.iter().sum();
     let count = weights.iter().filter(|&&v| v > 0).count();
@@ -286,47 +343,27 @@ impl Workbench {
         }) else {
             return;
         };
-        let request = ChildQuery::capture(self);
-        let detailed = self.settings.hud_details;
+        let request = ProcessQuery::capture(self);
         samples.update(cx, |h, _| h.inflight = true);
         let task = cx.background_spawn(async move {
-            let children = if detailed {
-                request.sample()
-            } else {
-                Vec::new()
-            };
-            (request, children)
+            let processes = request.as_ref().map_or_else(Vec::new, ProcessQuery::sample);
+            (request, processes)
         });
         cx.spawn(async move |view, cx| {
-            let (request, children) = task.await;
+            let (request, processes) = task.await;
             let _ = view.update(cx, |s, cx| {
                 if s.activity.hud.as_ref() != Some(&samples) {
                     return;
                 }
-                let mut redraw = false;
-                samples.update(cx, |hud, cx| {
+                let redraw = samples.update(cx, |hud, cx| {
                     hud.inflight = false;
-                    if !s.overlay.hud || ChildQuery::capture(s) != request {
-                        return;
+                    if !s.overlay.hud || ProcessQuery::capture(s) != request {
+                        return false;
                     }
-                    let now = Instant::now();
-                    if hud
-                        .refreshed
-                        .is_some_and(|last| now.saturating_duration_since(last) < REFRESH)
-                    {
-                        return;
-                    }
-                    let values = resources(&s.activity.perf, &children);
-                    let p99 = hud.p99();
-                    let rows = s.measurements(p99, cx);
-                    let changed = hud.resources != values
-                        || hud.children != children
-                        || hud.rows != rows
-                        || hud.over_budget != p99.is_some_and(|value| value > UI_BUDGET_MS);
-                    hud.refresh(now, |_| rows);
-                    hud.resources = values;
-                    hud.children = children;
-                    redraw = changed;
+                    let changed = hud.refresh(Instant::now(), |p99| s.measurements(p99, cx))
+                        || hud.processes != processes;
+                    hud.processes = processes;
+                    changed
                 });
                 if redraw {
                     cx.notify()
@@ -424,7 +461,6 @@ impl Workbench {
         if samples.read(cx).rows.is_empty() {
             samples.update(cx, |h, cx| {
                 h.rows = self.measurements(None, cx);
-                h.resources = resources(&self.activity.perf, &[]);
             });
         }
         let table = self.metrics_table(width, height, samples.read(cx));
@@ -494,95 +530,98 @@ impl Workbench {
                     .child(title),
             )
     }
+    fn process_labels(&self) -> [SharedString; 3] {
+        [
+            "Typeditor".into(),
+            "Tinymist LSP".into(),
+            self.settings.label(L::Assistant).into(),
+        ]
+    }
+
     fn memory_card(&self, width: f32, hud: &HudSamples) -> Div {
         let colors = resource_colors(self.theme);
-        let labels = [
-            "Typeditor · RSS",
-            self.bilingual("预览缓存 · 非显存", "Preview cache · non-GPU"),
-            self.bilingual("显存 · 逻辑", "GPU · logical"),
-            "Tinymist LSP · RSS",
-        ];
-        let compact = width < 360.;
-        let segments = segments(hud.resources, width.round() as u32);
+        let labels = self.process_labels();
+        let rss = resources(&hud.processes);
+        let total = if rss[ProcessKind::App as usize].is_some() {
+            format_mib(rss.iter().flatten().sum())
+        } else {
+            self.t(K::Unmeasured)
+        };
+        let segments = segments(rss, width.round() as u32);
         let count = segments.len();
-        let heading = self.bilingual("常驻内存", "Resident memory");
-        let caption = self.bilingual(
-            "指标相对大小 · 口径有重叠",
-            "Relative sizes · values overlap",
-        );
-        let value = |v: Option<u64>| v.map_or_else(|| self.t(K::Unmeasured), bytes);
-        let mut card = col().flex_shrink_0().pt(px(8.)).child(
-            row()
-                .when(compact, |d| d.flex_col().items_start())
-                .child(
-                    div()
-                        .h(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(13.))
-                        .child(format!("{heading}  {}", value(hud.resources[0]))),
-                )
-                .when(!compact, |d| d.child(spacer()))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(self.ui().text_secondary))
-                        .child(caption),
-                ),
-        );
-        let per_row = if compact { 1 } else { 2 };
-        for start in (0..4).step_by(per_row) {
-            card = card.child(
+        let mut card = col()
+            .flex_shrink_0()
+            .pt(px(8.))
+            .child(
                 row()
-                    .mt(px(if start == 0 { 6. } else { 4. }))
-                    .gap(px(12.))
-                    .children((start..start + per_row).map(|i| {
-                        col()
-                            .debug_selector(move || format!("resource-{i}"))
-                            .flex_1()
-                            .child(
-                                row()
-                                    .gap(px(6.))
-                                    .h(px(18.))
-                                    .child(div().size(px(6.)).rounded(px(3.)).bg(rgb(colors[i])))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(rgb(self.ui().text_secondary))
-                                            .child(labels[i]),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .font_family("monospace")
-                                    .text_size(px(13.))
-                                    .h(px(18.))
-                                    .child(value(hud.resources[i])),
-                            )
+                    .h(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(13.))
+                    .child(div().min_w_0().truncate().child(self.t(K::ResidentMemory)))
+                    .child(spacer())
+                    .child(div().flex_shrink_0().font_family("monospace").child(total)),
+            )
+            .child(
+                row()
+                    .debug_selector(|| "resource-bar".into())
+                    .my(px(6.))
+                    .h(px(6.))
+                    .gap(px(1.))
+                    .rounded(px(3.))
+                    .when(count == 0, |d| d.bg(rgb(self.ui().border_subtle)))
+                    .children(segments.into_iter().enumerate().map(|(j, (i, w))| {
+                        div()
+                            .debug_selector(move || format!("resource-segment-{i}"))
+                            .h(px(6.))
+                            .w(px(w as f32))
+                            .flex_shrink_0()
+                            .when(j == 0, |d| d.rounded_l(px(3.)))
+                            .when(j + 1 == count, |d| d.rounded_r(px(3.)))
+                            .bg(rgb(colors[i]))
                     })),
             );
+        let entries: Vec<_> = rss
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, bytes)| bytes.map(|n| (i, n)))
+            .collect();
+        let columns = if width < 380. { 1 } else { 2 };
+        let cell_width = if columns == 1 {
+            width
+        } else {
+            (width - GAP) / 2.
+        };
+        for line in entries.chunks(columns) {
+            card = card.child(row().gap(px(GAP)).children(line.iter().map(|&(i, n)| {
+                row()
+                    .debug_selector(move || format!("resource-{i}"))
+                    .w(px(cell_width))
+                    .h(px(22.))
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(8.))
+                            .rounded(px(2.))
+                            .bg(rgb(colors[i])),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(self.ui().text_secondary))
+                            .child(labels[i].clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .flex_shrink_0()
+                            .child(format_mib(n)),
+                    )
+            })));
         }
-        card.child(
-            row()
-                .debug_selector(|| "resource-bar".into())
-                .mt(px(8.))
-                .h(px(6.))
-                .gap(px(1.))
-                .rounded(px(3.))
-                .when(count == 0, |d| d.bg(rgb(self.ui().border_subtle)))
-                .children(segments.into_iter().enumerate().map(|(j, (i, w))| {
-                    div()
-                        .debug_selector(move || format!("resource-segment-{i}"))
-                        .h(px(6.))
-                        .w(px(w as f32))
-                        .flex_shrink_0()
-                        .when(j == 0, |d| d.rounded_l(px(3.)))
-                        .when(j + 1 == count, |d| d.rounded_r(px(3.)))
-                        .bg(rgb(colors[i]))
-                })),
-        )
+        card
     }
     fn metrics_table(&self, width: f32, height: f32, hud: &HudSamples) -> Stateful<Div> {
         let width = (width - SHELL - 10.).max(0.);
@@ -704,15 +743,17 @@ impl Workbench {
                 ),
             );
         }
-        let app = ("Typeditor", std::process::id(), hud.resources[0]);
-        let children = hud.children.iter().map(|p| (p.name, p.pid, Some(p.rss)));
-        for (index, (name, pid, rss)) in std::iter::once(app).chain(children).enumerate() {
+        let names = self.process_labels();
+        for (index, process) in hud.processes.iter().enumerate() {
+            let name = names[process.kind as usize].to_string();
+            let pid = process.pid;
             let status = self.bilingual("运行中", "Running");
-            let rss = rss.map_or_else(|| self.t(K::Unmeasured), bytes);
-            let header = row()
-                .gap(px(8.))
-                .child(cell(0, name.into(), false))
-                .child(cell(1, status.into(), false));
+            let rss = format_mib(process.rss);
+            let header =
+                row()
+                    .gap(px(8.))
+                    .child(cell(0, name, false))
+                    .child(cell(1, status.into(), false));
             let entry = if compact {
                 col().h(px(44.)).justify_center().child(header).child(
                     row()
@@ -743,8 +784,7 @@ mod tests {
             let theme = Theme::new(mode);
             for (i, ink) in resource_colors(theme).into_iter().enumerate() {
                 let ratio = crate::shell::tests::contrast(ink, theme.popup_bg());
-                let minimum = if i == 2 { 4.4 } else { 3.0 };
-                assert!(ratio >= minimum, "{mode:?} series {i} #{ink:06X}: {ratio}");
+                assert!(ratio >= 4.5, "{mode:?} series {i} #{ink:06X}: {ratio}");
             }
         }
     }
@@ -806,30 +846,71 @@ fn pressure_policy_distinguishes_thumbnail_and_prefetch_admission() {
 
 #[cfg(test)]
 #[::core::prelude::v1::test]
-fn logical_gpu_is_excluded_and_cumulative_rounding_closes_the_bar() {
-    let p = PerfSnapshot {
-        rss_bytes: Some(400),
-        cache_used_bytes: Some(200),
-        gpu_used_bytes: Some(100),
-        ..Default::default()
-    };
-    let child = Process {
-        name: SERVICE,
-        pid: 12,
-        start: 1,
-        rss: 200,
-    };
-    let weights = resources(&p, &[child]);
-    assert_eq!(weights, [Some(400), Some(100), Some(100), Some(200)]);
+fn process_shares_group_ai_once_and_close_the_bar() {
+    use ProcessKind::*;
+    let process = |kind, pid, rss| Process { kind, pid, rss };
+    let processes = [
+        process(App, 1, 400),
+        process(Tinymist, 2, 200),
+        process(Assistant, 3, 150),
+        process(Assistant, 4, 50),
+    ];
+    assert_eq!(resources(&processes[..1]), [Some(400), None, None]);
+    assert_eq!(resources(&processes[..2]), [Some(400), Some(200), None]);
+    let weights = resources(&processes);
+    assert_eq!(weights, [Some(400), Some(200), Some(200)]);
+    assert_eq!(weights.iter().flatten().sum::<u64>(), 800);
+    assert_eq!(segments(weights, 400), vec![(0, 199), (1, 100), (2, 99)]);
+    assert!(segments([Some(0), None, None], 400).is_empty());
     assert_eq!(
-        segments(weights, 400),
-        vec![(0, 199), (1, 49), (2, 50), (3, 99)]
+        segments([Some(1), None, Some(u64::MAX)], 400),
+        vec![(0, 0), (2, 399)]
     );
-    assert!(segments([Some(0), None, None, None], 400).is_empty());
-    assert_eq!(
-        segments([Some(1), None, Some(0), Some(u64::MAX)], 400),
-        vec![(0, 0), (3, 399)]
-    );
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn process_sampling_requires_a_running_child() -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    const PEER: &str = "TYPEDITOR_HUD_TEST_PEER";
+    if std::env::var_os(PEER).is_some() {
+        std::io::stdin().read_line(&mut String::new())?;
+        return Ok(());
+    }
+    let executable = std::env::current_exe()?;
+    let mut child = Command::new(&executable)
+        .args([
+            "--exact",
+            "shell::perf_hud::process_sampling_requires_a_running_child",
+        ])
+        .env(PEER, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let mut query = ProcessQuery {
+        service: None,
+        harness: Some(("custom".into(), Some(executable))),
+        generation: 0,
+    };
+    let live = query.sample();
+    query.service = Some(child.id());
+    let service = query.sample();
+    assert!(child.wait()?.success());
+    let exited = query.sample();
+    let kinds = |processes: &[Process]| {
+        processes
+            .iter()
+            .filter(|p| p.pid == child.id())
+            .map(|p| p.kind)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&live), [ProcessKind::Assistant]);
+    assert_eq!(kinds(&service), [ProcessKind::Tinymist]);
+    assert!(kinds(&exited).is_empty());
+    assert_eq!(exited[0].pid, std::process::id());
+    assert!(exited[0].rss > 0);
+    Ok(())
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

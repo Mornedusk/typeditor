@@ -12,6 +12,7 @@ enum Mark {
     Codex,
     CodexLight,
     Dsh,
+    DshDark,
 }
 
 impl Mark {
@@ -29,6 +30,7 @@ impl Mark {
     fn for_theme(self, is_light: bool) -> Self {
         match self {
             Self::Codex if is_light => Self::CodexLight,
+            Self::Dsh if !is_light => Self::DshDark,
             _ => self,
         }
     }
@@ -38,6 +40,8 @@ impl Mark {
         static CODEX: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
         static CODEX_LIGHT: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
         static DSH: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
+        static DSH_DARK: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
+        const WHALE: &str = include_str!("../../assets/icons/brand-dsh.svg");
         match self {
             Self::Antigravity => (include_bytes!("../../assets/icons/brand-agy.svg"), &AGY),
             Self::Codex => (include_bytes!("../../assets/icons/brand-codex.svg"), &CODEX),
@@ -45,7 +49,13 @@ impl Mark {
                 include_bytes!("../../assets/icons/brand-codex-light.svg"),
                 &CODEX_LIGHT,
             ),
-            Self::Dsh => (include_bytes!("../../assets/icons/brand-dsh.svg"), &DSH),
+            Self::Dsh => (WHALE.as_bytes(), &DSH),
+            Self::DshDark => {
+                // Keep one silhouette. The selected dark row needs a brighter cobalt.
+                static NIGHT: OnceLock<String> = OnceLock::new();
+                let svg = NIGHT.get_or_init(|| WHALE.replace("url(#cobalt)", "url(#night)"));
+                (svg.as_bytes(), &DSH_DARK)
+            }
         }
     }
 }
@@ -93,7 +103,7 @@ pub(super) fn harness_glyph(adapter_id: &str, icon_id: &str) -> &'static str {
     match Mark::lookup(adapter_id, icon_id) {
         Some(Mark::Antigravity) => "harness-agy",
         Some(Mark::Codex | Mark::CodexLight) => "harness-codex",
-        Some(Mark::Dsh) => "harness-dsh",
+        Some(Mark::Dsh | Mark::DshDark) => "harness-dsh",
         None => "harness-custom",
     }
 }
@@ -162,7 +172,11 @@ mod tests {
                     } else {
                         "harness-image-Codex"
                     },
-                    "harness-image-Dsh",
+                    if key == K::ThemeLight {
+                        "harness-image-Dsh"
+                    } else {
+                        "harness-image-DshDark"
+                    },
                 ] {
                     let image = visual.debug_bounds(id).expect(id);
                     assert_eq!(image.size, size(edge, edge));
@@ -252,9 +266,66 @@ mod tests {
     }
 
     #[test]
+    fn whale_silhouette_contrasts_on_hosts_and_selected_rows() {
+        use crate::shell::{Theme, ThemeMode, ThemeProvider, tests::contrast};
+        let app = gpui::TestAppContext::single();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::new(mode);
+            let ui = theme.ui();
+            let light = mode == ThemeMode::Light;
+            let well = if light { ui.bg_window } else { ui.bg_sidebar };
+            let mark = Mark::Dsh.for_theme(light);
+            for n in [14usize, 16, 24, 32] {
+                let edge = DevicePixels(n as i32);
+                let fetch = |cx: &mut App| cx.fetch_asset::<AssetLogger<Mark>>(&(mark, edge));
+                app.update(fetch);
+                app.run_until_parked();
+                let image = app.update(fetch).expect("loaded").expect("valid whale");
+                let pixels = image.as_bytes(0).expect("BGRA frame").as_chunks::<4>().0;
+                let mut body = 0;
+                let mut eye = false;
+                for (i, &[b, g, r, a]) in pixels.iter().enumerate() {
+                    if a != 255 {
+                        continue;
+                    }
+                    // Exclude pixels touching the white eye from the silhouette.
+                    let step = 24. / n as f32;
+                    let x = (i % n) as f32 * step;
+                    let y = (i / n) as f32 * step;
+                    if x + step > 4.2 && x < 7.8 && y + step > 9.8 && y < 13.4 {
+                        eye |= r > 135 && g > 135;
+                        continue;
+                    }
+                    body += 1;
+                    let ink = u32::from_be_bytes([0, r, g, b]);
+                    for bg in [
+                        ui.bg_editor,
+                        ui.bg_elevated,
+                        well,
+                        theme.active_surface(well),
+                        theme.popup_bg(),
+                        theme.selected_bg(),
+                    ] {
+                        let ratio = contrast(ink, bg);
+                        assert!(
+                            ratio >= 3.,
+                            "{mark:?} {n}px #{ink:06X} on #{bg:06X}: {ratio}"
+                        );
+                    }
+                }
+                assert!(
+                    body > n * n / 5 && eye,
+                    "{mark:?} {n}px body={body} eye={eye}"
+                );
+            }
+        }
+        app.quit();
+    }
+
+    #[test]
     fn small_marks_preserve_color_and_fit_both_surfaces() {
         let app = gpui::TestAppContext::single();
-        for mark in [Mark::Antigravity, Mark::Codex, Mark::Dsh] {
+        for mark in [Mark::Antigravity, Mark::Codex, Mark::Dsh, Mark::DshDark] {
             for n in [14usize, 16, 21, 24, 28, 32] {
                 let edge = DevicePixels(n as i32);
                 let fetch = |cx: &mut App| cx.fetch_asset::<AssetLogger<Mark>>(&(mark, edge));

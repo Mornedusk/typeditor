@@ -163,6 +163,7 @@ impl TextKey {
             Self::Math => "Math",
             Self::Code => "Code",
             Self::Performance => "Performance",
+            Self::ResidentMemory => "Resident Memory",
             Self::ColdCompile => "Initial Build",
             Self::IncrementalCompile => "Incremental Build",
             Self::PreviewCache => "Preview Cache",

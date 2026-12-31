@@ -235,6 +235,7 @@ catalog! {
     Math => "数学",
     Code => "代码",
     Performance => "性能概览",
+    ResidentMemory => "常驻内存",
     ColdCompile => "首次编译",
     IncrementalCompile => "增量编译",
     PreviewCache => "预览缓存",

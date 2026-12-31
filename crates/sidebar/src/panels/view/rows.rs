@@ -3,6 +3,7 @@ use gpui_component::Icon;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use typeditor_core::contracts::OutlineKind;
+use typeditor_theme::contracts::IconRole;
 
 static TABULAR: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
@@ -35,40 +36,40 @@ impl FileKind {
         Self::of(path).render_icon(path, false, main, mode)
     }
 
-    fn glyph(self, path: &Path, open: bool, main: bool) -> (&'static str, bool) {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default();
-        let name = match self {
-            Self::Folder if open => "folder-open",
-            Self::Folder => "folder",
-            Self::Typst if main => return ("file-typst-main", true),
-            Self::Typst => "file-typst",
-            Self::Bibliography => "file-bib",
-            Self::Image if ext.eq_ignore_ascii_case("svg") => "file-svg",
-            Self::Image => "file-png",
-            Self::Pdf => "file-pdf",
-            Self::Attachment => match ext.to_ascii_lowercase().as_str() {
-                "md" => "file-md",
-                "toml" => "file-toml",
-                "json" => "file-json",
-                _ => "file-generic",
-            },
-        };
-        (name, false)
+    fn glyph(self, path: &Path, open: bool, main: bool) -> (&'static str, IconRole) {
+        match self {
+            Self::Folder if open => ("folder-open", IconRole::Neutral),
+            Self::Folder => ("folder", IconRole::Neutral),
+            Self::Typst if main => ("file-typst-main", IconRole::Teal),
+            Self::Typst => ("file-typst", IconRole::Teal),
+            Self::Image => ("file-image", IconRole::Emerald),
+            Self::Pdf => ("file-pdf", IconRole::Crimson),
+            // The project index also treats YAML as a bibliography source.
+            Self::Bibliography | Self::Attachment => {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default();
+                match ext.to_ascii_lowercase().as_str() {
+                    "bib" => ("file-bib", IconRole::Amber),
+                    "md" | "markdown" => ("file-md", IconRole::Azure),
+                    "toml" | "json" | "yaml" | "yml" => ("file-config", IconRole::Violet),
+                    _ => ("file-generic", IconRole::Neutral),
+                }
+            }
+        }
     }
 
     fn render_icon(self, path: &Path, open: bool, main: bool, mode: ThemeMode) -> Div {
-        let (glyph, marked) = self.glyph(path, open, main);
+        let (glyph, role) = self.glyph(path, open, main);
         let palette = mode.surfaces();
         div()
             .relative()
             .flex_shrink_0()
             .size(px(16.))
-            .text_color(rgb(palette.neutral))
+            .text_color(rgb(palette.icon(role)))
             .child(icon(glyph))
-            .when(marked, |d| {
+            .when(main && self == Self::Typst, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -592,31 +593,46 @@ mod tests {
     use gpui::{Styled, rgb};
 
     #[test]
-    fn only_main_typst_files_add_a_mark_to_the_neutral_glyph() {
-        for (name, main, expected) in [
-            ("main.typ", true, ("file-typst-main", true)),
-            ("main.typ", false, ("file-typst", false)),
-            ("a.BIB", false, ("file-bib", false)),
-            ("a.pdf", true, ("file-pdf", false)),
-            ("a.svg", false, ("file-svg", false)),
-            ("a.PNG", false, ("file-png", false)),
-            ("a.jpg", false, ("file-png", false)),
-            ("a.webp", false, ("file-png", false)),
+    fn tree_and_tabs_share_semantic_ink_and_only_mark_the_main_source() {
+        use super::IconRole::*;
+        for (names, main, expected) in [
+            ("main.typ", true, ("file-typst-main", Teal)),
+            ("main.TYP", false, ("file-typst", Teal)),
+            ("a.BIB", false, ("file-bib", Amber)),
+            ("a.pdf", true, ("file-pdf", Crimson)),
+            ("a.md a.Markdown", false, ("file-md", Azure)),
+            ("a.toml a.JSON a.yaml a.yml", false, ("file-config", Violet)),
+            (
+                "a.svg a.PNG a.jpg a.jpeg a.webp a.gif",
+                false,
+                ("file-image", Emerald),
+            ),
+            (
+                ".gitignore a.log a.lock README",
+                false,
+                ("file-generic", Neutral),
+            ),
         ] {
-            let path = Path::new(name);
-            assert_eq!(FileKind::of(path).glyph(path, false, main), expected);
-            for mode in [ThemeMode::Dark, ThemeMode::Light] {
-                let mut icon = FileKind::document_icon(path, main, mode);
+            for name in names.split_whitespace() {
+                let path = Path::new(name);
                 assert_eq!(
-                    icon.style().text.color,
-                    Some(rgb(mode.surfaces().neutral).into())
+                    FileKind::of(path).glyph(path, false, main),
+                    expected,
+                    "{name}"
                 );
+                for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                    let mut icon = FileKind::document_icon(path, main, mode);
+                    assert_eq!(
+                        icon.style().text.color,
+                        Some(rgb(mode.surfaces().icon(expected.1)).into())
+                    );
+                }
             }
         }
         for (open, name) in [(true, "folder-open"), (false, "folder")] {
             assert_eq!(
-                FileKind::Folder.glyph(Path::new("dir"), open, true),
-                (name, false)
+                FileKind::Folder.glyph(Path::new("dir.typ"), open, true),
+                (name, Neutral)
             );
         }
     }

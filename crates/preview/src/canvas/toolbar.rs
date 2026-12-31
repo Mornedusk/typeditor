@@ -15,7 +15,7 @@ use gpui_component::{
 use smallvec::SmallVec;
 use typeditor_theme::{
     contracts::{MotionKind, PANE_PADDING_X, ROW_RADIUS},
-    tokens::{popup_frame, popup_frame_compact},
+    tokens::{field_border, keyboard_focus, popup_frame, popup_frame_compact, toggle_frame},
 };
 /// One-shot actions never acquire a pressed shape or toggle semantics.
 fn toggle_state(
@@ -451,10 +451,9 @@ impl PreviewCanvas {
             })
             .when(!disabled, |d| {
                 let d = if let Some(active) = toggle {
-                    typeditor_theme::tokens::toggle_frame(d, self.mode, ui.bg_editor, active)
+                    toggle_frame(d, self.mode, ui.bg_editor, active)
                 } else {
-                    d.hover(move |d| d.bg(rgb(hover)))
-                        .focus_visible(move |d| d.border_2().border_color(rgb(ui.accent_brand)))
+                    keyboard_focus(d, self.mode).hover(move |d| d.bg(rgb(hover)))
                 };
                 d.cursor_pointer()
                     .when(icon.is_some(), |d| d.tab_index(0))
@@ -497,6 +496,8 @@ impl PreviewCanvas {
                 .h(px(28.))
                 .bordered(false)
                 .focus_bordered(false)
+                .rounded(px(ROW_RADIUS))
+                .map(|input| field_border(input, self.mode, true))
                 .aria_label(SharedString::new(self.tr.text(field.key())))
                 .into_any_element()
         } else {

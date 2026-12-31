@@ -428,14 +428,11 @@ impl EditorView {
                         .when(active, |d| {
                             d.bg(rgb(surface.active_bg(surface.popup_bg)))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded(px(4.))
-                                        .border_2()
-                                        .border_color(rgb(ui.accent_brand)),
-                                )
+                                .child(typeditor_theme::tokens::field_border(
+                                    div().absolute().inset_0().rounded(px(4.)),
+                                    palette.mode,
+                                    active,
+                                ))
                         })
                         .when(!active, |d| d.hover(move |s| s.bg(rgb(hover))))
                         .when(divider && !active, |d| {

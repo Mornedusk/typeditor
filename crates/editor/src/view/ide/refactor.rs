@@ -312,36 +312,30 @@ impl EditorView {
             ),
             size(width, height),
         );
-        let input = div()
-            .w_full()
-            .h(input_height)
-            .flex_shrink_0()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(self.palette.surfaces.control_border))
-            .bg(rgb(ui.bg_elevated))
-            .flex()
-            .items_center()
-            .px(px(8.))
-            .font_family(self.mono(cx))
-            .text_size(px(13.))
-            .line_height(px(18.))
-            .debug_selector(|| "lsp-rename".into())
-            .capture_key_down(cx.listener(Self::rename_key))
-            .child(
-                Input::new(&r.input)
-                    .appearance(false)
-                    .bordered(false)
-                    .focus_bordered(false),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(5.))
-                    .border_2()
-                    .border_color(rgb(ui.accent_brand)),
-            );
+        let input = typeditor_theme::tokens::field_border(
+            div(),
+            self.palette.mode,
+            r.input.focus_handle(cx).is_focused(w),
+        )
+        .w_full()
+        .h(input_height)
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .bg(rgb(ui.bg_elevated))
+        .flex()
+        .items_center()
+        .px(px(8.))
+        .font_family(self.mono(cx))
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .debug_selector(|| "lsp-rename".into())
+        .capture_key_down(cx.listener(Self::rename_key))
+        .child(
+            Input::new(&r.input)
+                .appearance(false)
+                .bordered(false)
+                .focus_bordered(false),
+        );
         let feedback = div()
             .id("rename-feedback")
             .debug_selector(|| "lsp-rename-detail".into())

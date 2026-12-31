@@ -1,5 +1,6 @@
 //! Worker-only thumbnail sampling. Coordinates use integer subpixels so
 //! fractional edge contributions never depend on accumulated float error.
+use super::super::cache::PixelSource;
 use super::{dimensions_at, render_region};
 use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, TileRect};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,7 +74,7 @@ pub(in crate::layout) fn render_thumbnail(
 // Each input pixel spans dst units and each output spans src units.
 // A source row contributes to at most two destination rows.
 pub(in crate::layout) fn downsample(
-    bytes: &[u8],
+    bytes: &(impl PixelSource + ?Sized),
     source: TileRect,
     dest: TileRect,
     paper: PaperColorMode,
@@ -81,16 +82,16 @@ pub(in crate::layout) fn downsample(
 ) -> Option<BgraBuffer> {
     let (w, h) = (source.width, source.height);
     let (dw, dh) = (dest.width, dest.height);
-    if w < dw || h < dh || w.max(h) > super::MAX_EDGE || bytes.len() != source.byte_len()? {
+    if w < dw || h < dh || w.max(h) > super::MAX_EDGE || bytes.byte_len() != source.byte_len()? {
         return None;
     }
     let len = dest.byte_len()?;
     let mut output = vec![0; len];
     let stride = w as usize * 4;
     let reduced = if w == dw * 8 && h == dh * 8 {
-        reduce_eight(bytes, &mut output, stride, cancel)
+        reduce_eight(bytes, &mut output, stride, cancel)?
     } else if w == dw * 3 && h == dh * 3 {
-        reduce_three(bytes, &mut output, stride, cancel)
+        reduce_three(bytes, &mut output, stride, cancel)?
     } else {
         false
     };
@@ -105,8 +106,17 @@ pub(in crate::layout) fn downsample(
         PaperColorMode::Standard => 255,
         PaperColorMode::DarkPaper => 13, // invert(white) in the paper transform
     };
-    let pixels = bytes.as_chunks::<4>().0;
-    let opaque = pixels.iter().fold(255, |alpha, pixel| alpha & pixel[3]) == 255;
+    let mut opaque = true;
+    for y in 0..h as usize {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pixels = bytes.row(y, stride)?.as_chunks::<4>().0;
+        if pixels.iter().fold(255, |alpha, pixel| alpha & pixel[3]) != 255 {
+            opaque = false;
+            break;
+        }
+    }
     let norm = u64::from(w) * u64::from(h) * if opaque { 1 } else { 255 };
     // Keep all horizontal rounding until the end. Even with the alpha
     // factor, one vertical sum is at most 4096 * 255 * 255, fitting u32.
@@ -120,7 +130,7 @@ pub(in crate::layout) fn downsample(
         let span = Span::new(y as u32, h, dh);
         for sy in span.first..=span.last {
             let weight = span.weight(sy, dh);
-            let input = &pixels[sy * w as usize..][..w as usize];
+            let input = bytes.row(sy, stride)?.as_chunks::<4>().0;
             if opaque {
                 for (column, pixel) in columns.iter_mut().zip(input) {
                     for i in 0..4 {
@@ -187,20 +197,23 @@ impl Span {
 }
 
 #[inline(never)]
-fn reduce_three(bytes: &[u8], output: &mut [u8], stride: usize, cancel: &AtomicBool) -> bool {
+fn reduce_three(
+    bytes: &(impl PixelSource + ?Sized),
+    output: &mut [u8],
+    stride: usize,
+    cancel: &AtomicBool,
+) -> Option<bool> {
     // Sum full contiguous scanlines first so the compiler can vectorize
     // the widening adds independently of the three-column reduction.
     let mut vertical = vec![0u16; stride];
     let mut opaque = true;
-    for (rows, out) in bytes
-        .chunks_exact(stride * 3)
-        .zip(output.chunks_exact_mut(stride / 3))
-    {
+    for (y, out) in output.chunks_exact_mut(stride / 3).enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return false;
+            return None;
         }
-        let (a, rest) = rows.split_at(stride);
-        let (b, c) = rest.split_at(stride);
+        let a = bytes.row(y * 3, stride)?;
+        let b = bytes.row(y * 3 + 1, stride)?;
+        let c = bytes.row(y * 3 + 2, stride)?;
         for (((dst, &x), &y), &z) in vertical.iter_mut().zip(a).zip(b).zip(c) {
             *dst = u16::from(x) + u16::from(y) + u16::from(z);
         }
@@ -215,24 +228,27 @@ fn reduce_three(bytes: &[u8], output: &mut [u8], stride: usize, cancel: &AtomicB
             *dst = [0, 1, 2, 3].map(|i| ((sum(i) + 4) / 9) as u8);
         }
     }
-    opaque
+    Some(opaque)
 }
 
 #[inline(never)]
-fn reduce_eight(bytes: &[u8], output: &mut [u8], stride: usize, cancel: &AtomicBool) -> bool {
+fn reduce_eight(
+    bytes: &(impl PixelSource + ?Sized),
+    output: &mut [u8],
+    stride: usize,
+    cancel: &AtomicBool,
+) -> Option<bool> {
     // Independent contiguous lanes for the widening adds. Even the final
     // rounded sum fits u16 (64 * 255 + 32).
     let mut vertical = vec![0u16; stride];
     let mut opaque = true;
-    for (rows, out) in bytes
-        .chunks_exact(stride * 8)
-        .zip(output.chunks_exact_mut(stride / 8))
-    {
+    for (y, out) in output.chunks_exact_mut(stride / 8).enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return false;
+            return None;
         }
         vertical.fill(0);
-        for row in rows.chunks_exact(stride) {
+        for i in 0..8 {
+            let row = bytes.row(y * 8 + i, stride)?;
             for (sum, &value) in vertical.iter_mut().zip(row) {
                 *sum += u16::from(value);
             }
@@ -253,5 +269,5 @@ fn reduce_eight(bytes: &[u8], output: &mut [u8], stride: usize, cancel: &AtomicB
             *dst = sums.map(|sum| ((sum + 32) >> 6) as u8);
         }
     }
-    opaque
+    Some(opaque)
 }

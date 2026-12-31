@@ -21,70 +21,75 @@ pub(super) fn into_image(buffer: BgraBuffer) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(raw)]))
 }
 
-impl PixelSource for RenderImage {
-    fn bytes(&self) -> &[u8] {
-        self.as_bytes(0).unwrap_or_default()
+/// The cache borrows the same immutable frames that GPUI uploads. Keep
+/// paint timestamps separate so thumbnail workers never lock the canvas.
+pub(super) struct Bands {
+    rows: u32,
+    images: SmallVec<[Arc<RenderImage>; 8]>,
+}
+
+impl PixelSource for Bands {
+    fn byte_len(&self) -> usize {
+        self.images
+            .iter()
+            .map(|image| image.as_bytes(0).expect("one BGRA frame").len())
+            .sum()
+    }
+
+    fn row(&self, y: usize, stride: usize) -> Option<&[u8]> {
+        let rows = self.rows as usize;
+        self.images
+            .get(y / rows)?
+            .as_bytes(0)?
+            .row(y % rows, stride)
     }
 }
 
-struct Band {
-    image: Option<Arc<RenderImage>>,
-    last_paint: Option<u64>,
-}
-
 struct Resident {
-    // The thumbnail worker borrows this allocation via the cache's weak
-    // reference. A small raster shares it with its only GPUI image.
-    source: Arc<dyn PixelSource>,
-    rows: u32,
-    bands: SmallVec<[Band; 8]>,
+    source: Arc<Bands>,
+    last_paint: SmallVec<[Option<u64>; 8]>,
 }
 
 impl Resident {
     fn new(buffer: BgraBuffer) -> Self {
         let height = buffer.height();
-        if buffer.pixels().len() <= BAND_BYTES {
-            let image = into_image(buffer);
-            return Self {
-                source: image.clone(),
-                rows: height,
-                bands: smallvec::smallvec![Band {
-                    image: Some(image),
-                    last_paint: None
-                }],
-            };
-        }
-        // A row is at most 4096 BGRA pixels. Bound the copy and the
-        // indivisible texture upload even for wide landscape pages.
-        let max_rows = BAND_ROWS.min((BAND_BYTES / (buffer.width() as usize * 4)) as u32);
-        // Balance the strips so a tiny trailing fragment cannot round to
-        // zero rows when the same image backs the thumbnail strip.
-        let count = height.div_ceil(max_rows);
-        Self {
-            source: buffer.shared_pixels().clone(),
-            rows: height.div_ceil(count),
-            bands: (0..count)
-                .map(|_| Band {
-                    image: None,
-                    last_paint: None,
+        let (rows, images): (_, SmallVec<[_; 8]>) = if buffer.pixels().len() <= BAND_BYTES {
+            (height, smallvec::smallvec![into_image(buffer)])
+        } else {
+            // Balance strips to avoid a subpixel final band in the thumbnail strip.
+            let width = buffer.width();
+            let stride = width as usize * 4;
+            let max_rows = BAND_ROWS.min((BAND_BYTES / stride) as u32);
+            let rows = height.div_ceil(height.div_ceil(max_rows));
+            let images = buffer
+                .pixels()
+                .chunks(rows as usize * stride)
+                .map(|bytes| {
+                    let height = (bytes.len() / stride) as u32;
+                    into_image(
+                        BgraBuffer::new(width, height, bytes.to_vec())
+                            .expect("each band contains complete BGRA rows"),
+                    )
                 })
-                .collect(),
+                .collect();
+            drop(buffer);
+            (rows, images)
+        };
+        Self {
+            last_paint: smallvec::smallvec![None; images.len()],
+            source: Arc::new(Bands { rows, images }),
         }
     }
-}
 
-impl Band {
-    fn warm(&self, frame: u64) -> bool {
+    fn warm(&self, i: usize, frame: u64) -> bool {
         // GPUI may evict inactive atlas entries without notifying us.
-        self.last_paint
-            .is_some_and(|last| frame.wrapping_sub(last) <= 1)
+        self.last_paint[i].is_some_and(|last| frame.wrapping_sub(last) <= 1)
     }
 }
 
 #[derive(Default)]
 pub(super) struct Retired {
     pub textures: Vec<Arc<RenderImage>>,
-    sources: Vec<Arc<dyn PixelSource>>,
 }
 
 /// A successful draw in device pixels, after applying any missing-tile mask.
@@ -177,8 +182,8 @@ impl Images {
         self.low = false;
     }
 
-    /// Budget CPU admissions separately from timed atlas uploads. Promotion
-    /// retains a large contiguous allocation without copying its pixels.
+    /// Budget CPU admissions separately from timed atlas uploads. Each
+    /// large raster is split once, before attaching the resident source.
     pub fn promote(&mut self, engine: &mut RenderEngine, id: BuildId, epoch: ViewEpoch) {
         while self.uploaded < PROMOTE_LIMIT {
             // A single valid raster can exceed the frame admission budget.
@@ -228,7 +233,7 @@ impl Images {
         for img in &buffers.textures {
             cx.drop_image(img.clone(), window.as_deref_mut());
         }
-        if !buffers.sources.is_empty() {
+        if !buffers.textures.is_empty() {
             cx.background_spawn(async move { drop(buffers) }).detach();
         }
     }
@@ -241,10 +246,7 @@ impl Images {
             };
             self.strip.retain(|_, old| *old != key);
             if let Some(img) = self.resident.remove(&key) {
-                buffers.sources.push(img.source);
-                buffers
-                    .textures
-                    .extend(img.bands.into_iter().filter_map(|band| band.image));
+                buffers.textures.extend(img.source.images.iter().cloned());
             }
             self.retiring.push(key);
         }
@@ -252,16 +254,19 @@ impl Images {
     }
 
     #[cfg(test)]
-    pub(super) fn source(&self, key: RasterKey) -> &Arc<dyn PixelSource> {
+    pub(super) fn source(&self, key: RasterKey) -> &Arc<Bands> {
         &self.resident[&key].source
     }
 
     #[cfg(test)]
     pub(super) fn textures(&self, key: RasterKey) -> Vec<Arc<RenderImage>> {
-        self.resident[&key]
-            .bands
+        let image = &self.resident[&key];
+        image
+            .source
+            .images
             .iter()
-            .filter_map(|b| b.image.clone())
+            .zip(&image.last_paint)
+            .filter_map(|(texture, painted)| painted.map(|_| texture.clone()))
             .collect()
     }
 
@@ -276,7 +281,7 @@ impl Images {
         self.resident
             .get(&key)?
             .source
-            .bytes()
+            .row(0, key.tile_rect.width as usize * 4)?
             .get(..4)?
             .try_into()
             .ok()
@@ -289,7 +294,7 @@ impl Images {
     pub fn warm(&self, key: RasterKey) -> bool {
         self.resident
             .get(&key)
-            .is_some_and(|image| image.bands.iter().all(|b| b.warm(self.frame)))
+            .is_some_and(|image| (0..image.last_paint.len()).all(|i| image.warm(i, self.frame)))
     }
 
     pub fn paint(
@@ -330,9 +335,9 @@ impl Images {
         let Some(image) = self.resident.get_mut(&key) else {
             return false;
         };
-        let TileRect { width, height, .. } = key.tile_rect;
-        let rows = image.rows;
-        let count = image.bands.len();
+        let height = key.tile_rect.height;
+        let rows = image.source.rows;
+        let count = image.source.images.len();
         let range = |i: usize| {
             let y = i as u32 * rows;
             y..(y + rows).min(height)
@@ -350,8 +355,7 @@ impl Images {
             .unwrap_or(0);
         let mut complete = true;
         for i in (first..count).chain(0..first) {
-            let band = &mut image.bands[i];
-            let cold = !band.warm(self.frame);
+            let cold = !image.warm(i, self.frame);
             if cold && self.upload_time >= UPLOAD_CUTOFF {
                 self.deferred = true;
                 complete = false;
@@ -359,24 +363,14 @@ impl Images {
                 continue;
             }
             let start = cold.then(&mut now);
-            let texture = band.image.get_or_insert_with(|| {
-                let span = range(i);
-                let stride = width as usize * 4;
-                let bytes =
-                    &image.source.bytes()[span.start as usize * stride..span.end as usize * stride];
-                into_image(
-                    BgraBuffer::new(width, span.end - span.start, bytes.to_vec())
-                        .expect("a band contains exactly its packed BGRA rows"),
-                )
-            });
-            let success = draw(bounds(i), texture.clone());
+            let success = draw(bounds(i), image.source.images[i].clone());
             if let Some(start) = start {
                 self.upload_time += now() - start;
             }
             if !success {
                 return false;
             }
-            band.last_paint = Some(self.frame);
+            image.last_paint[i] = Some(self.frame);
         }
         complete
     }
@@ -389,7 +383,7 @@ impl PreviewCanvas {
     /// animation callbacks are needed once the pane is gone.
     pub(super) fn retire_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let buffers = self.images.drain(&mut self.engine, usize::MAX);
-        if buffers.sources.is_empty() {
+        if buffers.textures.is_empty() {
             return;
         }
         for image in buffers.textures.iter().take(RETIRE_BATCH) {

@@ -189,6 +189,10 @@ fn grid_pdf(pitch: usize, stroke: f32) -> Vec<u8> {
         writeln!(ops, "0 {y} m 320 {y} l").unwrap();
     }
     ops.push_str("S\n");
+    pdf_with_content(&ops)
+}
+
+fn pdf_with_content(ops: &str) -> Vec<u8> {
     let mut pdf = "%PDF-1.4\n".to_string();
     let mut index = String::from("xref\n0 5\n0000000000 65535 f \n");
     for (i, obj) in [
@@ -210,6 +214,59 @@ fn grid_pdf(pitch: usize, stroke: f32) -> Vec<u8> {
     )
     .unwrap();
     pdf.into_bytes()
+}
+
+#[test]
+fn overlay_and_body_keep_contrast_on_both_papers_at_main_and_zoom() {
+    let page = compile(
+        r#"#set text(size: 24pt, fill: black)
+        #place(top + left, image("figure.pdf", width: 160pt))
+        #place(top + left, dx: 30pt, dy: 30pt)[(a)]
+        #place(top + left, dx: 190pt, dy: 30pt)[Body]"#,
+        pdf_with_content("1 g 0 0 320 240 re f\n"),
+    );
+    for density in [1., 2.] {
+        let key = OutputPlan::new(&page)
+            .native([0; 32], 0, density)
+            .unwrap()
+            .full;
+        for paper in [PaperColorMode::Standard, PaperColorMode::DarkPaper] {
+            let (_, buffer) = render_native(&page, key, paper, density, &false.into()).unwrap();
+            let scale = density as usize;
+            let pixels = buffer.pixels().as_chunks::<4>().0;
+            let at = |x, y| pixels[y * buffer.width() as usize + x];
+            for (x, on_figure) in [(0, true), (160, false)] {
+                let dark = paper == PaperColorMode::DarkPaper && !on_figure;
+                let bg = at((x + 10) * scale, 10 * scale);
+                assert_eq!(bg[0], if dark { 31 } else { 255 });
+                let luminance = |c: u8| {
+                    let c = f64::from(c) / 255.;
+                    if c <= 0.04045 {
+                        c / 12.92
+                    } else {
+                        ((c + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                let background = luminance(bg[0]);
+                let mut legible = 0;
+                for y in 20 * scale..90 * scale {
+                    for xx in (x + 20) * scale..(x + 140) * scale {
+                        let pixel = at(xx, y);
+                        assert_eq!([pixel[0]; 3], pixel[..3]);
+                        let ink = luminance(pixel[0]);
+                        let contrast = (background.max(ink) + 0.05) / (background.min(ink) + 0.05);
+                        if contrast >= 10. {
+                            legible += 1;
+                        }
+                    }
+                }
+                assert!(
+                    legible >= 20 * scale * scale,
+                    "{paper:?} {density}x figure={on_figure}, ink={legible}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -271,7 +328,13 @@ fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
     let mut page = compile("", vec![]);
     let size = Size::new(Abs::pt(1200.), Abs::pt(240.));
     let rect = dimensions_at(size, 1.).unwrap();
-    for continuous in [false, true] {
+    for (continuous, width, alpha) in [
+        (false, 0.3, 255),
+        (true, 0.3, 255),
+        (false, 1.5, 255),
+        (true, 1.5, 255),
+        (false, 3.0, 127),
+    ] {
         let mut curve = Curve::new();
         let mut reference = sk::PathBuilder::new();
         for i in 0..50_000 {
@@ -292,7 +355,10 @@ fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
         page.frame.push(
             Point::zero(),
             FrameItem::Shape(
-                Geometry::Curve(curve).stroked(FixedStroke::from_pair(Color::BLACK, Abs::pt(0.3))),
+                Geometry::Curve(curve).stroked(FixedStroke::from_pair(
+                    Color::from_u8(0, 0, 0, alpha),
+                    Abs::pt(width),
+                )),
                 Span::detached(),
             ),
         );
@@ -319,16 +385,18 @@ fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
             assert!(draw(&cancel).is_none());
             let end = Instant::now();
             let elapsed = end.duration_since(observer.join().unwrap());
-            eprintln!("dense stroke continuous={continuous}, cancellation {elapsed:?}");
+            eprintln!("dense stroke {width}pt continuous={continuous}, cancellation {elapsed:?}");
             assert!(elapsed < Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 2 }));
         });
         let mut expected = sk::Pixmap::new(rect.width, rect.height).unwrap();
         expected.fill(sk::Color::WHITE);
+        let mut paint = sk::Paint::default();
+        paint.set_color_rgba8(0, 0, 0, alpha);
         expected.stroke_path(
             &reference.finish().unwrap(),
-            &sk::Paint::default(),
+            &paint,
             &sk::Stroke {
-                width: 0.3,
+                width: width as f32,
                 ..Default::default()
             },
             sk::Transform::identity(),
@@ -336,8 +404,69 @@ fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
         );
         let actual = draw(&false.into()).unwrap();
         assert!(expected.data().iter().any(|v| *v < 255));
-        assert!(actual.data() == expected.data(), "continuous={continuous}");
+        let differences = actual
+            .data()
+            .iter()
+            .zip(expected.data())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(differences, 0, "{width}pt continuous={continuous}");
     }
+}
+
+#[test]
+fn translucent_dashed_contours_keep_round_caps_joins_and_phase() {
+    use tiny_skia as sk;
+    use typst::{
+        syntax::Span,
+        visualize::{Curve, DashPattern, FixedStroke, LineCap, LineJoin},
+    };
+    let mut page = compile("", vec![]);
+    let mut curve = Curve::new();
+    let mut reference = sk::PathBuilder::new();
+    for i in 0..600 {
+        let x = f64::from(i % 30) * 9.5;
+        let y = f64::from(i / 30) * 10.5;
+        let p = |dx, dy| Point::new(Abs::pt(x + dx), Abs::pt(y + dy));
+        curve.move_(p(0., 0.));
+        curve.line(p(6., 9.));
+        curve.line(p(11., 1.));
+        reference.move_to(x as f32, y as f32);
+        reference.line_to(x as f32 + 6., y as f32 + 9.);
+        reference.line_to(x as f32 + 11., y as f32 + 1.);
+    }
+    let style = FixedStroke {
+        cap: LineCap::Round,
+        join: LineJoin::Round,
+        dash: Some(DashPattern {
+            array: vec![Abs::pt(12.), Abs::pt(4.)],
+            phase: Abs::pt(0.75),
+        }),
+        ..FixedStroke::from_pair(Color::from_u8(0, 0, 0, 127), Abs::pt(3.))
+    };
+    page.frame.push(
+        Point::zero(),
+        FrameItem::Shape(Geometry::Curve(curve).stroked(style), Span::detached()),
+    );
+    let mut expected = sk::Pixmap::new(320, 240).unwrap();
+    expected.fill(sk::Color::WHITE);
+    let mut paint = sk::Paint::default();
+    paint.set_color_rgba8(0, 0, 0, 127);
+    expected.stroke_path(
+        &reference.finish().unwrap(),
+        &paint,
+        &sk::Stroke {
+            width: 3.,
+            line_cap: sk::LineCap::Round,
+            line_join: sk::LineJoin::Round,
+            dash: sk::StrokeDash::new(vec![12., 4.], 0.75),
+            ..Default::default()
+        },
+        sk::Transform::identity(),
+        None,
+    );
+    let actual = native(&page, PaperColorMode::Standard);
+    assert!(actual.pixels() == expected.data());
 }
 
 #[test]

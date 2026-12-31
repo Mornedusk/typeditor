@@ -10,7 +10,7 @@ pub(crate) enum RasterTarget<'a> {
     },
     Thumbnail {
         plan: ThumbnailPlan,
-        source: Option<(RasterKey, &'a [u8])>,
+        source: Option<(RasterKey, &'a dyn crate::layout::cache::PixelSource)>,
     },
 }
 

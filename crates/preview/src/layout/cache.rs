@@ -10,12 +10,38 @@ use std::{
 /// The consumer owns the only persistent pixel allocation. Workers can
 /// borrow it across a thumbnail job even after a view change.
 pub(crate) trait Pixels: Send + Sync {
-    fn bytes(&self) -> &[u8];
+    fn bytes(&self) -> &dyn PixelSource;
 }
 
-impl Pixels for Vec<u8> {
-    fn bytes(&self) -> &[u8] {
+impl<T: PixelSource + Send + Sync> Pixels for T {
+    fn bytes(&self) -> &dyn PixelSource {
         self
+    }
+}
+
+/// Sources may span several allocations. A row never straddles two bands.
+pub(crate) trait PixelSource {
+    fn byte_len(&self) -> usize;
+    fn row(&self, y: usize, stride: usize) -> Option<&[u8]>;
+}
+
+impl PixelSource for [u8] {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn row(&self, y: usize, stride: usize) -> Option<&[u8]> {
+        self.get(y.checked_mul(stride)?..)?.get(..stride)
+    }
+}
+
+impl PixelSource for Vec<u8> {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn row(&self, y: usize, stride: usize) -> Option<&[u8]> {
+        self.as_slice().row(y, stride)
     }
 }
 

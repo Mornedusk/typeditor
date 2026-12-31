@@ -2097,6 +2097,7 @@ fn colored_snapshot(sizes: &[(f64, f64)], sequence: u64, red: u8) -> Arc<Preview
 
 #[test]
 fn large_page_uploads_visible_bands_first_and_preserves_source_and_shared_edges() {
+    use crate::layout::PixelSource;
     use gpui::{point, px, size};
     use typst_library::{
         layout::{FrameItem, Point},
@@ -2121,36 +2122,40 @@ fn large_page_uploads_visible_bands_first_and_preserves_source_and_shared_edges(
         ..Default::default()
     };
     let epoch = ViewEpoch(1);
+    let demand = |engine: &mut RenderEngine, thumbnails: &[u32]| {
+        engine.demand_native(
+            RenderDemand {
+                build_id: snapshot.id,
+                view_epoch: epoch,
+                visible: LayoutIndex::new(snapshot.pages.clone()).visible_pages_at(view, 1.),
+                target_page: Some(1),
+                bucket: 0,
+                velocity: 0.,
+                paper: PaperColorMode::Standard,
+            },
+            thumbnails,
+            1.,
+        );
+        let start = Instant::now();
+        while !engine.has_ready() {
+            engine.pump();
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::yield_now();
+        }
+    };
     let mut engine = RenderEngine::try_default().unwrap();
     engine.publish(Some(snapshot.clone()));
-    engine.demand_native(
-        RenderDemand {
-            build_id: snapshot.id,
-            view_epoch: epoch,
-            visible: LayoutIndex::new(snapshot.pages.clone()).visible_pages_at(view, 1.),
-            target_page: Some(1),
-            bucket: 0,
-            velocity: 0.,
-            paper: PaperColorMode::Standard,
-        },
-        &[],
-        1.,
-    );
+    demand(&mut engine, &[]);
     let start = Instant::now();
-    while !engine.has_ready() {
-        engine.pump();
-        assert!(start.elapsed() < Duration::from_secs(15));
-        std::thread::yield_now();
-    }
     let mut images = Images::default();
     images.begin();
     images.promote(&mut engine, snapshot.id, epoch);
     let key = engine.lookup(1, 0, false).unwrap().key;
     let source = images.source(key).clone();
     let stride = 1684 * 4;
-    assert_eq!(source.bytes().len(), 2381 * stride);
-    assert_eq!(&source.bytes()[..4], &[225, 100, 25, 255]);
-    assert_eq!(&source.bytes()[2380 * stride..][..4], &[0, 0, 0, 255]);
+    assert_eq!(source.byte_len(), 2381 * stride);
+    assert_eq!(&source.row(0, stride).unwrap()[..4], &[225, 100, 25, 255]);
+    assert_eq!(&source.row(2380, stride).unwrap()[..4], &[0, 0, 0, 255]);
     assert!(images.textures(key).is_empty());
     assert_eq!(images::UPLOAD_CUTOFF, Duration::from_micros(1200));
     let scale = 1.25;
@@ -2193,7 +2198,9 @@ fn large_page_uploads_visible_bands_first_and_preserves_source_and_shared_edges(
                 let rows = bytes.len() / stride;
                 assert!((1..=512).contains(&rows));
                 assert!(bytes.len() <= 2 << 20);
-                assert_eq!(bytes, &source.bytes()[y * stride..(y + rows) * stride]);
+                for (i, row) in bytes.chunks_exact(stride).enumerate() {
+                    assert!(std::ptr::eq(row, source.row(y + i, stride).unwrap()));
+                }
                 y += rows;
                 edge = device(bounds.bottom());
                 assert_eq!(
@@ -2208,6 +2215,11 @@ fn large_page_uploads_visible_bands_first_and_preserves_source_and_shared_edges(
         assert!(count < 2381);
     }
     assert!(Arc::ptr_eq(&source, images.source(key)));
+    let textures = images.textures(key);
+    let total: usize = textures.iter().map(|t| t.as_bytes(0).unwrap().len()).sum();
+    assert_eq!(total, 2381 * stride);
+    assert_eq!(engine.stats().resident_cpu, total + 1024);
+    assert!(source.row(2381, stride).is_none());
     images.begin();
     assert!(images.paint_bands(
         key,
@@ -2218,6 +2230,35 @@ fn large_page_uploads_visible_bands_first_and_preserves_source_and_shared_edges(
         |_, _| true
     ));
     assert!(!images.deferred);
+
+    let thumbnail = |engine: &mut RenderEngine| {
+        demand(engine, &[1]);
+        let result = engine.take_ready(usize::MAX).unwrap();
+        assert_eq!(result.buffer.height(), 320);
+        assert_eq!(engine.stats().raster_count, 1);
+        result.buffer
+    };
+    let actual = thumbnail(&mut engine);
+    let mut contiguous = RenderEngine::try_default().unwrap();
+    contiguous.publish(Some(snapshot.clone()));
+    demand(&mut contiguous, &[]);
+    let original = contiguous.take_ready(usize::MAX).unwrap();
+    assert_eq!(original.key, key);
+    let reference = thumbnail(&mut contiguous);
+    assert_eq!(actual.pixels(), reference.pixels());
+
+    drop(source);
+    assert!(engine.evict(key));
+    let retired = images.drain(&mut engine, 1);
+    assert_eq!(retired.textures.len(), textures.len());
+    assert!(
+        retired
+            .textures
+            .iter()
+            .zip(&textures)
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+    );
+    assert!(!images.resident(key));
 }
 
 #[test]

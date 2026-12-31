@@ -3,6 +3,7 @@
 mod about;
 mod assets;
 mod assistant;
+mod brand_icons;
 mod build_log;
 mod chat;
 mod chrome;

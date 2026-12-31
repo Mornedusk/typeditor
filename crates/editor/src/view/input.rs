@@ -363,15 +363,15 @@ impl EditorView {
             h..h
         };
         self.dragging = true;
-        self.select(
+        self.apply_selection(
             if e.modifiers.shift {
                 self.selection.anchor_utf8
             } else {
                 r.start
             },
             r.end,
-            true,
-            w,
+            buffer::SelectionOrigin::Click,
+            Some(w),
             cx,
         );
         cx.stop_propagation();
@@ -585,6 +585,44 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_last_pointer_placement_requests_a_beacon() {
+        let (mut app, mut visual, editor) = crate::view::tests::mounted("First line\nSecond line");
+        let mut events = app.events::<CursorSettled, _>(&editor);
+        let point = app.read(|cx| {
+            editor
+                .read(cx)
+                .projection
+                .bounds(14)
+                .expect("second line")
+                .center()
+        });
+        let mut settle = |visual: &mut gpui::VisualTestContext| {
+            visual.run_until_parked();
+            visual.executor().advance_clock(Duration::from_millis(121));
+            visual.run_until_parked();
+            let event = events.try_recv().expect("settled cursor");
+            assert!(events.try_recv().is_err(), "superseded cursor fired");
+            event
+        };
+        for _ in 0..2 {
+            visual.simulate_click(point, Default::default());
+            let click = settle(&mut visual);
+            assert!(click.from_click);
+            assert_eq!(click.query.byte_offset, 14);
+        }
+        visual.simulate_click(point, Default::default());
+        visual.simulate_input("x");
+        let typed = settle(&mut visual);
+        assert!(!typed.from_click);
+        assert_eq!(typed.query.byte_offset, 15);
+        visual.simulate_keystrokes("left");
+        let moved = settle(&mut visual);
+        assert!(!moved.from_click);
+        assert_eq!(moved.query.byte_offset, 14);
+        app.quit();
+    }
+
     #[test]
     fn navigation_keeps_crlf_emoji_and_combining_clusters_whole() {
         let s = Rope::from("甲👩‍💻e\u{301}\r\n");

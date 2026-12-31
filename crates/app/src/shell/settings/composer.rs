@@ -234,7 +234,6 @@ impl Workbench {
         cx: &mut Cx,
     ) -> Stateful<Div> {
         let option = options.first().copied();
-        let profile = self.settings.current_profile();
         let (selector, glyph, caption) = if model {
             (
                 if option.is_some() {
@@ -242,7 +241,7 @@ impl Workbench {
                 } else {
                     "assistant-profile"
                 },
-                profile.map_or("assistant", icon),
+                "assistant",
                 self.model_caption(),
             )
         } else if more {
@@ -312,7 +311,12 @@ impl Workbench {
             .gap(px(2.))
             .aria_label(title.clone())
             .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
-            .child(chrome::icon(glyph, 14., tint).flex_shrink_0())
+            .child(if model {
+                self.active_harness_icon(14., tint)
+                    .debug_selector(|| "assistant-model-icon".into())
+            } else {
+                chrome::command_icon(glyph, 14., tint)
+            })
             .when(width <= 36., |d| d.justify_center())
             .when(width > 36., |d| {
                 d.child(

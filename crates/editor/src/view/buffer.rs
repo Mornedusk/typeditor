@@ -5,6 +5,13 @@ use std::collections::VecDeque;
 
 type Ends = (usize, usize);
 
+#[derive(Clone, Copy)]
+pub(super) enum SelectionOrigin {
+    Programmatic,
+    User,
+    Click,
+}
+
 /// A copied interval between replacements. The VFS sees one bounding
 /// transaction, while decoration positions survive in both directions.
 #[derive(Clone, Copy)]
@@ -573,6 +580,22 @@ impl EditorView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let origin = if user {
+            SelectionOrigin::User
+        } else {
+            SelectionOrigin::Programmatic
+        };
+        self.apply_selection(a, h, origin, window, cx);
+    }
+
+    pub(super) fn apply_selection(
+        &mut self,
+        a: usize,
+        h: usize,
+        origin: SelectionOrigin,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if !text::valid(self.text(), a) || !text::valid(self.text(), h) {
             return;
         }
@@ -599,7 +622,7 @@ impl EditorView {
                 cx.emit(EditorEvent::SelectionChanged(self.selection));
             }
             // A deliberate repeat click also resumes preview following.
-            if user {
+            if !matches!(origin, SelectionOrigin::Programmatic) {
                 self.pulse = None;
                 let serial = self.cursor_serial;
                 self.follow = Some(cx.spawn(async move |view, cx| {
@@ -611,7 +634,10 @@ impl EditorView {
                             && !this.composing
                             && this.selection.head_utf8 == h
                         {
-                            cx.emit(CursorSettled(this.query(serial, h)));
+                            cx.emit(CursorSettled {
+                                query: this.query(serial, h),
+                                from_click: matches!(origin, SelectionOrigin::Click),
+                            });
                         }
                     });
                 }));

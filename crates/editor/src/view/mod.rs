@@ -117,7 +117,11 @@ impl EditorDocument {
 /// Only active user changes emit this event, after 120 ms of inactivity.
 /// Delay querying the IDE until its lease matches this exact token.
 #[derive(Debug, Clone, Copy)]
-pub struct CursorSettled(pub CursorQuery);
+pub struct CursorSettled {
+    pub query: CursorQuery,
+    /// A deliberate pointer placement requests a beacon without moving focus.
+    pub from_click: bool,
+}
 
 /// Explicit source-to-preview navigation, independent of follow mode.
 #[derive(Debug, Clone, Copy)]

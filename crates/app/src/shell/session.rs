@@ -338,13 +338,18 @@ impl Workbench {
                 w,
                 |s, view, jump: &typeditor_editor::view::JumpToPreview, w, cx| {
                     if s.editor().as_ref() == Some(view) {
-                        s.follow(jump.0, true, w, cx)
+                        s.follow(jump.0, navigation::FollowIntent::Command, w, cx)
                     }
                 },
             ),
             cx.subscribe_in(&view, w, |s, view, settled: &CursorSettled, w, cx| {
                 if s.editor().as_ref() == Some(view) {
-                    s.follow(settled.0, false, w, cx)
+                    let intent = if settled.from_click {
+                        navigation::FollowIntent::Click
+                    } else {
+                        navigation::FollowIntent::Automatic
+                    };
+                    s.follow(settled.query, intent, w, cx)
                 }
             }),
         ];

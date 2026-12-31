@@ -16,6 +16,75 @@ pub(super) struct ForwardJump {
     pub explicit: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FollowIntent {
+    Automatic,
+    Click,
+    Command,
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn typing_follows_silently_and_click_beacons_without_stealing_focus() {
+    use super::tests::{WORKFLOW, project_window, wait};
+    let _lane = WORKFLOW.lock();
+    let source = "First page\n#pagebreak()\nSecond page";
+    let (_temp, mut app, mut visual, shell) = project_window(source);
+    let (editor, canvas) = visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.jump(source.len() - 2, s.now(), w, cx));
+            s.focus_editor(w, cx);
+            (
+                s.editor().expect("active editor"),
+                s.session.canvas.clone().expect("canvas"),
+            )
+        })
+    });
+    let mut events = app.events::<CursorSettled, _>(&editor);
+    let mut settle = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(121));
+        visual.run_until_parked();
+        events.try_recv().expect("editor settled")
+    };
+    visual.simulate_input("x");
+    let typed = settle(&mut visual);
+    assert!(!typed.from_click);
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let project = s.session.project.as_ref().expect("project");
+            assert_eq!(typed.query.build_id, project.wanted);
+            assert_eq!(
+                wait(project, project.wanted).outcome,
+                CompileOutcome::Success
+            );
+            s.refresh_project(w, cx);
+        });
+    });
+    visual.run_until_parked();
+    let target = visual.update(|w, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.page(cx), Some(2));
+        assert!(!canvas.read(cx).beacon_active());
+        editor.update(cx, |e, cx| {
+            e.bounds_for_range(2..2, Bounds::default(), w, cx)
+                .expect("first line")
+                .center()
+        })
+    });
+    visual.simulate_click(target, Default::default());
+    let click = settle(&mut visual);
+    assert!(click.from_click);
+    assert_eq!(click.query.byte_offset, 2);
+    visual.update(|w, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.page(cx), Some(1));
+        assert!(canvas.read(cx).beacon_active());
+        assert!(editor.focus_handle(cx).is_focused(w));
+    });
+    app.quit();
+}
+
 pub(super) enum SourceJump {
     Language(LspLocation),
     Explicit(usize),
@@ -641,13 +710,20 @@ impl Workbench {
                 query_id: self.nav.follow_serial.wrapping_add(1),
                 build_id: project.wanted,
             },
-            true,
+            FollowIntent::Command,
             w,
             cx,
         );
     }
 
-    pub(super) fn follow(&mut self, q: CursorQuery, explicit: bool, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn follow(
+        &mut self,
+        q: CursorQuery,
+        intent: FollowIntent,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let explicit = intent != FollowIntent::Automatic;
         if self
             .session
             .project
@@ -674,7 +750,9 @@ impl Workbench {
                 _ => {}
             }
         }
-        if explicit {
+        // A click can beacon in ClickOnly too, but must leave focus in the
+        // editor and respect manual compilation and the writing layout.
+        if intent == FollowIntent::Command {
             self.show_preview(w, cx);
             if self
                 .session

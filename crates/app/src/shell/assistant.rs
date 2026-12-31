@@ -945,6 +945,16 @@ impl Workbench {
             }))
     }
 
+    pub(super) fn active_harness_icon(&self, size: f32, tint: u32) -> Div {
+        let (adapter, glyph) = self
+            .settings
+            .current_profile()
+            .map_or(("", "assistant"), |p| {
+                (p.adapter_id.as_str(), p.icon_id.as_str())
+            });
+        brand_icons::harness_icon(adapter, glyph, size, tint)
+    }
+
     fn assistant_header(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let color = ui.text_secondary;
@@ -965,7 +975,10 @@ impl Workbench {
             .relative()
             .h(px(METRICS.toolbar_height))
             .flex_shrink_0()
-            .child(icon("assistant", 16., ui.text_secondary))
+            .child(
+                self.active_harness_icon(16., ui.text_secondary)
+                    .debug_selector(|| "assistant-header-icon".into()),
+            )
             .child(
                 div()
                     .ml(px(6.))

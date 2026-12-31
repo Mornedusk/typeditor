@@ -339,13 +339,16 @@ fn settled_cursor_resumes_scroll_pause_and_explicit_jump_overrides_click_only() 
                 s.editor().unwrap().update(cx, |editor, cx| {
                     let sel = editor.selection();
                     assert_eq!(sel.head_utf8, byte);
-                    cx.emit(super::CursorSettled(CursorQuery {
-                        query_id: 1,
-                        file_id: sel.file_id,
-                        rev: sel.rev,
-                        byte_offset: byte,
-                        build_id,
-                    }));
+                    cx.emit(super::CursorSettled {
+                        query: CursorQuery {
+                            query_id: 1,
+                            file_id: sel.file_id,
+                            rev: sel.rev,
+                            byte_offset: byte,
+                            build_id,
+                        },
+                        from_click: false,
+                    });
                 });
             })
         });

@@ -1,7 +1,7 @@
 #[cfg(feature = "gpui")]
 use crate::contracts::ThemeMode;
 #[cfg(feature = "gpui")]
-use ::gpui::{BoxShadow, Div, Stateful, prelude::*, px, rgb, rgba, transparent_black};
+use ::gpui::{BoxShadow, Div, EntityId, Stateful, prelude::*, px, rgb, rgba, transparent_black};
 
 /// Shared zero-offset cobalt falloff, painted behind the one-pixel core.
 #[cfg(feature = "gpui")]
@@ -29,6 +29,29 @@ pub fn field_border<T: Styled>(frame: T, mode: ThemeMode, focused: bool) -> T {
     }
 }
 
+/// Add pointer feedback without changing the reserved stroke width.
+#[cfg(feature = "gpui")]
+pub fn control_hover<T: InteractiveElement>(frame: T, mode: ThemeMode) -> T {
+    frame.hover(move |d| d.border_color(rgb(mode.surfaces().control_border_hover)))
+}
+
+/// Hover must never paint over the focused field's cobalt stroke.
+#[cfg(feature = "gpui")]
+pub fn interactive_field_border(
+    frame: Div,
+    field: EntityId,
+    mode: ThemeMode,
+    focused: bool,
+) -> Stateful<Div> {
+    // GPUI records hover transitions and invalidates the view by element ID.
+    let frame = field_border(frame.id(("field-frame", field)), mode, focused);
+    if focused {
+        frame
+    } else {
+        control_hover(frame, mode)
+    }
+}
+
 /// Reserve the stroke on unframed buttons so keyboard navigation never reflows content.
 #[cfg(feature = "gpui")]
 pub fn keyboard_focus<T: Styled + InteractiveElement>(button: T, mode: ThemeMode) -> T {
@@ -50,7 +73,8 @@ pub fn toggle_frame(
     keyboard_focus(button, mode)
         .aria_toggled(active.into())
         .when(active, |d| {
-            d.bg(rgb(s.active_bg(host)))
+            control_hover(d, mode)
+                .bg(rgb(s.active_bg(host)))
                 .border_color(rgb(s.control_border))
         })
         .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))

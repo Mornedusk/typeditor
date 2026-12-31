@@ -529,6 +529,85 @@ fn capabilities_remove_controls_and_argument_rows_are_editable() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn assistant_trigger_renders_complete_profile_and_model_names_at_each_scale() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use gpui::px;
+    let _lane = WORKFLOW.lock();
+    let (_tmp, app, mut v, shell) = project_window("Hello");
+    for light in [false, true] {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.settings.light = light;
+                s.settings.assistant_width = Some(480.);
+                s.apply_settings(w, cx);
+                s.assistant.open = true;
+                cx.notify();
+            })
+        });
+        for scale in [1., 1.25, 1.5] {
+            v.simulate_scale_factor_change(scale);
+            for (profile, expected, connected, pending) in [
+                ("codex", "Codex", false, false),
+                ("dsh", "DSH", false, false),
+                ("codex", "AGY", true, false),
+                ("codex", "GPT-6.3-Astra", true, false),
+                ("codex", "GPT-6.3-Astra", true, true),
+            ] {
+                v.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.assistant.trigger_layout.take();
+                        s.settings.agent.active = profile.into();
+                        s.settings.set_probe_state(!connected, connected);
+                        s.live = Default::default();
+                        if connected {
+                            s.test_live(w, cx);
+                            let snap = &mut s.live.snapshot;
+                            snap.options[0].choices[0].label = expected.into();
+                            if pending {
+                                snap.pending.insert("model".into(), "on".into());
+                            }
+                        }
+                        cx.notify();
+                    })
+                });
+                v.run_until_parked();
+                let (button, label) = if connected {
+                    ("assistant-model", "assistant-model-label")
+                } else {
+                    ("assistant-profile", "assistant-profile-label")
+                };
+                let frame = v.debug_bounds(button).unwrap();
+                let slot = v.debug_bounds(label).unwrap();
+                let icon = v.debug_bounds("assistant-model-icon").unwrap();
+                assert!(slot.left() >= icon.right() && slot.right() <= frame.right() - px(4.));
+                v.update(|w, cx| {
+                    let s = shell.read(cx);
+                    assert_eq!(s.settings.light, light);
+                    assert_eq!(s.settings.detecting(), !connected);
+                    assert_eq!(s.live.connected(), connected);
+                    assert_eq!(w.scale_factor(), scale);
+                    let layout = s.assistant.trigger_layout.borrow();
+                    let layout = layout.as_ref().expect("rendered trigger label");
+                    assert_eq!(
+                        layout.text(),
+                        expected,
+                        "light={light}, {scale}x, pending={pending}"
+                    );
+                    let lines = layout.line_layouts();
+                    assert_eq!(lines.len(), 1);
+                    assert!(
+                        lines[0].unwrapped_layout.width <= slot.size.width,
+                        "{expected} in {slot:?}"
+                    );
+                });
+            }
+        }
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
     use crate::shell::tests::{WORKFLOW, project_window};
     use gpui::px;
@@ -681,6 +760,21 @@ mod sheet {
             v.update(|w, _| {
                 crate::shell::tests::assert_field_paint(w, search, host, colors.control_border)
             });
+            for id in ["theme-select", "reset-settings", "settings-search"] {
+                let frame = bounds(&mut v, id);
+                v.simulate_mouse_move(frame.center(), None, Default::default());
+                v.run_until_parked();
+                assert_eq!(bounds(&mut v, id), frame);
+                v.update(|w, _| {
+                    assert!(
+                        w.painted_quads().iter().any(|q| {
+                            q.bounds == frame.scale(w.scale_factor())
+                                && q.border_color == rgb(colors.control_border_hover).into()
+                        }),
+                        "incorrect hover stroke on {id}, light={light}"
+                    );
+                });
+            }
             click(&mut v, "settings-search");
             assert_eq!(search, bounds(&mut v, "settings-search"));
             assert_eq!(icon, bounds(&mut v, "settings-search-icon"));

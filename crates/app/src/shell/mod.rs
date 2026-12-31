@@ -93,7 +93,10 @@ use typeditor_theme::{
         I18nBundle, Locale, TAB_RADIUS, TextKey as K, ThemeMode, ThemeProvider, Translator,
         UiColorTokens,
     },
-    tokens::{METRICS, PILL, Theme, field_border, focus_ring, keyboard_focus},
+    tokens::{
+        METRICS, PILL, Theme, control_hover, field_border, focus_ring, interactive_field_border,
+        keyboard_focus,
+    },
 };
 
 type Cx<'a> = Context<'a, Workbench>;
@@ -237,6 +240,8 @@ struct OverlayState {
 }
 
 struct AssistantState {
+    #[cfg(test)]
+    trigger_layout: std::cell::RefCell<Option<TextLayout>>,
     open: bool,
     origin: Option<PathBuf>,
     token_serial: u64,

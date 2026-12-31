@@ -71,8 +71,9 @@ pub struct SurfaceTokens {
     pub amber: Rgb,
     pub teal: Rgb,
     pub sand: Rgb,
-    /// Quiet resting outline for fields and dialogs. Focus has its own ink.
+    /// Functional outlines must contrast with both sides of the stroke.
     pub control_border: Rgb,
+    pub control_border_hover: Rgb,
     pub checkbox_border: Rgb,
     /// Opaque focus stroke and its translucent outer shadow.
     pub focus: Rgb,
@@ -153,7 +154,8 @@ impl ThemeMode {
                 amber: 0xE2B665,
                 teal: 0x5DCCC7,
                 sand: 0xCFB58A,
-                control_border: 0x4E525B,
+                control_border: 0x78808C,
+                control_border_hover: 0x9199A6,
                 checkbox_border: 0x686D78,
                 focus: FOCUS_COBALT,
                 focus_halo_rgba: (FOCUS_COBALT << 8) | 0x52,
@@ -189,7 +191,8 @@ impl ThemeMode {
                 amber: 0x794D00,
                 teal: 0x005F65,
                 sand: 0x6A502F,
-                control_border: 0xB8BEC8,
+                control_border: 0x707885,
+                control_border_hover: 0x565E6B,
                 checkbox_border: 0x7C8390,
                 focus: FOCUS_COBALT,
                 focus_halo_rgba: (FOCUS_COBALT << 8) | 0x3D,
@@ -349,7 +352,11 @@ mod tests {
         );
         assert_eq!(
             (DARK.control_border, LIGHT.control_border),
-            (0x4E525B, 0xB8BEC8)
+            (0x78808C, 0x707885)
+        );
+        assert_eq!(
+            (DARK.control_border_hover, LIGHT.control_border_hover),
+            (0x9199A6, 0x565E6B)
         );
         assert_eq!(
             (DARK.checkbox_border, LIGHT.checkbox_border),

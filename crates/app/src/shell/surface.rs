@@ -10,11 +10,18 @@ pub(super) struct TextField(pub Entity<InputState>, pub ThemeMode);
 
 impl RenderOnce for TextField {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        field_border(
-            Input::new(&self.0).focus_bordered(false),
+        interactive_field_border(
+            div()
+                .w_full()
+                .min_w_0()
+                .h_8()
+                .rounded(px(BUTTON_RADIUS))
+                .bg(rgb(self.1.surfaces().input_bg)),
+            self.0.entity_id(),
             self.1,
             self.0.focus_handle(cx).is_focused(w),
         )
+        .child(Input::new(&self.0).appearance(false).h_full())
     }
 }
 
@@ -262,12 +269,7 @@ impl Workbench {
         let show_labels = required <= width;
         for (i, a) in actions.into_iter().enumerate() {
             if i > 0 {
-                bar = bar.child(
-                    div()
-                        .w(px(1.))
-                        .h(px(14.))
-                        .bg(rgb(self.theme.action_border())),
-                );
+                bar = bar.child(div().w(px(1.)).h(px(14.)).bg(rgb(ui.border_strong)));
             }
             let run = a.run;
             let mouse = run.clone();

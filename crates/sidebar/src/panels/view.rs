@@ -1203,7 +1203,7 @@ mod tests {
             let ui = theme.ui();
             let active = theme.active_surface(ui.bg_sidebar);
             let edge = theme.control_border();
-            assert_eq!(edge, theme.pair(0x4E525B, 0xB8BEC8));
+            assert_eq!(edge, theme.pair(0x78808C, 0x707885));
             for id in ["cache", "registry"] {
                 let mut toggle = Sidebar::package_toggle(mode, id, id.into(), true);
                 assert_eq!(toggle.style().background, Some(rgb(active).into()));

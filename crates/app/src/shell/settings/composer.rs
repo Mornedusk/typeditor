@@ -6,8 +6,42 @@ use typeditor_ai::{ConfigCategory as Cat, ConfigOption, ContextUsage};
 
 pub(in crate::shell) const USAGE_WIDTH: f32 = 54.;
 
-const TRIGGER: f32 = 24.;
+const ICON: f32 = 14.;
+const INSET: f32 = 4.;
+const GAP: f32 = 2.;
+const FONT: f32 = 12.;
+const CHEVRON: f32 = 12.;
+const TRIGGER: f32 = ICON + 2. * (INSET + METRICS.focus_ring_width);
 const OPTION_GAP: f32 = 4.;
+
+#[derive(Clone, Copy)]
+enum Suffix {
+    None,
+    Chevron,
+    Pending,
+}
+
+impl Suffix {
+    fn trigger_width(self, w: &Window, label: &str) -> f32 {
+        let advance = |text: &str| f32::from(surface::advance(w, text, FONT));
+        let trailing = match self {
+            Self::None => 0.,
+            Self::Chevron => GAP + CHEVRON,
+            Self::Pending => GAP + advance("…"),
+        };
+        // The two edges of the label can snap independently. Keep one
+        // physical pixel beyond the shaped advance for their combined loss.
+        let scale = w.scale_factor();
+        let logical = TRIGGER + GAP + advance(label) + trailing;
+        ((logical * scale).ceil() + 1.) / scale
+    }
+}
+
+struct Trigger {
+    label: String,
+    suffix: Suffix,
+    width: f32,
+}
 
 fn current(option: &ConfigOption) -> &str {
     option
@@ -17,9 +51,14 @@ fn current(option: &ConfigOption) -> &str {
         .map_or(option.current_value.as_str(), |c| c.label.as_str())
 }
 
-fn allocation(width: f32, model: f32, minimum: f32, secondary: &[f32]) -> (f32, bool) {
-    let needed = model + secondary.iter().map(|w| w + OPTION_GAP).sum::<f32>();
-    let more = !secondary.is_empty() && needed > width;
+fn allocation(
+    width: f32,
+    model: f32,
+    minimum: f32,
+    secondary: impl IntoIterator<Item = f32>,
+) -> (f32, bool) {
+    let extras = secondary.into_iter().map(|w| w + OPTION_GAP).sum::<f32>();
+    let more = extras > 0. && model + extras > width;
     let available = width - if more { TRIGGER + OPTION_GAP } else { 0. };
     let primary = if available >= minimum {
         model.min(available)
@@ -32,13 +71,13 @@ fn allocation(width: f32, model: f32, minimum: f32, secondary: &[f32]) -> (f32, 
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn collapse_secondary_values_before_hiding_model() {
-    assert_eq!(allocation(232., 100., 100., &[60., 64.]), (100., false));
-    assert_eq!(allocation(231., 100., 100., &[60., 64.]), (100., true));
-    assert_eq!(allocation(128., 100., 100., &[60., 64.]), (100., true));
-    assert_eq!(allocation(127., 100., 100., &[60., 64.]), (24., true));
-    assert_eq!(allocation(100., 100., 100., &[]), (100., false));
-    assert_eq!(allocation(200., 420., 115., &[60., 64.]), (172., true));
-    assert_eq!(allocation(142., 420., 115., &[60., 64.]), (24., true));
+    assert_eq!(allocation(232., 100., 100., [60., 64.]), (100., false));
+    assert_eq!(allocation(231., 100., 100., [60., 64.]), (100., true));
+    assert_eq!(allocation(128., 100., 100., [60., 64.]), (100., true));
+    assert_eq!(allocation(127., 100., 100., [60., 64.]), (24., true));
+    assert_eq!(allocation(100., 100., 100., []), (100., false));
+    assert_eq!(allocation(200., 420., 115., [60., 64.]), (172., true));
+    assert_eq!(allocation(142., 420., 115., [60., 64.]), (24., true));
 }
 
 fn usage_color(p: f32, ui: UiColorTokens) -> u32 {
@@ -224,14 +263,36 @@ impl Workbench {
             )
     }
 
+    fn trigger(&self, options: &[&ConfigOption], w: &Window) -> Trigger {
+        let label = options
+            .first()
+            .map_or_else(|| self.model_caption(), |o| current(o).to_owned());
+        let suffix = if options
+            .iter()
+            .any(|o| self.live.snapshot.pending.contains_key(&o.id))
+        {
+            Suffix::Pending
+        } else if options.iter().any(|o| o.choices.len() > 1) {
+            Suffix::Chevron
+        } else {
+            Suffix::None
+        };
+        Trigger {
+            width: suffix.trigger_width(w, &label),
+            label,
+            suffix,
+        }
+    }
+
     fn option_button(
         &self,
         options: &[&ConfigOption],
         model: bool,
-        more: bool,
+        trigger: Option<Trigger>,
         width: f32,
         cx: &mut Cx,
     ) -> Stateful<Div> {
+        let more = trigger.is_none();
         let option = options.first().copied();
         let (selector, glyph, caption) = if model {
             (
@@ -260,18 +321,19 @@ impl Workbench {
                 _ => ("assistant-mode", "settings", self.t(K::ExecutionMode)),
             }
         };
-        let label = if more {
-            options
+        let Trigger {
+            label,
+            suffix,
+            width: natural,
+        } = trigger.unwrap_or_else(|| Trigger {
+            label: options
                 .iter()
                 .map(|o| format!("{} · {}", self.option_heading(o), current(o)))
                 .collect::<Vec<_>>()
-                .join(" / ")
-        } else {
-            option.map_or_else(|| caption.clone(), |o| current(o).to_owned())
-        };
-        let pending = options
-            .iter()
-            .any(|o| self.live.snapshot.pending.contains_key(&o.id));
+                .join(" / "),
+            suffix: Suffix::None,
+            width: TRIGGER,
+        });
         let title = if label == caption {
             label.clone()
         } else {
@@ -302,34 +364,46 @@ impl Workbench {
         row()
             .id(selector)
             .debug_selector(move || selector.into())
-            .h(px(24.))
+            .h(px(TRIGGER))
             .w(px(width))
+            .map(|d| keyboard_focus(d, self.theme.mode()))
             .flex_shrink_0()
-            .px(px(4.))
+            .px(px(INSET))
             .rounded(px(4.))
-            .gap(px(2.))
+            .gap(px(GAP))
+            .text_size(px(FONT))
             .aria_label(title.clone())
             .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
             .child(if model {
-                self.active_harness_icon(14., tint)
+                self.active_harness_icon(ICON, tint)
                     .debug_selector(|| "assistant-model-icon".into())
             } else {
-                chrome::command_icon(glyph, 14., tint)
+                chrome::command_icon(glyph, ICON, tint)
             })
-            .when(width <= 36., |d| d.justify_center())
-            .when(width > 36., |d| {
+            .when(width == TRIGGER, |d| d.justify_center())
+            .when(width > TRIGGER, |d| {
+                let text = StyledText::new(label);
+                #[cfg(test)]
+                if model {
+                    self.assistant
+                        .trigger_layout
+                        .replace(Some(text.layout().clone()));
+                }
                 d.child(
                     div()
+                        .debug_selector(move || format!("{selector}-label"))
                         .min_w_0()
-                        .truncate()
-                        .when(model, |d| d.text_ellipsis_middle())
-                        .text_size(px(12.))
-                        .child(label),
+                        .whitespace_nowrap()
+                        .when(width < natural, |d| d.truncate().text_ellipsis_middle())
+                        .child(text),
                 )
-            })
-            .when(pending && width > 36., |d| d.child("…"))
-            .when(arrow && !pending && width > 36., |d| {
-                d.child(chrome::icon("chevron-down", 12., tint).flex_shrink_0())
+                .map(|d| match suffix {
+                    Suffix::None => d,
+                    Suffix::Pending => d.child(div().flex_shrink_0().child("…")),
+                    Suffix::Chevron => {
+                        d.child(chrome::icon("chevron-down", CHEVRON, tint).flex_shrink_0())
+                    }
+                })
             })
             .when(locked, |d| {
                 d.text_color(rgb(tint))
@@ -339,8 +413,7 @@ impl Workbench {
             .when(
                 !locked && !rows.is_empty() && (arrow || model || more),
                 |d| {
-                    keyboard_focus(d, self.theme.mode())
-                        .cursor_pointer()
+                    d.cursor_pointer()
                         .tab_index(0)
                         .hover({
                             let bg = self.ui().bg_editor;
@@ -364,50 +437,50 @@ impl Workbench {
             .into_iter()
             .flat_map(available)
             .collect::<Vec<_>>();
-        let measure = |label: &str, arrow: bool| {
-            // Insets + icon + gap, then the disclosure slot when selectable.
-            24. + f32::from(surface::advance(w, label, 12.)) + if arrow { 14. } else { 0. }
-        };
-        let model = models
-            .first()
-            .map_or_else(|| self.model_caption(), |o| current(o).to_owned());
-        let arrow = models.iter().any(|o| o.choices.len() > 1);
-        let model_width = measure(&model, arrow);
+        let model = self.trigger(&models, w);
         // Keep the family and variant visible for long custom model IDs.
         // Short names should fit in full or be available via the icon hint.
-        let minimum = if model_width > width - TRIGGER - OPTION_GAP {
+        let minimum = if model.width > width - TRIGGER - OPTION_GAP {
             use unicode_segmentation::UnicodeSegmentation;
-            let parts = model.graphemes(true).collect::<Vec<_>>();
+            let parts = model.label.graphemes(true).collect::<Vec<_>>();
             if parts.len() > 12 {
-                measure(
-                    &format!(
-                        "{}…{}",
-                        parts[..6].concat(),
-                        parts[parts.len() - 6..].concat()
-                    ),
-                    arrow,
-                )
-                .min(model_width)
+                model
+                    .suffix
+                    .trigger_width(
+                        w,
+                        &format!(
+                            "{}…{}",
+                            parts[..6].concat(),
+                            parts[parts.len() - 6..].concat()
+                        ),
+                    )
+                    .min(model.width)
             } else {
-                model_width
+                model.width
             }
         } else {
-            model_width
+            model.width
         };
-        let sizes = controls
+        let triggers = controls
             .iter()
-            .map(|o| measure(current(o), o.choices.len() > 1))
+            .map(|o| self.trigger(&[o], w))
             .collect::<Vec<_>>();
-        let (primary, more) = allocation(width, model_width, minimum, &sizes);
+        let (primary, more) = allocation(
+            width,
+            model.width,
+            minimum,
+            triggers.iter().map(|t| t.width),
+        );
         let mut bar = row()
             .gap(px(OPTION_GAP))
             .min_w_0()
-            .child(self.option_button(&models, true, false, primary, cx));
+            .child(self.option_button(&models, true, Some(model), primary, cx));
         if more {
-            bar = bar.child(self.option_button(&controls, false, true, TRIGGER, cx));
+            bar = bar.child(self.option_button(&controls, false, None, TRIGGER, cx));
         } else {
-            for (o, size) in controls.into_iter().zip(sizes) {
-                bar = bar.child(self.option_button(&[o], false, false, size, cx));
+            for (o, trigger) in controls.into_iter().zip(triggers) {
+                let width = trigger.width;
+                bar = bar.child(self.option_button(&[o], false, Some(trigger), width, cx));
             }
         }
         bar

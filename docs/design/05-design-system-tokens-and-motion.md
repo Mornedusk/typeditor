@@ -22,7 +22,9 @@
 | `combo_bg` | #2B2D30 | #FFFFFF |
 | `tree_selected_bg` | #2E436E | #D4E2FF |
 | `border_subtle` | #2B2E36 | #D1D6DF |
-| `control_border`、`border_strong` | #4E525B | #B8BEC8 |
+| `border_strong` | #4E525B | #B8BEC8 |
+| `control_border` | #78808C | #707885 |
+| `control_border_hover` | #9199A6 | #565E6B |
 | `checkbox_border` | #686D78 | #7C8390 |
 | `active_wash` | #637B9A | #708EB8 |
 | `text_primary` | #DFE3EB | #222630 |
@@ -90,6 +92,8 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 | HUD 图例和分段与 `popup_bg`（`perf_hud.rs`） | 4.5:1 |
 
 ### 钴蓝色柔边焦点环与滚动条
+
+面板分隔线、菜单分组线和装饰性细线使用 `border_subtle` 或 `border_strong`。输入框、选择器、助手编辑框、已激活的面板开关和浮层外框使用 `control_border`，可交互边框悬停时使用 `control_border_hover`。两种状态的边线对内侧填充和外侧背景均须达到 3.0:1 对比度，选中态按实际宿主叠色后验算。
 
 `crates/theme/src/tokens/gpui.rs` 中 `field_border` 和 `keyboard_focus` 在静止时已预留 1.0 px 边线。`focus_ring` 仅改内边颜色为 #3574F0，叠加 `focus_ring_shadow` 的 `BoxShadow`，偏移 (0, 0)，模糊半径 3.0 px，扩展 1.5 px，颜色取 `focus_halo_rgba`。距裁剪边界保留 `FOCUS_CLEARANCE = 4.0`。同步时设 `theme.focus_ring = false`，避免重复绘制，聚焦前后布局尺寸相同。
 

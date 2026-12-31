@@ -334,22 +334,13 @@ impl Workbench {
             let max_input = line * (available / line).floor().clamp(1., 5.);
             let can_send = !ed.draft.read(cx).value().trim().is_empty();
             let cancel = self
-                .icon_action(
-                    "cancel-comment",
-                    "x",
-                    cancel_label,
-                    false,
-                    cx,
-                    |s, w, cx| {
-                        s.cancel_comment(w, cx);
-                        cx.notify();
-                    },
-                )
+                .outlined_action("cancel-comment", Some("x"), cancel_label, cx, |s, w, cx| {
+                    s.cancel_comment(w, cx);
+                    cx.notify();
+                })
                 .debug_selector(|| "cancel-comment".into())
                 .h(button_height)
                 .px(button_pad - px(1.))
-                .border_1()
-                .border_color(rgb(self.theme.action_border()))
                 .bg(rgb(ui.bg_elevated));
             let submit = self
                 .primary_action(
@@ -394,7 +385,14 @@ impl Workbench {
                     div()
                         .debug_selector(|| "comment-input-ring".into())
                         .rounded(px(8.))
-                        .map(|d| field_border(d, self.theme.mode(), focused))
+                        .map(|d| {
+                            interactive_field_border(
+                                d,
+                                ed.draft.entity_id(),
+                                self.theme.mode(),
+                                focused,
+                            )
+                        })
                         .child(
                             div()
                                 .rounded(px(6.))

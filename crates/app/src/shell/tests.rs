@@ -743,6 +743,13 @@ fn filled_tabs_and_toggles_paint_the_host_wash_without_a_bottom_dash() {
                         .any(|q| q.bounds == bounds && q.background == rgb(wash).into()),
                     "{mode:?} {selector} missing active fill at {bounds:?}"
                 );
+                if selector.starts_with("title-toggle-") {
+                    assert!(
+                        quads.iter().any(|q| q.bounds == bounds
+                            && q.border_color == rgb(mode.surfaces().control_border).into()),
+                        "{mode:?} {selector} missing functional outline"
+                    );
+                }
                 assert!(
                     !quads.iter().any(|q| bounds.contains(&q.bounds.center())
                         && q.bounds.size == size(px(14.), px(2.)).scale(scale)),

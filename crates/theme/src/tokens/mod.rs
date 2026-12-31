@@ -24,8 +24,8 @@ mod english;
 mod gpui;
 #[cfg(feature = "gpui")]
 pub use gpui::{
-    field_border, focus_ring, focus_ring_shadow, input_frame, keyboard_focus, popup_frame,
-    popup_frame_compact, toggle_frame,
+    control_hover, field_border, focus_ring, focus_ring_shadow, input_frame,
+    interactive_field_border, keyboard_focus, popup_frame, popup_frame_compact, toggle_frame,
 };
 mod locale;
 #[cfg(feature = "gpui")]
@@ -126,7 +126,10 @@ const fn palette(mode: ThemeMode) -> UiColorTokens {
         bg_canvas,
         bg_paper: 0xFFFFFF,
         border_subtle: hairline,
-        border_strong: s.control_border,
+        border_strong: match mode {
+            ThemeMode::Dark => 0x4E525B,
+            ThemeMode::Light => 0xB8BEC8,
+        },
         text_primary,
         text_secondary: s.neutral,
         text_muted: mode.text_muted(),

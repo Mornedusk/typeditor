@@ -719,16 +719,15 @@ impl Workbench {
                     if text {
                         d.child(label)
                     } else {
-                        d.when(active, |d| d.border_1().border_color(rgb(ui.border_strong)))
-                            .child(icon(
-                                op.glyph(),
-                                16.,
-                                if active {
-                                    ui.text_primary
-                                } else {
-                                    ui.text_secondary
-                                },
-                            ))
+                        d.child(icon(
+                            op.glyph(),
+                            16.,
+                            if active {
+                                ui.text_primary
+                            } else {
+                                ui.text_secondary
+                            },
+                        ))
                     }
                 })
             }))

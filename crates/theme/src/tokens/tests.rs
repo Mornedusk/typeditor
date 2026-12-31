@@ -69,7 +69,7 @@ fn frame_palette() {
                 ui.text_primary,
                 ui.text_secondary,
                 ui.text_muted,
-                th.control_border()
+                ui.border_strong
             ],
             text
         );
@@ -132,10 +132,14 @@ fn luminance(rgb: Rgb) -> f64 {
     0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
-fn assert_contrast(foreground: Rgb, background: Rgb, minimum: f64) {
+fn contrast(foreground: Rgb, background: Rgb) -> f64 {
     let fg = luminance(foreground);
     let bg = luminance(background);
-    let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+    (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+}
+
+fn assert_contrast(foreground: Rgb, background: Rgb, minimum: f64) {
+    let ratio = contrast(foreground, background);
     assert!(
         ratio >= minimum,
         "#{foreground:06X} on #{background:06X} has contrast {ratio}, expected at least {minimum}"
@@ -152,7 +156,7 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
         assert_eq!(theme.icon_fg(), ui.text_secondary);
         assert_eq!(theme.link(), ui.accent_brand);
         assert_eq!(ui.accent_selected, s.active_bg(ui.bg_editor));
-        assert_eq!(ui.border_strong, s.control_border);
+        assert_ne!(ui.border_strong, s.control_border);
         assert_contrast(s.inlay_fg, s.inlay_bg, 4.5);
         if theme.mode() == ThemeMode::Dark {
             assert_eq!((s.inlay_fg, s.inlay_bg), (0xA2A5AA, 0x252830));
@@ -215,6 +219,36 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
         }
         assert_eq!(theme.selected_bg(), s.active_bg(s.popup_bg));
         assert_eq!(theme.selected_fg(), ui.text_primary);
+    }
+}
+
+#[test]
+fn functional_strokes_contrast_with_both_sides_of_each_control() {
+    for theme in MODES {
+        let ui = theme.ui();
+        let s = theme.mode().surfaces();
+        assert_eq!(theme.control_border(), s.control_border);
+        assert_ne!(s.control_border, s.control_border_hover);
+        for surface in [
+            ui.bg_window, // title and activity rail
+            ui.bg_sidebar,
+            ui.bg_editor, // settings sheet
+            ui.bg_canvas,
+            ui.bg_elevated, // composer and find fields
+            s.input_bg,
+            s.combo_bg,
+            s.popup_bg,
+            s.active_bg(ui.bg_window),
+            s.active_bg(ui.bg_sidebar),
+            s.active_bg(ui.bg_editor),
+            s.active_bg(ui.bg_elevated),
+        ] {
+            assert_contrast(s.control_border, surface, 3.);
+            assert_contrast(s.control_border_hover, surface, 3.);
+            assert!(
+                contrast(s.control_border_hover, surface) > contrast(s.control_border, surface)
+            );
+        }
     }
 }
 

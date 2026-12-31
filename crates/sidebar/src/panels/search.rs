@@ -69,8 +69,9 @@ impl ParentElement for Field {
 }
 impl RenderOnce for Field {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        typeditor_theme::tokens::field_border(
+        typeditor_theme::tokens::interactive_field_border(
             self.frame,
+            self.input.entity_id(),
             self.mode,
             self.input.focus_handle(cx).is_focused(w),
         )

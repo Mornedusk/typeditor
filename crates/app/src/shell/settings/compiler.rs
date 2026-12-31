@@ -102,6 +102,7 @@ impl Workbench {
                             .id(id)
                             .tab_index(0)
                             .cursor_text()
+                            .map(|d| control_hover(d, mode))
                             .focus_visible(move |d| focus_ring(d, mode))
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                             .on_click(cx.listener(move |s, _, w, cx| s.start_edit(field, w, cx)))

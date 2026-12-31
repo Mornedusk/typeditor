@@ -4,7 +4,7 @@ use Label as L;
 use std::hash::{Hash, Hasher};
 
 use gpui_component::{
-    FocusableExt, IndexPath, Sizable,
+    IndexPath, Sizable,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
 };
 
@@ -193,17 +193,14 @@ impl RenderOnce for Picker {
                 s.set_selected_index(self.selected.map(IndexPath::new), w, cx)
             });
         }
-        Select::new(&state)
-            .focus_ring(false)
-            .when(state.focus_handle(cx).contains_focused(w, cx), |d| {
-                focus_ring(d, self.mode)
-            })
+        let focused = state.focus_handle(cx).contains_focused(w, cx);
+        let select = Select::new(&state)
+            .appearance(false)
+            .border_0()
             .small()
-            .h(px(26.))
-            .rounded(px(ROW_RADIUS))
+            .h(px(24.))
             .pl(px(8.))
             .pr(px(6.))
-            .bg(rgb(self.mode.surfaces().combo_bg))
             .text_size(px(12.))
             .line_height(px(18.))
             .id(id)
@@ -211,7 +208,14 @@ impl RenderOnce for Picker {
             .placeholder(self.placeholder)
             .search_placeholder(self.search)
             .menu_max_h(px(250.))
-            .empty(move |_, _| div().p_2().child(self.empty.clone()))
+            .empty(move |_, _| div().p_2().child(self.empty.clone()));
+        interactive_property(
+            state.entity_id(),
+            self.mode,
+            self.mode.surfaces().combo_bg,
+            focused,
+        )
+        .child(select)
     }
 }
 
@@ -325,7 +329,7 @@ impl Workbench {
                     .size_full()
                     .px(px(6.))
                     .border_1()
-                    .border_color(rgb(self.theme.control_border()))
+                    .border_color(rgb(self.ui().border_strong))
                     .bg(rgb(self.theme.mode().surfaces().combo_bg))
                     .text_size(px(12.))
                     .child(value)
@@ -796,10 +800,15 @@ impl Workbench {
 }
 /// One outline encloses both the editor and any path actions.
 pub(super) fn property_frame<T: Styled>(frame: T, mode: ThemeMode, fill: u32) -> T {
-    field_border(frame, mode, false)
-        .h(px(26.))
-        .rounded(px(ROW_RADIUS))
-        .bg(rgb(fill))
+    property_surface(field_border(frame, mode, false), fill)
+}
+
+fn property_surface<T: Styled>(frame: T, fill: u32) -> T {
+    frame.h(px(26.)).rounded(px(ROW_RADIUS)).bg(rgb(fill))
+}
+
+fn interactive_property(id: EntityId, mode: ThemeMode, fill: u32, focused: bool) -> Stateful<Div> {
+    property_surface(interactive_field_border(row(), id, mode, focused), fill)
 }
 
 pub(super) fn input_frame(state: &Entity<InputState>, mode: ThemeMode) -> InputFrame {
@@ -847,14 +856,14 @@ impl InputFrame {
 impl RenderOnce for InputFrame {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         let focused = self.state.focus_handle(cx).is_focused(w);
-        let colors = self.mode.surfaces();
-        property_frame(row(), self.mode, colors.input_bg)
-            .when(focused, |d| focus_ring(d, self.mode))
-            .when(!focused, |d| {
-                d.hover(move |d| d.border_color(rgb(colors.checkbox_border)))
-            })
-            .child(div().min_w_0().flex_1().h_full().child(self.input))
-            .children(self.suffix)
+        interactive_property(
+            self.state.entity_id(),
+            self.mode,
+            self.mode.surfaces().input_bg,
+            focused,
+        )
+        .child(div().min_w_0().flex_1().h_full().child(self.input))
+        .children(self.suffix)
     }
 }
 

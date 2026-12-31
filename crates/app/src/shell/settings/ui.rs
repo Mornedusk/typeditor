@@ -736,10 +736,10 @@ impl Workbench {
             .border_color(rgb(ui.border_strong))
             .px(px(16.))
             .child(
-                self.action(
+                self.outlined_action(
                     "reset-settings",
+                    None,
                     self.settings.label(L::RestorePage),
-                    false,
                     cx,
                     move |s, w, cx| s.reset_page(page, w, cx),
                 )
@@ -748,8 +748,6 @@ impl Workbench {
                 .h(px(26.))
                 .rounded(px(BUTTON_RADIUS))
                 .bg(rgb(s.combo_bg))
-                .border_1()
-                .border_color(rgb(s.control_border))
                 .text_color(rgb(ui.text_primary))
                 .px(px(12.)),
             )

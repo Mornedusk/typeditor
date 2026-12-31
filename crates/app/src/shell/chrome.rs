@@ -329,6 +329,24 @@ impl Workbench {
         .when(!label.is_empty(), |d| d.child(label))
     }
 
+    pub(super) fn outlined_action(
+        &self,
+        id: impl Into<ElementId>,
+        glyph: Option<&'static str>,
+        label: impl Into<SharedString>,
+        cx: &mut Cx,
+        callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
+    ) -> Stateful<Div> {
+        let label = label.into();
+        let frame = self.action_frame(id, label.clone(), false, None, cx, Some(callback));
+        let button =
+            control_hover(frame, self.theme.mode()).border_color(rgb(self.theme.control_border()));
+        match glyph {
+            Some(glyph) => icon_caption(button, glyph, label, self.ui().text_secondary),
+            None => button.child(label),
+        }
+    }
+
     pub(super) fn icon_button(
         &self,
         id: impl Into<ElementId>,
@@ -493,6 +511,7 @@ impl Workbench {
                     .map(Hsla::from)
                     .unwrap_or_else(transparent_black),
             )
+            .when(active, |tab| control_hover(tab, self.theme.mode()))
             .when(!active, |tab| {
                 tab.hover(move |d| {
                     d.text_color(rgb(hover.foreground))
@@ -513,17 +532,7 @@ impl Workbench {
         cx: &mut Cx,
         run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        self.action_frame(
-            id,
-            "",
-            false,
-            (!active).then(|| self.theme.hover_surface(host)),
-            cx,
-            Some(run),
-        )
-        .relative()
-        .aria_toggled(active.into())
-        .when(active, |d| d.bg(rgb(self.theme.active_surface(host))))
+        self.tool_toggle(id, active, host, cx, Some(run)).relative()
     }
 
     pub(super) fn tool_toggle(

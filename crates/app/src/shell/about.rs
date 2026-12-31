@@ -141,23 +141,20 @@ impl Workbench {
         let ui = self.ui();
         let copied = self.overlay.about.feedback.is_some();
         let copy = self
-            .icon_action(
+            .outlined_action(
                 "copy-version",
-                if copied { "check" } else { "copy" },
+                Some(if copied { "check" } else { "copy" }),
                 self.settings.label(if copied {
                     L::Copied
                 } else {
                     L::CopyVersionInfo
                 }),
-                false,
                 cx,
                 Self::copy_version_info,
             )
             .debug_selector(|| "copy-version".into())
             .tab_index(0)
             .h(px(26.))
-            .border_1()
-            .border_color(rgb(ui.border_strong))
             .bg(rgb(ui.bg_elevated));
         let name = row()
             .gap(px(8.))

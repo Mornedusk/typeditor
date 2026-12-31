@@ -438,7 +438,6 @@ impl Workbench {
             .occlude()
             .w(px((width - 36.).clamp(0., 480.)))
             .p(px(5.))
-            .border_color(rgb(mode.surfaces().control_border))
             .text_color(rgb(ui.text_primary))
             .child(row().gap(px(4.)).child(expand).child(lines))
             .into_any_element();
@@ -529,6 +528,14 @@ mod tests {
                 })
             });
             assert_eq!(frames[0], frames[1]);
+            let query = v.debug_bounds("find-query").unwrap();
+            let host = v.debug_bounds("find-widget").unwrap();
+            v.simulate_mouse_move(query.center(), None, Default::default());
+            v.run_until_parked();
+            v.update(|w, cx| {
+                let hover = shell.read(cx).theme.mode().surfaces().control_border_hover;
+                crate::shell::tests::assert_field_paint(w, query, host, hover);
+            });
             app.quit();
         }
     }

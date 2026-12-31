@@ -95,6 +95,8 @@ impl AssistantState {
             }
         });
         Self {
+            #[cfg(test)]
+            trigger_layout: Default::default(),
             chat: Default::default(),
             slash: None,
             review: Default::default(),
@@ -624,6 +626,7 @@ impl Workbench {
             .gap(px(GAP))
             .rounded(px(ISLAND_RADIUS))
             .map(|d| field_border(d, mode, focus >= 1.))
+            .when(focus == 0., |d| control_hover(d, mode))
             .when(focus > 0. && focus < 1., |d| {
                 let mut halo = typeditor_theme::tokens::focus_ring_shadow(mode);
                 halo.color = halo.color.opacity(focus);

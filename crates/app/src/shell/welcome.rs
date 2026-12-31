@@ -477,15 +477,13 @@ impl Workbench {
                 };
                 let run =
                     move |s: &mut Self, w: &mut Window, cx: &mut Cx| s.home_action(key, w, cx);
-                self.icon_action(id, g, label, false, cx, run)
+                self.outlined_action(id, Some(g), label, cx, run)
                     .when(key == K::NewTypstProject, |d| {
                         d.debug_selector(|| "welcome-new".into())
                     })
                     .when(key == K::OpenFolder, |d| {
                         d.debug_selector(|| "welcome-open".into())
                     })
-                    .border_1()
-                    .border_color(rgb(ui.border_strong))
                     .text_color(rgb(ui.text_primary))
                     .tab_index(0)
                     .h(px(26.))

@@ -67,7 +67,7 @@ impl FileKind {
             .relative()
             .flex_shrink_0()
             .size(px(16.))
-            .text_color(rgb(palette.icon(role)))
+            .text_color(rgb(mode.file_icon(role)))
             .child(icon(glyph))
             .when(main && self == Self::Typst, |d| {
                 d.child(
@@ -571,7 +571,7 @@ pub(super) fn package_version(mode: ThemeMode) -> Div {
         .h(px(20.))
         .line_height(px(18.))
         .border_1()
-        .border_color(rgb(palette.control_border()))
+        .border_color(rgb(ui.border_strong))
         .px(px(6.))
         .rounded(px(ROW_RADIUS))
         .bg(rgb(ui.bg_window))
@@ -624,7 +624,7 @@ mod tests {
                     let mut icon = FileKind::document_icon(path, main, mode);
                     assert_eq!(
                         icon.style().text.color,
-                        Some(rgb(mode.surfaces().icon(expected.1)).into())
+                        Some(rgb(mode.file_icon(expected.1)).into())
                     );
                 }
             }

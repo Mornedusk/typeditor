@@ -262,7 +262,8 @@ struct WelcomeState {
 }
 
 struct ActivityState {
-    hud: Option<Entity<perf_hud::HudSamples>>,
+    frames: Entity<perf_hud::HudSamples>,
+    hud: Option<Entity<perf_hud::HudDetails>>,
     started: Instant,
     pending: bool,
     perf: PerfSnapshot,
@@ -362,6 +363,7 @@ impl ActivityState {
         .detach();
         Self {
             started,
+            frames: cx.new(|_| perf_hud::HudSamples::default()),
             hud: None,
             pending: false,
             perf: PerfSnapshot::default(),

@@ -98,28 +98,60 @@ const REFRESH: Duration = Duration::from_millis(250);
 const HISTORY: usize = 240;
 const EDGE: f32 = 10.;
 const BOTTOM: f32 = METRICS.status_bar_height + 6.;
-const UI_BUDGET_MS: f64 = 3.5;
+pub(super) const UI_BUDGET_MS: f64 = 3.5;
 const PADDING: f32 = 12.;
 const GAP: f32 = 12.;
 const HEADER: f32 = 28.;
 const ROW: f32 = 24.;
 const SHELL: f32 = 2. * (PADDING + 1.);
 
-/// Scoped to consecutive frames displaying this HUD. The clock starts at
-/// workbench render and stops at HUD paint. This measures UI work, excluding
-/// idle time between frames and asynchronous GPU presentation.
+/// Only the popup owns process data, background requests and table refreshes.
 #[derive(Default)]
-pub(super) struct HudSamples {
+pub(super) struct HudDetails {
     inflight: bool,
     processes: Vec<Process>,
-    frames: VecDeque<Duration>,
     refreshed: Option<Instant>,
     over_budget: bool,
     rows: Vec<(SharedString, SharedString)>,
 }
 
+/// Sample render to paint, excluding idle time and asynchronous presentation.
+/// Never notify or request a frame from paint. The next render reads the sample.
+pub(super) fn frame_probe(samples: Entity<HudSamples>, start: Instant) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, _, cx| {
+            let now = Instant::now();
+            samples.update(cx, |hud, _| hud.observe(now, now.duration_since(start)));
+        },
+    )
+    .absolute()
+    .size(px(1.))
+}
+
+#[derive(Default)]
+pub(super) struct HudSamples {
+    warmed_up: bool,
+    frames: VecDeque<Duration>,
+    live: Option<(Instant, f64)>,
+}
+
 impl HudSamples {
-    fn observe(&mut self, elapsed: Duration) {
+    pub(super) fn live_frame_ms(&self) -> Option<f64> {
+        self.live.map(|(_, ms)| ms)
+    }
+
+    fn observe(&mut self, now: Instant, elapsed: Duration) {
+        if !self.warmed_up {
+            self.warmed_up = true;
+            return;
+        }
+        if self
+            .live
+            .is_none_or(|(last, _)| now.saturating_duration_since(last) >= REFRESH)
+        {
+            self.live = Some((now, elapsed.as_secs_f64() * 1000.));
+        }
         if self.frames.len() >= HISTORY {
             self.frames.pop_front();
         }
@@ -131,9 +163,13 @@ impl HudSamples {
         let (_, value, _) = frames.select_nth_unstable(rank);
         Some(value.as_secs_f64() * 1000.)
     }
+}
+
+impl HudDetails {
     fn refresh(
         &mut self,
         now: Instant,
+        samples: &HudSamples,
         rows: impl FnOnce(Option<f64>) -> Vec<(SharedString, SharedString)>,
     ) -> bool {
         if self
@@ -142,7 +178,7 @@ impl HudSamples {
         {
             return false;
         }
-        let p99 = self.p99();
+        let p99 = samples.p99();
         let over_budget = p99.is_some_and(|ms| ms > UI_BUDGET_MS);
         let rows = rows(p99);
         let changed = self.rows != rows || self.over_budget != over_budget;
@@ -360,8 +396,9 @@ impl Workbench {
                     if !s.overlay.hud || ProcessQuery::capture(s) != request {
                         return false;
                     }
-                    let changed = hud.refresh(Instant::now(), |p99| s.measurements(p99, cx))
-                        || hud.processes != processes;
+                    let changed = hud.refresh(Instant::now(), s.activity.frames.read(cx), |p99| {
+                        s.measurements(p99, cx)
+                    }) || hud.processes != processes;
                     hud.processes = processes;
                     changed
                 });
@@ -451,7 +488,7 @@ impl Workbench {
         );
         rows
     }
-    pub(super) fn performance(&self, w: &mut Window, start: Instant, cx: &mut Cx) -> Div {
+    pub(super) fn performance(&self, w: &mut Window, cx: &mut Cx) -> Div {
         let size = w.viewport_size();
         let width = (f32::from(size.width) - 2. * EDGE).clamp(0., 436.);
         let height = (f32::from(size.height) - BOTTOM - EDGE).max(0.);
@@ -460,7 +497,9 @@ impl Workbench {
         };
         if samples.read(cx).rows.is_empty() {
             samples.update(cx, |h, cx| {
-                h.rows = self.measurements(None, cx);
+                let p99 = self.activity.frames.read(cx).p99();
+                h.over_budget = p99.is_some_and(|ms| ms > UI_BUDGET_MS);
+                h.rows = self.measurements(p99, cx);
             });
         }
         let table = self.metrics_table(width, height, samples.read(cx));
@@ -480,7 +519,6 @@ impl Workbench {
             surface::PopoverOrigin::AnchoredBottom(BOTTOM),
         )
         .debug_selector(|| "performance-hud".into())
-        .border_color(rgb(self.theme.mode().surfaces().control_border))
         .right(px(EDGE))
         .w(px(width))
         .max_h(px(height))
@@ -502,17 +540,6 @@ impl Workbench {
                 .child(close),
         )
         .child(table)
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |_, _, _, cx| {
-                    let elapsed = start.elapsed();
-                    samples.update(cx, |hud, _| hud.observe(elapsed));
-                },
-            )
-            .absolute()
-            .size(px(1.)),
-        )
     }
 
     fn metric_group(&self, title: &'static str) -> Div {
@@ -538,7 +565,7 @@ impl Workbench {
         ]
     }
 
-    fn memory_card(&self, width: f32, hud: &HudSamples) -> Div {
+    fn memory_card(&self, width: f32, hud: &HudDetails) -> Div {
         let colors = resource_colors(self.theme);
         let labels = self.process_labels();
         let rss = resources(&hud.processes);
@@ -623,7 +650,7 @@ impl Workbench {
         }
         card
     }
-    fn metrics_table(&self, width: f32, height: f32, hud: &HudSamples) -> Stateful<Div> {
+    fn metrics_table(&self, width: f32, height: f32, hud: &HudDetails) -> Stateful<Div> {
         let width = (width - SHELL - 10.).max(0.);
         let compact = width < 360.;
         let label_width = 142_f32.min((width - GAP) * 0.48);
@@ -775,7 +802,8 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, HISTORY, HudSamples, Instant, REFRESH, Theme, ThemeMode, resource_colors,
+        Duration, HISTORY, HudDetails, HudSamples, Instant, REFRESH, Theme, ThemeMode,
+        resource_colors,
     };
 
     #[test]
@@ -791,32 +819,49 @@ mod tests {
 
     #[test]
     fn ui_budget_is_strict_and_sampled_with_the_value() {
-        let mut hud = HudSamples::default();
+        let mut hud = HudDetails::default();
+        let mut samples = HudSamples::default();
         let now = Instant::now();
-        hud.observe(Duration::from_micros(3500));
-        hud.refresh(now, |_| vec![]);
+        samples.observe(now, Duration::from_secs(1));
+        samples.observe(now, Duration::from_micros(3500));
+        hud.refresh(now, &samples, |_| vec![]);
         assert!(!hud.over_budget);
-        hud.observe(Duration::from_micros(3501));
-        hud.refresh(now + REFRESH, |_| vec![]);
+        samples.observe(now + REFRESH, Duration::from_micros(3501));
+        hud.refresh(now + REFRESH, &samples, |_| vec![]);
         assert!(hud.over_budget);
+    }
+
+    #[test]
+    fn live_frame_skips_cold_start_and_throttles_only_the_readout() {
+        let mut samples = HudSamples::default();
+        let now = Instant::now();
+        samples.observe(now, Duration::from_secs(1));
+        assert_eq!(samples.live_frame_ms(), None);
+        assert_eq!(samples.p99(), None);
+        samples.observe(now, Duration::from_micros(1250));
+        samples.observe(now + Duration::from_millis(249), Duration::from_millis(12));
+        assert_eq!(samples.live_frame_ms(), Some(1.25));
+        assert_eq!(samples.p99(), Some(12.));
+        samples.observe(now + REFRESH, Duration::from_millis(9));
+        assert_eq!(samples.live_frame_ms(), Some(9.));
     }
 
     #[test]
     fn hud_samples_are_bounded_and_refresh_at_most_four_times_per_second() {
         let mut samples = HudSamples::default();
-        assert_eq!(samples.p99(), None);
-        for ms in 1..=HISTORY + 1 {
-            samples.observe(Duration::from_millis(ms as u64));
+        let mut hud = HudDetails::default();
+        let now = Instant::now();
+        for ms in 0..=HISTORY + 1 {
+            samples.observe(now, Duration::from_millis(ms as u64));
         }
         assert_eq!(samples.frames.len(), HISTORY);
         assert_eq!(samples.p99(), Some(239.));
-        let now = Instant::now();
-        samples.refresh(now, |_| Vec::new());
-        samples.refresh(now + Duration::from_millis(249), |_| {
+        hud.refresh(now, &samples, |_| Vec::new());
+        hud.refresh(now + Duration::from_millis(249), &samples, |_| {
             panic!("early refresh")
         });
-        samples.refresh(now + REFRESH, |_| vec![("a".into(), "b".into())]);
-        assert_eq!(samples.rows.len(), 1);
+        hud.refresh(now + REFRESH, &samples, |_| vec![("a".into(), "b".into())]);
+        assert_eq!(hud.rows.len(), 1);
     }
 }
 
@@ -911,6 +956,31 @@ fn process_sampling_requires_a_running_child() -> std::io::Result<()> {
     assert_eq!(exited[0].pid, std::process::id());
     assert!(exited[0].rss > 0);
     Ok(())
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn closed_hud_samples_rendered_frames_without_scheduling_idle_activity() {
+    let _guard = super::tests::WORKFLOW.lock();
+    let (_temp, app, mut v, shell) = super::tests::project_window("= Heading");
+    let count = |v: &mut gpui::VisualTestContext| {
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(!s.overlay.hud && s.activity.hud.is_none());
+            assert!(!s.activity.pending);
+            s.activity.frames.read(cx).frames.len()
+        })
+    };
+    // Let the one-shot build check expire before testing an idle window.
+    v.executor().advance_clock(Duration::from_secs(2));
+    let before = count(&mut v);
+    v.update(|_, cx| shell.update(cx, |_, cx| cx.notify()));
+    let painted = count(&mut v);
+    assert!(painted > before);
+    v.executor().advance_clock(Duration::from_secs(2));
+    assert_eq!(count(&mut v), painted);
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

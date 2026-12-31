@@ -21,11 +21,11 @@
 | `input_bg` | #1E1F22 | #FFFFFF |
 | `combo_bg` | #2B2D30 | #FFFFFF |
 | `tree_selected_bg` | #2E436E | #D4E2FF |
-| `border_subtle` | #2B2E36 | #D1D6DF |
-| `border_strong` | #4E525B | #B8BEC8 |
-| `control_border` | #78808C | #707885 |
-| `control_border_hover` | #9199A6 | #565E6B |
-| `checkbox_border` | #686D78 | #7C8390 |
+| `border_subtle` | #2F3136 | #E1E4EA |
+| `border_strong` | #393B40 | #CFD4DE |
+| `control_border` | #4E5157 | #C2C8D2 |
+| `control_border_hover` | #62666F | #9EA6B3 |
+| `checkbox_border` | #585C64 | #9DA5B2 |
 | `active_wash` | #637B9A | #708EB8 |
 | `text_primary` | #DFE3EB | #222630 |
 | `text_secondary`、`neutral` | #B9C0CE | #404753 |
@@ -93,7 +93,11 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 
 ### 钴蓝色柔边焦点环与滚动条
 
-面板分隔线、菜单分组线和装饰性细线使用 `border_subtle` 或 `border_strong`。嵌入式可交互控件（输入框、选择器、助手编辑框、已激活的面板开关）使用 `control_border`，悬停时使用 `control_border_hover`；两态边线对其内侧填充与静态主题宿主（及选中态实际叠色背景）均须达到 3.0:1 对比度。浮层与模态框外框使用 `control_border`（相对内侧 `popup_bg` / 对话框底面达到 3.0:1），并配合层级投影与模态遮罩与任意文档或遮罩外侧背景分离。
+JetBrains CLion 风格的单色边线按用途分级。Dark 的相对亮度满足 `border_subtle < border_strong < control_border < control_border_hover`，Light 顺序相反。
+
+- 内部分隔线用 `border_subtle`。岛屿、下拉与级联菜单、补全窗口、浮动工具栏、性能 HUD 和模态对话框统一使用 1 px `border_strong`。浮层保留投影，对话框另有遮罩。
+- 输入框、组合框、助手编辑框和次级按钮静止时用 `control_border`，悬停时用 `control_border_hover`。方形复选框使用 `checkbox_border`。
+- 活动栏、布局、面板与预览工具栏的开关由 `toggle_frame` 预留透明边线。选中时以 `active_bg(host)` 填充，悬停保留该底色，活动栏另有指示条。仅在键盘焦点可见时显示钴蓝焦点环。
 
 `crates/theme/src/tokens/gpui.rs` 中 `field_border` 和 `keyboard_focus` 在静止时已预留 1.0 px 边线。`focus_ring` 仅改内边颜色为 #3574F0，叠加 `focus_ring_shadow` 的 `BoxShadow`，偏移 (0, 0)，模糊半径 3.0 px，扩展 1.5 px，颜色取 `focus_halo_rgba`。距裁剪边界保留 `FOCUS_CLEARANCE = 4.0`。同步时设 `theme.focus_ring = false`，避免重复绘制，聚焦前后布局尺寸相同。
 
@@ -120,11 +124,23 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 
 | 入口 | 资源与渲染约束 |
 |---|---|
-| `crates/app/src/shell/assets.rs` | `crates/app/assets/icons/mark-brand.svg` 保留 `Te_` 多边形轮廓与原色，按物理尺寸生成 `RenderImage`。 |
+| `crates/app/src/shell/assets.rs` | `crates/app/assets/icons/mark-brand.svg` 保留 `Te_` 多边形轮廓与原色，标题栏边长 24 px。白色字标统一采用几何精度渲染，`e` 的字腔高 4 个设计单位。Windows 的 `typeditor.ico` 由同一 SVG 生成。 |
 | `crates/app/src/shell/brand_icons.rs` | `crates/app/assets/icons/` 下的 `brand-agy.svg`、`brand-codex.svg`、`brand-codex-light.svg`、`brand-dsh.svg` 按主题选取，按 `round(逻辑边长 × scale_factor)` 光栅化为 `RenderImage`，保留原始填色。 |
-| `assets.rs` · `optical_masks_are_addressable_and_unique` | 单色遮罩使用 16×16 viewBox、`fill="none"`、黑色描边、`stroke-width="1.5"`、圆端点与圆连接。仅 `play`、`stop`、`radio`、`dirty`、`more-horizontal`、`main-mark` 使用黑色实心填充且无描边。 |
+| `assets.rs` · `optical_masks_are_addressable_and_unique` | 单色遮罩使用 16×16 viewBox。文件和文件夹采用 1.1 px 黑色描边、平端点与斜接角，直边优先对齐半像素。文件夹内用 14% 不透明度的同色填充。其他线性图标使用 1.5 px 黑色描边、圆端点与圆连接。仅 `play`、`stop`、`radio`、`dirty`、`more-horizontal`、`main-mark` 使用黑色实心填充且无描边。 |
 
-DeepSeek 的 `brand-dsh.svg` 使用同一鲸鱼轮廓，Light 采用 `cobalt` 渐变，Dark 采用更亮的 `night` 渐变。文件树、标签和面包屑共用 JetBrains ExpUI 风格的 `FileKind` 图标。Typst 使用 Teal，主入口有专用标记。图像、PDF、BibTeX、Markdown 和配置文件分别使用 Emerald、Crimson、Amber、Azure 和 Violet，文件夹与通用附件使用 Neutral。
+全彩标志用 `image_size` 共用一次取整结果。物理边长为 `round(逻辑边长 × scale_factor)`，图像布局边长为该值除以 `scale_factor`。DeepSeek 的 `brand-dsh.svg` 使用同一鲸鱼轮廓，Light 采用 `cobalt` 渐变，Dark 采用更亮的 `night` 渐变。
+
+文件树、标签与面包屑共用 16×16 的 `FileKind` 图标。`ThemeMode::file_icon` 独立解析低饱和度 ExpUI 色，保留上表文字、诊断和语法角色的对比度。两主题在 `bg_sidebar` 与 `bg_window` 上均须达到 4.5:1。
+
+| 文件标记 | 角色 | Dark | Light |
+|---|---|---|---|
+| 文件夹、通用折角页 | Neutral | #9AA1AE | #58606E |
+| Typst 折角页与 T，主入口右下留空叠加蓝色菱形 | Teal | #56B2AC | #1E6F6B |
+| PDF 折角页与双横线 | Crimson | #D87A7C | #A8343C |
+| BibTeX 书脊与索引 | Amber | #C8A05A | #825A16 |
+| Markdown 的 M↓ | Azure | #6FA0E3 | #275CA3 |
+| 配置文件花括号 | Violet | #A596D6 | #5D459B |
+| 图像边框、山脊与圆点 | Emerald | #69B082 | #236D42 |
 
 性能 HUD 的 RSS 分段按进程互斥归类。Typeditor、Tinymist 和助手分别使用 Blue、Teal、Violet。进程边界与 RAM 自适应缓存、自动渲染线程设置见[工作台](06-workbench-shell-and-controls.md)。
 

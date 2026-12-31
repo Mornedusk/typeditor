@@ -88,13 +88,14 @@ struct HarnessMark(Mark, f32);
 
 impl RenderOnce for HarnessMark {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        let edge = DevicePixels((self.1 * w.scale_factor()).round() as i32);
+        let (edge, logical) = super::assets::image_size(self.1, w.scale_factor());
         match w.use_asset::<AssetLogger<Mark>>(&(self.0, edge), cx) {
             Some(Ok(image)) => img(image)
                 .debug_selector(|| format!("harness-image-{:?}", self.0))
-                .size_full()
+                .size(logical)
+                .flex_shrink_0()
                 .into_any_element(),
-            _ => div().size_full().into_any_element(),
+            _ => div().size(logical).flex_shrink_0().into_any_element(),
         }
     }
 }
@@ -118,6 +119,9 @@ pub(super) fn harness_icon(
     match Mark::lookup(adapter_id, icon_id) {
         Some(mark) => div()
             .size(px(size_px))
+            .flex()
+            .items_center()
+            .justify_center()
             .flex_shrink_0()
             .child(HarnessMark(mark.for_theme(is_light), size_px)),
         None => chrome::command_icon("assistant", size_px, fallback_color),

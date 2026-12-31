@@ -32,7 +32,7 @@ fn settings_ink_and_focus_are_distinct_from_resting_outlines() {
         .theme();
         let ui = theme.ui();
         let s = theme.mode().surfaces();
-        assert_eq!(ui.border_strong, theme.pair(0x4E525B, 0xB8BEC8));
+        assert_eq!(ui.border_strong, theme.pair(0x393B40, 0xCFD4DE));
         assert_ne!(s.focus, s.control_border);
         for bg in [
             ui.bg_sidebar,

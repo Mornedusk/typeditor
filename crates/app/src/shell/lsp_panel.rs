@@ -1969,7 +1969,10 @@ mod tests {
             );
             let dot = v.debug_bounds("status-dot-lsp").expect("ready badge");
             assert_eq!(dot.size, size(px(6.), px(6.)));
-            assert_eq!(dot.center() - button.origin, point(px(21.), px(7.)));
+            assert_eq!(
+                dot.center() - button.origin,
+                point(button.size.width - px(7.), px(7.))
+            );
             v.update(|_, cx| {
                 let s = shell.read(cx);
                 assert_eq!(s.session.drawer.tab, Page::Lsp);

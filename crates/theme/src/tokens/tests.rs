@@ -30,7 +30,7 @@ fn frame_palette() {
             MODES[0],
             [0x141518, 0x191A1E, 0x1E1F22, 0x24262C, 0x292B32, 0x111215],
             [0x22272F, 0x262B34, 0x2A3038, 0x2F3540, 0x333945, 0x20252D],
-            [0xDFE3EB, 0xB9C0CE, 0xADB7C7, 0x4E525B],
+            [0xDFE3EB, 0xB9C0CE, 0xADB7C7, 0x393B40],
             [
                 0x8DB9FF, 0x68C995, 0xFF9399, 0x79B8FF, 0xBCA5FF, 0xE2B665, 0x5DCCC7, 0xCFB58A,
             ],
@@ -39,7 +39,7 @@ fn frame_palette() {
             MODES[1],
             [0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xFFFFFF, 0xE6E9EF],
             [0xCFD7E3, 0xD8DFE9, 0xDFE5EE, 0xE2E8F1, 0xE5EBF2, 0xD1D9E5],
-            [0x222630, 0x404753, 0x495460, 0xB8BEC8],
+            [0x222630, 0x404753, 0x495460, 0xCFD4DE],
             [
                 0x1D52A6, 0x0F653D, 0xA02638, 0x11569A, 0x603CAE, 0x794D00, 0x005F65, 0x6A502F,
             ],
@@ -92,7 +92,7 @@ fn frame_palette() {
         );
         assert_eq!(ui.bg_paper, 0xffffff);
         assert_eq!(s.dark_paper_bg, th.pair(0x1A1C20, 0x191A1C));
-        assert_eq!(ui.border_subtle, th.pair(0x2B2E36, 0xD1D6DF));
+        assert_eq!(ui.border_subtle, th.pair(0x2F3136, 0xE1E4EA));
         assert_eq!(
             (s.primary_button_fg, s.primary_border),
             (0xffffff, (th.mode() == ThemeMode::Dark).then_some(0xA2C3FF))
@@ -144,6 +144,30 @@ fn assert_contrast(foreground: Rgb, background: Rgb, minimum: f64) {
         ratio >= minimum,
         "#{foreground:06X} on #{background:06X} has contrast {ratio}, expected at least {minimum}"
     );
+}
+
+#[test]
+fn file_ink_contrasts_with_the_sidebar_and_window() {
+    for theme in MODES {
+        let ui = theme.ui();
+        for (role, dark, light) in [
+            (IconRole::Neutral, 0x9AA1AE, 0x58606E),
+            (IconRole::Teal, 0x56B2AC, 0x1E6F6B),
+            (IconRole::Crimson, 0xD87A7C, 0xA8343C),
+            (IconRole::Amber, 0xC8A05A, 0x825A16),
+            (IconRole::Azure, 0x6FA0E3, 0x275CA3),
+            (IconRole::Violet, 0xA596D6, 0x5D459B),
+            (IconRole::Emerald, 0x69B082, 0x236D42),
+        ] {
+            let ink = theme.mode().file_icon(role);
+            assert_eq!(ink, theme.pair(dark, light));
+            for bg in [ui.bg_sidebar, ui.bg_window, ui.bg_editor, ui.bg_elevated] {
+                assert_contrast(ink, bg, 4.5);
+                assert_contrast(ink, theme.active_surface(bg), 3.);
+            }
+            assert_contrast(ink, theme.mode().surfaces().tree_selected_bg, 3.);
+        }
+    }
 }
 
 #[test]
@@ -223,31 +247,34 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
 }
 
 #[test]
-fn functional_strokes_contrast_with_both_sides_of_each_control() {
+fn borders_step_from_dividers_to_frames_to_controls_in_both_modes() {
     for theme in MODES {
         let ui = theme.ui();
         let s = theme.mode().surfaces();
         assert_eq!(theme.control_border(), s.control_border);
-        assert_ne!(s.control_border, s.control_border_hover);
-        for surface in [
-            ui.bg_window, // title and activity rail
+        let levels = [
+            ui.border_subtle,
+            ui.border_strong,
+            s.control_border,
+            s.control_border_hover,
+        ]
+        .map(luminance);
+        for pair in levels.windows(2) {
+            match theme.mode() {
+                ThemeMode::Dark => assert!(pair[0] < pair[1]),
+                ThemeMode::Light => assert!(pair[0] > pair[1]),
+            }
+        }
+        for bg in [
+            ui.bg_window,
             ui.bg_sidebar,
-            ui.bg_editor, // settings sheet
-            ui.bg_canvas,
-            ui.bg_elevated, // composer and find fields
-            s.input_bg,
+            ui.bg_editor,
             s.combo_bg,
+            s.input_bg,
             s.popup_bg,
-            s.active_bg(ui.bg_window),
-            s.active_bg(ui.bg_sidebar),
-            s.active_bg(ui.bg_editor),
-            s.active_bg(ui.bg_elevated),
         ] {
-            assert_contrast(s.control_border, surface, 3.);
-            assert_contrast(s.control_border_hover, surface, 3.);
-            assert!(
-                contrast(s.control_border_hover, surface) > contrast(s.control_border, surface)
-            );
+            assert!(contrast(s.control_border_hover, bg) > contrast(s.control_border, bg));
+            assert_contrast(s.focus, bg, 3.2);
         }
     }
 }

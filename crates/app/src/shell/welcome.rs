@@ -675,6 +675,7 @@ mod tests {
                 })
             });
             v.run_until_parked();
+            assert_eq!(idle, if light { 0xC2C8D2 } else { 0x4E5157 });
             let geometry = [idle, 0x3574F0].map(|color| {
                 if color == 0x3574F0 {
                     v.update(|w, cx| w.focus(&input.focus_handle(cx), cx));

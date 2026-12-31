@@ -1,5 +1,5 @@
 use super::*;
-use typeditor_theme::tokens::{ISLAND_GAP, RAIL_BUTTON_SIZE};
+use typeditor_theme::tokens::{ISLAND_GAP, RAIL_BUTTON_SIZE, RAIL_ICON_SIZE};
 
 use typeditor_theme::contracts::PANE_PADDING_X;
 
@@ -704,7 +704,10 @@ impl Workbench {
             .px_0()
             .relative()
             .tab_index(0)
-            .child(icon(glyph, 18., ui.text_secondary));
+            .child(
+                icon(glyph, RAIL_ICON_SIZE, ui.text_secondary)
+                    .debug_selector(move || format!("rail-icon-{glyph}")),
+            );
         self.badge(button, glyph, signal, selected, 3.)
     }
     fn source(&self, cx: &mut Cx) -> Div {
@@ -1347,13 +1350,12 @@ impl Render for Workbench {
             assistant_width,
             ..
         } = self.layout.grid;
-        let hud_start = self.motion.hud.mounted().then_some(start);
         if !self.overlay.hud || self.session.project.is_none() {
             if !self.motion.hud.mounted() || self.session.project.is_none() {
                 self.activity.hud = None;
             }
         } else if self.activity.hud.is_none() {
-            self.activity.hud = Some(cx.new(|_| perf_hud::HudSamples::default()));
+            self.activity.hud = Some(cx.new(|_| perf_hud::HudDetails::default()));
             self.poll_hud(cx);
         }
         let mounted = self.motion.assistant_dock.mounted();
@@ -1395,9 +1397,9 @@ impl Render for Workbench {
                     .child(self.assistant_slot(assistant_width, assistant_slot, cx)),
             );
         }
-        if let Some(start) = hud_start.filter(|_| self.session.project.is_some()) {
+        if self.motion.hud.mounted() && self.session.project.is_some() {
             root = root.child(surface::interactive(
-                self.performance(w, start, cx),
+                self.performance(w, cx),
                 self.motion.hud.effectively_open(),
             ));
         }
@@ -1405,6 +1407,7 @@ impl Render for Workbench {
             root = root.children(self.review_overlays(w, cx));
         }
         self.overlays(root, w, cx)
+            .child(perf_hud::frame_probe(self.activity.frames.clone(), start))
     }
 }
 

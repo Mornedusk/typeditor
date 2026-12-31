@@ -1202,12 +1202,12 @@ mod tests {
             let theme = Theme::new(mode);
             let ui = theme.ui();
             let active = theme.active_surface(ui.bg_sidebar);
-            let edge = theme.control_border();
-            assert_eq!(edge, theme.pair(0x78808C, 0x707885));
+            let edge = ui.border_strong;
+            assert_eq!(edge, theme.pair(0x393B40, 0xCFD4DE));
             for id in ["cache", "registry"] {
                 let mut toggle = Sidebar::package_toggle(mode, id, id.into(), true);
                 assert_eq!(toggle.style().background, Some(rgb(active).into()));
-                assert_eq!(toggle.style().border_color, Some(rgb(edge).into()));
+                assert_eq!(toggle.style().border_color, Some(gpui::transparent_black()));
             }
             let mut version = super::rows::package_version(mode);
             assert_eq!(version.style().border_color, Some(rgb(edge).into()));
@@ -1228,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn outline_filters_share_neutral_ink_and_an_outlined_sidebar_selection() {
+    fn outline_filters_share_neutral_ink_and_a_filled_sidebar_selection() {
         use gpui::{Styled, rgb};
         use typeditor_theme::{
             contracts::{ThemeMode, ThemeProvider},
@@ -1245,10 +1245,7 @@ mod tests {
                 assert_eq!(active.style().background, Some(rgb(wash).into()));
                 assert_eq!(idle.style().background, None);
                 let tint = mode.surfaces().neutral;
-                assert_eq!(
-                    active.style().border_color,
-                    Some(rgb(mode.surfaces().control_border).into())
-                );
+                assert_eq!(active.style().border_color, Some(gpui::transparent_black()));
                 assert_eq!(idle.style().border_color, Some(gpui::transparent_black()));
                 assert_eq!(idle.style().border_widths, active.style().border_widths);
                 assert!(idle.style().box_shadow.is_none());

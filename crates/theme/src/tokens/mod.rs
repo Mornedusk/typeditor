@@ -112,10 +112,10 @@ const fn palette(mode: ThemeMode) -> UiColorTokens {
     let (bg_window, bg_sidebar, bg_editor, bg_elevated, bg_canvas, text_primary, hairline) =
         match mode {
             ThemeMode::Dark => (
-                0x141518, 0x191A1E, 0x1E1F22, 0x24262C, 0x111215, 0xDFE3EB, 0x2B2E36,
+                0x141518, 0x191A1E, 0x1E1F22, 0x24262C, 0x111215, 0xDFE3EB, 0x2F3136,
             ),
             ThemeMode::Light => (
-                0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xE6E9EF, 0x222630, 0xD1D6DF,
+                0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xE6E9EF, 0x222630, 0xE1E4EA,
             ),
         };
     UiColorTokens {
@@ -127,8 +127,8 @@ const fn palette(mode: ThemeMode) -> UiColorTokens {
         bg_paper: 0xFFFFFF,
         border_subtle: hairline,
         border_strong: match mode {
-            ThemeMode::Dark => 0x4E525B,
-            ThemeMode::Light => 0xB8BEC8,
+            ThemeMode::Dark => 0x393B40,
+            ThemeMode::Light => 0xCFD4DE,
         },
         text_primary,
         text_secondary: s.neutral,

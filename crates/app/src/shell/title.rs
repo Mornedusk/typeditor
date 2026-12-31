@@ -804,7 +804,7 @@ impl Workbench {
                 div()
                     .debug_selector(|| "title-brand-mark".into())
                     .flex_shrink_0()
-                    .child(assets::BrandMark(22.)),
+                    .child(assets::BrandMark(BRAND_EDGE)),
             )
             .child(self.main_menu_button(plan.project == 0. && self.session.project.is_some(), cx));
         let Some(project) = self.session.project.as_ref() else {
@@ -907,7 +907,8 @@ impl BuildControl {
 }
 
 const BUTTON: f32 = 26.;
-const BRAND_MENU: f32 = 22. + 8. + BUTTON;
+const BRAND_EDGE: f32 = 24.;
+const BRAND_MENU: f32 = BRAND_EDGE + 8. + BUTTON;
 const MINIMAL_WIDTH: f32 = BRAND_MENU + 32. + BUTTON * 2. + 4. + 8.;
 const NATIVE_RESERVE: f32 = if cfg!(target_os = "macos") { 80. } else { 144. };
 const LAYOUTS: [K; 3] = [K::LayoutSplit, K::LayoutWrite, K::LayoutReview];
@@ -983,13 +984,13 @@ mod tests {
             (900., (128., 110., 80.)),
             (760., (80., 80., 26.)),
             (680., (0., 26., 0.)),
-            (426., (0., 26., 0.)),
+            (428., (0., 26., 0.)),
         ] {
             let plan = super::ToolbarPlan::fit(width, 144.);
             assert_eq!((plan.project, plan.target, plan.layout), expected);
             assert!(!plan.minimal);
         }
-        assert!(super::ToolbarPlan::fit(425., 144.).minimal);
+        assert!(super::ToolbarPlan::fit(427., 144.).minimal);
     }
 
     #[test]
@@ -1031,6 +1032,8 @@ mod tests {
                     let drag = v.debug_bounds("title-drag-space").expect("drag region");
                     assert!(drag.size.width >= px(31.5), "{width} {scale} {drag:?}");
                     let brand = v.debug_bounds("title-brand-mark").expect("brand");
+                    assert_eq!(brand.size, size(px(24.), px(24.)));
+                    assert_eq!(physical(brand.top()), 8. * scale);
                     let menu = v.debug_bounds("main-menu").expect("hamburger");
                     for extent in [menu.size.width, menu.size.height] {
                         assert!((physical(extent) - super::BUTTON * scale).abs() <= 0.5);

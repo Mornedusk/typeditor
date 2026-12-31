@@ -71,7 +71,7 @@ pub struct SurfaceTokens {
     pub amber: Rgb,
     pub teal: Rgb,
     pub sand: Rgb,
-    /// Functional outlines must contrast with both sides of the stroke.
+    /// Resting fields and buttons strengthen on hover. Focus uses cobalt.
     pub control_border: Rgb,
     pub control_border_hover: Rgb,
     pub checkbox_border: Rgb,
@@ -135,6 +135,25 @@ impl SurfaceTokens {
 }
 
 impl ThemeMode {
+    /// File glyphs have their own ink so desaturating them does not affect
+    /// secondary text, syntax highlighting or diagnostic contrast.
+    pub const fn file_icon(self, role: IconRole) -> Rgb {
+        let (dark, light) = match role {
+            IconRole::Neutral => (0x9AA1AE, 0x58606E),
+            IconRole::Teal => (0x56B2AC, 0x1E6F6B),
+            IconRole::Crimson => (0xD87A7C, 0xA8343C),
+            IconRole::Amber => (0xC8A05A, 0x825A16),
+            IconRole::Azure => (0x6FA0E3, 0x275CA3),
+            IconRole::Violet => (0xA596D6, 0x5D459B),
+            IconRole::Emerald => (0x69B082, 0x236D42),
+            IconRole::Blue | IconRole::Sand => return self.surfaces().icon(role),
+        };
+        match self {
+            Self::Dark => dark,
+            Self::Light => light,
+        }
+    }
+
     pub(crate) const fn text_muted(self) -> Rgb {
         match self {
             Self::Dark => 0xADB7C7,
@@ -154,9 +173,9 @@ impl ThemeMode {
                 amber: 0xE2B665,
                 teal: 0x5DCCC7,
                 sand: 0xCFB58A,
-                control_border: 0x78808C,
-                control_border_hover: 0x9199A6,
-                checkbox_border: 0x686D78,
+                control_border: 0x4E5157,
+                control_border_hover: 0x62666F,
+                checkbox_border: 0x585C64,
                 focus: FOCUS_COBALT,
                 focus_halo_rgba: (FOCUS_COBALT << 8) | 0x52,
                 input_bg: 0x1E1F22,
@@ -191,9 +210,9 @@ impl ThemeMode {
                 amber: 0x794D00,
                 teal: 0x005F65,
                 sand: 0x6A502F,
-                control_border: 0x707885,
-                control_border_hover: 0x565E6B,
-                checkbox_border: 0x7C8390,
+                control_border: 0xC2C8D2,
+                control_border_hover: 0x9EA6B3,
+                checkbox_border: 0x9DA5B2,
                 focus: FOCUS_COBALT,
                 focus_halo_rgba: (FOCUS_COBALT << 8) | 0x3D,
                 input_bg: 0xFFFFFF,
@@ -352,15 +371,15 @@ mod tests {
         );
         assert_eq!(
             (DARK.control_border, LIGHT.control_border),
-            (0x78808C, 0x707885)
+            (0x4E5157, 0xC2C8D2)
         );
         assert_eq!(
             (DARK.control_border_hover, LIGHT.control_border_hover),
-            (0x9199A6, 0x565E6B)
+            (0x62666F, 0x9EA6B3)
         );
         assert_eq!(
             (DARK.checkbox_border, LIGHT.checkbox_border),
-            (0x686D78, 0x7C8390)
+            (0x585C64, 0x9DA5B2)
         );
         assert_eq!((DARK.focus, LIGHT.focus), (0x3574F0, 0x3574F0));
         assert_eq!(

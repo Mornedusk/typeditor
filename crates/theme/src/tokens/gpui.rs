@@ -72,11 +72,7 @@ pub fn toggle_frame(
     let hover = super::Theme::new(mode).hover_surface(host);
     keyboard_focus(button, mode)
         .aria_toggled(active.into())
-        .when(active, |d| {
-            control_hover(d, mode)
-                .bg(rgb(s.active_bg(host)))
-                .border_color(rgb(s.control_border))
-        })
+        .when(active, |d| d.bg(rgb(s.active_bg(host))))
         .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
 }
 
@@ -92,7 +88,7 @@ pub fn popup_frame(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
         .rounded(px(crate::contracts::POPOVER_RADIUS))
         .bg(rgb(colors.popup_bg))
         .border_1()
-        .border_color(rgb(colors.control_border))
+        .border_color(rgb(super::palette(mode).border_strong))
         .shadow(vec![
             BoxShadow::new(px(0.), px(8.), black().opacity(alpha)).blur_radius(px(24.)),
         ])

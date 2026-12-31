@@ -40,21 +40,18 @@ impl Asset for BrandImage {
 #[derive(IntoElement)]
 pub(super) struct BrandMark(pub(super) f32);
 
-impl BrandMark {
-    fn physical_edge(&self, scale: f32) -> DevicePixels {
-        DevicePixels((self.0 * scale).round() as i32)
-    }
+/// Quantize once and use the same physical extent for raster and layout.
+pub(super) fn image_size(logical: f32, scale: f32) -> (DevicePixels, gpui::Pixels) {
+    let edge = DevicePixels((logical * scale).round() as i32);
+    (edge, px(edge.0 as f32 / scale))
 }
 
 impl RenderOnce for BrandMark {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let edge = self.physical_edge(window.scale_factor());
+        let (edge, logical) = image_size(self.0, window.scale_factor());
         match window.use_asset::<AssetLogger<BrandImage>>(&edge, cx) {
-            Some(Ok(image)) => img(image)
-                .size(px(self.0))
-                .flex_shrink_0()
-                .into_any_element(),
-            _ => div().size(px(self.0)).flex_shrink_0().into_any_element(),
+            Some(Ok(image)) => img(image).size(logical).flex_shrink_0().into_any_element(),
+            _ => div().size(logical).flex_shrink_0().into_any_element(),
         }
     }
 }
@@ -221,7 +218,7 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ),
     (
         "file-typst",
-        "M4 1.5h8A1.5 1.5 0 0 1 13.5 3v10a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 13V3A1.5 1.5 0 0 1 4 1.5ZM5 7q2-1 5.5-1M8 4.5l-1 5q-.5 3 3 1",
+        "M3.5 1.5H9.5L12.5 4.5V14.5H3.5ZM9.5 1.5V4.5H12.5M5.5 7.5H10.5M8 7.5V12",
     ),
     ("outline", "M2 2v5m4-5v5M2 4.5h4M9 3h5M9 6h3M4 9v3h3M9 12h5"),
     (
@@ -244,7 +241,7 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ),
     (
         "folder",
-        "M1.5 4.5Q1.5 3 3 3h3.5L8 5h5q1.5 0 1.5 1.5V13h-13z",
+        "M1.5 3.5a1 1 0 0 1 1-1H6l2 2h5a1.5 1.5 0 0 1 1.5 1.5v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z",
     ),
     (
         "locate-current",
@@ -274,39 +271,36 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ("new-folder", "M8 13H1V3h5l2 2h6v3M9 12h6m-3-3v6"),
     (
         "folder-open",
-        "M1.5 13V3h5L8 5h4.5v2.5M1.5 13l2-5.5H15L13 13z",
+        "M1.5 3.5a1 1 0 0 1 1-1H6l2 2h4.5a1 1 0 0 1 1 1v2H15l-2 6H2.5a1 1 0 0 1-1-1ZM1.75 13l1.75-5.5h10",
     ),
     (
         "file-typst-main",
-        "M8 14.5H4A1.5 1.5 0 0 1 2.5 13V3A1.5 1.5 0 0 1 4 1.5h8A1.5 1.5 0 0 1 13.5 3v5M5 7q2-1 5.5-1M8 4.5l-1 5q-.5 2.5 1.5 1.5",
+        "M9 14.5H3.5V1.5H9.5L12.5 4.5V9M9.5 1.5V4.5H12.5M5.5 7.5H10.5M8 7.5V12",
     ),
-    (
-        "main-mark",
-        "M12.5 10l.75 1.6L15 12l-1.3 1.2.35 1.8-1.55-.9-1.55.9.35-1.8L10 12l1.75-.4z",
-    ),
+    ("main-mark", "M12.5 10 15 12.5 12.5 15 10 12.5Z"),
     (
         "file-bib",
-        "M2.5 12.5V4q0-2 2-2h9v12h-9a1.5 1.5 0 0 1 0-3h9M6 2v6l2-1.5L10 8V2",
+        "M3.5 1.5h9v13h-9zM5.5 1.5v13M8 5.5h2.5M8 8.5h2.5",
     ),
     (
         "file-pdf",
-        "M3 9V3q0-1.5 1.5-1.5H9l4 4V8M9 2v3.5h4M2 13.5C5 10 11 9 14 11.5C10 13.5 6 8 6.5 5.5C9 7 5.5 14.5 2 13.5Z",
+        "M3.5 1.5H9.5L12.5 4.5V14.5H3.5ZM9.5 1.5V4.5H12.5M5.5 7.5h5M5.5 10.5h4",
     ),
     (
         "file-image",
-        "M3 2.5h10q1.5 0 1.5 1.5v8q0 1.5-1.5 1.5H3q-1.5 0-1.5-1.5V4q0-1.5 1.5-1.5ZM2 11l4-4 5.5 6M9 10l2.5-2.5 3 3M10.5 5.5h.25",
+        "M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM2.5 10l2.5-2.5 6 6M11.25 6a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 1 1 2.5 0",
     ),
     (
         "file-md",
-        "M4 2 3 8M7.5 2l-1 6M2 4h7M1.5 6.5H8M11.5 5H14M2 11h12M2 14h8",
+        "M1.5 11.5V4.5L5 8.5l3.5-4v7M12.5 4.5v7M10 9l2.5 2.5L15 9",
     ),
     (
         "file-config",
-        "M6 2Q4 2 4 4v1.5Q4 8 1.5 8 4 8 4 10.5V12q0 2 2 2M10 2q2 0 2 2v1.5Q12 8 14.5 8 12 8 12 10.5V12q0 2-2 2",
+        "M5.5 3.5c-1 0-1.5.5-1.5 1.5v1.8c0 .8-.5 1.2-1.2 1.2.7 0 1.2.4 1.2 1.2V11c0 1 .5 1.5 1.5 1.5M10.5 3.5c1 0 1.5.5 1.5 1.5v1.8c0 .8.5 1.2 1.2 1.2-.7 0-1.2.4-1.2 1.2V11c0 1-.5 1.5-1.5 1.5",
     ),
     (
         "file-generic",
-        "M4.5 1.5H9l4 4V13q0 1.5-1.5 1.5h-7Q3 14.5 3 13V3q0-1.5 1.5-1.5ZM9 2v3.5h4",
+        "M3.5 1.5H9.5L12.5 4.5V14.5H3.5ZM9.5 1.5V4.5H12.5",
     ),
     ("dirty", "M11 8a3 3 0 1 1-6 0 3 3 0 1 1 6 0"),
     ("completion-function", "M11 3Q7 1 7 7t-4 6M4 7h7"),
@@ -394,6 +388,13 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
 
 fn mask_svg(id: &str, path: &str) -> Vec<u8> {
     let paint = match id {
+        "folder" | "folder-open" => {
+            r#"fill="black" fill-opacity=".14" stroke="black" stroke-width="1.1" stroke-linejoin="miter" stroke-linecap="butt""#
+        }
+        "file-generic" | "file-typst" | "file-typst-main" | "file-pdf" | "file-bib" | "file-md"
+        | "file-config" | "file-image" => {
+            r#"fill="none" stroke="black" stroke-width="1.1" stroke-linejoin="miter" stroke-linecap="butt""#
+        }
         "dirty" | "play" | "stop" | "radio" | "more-horizontal" | "main-mark" => {
             r#"fill="black" stroke="none""#
         }
@@ -479,6 +480,22 @@ fn optical_masks_are_addressable_and_unique() {
             "play" | "stop" | "radio" | "dirty" | "more-horizontal" | "main-mark"
         ) {
             assert!(source.contains(r#"fill="black" stroke="none""#), "{id}");
+        } else if id.starts_with("file-") || matches!(id, "folder" | "folder-open") {
+            if matches!(id, "folder" | "folder-open") {
+                let pixels = raster.as_bytes(0).expect("folder mask").as_chunks::<4>().0;
+                assert!((35..=37).contains(&pixels[10 * 16 + 8][3]), "{id} interior");
+                assert_eq!(pixels[0][3], 0);
+                assert_eq!(pixels[13 * 16 + 8][3], 255);
+            } else {
+                assert!(source.contains(r#"fill="none""#), "{id}");
+            }
+            for attr in [
+                r#"stroke-width="1.1""#,
+                r#"stroke-linejoin="miter""#,
+                r#"stroke-linecap="butt""#,
+            ] {
+                assert!(source.contains(attr), "{id}: {attr}");
+            }
         } else {
             for attr in [
                 r#"fill="none""#,
@@ -536,7 +553,8 @@ fn brand_artwork_retains_its_original_fills() -> gpui::Result<()> {
 fn brand_cache_reuses_physical_sizes_across_fractional_scales() {
     let app = gpui::TestAppContext::single();
     let load = |logical, scale, expected| {
-        let key = BrandMark(logical).physical_edge(scale);
+        let (key, snapped) = image_size(logical, scale);
+        assert_eq!(f32::from(snapped) * scale, expected as f32);
         assert_eq!(key, DevicePixels(expected));
         let fetch = |cx: &mut App| cx.fetch_asset::<AssetLogger<BrandImage>>(&key);
         app.update(fetch);
@@ -569,9 +587,22 @@ fn brand_cache_reuses_physical_sizes_across_fractional_scales() {
     let welcome = load(40., 1., 40);
     assert!(Arc::ptr_eq(&welcome, &load(20., 2., 40)));
     let _compact = load(20., 1.25, 25);
-    let title = load(22., 1.25, 28);
-    assert!(!Arc::ptr_eq(&title, &load(22., 1.5, 33)));
-    assert!(Arc::ptr_eq(&title, &load(22., 1.25, 28)));
+    let _harness = load(14., 1.25, 18);
+    let title = load(24., 1.25, 30);
+    assert!(!Arc::ptr_eq(&title, &load(24., 1.5, 36)));
+    for (scale, edge) in [(1., 24), (1.25, 30), (1.5, 36), (2., 48)] {
+        let image = load(24., scale, edge);
+        let pixels = image.as_bytes(0).expect("title frame").as_chunks::<4>().0;
+        // The counter in the e must leave a dark pixel between its white strokes.
+        let x = (37 * edge / 64) as usize;
+        let column = |y: i32| pixels[(y * edge / 64 * edge) as usize + x][1];
+        assert!(column(22) < 100, "closed counter at {edge}px");
+        assert!(
+            column(18) > 150 && column(25) > 150,
+            "lost stroke at {edge}px"
+        );
+    }
+    assert!(Arc::ptr_eq(&title, &load(24., 1.25, 30)));
     app.quit();
 }
 

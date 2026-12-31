@@ -1010,7 +1010,7 @@ impl Workbench {
             .max_h(px(f32::from(w.viewport_size().height) - 48.))
             .rounded(px(DIALOG_RADIUS))
             .border_1()
-            .border_color(rgb(self.theme.control_border()))
+            .border_color(rgb(ui.border_strong))
             .bg(rgb(self.theme.dialog_bg()))
             .shadow_md();
         let dialog = if let Some((name, width, height)) = panel {

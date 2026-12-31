@@ -464,7 +464,7 @@ impl Element for IslandFrame {
                     radius,
                     transparent_black(),
                     px(1.),
-                    rgb(ui.border_subtle),
+                    rgb(ui.border_strong),
                     BorderStyle::default(),
                 ));
                 for path in spandrels(bounds, radius) {
@@ -487,7 +487,10 @@ mod tests {
             let style = card.style();
             let palette = mode.surfaces();
             assert_eq!(style.background, Some(rgb(palette.popup_bg).into()));
-            assert_eq!(style.border_color, Some(rgb(palette.control_border).into()));
+            assert_eq!(
+                style.border_color,
+                Some(rgb(Theme::new(mode).ui().border_strong).into())
+            );
             assert_eq!(
                 style.box_shadow,
                 Some(vec![
@@ -534,6 +537,8 @@ mod tests {
             assert!(quads[..index].iter().any(|q| q.bounds == child.bounds
                 && q.corner_radii.top_left == px(ISLAND_RADIUS).scale(scale)
                 && q.background == rgb(theme.ui().bg_editor).into()));
+            assert!(quads[index + 1..].iter().any(|q| q.bounds == child.bounds
+                && q.border_color == rgb(theme.ui().border_strong).into()));
             assert_spandrels(bounds, scale);
         });
         app.quit();

@@ -101,7 +101,6 @@ impl EditorView {
 
     pub(super) fn frame(&self) -> Div {
         popup_frame(self.palette.mode)
-            .border_color(rgb(self.palette.surfaces.control_border))
             .text_color(rgb(self.palette.ui.text_primary))
             .text_size(px(13.))
             .line_height(px(18.))
@@ -298,7 +297,7 @@ impl EditorView {
                             .flex_shrink_0()
                             .when(on_left, |d| d.border_r_1())
                             .when(!on_left, |d| d.border_l_1())
-                            .border_color(rgb(self.palette.surfaces.control_border))
+                            .border_color(rgb(self.palette.ui.border_subtle))
                             .child(doc.render(self, w, cx));
                         let frame = if on_left {
                             frame.flex().child(preview).child(list)

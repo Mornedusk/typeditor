@@ -725,6 +725,8 @@ fn filled_tabs_and_toggles_paint_the_host_wash_without_a_bottom_dash() {
             let (quads, scale) = v.update(|w, _| (w.painted_quads(), w.scale_factor()));
             for (selector, host) in [
                 ("file-tab-0", ui.bg_sidebar),
+                ("title-LayoutSplit", ui.bg_sidebar),
+                ("left-tool-outline", ui.bg_window),
                 ("title-toggle-left-panel", ui.bg_window),
                 ("title-toggle-bottom-panel", ui.bg_window),
                 ("title-toggle-preview-panel", ui.bg_window),
@@ -743,13 +745,11 @@ fn filled_tabs_and_toggles_paint_the_host_wash_without_a_bottom_dash() {
                         .any(|q| q.bounds == bounds && q.background == rgb(wash).into()),
                     "{mode:?} {selector} missing active fill at {bounds:?}"
                 );
-                if selector.starts_with("title-toggle-") {
-                    assert!(
-                        quads.iter().any(|q| q.bounds == bounds
-                            && q.border_color == rgb(mode.surfaces().control_border).into()),
-                        "{mode:?} {selector} missing functional outline"
-                    );
-                }
+                assert!(
+                    !quads.iter().any(|q| q.bounds == bounds
+                        && q.border_color == rgb(mode.surfaces().control_border).into()),
+                    "{mode:?} {selector} painted a control outline on an active toggle"
+                );
                 assert!(
                     !quads.iter().any(|q| bounds.contains(&q.bounds.center())
                         && q.bounds.size == size(px(14.), px(2.)).scale(scale)),
@@ -815,7 +815,7 @@ fn status_problems_and_rail_toggle_only_the_visible_drawer_tab() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
-fn status_has_one_right_hand_performance_button_for_build_and_memory() {
+fn status_has_one_main_selector_and_one_frame_build_and_memory_trigger() {
     use gpui::{px, size};
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
@@ -836,7 +836,21 @@ fn status_has_one_right_hand_performance_button_for_build_and_memory() {
             .filter(|label| label.starts_with(&hint));
         let label = triggers.next().unwrap();
         assert!(triggers.next().is_none());
-        assert!(label.contains(" ms") && label.contains("MiB"), "{label}");
+        assert!(
+            label.contains(s.bilingual("界面帧耗时", "UI frame")),
+            "{label}"
+        );
+        assert!(
+            label.contains(s.bilingual("上次编译", "Last compile")),
+            "{label}"
+        );
+        assert!(
+            label.contains(&s.t(K::PreviewCache)) && label.contains("MiB"),
+            "{label}"
+        );
+        assert_eq!(label.matches(" ms").count(), 2, "{label}");
+        assert!(!s.overlay.hud);
+        assert!(s.activity.frames.read(cx).live_frame_ms().is_some());
     });
     for (width, group_count) in [(1440., 4), (900., 3), (510., 3), (420., 2), (340., 1)] {
         v.simulate_resize(size(px(width), px(720.)));
@@ -865,7 +879,14 @@ fn status_has_one_right_hand_performance_button_for_build_and_memory() {
         }
         let button = v.debug_bounds("perf-trigger").unwrap();
         assert_eq!(button.center().y, bar.center().y);
-        let latency = v.debug_bounds("perf-compile").unwrap();
+        if width > 1050. {
+            assert!(v.debug_bounds("title-target").is_some());
+            assert_eq!(
+                v.debug_bounds("status-build"),
+                v.debug_bounds("status-problems")
+            );
+        }
+        let latency = v.debug_bounds("perf-latency").unwrap();
         let memory = v.debug_bounds("perf-memory").unwrap();
         assert_eq!(button.right(), bar.right() - px(12.));
         assert!(latency.left() >= button.left() && latency.right() < memory.left());
@@ -897,11 +918,14 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
         "left-tool-settings",
     ] {
         let button = v.debug_bounds(selector).unwrap();
-        assert_eq!(button.size, size(px(28.), px(28.)), "{selector}");
-        assert_eq!(button.left() - rail.left(), px(6.), "{selector}");
-        assert_eq!(rail.right() - button.right(), px(6.), "{selector}");
+        assert_eq!(button.size, size(px(32.), px(32.)), "{selector}");
+        assert_eq!(button.left() - rail.left(), px(4.), "{selector}");
+        assert_eq!(rail.right() - button.right(), px(4.), "{selector}");
     }
     let files = v.debug_bounds("left-tool-files").unwrap();
+    let glyph = v.debug_bounds("rail-icon-files").expect("file glyph");
+    assert_eq!(glyph.size, size(px(20.), px(20.)));
+    assert_eq!(glyph.center(), files.center());
     let indicator = v.debug_bounds("rail-indicator-files").unwrap();
     assert_eq!(indicator.size, size(px(2.), px(14.)));
     assert_eq!(indicator.left() - files.left(), px(2.));

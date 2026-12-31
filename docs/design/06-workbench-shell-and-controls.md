@@ -44,22 +44,22 @@ WindowFrame
 
 ## 主工具栏
 
-`title.rs` 的 `MainToolbar` 高 40，按钮边长 26。左组为 `BrandMark(22.)`、☰ 主菜单和项目切换器（20×20 R5 全彩项目标识）。主菜单按文件、编辑、视图、导航、构建、帮助六类展开级联子菜单。中间保留窗口拖动区。右组依次为目标文件、构建、PDF 导出、分栏 / 写作 / 审阅、Search Everywhere、侧栏 / 抽屉 / 预览 / 助手四个面板按钮。
+`title.rs` 的 `MainToolbar` 高 40，按钮边长 26。左组为 `BrandMark(24.)`、☰ 主菜单和项目切换器（20×20 R5 全彩项目标识）。主菜单按文件、编辑、视图、导航、构建、帮助六类展开级联子菜单。中间保留窗口拖动区。右组依次为目标文件、构建、PDF 导出、分栏 / 写作 / 审阅、Search Everywhere、侧栏 / 抽屉 / 预览 / 助手四个面板按钮。
 
 | `CompileState` | 构建区 | 命令 |
 |---|---|---|
 | 非 `Busy` | Run，`play-outline`，Emerald 线框 | `Compile` |
 | `Busy` | [构建按钮填充色](05-design-system-tokens-and-motion.md#语义色与用色范围)分别取自 `BuildControl::Rebuild` 和 `BuildControl::Stop`，图标均用 `primary_button_fg`。 | `Compile` / `StopCompile` |
 
-`ToolbarPlan::fit` 即使空闲也为两个构建键预留空间。`NATIVE_RESERVE` 在 Windows/Linux 为 144，macOS 为 80。扣除原生区域与 `MINIMAL_WIDTH = 152` 后得到 A。按表从上至下选第一个可容纳完整控件组的方案。回归样本取自 `toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip`，样本宽度与切换阈值分列。
+`ToolbarPlan::fit` 即使空闲也为两个构建键预留空间。`NATIVE_RESERVE` 在 Windows/Linux 为 144，macOS 为 80。扣除原生区域与 `MINIMAL_WIDTH = 154` 后得到 A。按表从上至下选第一个可容纳完整控件组的方案。回归样本取自 `toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip`，样本宽度与切换阈值分列。
 
 | A 下限 | Windows/Linux 最小 W | macOS 最小 W | 测试样本 W（原生预留 144） | 项目 / 目标 / 布局宽 | 布局与面板 |
 |---|---|---|---|---|---|
-| 664 | 960 | 896 | 1320 | 164 / 140 / 152 | 三段文字，面板独立 |
-| 526 | 822 | 758 | 900 | 128 / 110 / 80 | 三段图标，面板独立 |
-| 394 | 690 | 626 | 760 | 80 / 80 / 26 | 当前布局图标打开菜单 |
-| 130 | 426 | 362 | 680、426 | 0 / 26 / 0 | 项目入口并入文件菜单，布局与面板收进更多，保留搜索 |
-| < 130 | < 426 | < 362 | 425 | 项目、目标、布局隐藏 | 只保留品牌、主菜单与构建区 |
+| 664 | 962 | 898 | 1320 | 164 / 140 / 152 | 三段文字，面板独立 |
+| 526 | 824 | 760 | 900 | 128 / 110 / 80 | 三段图标，面板独立 |
+| 394 | 692 | 628 | 760 | 80 / 80 / 26 | 当前布局图标打开菜单 |
+| 130 | 428 | 364 | 680、428 | 0 / 26 / 0 | 项目入口并入文件菜单，布局与面板收进更多，保留搜索 |
+| < 130 | < 428 | < 364 | 427 | 项目、目标、布局隐藏 | 只保留品牌、主菜单与构建区 |
 
 前三档要求 `A ≥ 项目宽 + 目标宽 + 布局宽 + 208`。目标按钮还按实际字体测量 `.typ`，文字空间不足时仅用图标。每个窗口独立缓存扩展名与项目缩写宽度，按文本、字体、设备缩放位值和字号位值复用。三段轨道高 28，内部按钮高 24。
 
@@ -67,14 +67,16 @@ WindowFrame
 
 | 入口 | 几何与行为 |
 |---|---|
-| `chrome.rs` · `rail` | 活动栏宽 40，按钮 28，间隔 6。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
+| `chrome.rs` · `rail` | 活动栏宽 40，按钮 32，间隔 6。20×20 图标居中，四面各留 6 px。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
 | `crates/sidebar/src/panels/view.rs`、`crates/sidebar/src/panels/search.rs` | Files / Outline 行高 24，Search 26，Symbols 28，Packages 34。过滤和搜索字段共用 `field_border`，静止 1 px Gunmetal，聚焦时保持边界尺寸。 |
 | `crates/sidebar/src/panels/view/rows.rs`、`tabs.rs` | JetBrains ExpUI 风格的 `FileKind::document_icon` 与文件树共用类型、主入口标记及[语义色](05-design-system-tokens-and-motion.md#图形资源)。 |
 | `drawer.rs`、`build_log.rs` | Problems 与 Build Log 使用相同构建发布的诊断。结构化日志保留 `[ERROR]`、文件与行列、`↳ hint:`。AI 修复请求仅在源码版本匹配时附加对应摘录，可包含该版本未保存内容。 |
 | `drawer.rs`、`lsp_panel.rs` | Tinymist LSP 页展示实时服务日志，References 页展示引用结果。各页独立维护滚动位置。 |
-| `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。左侧诊断，右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
+| `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。左侧仅保留诊断和导出期间的进度入口，主入口切换位于标题栏和菜单。右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
 
-四角信息由顶部项目与构建控件、底部诊断与性能入口承担。`CompileState::resolve` 依次判断暂停、延期、运行或排队、等待首个结果、失败或成功。成功耗时按原始毫秒值着色，`< 50` 为 Emerald，`50..=250` 为 Amber，`> 250` 或失败为 Crimson，其他状态文字用 `text_secondary`。成功勾号按构建 ID 与序号只强调 1200 ms，随后恢复中性色。重绘不会重启动效。
+右端的性能按钮同时显示构建状态与预览缓存占用。`CompileState::resolve` 依次判断暂停、延期、运行或排队、等待首个结果、失败或成功。非成功状态始终显示相应图标与状态文字，失败时以 Crimson 显示错误数或失败提示。每次成功发布按构建 ID 与序号将勾号强调为 Emerald，1200 ms 后回到次级文字色。重绘不会重启动效。
+
+成功后显示最近的 UI 帧耗时。未取得有效样本时暂用上次编译的整数毫秒值。帧耗时小于 10 ms 时保留一位小数，其余取整。颜色按舍入前的值判断，≤ 3.5 ms 用 Emerald，> 3.5 且 ≤ 8.3 ms 用 Amber，> 8.3 ms 用 Crimson。悬停提示与可访问名称同时提供 UI 帧耗时、上次编译耗时和预览缓存占用。
 
 ## 欢迎页与对话框
 
@@ -116,6 +118,8 @@ WindowFrame
 | 其余 | 全部为纯图标，保留 Tooltip、键盘焦点及 Enter / Space 激活 |
 
 ## 性能概览 HUD
+
+`chrome.rs` 的 `Workbench::render` 在开始时记时，在末尾挂载 1×1 的绝对定位 `canvas`。绘制时记录本帧 UI 耗时，排除帧间空闲与异步 GPU 呈现，跳过窗口初始化首帧。HUD 关闭时继续记录。状态栏每隔至少 250 ms 在实际绘制时取最新样本，下次渲染读取，探针不启动定时器或主动请求重绘。
 
 `perf_hud.rs` 在状态栏上方锚定 R8 弹层，宽 `clamp(W − 20, 0, 436)`，右距 10。刷新间隔至少 250 ms。`HudSamples` 保留最近 240 个 UI 帧耗时，P99 取升序第 `ceil(0.99 × n)` 项，空样本显示未测量。240 Hz 目标下 UI P99 **> 3.5 ms** 才标记超预算。
 

@@ -28,9 +28,9 @@
   <path fill="#105CCD" d="M48.5 56.25 58.4 28.2 59.75 32Z"/>
   <path fill="url(#signal)" d="M36 33.5 61.75 18.25 46.5 62Z"/>
   <rect shape-rendering="crispEdges" x="13.5" y="13.5" width="37" height="37" fill="#0A0C0F"/>
-  <g fill="#FFFFFF">
-    <path shape-rendering="crispEdges" d="M16.75 16.5H29V20H24.5V32.25H21V20H16.75Z"/>
-    <path fill-rule="evenodd" d="M42.5 26.25H32.5C32.8 28.25 34.2 29.5 36.35 29.5C37.85 29.5 39 28.9 40 27.9L42 29.85C40.6 31.6 38.75 32.5 36.25 32.5C32 32.5 29 29.6 29 25.65C29 21.5 31.9 18.25 35.8 18.25C40 18.25 42.75 21.5 42.5 26.25ZM32.6 24H38.75C38.5 22.1 37.5 20.9 35.8 20.9C34.15 20.9 33 22.1 32.6 24Z"/>
-    <rect shape-rendering="crispEdges" x="17" y="40.5" width="15" height="3.25"/>
+  <g fill="#FFFFFF" shape-rendering="geometricPrecision">
+    <path d="M17 17H30V21H25.5V33H21.5V21H17Z"/>
+    <path fill-rule="evenodd" d="M45 27H33.5Q34 30 38 30Q40.5 30 42.5 28L44.5 30.5Q42 33.5 37.5 33.5C32.5 33.5 29.5 30 29.5 25.5S32.5 16.25 37.5 16.25S45.5 21 45 27ZM33.5 24H41Q40.5 20 37.5 20Q34 20 33.5 24Z"/>
+    <rect x="17" y="40" width="16" height="4"/>
   </g>
 </svg>

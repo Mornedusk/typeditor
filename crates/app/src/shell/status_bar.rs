@@ -37,19 +37,41 @@ fn status_accents_keep_zero_counts_quiet_and_latency_readable() {
         assert_eq!(diagnostic_colors(theme, 0, 0), [neutral; 2]);
         assert_eq!(diagnostic_colors(theme, 1, 0), [p.crimson, neutral]);
         assert_eq!(diagnostic_colors(theme, 0, 2), [neutral, p.amber]);
-        for (ms, color) in [
-            (0., p.emerald),
-            (49.99, p.emerald),
-            (50., p.amber),
-            (250., p.amber),
-            (250.01, p.crimson),
+        let success = CompileState::Success((BuildId::new(1, 1), 1), 147.);
+        for (ms, caption, color) in [
+            (0., "0.0 ms", p.emerald),
+            (1.2, "1.2 ms", p.emerald),
+            (3.5, "3.5 ms", p.emerald),
+            (3.501, "3.5 ms", p.amber),
+            (8.3, "8.3 ms", p.amber),
+            (8.301, "8.3 ms", p.crimson),
+            (10., "10 ms", p.crimson),
+            (12.3, "12 ms", p.crimson),
         ] {
-            let state = CompileState::Success((BuildId::new(1, 1), 1), ms);
-            assert_eq!(state.caption_color(theme), color);
-            assert!(super::tests::contrast(color, theme.ui().bg_window) >= 4.5);
+            assert_eq!(
+                success.readout(theme, "147 ms".into(), Some(ms)),
+                (caption.into(), color)
+            );
+            for bg in [theme.ui().bg_window, theme.ui().bg_sidebar] {
+                assert!(super::tests::contrast(color, bg) >= 4.5);
+            }
         }
-        assert_eq!(CompileState::Failure.caption_color(theme), p.crimson);
-        assert_eq!(CompileState::Busy.caption_color(theme), neutral);
+        assert_eq!(
+            success.readout(theme, "147 ms".into(), None),
+            ("147 ms".into(), neutral)
+        );
+        for (state, caption, color) in [
+            (CompileState::Failure, "3 errors", p.crimson),
+            (CompileState::Busy, "Compiling", neutral),
+            (CompileState::Paused, "Paused", neutral),
+            (CompileState::Deferred, "Deferred", neutral),
+            (CompileState::Waiting, "Waiting", neutral),
+        ] {
+            assert_eq!(
+                state.readout(theme, caption.into(), Some(1.2)),
+                (caption.into(), color)
+            );
+        }
     }
 }
 
@@ -121,13 +143,24 @@ impl CompileState {
         }
     }
 
-    fn caption_color(self, theme: Theme) -> u32 {
+    /// The build log keeps the compiler caption. Only a successful status
+    /// readout can give its place to a measured UI frame.
+    fn readout(self, theme: Theme, caption: String, live: Option<f64>) -> (String, u32) {
         let palette = theme.mode().surfaces();
-        match self {
-            Self::Success(_, ms) if ms < 50. => palette.emerald,
-            Self::Success(_, ms) if ms <= 250. => palette.amber,
-            Self::Success(..) | Self::Failure => palette.crimson,
-            _ => theme.ui().text_secondary,
+        match (self, live) {
+            (Self::Success(..), Some(ms)) => {
+                let ink = if ms <= perf_hud::UI_BUDGET_MS {
+                    palette.emerald
+                } else if ms <= 8.3 {
+                    palette.amber
+                } else {
+                    palette.crimson
+                };
+                let precision = usize::from(ms < 10.);
+                (format!("{ms:.precision$} ms"), ink)
+            }
+            (Self::Failure, _) => (caption, palette.crimson),
+            _ => (caption, theme.ui().text_secondary),
         }
     }
 
@@ -259,8 +292,12 @@ impl Workbench {
             .rounded(px(ROW_RADIUS))
     }
 
-    fn build_status(&self, p: &Project, width: f32, cx: &mut Cx) -> Div {
-        let mut group = row().gap_1().min_w_0().overflow_hidden();
+    fn build_status(&self, p: &Project, cx: &mut Cx) -> Div {
+        let mut group = row()
+            .debug_selector(|| "status-build".into())
+            .gap_1()
+            .min_w_0()
+            .overflow_hidden();
         if let Some((errors, warnings)) = self.current_counts(p) {
             let [error_icon, warning_icon] = diagnostic_icons(self.theme);
             let [error, warning] = diagnostic_colors(self.theme, errors, warnings);
@@ -275,29 +312,6 @@ impl Workbench {
                     .child(chrome::icon("warning", 14., warning_icon))
                     .child(diagnostic_count(warnings, warning)),
             );
-        }
-        if width > 1050. {
-            group = group.child(
-                self.status_button(K::SwitchMainEntry, String::new(), cx)
-                    .icon_hint(self.t(K::SwitchMainEntry))
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .max_w(px(180.))
-                    .overflow_hidden()
-                    .gap(px(4.))
-                    .child(
-                        chrome::command_icon("file-typst-main", 14., self.ui().text_secondary)
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_ellipsis_middle()
-                            .child(name(p.main())),
-                    ),
-            )
         }
         if let Some(progress) = self.export_caption() {
             group = group.child(
@@ -418,11 +432,29 @@ impl Workbench {
         #[cfg(not(feature = "desktop"))]
         let cache = self.activity.perf.cache_used_bytes;
         let value = cache.map_or_else(|| self.t(K::Unmeasured), format_mib);
+        let live = self.activity.frames.read(cx).live_frame_ms();
+        let last_build = self
+            .session
+            .project
+            .as_ref()
+            .and_then(|p| p.latest.as_ref())
+            .map(|b| b.compile_ms);
+        let duration =
+            |ms: Option<f64>| ms.map_or_else(|| self.t(K::Unmeasured), |ms| format!("{ms:.2} ms"));
+        let mut hint = self.t(K::TooltipPerformance);
+        if !matches!(state, CompileState::Success(..)) {
+            hint.push_str(" · ");
+            hint.push_str(&caption);
+        }
         let hint = format!(
-            "{} · {caption} · {} {value}",
-            self.t(K::TooltipPerformance),
+            "{hint} · {} {} · {} {} · {} {value}",
+            self.bilingual("界面帧耗时", "UI frame"),
+            duration(live),
+            self.bilingual("上次编译", "Last compile"),
+            duration(last_build),
             self.t(K::PreviewCache)
         );
+        let (caption, ink) = state.readout(self.theme, caption, live);
         self.panel_toggle(
             "performance-status",
             self.overlay.hud,
@@ -439,10 +471,10 @@ impl Workbench {
         .child(chrome::icon(glyph, 16., color))
         .child(
             div()
-                .debug_selector(|| "perf-compile".into())
+                .debug_selector(|| "perf-latency".into())
                 .max_w(px(142.))
                 .truncate()
-                .text_color(rgb(state.caption_color(self.theme)))
+                .text_color(rgb(ink))
                 .child(caption),
         )
         .child(chrome::icon("memory", 16., ui.text_secondary).ml_1())
@@ -470,7 +502,7 @@ impl Workbench {
             .line_height(px(17.))
             .text_color(rgb(self.ui().text_secondary));
         Some(
-            bar.child(self.build_status(project, width, cx))
+            bar.child(self.build_status(project, cx))
                 .child(spacer().min_w(px(8.)))
                 .child(self.document_status(badge, width, cx)),
         )

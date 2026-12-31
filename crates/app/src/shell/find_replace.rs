@@ -495,7 +495,8 @@ mod tests {
             let (_dir, app, mut v, shell) = project_window("abc");
             let (inputs, idle) = v.update(|w, cx| {
                 shell.update(cx, |s, cx| {
-                    s.change_settings(w, cx, |settings| settings.light = light);
+                    use crate::shell::K;
+                    s.command(if light { K::ThemeLight } else { K::ThemeDark }, w, cx);
                     s.show_find(true, w, cx);
                     (
                         s.find.inputs.clone(),
@@ -504,6 +505,7 @@ mod tests {
                 })
             });
             v.run_until_parked();
+            assert_eq!(idle, if light { 0xC2C8D2 } else { 0x4E5157 });
             let frames = [0, 1].map(|focused| {
                 v.update(|w, cx| w.focus(&inputs[focused].focus_handle(cx), cx));
                 v.run_until_parked();
@@ -548,7 +550,8 @@ mod tests {
             let (_dir, app, mut v, shell) = project_window(source);
             let editor = v.update(|w, cx| {
                 shell.update(cx, |s, cx| {
-                    s.change_settings(w, cx, |settings| settings.light = light);
+                    use crate::shell::K;
+                    s.command(if light { K::ThemeLight } else { K::ThemeDark }, w, cx);
                     let editor = s.editor().unwrap();
                     editor.update(cx, |e, cx| e.select_range(0..0, w, cx));
                     editor

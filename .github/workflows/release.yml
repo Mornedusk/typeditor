@@ -134,12 +134,17 @@ jobs:
           done
           iconutil -c icns "$icons" -o "$contents/Resources/Typeditor.icns"
 
-          # Signing the sidecar changes its digest. Seal the updated manifest in the bundle.
+          # Sign inside out so the bundle signature preserves the sidecar digest.
           codesign --force --sign - "$contents/MacOS/tinymist"
           digest=$(shasum -a 256 "$contents/MacOS/tinymist" | cut -d ' ' -f 1)
           sed -i '' "s/^sha256=.*/sha256=$digest/" "$contents/MacOS/tinymist.version"
-          codesign --force --deep --sign - Typeditor.app
+          codesign --force --sign - Typeditor.app
           codesign --verify --deep --strict Typeditor.app
+          actual=$(shasum -a 256 "$contents/MacOS/tinymist" | cut -d ' ' -f 1)
+          if ! grep -Fxq "sha256=$actual" "$contents/MacOS/tinymist.version"; then
+            echo "::error::Signed Tinymist does not match tinymist.version"
+            exit 1
+          fi
           ln -s /Applications Applications
           cp ../{LICENSE,README.md,README.zh-CN.md} .
           cd ..

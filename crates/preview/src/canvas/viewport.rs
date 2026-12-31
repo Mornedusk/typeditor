@@ -213,6 +213,37 @@ fn overlaps(a: TileRect, b: TileRect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
+// Split an uncovered rectangle around a successfully painted sub-region.
+fn uncovered(rect: TileRect, clip: TileRect, out: &mut SmallVec<[TileRect; 4]>) {
+    let right = clip.x + clip.width;
+    let bottom = clip.y + clip.height;
+    for piece in [
+        TileRect {
+            height: clip.y - rect.y,
+            ..rect
+        },
+        TileRect {
+            y: bottom,
+            height: rect.y + rect.height - bottom,
+            ..rect
+        },
+        TileRect {
+            x: rect.x,
+            width: clip.x - rect.x,
+            ..clip
+        },
+        TileRect {
+            x: right,
+            width: rect.x + rect.width - right,
+            ..clip
+        },
+    ] {
+        if piece.width > 0 && piece.height > 0 {
+            out.push(piece);
+        }
+    }
+}
+
 fn scaled_rect(rect: TileRect, source: TileRect, full: TileRect) -> TileRect {
     if source == full {
         return rect;
@@ -232,13 +263,19 @@ fn scaled_rect(rect: TileRect, source: TileRect, full: TileRect) -> TileRect {
 }
 
 fn tile_bounds(paper: Bounds<Pixels>, rect: TileRect, scale: f32) -> Bounds<Pixels> {
-    // Translate on the integer grid before converting to logical pixels.
-    let origin = |v: Pixels, d: u32| px(((f32::from(v) * scale).round() + d as f32) / scale);
+    // Snap both endpoints in window space. Neighbors derive their shared
+    // edge from the same device coordinate, even with fractional DPI.
+    let edge = |v: Pixels, d: u32| {
+        let scale = f64::from(scale);
+        px((((f64::from(v) * scale).round() + f64::from(d)) / scale) as f32)
+    };
+    let left = edge(paper.left(), rect.x);
+    let top = edge(paper.top(), rect.y);
     Bounds::new(
-        point(origin(paper.left(), rect.x), origin(paper.top(), rect.y)),
+        point(left, top),
         size(
-            px(rect.width as f32 / scale),
-            px(rect.height as f32 / scale),
+            edge(paper.left(), rect.x + rect.width) - left,
+            edge(paper.top(), rect.y + rect.height) - top,
         ),
     )
 }
@@ -448,7 +485,10 @@ impl PreviewCanvas {
                 let mut kept = SmallVec::new();
                 for &key in &drawn.keys {
                     let rect = scaled_rect(key.tile_rect, drawn.source(key), device.full);
-                    if overlaps(rect, region) && self.engine.pin(key) {
+                    if overlaps(rect, region)
+                        && !self.engine.is_thumbnail(key)
+                        && self.engine.pin(key)
+                    {
                         kept.push(key);
                     }
                 }
@@ -547,7 +587,7 @@ impl PreviewCanvas {
         self.after_frame(window, cx);
         self.engine
             .evict_if_idle(typeditor_core::compiler::request_comemo_evict);
-        // A fling can end without another input sample.
+        // A fling or a held scrub may settle without another input sample.
         if let Some(delay) = self.engine.cooldown() {
             self.schedule_wake(now, now + (delay.as_millis() as u64).max(1), cx);
         }
@@ -586,67 +626,80 @@ impl PreviewCanvas {
                 );
             }
         }
-        if !missing.is_empty()
-            && let Some(key) = self.engine.page_backing(page)
-            && let Some(visual) = self.engine.digest(page)
-            && self.images.paint(key, bounds, &mut self.engine, window)
-        {
-            drawn.keys.push(key);
-            drawn.scaled.push((key, key.tile_rect));
-            drawn.coverage.push(Coverage {
-                rect: region,
-                raster: key.page_digest,
-                visual,
-            });
+        if missing.is_empty() {
+            return;
         }
-        let Some(previous) = previous else { return };
-        let main_backing = drawn
-            .keys
-            .first()
-            .is_some_and(|&key| !self.engine.is_thumbnail(key));
-        for &key in &previous.keys {
-            if drawn.keys.contains(&key) || self.engine.visible_tiles(page).any(|k| k == key) {
-                continue;
+        // Rank by the source page extent, never by the width of a cropped
+        // tile. New publication pixels win over retained old-build coverage.
+        let visual = self.engine.digest(page);
+        let mut layers = SmallVec::<[(_, _, _, _); 8]>::new();
+        let mut add = |key, source, identity| {
+            if let Some(cost) = crate::layout::stand_in_cost(source, drawn.full) {
+                layers.push((key, source, identity, cost));
             }
-            let source = previous.source(key);
-            // A cached strip image must never cover the main page selected
-            // above. Preserve finer tiles on top of a scaled whole page.
-            if main_backing && key.tile_rect == source {
-                self.images.superseded.push(key);
+        };
+        if let Some(current) = visual {
+            if let Some(key) = self.engine.page_backing(page) {
+                add(key, key.tile_rect, current);
+            }
+            for (key, source) in self.engine.ancestor_tiles(page) {
+                add(key, source, current);
+            }
+        }
+        if let Some(old) = &previous {
+            for &key in &old.keys {
+                if self.engine.visible_tiles(page).any(|k| k == key) {
+                    continue;
+                }
+                if let Some(layer) = old.coverage.iter().find(|c| c.raster == key.page_digest) {
+                    add(key, old.source(key), layer.visual);
+                }
+            }
+        }
+        layers.sort_by(|a, b| {
+            (Some(a.2) != visual)
+                .cmp(&(Some(b.2) != visual))
+                .then_with(|| a.3.total_cmp(&b.3))
+        });
+        for (key, source, identity, _) in layers {
+            if missing.is_empty() {
+                break;
+            }
+            if drawn.keys.contains(&key) {
                 continue;
             }
             let tile = scaled_rect(key.tile_rect, source, drawn.full);
             let target = tile_bounds(bounds, tile, scale);
-            let Some(layer) = previous
-                .coverage
-                .iter()
-                .find(|c| c.raster == key.page_digest)
-            else {
-                continue;
-            };
             let mut used = false;
-            for &rect in &missing {
-                if overlaps(tile, rect) {
-                    let mask = ContentMask {
-                        bounds: tile_bounds(bounds, rect, scale),
-                    };
-                    if window.with_content_mask(Some(mask), |window| {
-                        self.images.paint(key, target, &mut self.engine, window)
-                    }) {
-                        let x = tile.x.max(rect.x);
-                        let y = tile.y.max(rect.y);
-                        drawn.coverage.push(Coverage {
-                            rect: TileRect {
-                                x,
-                                y,
-                                width: (tile.x + tile.width).min(rect.x + rect.width) - x,
-                                height: (tile.y + tile.height).min(rect.y + rect.height) - y,
-                            },
-                            raster: key.page_digest,
-                            visual: layer.visual,
-                        });
-                        used = true;
-                    }
+            for i in (0..missing.len()).rev() {
+                let rect = missing[i];
+                if !overlaps(tile, rect) {
+                    continue;
+                }
+                let x = tile.x.max(rect.x);
+                let y = tile.y.max(rect.y);
+                let clip = TileRect {
+                    x,
+                    y,
+                    width: (tile.x + tile.width).min(rect.x + rect.width) - x,
+                    height: (tile.y + tile.height).min(rect.y + rect.height) - y,
+                };
+                let mask = ContentMask {
+                    bounds: tile_bounds(bounds, clip, scale),
+                };
+                if window.with_content_mask(Some(mask), |window| {
+                    self.images.paint(key, target, &mut self.engine, window)
+                }) {
+                    // Consume only successful uploads. A deferred fine texture
+                    // can still fall through to an already warm ancestor.
+                    missing.swap_remove(i);
+                    uncovered(rect, clip, &mut missing);
+                    drawn.coverage.push(Coverage {
+                        rect: clip,
+                        raster: key.page_digest,
+                        visual: identity,
+                    });
+                    used = true;
                 }
             }
             if used {
@@ -654,9 +707,12 @@ impl PreviewCanvas {
                 if source != drawn.full {
                     drawn.scaled.push((key, source));
                 }
-            } else {
-                self.images.superseded.push(key);
             }
+        }
+        if let Some(old) = previous {
+            self.images
+                .superseded
+                .extend(old.keys.into_iter().filter(|key| !drawn.keys.contains(key)));
         }
     }
 
@@ -760,30 +816,6 @@ impl PreviewCanvas {
         }
         if !drawn.keys.is_empty() {
             self.images.shown.insert(page, drawn);
-        } else {
-            // Quiet fixed skeleton, clipped to the true page. No per-page
-            // animation or image allocation while crossing an uncached area.
-            for (row, width) in [0.43, 0.72, 0.68, 0.70, 0.52].into_iter().enumerate() {
-                let line = Bounds::new(
-                    bounds.origin
-                        + point(
-                            bounds.size.width * 0.14,
-                            bounds.size.height * (0.12 + row as f32 * 0.04),
-                        ),
-                    size(
-                        bounds.size.width * width,
-                        (bounds.size.height * 0.012).min(px(7.)),
-                    ),
-                );
-                window.paint_quad(fill(
-                    line,
-                    if dark {
-                        gpui::white().opacity(0.07)
-                    } else {
-                        gpui::black().opacity(0.04)
-                    },
-                ));
-            }
         }
         window.paint_quad(
             outline(bounds, gpui::black().opacity(0.09), Default::default()).corner_radii(px(2.)),

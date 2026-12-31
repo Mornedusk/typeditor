@@ -732,7 +732,7 @@ fn fast_scroll_admits_visible_strip_before_resuming_neighbors() {
     engine.demand_native(d.clone(), &[12], 1.);
     engine.pump();
     let stats = engine.stats();
-    assert_eq!(stats.active_workers, 1);
+    assert_eq!(stats.active_workers, 2);
     // No final velocity sample: the quiet-time wake must resume work.
     let results = settle(&mut engine);
     assert_eq!(results.len(), 13);
@@ -742,7 +742,7 @@ fn fast_scroll_admits_visible_strip_before_resuming_neighbors() {
             .iter()
             .any(|r| r.page_1based == 12 && r.buffer.height() == 320)
     );
-    assert!(start.elapsed() >= Duration::from_millis(90));
+    assert!(start.elapsed() >= Duration::from_millis(50));
     assert!(engine.stats().thumbnails > 0);
     assert!(engine.lookup(12, 0, true).is_some());
     let mut pages = results.iter().map(|r| r.page_1based).collect::<Vec<_>>();
@@ -1704,7 +1704,7 @@ fn svg_window_keeps_scaled_and_translated_vector_edges() {
 
 #[test]
 fn directional_prefetch_promotes_native_keys_without_a_second_raster() {
-    for (velocity, expected, next) in [(1., [4, 5, 6, 7, 8], 6), (-1., [2, 3, 4, 5, 6], 4)] {
+    for (velocity, expected, next) in [(1., [5, 6, 4, 7, 3], 6), (-1., [5, 4, 6, 3, 7], 4)] {
         let mut engine = RenderEngine::new(192).unwrap();
         let doc = snapshot(
             1,
@@ -1718,12 +1718,11 @@ fn directional_prefetch_promotes_native_keys_without_a_second_raster() {
         d.velocity = velocity;
         engine.demand_native(d, &[], density);
         let results = settle(&mut engine);
-        let mut pages = results
+        let pages = results
             .iter()
             .take(5)
             .map(|r| r.page_1based)
             .collect::<Vec<_>>();
-        pages.sort();
         assert_eq!(pages, expected);
         assert_eq!(results.len(), 10);
         for out in &results {
@@ -1748,7 +1747,7 @@ fn directional_prefetch_promotes_native_keys_without_a_second_raster() {
 }
 
 #[test]
-fn fast_jump_cancels_inflight_neighbors_before_landing() {
+fn fast_jump_cancels_inflight_prewarm_before_landing() {
     let mut engine = RenderEngine::new(192).unwrap();
     let doc = snapshot(
         1,
@@ -1761,16 +1760,19 @@ fn fast_jump_cancels_inflight_neighbors_before_landing() {
     engine.set_worker_count(4);
     engine.demand_native(demand(&doc, 1, [3]), &[], 1.03);
     engine.pump();
-    let submitted = engine.stats().active_workers;
-    assert!(submitted > 1);
+    until(&mut engine, |e| e.take_ready(usize::MAX).is_some());
+    let (gate, arrived, release) = Gate::new();
+    engine.prewarm_gate = Some(gate);
+    until(&mut engine, |_| !arrived.is_empty());
+    assert_eq!(engine.stats().active_workers, 1);
+    assert_eq!(engine.stats().queued, 0);
     let mut jump = demand(&doc, 2, [37]);
     jump.velocity = 9.;
     jump.target_page = Some(37);
     engine.demand_native(jump, &[], 1.03);
-    until(&mut engine, |e| {
-        e.stats().ready_items > 0 && e.stats().stale_drops >= submitted as u64
-    });
-    assert!(engine.stats().stale_drops >= submitted as u64);
+    until(&mut engine, |e| e.stats().ready_items > 0);
+    drop(release);
+    until(&mut engine, |e| e.stats().stale_drops == 1);
     assert_eq!(
         engine.take_ready(raster::MAX_BYTES).unwrap().page_1based,
         37
@@ -1931,7 +1933,7 @@ fn cold_partial_reversed_and_fast_scroll_never_admit_a_thumbnail_as_paper() {
 }
 
 #[test]
-fn idle_native_walk_stops_at_six_pages_on_each_side() {
+fn one_at_a_time_chain_warms_the_entire_paper_without_eviction() {
     let doc = snapshot(
         1,
         (1..=22)
@@ -1949,13 +1951,21 @@ fn idle_native_walk_stops_at_six_pages_on_each_side() {
         height: 1000,
     };
     engine.demand_native(d.clone(), &[], p);
-    let results = settle(&mut engine);
-    assert!(engine.stats().used() <= (512 << 20) * 9 / 10);
+    let mut results = Vec::new();
+    until(&mut engine, |e| {
+        let stats = e.stats();
+        assert!(stats.active_workers + stats.queued + stats.ready_items <= 1);
+        if let Some(out) = e.take_ready(usize::MAX) {
+            results.push(out);
+        }
+        !e.pending()
+    });
+    assert!(engine.stats().used() <= (512 << 20) * 7 / 10);
     assert_eq!(engine.stats().evictions, 0);
     let count = engine.stats().raster_count;
-    assert_eq!(results.len(), 11);
-    assert!(results.iter().all(|out| out.page_1based <= 11));
-    for number in (1..=11).rev() {
+    assert_eq!(results.len(), 22);
+    assert!(results.iter().any(|out| out.page_1based == 13));
+    for number in (1..=22).rev() {
         d.view_epoch.0 += 1;
         d.target_page = Some(number);
         Arc::make_mut(&mut d.visible)[0].page_1based = number;
@@ -1971,35 +1981,35 @@ fn idle_native_walk_stops_at_six_pages_on_each_side() {
 }
 
 #[test]
-fn speculative_workers_leave_two_slots_and_fling_admits_only_explicit_target() {
+fn fling_admits_fast_visible_pages_before_speculation() {
     let doc = snapshot(
         1,
         (1..=24)
             .map(|i| page(100. + f64::from(i), 150., Color::WHITE))
             .collect(),
     );
-    for limit in 3..=6 {
+    for limit in 4..=6 {
         let mut engine = RenderEngine::new(192).unwrap();
         engine.set_worker_count(limit);
         engine.publish(Some(doc.clone()));
         until(&mut engine, |e| e.indexed());
         engine.demand_native(demand(&doc, 1, [7]), &[], 1.);
         engine.pump();
-        assert_eq!(engine.stats().active_workers, 1 + limit - 2);
+        assert_eq!(engine.stats().active_workers, 1);
         let mut d = demand(&doc, 2, [19, 20, 21]);
         d.velocity = 9.;
         d.target_page = Some(21);
         let before = engine.stats().raster_count;
         engine.demand_native(d, &[], 1.);
         engine.pump();
-        assert_eq!(engine.stats().raster_count, before + 1);
+        assert_eq!(engine.stats().raster_count, before + 3);
         assert_eq!(engine.stats().queued, 0);
     }
 }
 
 #[cfg(feature = "canvas")]
 #[test]
-fn cold_jump_retains_thumbnail_through_partial_native_coverage_and_matches_paper() {
+fn cold_jump_never_uses_a_thumbnail_even_under_partial_tiles() {
     let doc = snapshot(1, vec![page(595., 842., Color::WHITE)]);
     let mut engine = RenderEngine::new(192).unwrap();
     engine.publish(Some(doc.clone()));
@@ -2019,17 +2029,19 @@ fn cold_jump_retains_thumbnail_through_partial_native_coverage_and_matches_paper
     d.paper = PaperColorMode::Standard;
     d.view_epoch = ViewEpoch(3);
     engine.demand_native(d, &[], 6.);
-    assert_eq!(engine.page_backing(1), Some(thumbnail));
+    assert_eq!(engine.page_backing(1), None);
+    assert_eq!(engine.lookup(1, 0, true).unwrap().key, thumbnail);
     until(&mut engine, |e| e.stats().ready_items > 0);
     let first = engine.take_ready(raster::UPLOAD_LIMIT).unwrap();
     assert!(engine.visible_tiles(1).any(|k| k == first.key));
     assert!(engine.unresolved_native_pages().next().is_some());
-    assert_eq!(engine.page_backing(1), Some(thumbnail));
+    assert_eq!(engine.page_backing(1), None);
+    assert_eq!(engine.lookup(1, 0, true).unwrap().key, thumbnail);
 }
 
 #[test]
 fn explicit_settle_schedules_visible_tiles_without_cooldown() {
-    let doc = snapshot(1, vec![page(120., 160., Color::WHITE)]);
+    let doc = snapshot(1, vec![grid_pdf(&[18], 0.4)]);
     let mut engine = RenderEngine::new(192).unwrap();
     engine.publish(Some(doc.clone()));
     until(&mut engine, |e| e.indexed());
@@ -2068,6 +2080,34 @@ impl Gate {
             let _ = self.release.recv();
         }
     }
+}
+
+#[test]
+fn latest_visible_arrival_overtakes_the_previous_stack_even_at_capacity() {
+    let doc = snapshot(
+        1,
+        (1..=67)
+            .map(|n| page(f64::from(n), 30., Color::WHITE))
+            .collect(),
+    );
+    let mut engine = RenderEngine::new(192).unwrap();
+    engine.set_worker_count(1);
+    engine.publish(Some(doc.clone()));
+    until(&mut engine, |e| e.indexed());
+    let (gate, arrived, release) = Gate::new();
+    engine.next_raster_gate = Some(gate);
+    engine.demand_native(demand(&doc, 1, [1]), &[], 1.);
+    until(&mut engine, |_| !arrived.is_empty());
+    for end in [65, 66, 67] {
+        engine.demand_native(demand(&doc, u64::from(end), 2..=end), &[], 1.);
+        engine.pump();
+        assert_eq!(engine.stats().queued, 64);
+    }
+    drop(release);
+    let results = settle(&mut engine);
+    assert_eq!(results.len(), 66);
+    assert_eq!(results[0].page_1based, 67);
+    assert_eq!(results[1].page_1based, 66);
 }
 
 #[test]
@@ -2194,7 +2234,7 @@ fn visible_raster_completes_with_index_and_speculation_parked_at_every_limit() {
     };
     let old = book(1, Color::WHITE);
     let new = book(2, Color::BLACK);
-    for (limit, background) in [(1, 0), (2, 1), (3, 1), (4, 2), (5, 3), (6, 4)] {
+    for (limit, background) in [(1, 0), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)] {
         let mut engine = RenderEngine::new(192).unwrap();
         engine.set_worker_count(limit);
         let (gate, warming, release_warm) = Gate::new();
@@ -2676,7 +2716,13 @@ fn visible_strip_uses_foreground_slots_before_neighbors() {
 }
 
 #[test]
-fn backing_prefers_a_crisp_downscale_then_the_largest_upscale_and_preserves_the_thumbnail() {
+fn main_backing_compares_physical_extents_and_preserves_the_thumbnail() {
+    let square = |side| TileRect {
+        x: 0,
+        y: 0,
+        width: side,
+        height: side,
+    };
     let mut cache = cache::Cache::new(192);
     let digest = [42; 32];
     let mut thumb = charge(5, 320, true);
@@ -2690,11 +2736,224 @@ fn backing_prefers_a_crisp_downscale_then_the_largest_upscale_and_preserves_the_
         enter(&mut cache, c);
         keys.push(c.key);
     }
-    assert_eq!(cache.best_main_fallback(digest, 630, None), Some(keys[0]));
-    assert_eq!(cache.best_main_fallback(digest, 690, None), Some(keys[3]));
-    assert_eq!(cache.best_main_fallback(digest, 600, None), Some(keys[2]));
+    assert_eq!(
+        cache.best_main_fallback(digest, square(630), None),
+        Some(keys[0])
+    );
+    assert_eq!(
+        cache.best_main_fallback(digest, square(690), None),
+        Some(keys[3])
+    );
+    assert_eq!(
+        cache.best_main_fallback(digest, square(600), None),
+        Some(keys[2])
+    );
     cache.prune(digest, keys[2].page_digest);
     assert_eq!(cache.thumb(digest), Some(thumb.key));
-    assert_eq!(cache.best_main_fallback(digest, 700, None), Some(keys[2]));
+    assert_eq!(
+        cache.best_main_fallback(digest, square(700), None),
+        Some(keys[2])
+    );
     assert_eq!(cache.stats.evictions, 3);
+}
+
+#[test]
+fn stand_in_cost_penalizes_magnification_but_keeps_distant_main_images() {
+    let rect = |width, height| TileRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let cost = |w, h| cache::stand_in_cost(rect(w, h), rect(1000, 1500));
+    assert_eq!(cost(1000, 1500), Some(0.));
+    assert!(cost(2000, 3000).unwrap() < cost(500, 750).unwrap());
+    assert_eq!(cost(250, 1500), Some(-2. * 0.25_f64.ln()));
+    assert_eq!(cost(1000, 375), cost(250, 1500));
+    assert!(cost(0, 1500).is_none());
+}
+
+#[test]
+fn large_book_stops_at_either_byte_or_distance_limit_without_churn() {
+    let doc = snapshot(
+        1,
+        (0..3000)
+            .map(|i| page(595. + f64::from(i) / 100., 842., Color::WHITE))
+            .collect(),
+    );
+    for density in [0.25, 2.] {
+        let mut engine = RenderEngine::new(256).unwrap();
+        engine.publish(Some(doc.clone()));
+        engine.demand_native(demand(&doc, 1, [1500]), &[], density);
+        let mut count = 0;
+        until(&mut engine, |e| {
+            let s = e.stats();
+            assert!(s.used() <= s.budget * 7 / 10 && s.evictions == 0);
+            assert!(s.active_workers + s.ready_items + s.queued <= 1);
+            if let Some(out) = e.take_ready(usize::MAX) {
+                assert!(out.page_1based.abs_diff(1500) <= 32);
+                count += 1;
+            }
+            !e.pending()
+        });
+        if density < 1. {
+            assert_eq!(count, 1 + 64);
+        } else {
+            assert!((20..25).contains(&count));
+            assert!(engine.stats().used() > engine.stats().budget * 65 / 100);
+        }
+    }
+}
+
+#[cfg(feature = "canvas")]
+#[test]
+fn closed_strip_waits_for_the_main_chain_then_reuses_its_pixels() {
+    let doc = snapshot(
+        1,
+        (0..22)
+            .map(|i| page(500. + f64::from(i), 800., Color::WHITE))
+            .collect(),
+    );
+    let mut engine = RenderEngine::new(512).unwrap();
+    engine.publish(Some(doc.clone()));
+    let strip = engine::ThumbnailDemand {
+        warm: (1..=22).collect(),
+        ..Default::default()
+    };
+    engine.submit_viewport(demand(&doc, 1, [1]), strip, 1., false);
+    let results = settle(&mut engine);
+    assert_eq!(results.len(), 44);
+    assert!(results[..22].iter().all(|r| r.buffer.height() > 320));
+    assert!(results[22..].iter().all(|r| r.buffer.height() == 320));
+    assert_eq!(engine.stats().raster_count, 22);
+}
+
+#[cfg(feature = "canvas")]
+#[test]
+fn scrub_isolates_text_from_saturated_pdf_workers_and_skips_intermediate_figures() {
+    use raster::{RasterBackend, RasterRequest};
+    struct Gated {
+        pdf: Gate,
+        lanes: crossbeam_channel::Sender<(u64, String)>,
+    }
+    impl RasterBackend for Gated {
+        fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)> {
+            let number = request.page.number;
+            let lane = std::thread::current().name()?.to_owned();
+            self.lanes.send((number, lane)).ok()?;
+            if (2..=12).contains(&number) {
+                self.pdf.block();
+                return None;
+            }
+            // Simulate a one-millisecond text page independently of the PDF gate.
+            std::thread::sleep(Duration::from_millis(1));
+            let r = request.key.tile_rect;
+            Some((
+                request.key,
+                BgraBuffer::new(r.width, r.height, vec![0; r.byte_len()?])?,
+            ))
+        }
+    }
+    let pdf = grid_pdf(&[4, 2], 0.1);
+    let doc = snapshot(
+        1,
+        (1..=22)
+            .map(|i| {
+                let mut sheet = if (2..=12).contains(&i) {
+                    let mut sheet = pdf.clone();
+                    // Unique visual identities despite the common embedded drawing.
+                    sheet.frame.push(
+                        Point::zero(),
+                        FrameItem::Shape(
+                            Geometry::Rect(Size::splat(Abs::pt(i as f64))).filled(Color::BLACK),
+                            typst::syntax::Span::detached(),
+                        ),
+                    );
+                    sheet
+                } else {
+                    page(595. + i as f64, 842., Color::WHITE)
+                };
+                sheet.number = i;
+                sheet
+            })
+            .collect(),
+    );
+    for saturated in [false, true] {
+        let (pdf, arrived, release) = Gate::new();
+        let (lanes, log) = crossbeam_channel::unbounded();
+        let mut e = RenderEngine::with_backend(512, Arc::new(Gated { pdf, lanes })).unwrap();
+        e.set_worker_count(4);
+        e.set_admission_policy(PreviewAdmissionPolicy {
+            allow_prefetch: false,
+            allow_thumbnails: false,
+        });
+        e.publish(Some(doc.clone()));
+        e.demand_native(demand(&doc, 1, [1]), &[], 1.);
+        assert_eq!(settle(&mut e).len(), 1);
+        assert_eq!(log.try_recv().unwrap().0, 1);
+        if saturated {
+            e.demand_native(demand(&doc, 2, 2..=5), &[], 1.);
+            until(&mut e, |_| arrived.len() == 2);
+            assert_eq!(e.stats().queued, 2);
+            assert!(log.try_iter().all(|(_, lane)| lane.contains("-slow-")));
+        }
+        for p in 2..=12 {
+            let mut d = demand(&doc, u64::from(p) + 1, [p]);
+            d.velocity = if p % 2 == 0 { 12. } else { 0. };
+            e.submit_viewport(d, Default::default(), 1., true);
+            e.pump();
+            assert!(e.stats().queued <= 1);
+        }
+        assert_eq!(e.stats().raster_count, if saturated { 3 } else { 1 });
+        let start = Instant::now();
+        e.submit_viewport(demand(&doc, 14, [13]), Default::default(), 1., true);
+        e.pump();
+        assert_eq!(e.stats().queued, 0);
+        until(&mut e, |e| e.has_ready());
+        let landed = e.take_ready(usize::MAX).unwrap();
+        eprintln!(
+            "page 13 while {} PDF jobs parked: {:?}",
+            arrived.len(),
+            start.elapsed()
+        );
+        assert_eq!(landed.page_1based, 13);
+        assert_eq!(landed.buffer.height(), 842);
+        let (number, lane) = log.try_recv().unwrap();
+        assert_eq!(number, 13);
+        assert!(lane.contains("-fast-"));
+        assert!(log.is_empty());
+        assert_eq!(e.stats().active_workers, if saturated { 2 } else { 0 });
+        drop(release);
+        assert!(settle(&mut e).is_empty());
+        assert_eq!(e.stats().stale_drops, if saturated { 2 } else { 0 });
+    }
+}
+
+#[cfg(feature = "canvas")]
+#[test]
+fn held_pdf_waits_for_quiet_and_release_upgrades_without_losing_coverage() {
+    let doc = snapshot(1, vec![grid_pdf(&[18], 0.4)]);
+    let mut e = RenderEngine::new(512).unwrap();
+    e.publish(Some(doc.clone()));
+    until(&mut e, |e| e.indexed());
+    let start = Instant::now();
+    e.submit_viewport(demand(&doc, 1, [1]), Default::default(), 1., true);
+    e.pump();
+    assert_eq!(e.stats().active_workers, 0);
+    assert!(e.cooldown().is_some());
+    until(&mut e, |e| e.stats().active_workers == 1 || e.has_ready());
+    assert!(start.elapsed() >= Duration::from_millis(50));
+    let old = settle(&mut e)[0].key;
+    assert_eq!(old.tile_rect.height, 800);
+    e.submit_viewport(demand(&doc, 2, [1]), Default::default(), 1., false);
+    e.pump();
+    assert!(e.cooldown().is_none());
+    assert_eq!(e.page_backing(1), Some(old));
+    until(&mut e, |e| e.has_ready());
+    let new = e.promote(usize::MAX, true).unwrap().key;
+    assert!(new.tile_rect.height > old.tile_rect.height);
+    assert!(e.pin(old));
+    e.confirm_page(1);
+    assert!(!e.pin(old));
+    assert!(e.pin(new));
 }

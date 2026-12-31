@@ -35,6 +35,10 @@ mod digest;
 mod engine;
 mod geometry;
 mod raster;
+mod scheduler;
+
+#[cfg(feature = "canvas")]
+pub(crate) use cache::stand_in_cost;
 
 pub use cache::{MAX_CACHE_MIB, RenderStats};
 #[cfg(test)]

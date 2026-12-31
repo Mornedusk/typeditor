@@ -1,9 +1,9 @@
-use super::digest::Digest;
-use crate::contracts::RasterKey;
+use super::{digest::Digest, raster::TILE_EDGE};
+use crate::contracts::{RasterKey, TileRect};
 use lru::LruCache;
 use smallvec::SmallVec;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{Arc, Weak},
 };
 
@@ -53,7 +53,7 @@ pub(super) struct Charge {
     pub key: RasterKey,
     pub thumbnail: bool,
     pub digest: Digest,
-    pub tiled: bool,
+    pub grid: Option<TileRect>,
     cpu: usize,
     gpu: usize,
 }
@@ -72,7 +72,7 @@ impl Charge {
             key,
             thumbnail,
             digest: key.page_digest,
-            tiled: false,
+            grid: None,
             cpu,
             gpu,
         })
@@ -86,8 +86,42 @@ impl Charge {
 #[derive(Default)]
 struct Variants {
     whole: SmallVec<[RasterKey; 2]>,
-    grids: HashMap<Digest, HashSet<RasterKey>>,
+    grids: HashMap<Digest, Grid>,
     thumb: Option<RasterKey>,
+}
+
+// Clipped subdivisions never cross a native cell. Index them with their
+// parent so a zoom only visits cells intersecting the viewport.
+struct Grid {
+    full: TileRect,
+    cells: HashMap<(u32, u32), SmallVec<[RasterKey; 1]>>,
+}
+
+fn cell(rect: TileRect) -> (u32, u32) {
+    (rect.x / TILE_EDGE, rect.y / TILE_EDGE)
+}
+
+#[cfg(feature = "canvas")]
+impl Grid {
+    fn intersecting(
+        &self,
+        region: TileRect,
+        display: TileRect,
+    ) -> impl Iterator<Item = RasterKey> + '_ {
+        // Invert the target region conservatively. Actual shared edges are
+        // rounded once by the canvas, then clipped to each missing tile.
+        let cells = |start: u32, len: u32, from: u32, to: u32| {
+            let project = |v: u32| u64::from(v) * u64::from(to);
+            let first = project(start) / u64::from(from);
+            let last = project(start.saturating_add(len).min(from)).div_ceil(u64::from(from));
+            first as u32 / TILE_EDGE..(last as u32).div_ceil(TILE_EDGE)
+        };
+        let xs = cells(region.x, region.width, display.width, self.full.width);
+        let ys = cells(region.y, region.height, display.height, self.full.height);
+        ys.flat_map(move |y| xs.clone().filter_map(move |x| self.cells.get(&(x, y))))
+            .flatten()
+            .copied()
+    }
 }
 
 struct Entry {
@@ -121,6 +155,22 @@ pub(super) fn thumbnail_budget(bytes: usize) -> usize {
         .min(256 << 20)
 }
 
+/// Measure the weaker axis on a logarithmic scale.
+/// Magnification costs twice as much. Even a distant main raster can
+/// bridge a large zoom jump while its replacement is in flight.
+pub(crate) fn stand_in_cost(bitmap: TileRect, target: TileRect) -> Option<f64> {
+    if target.width == 0 || target.height == 0 {
+        return None;
+    }
+    let scale = (f64::from(bitmap.width) / f64::from(target.width))
+        .min(f64::from(bitmap.height) / f64::from(target.height));
+    if scale <= 0. {
+        return None;
+    }
+    let c = scale.ln();
+    Some(if c >= 0. { c } else { -2. * c })
+}
+
 impl Cache {
     pub fn new(mib: usize) -> Self {
         let target = budget(mib);
@@ -143,6 +193,11 @@ impl Cache {
     pub fn target(&self) -> usize {
         self.target
     }
+
+    pub fn prewarm_remaining(&self) -> usize {
+        let ceiling = (self.target as u64 * 70 / 100) as usize;
+        ceiling.saturating_sub(self.stats.used())
+    }
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1)
     }
@@ -163,19 +218,7 @@ impl Cache {
     pub fn best_main_fallback(
         &self,
         digest: Digest,
-        target: u32,
-        exclude: Option<RasterKey>,
-    ) -> Option<RasterKey> {
-        self.best_whole(digest, target, 0, exclude)
-    }
-
-    // Compare actual extents, including exact requests sharing a DPI bucket.
-    // All variants of one visual digest have the same page aspect ratio.
-    pub fn best_whole(
-        &self,
-        digest: Digest,
-        target: u32,
-        min_edge: u32,
+        target: TileRect,
         exclude: Option<RasterKey>,
     ) -> Option<RasterKey> {
         self.variants
@@ -184,6 +227,44 @@ impl Cache {
             .iter()
             .copied()
             .filter(|&k| Some(k) != exclude)
+            .filter_map(|k| Some((k, stand_in_cost(k.tile_rect, target)?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(k, _)| k)
+    }
+
+    #[cfg(feature = "canvas")]
+    pub fn ancestor_tiles(
+        &self,
+        digest: Digest,
+        active: Digest,
+        display: TileRect,
+        region: TileRect,
+    ) -> SmallVec<[(RasterKey, TileRect); 4]> {
+        let mut candidates = SmallVec::new();
+        if let Some(variants) = self.variants.get(&digest) {
+            for (&id, grid) in &variants.grids {
+                if id != active
+                    && grid.full.width <= display.width
+                    && grid.full.height <= display.height
+                {
+                    candidates.extend(
+                        grid.intersecting(region, display)
+                            .map(|key| (key, grid.full)),
+                    );
+                }
+            }
+        }
+        candidates
+    }
+
+    // Compare actual extents, including exact requests sharing a DPI bucket.
+    // All variants of one visual digest have the same page aspect ratio.
+    pub fn strip_source(&self, digest: Digest, target: u32, min_edge: u32) -> Option<RasterKey> {
+        self.variants
+            .get(&digest)?
+            .whole
+            .iter()
+            .copied()
             .filter_map(|k| {
                 let edge = k.tile_rect.width.max(k.tile_rect.height);
                 (edge >= min_edge).then_some((k, edge))
@@ -198,7 +279,7 @@ impl Cache {
 
     pub fn attach(&mut self, key: RasterKey, pixels: Arc<dyn Pixels>) {
         if let Some(entry) = self.main.peek_mut(&key)
-            && !entry.charge.tiled
+            && entry.charge.grid.is_none()
         {
             entry.source = Some(Arc::downgrade(&pixels));
         }
@@ -227,8 +308,8 @@ impl Cache {
         };
         let mut old = SmallVec::<[RasterKey; 4]>::new();
         old.extend(v.whole.iter().filter(|k| k.page_digest != active).copied());
-        for (_, keys) in v.grids.iter().filter(|(d, _)| **d != active) {
-            old.extend(keys.iter().copied());
+        for (_, grid) in v.grids.iter().filter(|(d, _)| **d != active) {
+            old.extend(grid.cells.values().flatten().copied());
         }
         for key in old {
             self.evict(key);
@@ -266,10 +347,16 @@ impl Cache {
         if let Some(v) = self.variants.get_mut(&c.digest) {
             if c.thumbnail {
                 v.thumb = None;
-            } else if c.tiled {
+            } else if c.grid.is_some() {
                 if let Some(grid) = v.grids.get_mut(&key.page_digest) {
-                    grid.remove(&key);
-                    if grid.is_empty() {
+                    let coord = cell(key.tile_rect);
+                    if let Some(keys) = grid.cells.get_mut(&coord) {
+                        keys.retain(|k| *k != key);
+                        if keys.is_empty() {
+                            grid.cells.remove(&coord);
+                        }
+                    }
+                    if grid.cells.is_empty() {
                         v.grids.remove(&key.page_digest);
                     }
                 }
@@ -416,12 +503,19 @@ impl Cache {
             let variants = self.variants.entry(c.digest).or_default();
             if c.thumbnail {
                 variants.thumb = Some(c.key);
-            } else if c.tiled {
-                variants
+            } else if let Some(full) = c.grid {
+                let grid = variants
                     .grids
                     .entry(c.key.page_digest)
+                    .or_insert_with(|| Grid {
+                        full,
+                        cells: HashMap::new(),
+                    });
+                debug_assert_eq!(grid.full, full);
+                grid.cells
+                    .entry(cell(c.key.tile_rect))
                     .or_default()
-                    .insert(c.key);
+                    .push(c.key);
             } else {
                 variants.whole.push(c.key);
             }

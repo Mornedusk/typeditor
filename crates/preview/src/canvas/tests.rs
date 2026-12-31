@@ -652,11 +652,20 @@ pub(super) mod compile_status {
             assert!(!v.images.deferred);
             if warm {
                 assert_eq!(v.last_upload_bytes(), 0);
+            } else {
+                let page = &v.images.shown[&7];
+                assert_eq!(page.keys[0].tile_rect, page.full);
             }
         });
         visual.simulate_mouse_up(bottom, MouseButton::Left, Default::default());
         wait_for(&mut visual, &canvas, |v| {
-            !v.nav.scrubbing() && !v.engine.pending() && v.stats().raster_count == 7
+            !v.nav.scrubbing() && !v.engine.pending()
+        });
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            assert_eq!(v.stats().raster_count, 7 + u64::from(!warm));
+            let page = &v.images.shown[&7];
+            assert!(page.keys[0].tile_rect.width > page.full.width);
         });
     }
 
@@ -892,6 +901,76 @@ pub(super) mod compile_status {
     }
 
     #[test]
+    fn zoom_uses_cached_ancestor_cells_across_seams_without_a_previous_frame() {
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |v, cx| {
+            v.engine.set_worker_count(1);
+            v.engine
+                .set_admission_policy(crate::layout::PreviewAdmissionPolicy {
+                    allow_prefetch: false,
+                    allow_thumbnails: false,
+                });
+            v.publish(Some(sized_snapshot(&[(600., 900.)])));
+            cx.notify();
+        });
+        // First publication centers the paper. Position the four-cell seam
+        // only after that layout has been installed.
+        wait_for(&mut visual, &canvas, |v| {
+            !v.engine.pending() && v.images.shown.contains_key(&1)
+        });
+        canvas.update(&mut app, |v, cx| {
+            v.command(PreviewCommand::Zoom(4.));
+            v.nav.view.scroll_x = 800.;
+            v.nav.view.scroll_y = 800.;
+            v.nav.invalidate();
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            !v.engine.pending() && v.images.shown.get(&1).is_some_and(|d| d.keys.len() == 4)
+        });
+        let (old, hold) = canvas.update(&mut app, |v, cx| {
+            // Return to this part of the page with no retained draw list.
+            let old = v.images.shown.remove(&1).unwrap().keys;
+            let hold = v.engine.park_rasters();
+            v.command(PreviewCommand::Zoom(8.));
+            v.nav.view.scroll_x = 1800.;
+            v.nav.view.scroll_y = 1800.;
+            v.nav.invalidate();
+            cx.notify();
+            (old, hold)
+        });
+        wait_for(&mut visual, &canvas, |v| v.stats().active_workers == 1);
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            let d = &v.images.shown[&1];
+            assert!(d.inherited);
+            assert_eq!(d.keys.len(), 4);
+            assert!(old.iter().all(|k| d.keys.contains(k)));
+            let visual = v.engine.digest(1).unwrap();
+            let around = |edge: u32| {
+                let center = f64::from(edge) * 2.;
+                [center - 0.5, center, center + 0.5]
+            };
+            let x_edge = old.iter().map(|k| k.tile_rect.x).max().unwrap();
+            let y_edge = old.iter().map(|k| k.tile_rect.y).max().unwrap();
+            for x in around(x_edge) {
+                for y in around(y_edge) {
+                    assert_eq!(d.visual_at(x, y), Some(visual), "({x}, {y})");
+                }
+            }
+        });
+        drop(hold);
+        wait_for(&mut visual, &canvas, |v| {
+            !v.engine.pending() && v.stats().retiring == 0 && !v.images.shown[&1].inherited
+        });
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            assert!(old.iter().all(|k| !v.images.resident(*k)));
+            assert_eq!(v.stats().retiring, 0);
+        });
+    }
+
+    #[test]
     fn edit_and_manual_failures_leave_the_last_good_scene_unchanged() {
         let (mut app, mut visual, canvas) = pending();
         let snap = snapshot();
@@ -1052,6 +1131,46 @@ pub(super) mod compile_status {
                 canvas.read(cx).images.shown_pixel(1),
                 Some([225, 100, 71, 255])
             )
+        });
+    }
+
+    #[test]
+    fn cold_main_jump_leaves_paper_clear_while_the_strip_image_is_resident() {
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |v, cx| {
+            v.nav.reduced = true;
+            v.engine
+                .set_admission_policy(crate::layout::PreviewAdmissionPolicy {
+                    allow_prefetch: false,
+                    allow_thumbnails: true,
+                });
+            v.publish(Some(sized_snapshot(&[(595., 842.), (595., 844.)])));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.shown.contains_key(&1) && !v.engine.pending()
+        });
+        let hold = canvas.update(&mut app, |v, cx| {
+            let thumbnail = v.engine.lookup(2, 0, true).unwrap().key;
+            assert_eq!(thumbnail.tile_rect.height, 320);
+            assert!(v.engine.is_thumbnail(thumbnail) && v.images.resident(thumbnail));
+            let hold = v.engine.park_rasters();
+            v.command(PreviewCommand::Jump(position(2)));
+            cx.notify();
+            hold
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.current_page() == Some(2) && v.stats().active_workers > 0
+        });
+        canvas.update(&mut app, |v, _| {
+            assert!(v.engine.page_backing(2).is_none());
+            assert!(!v.images.shown.contains_key(&2));
+        });
+        drop(hold);
+        wait_for(&mut visual, &canvas, |v| v.images.shown.contains_key(&2));
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            assert!(!v.engine.is_thumbnail(v.images.shown[&2].keys[0]));
         });
     }
 

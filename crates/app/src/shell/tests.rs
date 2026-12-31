@@ -834,7 +834,7 @@ fn earlier_same_build_wake_cannot_end_a_manual_refresh() {
                 let p = s.session.project.as_ref().expect("project");
                 assert_eq!(p.latest.as_ref().expect("earlier wake").sequence, 2);
                 assert_eq!(p.compiler.status().pending, Some(id));
-                assert_eq!(p.manual_compile, Some((id, 2)));
+                assert_eq!(p.manual_compile, Some((id, 3)));
                 hold
             })
         });
@@ -850,7 +850,9 @@ fn earlier_same_build_wake_cannot_end_a_manual_refresh() {
                 } else {
                     drop(hold);
                     let p = s.session.project.as_ref().expect("project");
-                    assert_eq!(wait_after(p, p.wanted, Some(2)).sequence, 3);
+                    let next = wait_after(p, p.wanted, Some(2));
+                    assert_eq!(next.sequence, 3);
+                    assert_eq!(p.manual_compile, Some((next.id, next.request_ticket)));
                     s.refresh_project(w, cx);
                 }
                 assert_eq!(
@@ -863,6 +865,68 @@ fn earlier_same_build_wake_cannot_end_a_manual_refresh() {
         assert!(v.debug_bounds("build-stop").is_none());
         app.quit();
     }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn publication_between_manual_target_selection_and_admission_cannot_hide_stop() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("= Unchanged");
+    let hold = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let p = s.session.project.as_ref().expect("project");
+            let hold = super::title::hold_compile_lane();
+            let refresh = || {
+                p.compiler
+                    .request_tracked(p.wanted, BuildTrigger::Refresh)
+                    .unwrap()
+            };
+            // Skip an admission so neither sequence nor sequence + 1 can
+            // stand in for the ticket of the manual request.
+            let cancelled = refresh();
+            p.compiler.cancel().expect("cancel pending");
+            let background = refresh();
+            assert!(background > cancelled);
+
+            // Split compile_manual at its handoff to expect_with_manual.
+            let target = p.vfs.build_id();
+            assert_eq!(p.compiler.latest().expect("initial").sequence, 1);
+            drop(hold);
+            let earlier = wait_after(p, target, Some(1));
+            assert_eq!((earlier.sequence, earlier.request_ticket), (2, background));
+            let hold = super::title::hold_compile_lane();
+            s.expect_with_manual(target, BuildTrigger::Refresh, true, w, cx);
+            s.refresh_project(w, cx);
+            let p = s.session.project.as_ref().expect("project");
+            assert_eq!(p.latest.as_ref().expect("background").sequence, 2);
+            assert_eq!(p.manual_compile, Some((target, background + 1)));
+            hold
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("build-stop").is_some());
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            drop(hold);
+            let p = s.session.project.as_ref().expect("project");
+            let next = wait_after(p, p.wanted, Some(2));
+            assert_eq!(next.sequence, 3);
+            assert_eq!(p.manual_compile, Some((next.id, next.request_ticket)));
+            // Keep the compiler busy so only the matching publication can clear Stop.
+            let _hold = super::title::hold_compile_lane();
+            p.compiler
+                .request(p.wanted, BuildTrigger::Refresh)
+                .expect("next refresh");
+            s.refresh_project(w, cx);
+            let p = s.session.project.as_ref().expect("project");
+            assert_eq!(p.compiler.status().pending, Some(p.wanted));
+            assert_eq!(p.manual_compile, None);
+            p.compiler.cancel().expect("cancel pending");
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("build-stop").is_none());
+    app.quit();
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]
@@ -4255,7 +4319,7 @@ mod wave6 {
             v.update(|_, cx| {
                 let p = shell.read(cx).session.project.as_ref().unwrap();
                 assert_eq!(p.deferred, expected);
-                assert_eq!(p.manual_compile, (!expected).then_some((p.wanted, 1)));
+                assert_eq!(p.manual_compile, (!expected).then_some((p.wanted, 4)));
                 if expected {
                     let status = p.compiler.status();
                     assert!(status.pending.is_none() && status.running.is_none())

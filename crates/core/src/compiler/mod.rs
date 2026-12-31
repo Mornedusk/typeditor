@@ -137,6 +137,11 @@ struct State {
     // Applies only to the occupied slot, never to a queued same-ID refresh.
     cancelled: Option<BuildId>,
     pending: Option<Pending>,
+    // Tickets identify admissions, even when no publication follows. Each slot's
+    // ticket is meaningful only while that slot is occupied.
+    next_ticket: u64,
+    running_ticket: u64,
+    pending_ticket: u64,
     timing: Timing,
     override_debounce: Option<Duration>,
     sequence: u64,
@@ -182,6 +187,11 @@ impl State {
         self.running.filter(|id| self.cancelled != Some(*id))
     }
     fn enqueue(&mut self, id: BuildId, trigger: BuildTrigger, now: Instant) {
+        self.next_ticket = self
+            .next_ticket
+            .checked_add(1)
+            .expect("compiler ticket overflow");
+        self.pending_ticket = self.next_ticket;
         let first = self.pending.map_or(now, |p| p.first);
         self.newest = Some(id);
         self.wanted = Some(id);
@@ -237,6 +247,12 @@ impl Compiler {
         });
         runtime.register(&entry);
         Ok(Self { entry })
+    }
+
+    /// Return the ticket of the work admitted or joined under the entry lock.
+    /// Compare with [BuildPublication::request_ticket] for same-ID refreshes.
+    pub fn request_tracked(&self, id: BuildId, trigger: BuildTrigger) -> Result<u64, ServiceError> {
+        self.entry.request(id, trigger)
     }
 
     pub fn status(&self) -> CompilerStatus {
@@ -349,7 +365,7 @@ impl Drop for Project {
 
 impl CompilerService for Compiler {
     fn request(&self, id: BuildId, trigger: BuildTrigger) -> Result<(), ServiceError> {
-        self.entry.request(id, trigger)
+        self.request_tracked(id, trigger).map(|_| ())
     }
     fn cancel(&self) -> Result<(), ServiceError> {
         let mut state = self.entry.state.lock();
@@ -382,7 +398,7 @@ impl CompilerService for Compiler {
 }
 
 impl Entry {
-    fn request(&self, id: BuildId, trigger: BuildTrigger) -> Result<(), ServiceError> {
+    fn request(&self, id: BuildId, trigger: BuildTrigger) -> Result<u64, ServiceError> {
         let mut s = self.state.lock();
         if s.stopped {
             return Err(ServiceError::Stopped);
@@ -395,21 +411,23 @@ impl Entry {
                 self.clear();
                 s.pending = None;
                 s.timing = Timing::default();
-            } else if newest == id
-                && (s.active() == Some(id)
-                    || s.pending.is_some_and(|pending| match trigger {
-                        BuildTrigger::Refresh => false,
-                        BuildTrigger::Initial => pending.debounced_at.is_none(),
-                        BuildTrigger::Edit | BuildTrigger::ExternalChange => true,
-                    }))
-            {
-                return Ok(());
+            } else if newest == id {
+                if s.active() == Some(id) {
+                    return Ok(s.running_ticket);
+                }
+                if s.pending.is_some_and(|pending| match trigger {
+                    BuildTrigger::Refresh => pending.force,
+                    BuildTrigger::Initial => pending.debounced_at.is_none(),
+                    BuildTrigger::Edit | BuildTrigger::ExternalChange => true,
+                }) {
+                    return Ok(s.pending_ticket);
+                }
             }
         }
         s.enqueue(id, trigger, Instant::now());
         s.priority = self.runtime.priority.fetch_add(1, Ordering::Relaxed) + 1;
         self.runtime.wake();
-        Ok(())
+        Ok(s.pending_ticket)
     }
 
     fn clear(&self) {
@@ -554,6 +572,7 @@ impl Entry {
         };
         let publication = BuildPublication {
             sequence,
+            request_ticket: s.running_ticket,
             id,
             outcome,
             last_success: lease.as_ref().map(|l| l.ide.snapshot.clone()),
@@ -583,6 +602,7 @@ impl Entry {
         let lease = self.previous();
         let publication = BuildPublication {
             sequence: s.sequence + 1,
+            request_ticket: s.running_ticket,
             id,
             outcome: CompileOutcome::Failure,
             last_success: lease.as_ref().map(|l| l.ide.snapshot.clone()),

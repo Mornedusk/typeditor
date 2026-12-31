@@ -400,24 +400,34 @@ impl Workbench {
         cx.notify()
     }
 
-    /// Returns true only when the compiler accepted a non-deferred request.
     pub(super) fn expect(
         &mut self,
         build: BuildId,
         trigger: BuildTrigger,
         w: &mut Window,
         cx: &mut Cx,
-    ) -> bool {
+    ) {
+        self.expect_with_manual(build, trigger, false, w, cx);
+    }
+
+    pub(super) fn expect_with_manual(
+        &mut self,
+        build: BuildId,
+        trigger: BuildTrigger,
+        manual: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         let Some(p) = self.session.project.as_mut() else {
-            return false;
+            return;
         };
         if build < p.wanted {
-            return false;
+            return;
         }
         // A superseding edit can arrive before the previous compiler wake.
-        if let Some((manual, _)) = p.manual_compile {
+        if let Some((manual_id, _)) = p.manual_compile {
             let status = p.compiler.status();
-            if build > manual || (status.running.is_none() && status.pending.is_none()) {
+            if build > manual_id || (status.running.is_none() && status.pending.is_none()) {
                 p.manual_compile = None;
             }
         }
@@ -434,10 +444,16 @@ impl Workbench {
                 cx.notify()
             })
         }
-        if !deferred && let Err(e) = p.compiler.request(build, trigger) {
-            self.session.drawer.compiler_failure(build, &e);
-            self.notify_error(K::CompileFailed, e, cx);
-            return false;
+        if !deferred {
+            match p.compiler.request_tracked(build, trigger) {
+                Ok(ticket) if manual => p.manual_compile = Some((build, ticket)),
+                Ok(_) => {}
+                Err(e) => {
+                    self.session.drawer.compiler_failure(build, &e);
+                    self.notify_error(K::CompileFailed, e, cx);
+                    return;
+                }
+            }
         }
         let vfs = p.vfs.clone();
         for t in &self.session.tabs {
@@ -475,7 +491,6 @@ impl Workbench {
             .detach();
         }
         cx.notify();
-        !deferred
     }
 
     fn listen_project(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -610,8 +625,8 @@ impl Workbench {
         {
             return;
         }
-        if p.manual_compile.is_some_and(|(manual, floor_seq)| {
-            build > manual || (build == manual && sequence > floor_seq)
+        if p.manual_compile.is_some_and(|(manual, required_ticket)| {
+            build > manual || (build == manual && next.request_ticket >= required_ticket)
         }) {
             p.manual_compile = None;
         }

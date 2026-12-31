@@ -75,6 +75,8 @@ pub struct IdeLease {
 #[derive(Debug, Clone)]
 pub struct BuildPublication {
     pub sequence: u64,
+    /// Entry-local admission order. Cancelled and superseded requests can leave gaps.
+    pub request_ticket: u64,
     pub id: BuildId,
     pub outcome: CompileOutcome,
     pub last_success: Option<Arc<PreviewSnapshot>>,

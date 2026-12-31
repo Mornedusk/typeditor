@@ -459,12 +459,14 @@ impl Workbench {
             && self.compiling()
     }
     pub(super) fn stop_compile(&mut self, cx: &mut Cx) {
-        if !self.compiling() {
-            return;
-        }
         let Some(p) = self.session.project.as_mut() else {
             return;
         };
+        let status = p.compiler.status();
+        if status.running.is_none() && status.pending.is_none() {
+            p.manual_compile = None;
+            return;
+        }
         if let Err(e) = p.compiler.cancel() {
             self.session.drawer.compiler_failure(p.wanted, &e);
             self.notify_error(K::CompileFailed, e, cx);
@@ -1218,10 +1220,11 @@ mod tests {
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 let p = s.session.project.as_ref().expect("project");
-                assert_eq!(p.manual_compile, Some((p.wanted, 1)));
+                assert_eq!(p.manual_compile, Some((p.wanted, 3)));
                 assert!(s.manual_compiling());
                 drop(hold);
-                wait(p, p.wanted);
+                let next = wait(p, p.wanted);
+                assert_eq!(p.manual_compile, Some((next.id, next.request_ticket)));
                 // Even before GPUI handles the wake, an idle compiler paints Run.
                 assert!(!s.manual_compiling());
                 s.refresh_project(w, cx);

@@ -191,6 +191,7 @@ impl Runtime {
                 };
                 state.pending = None;
                 state.running = Some(id);
+                state.running_ticket = state.pending_ticket;
                 (project, p.force)
             };
             self.running.store(true, Ordering::Release);
@@ -203,13 +204,14 @@ impl Runtime {
             // A new request may reuse this BuildId. Fence the old attempt's
             // errors and retries before releasing its cancellation marker.
             let current = state.current(id);
-            state.running = None;
-            state.cancelled = None;
             if current {
                 match result {
-                    Ok(Ok(())) | Ok(Err(ServiceError::Stale)) => {}
+                    Ok(Ok(())) => {}
+                    Ok(Err(ServiceError::Stale)) => state.notify(),
                     Ok(Err(ServiceError::NotReady)) => {
                         let now = Instant::now();
+                        // This is a retry of the same admission.
+                        state.pending_ticket = state.running_ticket;
                         state.pending = Some(super::Pending {
                             id,
                             first: now,
@@ -222,6 +224,8 @@ impl Runtime {
                     Err(_) => entry.fail(&mut state, id, "Typst worker panicked".into()),
                 }
             }
+            state.running = None;
+            state.cancelled = None;
             drop(state);
             if attempted {
                 self.send(Event::Finished)

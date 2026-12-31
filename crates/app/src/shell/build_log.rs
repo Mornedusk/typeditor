@@ -879,6 +879,7 @@ pub(super) mod tests {
     fn publication(outcome: CompileOutcome, diagnostics: Vec<DiagnosticItem>) -> BuildPublication {
         BuildPublication {
             sequence: 3,
+            request_ticket: 0,
             id: BuildId::new(2, 7),
             outcome,
             last_success: None,

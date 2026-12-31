@@ -415,6 +415,53 @@ fn cancel_discards_in_flight_build_and_allows_subsequent_compile() {
 }
 
 #[test]
+fn same_id_refresh_ticket_follows_the_winner_at_publication() {
+    let (provider, compiler, wake) = Provider::setup("Unchanged", "");
+    let id = build(1);
+    let first = publish(&compiler, &wake, id);
+    assert_eq!((first.sequence, first.request_ticket), (1, 1));
+
+    // Hold validation immediately before publication. A request that wins
+    // the entry lock joins the running job, even for a forced refresh.
+    let (gate, entered, resume) = Gate::new();
+    *provider.validation.lock() = Some(gate);
+    let refresh = || compiler.request_tracked(id, BuildTrigger::Refresh).unwrap();
+    let background = refresh();
+    entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(refresh(), background);
+    assert_eq!(compiler.latest().unwrap().sequence, 1);
+    resume.send(()).unwrap();
+    wake.recv_timeout(WAIT).unwrap();
+
+    // When publication wins, even a caller that just saw sequence 1 must
+    // wait for a different ticket. No publication need follow a skipped job.
+    let second = compiler.latest().unwrap();
+    assert_eq!((second.sequence, second.request_ticket), (2, background));
+    *provider.validation_result.lock() = Some(Err(ServiceError::Stale));
+    let skipped = refresh();
+    assert!(skipped > second.request_ticket);
+    wake.recv_timeout(WAIT).unwrap();
+    assert!(compiler.status().running.is_none());
+    assert!(compiler.status().pending.is_none());
+    assert!(Arc::ptr_eq(&second, &compiler.latest().unwrap()));
+
+    *provider.validation_result.lock() = Some(Err(ServiceError::NotReady));
+    let manual = refresh();
+    assert!(manual > skipped);
+    wake.recv_timeout(WAIT).unwrap();
+    let third = compiler.latest().unwrap();
+    assert_eq!((third.sequence, third.request_ticket), (3, manual));
+    assert_eq!(provider.requests.lock().len(), 5);
+
+    *provider.validation_result.lock() = Some(Err(ServiceError::Other("failed".into())));
+    let failure = refresh();
+    wake.recv_timeout(WAIT).unwrap();
+    let failed = compiler.latest().unwrap();
+    assert_eq!(failed.outcome, CompileOutcome::Failure);
+    assert_eq!(failed.request_ticket, failure);
+}
+
+#[test]
 fn cancelled_validation_cannot_displace_same_id_refresh() {
     for result in [
         Ok(ReadSetStatus::Valid),
@@ -432,14 +479,19 @@ fn refresh_during_cancelled_validation(result: Result<ReadSetStatus, ServiceErro
     let (gate, entered, resume) = Gate::new();
     *provider.validation.lock() = Some(gate);
     *provider.validation_result.lock() = Some(result);
-    compiler.request(id, BuildTrigger::Initial).unwrap();
+    let cancelled = compiler.request_tracked(id, BuildTrigger::Initial).unwrap();
     entered.recv_timeout(WAIT).unwrap();
     compiler.cancel().unwrap();
     wake.try_recv().unwrap();
     let (next_gate, next_entered, next_resume) = Gate::new();
     *provider.gate.lock() = Some(next_gate);
     provider.text.lock().0 = "Second attempt".into();
-    compiler.request(id, BuildTrigger::Refresh).unwrap();
+    let ticket = compiler.request_tracked(id, BuildTrigger::Refresh).unwrap();
+    assert!(ticket > cancelled);
+    assert_eq!(
+        compiler.request_tracked(id, BuildTrigger::Refresh).unwrap(),
+        ticket
+    );
     assert_eq!(compiler.status().pending, Some(id));
     assert_eq!(compiler.status().running, None);
     assert_eq!(*provider.requests.lock(), [id]);
@@ -454,6 +506,7 @@ fn refresh_during_cancelled_validation(result: Result<ReadSetStatus, ServiceErro
     wake.recv_timeout(WAIT).unwrap();
     let published = compiler.latest().unwrap();
     assert_eq!((published.id, published.sequence), (id, 1));
+    assert_eq!(published.request_ticket, ticket);
     assert_eq!(published.outcome, CompileOutcome::Success);
     assert!(!published.last_success.as_ref().unwrap().is_incremental);
     assert_eq!(*provider.requests.lock(), [id, id]);
@@ -990,14 +1043,20 @@ fn typing_waits_for_a_pause_but_initial_and_manual_compile_are_immediate() {
         let (_, compiler, _) = Provider::setup("$ x $", "");
         let pending = || compiler.entry.state.lock().pending.unwrap();
         let id = build(1);
-        compiler.request(id, BuildTrigger::Edit).unwrap();
+        let edit_ticket = compiler.request_tracked(id, BuildTrigger::Edit).unwrap();
+        assert_eq!(
+            compiler
+                .request_tracked(id, BuildTrigger::ExternalChange)
+                .unwrap(),
+            edit_ticket
+        );
         let edit = pending();
         assert_eq!(
             edit.due - edit.debounced_at.unwrap(),
             Duration::from_millis(250)
         );
         let before = Instant::now();
-        compiler.request(id, trigger).unwrap();
+        assert!(compiler.request_tracked(id, trigger).unwrap() > edit_ticket);
         let immediate = pending();
         assert!(immediate.debounced_at.is_none());
         assert!((before..=Instant::now()).contains(&immediate.due));

@@ -386,6 +386,7 @@ pub(super) mod compile_status {
             let failed = sequence == 3;
             let publication = BuildPublication {
                 sequence,
+                request_ticket: 0,
                 id: snap.id,
                 last_success: Some(snap.clone()),
                 outcome: if failed {
@@ -555,6 +556,7 @@ pub(super) mod compile_status {
                 } else if state == "failed" {
                     assert!(view.publish_build(&BuildPublication {
                         sequence: 2,
+                        request_ticket: 0,
                         id,
                         last_success: Some(doc.clone()),
                         outcome: CompileOutcome::Failure,
@@ -902,6 +904,7 @@ pub(super) mod compile_status {
         });
         let failure = |generation| BuildPublication {
             sequence: generation,
+            request_ticket: 0,
             id: BuildId::new(4, generation),
             last_success: Some(snap.clone()),
             outcome: CompileOutcome::Failure,
@@ -976,6 +979,7 @@ pub(super) mod compile_status {
             v.expect_build(id, true);
             assert!(v.publish_build(&BuildPublication {
                 sequence: 2,
+                request_ticket: 0,
                 id,
                 last_success: None,
                 outcome: CompileOutcome::Failure,
@@ -2022,6 +2026,7 @@ fn failed_generation_retains_last_success_and_blocks_reverse_mapping() {
     };
     let mut next = BuildPublication {
         sequence: 2,
+        request_ticket: 0,
         id: BuildId::new(4, 2),
         outcome: CompileOutcome::Failure,
         last_success: Some(s.clone()),

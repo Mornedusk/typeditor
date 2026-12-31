@@ -51,7 +51,7 @@ WindowFrame
 | 空闲或 Watch 等后台构建 | 保持单个 Emerald 空心编译按钮（`play-outline`），布局不变。 | `Compile` |
 | 仅手动编译（`K::Compile`）进行中 | 显示[实心按钮](05-design-system-tokens-and-motion.md#语义色与用色范围) `BuildControl::Rebuild` 和 `BuildControl::Stop`，图标均用 `primary_button_fg`。 | `Compile` / `StopCompile` |
 
-手动编译入队前记录构建 ID 与发布序号下限，取界面和编译器已知的最大序号。同一 ID 的旧发布仍可更新文档，只有超过下限的新发布才结束本次手动状态。更高的构建 ID、取消或编译器空闲也会清除该状态。`Shift+F5` 或「构建」菜单中的 `StopCompile` 可取消任何正在运行或排队的构建。
+手动编译在编译器 `Entry::request` 互斥锁内原子获取单调准入票据（`request_ticket`）并与构建 ID 一并记录。同一 ID 的旧发布仍可更新文档，只有票据不低于该准入票据的新发布才结束本次手动状态。更高的构建 ID、取消、被新构建取代或编译器空闲也会清除该状态。`Shift+F5` 或「构建」菜单中的 `StopCompile` 可取消任何正在运行或排队的构建。
 
 `ToolbarPlan::fit` 即使空闲也为两个构建键预留空间。`NATIVE_RESERVE` 在 Windows/Linux 为 144，macOS 为 80。扣除原生区域与 `MINIMAL_WIDTH = 154` 后得到 A。按表从上至下选第一个可容纳完整控件组的方案。回归样本取自 `toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip`，样本宽度与切换阈值分列。
 

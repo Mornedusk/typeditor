@@ -482,7 +482,7 @@ pub(super) mod compile_status {
     fn scrub_last(warm: bool) {
         use gpui::{MouseButton, point};
         let (mut app, mut visual, canvas) = pending();
-        let pages: Vec<_> = (0..8).map(|i| (595., 842. + f64::from(i))).collect();
+        let pages: Vec<_> = (0..7).map(|i| (595., 842. + f64::from(i))).collect();
         canvas.update(&mut app, |view, cx| {
             view.engine.set_worker_count(if warm { 4 } else { 1 });
             view.publish(Some(sized_snapshot(&pages)));
@@ -502,7 +502,7 @@ pub(super) mod compile_status {
                 v.stats().raster_count,
             )
         });
-        assert_eq!(before, if warm { 8 } else { 1 });
+        assert_eq!(before, if warm { 7 } else { 1 });
         visual.simulate_mouse_move(thumb, None, Default::default());
         visual.simulate_mouse_down(thumb, MouseButton::Left, Default::default());
         canvas.update(&mut app, |v, _| v.engine.set_worker_count(4));
@@ -514,9 +514,9 @@ pub(super) mod compile_status {
         app.read(|cx| {
             let v = canvas.read(cx);
             assert!(v.nav.scrubbing());
-            assert_eq!(v.current_page(), Some(8));
-            assert_eq!(v.images.shown[&8].keys.len(), 1);
-            assert_eq!(v.images.shown_pixel(8), Some([225, 100, 25, 255]));
+            assert_eq!(v.current_page(), Some(7));
+            assert_eq!(v.images.shown[&7].keys.len(), 1);
+            assert_eq!(v.images.shown_pixel(7), Some([225, 100, 25, 255]));
             assert_eq!(v.stats().raster_count, before + u64::from(!warm));
             assert!(!v.images.deferred);
             if warm {
@@ -525,7 +525,7 @@ pub(super) mod compile_status {
         });
         visual.simulate_mouse_up(bottom, MouseButton::Left, Default::default());
         wait_for(&mut visual, &canvas, |v| {
-            !v.nav.scrubbing() && !v.engine.pending() && v.stats().raster_count == 8
+            !v.nav.scrubbing() && !v.engine.pending() && v.stats().raster_count == 7
         });
     }
 
@@ -565,12 +565,18 @@ pub(super) mod compile_status {
                 assert!(!v.engine.is_tiled(1));
                 assert_eq!(v.engine.visible_tiles(1).count(), 1);
                 assert!(
-                    v.images.shown[&1].keys.is_empty(),
+                    v.images.shown[&1].inherited && v.images.shown_pixel(1).is_some(),
                     "zoom bridges with the previous whole page"
                 );
             });
             drop(hold);
-            wait_for(&mut visual, &canvas, |v| v.images.shown_pixel(1).is_some());
+            canvas.update(&mut app, |v, cx| {
+                v.nav.zoom_until = v.now();
+                cx.notify();
+            });
+            wait_for(&mut visual, &canvas, |v| {
+                v.images.shown.get(&1).is_some_and(|d| !d.inherited)
+            });
             canvas.update(&mut app, |v, cx| {
                 let key = v.images.shown[&1].keys[0];
                 let density = (scale * 4. / 3.) as f32;
@@ -592,6 +598,41 @@ pub(super) mod compile_status {
     }
 
     #[test]
+    fn fit_width_strip_resize_scales_the_shown_page_until_the_deadline() {
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |view, cx| {
+            view.publish(Some(sized_snapshot(&[(595., 842.)])));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.shown_pixel(1).is_some() && !v.engine.pending()
+        });
+        let (before, key, count) = canvas.update(&mut app, |view, cx| {
+            view.set_thumbnails(true);
+            cx.notify();
+            (
+                view.viewport().zoom,
+                view.images.shown[&1].keys[0],
+                view.stats().raster_count,
+            )
+        });
+        visual.run_until_parked();
+        for _ in 0..3 {
+            app.executor().advance_clock(Duration::from_millis(16));
+            frame(&mut visual);
+            app.read(|cx| {
+                let v = canvas.read(cx);
+                assert!(v.viewport().zoom < before);
+                assert!(v.nav.zoom_until > 0);
+                assert!(v.images.shown[&1].inherited);
+                assert!(!v.images.low);
+                assert_eq!(v.images.shown[&1].keys.as_slice(), &[key]);
+                assert_eq!(v.stats().raster_count, count);
+            });
+        }
+    }
+
+    #[test]
     fn tiled_publication_retains_each_region_until_its_replacement_is_painted() {
         let (mut app, mut visual, canvas) = pending();
         let page = [(595., 842.)];
@@ -603,7 +644,9 @@ pub(super) mod compile_status {
         wait_for(&mut visual, &canvas, |v| {
             !v.engine.pending() && v.images.shown_pixel(1).is_some()
         });
-        canvas.update(&mut app, |v, cx| {
+        let (whole, paused) = canvas.update(&mut app, |v, cx| {
+            let whole = v.images.shown[&1].keys[0];
+            let paused = v.engine.park_rasters();
             v.command(PreviewCommand::Zoom(4.));
             // Straddle the 1024px cell boundary on both axes.
             v.nav.view.scroll_x = 800.;
@@ -611,7 +654,32 @@ pub(super) mod compile_status {
             v.nav.zoom_until = 0;
             v.nav.invalidate();
             cx.notify();
+            (whole, paused)
         });
+        wait_for(&mut visual, &canvas, |v| v.stats().active_workers == 1);
+        frame(&mut visual);
+        assert_eq!(
+            frame(&mut visual),
+            0,
+            "parked workers should not poll each VSync"
+        );
+        drop(paused);
+        let start = Instant::now();
+        while !app.read(|cx| canvas.read(cx).engine.completion_waiting()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let paused = app.read(|cx| canvas.read(cx).engine.park_rasters());
+        wait_for(&mut visual, &canvas, |v| v.images.shown[&1].keys.len() == 2);
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            let drawn = &v.images.shown[&1];
+            assert!(drawn.inherited);
+            assert_eq!(drawn.keys[0], whole);
+            assert_eq!(v.engine.visible_tiles(1).count(), 4);
+            assert!(v.engine.visible_tiles(1).any(|k| k == drawn.keys[1]));
+        });
+        drop(paused);
         wait_for(&mut visual, &canvas, |v| {
             v.engine.is_tiled(1) && !v.engine.pending() && v.images.shown[&1].keys.len() == 4
         });
@@ -968,7 +1036,7 @@ fn same_point_survives_zoom_and_dpi_change_near_tail() {
     nav.jump(position(2999), None, 0);
     let before = nav.layout.hit_test(nav.view, 400., 270.).unwrap();
     nav.zoom(4., 400., 270., 10);
-    assert_eq!(nav.zoom_until, 90);
+    assert_eq!(nav.zoom_until, 140);
     nav.resize(920., 700., 2.);
     let after = nav.layout.hit_test(nav.view, 400., 270.).unwrap();
     assert_eq!(before.page_1based, after.page_1based);
@@ -1206,12 +1274,12 @@ fn static_holds_request_one_deadline_instead_of_continuous_frames() {
     assert_eq!(nav.next_wake(11), Some(110));
     nav.zoom(2., 400., 300., 12);
     assert!(!nav.tick(13));
-    assert_eq!(nav.next_wake(13), Some(92));
+    assert_eq!(nav.next_wake(13), Some(142));
     // A pinch supersedes the previous fling, so only pinch expiry wakes.
     assert_eq!(nav.velocity, 0.);
-    assert_eq!(nav.next_wake(92), None);
+    assert_eq!(nav.next_wake(141), Some(142));
     assert!(!nav.tick(110));
-    assert_eq!(nav.next_wake(110), None);
+    assert_eq!(nav.next_wake(142), None);
     nav.reduced = true;
     nav.show_beacon(mark(2), 1100);
     assert!(nav.begin_beacon(1120));
@@ -1586,6 +1654,7 @@ fn latest_click_has_to_match_every_generation_and_the_visible_frame() {
             keys: smallvec::smallvec![key],
             inherited: false,
             density: 1.,
+            scaled: Default::default(),
             full: key.tile_rect,
             paper: PaperColorMode::Standard,
         },
@@ -1594,7 +1663,7 @@ fn latest_click_has_to_match_every_generation_and_the_visible_frame() {
     assert!(images.matches(42, old, Some(1)));
     let drawn = &images.shown[&42];
     assert!(drawn.compatible(1., PaperColorMode::Standard, key.tile_rect));
-    assert!(!drawn.compatible(1.01, PaperColorMode::Standard, key.tile_rect));
+    assert!(drawn.compatible(1.01, PaperColorMode::Standard, key.tile_rect));
     assert!(!drawn.compatible(1., PaperColorMode::DarkPaper, key.tile_rect));
     assert!(!drawn.compatible(
         1.,

@@ -2,7 +2,8 @@
 //! small range of page numbers (no views or document leases) reaches P2.
 use super::*;
 use gpui::{ContentMask, Hsla, SharedString, TextAlign, fill, point, px, quad, rgb, size};
-use std::{fmt::Write, ops::Range};
+use rustc_hash::FxHashMap;
+use std::ops::Range;
 
 pub(super) const WIDTH: f64 = 112.;
 const ROW: f64 = 146.;
@@ -13,7 +14,8 @@ pub(super) struct Strip {
     pub transition: motion::Transition,
     offset: f64,
     focused: Option<u32>,
-    digits: String,
+    labels: FxHashMap<(u32, bool), gpui::ShapedLine>,
+    style: Option<(u32, u32, u32, gpui::Font)>,
 }
 
 impl Strip {
@@ -87,6 +89,20 @@ impl PreviewCanvas {
         let page = self.strip.focused;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let mut run = window.text_style().to_run(0);
+            let style = (
+                window.scale_factor().to_bits(),
+                self.ui.accent_brand,
+                self.ui.text_secondary,
+                run.font.clone(),
+            );
+            if self.strip.style.as_ref() != Some(&style) {
+                self.strip.labels.clear();
+                self.strip.style = Some(style);
+            }
+            let buffered = self
+                .strip
+                .rows(self.total_pages(), self.area.strip_height(), true);
+            self.strip.labels.retain(|(i, _), _| buffered.contains(i));
             for i in self
                 .strip
                 .rows(self.total_pages(), self.area.strip_height(), false)
@@ -138,19 +154,17 @@ impl PreviewCanvas {
                         Default::default(),
                     ));
                 }
-                // All u32 page numbers fit in GPUI's inline SharedString.
-                // Reuse one formatting buffer and font run across the rail.
-                self.strip.digits.clear();
-                write!(&mut self.strip.digits, "{}", i + 1)
-                    .expect("writing to a String cannot fail");
-                run.len = self.strip.digits.len();
-                run.color = color;
-                let line = window.text_system().shape_line(
-                    SharedString::new(&self.strip.digits),
-                    px(12.),
-                    std::slice::from_ref(&run),
-                    None,
-                );
+                let line = self.strip.labels.entry((i, active)).or_insert_with(|| {
+                    let digits = SharedString::from((i + 1).to_string());
+                    run.len = digits.len();
+                    run.color = color;
+                    window.text_system().shape_line(
+                        digits,
+                        px(12.),
+                        std::slice::from_ref(&run),
+                        None,
+                    )
+                });
                 let _ = line.paint(
                     origin + point(px(0.), px((y + 123.) as f32)),
                     px(17.),

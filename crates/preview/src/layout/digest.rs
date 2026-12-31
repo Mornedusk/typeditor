@@ -218,6 +218,7 @@ impl Identity {
 
 pub(super) struct Digests {
     pub cancel: AtomicBool,
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub gate: Option<super::tests::Gate>,
     #[cfg(test)]
@@ -237,6 +238,7 @@ impl Default for Digests {
             priority,
             progress: AtomicUsize::new(0),
             cancel: AtomicBool::new(false),
+            wake: None,
             #[cfg(test)]
             gate: None,
             #[cfg(test)]
@@ -280,6 +282,10 @@ impl Digests {
         self.identity(page)?
             .plan
             .native(self.pixels(page, paper)?, bucket, p)
+    }
+
+    pub fn thumbnail_edge(&self, page: u32) -> Option<u32> {
+        Some(self.identity(page)?.plan.thumbnail_edge())
     }
 
     pub fn scratch(&self, page: u32, paper: PaperColorMode) -> usize {
@@ -380,6 +386,9 @@ impl Digests {
             }
             if pages[i].set(digest).is_ok() {
                 self.progress.fetch_add(1, Ordering::Release);
+                if let Some(wake) = &self.wake {
+                    wake();
+                }
             }
             Some(())
         };
@@ -431,6 +440,9 @@ impl Digests {
         }
         if !self.cancel.load(Ordering::Relaxed) {
             let _ = self.reverse.set(reverse);
+            if let Some(wake) = &self.wake {
+                wake();
+            }
         }
     }
 }

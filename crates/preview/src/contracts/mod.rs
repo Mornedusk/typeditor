@@ -77,7 +77,7 @@ pub struct RenderDemand {
 pub struct BgraBuffer {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
 }
 
 impl BgraBuffer {
@@ -91,7 +91,7 @@ impl BgraBuffer {
         (rect.byte_len()? == pixels.len()).then_some(Self {
             width,
             height,
-            pixels,
+            pixels: Arc::new(pixels),
         })
     }
 
@@ -108,8 +108,12 @@ impl BgraBuffer {
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.pixels.capacity()
     }
+    #[cfg(feature = "layout")]
+    pub(crate) fn shared_pixels(&self) -> &Arc<Vec<u8>> {
+        &self.pixels
+    }
     pub fn into_pixels(self) -> Vec<u8> {
-        self.pixels
+        Arc::unwrap_or_clone(self.pixels)
     }
 }
 

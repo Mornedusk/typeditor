@@ -216,6 +216,24 @@ fn overlaps(a: TileRect, b: TileRect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
+fn scaled_rect(rect: TileRect, source: TileRect, full: TileRect) -> TileRect {
+    if source == full {
+        return rect;
+    }
+    // Round common edges once, including at fractional device scales.
+    let edge = |v, to, from| {
+        ((u64::from(v) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
+    };
+    let x = edge(rect.x, full.width, source.width);
+    let y = edge(rect.y, full.height, source.height);
+    TileRect {
+        x,
+        y,
+        width: edge(rect.x + rect.width, full.width, source.width) - x,
+        height: edge(rect.y + rect.height, full.height, source.height) - y,
+    }
+}
+
 fn tile_bounds(paper: Bounds<Pixels>, rect: TileRect, scale: f32) -> Bounds<Pixels> {
     // Translate on the integer grid before converting to logical pixels.
     let origin = |v: Pixels, d: u32| px(((f32::from(v) * scale).round() + d as f32) / scale);
@@ -291,12 +309,16 @@ impl PreviewCanvas {
             self.area = area;
             self.last_demand = None;
         }
+        let old_density = self.nav.view.scale() * self.nav.scale;
         let resized = self.nav.resize(
             f64::from(area.paper.size.width),
             f64::from(area.paper.size.height),
             f64::from(scale),
         );
         if resized {
+            if self.book.is_some() && old_density != self.nav.view.scale() * self.nav.scale {
+                self.nav.hold_zoom(self.now());
+            }
             self.apply_pending();
         }
         changed || resized
@@ -310,6 +332,10 @@ impl PreviewCanvas {
     }
 
     fn issue_demand(&mut self, id: BuildId, bucket: i16, now: u64) {
+        if self.nav.zoom_until != 0 && now >= self.nav.zoom_until {
+            self.nav.zoom_until = 0;
+            self.engine.zoom_settled();
+        }
         // Pinch expiry changes admission without changing the view epoch.
         let interactive = self.nav.scrubbing() || now < self.nav.zoom_until;
         let demand = (self.nav.epoch, interactive);
@@ -368,7 +394,6 @@ impl PreviewCanvas {
             let visible = self.nav.layout.device_candidates(v);
             let origin = self.window_origin();
             let scale = self.nav.scale;
-            let density = (v.scale() * scale) as f32;
             // Pin only compatible backing that still intersects this frame.
             // This happens before pump can admit work for the new publication.
             self.images.shown.retain(|page, drawn| {
@@ -379,15 +404,20 @@ impl PreviewCanvas {
                 let Some(device) = self.nav.layout.device_page(i, v, scale, origin) else {
                     return false;
                 };
-                if !drawn.compatible(density, self.paper, device.full) {
+                if !drawn.compatible((v.scale() * scale) as f32, self.paper, device.full) {
                     return false;
                 }
                 let Some(region) = device.intersection(v, scale) else {
                     return false;
                 };
-                drawn
-                    .keys
-                    .retain(|key| overlaps(key.tile_rect, region) && self.engine.pin(*key));
+                let mut kept = SmallVec::new();
+                for &key in &drawn.keys {
+                    let rect = scaled_rect(key.tile_rect, drawn.source(key), device.full);
+                    if overlaps(rect, region) && self.engine.pin(key) {
+                        kept.push(key);
+                    }
+                }
+                drawn.keys = kept;
                 !drawn.keys.is_empty()
             });
             if self.strip.open {
@@ -453,7 +483,11 @@ impl PreviewCanvas {
                 ));
             });
             self.paint_strip(bucket, window, cx);
-            if !self.engine.pending() && self.engine.unresolved_native_pages().next().is_some() {
+            if now >= self.nav.zoom_until
+                && !self.nav.scrubbing()
+                && !self.engine.pending()
+                && self.engine.unresolved_native_pages().next().is_some()
+            {
                 self.images.low = true;
             }
         } else {
@@ -469,10 +503,17 @@ impl PreviewCanvas {
         self.images
             .retire(&mut self.engine, Some(window), cx, images::RETIRE_BATCH);
         self.after_frame(window, cx);
-        // Coalesce animation, bounds, beacon and worker wakes in one callback.
+        // A fling can end without another input sample. Resize may also
+        // change the zoom deadline during prepaint after schedule_overlays.
+        if let Some(delay) = self.engine.cooldown() {
+            self.schedule_wake(now, now + (delay.as_millis() as u64).max(1), cx);
+        }
+        if self.nav.zoom_until > now {
+            self.schedule_wake(now, self.nav.zoom_until, cx);
+        }
+        // Worker completion and indexing have their own event-driven wake.
         if std::mem::take(&mut self.redraw)
-            || self.engine.has_retirements()
-            || self.book.is_some() && self.engine.pending()
+            || self.engine.needs_frame()
             || self.images.deferred
             || old_low != self.images.low
             || self.restore.is_some() && self.engine.indexed()
@@ -487,28 +528,48 @@ impl PreviewCanvas {
         page: u32,
         bounds: Bounds<Pixels>,
         region: TileRect,
-        previous: Drawn,
+        previous: Option<Drawn>,
         drawn: &mut Drawn,
     ) {
         let scale = window.scale_factor();
-        // The next plan may use a different grid (or still be indexing).
-        // Clip backing to missing regions instead of assuming a 1:1
-        // correspondence between the outgoing and incoming tile keys.
         let mut missing = SmallVec::<[TileRect; 4]>::new();
         let mut requested = self.engine.visible_tiles(page).peekable();
         if requested.peek().is_none() {
             missing.push(region);
         }
         for key in requested {
-            if !self.images.resident(key) || !self.engine.pin(key) {
+            if !self.images.warm(key) || !self.engine.pin(key) {
                 missing.push(key.tile_rect);
             }
         }
-        for key in previous.keys {
-            let target = tile_bounds(bounds, key.tile_rect, scale);
+        if !missing.is_empty()
+            && let Some(key) = self.engine.page_backing(page)
+            && self.images.paint(key, bounds, &mut self.engine, window)
+        {
+            drawn.keys.push(key);
+            drawn.scaled.push((key, key.tile_rect));
+        }
+        let Some(previous) = previous else { return };
+        let main_backing = drawn
+            .keys
+            .first()
+            .is_some_and(|&key| !self.engine.is_thumbnail(key));
+        for &key in &previous.keys {
+            if drawn.keys.contains(&key) || self.engine.visible_tiles(page).any(|k| k == key) {
+                continue;
+            }
+            let source = previous.source(key);
+            // A cached strip image must never cover the main page selected
+            // above. Preserve finer tiles on top of a scaled whole page.
+            if main_backing && key.tile_rect == source {
+                self.images.superseded.push(key);
+                continue;
+            }
+            let tile = scaled_rect(key.tile_rect, source, drawn.full);
+            let target = tile_bounds(bounds, tile, scale);
             let mut used = false;
             for &rect in &missing {
-                if overlaps(key.tile_rect, rect) {
+                if overlaps(tile, rect) {
                     let mask = ContentMask {
                         bounds: tile_bounds(bounds, rect, scale),
                     };
@@ -519,6 +580,9 @@ impl PreviewCanvas {
             }
             if used {
                 drawn.keys.push(key);
+                if source != drawn.full {
+                    drawn.scaled.push((key, source));
+                }
             } else {
                 self.images.superseded.push(key);
             }
@@ -557,29 +621,50 @@ impl PreviewCanvas {
             id,
             sequence,
             density: (self.nav.view.scale() * self.nav.scale) as f32,
+            scaled: SmallVec::new(),
             paper: self.paper,
             full,
             keys: SmallVec::new(),
             inherited: false,
         };
-        if let Some(previous) = self.images.shown.remove(&page)
-            && !previous.current(id, sequence)
-        {
-            self.paint_backing(window, page, bounds, region, previous, &mut drawn);
-            drawn.inherited = !drawn.keys.is_empty();
-        }
+        let previous = self.images.shown.remove(&page);
+        self.paint_backing(window, page, bounds, region, previous, &mut drawn);
+        let mut backing_count = drawn.keys.len();
+        let mut complete = true;
         for key in self.engine.visible_tiles(page) {
             let target = tile_bounds(bounds, key.tile_rect, scale);
             if self.engine.pin(key) && self.images.paint(key, target, &mut self.engine, window) {
                 drawn.keys.push(key);
+            } else {
+                complete = false;
             }
         }
-        if !drawn.keys.is_empty()
-            || self
-                .engine
-                .cold_placeholder(page)
-                .is_some_and(|key| self.images.paint(key, bounds, &mut self.engine, window))
-        {
+        if complete && drawn.keys.len() > backing_count {
+            self.engine.confirm_page(page);
+            self.images
+                .superseded
+                .extend(drawn.keys.drain(..backing_count));
+            drawn.scaled.clear();
+        } else {
+            // A cold upload can succeed after we drew its predecessor.
+            // Keep only tiles that still contribute to the final picture.
+            if drawn.keys.len() > backing_count {
+                for i in (0..backing_count).rev() {
+                    let old = drawn.keys[i];
+                    let tile = scaled_rect(old.tile_rect, drawn.source(old), full);
+                    if drawn.keys[backing_count..]
+                        .iter()
+                        .any(|k| k.tile_rect == tile)
+                    {
+                        backing_count -= 1;
+                        self.images.superseded.push(drawn.keys.remove(i));
+                        drawn.scaled.retain(|(key, _)| *key != old);
+                    }
+                }
+            }
+            drawn.inherited = true;
+        }
+        if !drawn.keys.is_empty() {
             self.images.shown.insert(page, drawn);
         } else {
             // Quiet fixed skeleton, clipped to the true page. No per-page

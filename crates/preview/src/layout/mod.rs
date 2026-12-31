@@ -19,7 +19,7 @@
 //!    and [RenderEngine::demand_native] at the same physical density.
 //! 4. Each frame begin_frame, pin in-use native images, pump, then promote
 //!    take_ready buffers and lookup resident keys. Limit new promotions to 32 MiB
-//!    and 2.5 ms per frame. Reuse resident images immediately.
+//!    and check the 2 ms cold upload budget between texture paints.
 //!    A 240 Hz frame allows about 4.16 ms. The foreground p99 target is
 //!    3.5 ms and needs measurement on the target hardware.
 //!    Drain take_retired, release the corresponding platform images, and call
@@ -27,7 +27,8 @@
 //!
 //! Native demand uses [LayoutIndex::visible_pages_at] and
 //! [RenderEngine::demand_native]. Oversized pages are rendered into translated
-//! hard frames on a fixed device grid. Cold pages can borrow a resident whole-page image until the first native cell arrives.
+//! hard frames on a fixed device grid. Paint resident whole-page backing
+//! beneath partial grids until the last visible native cell is uploaded.
 
 mod cache;
 mod digest;
@@ -41,7 +42,7 @@ use digest::visual_digest;
 pub use engine::{CacheHit, PreviewAdmissionPolicy, RenderEngine};
 pub use geometry::{Anchor, LayoutIndex, PaperRect, Viewport, dpi_bucket};
 #[cfg(feature = "canvas")]
-pub(crate) use raster::UPLOAD_LIMIT;
+pub(crate) use {cache::Pixels as PixelSource, raster::UPLOAD_LIMIT};
 
 #[cfg(test)]
 mod tests;

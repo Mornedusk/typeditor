@@ -3,12 +3,12 @@ use crate::contracts::{BgraBuffer, RasterKey, TileRect};
 pub(super) use crate::layout::UPLOAD_LIMIT;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::time::Duration;
 
-const UPLOAD_CUTOFF: Duration = Duration::from_micros(2500);
-pub(super) const RETIRE_BATCH: usize = 32;
+const UPLOAD_CUTOFF: Duration = Duration::from_millis(2);
+pub(super) const RETIRE_BATCH: usize = 4;
 
 /// The image crate is a storage adapter. GPUI consumes *straight BGRA* from
 /// its Frame verbatim. The renderer already unpremultiplied and swizzled it.
@@ -18,21 +18,42 @@ pub(super) fn into_image(buffer: BgraBuffer) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(raw)]))
 }
 
+impl crate::layout::PixelSource for RenderImage {
+    fn bytes(&self) -> &[u8] {
+        self.as_bytes(0).unwrap_or_default()
+    }
+}
+
 pub(super) struct Drawn {
     pub id: BuildId,
     pub sequence: u64,
     pub density: f32,
+
     pub paper: PaperColorMode,
     pub full: TileRect,
-    // Ordered back to front. A lower-resolution placeholder is never a
-    // native backing, so it has no keys here.
+    // Ordered back to front. Preserve each inherited tile's original
+    // coordinate space so repeated resize samples never accumulate rounding.
+    pub scaled: SmallVec<[(RasterKey, TileRect); 2]>,
     pub keys: SmallVec<[RasterKey; 4]>,
     pub inherited: bool,
 }
 
 impl Drawn {
     pub fn compatible(&self, density: f32, paper: PaperColorMode, full: TileRect) -> bool {
-        self.density == density && self.paper == paper && self.full == full
+        if self.paper != paper || density == self.density {
+            return self.paper == paper && self.full == full;
+        }
+        let ratio = density / self.density;
+        let matches =
+            |a: u32, b: u32| (a as f32 * ratio - b as f32).abs() <= (ratio + 1.) * 0.5 + 0.01;
+        matches(self.full.width, full.width) && matches(self.full.height, full.height)
+    }
+
+    pub fn source(&self, key: RasterKey) -> TileRect {
+        self.scaled
+            .iter()
+            .find_map(|&(k, full)| (k == key).then_some(full))
+            .unwrap_or(self.full)
     }
 
     pub fn current(&self, id: BuildId, sequence: u64) -> bool {
@@ -46,6 +67,8 @@ pub(super) struct Images {
     pub shown: FxHashMap<u32, Drawn>,
     pub superseded: Vec<RasterKey>,
     pub retiring: Vec<RasterKey>,
+    cold: FxHashSet<RasterKey>,
+    upload_time: Duration,
     pub uploaded: usize,
     pub deferred: bool,
     pub low: bool,
@@ -66,6 +89,7 @@ impl Images {
 
     pub fn begin(&mut self) {
         self.uploaded = 0;
+        self.upload_time = Duration::ZERO;
         self.deferred = false;
         self.low = false;
     }
@@ -73,11 +97,7 @@ impl Images {
     /// Budget new image admissions only. Resident pages always paint together,
     /// regardless of when they were last visible or how full this frame is.
     pub fn promote(&mut self, engine: &mut RenderEngine, id: BuildId, epoch: ViewEpoch) {
-        let start = Instant::now();
-        while self.uploaded == 0 || start.elapsed() < UPLOAD_CUTOFF {
-            let Some(ready) = engine.take_ready(UPLOAD_LIMIT - self.uploaded) else {
-                break;
-            };
+        while let Some(ready) = engine.promote(UPLOAD_LIMIT - self.uploaded, true) {
             let key = ready.key;
             if ready.build_id != id
                 || ready.view_epoch != epoch
@@ -88,7 +108,10 @@ impl Images {
                 continue;
             }
             self.uploaded += ready.buffer.pixels().len();
-            self.resident.insert(key, into_image(ready.buffer));
+            let image = into_image(ready.buffer);
+            engine.attach_image(key, image.clone());
+            self.resident.insert(key, image);
+            self.cold.insert(key);
         }
         self.deferred = engine.has_ready();
     }
@@ -108,9 +131,14 @@ impl Images {
                 engine.retire_superseded(key);
             }
         }
+        let mut buffers = Vec::new();
         self.drain(engine, limit, |img| {
-            cx.drop_image(img, window.as_deref_mut())
+            cx.drop_image(img.clone(), window.as_deref_mut());
+            buffers.push(img);
         });
+        if !buffers.is_empty() {
+            cx.background_spawn(async move { drop(buffers) }).detach();
+        }
     }
 
     pub fn drain(
@@ -123,6 +151,7 @@ impl Images {
             let Some(key) = engine.take_retired() else {
                 break;
             };
+            self.cold.remove(&key);
             if let Some(img) = self.resident.remove(&key) {
                 release(img);
             }
@@ -150,6 +179,10 @@ impl Images {
         self.resident.contains_key(&key)
     }
 
+    pub fn warm(&self, key: RasterKey) -> bool {
+        self.resident(key) && !self.cold.contains(&key)
+    }
+
     pub fn paint(
         &mut self,
         key: RasterKey,
@@ -160,7 +193,22 @@ impl Images {
         let Some(image) = self.resident.get(&key) else {
             return false;
         };
+        // The first paint creates the texture. A single platform call is
+        // indivisible, so always admit one and stop between cold uploads.
+        let start = if self.cold.contains(&key) {
+            if self.upload_time >= UPLOAD_CUTOFF {
+                self.deferred = true;
+                return false;
+            }
+            Some(Instant::now())
+        } else {
+            None
+        };
         let result = window.paint_image(paper, paper, Default::default(), image.clone(), 0, false);
+        if let Some(start) = start {
+            self.upload_time += start.elapsed();
+            self.cold.remove(&key);
+        }
         if let Err(error) = result {
             tracing::warn!(?key, %error, "preview texture upload failed");
             engine.evict(key);

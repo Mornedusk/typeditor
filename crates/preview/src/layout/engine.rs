@@ -21,6 +21,7 @@ use std::{
 };
 use typeditor_core::contracts::{BuildId, PreviewSnapshot, ViewEpoch};
 
+const WARM_RADIUS: usize = 6;
 const HEAP_LIMIT: usize = 64;
 const READY_LIMIT: usize = 8;
 // Keep the full 256 MiB scratch envelope available even for dark paper.
@@ -58,7 +59,7 @@ enum Failure {
 }
 const FAILURE_LIMIT: usize = 512;
 
-/// One resident whole page. Proximity hits are limited to the strip and cold jumps.
+/// A resident whole page or a reduced image for the strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheHit {
     pub key: RasterKey,
@@ -78,34 +79,20 @@ enum Tier {
 #[derive(Default)]
 struct WarmWalk {
     ordinal: usize,
-    x: u32,
-    y: u32,
 }
 
 impl WarmWalk {
     fn advance(&mut self) {
         self.ordinal += 1;
-        self.x = 0;
-        self.y = 0;
     }
 
-    // Finish any partial visible/neighbor grids, then fan out from both
-    // entry edges, keeping the directional three-page lead.
+    // Alternate sides beyond the neighbor band.
     fn page(&self, d: &RenderDemand, backward: bool, total: usize) -> Option<u32> {
         let first = d.visible.first()?.page_1based as usize;
         let last = d.visible.last()?.page_1based as usize;
-        let span = last.checked_sub(first)? + 1;
-        let i = self.ordinal;
-        if i < span {
-            return Some((first + i) as u32);
-        }
-        let j = i - span;
-        let ahead = j < 3 || j >= 4 && j.is_multiple_of(2);
-        let distance = match j {
-            0..=2 => j + 1,
-            _ if ahead => j / 2 + 2,
-            _ => j / 2,
-        };
+        let j = self.ordinal;
+        let ahead = j.is_multiple_of(2);
+        let distance = j / 2 + 1;
         let page = if ahead == backward {
             first.checked_sub(distance)?
         } else {
@@ -212,6 +199,7 @@ impl NativeView {
 }
 
 struct Running {
+    whole: Option<Digest>,
     scratch: usize,
     page: u32,
     cancel: Arc<AtomicBool>,
@@ -224,8 +212,8 @@ struct Running {
 ///
 /// Publish the snapshot, submit the latest demand on each view change, and
 /// call begin_frame / pump / take_ready / lookup on subsequent frames while
-/// pending. Scrubbing and pinching maintain live native demand while
-/// suspending speculation. Keep one image map keyed by RasterKey.
+/// pending. While zooming, native rendering is deferred for pages with
+/// whole-page backing. Keep one image map keyed by RasterKey.
 /// Drain retirement notifications even if the project is closed.
 pub struct RenderEngine {
     raster_pool: ThreadPool,
@@ -248,8 +236,9 @@ pub struct RenderEngine {
     neighbors: smallvec::SmallVec<[(u32, NativeView); 8]>,
     backward: bool,
     walk: WarmWalk,
-    bridges: HashSet<u32>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     interactive: bool,
+    evict_on_idle: bool,
     thumbs: Vec<u32>,
     cache: Cache,
     queue: BinaryHeap<Job>,
@@ -334,8 +323,9 @@ impl RenderEngine {
             neighbors: Default::default(),
             backward: false,
             walk: WarmWalk::default(),
-            bridges: HashSet::new(),
+            wake: None,
             interactive: false,
+            evict_on_idle: false,
             thumbs: Vec::new(),
             cache: Cache::new(budget_mib),
             queue: BinaryHeap::with_capacity(HEAP_LIMIT),
@@ -372,7 +362,6 @@ impl RenderEngine {
         self.native.clear();
         self.density = 0.;
         self.backward = false;
-        self.bridges.clear();
         self.interactive = false;
         self.thumbs.clear();
         self.resume = None;
@@ -388,6 +377,7 @@ impl RenderEngine {
                 index.gate = self.index_gate.take();
                 index.page_gate = self.digest_gate.take();
             }
+            Arc::get_mut(&mut self.digests).expect("fresh index").wake = self.wake.clone();
             let digests = self.digests.clone();
             self.index_pool.spawn(move || digests.index(&doc, previous));
         } else {
@@ -436,20 +426,48 @@ impl RenderEngine {
             })
     }
 
-    /// A previously resident complete image can bridge a cold jump.
-    /// Never enqueue a backing or mix its pixels under a partial native grid.
-    #[cfg(feature = "canvas")]
-    pub(crate) fn cold_placeholder(&mut self, page: u32) -> Option<RasterKey> {
-        if !self.bridges.contains(&page) {
-            return None;
-        }
+    /// A backing never satisfies exact demand. Keep it pinned through
+    /// partial tile arrivals and through the last deferred GPU upload.
+    pub fn page_backing(&mut self, page: u32) -> Option<RasterKey> {
         let view = self.native.get(&page)?;
-        if view.keys().any(|key| self.cache.resident(key)) {
-            self.bridges.remove(&page);
-            return None;
-        }
-        let key = self.cache.closest(view.digest, view.page.full.dpi_bucket)?;
+        let key = self
+            .cache
+            .best_main_fallback(view.digest, view.page.full.dpi_bucket)
+            .filter(|k| *k != view.page.full)
+            .or_else(|| self.cache.previous_main(view.digest, view.page.full))
+            .or_else(|| self.cache.thumb(view.digest))?;
         self.pin(key).then_some(key)
+    }
+
+    /// Retain the previous density until the consumer has usable coverage.
+    pub(crate) fn confirm_page(&mut self, page: u32) {
+        if !self.interactive
+            && let Some(view) = self.native.get(&page)
+            && view.keys().all(|key| self.cache.resident(key))
+        {
+            self.cache.prune(view.digest, view.page.full.page_digest);
+        }
+    }
+
+    #[cfg(feature = "canvas")]
+    pub(crate) fn attach_image(&mut self, key: RasterKey, pixels: Arc<dyn super::cache::Pixels>) {
+        self.cache.attach(key, pixels);
+    }
+
+    #[cfg(feature = "canvas")]
+    pub(crate) fn on_output(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.wake = Some(Arc::new(wake));
+    }
+
+    #[cfg(feature = "canvas")]
+    pub(crate) fn needs_frame(&self) -> bool {
+        self.dirty || !self.receiver.is_empty() || self.cache.has_events()
+    }
+
+    #[cfg(feature = "canvas")]
+    pub(crate) fn cooldown(&self) -> Option<Duration> {
+        self.resume
+            .map(|t| t.saturating_duration_since(Instant::now()))
     }
 
     #[cfg(test)]
@@ -579,15 +597,6 @@ impl RenderEngine {
         // that stop without a final sample need the quiet-time wake.
         let fling = !interactive && next.velocity.abs() > 3.;
         self.resume = fling.then(|| Instant::now() + QUIET);
-        // Keep same-content whole images eligible through the last zoom
-        // sample, even when the timer fires before the native raster.
-        self.bridges
-            .retain(|p| next.velocity == 0. && next.visible.iter().any(|v| v.page_1based == *p));
-        if interactive {
-            self.bridges
-                .extend(next.visible.iter().map(|v| v.page_1based));
-        }
-        self.bridges.extend(next.target_page);
         let backward = if next.velocity == 0. {
             self.backward
         } else {
@@ -660,15 +669,17 @@ impl RenderEngine {
                 task.cancel.store(true, Relaxed);
             }
         }
-        self.ready.retain_mut(|output| {
+        for output in self.ready.extract_if(.., |output| {
             if let Some(next) = tier(output.job.page, output.job.key()) {
                 output.job.tier = next;
-                return true;
+                return false;
             }
+            true
+        }) {
             self.cache.dequeue(output.job.charge, false);
             self.cache.stats.stale_drops += 1;
-            false
-        });
+            self.index_pool.spawn(move || drop(output));
+        }
     }
 
     fn cancel_below(&mut self, priority: Tier) {
@@ -680,14 +691,11 @@ impl RenderEngine {
         for task in self.running.values().filter(|t| !keep(t.tier)) {
             task.cancel.store(true, Relaxed)
         }
-        self.ready.retain(|output| {
-            if keep(output.job.tier) {
-                return true;
-            }
+        for output in self.ready.extract_if(.., |o| !keep(o.job.tier)) {
             self.cache.dequeue(output.job.charge, false);
             self.cache.stats.stale_drops += 1;
-            false
-        });
+            self.index_pool.spawn(move || drop(output));
+        }
     }
 
     fn valid(&self, job: Job) -> bool {
@@ -770,7 +778,8 @@ impl RenderEngine {
                     return;
                 };
                 if let Some(v) = native {
-                    charge.whole_page = (!v.page.tiled()).then_some(v.digest);
+                    charge.digest = v.digest;
+                    charge.tiled = v.page.tiled();
                 }
                 this.queue.push(Job {
                     native: native.map(|v| v.density),
@@ -789,6 +798,14 @@ impl RenderEngine {
         for page in super::demand_order(d) {
             waiting |= self.digest(page).is_none();
             if let Some(view) = self.native.get(&page).copied() {
+                if let Some(backing) = self.cache.best_main_fallback(view.digest, d.bucket) {
+                    self.cache.pin(backing);
+                    if self.interactive {
+                        continue;
+                    }
+                } else if let Some(thumb) = self.cache.thumb(view.digest) {
+                    self.cache.pin(thumb);
+                }
                 for key in view.keys() {
                     enqueue(self, page, Tier::Visible, key, Some(view));
                 }
@@ -810,7 +827,7 @@ impl RenderEngine {
                 }
             }
         }
-        if self.background_limit() == 0 || (waiting && !self.indexed()) || self.cache.shrinking() {
+        if self.interactive || (waiting && !self.indexed()) || self.cache.shrinking() {
             return;
         }
         // Cap speculative work by the byte ledger as well as job slots.
@@ -841,7 +858,7 @@ impl RenderEngine {
             }
             let page = self.thumbs[i];
             if let Some(key) = self.digests.key(page, d.paper, d.bucket, true) {
-                enqueue(self, page, Tier::Thumbnail, self.cache.limit(key), None);
+                enqueue(self, page, Tier::Thumbnail, key, None);
             }
         }
     }
@@ -887,7 +904,7 @@ impl RenderEngine {
     }
 
     /// Idle jobs bypass the visible heap. Advance the cursor only after
-    /// reservation, so a foreground rebuild cannot lose a queued cell.
+    /// reservation, so a foreground rebuild cannot lose a queued page.
     fn prewarm(&mut self) {
         if !self.policy.allow_prefetch
             || self.resume.is_some()
@@ -906,7 +923,9 @@ impl RenderEngine {
             let Some(d) = self.demand.as_ref() else {
                 return;
             };
-            if d.visible.is_empty() || self.walk.ordinal >= 2 * total + 4 || !self.background_slot()
+            if d.visible.is_empty()
+                || self.walk.ordinal >= 2 * WARM_RADIUS
+                || !self.background_slot()
             {
                 return;
             }
@@ -918,19 +937,13 @@ impl RenderEngine {
                 self.walk.advance();
                 continue;
             };
-            let full = grid.full.tile_rect;
-            let Some(key) = grid
-                .tiles(TileRect {
-                    x: self.walk.x,
-                    y: self.walk.y,
-                    width: 1,
-                    height: 1,
-                })
-                .next()
-            else {
+            // Tiled pages can span thousands of cells. Only the neighbor
+            // planner may speculate on their next viewport or entry band.
+            if grid.tiled() {
                 self.walk.advance();
                 continue;
-            };
+            }
+            let key = grid.full;
             let Some(mut charge) = Charge::new(key, false) else {
                 return;
             };
@@ -947,11 +960,10 @@ impl RenderEngine {
                 {
                     return;
                 }
-                charge.whole_page = if grid.tiled() {
-                    None
-                } else {
-                    self.digests.pixels(page, d.paper)
+                let Some(digest) = self.digests.pixels(page, d.paper) else {
+                    return;
                 };
+                charge.digest = digest;
                 if !self.cache.reserve(charge) {
                     return;
                 }
@@ -967,14 +979,7 @@ impl RenderEngine {
                 };
                 self.dispatch(job, scratch);
             }
-            self.walk.x += key.tile_rect.width;
-            if self.walk.x >= full.width {
-                self.walk.x = 0;
-                self.walk.y += key.tile_rect.height;
-                if self.walk.y >= full.height {
-                    self.walk.advance();
-                }
-            }
+            self.walk.advance();
         }
         // Yield after a bounded run of already-resident keys or empty sides.
         self.dirty = true;
@@ -990,13 +995,23 @@ impl RenderEngine {
         self.running.insert(
             job.key(),
             Running {
+                whole: (!job.charge.tiled && !job.charge.thumbnail).then_some(job.charge.digest),
                 scratch,
                 page: job.page,
                 cancel: cancel.clone(),
                 tier: job.tier,
             },
         );
-        self.cache.stats.raster_count += 1;
+        let source = if job.charge.thumbnail {
+            self.cache.source(job.charge.digest)
+        } else {
+            None
+        };
+        let edge = self.digests.thumbnail_edge(job.page);
+        let wake = self.wake.clone();
+        if source.is_none() {
+            self.cache.stats.raster_count += 1;
+        }
         #[cfg(test)]
         let gate = if job.tier == Tier::Prewarm {
             self.prewarm_gate.clone()
@@ -1013,7 +1028,21 @@ impl RenderEngine {
                 let page = doc.doc.pages().get(job.page.checked_sub(1)? as usize)?;
                 match job.native {
                     Some(p) => raster::render_native(page, job.key(), job.paper, p, &cancel),
-                    None => raster::render(page, job.key(), job.paper, &cancel),
+                    None => match source {
+                        Some((key, pixels)) => {
+                            let thumb = raster::downsample(
+                                pixels.bytes(),
+                                key.tile_rect,
+                                job.key().tile_rect,
+                                job.paper,
+                                &cancel,
+                            )?;
+                            Some((job.key(), thumb))
+                        }
+                        None => {
+                            raster::render_thumbnail(page, job.key(), job.paper, edge?, &cancel)
+                        }
+                    },
                 }
             }))
             .map_err(|_| {
@@ -1028,6 +1057,9 @@ impl RenderEngine {
                 raster,
                 elapsed: start.elapsed(),
             });
+            if let Some(wake) = wake {
+                wake();
+            }
         });
     }
 
@@ -1051,38 +1083,14 @@ impl RenderEngine {
             };
             let current = !task.cancel.load(Relaxed) && self.valid(job);
             if !current {
+                self.index_pool.spawn(move || drop(output));
                 self.cache.finish(job.charge, None);
                 self.cache.stats.stale_drops += 1;
             } else if let Ok((actual, buffer)) = output.raster {
-                // A reduced page may coincide with an earlier thumbnail.
-                // Keep the existing owner and never replace a retiring key.
-                if actual != job.key() {
-                    self.cache.note_limit(actual)
-                }
-                let duplicate = self.cache.resident(actual)
-                    || self.cache.retiring(actual)
-                    || self.ready.iter().any(|entry| entry.job.key() == actual);
-                if duplicate {
-                    self.cache.finish(job.charge, None);
-                } else {
-                    let charge = if actual == job.key() {
-                        Some(job.charge)
-                    } else {
-                        Charge::new(actual, job.charge.thumbnail)
-                    };
-                    let Some(charge) = charge else {
-                        self.cache.finish(job.charge, None);
-                        self.failed.put(job.key(), Failure::Deterministic);
-                        self.dirty = true;
-                        continue;
-                    };
-                    self.cache.finish(job.charge, Some(charge));
-                    self.cache.stats.raster_ms = Some(output.elapsed.as_secs_f64() * 1000.);
-                    self.ready.push(Ready {
-                        job: Job { charge, ..job },
-                        buffer,
-                    });
-                }
+                debug_assert_eq!(actual, job.key());
+                self.cache.finish(job.charge, Some(job.charge));
+                self.cache.stats.raster_ms = Some(output.elapsed.as_secs_f64() * 1000.);
+                self.ready.push(Ready { job, buffer });
             } else {
                 self.cache.finish(job.charge, None);
                 if let Err(reason) = output.raster {
@@ -1107,16 +1115,25 @@ impl RenderEngine {
             if job.tier == Tier::Thumbnail
                 && (self
                     .running
-                    .keys()
-                    .any(|k| k.page_digest == job.key().page_digest)
+                    .values()
+                    .any(|r| r.whole == Some(job.charge.digest))
+                    || self.ready.iter().any(|o| {
+                        o.job.native.is_some() && o.job.charge.digest == job.charge.digest
+                    })
                     || self.running.values().any(|t| t.tier == Tier::Visible)
                     || self.ready.iter().any(|r| r.job.tier == Tier::Visible))
             {
                 break;
             }
-            let scratch = self.digests.scratch(job.page, job.paper);
+            let scratch = if job.charge.thumbnail {
+                raster::SCRATCH_PER_WORKER
+            } else {
+                self.digests.scratch(job.page, job.paper)
+            };
             if !self.scratch_available(scratch, job.tier)
-                || (job.tier != Tier::Visible && !self.background_slot())
+                || (job.tier != Tier::Visible
+                    && !(job.tier == Tier::Thumbnail && self.worker_limit == 1)
+                    && !self.background_slot())
             {
                 break;
             }
@@ -1134,6 +1151,15 @@ impl RenderEngine {
             self.dispatch(job, scratch);
         }
         self.prewarm();
+        if self.evict_on_idle && !self.interactive && !self.pending() {
+            self.evict_on_idle = false;
+            self.index_pool.spawn(|| typst::comemo::evict(1));
+        }
+    }
+
+    #[cfg(feature = "canvas")]
+    pub(crate) fn zoom_settled(&mut self) {
+        self.evict_on_idle = true;
     }
 
     pub fn pending(&self) -> bool {
@@ -1148,13 +1174,6 @@ impl RenderEngine {
             || self.resume.is_some()
     }
 
-    /// A closed viewport only needs to drain outstanding atlas releases.
-    /// Cancelled workers return through the channel on reuse or engine drop.
-    #[cfg(feature = "canvas")]
-    pub(crate) fn has_retirements(&self) -> bool {
-        self.cache.has_events()
-    }
-
     #[cfg(feature = "canvas")]
     pub(crate) fn has_ready(&self) -> bool {
         !self.ready.is_empty()
@@ -1164,6 +1183,14 @@ impl RenderEngine {
     /// limit. Move the allocation directly to the canvas image map. On
     /// upload failure call evict and follow the usual retirement protocol.
     pub fn take_ready(&mut self, max_bytes: usize) -> Option<ReadyRaster> {
+        self.promote(max_bytes, false)
+    }
+
+    pub(crate) fn promote(
+        &mut self,
+        max_bytes: usize,
+        wait_for_paint: bool,
+    ) -> Option<ReadyRaster> {
         loop {
             let (i, out) = self
                 .ready
@@ -1172,7 +1199,8 @@ impl RenderEngine {
                 .min_by_key(|(_, out)| out.job.priority())?;
             let job = out.job;
             if !self.valid(job) {
-                self.ready.swap_remove(i);
+                let stale = self.ready.swap_remove(i);
+                self.index_pool.spawn(move || drop(stale));
                 self.cache.dequeue(job.charge, false);
                 self.cache.stats.stale_drops += 1;
                 continue;
@@ -1182,6 +1210,23 @@ impl RenderEngine {
             }
             let buffer = self.ready.swap_remove(i).buffer;
             self.cache.dequeue(job.charge, true);
+            if job.native.is_some() {
+                if !job.charge.tiled {
+                    self.cache.attach(job.key(), buffer.shared_pixels().clone());
+                    if !self.thumbs.is_empty()
+                        && self.policy.allow_thumbnails
+                        && buffer.width().max(buffer.height()) >= raster::THUMB_EDGE * 2
+                        && !self.thumbs.contains(&job.page)
+                    {
+                        self.thumbs.push(job.page);
+                    }
+                    if !self.interactive && (!wait_for_paint || job.tier != Tier::Visible) {
+                        self.cache.prune(job.charge.digest, job.key().page_digest);
+                    }
+                } else if !wait_for_paint {
+                    self.confirm_page(job.page);
+                }
+            }
             // Never spin servicing two prefetch requests that cannot fit
             // together. Visible demand always overrides this suppression.
             if job.tier != Tier::Visible {
@@ -1212,10 +1257,11 @@ impl RenderEngine {
             let paper = self.demand.as_ref()?.paper;
             let digest = self.digests.pixels(page, paper)?;
             let wanted = self.digests.key(page, paper, bucket, true)?.dpi_bucket;
-            let key = self.cache.closest(digest, wanted)?;
+            let thumb = self.cache.thumb(digest);
+            let key = thumb.or_else(|| self.cache.best_main_fallback(digest, wanted))?;
             CacheHit {
                 key,
-                is_fallback: key.dpi_bucket != wanted,
+                is_fallback: thumb.is_none(),
             }
         } else {
             let view = self.native.get(&page)?;
@@ -1234,11 +1280,17 @@ impl RenderEngine {
         self.cache.evict(key)
     }
 
+    #[cfg(feature = "canvas")]
+    pub(crate) fn is_thumbnail(&self, key: RasterKey) -> bool {
+        self.cache.thumb(key.page_digest) == Some(key)
+    }
+
     /// Publication handoff must not invalidate identical pixels that are
     /// still requested elsewhere in the new document.
     #[cfg(feature = "canvas")]
     pub(crate) fn retire_superseded(&mut self, key: RasterKey) {
-        if !self.prefetched.contains(&key)
+        if !self.is_thumbnail(key)
+            && !self.prefetched.contains(&key)
             && !self.native.values().any(|v| v.contains(key))
             && !self.neighbors.iter().any(|(_, v)| v.contains(key))
         {
@@ -1327,7 +1379,14 @@ impl Drop for RenderEngine {
         }
         let doc = self.doc.take();
         let digests = std::mem::take(&mut self.digests);
-        self.index_pool.spawn(move || drop((doc, digests)));
+        let ready = std::mem::take(&mut self.ready);
+        let outputs = self.receiver.clone();
+        self.index_pool.spawn(move || {
+            drop((doc, digests, ready));
+            for output in outputs.try_iter() {
+                drop(output);
+            }
+        });
     }
 }
 

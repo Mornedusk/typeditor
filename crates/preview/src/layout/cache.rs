@@ -2,7 +2,22 @@ use super::digest::Digest;
 use crate::contracts::RasterKey;
 use lru::LruCache;
 use smallvec::SmallVec;
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Weak},
+};
+
+/// The consumer owns the only persistent pixel allocation. Workers can
+/// borrow it across a thumbnail job even after a view change.
+pub(crate) trait Pixels: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+
+impl Pixels for Vec<u8> {
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+}
 
 /// Byte counts are logical. GPU includes aligned rows for one window, not
 /// platform atlas slack, driver memory, or renderer-internal global caches.
@@ -11,6 +26,8 @@ pub struct RenderStats {
     pub budget: usize,
     pub reserved: usize,
     pub ready: usize,
+    /// Sum of per-image max(CPU, aligned GPU), including metadata.
+    pub resident_effective: usize,
     pub resident_cpu: usize,
     pub gpu_logical: usize,
     pub retiring: usize,
@@ -27,7 +44,7 @@ pub struct RenderStats {
 
 impl RenderStats {
     pub fn used(&self) -> usize {
-        self.reserved + self.ready + self.resident_cpu + self.gpu_logical + self.retiring
+        self.reserved + self.ready + self.resident_effective + self.retiring
     }
 }
 
@@ -35,8 +52,8 @@ impl RenderStats {
 pub(super) struct Charge {
     pub key: RasterKey,
     pub thumbnail: bool,
-    // The thumbnail strip can reuse complete pages at nearby densities.
-    pub whole_page: Option<Digest>,
+    pub digest: Digest,
+    pub tiled: bool,
     cpu: usize,
     gpu: usize,
 }
@@ -51,22 +68,30 @@ impl Charge {
             .checked_mul(4)?
             .checked_next_multiple_of(256)?;
         let gpu = stride.checked_mul(rect.height as usize)?;
-        cpu.checked_add(gpu)?;
         Some(Self {
             key,
             thumbnail,
-            whole_page: Some(key.page_digest),
+            digest: key.page_digest,
+            tiled: false,
             cpu,
             gpu,
         })
     }
 
     pub(super) fn total(self) -> usize {
-        self.cpu + self.gpu
+        self.cpu.max(self.gpu)
     }
 }
 
+#[derive(Default)]
+struct Variants {
+    whole: SmallVec<[RasterKey; 2]>,
+    grids: HashMap<Digest, HashSet<RasterKey>>,
+    thumb: Option<RasterKey>,
+}
+
 struct Entry {
+    source: Option<Weak<dyn Pixels>>,
     charge: Charge,
     frame: u64,
 }
@@ -77,10 +102,7 @@ pub(super) struct Cache {
     frame: u64,
     main: LruCache<RasterKey, Entry>,
     thumbs: LruCache<RasterKey, Entry>,
-    variants: HashMap<Digest, SmallVec<[RasterKey; 2]>>,
-    // At most one entry per digest with a ready, resident, or retiring
-    // reduced raster. This is metadata, never an alias for a larger key.
-    scratch_limits: HashMap<Digest, RasterKey>,
+    variants: HashMap<Digest, Variants>,
     retiring: HashMap<RasterKey, Charge>,
     notifications: VecDeque<RasterKey>,
     retiring_thumbs: usize,
@@ -105,7 +127,6 @@ impl Cache {
             main: LruCache::unbounded(),
             thumbs: LruCache::unbounded(),
             variants: HashMap::new(),
-            scratch_limits: HashMap::new(),
             retiring: HashMap::new(),
             notifications: VecDeque::new(),
             retiring_thumbs: 0,
@@ -132,30 +153,71 @@ impl Cache {
         }
     }
 
-    pub fn limit(&self, key: RasterKey) -> RasterKey {
-        self.scratch_limits
-            .get(&key.page_digest)
+    pub fn best_main_fallback(&self, digest: Digest, target_bucket: i16) -> Option<RasterKey> {
+        self.variants
+            .get(&digest)?
+            .whole
+            .iter()
+            .min_by_key(|k| {
+                (
+                    k.dpi_bucket < target_bucket,
+                    k.dpi_bucket.abs_diff(target_bucket),
+                )
+            })
             .copied()
-            .filter(|limit| limit.dpi_bucket < key.dpi_bucket)
-            .unwrap_or(key)
     }
 
-    pub fn note_limit(&mut self, key: RasterKey) {
-        self.scratch_limits.insert(key.page_digest, key);
+    pub fn previous_main(&self, digest: Digest, current: RasterKey) -> Option<RasterKey> {
+        self.variants
+            .get(&digest)?
+            .whole
+            .iter()
+            .rev()
+            .find(|&&k| k != current)
+            .copied()
     }
 
-    fn forget_limit(&mut self, key: RasterKey) {
-        if self.scratch_limits.get(&key.page_digest) == Some(&key) {
-            self.scratch_limits.remove(&key.page_digest);
+    pub fn thumb(&self, digest: Digest) -> Option<RasterKey> {
+        self.variants.get(&digest)?.thumb
+    }
+
+    pub fn attach(&mut self, key: RasterKey, pixels: Arc<dyn Pixels>) {
+        if let Some(entry) = self.main.peek_mut(&key)
+            && !entry.charge.tiled
+        {
+            entry.source = Some(Arc::downgrade(&pixels));
         }
     }
 
-    pub fn closest(&self, digest: Digest, bucket: i16) -> Option<RasterKey> {
+    pub fn source(&self, digest: Digest) -> Option<(RasterKey, Arc<dyn Pixels>)> {
         self.variants
             .get(&digest)?
+            .whole
             .iter()
-            .min_by_key(|k| k.dpi_bucket.abs_diff(bucket))
-            .copied()
+            .rev()
+            .find_map(|&key| {
+                let r = key.tile_rect;
+                if r.width.max(r.height) < 2 * super::raster::THUMB_EDGE {
+                    return None;
+                }
+                Some((key, self.main.peek(&key)?.source.as_ref()?.upgrade()?))
+            })
+    }
+
+    // Only run after replacement coverage has been confirmed. A thumbnail
+    // never supersedes a main grid, and partial grids never evict their base.
+    pub fn prune(&mut self, digest: Digest, active: Digest) {
+        let Some(v) = self.variants.get(&digest) else {
+            return;
+        };
+        let mut old = SmallVec::<[RasterKey; 4]>::new();
+        old.extend(v.whole.iter().filter(|k| k.page_digest != active).copied());
+        for (_, keys) in v.grids.iter().filter(|(d, _)| **d != active) {
+            old.extend(keys.iter().copied());
+        }
+        for key in old {
+            self.evict(key);
+        }
     }
 
     pub fn resident(&self, key: RasterKey) -> bool {
@@ -176,6 +238,7 @@ impl Cache {
             return false;
         };
         let c = entry.charge;
+        self.stats.resident_effective -= c.total();
         self.stats.resident_cpu -= c.cpu;
         self.stats.gpu_logical -= c.gpu;
         self.stats.retiring += c.total();
@@ -185,12 +248,21 @@ impl Cache {
         }
         self.retiring.insert(key, c);
         self.notifications.push_back(key);
-        if let Some(digest) = c.whole_page
-            && let Some(variants) = self.variants.get_mut(&digest)
-        {
-            variants.retain(|k| *k != key);
-            if variants.is_empty() {
-                self.variants.remove(&digest);
+        if let Some(v) = self.variants.get_mut(&c.digest) {
+            if c.thumbnail {
+                v.thumb = None;
+            } else if c.tiled {
+                if let Some(grid) = v.grids.get_mut(&key.page_digest) {
+                    grid.remove(&key);
+                    if grid.is_empty() {
+                        v.grids.remove(&key.page_digest);
+                    }
+                }
+            } else {
+                v.whole.retain(|k| *k != key);
+            }
+            if v.whole.is_empty() && v.grids.is_empty() && v.thumb.is_none() {
+                self.variants.remove(&c.digest);
             }
         }
         true
@@ -204,7 +276,6 @@ impl Cache {
 
     pub fn ack(&mut self, key: RasterKey) {
         if let Some(c) = self.retiring.remove(&key) {
-            self.forget_limit(key);
             self.stats.retiring -= c.total();
             if c.thumbnail {
                 self.retiring_thumbs -= c.total();
@@ -311,6 +382,7 @@ impl Cache {
         self.stats.ready -= c.total();
         self.stats.ready_items -= 1;
         if accepted {
+            self.stats.resident_effective += c.total();
             self.stats.resident_cpu += c.cpu;
             self.stats.gpu_logical += c.gpu;
             let lru = if c.thumbnail {
@@ -321,15 +393,24 @@ impl Cache {
             lru.put(
                 c.key,
                 Entry {
+                    source: None,
                     charge: c,
                     frame: self.frame,
                 },
             );
-            if let Some(digest) = c.whole_page {
-                self.variants.entry(digest).or_default().push(c.key);
+            let variants = self.variants.entry(c.digest).or_default();
+            if c.thumbnail {
+                variants.thumb = Some(c.key);
+            } else if c.tiled {
+                variants
+                    .grids
+                    .entry(c.key.page_digest)
+                    .or_default()
+                    .insert(c.key);
+            } else {
+                variants.whole.push(c.key);
             }
         } else {
-            self.forget_limit(c.key);
             if c.thumbnail {
                 self.stats.thumbnails -= c.total()
             }

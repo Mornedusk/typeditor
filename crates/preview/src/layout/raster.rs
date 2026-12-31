@@ -1,10 +1,12 @@
 mod patch;
+mod thumbnail;
 use super::geometry::density;
 use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, TileRect};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+pub(super) use thumbnail::{THUMB_EDGE, downsample, render_thumbnail};
 use typst_layout::Page;
 use typst_library::{
     foundations::Smart,
@@ -19,7 +21,7 @@ const MAX_EDGE: u32 = 4096;
 /// must contain one premultiplied RGBA pixel. Do not convert a second time.
 fn swap_rgba_pa_to_bgra(pixel: &mut [u8]) {
     pixel.swap(0, 2);
-    if pixel[3] > 0 {
+    if pixel[3] > 0 && pixel[3] < 255 {
         let alpha = f32::from(pixel[3]) / 255.;
         for c in &mut pixel[..3] {
             *c = (f32::from(*c) / alpha) as u8
@@ -171,6 +173,10 @@ impl OutputPlan {
         }
     }
 
+    pub fn thumbnail_edge(&self) -> u32 {
+        if self.images.largest > 0. { 960 } else { 768 }
+    }
+
     pub fn native(&self, digest: [u8; 32], dpi_bucket: i16, p: f32) -> Option<NativePage> {
         let tile_rect = dimensions_at(self.size, p)?;
         let tiled = tile_rect.width.max(tile_rect.height) > MAX_EDGE
@@ -179,16 +185,14 @@ impl OutputPlan {
                 && self.images.largest * f64::from(p).powi(2) * 12. > SCRATCH_PER_WORKER as f64;
         // Bind the exact IEEE density to the visual digest. Tiles (including
         // the upper left at 0,0) must never alias a whole-page cache entry.
-        let page_digest = if !tiled && p == density(dpi_bucket) {
-            digest
-        } else {
-            *blake3::Hasher::new()
-                .update(b"typeditor/native/v1")
-                .update(&digest)
-                .update(&p.to_bits().to_le_bytes())
-                .finalize()
-                .as_bytes()
-        };
+        // Keep thumbnails in their own namespace even if an exact native
+        // render happens to round to the same size and quarter octave.
+        let page_digest = *blake3::Hasher::new()
+            .update(b"typeditor/native/v1")
+            .update(&digest)
+            .update(&p.to_bits().to_le_bytes())
+            .finalize()
+            .as_bytes();
         Some(NativePage {
             full: RasterKey {
                 page_digest,
@@ -285,7 +289,11 @@ fn output_limit(size: Size, thumbnail: bool) -> Option<(i16, TileRect)> {
     if !long.is_finite() || long <= 0. || !(long as f32).is_finite() {
         return None;
     }
-    let edge = if thumbnail { 160 } else { MAX_EDGE };
+    if thumbnail {
+        let p = THUMB_EDGE as f32 / long as f32;
+        return Some(((4. * p.log2()).round() as i16, dimensions_at(size, p)?));
+    }
+    let edge = MAX_EDGE;
     let limit = (4. * (f64::from(edge) / long).log2()).floor() as i16;
     let start = limit.clamp(-504, 504);
     for k in (-504..=start).rev() {
@@ -524,54 +532,6 @@ impl Preflight<'_> {
     }
 }
 
-// Run only on a raster worker. The output reservation remains an upper
-// bound throughout. Six probes cover 56 lower quarter-octaves, enough to
-// reduce even the longest admissible 4096 px edge below one pixel. Search
-// for the highest fitting bucket and allocate exactly one output pixmap.
-fn scratch_plan(
-    page: &Page,
-    requested: RasterKey,
-    paper: PaperColorMode,
-    cancel: &AtomicBool,
-) -> Option<RasterKey> {
-    let check = |k, rect: TileRect| {
-        let pixels = rect.byte_len().ok_or(PreflightError::TooLarge)? / 4;
-        Preflight::check(page, paper, density(k), pixels, cancel, 0)
-    };
-    match check(requested.dpi_bucket, requested.tile_rect) {
-        Ok(()) => return Some(requested),
-        Err(PreflightError::TooLarge) => {}
-        Err(PreflightError::TooSmall | PreflightError::Stop) => return None,
-    }
-    let mut lo = requested.dpi_bucket.saturating_sub(56).max(-504);
-    let mut hi = requested.dpi_bucket.checked_sub(1)?;
-    let mut best = None;
-    while lo <= hi {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let k = lo + (hi - lo) / 2;
-        let Some(rect) = dimensions(page.frame.size(), k) else {
-            lo = k + 1;
-            continue;
-        };
-        match check(k, rect) {
-            Ok(()) => {
-                best = Some(RasterKey {
-                    dpi_bucket: k,
-                    tile_rect: rect,
-                    ..requested
-                });
-                lo = k + 1;
-            }
-            Err(PreflightError::TooSmall) => lo = k + 1,
-            Err(PreflightError::TooLarge) => hi = k - 1,
-            Err(PreflightError::Stop) => return None,
-        }
-    }
-    best
-}
-
 // Keep the original hard frame as the paint coordinate system (notably
 // for gradients). The outer frame is the renderer's bounded destination.
 fn crop(page: &Page, rect: TileRect, p: f32, paper: PaperColorMode) -> Page {
@@ -708,6 +668,17 @@ pub(super) fn render_native(
     p: f32,
     cancel: &AtomicBool,
 ) -> Option<(RasterKey, BgraBuffer)> {
+    render_region(page, key, paper, p, cancel, 0)
+}
+
+fn render_region(
+    page: &Page,
+    key: RasterKey,
+    paper: PaperColorMode,
+    p: f32,
+    cancel: &AtomicBool,
+    scratch: usize,
+) -> Option<(RasterKey, BgraBuffer)> {
     let rect = key.tile_rect;
     let full = dimensions_at(page.frame.size(), p)?;
     let len = rect.byte_len()?;
@@ -725,7 +696,7 @@ pub(super) fn render_native(
         tile = crop(page, rect, p, paper);
         &tile
     };
-    match Preflight::check(source, paper, p, len / 4, cancel, 0) {
+    match Preflight::check(source, paper, p, len / 4, cancel, scratch) {
         Ok(()) => render_at(source, key, paper, p, cancel),
         Err(PreflightError::TooLarge) => {
             let mut filtered = source.clone();
@@ -739,7 +710,7 @@ pub(super) fn render_native(
                 &mut remaining,
                 cancel,
             )?;
-            let copied = PATCH_BUDGET - remaining;
+            let copied = scratch + PATCH_BUDGET - remaining;
             Preflight::check(&filtered, paper, p, len / 4, cancel, copied).ok()?;
             render_at(&filtered, key, paper, p, cancel)
         }
@@ -747,6 +718,7 @@ pub(super) fn render_native(
     }
 }
 
+#[cfg(test)]
 pub(super) fn render(
     page: &Page,
     key: RasterKey,
@@ -762,8 +734,7 @@ pub(super) fn render(
     {
         return None;
     }
-    let key = scratch_plan(page, key, paper, cancel)?;
-    render_at(page, key, paper, density(key.dpi_bucket), cancel)
+    render_native(page, key, paper, density(key.dpi_bucket), cancel)
 }
 
 fn render_at(
@@ -808,7 +779,7 @@ fn render_at(
     if pixels.capacity() > len {
         return None;
     }
-    for block in pixels.chunks_mut(4 * 128) {
+    for block in pixels.chunks_mut(4 * 4096) {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }

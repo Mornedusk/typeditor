@@ -22,7 +22,7 @@
 //!
 //! Target 240 Hz (4.16 ms per frame, foreground P99 at most 3.5 ms).
 //! Promote at most 32 MiB of new raster buffers per frame, checking the
-//! 2.5 ms cutoff between buffers. Draw resident pages without throttling.
+//! 2 ms cutoff between cold texture paints. Draw resident pages without throttling.
 //! GPUI does not expose physical texture residency or presentation timing.
 
 mod beacon;
@@ -205,6 +205,7 @@ pub struct PreviewCanvas {
     notice: Option<(TextKey, u64)>,
     wake: Option<(u64, gpui::Task<()>)>,
     redraw: bool,
+    _outputs: gpui::Task<()>,
 }
 
 impl EventEmitter<CanvasEvent> for PreviewCanvas {}
@@ -218,11 +219,44 @@ impl PreviewCanvas {
     /// Use a host-provided engine so worker creation errors can be surfaced by
     /// the shell. The default translator is Simplified Chinese.
     pub fn new(
-        engine: RenderEngine,
+        mut engine: RenderEngine,
         ide: Arc<dyn IdeService>,
         session_start: Instant,
         cx: &mut Context<Self>,
     ) -> Self {
+        // One foreground task per canvas. Coalesce parallel workers and
+        // remember arrivals before the executor has registered its waker.
+        use std::sync::{
+            OnceLock,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::task::{Poll, Waker};
+        let output = Arc::new((AtomicBool::new(false), OnceLock::<Waker>::new()));
+        let weak = Arc::downgrade(&output);
+        engine.on_output(move || {
+            if !output.0.swap(true, Ordering::AcqRel)
+                && let Some(waker) = output.1.get()
+            {
+                waker.wake_by_ref();
+            }
+        });
+        let outputs = cx.spawn(async move |view, cx| {
+            std::future::poll_fn(|task| {
+                let Some(output) = weak.upgrade() else {
+                    return Poll::Ready(());
+                };
+                output.1.get_or_init(|| task.waker().clone());
+                if output.0.swap(false, Ordering::AcqRel) {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.book.is_some() {
+                            cx.notify();
+                        }
+                    });
+                }
+                Poll::Pending
+            })
+            .await;
+        });
         cx.on_release(|this, cx| {
             this.release_project(cx);
             this.images.retire(&mut this.engine, None, cx, usize::MAX);
@@ -256,6 +290,7 @@ impl PreviewCanvas {
             notice: None,
             wake: None,
             redraw: false,
+            _outputs: outputs,
         }
     }
 

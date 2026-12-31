@@ -416,18 +416,22 @@ impl Navigation {
         self.invalidate();
     }
 
+    pub fn hold_zoom(&mut self, now: u64) {
+        self.velocity = 0.;
+        self.zoom_until = now.saturating_add(130);
+    }
+
     pub fn zoom(&mut self, value: f64, x: f64, y: f64, now: u64) {
         if self.scrubbing() || !value.is_finite() || value <= 0. {
             return;
         }
         self.motion = None;
-        // A preceding wheel fling must not postpone the final pinch sample.
-        self.velocity = 0.;
+
         self.zoom_mode = ZoomMode::Fixed;
         self.view = self
             .layout
             .clamp(self.layout.zoom_at(self.view, value.clamp(0.01, 64.), x, y));
-        self.zoom_until = now + 80;
+        self.hold_zoom(now);
         self.invalidate();
     }
 

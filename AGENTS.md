@@ -29,6 +29,22 @@ Tier 3 · 编码执行层 (Coding Workers · `GPT-6.2 Sol` low/medium; local `Qw
   — Never self-approves; every diff MUST clear Tier 2's 8-Point Red-Team Review before escalation to Tier 1.
 ```
 
+### Cold-Start Swarm Execution Loop (新会话自动按此 6 步自组织运转，无需 Owner 催促)
+Whenever a fresh session receives a new feature, refactor, or complex bug request, execute this exact loop autonomously:
+1. **Align Granularity (Tier 1 ↔ Owner)**: Confirm intent, constraints, trade-offs, and acceptance bar concisely (skip extra round-trips if Owner's request is already unambiguous).
+2. **Parallel Reconnaissance & Upstream Prior Art**: Before writing specs or setting non-trivial parameters, spawn 2–4 read-only research agents simultaneously to inspect real codebase ownership boundaries + upstream open-source production precedents (**Zed / VS Code / IntelliJ Platform / SumatraPDF / Tinymist**).
+3. **Disjoint Slicing & Parallel Child-Worktree Fan-Out (`6–16` 并发，覆盖保守 4 路默认)**:
+   - Slice the task down to disjoint module/crate boundaries (`core/vfs`, `core/compiler`, `core/lsp`, `preview/raster`, `preview/scheduler`, `editor/view`, `sidebar+ai`, `app/shell`) with minimal frozen contract hooks so ZERO two branches edit the same files.
+   - Write self-contained `--spec-file` work orders (exact allowed/forbidden paths, invariants, upstream proof, realistic stress tests, locked gates) and launch ALL independent Tier-2 Division Managers simultaneously in **ONE parallel batch command** (each in its own isolated `--worktree new-child`, NEVER serial 1-by-1 starts!).
+4. **Tier-2 (`GPT-6.3 Astra xhigh`) → Tier-3 (`GPT-6.2 Sol`) Delegation & 8-Point Review**:
+   - Each Tier-2 Manager reads real code, locks exact struct/fn signatures for Tier-3 Coding Workers, runs the mandatory **8-Point Red-Team Code Review** (bouncing defects directly back to Tier-3; 2-round takeover breaker + anti-laziness audit lock), passes locked gates, and reports clean commit SHA + structured **`Follow-up Defects`**.
+5. **Event-Driven DAG Continuation & Integration**:
+   - On every `worker_done`, immediately spot-check the diff (reject & bounce back on any shortcut/leak/hardcoding), branch dependent downstream work **directly off the newly finished upstream branch** (`--base-branch <upstream-branch>`) instead of waiting for unrelated siblings, and spawn sibling audit/fix nodes for any reported `Follow-up Defects`.
+   - Once all slices pass, dispatch **契约集成部** to merge/cherry-pick onto `main`, wire cross-crate hooks, run all 7 locked workspace gate groups, and build Release.
+6. **Simultaneous Dual-Gate Audits & Worktree Cleanup**:
+   - Launch **视觉设计院** (multi-state Release Dark & Light live screenshots) AND **架构审计院** (read-only adversarial falsification probes) **at the same time** on the unified Release build.
+   - Only after BOTH issue **`PASS`**, clean up merged child worktrees and report concise, verified results to Owner (interrupting Owner ONLY for architectural forks, unresolvable blockers, or external `git push`/tag/release).
+
 ### Swarm Self-Organization, Anti-Serialization & Tier-2 Review Rules (主动探测 · 主动实现 · 高并发自组织)
 1. **Strict Uniform 3-Tier Chain of Command & Anti-Laziness Lock (层级清晰 · 防中层抢活)**:
    - Accept the small handoff overhead between Tier 1 → Tier 2 → Tier 3 in exchange for zero ambiguity, strict accountability, and mandatory **Author ≠ Reviewer** separation on EVERY engineering task (zero vague "simple vs hard" bypasses).

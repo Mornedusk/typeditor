@@ -1,7 +1,9 @@
 //! Project the visible strip and estimate only uncached nearby tiles. The editor
 //! owns the row tree, including estimates for unmeasured source intervals.
-use super::{CHUNK, COLUMN_WIDTH, MAX_CHUNKS, PITCH, Rope, RopeExt, outline::Cell, projection};
-use gpui::{Pixels, Point};
+use super::{
+    CHUNK, COLUMN_WIDTH, FileRev, MAX_CHUNKS, PITCH, Rope, RopeExt, outline::Cell, projection,
+};
+use gpui::{Bounds, Pixels, Point};
 use std::ops::Range;
 use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
 
@@ -23,8 +25,26 @@ impl Row {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Frame {
+    pub rev: FileRev,
+    pub scale: f32,
+    pub columns: usize,
+}
+
+#[derive(PartialEq)]
+struct LayoutKey {
+    frame: Frame,
+    height: f32,
+    viewport: Bounds<Pixels>,
+    origin_x: Pixels,
+    scroll: (f64, f64),
+    total: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Layout {
+    key: Option<LayoutKey>,
     pub rows: Vec<Row>,
     pub first: usize,
     pub window: Range<f64>,
@@ -43,17 +63,40 @@ impl Layout {
         self.first..self.first + self.rows.len()
     }
 
-    pub fn update(&mut self, p: &projection::SourceProjection, text: &Rope, height: f32) {
+    pub fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    pub fn update(
+        &mut self,
+        p: &projection::SourceProjection,
+        text: &Rope,
+        height: f32,
+        frame: Frame,
+    ) -> bool {
         let total = p.minimap_rows();
+        let key = LayoutKey {
+            frame,
+            height,
+            viewport: p.viewport,
+            origin_x: p.origin_x(),
+            scroll: p.scroll_metrics(),
+            total,
+        };
+        if self.key.as_ref() == Some(&key) && !self.rows.is_empty() {
+            return false;
+        }
+        let (scroll, extent) = key.scroll;
+        self.key = Some(key);
         let n = total.min((height / PITCH as f32).floor() as usize);
         self.rows.clear();
         self.window = 0.0..0.0;
         if n == 0 || text.len() == 0 {
-            return;
+            return true;
         }
         let mut visible = p.rows();
         let Some((head, y)) = visible.next() else {
-            return;
+            return true;
         };
         let first = p.minimap_first(text);
         let mut count = 1;
@@ -67,7 +110,6 @@ impl Layout {
             (1. - f32::from(p.viewport.bottom() - tail.1) / tail.0.height).clamp(0., 1.);
         self.viewport = first as f64 + f64::from(clipped_top)
             ..(first + count) as f64 - f64::from(clipped_bottom);
-        let (scroll, extent) = p.scroll_metrics();
         let progress = (scroll / (extent - f64::from(height)).max(f64::EPSILON)).clamp(0., 1.);
         let span = self.viewport.end - self.viewport.start;
         let start =
@@ -111,6 +153,7 @@ impl Layout {
             };
             self.rows.push(row);
         }
+        true
     }
 
     pub fn estimate(p: &projection::SourceProjection, text: &Rope, index: usize) -> Row {

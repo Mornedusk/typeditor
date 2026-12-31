@@ -10,8 +10,9 @@ mod tests;
 use super::*;
 use glyphs::{Families, Glyphs};
 use gpui::{Bounds, Pixels, Point, RenderImage, point, px, size};
-use layout::{Grid, Layout, Row};
+use layout::{Frame, Grid, Layout, Row};
 use parking_lot::Mutex;
+use std::cell::Cell;
 use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
 
 const PITCH: usize = 3;
@@ -56,6 +57,7 @@ pub(super) fn width(columns: usize) -> f32 {
 const CHUNK: usize = 64;
 const OVERSCAN: usize = 4;
 const MAX_CHUNKS: usize = 24;
+const COLD_UPLOADS_PER_FRAME: usize = 2;
 
 static GLYPHS: std::sync::LazyLock<Arc<Mutex<Glyphs>>> = std::sync::LazyLock::new(Arc::default);
 
@@ -102,6 +104,7 @@ struct Chunk {
     key: Key,
     image: Arc<RenderImage>,
     stale: bool,
+    last_paint: Cell<u64>,
 }
 
 #[cfg(debug_assertions)]
@@ -143,6 +146,7 @@ impl Request {
                 key,
                 image,
                 stale: false,
+                last_paint: Cell::default(),
             });
         }
         ResultStrip(chunks)
@@ -179,6 +183,9 @@ pub(super) struct Cache {
     warm: Vec<(usize, Arc<[Row]>)>,
     neighborhood: Range<usize>,
     layout: Layout,
+    frame: Frame,
+    projection_changes: Option<Subscription>,
+    paint_id: Cell<u64>,
     grid: Grid,
     origin: Point<Pixels>,
     columns: usize,
@@ -186,6 +193,18 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    pub fn prepare(&mut self, rev: FileRev, scale: f32, cx: &mut Context<EditorView>) {
+        self.frame = Frame {
+            rev,
+            scale,
+            columns: self.columns,
+        };
+        // A local reflow (folds, inlays, inline review) can redistribute rows
+        // without changing their total. Parent-only redraws need no such fence.
+        self.projection_changes
+            .get_or_insert_with(|| cx.observe_self(|view, _| view.chrome.map.layout.invalidate()));
+    }
+
     pub fn reset(&mut self, cx: &mut App) {
         self.retire(None, cx);
         self.layout = Layout::default();
@@ -200,6 +219,7 @@ impl Cache {
     }
 
     pub fn edit(&mut self, old: &Rope, range: Range<usize>, next: &Rope) {
+        self.layout.invalidate();
         let start = old.offset_to_point(range.start).row;
         let end = if old.lines_len() == next.lines_len() {
             old.offset_to_point(range.end).row + 1
@@ -286,15 +306,19 @@ impl Cache {
     }
 
     pub fn project(&mut self, p: &projection::SourceProjection, text: &Rope, height: f32) {
-        if let Some(font) = p.minimap_font() {
+        if let Some(font) = p.minimap_font()
+            && (self.families.primary != font.family || self.families.fallback != font.fallbacks)
+        {
             self.families.primary = font.family.clone();
             self.families.fallback = font.fallbacks.clone();
+            self.layout.invalidate();
         }
         self.retain_backing();
-        self.layout.update(p, text, height);
         self.warm.clear();
         let total = p.minimap_rows();
-        self.neighborhood = self.neighborhood(total);
+        if self.layout.update(p, text, height, self.frame) {
+            self.neighborhood = self.neighborhood(total);
+        }
         let Some(style) = self.style.as_deref() else {
             return;
         };
@@ -456,6 +480,13 @@ impl Cache {
         clip.size.height = clip.size.height.min(px(((self.layout.window.end
             - self.layout.window.start)
             * PITCH as f64) as f32));
+        // GPUI can evict inactive atlas entries. Count a returning chunk as
+        // cold unless it was actually drawn in the previous paint pass.
+        let previous = self.paint_id.get();
+        let current = previous.wrapping_add(1);
+        self.paint_id.set(current);
+        let mut uploads = 0;
+        let mut deferred = false;
         for first in rows.step_by(stride) {
             let Some(chunk) = self.paintable(first, style) else {
                 continue;
@@ -471,14 +502,31 @@ impl Cache {
                     logical(f64::from(pixels.height.0)),
                 ),
             );
-            let _ = window.paint_image(
+            let visible = clip.intersect(&bounds);
+            if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+                continue;
+            }
+            if previous == 0 || chunk.last_paint.get() != previous {
+                if uploads == COLD_UPLOADS_PER_FRAME {
+                    deferred = true;
+                    continue;
+                }
+                uploads += 1;
+            }
+            match window.paint_image(
                 clip,
                 bounds,
                 Default::default(),
                 chunk.image.clone(),
                 0,
                 false,
-            );
+            ) {
+                Ok(()) => chunk.last_paint.set(current),
+                Err(error) => tracing::warn!(%error, "failed to paint minimap chunk"),
+            }
+        }
+        if deferred {
+            window.request_animation_frame();
         }
     }
 }

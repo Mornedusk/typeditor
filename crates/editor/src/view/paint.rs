@@ -72,6 +72,7 @@ impl Element for EditorElement {
             view.projection = projection;
             view.check_popup_anchor(window, cx);
             view.update_rail(bounds);
+            view.chrome.map.prepare(view.rev, view.scale, cx);
             view.analyze(visible, cx);
         });
     }

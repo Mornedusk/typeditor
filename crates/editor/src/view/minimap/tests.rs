@@ -39,6 +39,125 @@ fn show(cache: &mut Cache, lines: Range<usize>) {
 }
 
 #[test]
+fn layout_reuses_warm_rows_and_invalidates_each_projection_input() {
+    let (_, mut visual, editor) = crate::view::tests::mounted(&"abc\n".repeat(2000));
+    visual.update(|_, cx| {
+        editor.update(cx, |view, _| {
+            let mut layout = Layout::default();
+            let mut frame = view.chrome.map.frame;
+            let p = &mut view.projection;
+            let text = &view.committed;
+            let height = f32::from(p.viewport.size.height);
+            assert!(layout.update(p, text, height, frame));
+            assert!(!layout.rows.is_empty());
+            assert!(!layout.update(p, text, height, frame));
+            let initial = layout.window.clone();
+            p.scroll(0., 0.5);
+            assert!(layout.update(p, text, height, frame));
+            assert_ne!(layout.window, initial);
+            let height = height - 1.;
+            assert!(layout.update(p, text, height, frame));
+            frame.scale += 0.25;
+            assert!(layout.update(p, text, height, frame));
+            frame.rev.0 += 1;
+            assert!(layout.update(p, text, height, frame));
+            frame.columns += 1;
+            assert!(layout.update(p, text, height, frame));
+            assert!(!layout.update(p, text, height, frame));
+            layout.invalidate();
+            assert!(layout.update(p, text, height, frame));
+            layout.rows.clear();
+            assert!(layout.update(p, text, height, frame));
+        });
+    });
+}
+
+#[test]
+fn exchanging_equal_sized_folds_invalidates_an_otherwise_identical_layout() {
+    let source = format!(
+        "{}= First\ninside\n= Other\ninside\n= Last\n",
+        "abc\n".repeat(80)
+    );
+    let (app, mut visual, editor) = crate::view::tests::mounted(&source);
+    let mut fold = |line| {
+        visual.update(|_, cx| {
+            editor.update(cx, |view, cx| {
+                if line == 82 {
+                    assert!(view.set_folded(80, false, cx));
+                }
+                assert!(view.set_folded(line, true, cx));
+            });
+        });
+        visual.run_until_parked();
+        app.read(|cx| {
+            let view = editor.read(cx);
+            let rows = &view.chrome.map.layout.rows;
+            assert!(!rows.iter().any(|row| row.line == line + 1));
+            let other = if line == 80 { 83 } else { 81 };
+            assert!(rows.iter().any(|row| row.line == other));
+            (
+                view.projection.minimap_rows(),
+                view.projection.scroll_metrics(),
+            )
+        })
+    };
+    assert_eq!(fold(80), fold(82));
+}
+
+#[test]
+fn six_cold_chunks_upload_two_per_frame_then_stop_requesting_frames() {
+    use std::rc::Rc;
+
+    struct Strip(Rc<Cache>);
+    impl Render for Strip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cache = self.0.clone();
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| cache.paint(bounds, window),
+            )
+            .size_full()
+        }
+    }
+
+    let mut app = gpui::TestAppContext::single();
+    let rows = 6 * CHUNK;
+    let (text, parser, colors) = setup(&"abc\n".repeat(rows));
+    let mut cache = Cache::default();
+    show(&mut cache, 0..rows);
+    let window = app.open_window(
+        size(px(cache.width()), px((rows * PITCH) as f32)),
+        |window, cx| {
+            let strip = cache
+                .request(window.scale_factor(), colors, 2)
+                .unwrap()
+                .render(&text, &parser);
+            cache.install(strip, cx);
+            Strip(Rc::new(cache))
+        },
+    );
+    let root = window.root(&mut app).unwrap();
+    let cache = app.read(|cx| root.read(cx).0.clone());
+    let mut visual = gpui::VisualTestContext::from_window(*window, &app);
+    for count in [2, 4, 6] {
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let drawn = cache.paint_id.get();
+            for (index, (first, _)) in cache.required().enumerate() {
+                let chunk = &cache.chunks[&first];
+                assert_eq!(
+                    window.has_image_atlas_entry(&chunk.image),
+                    index < count,
+                    "paint {drawn}, chunk {index}"
+                );
+                assert_eq!(chunk.last_paint.get() == drawn, index < count);
+            }
+            assert_eq!(window.simulate_next_frame(cx) > 0, count < 6);
+        });
+    }
+}
+
+#[test]
 fn e3_graphemes_use_display_columns_for_marks_emoji_and_tabs() {
     let mut ranges = Vec::new();
     render::cells(

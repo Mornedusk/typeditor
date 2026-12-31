@@ -60,6 +60,7 @@ pub use dag::{DependencyEdge, DependencyGraph, DependencyKind, DependencyNode};
 pub use ide::nearest_visible;
 pub use index::{SearchHit, SearchIndex};
 pub use memory::{MemoryStatus, Pressure};
+pub use process::request_comemo_evict;
 
 use crate::contracts::*;
 use arc_swap::ArcSwapOption;
@@ -448,7 +449,7 @@ impl Entry {
         let pages = transient
             .document
             .as_ref()
-            .and_then(|doc| match index::pages(doc) {
+            .and_then(|doc| match index::pages(doc, pool) {
                 Ok(pages) => Some(pages),
                 Err(error) => {
                     messages.push(index::project_error(error.to_string()));

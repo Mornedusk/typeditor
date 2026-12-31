@@ -47,6 +47,7 @@ impl MemoryStatus {
 }
 
 struct Policy {
+    soft: u64,
     warning: u64,
     critical: u64,
     recover: u64,
@@ -61,14 +62,10 @@ struct Policy {
 impl Policy {
     // Unavailable RAM information falls back to the small-machine limits.
     fn for_ram(total: u64) -> Self {
-        Self::with_thresholds(
-            (total / 8).clamp(2 * GIB, 4 * GIB),
-            (total / 6).clamp(3 * GIB, 6 * GIB),
-        )
-    }
-
-    fn with_thresholds(warning_bytes: u64, critical_bytes: u64) -> Self {
+        let warning_bytes = (total / 8).clamp(2 * GIB, 4 * GIB);
+        let critical_bytes = (total / 6).clamp(3 * GIB, 6 * GIB);
         Self {
+            soft: (total / 12).clamp(384 << 20, 768 << 20),
             warning: warning_bytes,
             critical: critical_bytes,
             recover: critical_bytes * 5 / 6,
@@ -83,18 +80,23 @@ impl Policy {
 
     fn finish(&self) -> Option<usize> {
         match self.status.pressure {
-            Pressure::Normal => Some(5),
-            Pressure::Warning => Some(2),
+            Pressure::Normal if self.status.rss_bytes.is_some_and(|n| n >= self.soft) => Some(1),
+            Pressure::Normal => Some(2),
+            Pressure::Warning => Some(1),
             Pressure::Critical => None,
         }
     }
 
     fn sample(&mut self, now: Instant, rss: Option<u64>, idle: bool) -> Option<usize> {
+        let crossed_soft = rss.is_some_and(|n| n >= self.soft)
+            && self.status.rss_bytes.is_none_or(|n| n < self.soft);
         self.status.rss_bytes = rss;
         let high = rss.is_some_and(|n| n >= self.warning);
         let warning = self.alert == Pressure::Warning || (high && self.above);
         self.above = high;
-        self.update(now, warning, idle)
+        self.update(now, warning, idle).or_else(|| {
+            (idle && crossed_soft && self.status.pressure == Pressure::Normal).then_some(1)
+        })
     }
 
     #[cfg(test)]
@@ -138,7 +140,7 @@ impl Policy {
         {
             state.pressure = Pressure::Warning;
             state.compile_paused = false;
-            return idle.then_some(2);
+            return idle.then_some(1);
         }
         None
     }
@@ -148,6 +150,7 @@ pub(super) enum Event {
     Open,
     Close,
     Finished,
+    Evict,
     #[cfg(test)]
     Alert(Pressure),
     Retire(Arc<Published>),
@@ -188,6 +191,7 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
         let now = Instant::now();
         let idle = !runtime.busy();
         let mut age = None;
+        let finished = matches!(event, Some(Event::Finished));
         match event {
             Some(Event::Open) => {
                 projects += 1;
@@ -197,7 +201,8 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
                 projects -= 1;
                 closing = projects == 0;
             }
-            Some(Event::Finished) => age = policy.finish(),
+            Some(Event::Evict) => age = Some(runtime.take_evict_age()),
+            Some(Event::Finished) => {}
             #[cfg(test)]
             Some(Event::Alert(alert)) => age = policy.alert(now, alert, idle),
             Some(Event::Retire(p)) => retired.publication(&p),
@@ -217,11 +222,10 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
                 sys.process(pid).filter(|_| count > 0).map(|p| p.memory())
             });
             let transition = policy.sample(now, rss, idle);
-            age = if age == Some(0) {
-                age
-            } else {
-                transition.or_else(|| age.and_then(|_| policy.finish()))
-            };
+            age = age.into_iter().chain(transition).min();
+        }
+        if finished {
+            age = age.into_iter().chain(policy.finish()).min();
         }
         // Admission and UI state must be visible before potentially costly drops.
         runtime.update_memory(policy.status);
@@ -243,6 +247,24 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn soft_watermark_only_trims_caches() {
+        for (ram, soft) in [(0, 384 << 20), (8, 8 * GIB / 12), (64, 768 << 20)] {
+            let mut policy = Policy::for_ram(ram * GIB);
+            let t = Instant::now();
+            assert_eq!(policy.sample(t, Some(soft - 1), true), None);
+            assert_eq!(policy.finish(), Some(2));
+            assert_eq!(policy.sample(t, Some(soft), true), Some(1));
+            assert_eq!(policy.sample(t, Some(soft), true), None);
+            assert_eq!(policy.finish(), Some(1));
+            assert_eq!(policy.status.pressure, Pressure::Normal);
+            assert!(policy.status.allow_thumbnails());
+            assert!(!policy.status.compile_paused);
+            assert_eq!(policy.status.preview_budget(GIB), GIB);
+            policy.sample(t, Some(soft - 1), true);
+            assert_eq!(policy.finish(), Some(2));
+        }
+    }
     #[test]
     fn ram_thresholds_scale_between_floor_and_cap() {
         for (ram, warning, critical) in [
@@ -269,14 +291,14 @@ mod tests {
         p.sample(at(1), Some(3 * GIB), true);
         assert_eq!(p.status.pressure, Pressure::Normal);
         assert_eq!(p.sample(at(2), Some(4 * GIB), true), None);
-        assert_eq!(p.sample(at(3), Some(4 * GIB), true), Some(2));
+        assert_eq!(p.sample(at(3), Some(4 * GIB), true), Some(1));
         assert_eq!(p.sample(at(4), Some(6 * GIB), true), Some(0));
         p.sample(at(5), Some(6 * GIB), true);
         p.sample(at(6), Some(p.recover), true);
         p.sample(at(16), Some(p.recover), true);
         assert!(p.status.compile_paused);
         p.sample(at(17), Some(p.recover - 1), true);
-        assert_eq!(p.sample(at(27), Some(p.recover - 1), true), Some(2));
+        assert_eq!(p.sample(at(27), Some(p.recover - 1), true), Some(1));
         assert!(!p.status.compile_paused);
         p.sample(at(28), Some(p.normal), true);
         p.sample(at(38), Some(p.normal), true);
@@ -288,13 +310,13 @@ mod tests {
 
     #[test]
     fn memory_hysteresis_and_once_per_transition() {
-        let mut p = Policy::with_thresholds(2 * GIB, 3 * GIB);
+        let mut p = Policy::for_ram(8 * GIB);
         let t = Instant::now();
         let at = |s| t + Duration::from_secs(s);
-        assert_eq!(p.finish(), Some(5));
-        assert_eq!(p.sample(t, Some(2 * GIB), true), None);
-        assert_eq!(p.sample(at(1), Some(2 * GIB), true), Some(2));
         assert_eq!(p.finish(), Some(2));
+        assert_eq!(p.sample(t, Some(2 * GIB), true), Some(1));
+        assert_eq!(p.sample(at(1), Some(2 * GIB), true), Some(1));
+        assert_eq!(p.finish(), Some(1));
         assert_eq!(p.status.preview_budget(256 << 20), 192 << 20);
         assert_eq!(p.sample(at(2), Some(3 * GIB), false), Some(0));
         assert!(!p.status.compile_paused);
@@ -305,15 +327,16 @@ mod tests {
         p.sample(at(4), Some(2 * GIB), true);
         p.sample(at(13), Some(2 * GIB), true);
         assert!(p.status.compile_paused);
-        assert_eq!(p.sample(at(14), Some(2 * GIB), true), Some(2));
+        assert_eq!(p.sample(at(14), Some(2 * GIB), true), Some(1));
         assert!(!p.status.compile_paused);
         p.sample(at(15), Some(GIB), true);
         p.alert(at(22), Pressure::Warning, true);
         p.alert(at(23), Pressure::Normal, true);
         p.sample(at(32), Some(GIB), true);
-        assert_eq!(p.finish(), Some(2));
+        assert_eq!(p.finish(), Some(1));
         p.sample(at(33), Some(GIB), true);
-        assert_eq!(p.finish(), Some(5));
+        assert_eq!(p.status.pressure, Pressure::Normal);
+        assert_eq!(p.finish(), Some(1));
         assert_eq!(p.alert(at(34), Pressure::Critical, true), Some(0));
     }
 }

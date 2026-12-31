@@ -72,13 +72,16 @@ fn live_tinymist() {
         assert!(hover.markdown.contains(docs), "{hover:?}");
         assert!(hover.signature.is_some());
     }
-    let hints = get(client.inlay_hints(&main, 0..source.len()));
+    let native = client.inlay_hints(&main, 0..source.len());
+    let inferred = client.inferred_type_hints(&main, 0..source.len());
+    let hints = get(native);
     assert!(
         hints.iter().any(|h| h.kind == LspInlayKind::Parameter
             && h.label == "left:"
             && h.byte_offset == source.find("1, 2").unwrap()),
         "{hints:?}"
     );
+    let hints = get(inferred);
     assert!(
         hints.iter().any(|h| h.kind == LspInlayKind::Type
             && h.label == ": int"

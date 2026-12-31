@@ -308,6 +308,37 @@ fn rendered(frame: &Frame, output: &mut String) {
 }
 
 #[test]
+fn parallel_page_metadata_matches_serial_hashes_in_document_order() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let world = TestWorld::new(
+        build(1),
+        "#for i in range(20) { if i > 0 { pagebreak() }; [Page #i] }",
+        "",
+        None,
+    );
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .stack_size(16 << 20)
+        .build()
+        .unwrap();
+    let doc = pool.install(|| typst::compile::<PagedDocument>(&world).output.unwrap());
+    let index = index::pages(&doc, &pool).unwrap();
+    assert_eq!(index.len(), 20);
+    for (i, page) in doc.pages().iter().enumerate() {
+        let mut hash = DefaultHasher::new();
+        page.hash(&mut hash);
+        assert_eq!(
+            index.page(i),
+            Some(PageMeta {
+                width_pt: page.frame.width().to_pt(),
+                height_pt: page.frame.height().to_pt(),
+                structural_hash: hash.finish(),
+            })
+        );
+    }
+}
+
+#[test]
 fn cancel_clears_pending_debounced_build_and_wakes_subscribers() {
     // Hold the shared scheduler until Stop wins admission, even if this test
     // thread is descheduled for longer than the debounce window.

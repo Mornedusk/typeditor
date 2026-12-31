@@ -301,6 +301,43 @@ fn edit_limit_and_gap_use_utf8_safe_full_rope() {
 }
 
 #[test]
+fn success_releases_unread_assets_after_frozen_leases_drain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, vfs) = project("main");
+    assert!(std::ptr::eq(
+        freeze(&vfs).book(),
+        shared_font_store().book()
+    ));
+    fs::write(dir.path().join("image.png"), [0xff, 1, 2])?;
+    fs::write(dir.path().join("notes.txt"), "keep")?;
+    let image = vfs.file_id("image.png")?;
+    let notes = vfs.file_id("notes.txt")?;
+    vfs.source(notes)?;
+    let old = Arc::downgrade(&vfs.0.current(image));
+    let first = freeze(&vfs);
+    first.file(image)?;
+    assert_eq!(vfs.validate_read_set(first.as_ref(), Success)?, Valid);
+    assert_eq!(
+        vfs.validate_read_set(freeze(&vfs).as_ref(), Failure)?,
+        Valid
+    );
+    assert!(vfs.is_dependency(image));
+    let next = freeze(&vfs);
+    assert_eq!(vfs.validate_read_set(next.as_ref(), Success)?, Valid);
+    assert_eq!(vfs.revision(image), None);
+    assert_eq!(vfs.revision(notes), Some(FileRev(0)));
+    assert!(!vfs.0.state.lock().records.contains_key(&image));
+    fs::write(dir.path().join("image.png"), [0xff, 4])?;
+    assert_eq!(first.file(image)?.as_slice(), &[0xff, 1, 2]);
+    assert_eq!(next.file(image)?.as_slice(), &[0xff, 1, 2]);
+    drop((first, next));
+    assert!(old.upgrade().is_none());
+    assert_eq!(freeze(&vfs).file(image)?.as_slice(), &[0xff, 4]);
+    assert_eq!(vfs.revision(image), Some(FileRev(1)));
+    Ok(())
+}
+
+#[test]
 fn success_replaces_failure_unions_and_unrelated_changes_are_quiet() {
     let (dir, vfs) = project("a");
     fs::write(dir.path().join("a.typ"), "x").unwrap();

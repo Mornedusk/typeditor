@@ -1,6 +1,7 @@
 use super::dag;
 use crate::contracts::*;
 use crate::outline::{OutlineIds, extract_source_outline};
+use rayon::prelude::*;
 use std::{
     cell::LazyCell,
     collections::{HashMap, HashSet},
@@ -23,16 +24,22 @@ fn hash(value: impl Hash) -> u64 {
     h.finish()
 }
 
-pub(super) fn pages(doc: &PagedDocument) -> Result<PageIndex, InvalidPage> {
-    let meta: Vec<_> = doc
-        .pages()
-        .iter()
-        .map(|page| PageMeta {
-            width_pt: page.frame.width().to_pt(),
-            height_pt: page.frame.height().to_pt(),
-            structural_hash: hash(page),
-        })
-        .collect();
+pub(super) fn pages(
+    doc: &PagedDocument,
+    pool: &rayon::ThreadPool,
+) -> Result<PageIndex, InvalidPage> {
+    let pages = doc.pages();
+    let metadata = |page: &typst_layout::Page| PageMeta {
+        width_pt: page.frame.width().to_pt(),
+        height_pt: page.frame.height().to_pt(),
+        structural_hash: hash(page),
+    };
+    // Indexed collection preserves physical order for the serial prefix sum.
+    let meta: Vec<_> = if pages.len() >= 16 {
+        pool.install(|| pages.par_iter().map(metadata).collect())
+    } else {
+        pages.iter().map(metadata).collect()
+    };
     PageIndex::new(meta)
 }
 

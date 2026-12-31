@@ -10,17 +10,32 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
+
+static INSTANCE: OnceLock<Result<Arc<Runtime>, ServiceError>> = OnceLock::new();
+
+/// After a preview burst settles, ask the existing compiler maintenance
+/// thread to trim Typst caches. Coalesce pending requests to the lowest age.
+/// This never initializes a compiler or runs eviction on the caller.
+pub fn request_comemo_evict(max_age: usize) {
+    if let Some(Ok(runtime)) = INSTANCE.get()
+        && max_age < usize::MAX
+        && runtime.evict_age.fetch_min(max_age, Ordering::Relaxed) == usize::MAX
+    {
+        runtime.send(Event::Evict);
+    }
+}
 
 pub(super) struct Runtime {
     entries: Mutex<Vec<Weak<Entry>>>,
     signal: Sender<()>,
     events: Sender<Event>,
     running: AtomicBool,
+    evict_age: AtomicUsize,
     pub(super) memory: Mutex<MemoryStatus>,
     pub(super) threads: usize,
     pub(super) priority: AtomicU64,
@@ -28,8 +43,10 @@ pub(super) struct Runtime {
 
 impl Runtime {
     pub(super) fn get() -> Result<Arc<Self>, ServiceError> {
-        static INSTANCE: OnceLock<Result<Arc<Runtime>, ServiceError>> = OnceLock::new();
         INSTANCE.get_or_init(Self::start).clone()
+    }
+    pub(super) fn take_evict_age(&self) -> usize {
+        self.evict_age.swap(usize::MAX, Ordering::Relaxed)
     }
     fn start() -> Result<Arc<Self>, ServiceError> {
         fn error(e: impl ToString) -> ServiceError {
@@ -49,6 +66,7 @@ impl Runtime {
             signal,
             events,
             running: AtomicBool::new(false),
+            evict_age: AtomicUsize::new(usize::MAX),
             memory: Mutex::default(),
             threads: pool.current_num_threads(),
             priority: AtomicU64::new(0),

@@ -1181,8 +1181,10 @@ impl Workbench {
                             self.select(
                                 "raster-workers",
                                 c.render_workers,
-                                typeditor_preview::layout::RenderEngine::worker_count_range()
-                                    .map(|v| (v, v.to_string())),
+                                std::iter::once((None, c.label(L::SystemDefault))).chain(
+                                    typeditor_preview::layout::RenderEngine::worker_count_range()
+                                        .map(|v| (Some(v), v.to_string())),
+                                ),
                                 cx,
                                 |c, v| c.render_workers = v,
                             ),

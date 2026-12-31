@@ -197,7 +197,7 @@ pub(super) struct AppSettings {
     pub reduce: bool,
     #[serde(rename = "preview_cache_mib")]
     pub budget: usize,
-    render_workers: usize,
+    render_workers: Option<usize>,
     pub hud_details: bool,
     pub recent: Vec<PathBuf>,
     pub workspace_mains: std::collections::BTreeMap<String, String>,
@@ -225,7 +225,7 @@ impl Default for AppSettings {
             english: false,
             json: None,
             pinned: true,
-            layout_schema: 1,
+            layout_schema: LAYOUT_SCHEMA,
             sidebar_width: None,
             assistant_width: None,
             drawer_height: None,
@@ -264,8 +264,8 @@ impl Default for AppSettings {
             dark_paper: false,
             default_zoom: Zoom::FitWidth,
             reduce: false,
-            budget: DEFAULT_CACHE_MIB,
-            render_workers: typeditor_preview::layout::RenderEngine::default_worker_count(),
+            budget: default_cache_mib_for_ram(total_ram_bytes()) as usize,
+            render_workers: None,
             hud_details: true,
             recent: vec![],
             workspace_mains: Default::default(),
@@ -317,13 +317,29 @@ impl AppSettings {
     pub fn show_shortcuts(&mut self) {
         self.dialog.category = Category::Shortcuts;
     }
-    fn normalize(&mut self) {
+    fn migrate_layout(&mut self, ram: u64, cores: usize) {
         if self.layout_schema == 0 {
             // The original format persisted fixed defaults even without a drag.
             self.sidebar_width = self.sidebar_width.filter(|&w| w != 240.);
             self.assistant_width = self.assistant_width.filter(|&w| w != 340.);
             self.drawer_height = self.drawer_height.filter(|&h| h != METRICS.drawer_height);
-            self.layout_schema = 1;
+        }
+        if self.layout_schema < 2 {
+            if self.budget == 256 && ram > 10 * GIB {
+                self.budget = default_cache_mib_for_ram(ram) as usize;
+            }
+            if self.render_workers == Some(2) && cores >= 4 {
+                self.render_workers = None;
+            }
+            self.layout_schema = 2;
+        }
+    }
+    fn normalize(&mut self) {
+        if self.layout_schema < LAYOUT_SCHEMA {
+            self.migrate_layout(
+                total_ram_bytes(),
+                std::thread::available_parallelism().map_or(1, usize::from),
+            );
         }
         self.sidebar_width = self.sidebar_width.map(|w| w.max(METRICS.sidebar_min_width));
         self.assistant_width = self
@@ -345,7 +361,7 @@ impl AppSettings {
             .budget
             .min(typeditor_preview::layout::MAX_CACHE_MIB as usize);
         if !CACHE_OPTIONS.contains(&self.budget) {
-            self.budget = DEFAULT_CACHE_MIB;
+            self.budget = default_cache_mib_for_ram(total_ram_bytes()) as usize;
         }
         if !MINIMAP_WIDTHS.contains(&self.minimap_max_width) {
             self.minimap_max_width = DEFAULT_MINIMAP_WIDTH;
@@ -360,7 +376,9 @@ impl AppSettings {
         self.line_height = self.line_height.clamp(1.2, 2.);
         self.debounce_ms = self.debounce_ms.map(|d| d.min(400));
         let workers = typeditor_preview::layout::RenderEngine::worker_count_range();
-        self.render_workers = self.render_workers.clamp(*workers.start(), *workers.end());
+        self.render_workers = self
+            .render_workers
+            .map(|n| n.clamp(*workers.start(), *workers.end()));
         let mut paths = std::collections::HashSet::new();
         self.font_paths
             .retain(|p| p.is_absolute() && paths.insert(p.clone()));
@@ -541,5 +559,81 @@ impl ThemeProvider for EditorTheme {
 
 const DEFAULT_MINIMAP_WIDTH: u32 = 88;
 const MINIMAP_WIDTHS: [u32; 4] = [64, DEFAULT_MINIMAP_WIDTH, 112, 140];
-const DEFAULT_CACHE_MIB: usize = 1024;
-const CACHE_OPTIONS: [usize; 4] = [256, 512, DEFAULT_CACHE_MIB, 2048];
+const LAYOUT_SCHEMA: u32 = 2;
+const GIB: u64 = 1 << 30;
+const CACHE_OPTIONS: [usize; 5] = [256, 384, 512, 1024, 2048];
+
+fn total_ram_bytes() -> u64 {
+    use sysinfo::{MemoryRefreshKind, System};
+    static RAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| {
+        System::new().map_or(0, |mut sys| {
+            sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+            sys.total_memory()
+        })
+    })
+}
+
+fn default_cache_mib_for_ram(total_ram_bytes: u64) -> u32 {
+    if total_ram_bytes <= 6 * GIB {
+        256
+    } else if total_ram_bytes <= 10 * GIB {
+        384
+    } else if total_ram_bytes <= 20 * GIB {
+        512
+    } else {
+        1024
+    }
+}
+
+#[cfg(test)]
+mod preview_settings_tests {
+    use super::{AppSettings, CACHE_OPTIONS, GIB, default_cache_mib_for_ram};
+
+    #[test]
+    fn cache_defaults_follow_physical_ram() {
+        for (gib, expected) in [
+            (0, 256),
+            (6, 256),
+            (8, 384),
+            (10, 384),
+            (16, 512),
+            (20, 512),
+            (32, 1024),
+            (64, 1024),
+        ] {
+            assert_eq!(default_cache_mib_for_ram(gib * GIB), expected);
+            assert!(CACHE_OPTIONS.contains(&(expected as usize)));
+        }
+    }
+
+    #[test]
+    fn legacy_defaults_upgrade_once_and_preserve_explicit_choices() {
+        for schema in [0, 1] {
+            for (ram, cores, budget, workers) in [
+                (8, 2, 256, Some(2)),
+                (10, 4, 256, None),
+                (16, 4, 512, None),
+                (64, 8, 1024, None),
+            ] {
+                let mut cfg: AppSettings = serde_json::from_value(serde_json::json!({
+                    "layout_schema": schema, "preview_cache_mib":256, "render_workers":2
+                }))
+                .unwrap();
+                cfg.migrate_layout(ram * GIB, cores);
+                assert_eq!(
+                    (cfg.layout_schema, cfg.budget, cfg.render_workers),
+                    (2, budget, workers)
+                );
+                assert_eq!(
+                    serde_json::to_value(&cfg).unwrap()["render_workers"],
+                    serde_json::json!(workers)
+                );
+                cfg.budget = 256;
+                cfg.render_workers = Some(2);
+                cfg.migrate_layout(64 * GIB, 8);
+                assert_eq!((cfg.budget, cfg.render_workers), (256, Some(2)));
+            }
+        }
+    }
+}

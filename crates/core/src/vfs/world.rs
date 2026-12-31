@@ -175,6 +175,29 @@ impl WorldProvider for Vfs {
             state.dependencies.insert(self.main());
         }
         state.dependencies.extend(reads.keys().copied());
+        drop(pending);
+        if outcome == CompileOutcome::Success {
+            // Include discoveries from superseded attempts. Frozen worlds keep
+            // their own file maps and discovery slots until retirement.
+            let stale: Vec<_> = state
+                .snapshot
+                .files
+                .iter()
+                .filter_map(|(&id, file)| {
+                    (!state.dependencies.contains(&id) && file.raw_asset()).then_some(id)
+                })
+                .collect();
+            if !stale.is_empty() {
+                let released: Vec<_> = stale
+                    .into_iter()
+                    .filter_map(|id| state.remove_clean(id))
+                    .collect();
+                let discoveries = std::mem::take(&mut state.snapshot.discoveries);
+                drop(state);
+                drop(_serial);
+                drop((released, discoveries));
+            }
+        }
         Ok(ReadSetStatus::Valid)
     }
 }

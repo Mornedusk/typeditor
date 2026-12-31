@@ -97,6 +97,13 @@ impl FileVersion {
         Ok(Self::overlay(id, rev, path, rope, Pending::default()))
     }
 
+    /// A disk payload with no editor or parsed source attached.
+    pub(super) fn raw_asset(&self) -> bool {
+        matches!(self.raw, Some(Ok(_)))
+            && self.rope.get().is_none()
+            && self.id.vpath().extension() != Some("typ")
+    }
+
     pub fn bytes(&self) -> FileResult<Bytes> {
         if let Some(raw) = &self.raw {
             return raw.clone();

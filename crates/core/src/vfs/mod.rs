@@ -34,6 +34,7 @@ use disk::{DiskRead, Probe, Record};
 pub use disk::{canonical_root, inspect_path_for_editor};
 use parking_lot::Mutex;
 use resources::Packages;
+pub use resources::shared_font_store;
 use rpds::HashTrieMapSync;
 use std::{
     collections::{HashMap, HashSet},
@@ -173,6 +174,18 @@ impl State {
                 watch::remove_id(&mut self.aliases, &disk::key(&old.probe.real), id);
             }
         }
+    }
+
+    fn remove_clean(&mut self, id: FileId) -> Option<Arc<FileVersion>> {
+        if self.dependencies.contains(&id) || self.records.get(&id).is_none_or(|r| r.dirty) {
+            return None;
+        }
+        let version = self.snapshot.files.get(&id)?.clone();
+        self.next_rev
+            .insert(id, FileRev(version.rev.0.saturating_add(1)));
+        self.snapshot.files.remove_mut(&id);
+        self.forget_record(id);
+        Some(version)
     }
 
     fn record(&mut self, id: FileId, read: DiskRead) {
@@ -335,17 +348,9 @@ impl Vfs {
     pub fn release_clean(&self, id: FileId) {
         let _serial = self.0.io.lock();
         let mut state = self.0.state.lock();
-        if state.dependencies.contains(&id) || state.records.get(&id).is_none_or(|r| r.dirty) {
-            return;
-        }
-        let Some(version) = state.snapshot.files.get(&id).cloned() else {
+        let Some(version) = state.remove_clean(id) else {
             return;
         };
-        state
-            .next_rev
-            .insert(id, FileRev(version.rev.0.saturating_add(1)));
-        state.snapshot.files.remove_mut(&id);
-        state.forget_record(id);
         let discoveries = std::mem::take(&mut state.snapshot.discoveries);
         drop(state);
         drop(_serial);

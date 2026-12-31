@@ -48,6 +48,7 @@ impl Session {
 
     pub(super) fn options(&self) -> Value {
         json!({"exportPdf":"never","formatterMode":"disable","compileStatus":"disable",
+            "semanticTokens":"disable","lint":{"enabled":false},
             "rootPath":self.root,"fontPaths":self.config.font_paths,"systemFonts":self.config.system_fonts})
     }
 

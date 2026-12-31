@@ -231,10 +231,11 @@ fn invalid_preferences_are_bounded_and_fallback_duplicates_are_removed() {
     );
     assert_eq!(
         (cfg.budget, cfg.png_dpi, cfg.debounce_ms),
-        (1024, 144, Some(400))
+        (AppSettings::default().budget, 144, Some(400))
     );
     assert!(
-        typeditor_preview::layout::RenderEngine::worker_count_range().contains(&cfg.render_workers)
+        typeditor_preview::layout::RenderEngine::worker_count_range()
+            .contains(&cfg.render_workers.unwrap())
     );
     assert!(cfg.font_paths.is_empty());
     cfg.budget = usize::MAX;
@@ -243,13 +244,17 @@ fn invalid_preferences_are_bounded_and_fallback_duplicates_are_removed() {
         cfg.budget,
         typeditor_preview::layout::MAX_CACHE_MIB as usize
     );
-    assert_eq!(super::CACHE_OPTIONS, [256, 512, 1024, 2048]);
+    assert_eq!(super::CACHE_OPTIONS, [256, 384, 512, 1024, 2048]);
 }
 
 #[test]
 fn minimap_and_preview_budget_defaults_and_round_trip() {
     let mut cfg: AppSettings = serde_json::from_str("{}").unwrap();
-    assert_eq!((cfg.minimap_max_width, cfg.budget), (88, 1024));
+    cfg.normalize();
+    assert_eq!(
+        (cfg.minimap_max_width, cfg.budget),
+        (88, AppSettings::default().budget)
+    );
     for (width, budget) in [(64, 256), (88, 512), (112, 1024), (140, 2048)] {
         cfg.minimap_max_width = width;
         cfg.budget = budget;

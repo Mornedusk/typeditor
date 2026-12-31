@@ -15,10 +15,15 @@ pub(super) struct Document {
 
 struct Flight {
     query: Query,
-    id: u64,
-    result: Option<Value>,
-    types: HashMap<u64, (usize, String)>,
-    inferred: Vec<LspInlayHint>,
+    requests: Requests,
+}
+
+enum Requests {
+    Single(u64),
+    Types {
+        pending: HashMap<u64, (usize, String)>,
+        inferred: Vec<LspInlayHint>,
+    },
 }
 
 pub(super) struct Session {
@@ -226,7 +231,14 @@ impl Session {
                             json!({"settings": {"tinymist": self.options()}}))?;
                     }
                     Ok(cmd) => {
-                        self.cancel(io, |_| true)?;
+                        match &cmd {
+                            Command::Open(path, _) | Command::Change(path, _) | Command::Close(path) => {
+                                let path = key(path);
+                                self.cancel(io, |q| q.path == path)?;
+                            }
+                            Command::Main(_) => self.cancel(io, |_| true)?,
+                            _ => {}
+                        }
                         self.document(cmd, Some(io))?;
                     }
                 },

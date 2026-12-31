@@ -35,6 +35,8 @@ use telemetry::State;
 use uri::uri;
 
 type Result<T> = std::result::Result<T, LspError>;
+// A logical operation for supersession and telemetry, never sent on the wire.
+const INFERRED_TYPES: &str = "typeditor/inferredTypeHints";
 fn protocol(err: impl ToString) -> LspError {
     LspError::Protocol(err.to_string())
 }
@@ -209,10 +211,25 @@ impl LspClient {
             |help| help.as_ref().map_or(0, |h| h.signatures.len()),
         )
     }
-    /// Request only the visible range. Hints are sorted by byte offset.
+    /// Native inlay hints for the visible range, sorted by byte offset.
+    /// This request never waits for hover-based type inference.
     pub fn inlay_hints(&self, path: &Path, range: Range<usize>) -> LspRequest<Vec<LspInlayHint>> {
         self.query(
             "textDocument/inlayHint",
+            path,
+            Scope::Range(range),
+            decode::hints,
+            Vec::len,
+        )
+    }
+    /// Independently infer visible let-binding types from hover signatures.
+    pub fn inferred_type_hints(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+    ) -> LspRequest<Vec<LspInlayHint>> {
+        self.query(
+            INFERRED_TYPES,
             path,
             Scope::Range(range),
             decode::hints,

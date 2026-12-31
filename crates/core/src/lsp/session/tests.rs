@@ -57,9 +57,63 @@ impl Peer {
         let opts = &msg["params"]["initializationOptions"];
         assert_eq!(opts["exportPdf"], "never");
         assert_eq!(opts["formatterMode"], "disable");
+        assert_eq!(opts["semanticTokens"], "disable");
+        assert_eq!(opts["lint"], json!({"enabled":false}));
         self.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{
             "capabilities":{"positionEncoding":"utf-8"},"serverInfo":{"name":"tinymist","version":version}}}));
     }
+}
+
+#[test]
+fn native_hints_complete_while_type_hovers_and_another_tab_are_pending() {
+    let peer = Peer::new();
+    peer.init("0.15.14");
+    assert_eq!(peer.next()["method"], "initialized");
+    let main = std::env::temp_dir().join("main.typ");
+    let other = main.with_file_name("other.typ");
+    let text = "#let amount = 42\n#f(1)";
+    for path in [&main, &other] {
+        peer.client.open_document(path, text).unwrap();
+        assert_eq!(peer.next()["method"], "textDocument/didOpen");
+    }
+    let types = peer.client.inferred_type_hints(&main, 0..text.len());
+    let inferred = peer.next();
+    assert_eq!(inferred["method"], "textDocument/hover");
+    let hover = peer.client.hover(&main, 5);
+    let cursor = peer.next();
+    assert_eq!(cursor["method"], "textDocument/hover");
+    let other_hints = peer.client.inlay_hints(&other, 0..text.len());
+    let tab = peer.next();
+    assert_eq!(tab["method"], "textDocument/inlayHint");
+    let params = peer.client.inlay_hints(&main, 0..text.len());
+    let native = peer.next();
+    assert_eq!(native["method"], "textDocument/inlayHint");
+    peer.send(json!({"id":native["id"],"result":[{"kind":2,"label":"x:","position":{"line":1,"character":3}}]}));
+    let wait = Duration::from_secs(2);
+    assert_eq!(params.recv_timeout(wait).unwrap()[0].label, "x:");
+    assert!(types.try_recv().is_none() && hover.try_recv().is_none());
+    peer.client.change_document(&other, "changed").unwrap();
+    assert_eq!(peer.next()["params"]["id"], tab["id"]);
+    assert_eq!(other_hints.recv_timeout(wait), Err(LspError::Cancelled));
+    assert_eq!(peer.next()["method"], "textDocument/didChange");
+    peer.send(json!({"id":cursor["id"],"result":null}));
+    assert!(hover.recv_timeout(wait).unwrap().is_none());
+    peer.send(
+        json!({"id":inferred["id"],"result":{"contents":"```typst\nlet amount = int;\n```"}}),
+    );
+    let hints = types.recv_timeout(wait).unwrap();
+    assert_eq!(hints[0].label, ": int");
+    assert_eq!(hints[0].byte_offset, 11);
+    assert!(
+        peer.client
+            .inferred_type_hints(&other, 0..7)
+            .recv_timeout(wait)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(peer.from_client.is_empty());
+    drop(peer.to_client);
+    assert!(peer.join.join().unwrap().is_err());
 }
 
 #[test]

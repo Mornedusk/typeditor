@@ -92,8 +92,13 @@ impl AppSettings {
         }
     }
     #[cfg(feature = "desktop")]
+    fn worker_count(&self) -> usize {
+        self.render_workers
+            .unwrap_or_else(typeditor_preview::layout::RenderEngine::default_worker_count)
+    }
+    #[cfg(feature = "desktop")]
     pub fn configure_canvas(&self, canvas: &mut PreviewCanvas) {
-        canvas.set_worker_count(self.render_workers);
+        canvas.set_worker_count(self.worker_count());
         canvas.command(self.zoom());
     }
     pub fn packages(&self) -> PackagePaths {
@@ -260,7 +265,7 @@ impl Workbench {
         if let Some(canvas) = &self.session.canvas {
             canvas.update(cx, |v, cx| {
                 if old.render_workers != self.settings.render_workers {
-                    v.set_worker_count(self.settings.render_workers)
+                    v.set_worker_count(self.settings.worker_count())
                 }
                 if old.budget != self.settings.budget {
                     self.apply_preview_budget(v, cx);

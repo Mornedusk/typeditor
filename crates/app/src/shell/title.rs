@@ -909,7 +909,7 @@ impl BuildControl {
                     ThemeMode::Light => 0x2A824E,
                 }),
             ),
-            Self::Stop => ("stop", Some(0xC94F59)),
+            Self::Stop => ("stop", Some(0xC64C56)),
         }
     }
 }
@@ -1037,12 +1037,16 @@ mod tests {
 
     #[test]
     fn build_controls_use_outline_at_rest_and_filled_rebuild_and_stop() {
-        use super::{BuildControl::*, ThemeMode};
+        use super::super::tests::contrast;
+        use super::{BuildControl::*, Theme, ThemeMode, ThemeProvider};
         for (mode, fill) in [(ThemeMode::Dark, 0x2E7D4F), (ThemeMode::Light, 0x2A824E)] {
             assert_eq!(Run.style(mode), ("play-outline", None));
             assert_eq!(Rebuild.style(mode), ("rebuild", Some(fill)));
-            assert_eq!(Stop.style(mode), ("stop", Some(0xC94F59)));
+            assert_eq!(Stop.style(mode), ("stop", Some(0xC64C56)));
+            let stop = Stop.style(mode).1.expect("stop fill");
             assert_eq!(mode.surfaces().primary_button_fg, 0xFFFFFF);
+            assert!(contrast(mode.surfaces().primary_button_fg, stop) >= 4.5);
+            assert!(contrast(stop, Theme::new(mode).ui().bg_window) >= 3.);
         }
     }
     #[cfg(all(feature = "desktop", debug_assertions))]
@@ -1214,7 +1218,7 @@ mod tests {
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 let p = s.session.project.as_ref().expect("project");
-                assert_eq!(p.manual_compile, Some(p.wanted));
+                assert_eq!(p.manual_compile, Some((p.wanted, 1)));
                 assert!(s.manual_compiling());
                 drop(hold);
                 wait(p, p.wanted);

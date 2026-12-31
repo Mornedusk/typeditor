@@ -721,6 +721,21 @@ impl Workbench {
         .text_size(px(16.))
         .child(if forward { "→" } else { "←" })
     }
+    pub(super) fn settings_done(&self, cx: &mut Cx) -> Stateful<Div> {
+        let label = self.settings.label(L::Done);
+        self.primary_frame(
+            "settings-done",
+            label.clone(),
+            cx,
+            Some(Self::finish_settings),
+        )
+        .debug_selector(|| "settings-done".into())
+        .tab_index(0)
+        .h(px(26.))
+        .px(px(12.))
+        .child(label)
+    }
+
     fn settings_footer(&self, page: Category, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let mode = self.theme.mode();
@@ -752,27 +767,7 @@ impl Workbench {
                 .px(px(12.)),
             )
             .child(spacer())
-            .child(
-                row()
-                    .id("settings-done")
-                    .role(Role::Button)
-                    .aria_label(self.settings.label(L::Done))
-                    .h(px(26.))
-                    .rounded(px(BUTTON_RADIUS))
-                    .cursor_pointer()
-                    .justify_center()
-                    .child(self.settings.label(L::Done))
-                    .on_click(cx.listener(|s, _, w, cx| s.finish_settings(w, cx)))
-                    .map(|d| keyboard_focus(d, mode))
-                    .debug_selector(|| "settings-done".into())
-                    .tab_index(0)
-                    .px(px(12.))
-                    .bg(rgb(s.primary))
-                    .text_color(rgb(s.primary_button_fg))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .hover(move |d| d.bg(rgb(s.primary_hover)))
-                    .active(move |d| d.bg(rgb(s.primary_pressed))),
-            )
+            .child(self.settings_done(cx))
     }
     pub(in crate::shell) fn settings_body(&self, w: &mut Window, cx: &mut Cx) -> Div {
         let shell = cx.weak_entity();

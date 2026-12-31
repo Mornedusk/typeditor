@@ -107,8 +107,8 @@ pub(super) struct Project {
     pub compiler: Arc<Compiler>,
     pub tree: explorer::Explorer,
     pub wanted: BuildId,
-    /// Only the explicit Compile command owns the title bar's active controls.
-    pub manual_compile: Option<BuildId>,
+    /// Explicit Compile owns the title controls until a newer (build, sequence) arrives.
+    pub manual_compile: Option<(BuildId, u64)>,
     pub latest: Option<Arc<BuildPublication>>,
     /// Display-only fallback. Commands and jumps still require the current build.
     pub last_search_index: Option<Arc<SearchIndex>>,

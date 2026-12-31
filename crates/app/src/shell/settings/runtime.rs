@@ -117,11 +117,21 @@ impl Workbench {
         }
     }
     pub(in crate::shell) fn compile_manual(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(p) = &self.session.project
-            && self.expect(p.vfs.build_id(), BuildTrigger::Refresh, w, cx)
+        let Some(p) = &self.session.project else {
+            return;
+        };
+        // A completed refresh may still be waiting for its UI wake. Snapshot
+        // both publication streams before queuing another for the same ID.
+        let floor_seq = p
+            .latest
+            .as_ref()
+            .map(|b| b.sequence)
+            .max(p.compiler.latest().map(|b| b.sequence))
+            .unwrap_or(0);
+        if self.expect(p.vfs.build_id(), BuildTrigger::Refresh, w, cx)
             && let Some(p) = &mut self.session.project
         {
-            p.manual_compile = Some(p.wanted);
+            p.manual_compile = Some((p.wanted, floor_seq));
         }
     }
     pub(in crate::shell) fn compile_after_save(&mut self, w: &mut Window, cx: &mut Cx) {

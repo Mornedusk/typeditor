@@ -147,6 +147,52 @@ fn assert_contrast(foreground: Rgb, background: Rgb, minimum: f64) {
 }
 
 #[test]
+fn selected_controls_keep_cobalt_visible_inside_and_out() {
+    for theme in MODES {
+        let ui = theme.ui();
+        let s = theme.mode().surfaces();
+        let selected = theme.selected_bg();
+        assert_eq!(s.focus, 0x3574F0);
+        assert_eq!(selected, theme.pair(0x262B34, 0xDAE2EC));
+        for (surface, host, fill) in [
+            ("sidebar", ui.bg_sidebar, s.active_bg(ui.bg_sidebar)),
+            ("tab", ui.bg_editor, theme.tab_selected_bg()),
+            ("rail", ui.bg_window, selected),
+            ("title toggle", ui.bg_window, selected),
+            (
+                "settings list",
+                theme.pair(ui.bg_sidebar, ui.bg_window),
+                selected,
+            ),
+            ("preview toggle", ui.bg_editor, selected),
+            ("zoom preset", s.popup_bg, selected),
+        ] {
+            assert_eq!(fill, selected, "{surface}");
+            #[cfg(feature = "gpui")]
+            {
+                use ::gpui::{InteractiveElement, Styled, div, rgb};
+                let mut toggle = toggle_frame(div().id(surface), theme.mode(), host, true);
+                assert_eq!(
+                    toggle.style().background,
+                    Some(rgb(fill).into()),
+                    "{surface}"
+                );
+            }
+            assert_contrast(s.focus, host, 3.20);
+            assert_contrast(s.focus, fill, 3.20);
+            for ink in [
+                ui.text_primary,
+                ui.text_secondary,
+                ui.text_muted,
+                theme.icon_fg(),
+            ] {
+                assert_contrast(ink, fill, 4.5);
+            }
+        }
+    }
+}
+
+#[test]
 fn file_ink_and_focus_contrast_on_active_sidebar_rows_and_tabs() {
     for theme in MODES {
         let ui = theme.ui();
@@ -250,7 +296,7 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
                 }
             }
         }
-        assert_eq!(theme.selected_bg(), s.active_bg(s.popup_bg));
+        assert_eq!(theme.selected_bg(), s.active_bg(ui.bg_sidebar));
         assert_eq!(theme.selected_fg(), ui.text_primary);
     }
 }
@@ -367,7 +413,7 @@ fn frame_metrics() {
             m.breadcrumb_height,
             m.drawer_height
         ),
-        (40., 26., 40., 40., 24., 18., 24., 180.)
+        (40., 26., 42., 40., 24., 18., 24., 180.)
     );
 }
 #[test]

@@ -662,7 +662,7 @@ impl PreviewCanvas {
                     .map(|row| keyboard_focus(row, self.mode))
                     .when(i == 3, |d| d.mt(px(4.)))
                     .when(selected, |d| {
-                        d.bg(rgb(self.surfaces.active_bg(self.surfaces.popup_bg)))
+                        d.bg(rgb(Theme::new(self.mode).selected_bg()))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(ui.text_primary))
                     })
@@ -1066,6 +1066,14 @@ mod tests {
                             window.pixel_snap_point(row.origin).scale(scale),
                             window.pixel_snap_point(row.bottom_right()).scale(scale),
                         );
+                        // Fit Width is the initial selection. Its fill and
+                        // keyboard stroke must survive focus and scrolling.
+                        if i == 1 {
+                            let fill = Theme::new(mode).selected_bg();
+                            assert!(window.painted_quads().iter().any(|q| {
+                                q.bounds == painted && q.background == rgb(fill).into()
+                            }));
+                        }
                         assert!(
                             window.painted_quads().iter().any(|q| {
                                 q.bounds == painted

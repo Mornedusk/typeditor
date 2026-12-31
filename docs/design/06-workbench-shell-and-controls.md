@@ -37,7 +37,7 @@ WindowFrame
 | Drawer | `clamp(0.26H, 180, 320)` | `METRICS.drawer_height = 180` 为自动下限，拖动下限 120。扣除工作区保留高 160 和间隔 6 后不足 120 时覆盖底部。 |
 | 编辑器与预览 | `editor_fraction = 0.50` | 双栏要求中央槽宽 ≥ `400 + 320 + 3 × 6 = 738`。可分配宽 U 为中央槽宽减 18，编辑器宽 `clamp(U × fraction, 400, U − 320)`，预览取余量。 |
 
-- **横向**。Split 先扣除 40 宽活动栏，再保留两侧间隔。Review 只需预览最小宽 320，单编辑器需要 400，双栏需保留中间间隔。每个固定侧栏再占一个间隔。两侧同时超出预算时按高于各自最小宽的余量比例收缩，拖动时优先满足当前侧。
+- **横向**。Split 先扣除 42 宽活动栏，再保留两侧间隔。Review 只需预览最小宽 320，单编辑器需要 400，双栏需保留中间间隔。每个固定侧栏再占一个间隔。两侧同时超出预算时按高于各自最小宽的余量比例收缩，拖动时优先满足当前侧。
 - **中央区**。Split 开启预览但无法并排时转为 `Center::Switcher`，切换条高 36。Write 将编辑列宽限制在 `48 × 编辑器字号 + 110` 以内，临时预览无法并排时采用 `Center::Write(None)`，头部高 48。Review 显示 `Center::Preview`。
 - **纵向**。窗口高先减 40 标题栏、26 状态栏和可选的 28 项目缺失提示。项目写作模式隐藏状态栏并释放其高度。
 - **拖柄**。`Channel::between` 依据实际相邻边界的中点定位，按 `round(x × scale) / scale` 对齐设备像素。`resize.rs` 的 `ChannelGrip` 在 6 宽通道上覆盖 8 宽命中区，悬停或拖动时显示居中 2 厚 R1 色线，两端各缩进 8。抽屉沿纵向调整，其余沿横向。双击清除对应 `Dock` 的像素偏好并持久化，双击中央分隔线恢复 50:50。
@@ -51,7 +51,7 @@ WindowFrame
 | 空闲或 Watch 等后台构建 | 保持单个 Emerald 空心编译按钮（`play-outline`），布局不变。 | `Compile` |
 | 仅手动编译（`K::Compile`）进行中 | 显示[实心按钮](05-design-system-tokens-and-motion.md#语义色与用色范围) `BuildControl::Rebuild` 和 `BuildControl::Stop`，图标均用 `primary_button_fg`。 | `Compile` / `StopCompile` |
 
-`Shift+F5` 或「构建」菜单中的 `StopCompile` 可取消任何正在运行或排队的构建。
+手动编译入队前记录构建 ID 与发布序号下限，取界面和编译器已知的最大序号。同一 ID 的旧发布仍可更新文档，只有超过下限的新发布才结束本次手动状态。更高的构建 ID、取消或编译器空闲也会清除该状态。`Shift+F5` 或「构建」菜单中的 `StopCompile` 可取消任何正在运行或排队的构建。
 
 `ToolbarPlan::fit` 即使空闲也为两个构建键预留空间。`NATIVE_RESERVE` 在 Windows/Linux 为 144，macOS 为 80。扣除原生区域与 `MINIMAL_WIDTH = 154` 后得到 A。按表从上至下选第一个可容纳完整控件组的方案。回归样本取自 `toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip`，样本宽度与切换阈值分列。
 
@@ -69,12 +69,12 @@ WindowFrame
 
 | 入口 | 几何与行为 |
 |---|---|
-| `chrome.rs` · `rail` | 活动栏宽 40，按钮 34×34，左右各留 3 px，纵向间隔 6 px。22×22 图标居中，四面各留 6 px。九个图标在 16×16 网格上使用 1.2 单位描边，主轴轮廓约为 1.5–14.5。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
+| `chrome.rs` · `rail` | 活动栏宽 42，按钮 34×34，左右各留 4 px，纵向间隔 6 px。22×22 图标居中，四面各留 6 px。九个图标在 16×16 网格上使用 1.2 单位描边，主轴轮廓约为 1.5–14.5。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
 | `crates/sidebar/src/panels/view.rs`、`crates/sidebar/src/panels/search.rs` | Files / Outline 行高 24，Search 26，Symbols 28，Packages 34。过滤和搜索字段共用 `field_border`，静止 1 px Gunmetal，聚焦时保持边界尺寸。 |
 | `crates/sidebar/src/panels/view/rows.rs`、`tabs.rs` | JetBrains ExpUI 风格的 `FileKind::document_icon` 与文件树共用类型、主入口标记及[语义色](05-design-system-tokens-and-motion.md#图形资源)。 |
 | `drawer.rs`、`build_log.rs` | Problems 与 Build Log 使用相同构建发布的诊断。结构化日志保留 `[ERROR]`、文件与行列、`↳ hint:`。AI 修复请求仅在源码版本匹配时附加对应摘录，可包含该版本未保存内容。 |
 | `drawer.rs`、`lsp_panel.rs` | Tinymist LSP 页展示实时服务日志，References 页展示引用结果。各页独立维护滚动位置。 |
-| `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。左侧仅保留诊断和导出期间的进度入口，主入口切换位于标题栏和菜单。右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
+| `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。按钮点击区域高 24，焦点框高 18，垂直居中，四边至少留 4 px 光晕净空。仅文字层截断溢出内容。左侧仅保留诊断和导出期间的进度入口，主入口切换位于标题栏和菜单。右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
 
 状态栏左侧和活动栏的 Problems 入口共用当前项目最近一次发布并完成去重的诊断计数。编辑、等待编译、编译中及新诊断后台整理期间均保留上次计数，包括零值。新计数就绪后两个入口一起更新。
 

@@ -78,7 +78,7 @@ pub const FOCUS_CLEARANCE: f32 = 4.;
 
 pub const METRICS: LayoutMetrics = LayoutMetrics {
     title_bar_height: 40.0,
-    activity_rail_width: 40.0,
+    activity_rail_width: RAIL_BUTTON_SIZE + 2. * FOCUS_CLEARANCE,
     sidebar_width: 240.,
     sidebar_min_width: 184.,
     tree_row_height: 24.0,

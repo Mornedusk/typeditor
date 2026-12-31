@@ -131,7 +131,7 @@ pub(super) struct PaneGrid {
     scale: f32,
     pub inset: f32,
     pub gap: f32,
-    rail: f32,
+    pub rail: f32,
     pub drawer_overlay: bool,
     drawer_max: f32,
     pub drawer_slot: f32,
@@ -321,15 +321,17 @@ impl PaneGrid {
         self.gap = snap(GAP);
         self.inset = snap(typeditor_theme::tokens::FRAME_INSET_Y);
         self.height = snap(self.height);
-        let left = snap(self.rail + self.dock);
         let right = snap(self.rail + self.available)
             - if self.assistant_docked {
                 snap(self.assistant_slot)
             } else {
                 0.
             };
-        self.dock = left - self.rail;
-        self.center = right - left;
+        // At 125% the rail ends on a half pixel. Resolve it once so GPUI
+        // and every channel share the same origin for the snapped dock.
+        self.rail = snap(self.rail);
+        self.dock = snap(self.dock);
+        self.center = right - (self.rail + self.dock);
         self.assistant_slot = snap(self.assistant_slot);
         self.sidebar_width = (snap(self.sidebar_width + GAP) - self.gap).max(0.);
         self.assistant_width = (snap(self.assistant_width + GAP) - self.gap).max(0.);
@@ -575,22 +577,22 @@ mod tests {
             )
         };
         let g = grid(1600., None);
-        assert_eq!((g.sidebar_max, g.assistant_max), (550., 626.));
-        assert!((g.sidebar_width + g.assistant_width - 810.).abs() < 0.001);
-        assert_eq!(grid(1600., Some(Dock::Sidebar)).sidebar_width, 550.);
-        assert_eq!(grid(1600., Some(Dock::Assistant)).assistant_width, 626.);
-        let g = grid(1234., None);
+        assert_eq!((g.sidebar_max, g.assistant_max), (548., 624.));
+        assert!((g.sidebar_width + g.assistant_width - 808.).abs() < 0.001);
+        assert_eq!(grid(1600., Some(Dock::Sidebar)).sidebar_width, 548.);
+        assert_eq!(grid(1600., Some(Dock::Assistant)).assistant_width, 624.);
+        let g = grid(1236., None);
         assert_eq!(
             (g.sidebar_width, g.assistant_width, g.center),
             (184., 260., 738.)
         );
-        let g = grid(1233., None);
+        let g = grid(1235., None);
         assert!(g.sidebar_max < 184. && g.assistant_docked);
         let g = grid(510., None);
         assert!(!g.assistant_docked);
         assert_eq!(
             (g.sidebar_width, g.assistant_width, g.center),
-            (458., 458., 470.)
+            (456., 456., 468.)
         );
     }
 }

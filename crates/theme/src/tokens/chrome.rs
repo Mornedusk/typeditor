@@ -57,7 +57,7 @@ impl Theme {
         palette(self.0).bg_sidebar
     }
     pub const fn tab_selected_bg(self) -> Rgb {
-        self.active_surface(palette(self.0).bg_sidebar)
+        self.selected_bg()
     }
     pub const fn tab_selected_border(self) -> Rgb {
         self.control_border()
@@ -65,8 +65,10 @@ impl Theme {
     pub const fn tab_inactive_bg(self) -> Rgb {
         palette(self.0).bg_window
     }
+    /// The sidebar wash keeps the cobalt core legible on both sides,
+    /// even when a selected control moves between window and popup hosts.
     pub const fn selected_bg(self) -> Rgb {
-        self.active_surface(self.popup_bg())
+        self.active_surface(palette(self.0).bg_sidebar)
     }
     pub const fn selected_fg(self) -> Rgb {
         palette(self.0).text_primary

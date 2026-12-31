@@ -42,7 +42,9 @@
 | `modal_scrim_rgba` | #00000066 | #00000033 |
 
 - 相对亮度严格满足 `bg_window < bg_sidebar < bg_editor < bg_elevated < popup_bg`。画布与纸张单独取色。
-- `active_bg(base)` 在实际宿主上只混合一次。每通道整数计算 `(82 × base + 18 × active_wash + 50) / 100`，结果不透明。`accent_selected` 取 `bg_editor` 为底，结果为 #2A3038 / #E1E8F1。侧栏选中行和活动标签页取 `bg_sidebar` 为底，结果为 #262B34 / #DAE2EC。菜单 `selected_bg()` 取 `popup_bg` 为底，结果为 #333945 / #E7EEF5，前景为 `text_primary`。编辑器文本选区另用 `selection_bg` 与 `selection_fg`。
+- `active_bg(base)` 每通道按 `(82 × base + 18 × active_wash + 50) / 100` 混合一次，结果不透明。`accent_selected` 取 `bg_editor` 为底，结果为 #2A3038 / #E1E8F1。编辑器文本选区另用 `selection_bg` 与 `selection_fg`。
+- 可聚焦控件统一使用 `selected_bg()`，取 `bg_sidebar` 为底，深浅主题分别为 #262B34 / #DAE2EC。侧栏选中行、活动标签页、活动栏、标题栏开关、设置主从列表、预览工具栏与缩放预设共用此色。焦点实线同时与内侧选中底色、外侧宿主保持至少 3.20:1 的对比度。
+- 深色主按钮在静止、悬停、按下和键盘聚焦时均保留 1 px 的 `primary_border` 内描边。聚焦时叠加外侧光晕。
 - `hover_surface(host)` 在 `popup_bg` 或 `bg_elevated` 上返回 `bg_editor`，其他宿主返回 `bg_elevated`。
 
 ## 语义色与用色范围
@@ -68,7 +70,7 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 | 局部色源（`crates/app/src/shell/`） | Dark | Light |
 |---|---|---|
 | `title.rs` · `BuildControl::Rebuild` 填充 | #2E7D4F | #2A824E |
-| `title.rs` · `BuildControl::Stop` 填充 | #C94F59 | #C94F59 |
+| `title.rs` · `BuildControl::Stop` 填充 | #C64C56 | #C64C56 |
 
 `crates/app/src/shell/welcome.rs` 的 `avatar_colors` 对项目名 UTF-8 字节做 32 位 FNV-1a，结果模 5。`project_badge` 在两主题共用下表，白色粗体首字母按塑形宽度缩小以容纳全宽字形。对比度按内部填充计算。
 
@@ -88,7 +90,7 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 |---|---|
 | 正文、次级文字、弱化文字、语法墨色、语义图标与各自测试背景，嵌入提示前景与底色，主按钮文字与三态填充，项目首字母与五种填充 | 4.5:1 |
 | 活动拖柄、复选框边线与输入底色、状态强调色、品牌强调色、合成后的静态滚动条滑块、主按钮外缘与宿主（浅色用填充，深色另测边线与填充） | 3.0:1 |
-| 焦点实线与侧栏选中行、活动标签页、各宿主、输入框及组合框材质 | 3.20:1 |
+| 焦点实线与选中控件内侧填充、外侧宿主、输入框及组合框材质 | 3.20:1 |
 | HUD 图例和分段与 `popup_bg`（`perf_hud.rs`） | 4.5:1 |
 
 ### 钴蓝色柔边焦点环与滚动条
@@ -97,7 +99,7 @@ JetBrains CLion 风格的单色边线按用途分级。Dark 的相对亮度满�
 
 - 内部分隔线用 `border_subtle`。岛屿、下拉与级联菜单、补全窗口、浮动工具栏、性能 HUD 和模态对话框统一使用 1 px `border_strong`。浮层保留投影，对话框另有遮罩。
 - 输入框、组合框、助手编辑框和次级按钮静止时用 `control_border`，悬停时用 `control_border_hover`。方形复选框使用 `checkbox_border`。
-- 活动栏、布局、面板与预览工具栏的开关由 `toggle_frame` 预留透明边线。选中时以 `active_bg(host)` 填充，悬停保留该底色，活动栏另有指示条。仅在键盘焦点可见时显示钴蓝焦点环。
+- 活动栏、布局、面板与预览工具栏的开关由 `toggle_frame` 预留透明边线。选中时以 `selected_bg()` 填充，悬停保留该底色，活动栏另有指示条。仅在键盘焦点可见时显示钴蓝焦点环。
 
 `crates/theme/src/tokens/gpui.rs` 中 `field_border` 和 `keyboard_focus` 在静止时已预留 1.0 px 边线。`focus_ring` 仅改内边颜色为 #3574F0，叠加 `focus_ring_shadow` 的 `BoxShadow`，偏移 (0, 0)，模糊半径 3.0 px，扩展 1.5 px，颜色取 `focus_halo_rgba`。距裁剪边界保留 `FOCUS_CLEARANCE = 4.0`。同步时设 `theme.focus_ring = false`，避免重复绘制，聚焦前后布局尺寸相同。
 
@@ -109,7 +111,7 @@ JetBrains CLion 风格的单色边线按用途分级。Dark 的相对亮度满�
 
 | `METRICS` 字段（按列出顺序） | 值 |
 |---|---|
-| `title_bar_height` / `toolbar_height` / `activity_rail_width` / `status_bar_height` | 40 / 40 / 40 / 26 |
+| `title_bar_height` / `toolbar_height` / `activity_rail_width` / `status_bar_height` | 40 / 40 / 42 / 26 |
 | `sidebar_width` / `sidebar_min_width` / `tree_row_height` / `tree_indent` | 240 / 184 / 24 / 18 |
 | `tab_height` / `breadcrumb_height` | 40 / 24 |
 | `editor_fraction` / `editor_min_width` / `preview_min_width` / `spread_min_width` | 0.50（比例） / 400 / 320 / 864 |
@@ -118,7 +120,7 @@ JetBrains CLion 风格的单色边线按用途分级。Dark 的相对亮度满�
 | `ui_font_size` / `ui_line_height` | 13 / 18.2 |
 | `status_font_size` / `status_line_height` / `focus_ring_width` | 12 / 16.8 / 1 |
 
-活动栏宽 40 px，`RAIL_BUTTON_SIZE` 为 34 px，左右各留 3 px，按钮纵向间隔 6 px。`RAIL_ICON_SIZE` 为 22 px，图标在按钮内居中，四边各留 6 px。
+活动栏宽 42 px，`RAIL_BUTTON_SIZE` 为 34 px，左右各留 4 px，按钮纵向间隔 6 px。`RAIL_ICON_SIZE` 为 22 px，图标在按钮内居中，四边各留 6 px。
 
 计数徽标 11 px，启用 OpenType `tnum` 等宽数字（`crates/app/src/shell/settings/ui.rs`）。辅助信息 12 px，正文 13 px，标题 14–16 px，见 `crates/app/src/shell/welcome.rs` 与 `crates/app/src/shell/about.rs`。
 

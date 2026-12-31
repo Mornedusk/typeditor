@@ -716,7 +716,7 @@ mod sheet {
         use typeditor_theme::contracts::{DIALOG_RADIUS, ThemeProvider};
         let _lane = WORKFLOW.lock();
         let (tmp, app, mut v, shell) = project_window("Hello");
-        for (light, wash) in [(false, 0x262b34), (true, 0xd1dae6)] {
+        for (light, wash) in [(false, 0x262b34), (true, 0xdae2ec)] {
             v.update(|w, cx| {
                 shell.update(cx, |s, cx| {
                     s.settings.light = light;
@@ -946,6 +946,51 @@ mod sheet {
             }
             click(&mut v, "settings-done");
         }
+        app.quit();
+    }
+
+    #[test]
+    fn done_uses_the_dark_primary_inset_against_footer_and_all_fills() {
+        use crate::shell::{K, tests::contrast};
+        use gpui::{InteractiveElement, Styled, rgb};
+        use typeditor_theme::{contracts::ThemeProvider, tokens::focus_ring_shadow};
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        v.simulate_keystrokes("tab");
+        v.run_until_parked();
+        let (mut done, expected, core) = v.update(|w, cx| {
+            let focus = w.focused(cx).expect("keyboard focus");
+            shell.update(cx, |s, cx| {
+                s.command(K::ThemeDark, w, cx);
+                let colors = s.theme.mode().surfaces();
+                let mut done = s.settings_done(cx);
+                let shadows = done.style().box_shadow.as_ref().expect("primary edge");
+                let edge = shadows.iter().find(|shadow| shadow.inset).expect("inset");
+                let border = colors.primary_border.expect("dark primary border");
+                assert_eq!(edge.color, rgb(border).into());
+                assert_eq!(edge.spread_radius, px(1.));
+                let expected = [focus_ring_shadow(s.theme.mode()), edge.clone()];
+                for bg in [
+                    s.ui().bg_sidebar,
+                    colors.primary,
+                    colors.primary_hover,
+                    colors.primary_pressed,
+                ] {
+                    assert!(contrast(border, bg) >= 3.);
+                }
+                (done.track_focus(&focus), expected, colors.focus)
+            })
+        });
+        v.draw(
+            gpui::point(px(0.), px(0.)),
+            size(px(80.), px(26.)),
+            |w, cx| {
+                let focused = done.interactivity().compute_style(None, None, w, cx);
+                assert_eq!(focused.box_shadow, expected);
+                assert_eq!(focused.border_color, Some(rgb(core).into()));
+                gpui::div()
+            },
+        );
         app.quit();
     }
 

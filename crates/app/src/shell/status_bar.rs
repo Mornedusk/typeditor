@@ -1,5 +1,9 @@
 //! Status items on the bottom edge of the frame.
 use super::*;
+use typeditor_theme::tokens::FOCUS_CLEARANCE;
+
+const HIT_HEIGHT: f32 = 24.;
+const FACE_HEIGHT: f32 = METRICS.status_bar_height - 2. * FOCUS_CLEARANCE;
 
 const GROUP_GAP: f32 = 12.;
 
@@ -21,6 +25,8 @@ pub(super) fn diagnostic_colors(theme: Theme, errors: usize, warnings: usize) ->
 
 fn diagnostic_count(count: usize, color: u32) -> Div {
     div()
+        .min_w_0()
+        .truncate()
         .text_color(rgb(color))
         .when(count > 0, |d| d.font_weight(FontWeight::BOLD))
         .child(count.to_string())
@@ -244,7 +250,6 @@ fn status_group(id: &'static str) -> Div {
     row()
         .debug_selector(move || id.into())
         .min_w_0()
-        .overflow_hidden()
         .whitespace_nowrap()
         .gap(px(GROUP_GAP))
 }
@@ -291,50 +296,99 @@ impl Workbench {
             .then_some((drawer.problems.errors, drawer.problems.warnings))
     }
 
-    fn status_button(&self, key: K, label: String, cx: &mut Cx) -> Stateful<Div> {
-        self.button(key, label, false, cx)
-            .h(px(24.))
-            .px_1()
+    /// Keep pointer and keyboard activation on the full hit target. Only the
+    /// centered face owns the focus stroke. No ancestor clips its halo.
+    fn status_control(
+        &self,
+        key: K,
+        label: String,
+        face: Div,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Stateful<Div> {
+        let id = ("status", key as usize);
+        let handle = w
+            .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let focused = handle.is_focused(w) && w.last_input_was_keyboard();
+        let selected = key == K::Performance && self.overlay.hud;
+        let hover = self.theme.hover_surface(self.ui().bg_window);
+        row()
+            .id(id)
+            .track_focus(&handle)
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label(label)
+            .cursor_pointer()
+            .min_w(px(HIT_HEIGHT))
+            .h(px(HIT_HEIGHT))
+            .justify_center()
             .rounded(px(ROW_RADIUS))
+            .when(!selected, |d| d.hover(move |d| d.bg(rgb(hover))))
+            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                w.prevent_default();
+                cx.stop_propagation()
+            })
+            .on_click(cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                if key == K::Export {
+                    s.show(Modal::Export, w, cx)
+                } else {
+                    s.command(key, w, cx)
+                }
+            }))
+            .child(
+                face.debug_selector(move || format!("status-face-{key:?}"))
+                    .min_w_0()
+                    .h(px(FACE_HEIGHT))
+                    .px_1()
+                    .rounded(px(ROW_RADIUS))
+                    .border(px(METRICS.focus_ring_width))
+                    .border_color(transparent_black())
+                    .when(selected, |d| d.bg(rgb(self.theme.selected_bg())))
+                    .when(focused, |d| focus_ring(d, self.theme.mode())),
+            )
     }
 
-    fn build_status(&self, p: &Project, cx: &mut Cx) -> Div {
+    fn status_button(&self, key: K, label: String, w: &mut Window, cx: &mut Cx) -> Stateful<Div> {
+        let face = row().child(div().min_w_0().truncate().child(label.clone()));
+        self.status_control(key, label, face, w, cx)
+    }
+
+    fn build_status(&self, p: &Project, w: &mut Window, cx: &mut Cx) -> Div {
         let mut group = row()
             .debug_selector(|| "status-build".into())
-            .gap_1()
-            .min_w_0()
-            .overflow_hidden();
+            .gap(px(FOCUS_CLEARANCE))
+            .min_w_0();
         if let Some((errors, warnings)) = self.published_counts(p) {
             let [error_icon, warning_icon] = diagnostic_icons(self.theme);
             let [error, warning] = diagnostic_colors(self.theme, errors, warnings);
+            let counts = row()
+                .gap_1()
+                .child(chrome::icon("error", 14., error_icon))
+                .child(diagnostic_count(errors, error))
+                .child(chrome::icon("warning", 14., warning_icon))
+                .child(diagnostic_count(warnings, warning));
+            let label = self.t(K::DrawerProblems);
             group = group.child(
-                self.status_button(K::DrawerProblems, String::new(), cx)
+                self.status_control(K::DrawerProblems, label.clone(), counts, w, cx)
                     .debug_selector(|| "status-problems".into())
-                    .icon_hint(self.t(K::DrawerProblems))
-                    .aria_toggled(self.drawer_tab_active(K::DrawerProblems).into())
-                    .gap_1()
-                    .child(chrome::icon("error", 14., error_icon))
-                    .child(diagnostic_count(errors, error))
-                    .child(chrome::icon("warning", 14., warning_icon))
-                    .child(diagnostic_count(warnings, warning)),
+                    .icon_hint(label)
+                    .aria_toggled(self.drawer_tab_active(K::DrawerProblems).into()),
             );
         }
         if let Some(progress) = self.export_caption() {
             group = group.child(
-                self.action("export-status", progress, false, cx, |s, w, cx| {
-                    s.show(Modal::Export, w, cx)
-                })
-                .h(px(24.))
-                .flex_shrink(1.)
-                .min_w_0()
-                .max_w(px(150.))
-                .truncate(),
+                self.status_button(K::Export, progress, w, cx)
+                    .debug_selector(|| "export-status".into())
+                    .max_w(px(150.)),
             )
         }
         group
     }
 
-    fn editor_status(&self, width: f32, cx: &mut Cx) -> Option<Div> {
+    fn editor_status(&self, width: f32, w: &mut Window, cx: &mut Cx) -> Option<Div> {
         if width < 500. {
             return None;
         }
@@ -345,19 +399,24 @@ impl Workbench {
             .replace("{line}", &(l + 1).to_string())
             .replace("{col}", &(c + 1).to_string());
         let mut group =
-            status_group("status-editor").child(self.status_button(K::GoToLine, position, cx));
+            status_group("status-editor").child(self.status_button(K::GoToLine, position, w, cx));
         if width > 1180. {
             let mode = match tab.view.read(cx).selection().mode {
                 SyntaxMode::Markup => K::Markup,
                 SyntaxMode::Math => K::Math,
                 SyntaxMode::Code => K::Code,
             };
-            group = group.child(format!("UTF-8 · {}", self.t(mode)));
+            group = group.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("UTF-8 · {}", self.t(mode))),
+            );
         }
         Some(group)
     }
 
-    fn formatter_status(&self, width: f32, cx: &mut Cx) -> Option<Div> {
+    fn formatter_status(&self, width: f32, w: &mut Window, cx: &mut Cx) -> Option<Div> {
         if width <= 1180. || self.active().is_none() {
             return None;
         }
@@ -371,13 +430,19 @@ impl Workbench {
                 .child(self.status_button(
                     K::FormatOnSave,
                     format!("typstyle {}", self.t(format)),
+                    w,
                     cx,
                 ))
-                .child(format!("Typst {}", typst::utils::version().raw())),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Typst {}", typst::utils::version().raw())),
+                ),
         )
     }
 
-    fn preview_status(&self, width: f32, cx: &mut Cx) -> Option<Div> {
+    fn preview_status(&self, width: f32, w: &mut Window, cx: &mut Cx) -> Option<Div> {
         if width < 400. {
             return None;
         }
@@ -392,19 +457,25 @@ impl Workbench {
                 || self.t(K::TotalPages).replace("{total}", &total.to_string()),
                 |n| self.tr.fmt_pages(n, total),
             );
-            group = group.child(self.status_button(K::JumpToPage, pages, cx))
+            group = group.child(self.status_button(K::JumpToPage, pages, w, cx))
         }
         if let Some(n) = zoom {
-            group = group.child(self.status_button(K::Zoom, format!("{n}%"), cx))
+            group = group.child(self.status_button(K::Zoom, format!("{n}%"), w, cx))
         }
         Some(group)
     }
 
-    fn document_status(&self, badge: (String, CompileState), width: f32, cx: &mut Cx) -> Div {
+    fn document_status(
+        &self,
+        badge: (String, CompileState),
+        width: f32,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Div {
         let groups = [
-            self.editor_status(width, cx),
-            self.formatter_status(width, cx),
-            self.preview_status(width, cx),
+            self.editor_status(width, w, cx),
+            self.formatter_status(width, w, cx),
+            self.preview_status(width, w, cx),
         ];
         let mut right = row().min_w_0().gap(px(GROUP_GAP));
         // Telemetry is always last. Each visible group owns one separator
@@ -419,12 +490,13 @@ impl Workbench {
                     .bg(rgb(self.ui().border_subtle)),
             );
         }
-        right.child(self.performance_trigger(badge, cx))
+        right.child(self.performance_trigger(badge, w, cx))
     }
 
     fn performance_trigger(
         &self,
         (caption, state): (String, CompileState),
+        w: &mut Window,
         cx: &mut Cx,
     ) -> Stateful<Div> {
         let ui = self.ui();
@@ -462,34 +534,34 @@ impl Workbench {
         );
         let (latency, ink) = latency_readout(self.theme, live, last_build)
             .unwrap_or_else(|| (self.t(K::Unmeasured), ui.text_secondary));
-        self.panel_toggle(
-            "performance-status",
-            self.overlay.hud,
-            ui.bg_window,
-            cx,
-            |s, w, cx| s.command(K::Performance, w, cx),
-        )
-        .debug_selector(|| "perf-trigger".into())
-        .h(px(24.))
-        .px_1()
-        .gap_1()
-        .rounded(px(ROW_RADIUS))
-        .aria_label(hint.clone())
-        .child(chrome::icon(glyph, 16., color))
-        .child(
-            div()
-                .debug_selector(|| "perf-latency".into())
-                .max_w(px(142.))
-                .truncate()
-                .text_color(rgb(ink))
-                .child(latency),
-        )
-        .child(chrome::icon("memory", 16., ui.text_secondary).ml_1())
-        .child(div().debug_selector(|| "perf-memory".into()).child(value))
-        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+        let face = row()
+            .gap_1()
+            .child(chrome::icon(glyph, 16., color))
+            .child(
+                div()
+                    .debug_selector(|| "perf-latency".into())
+                    .min_w_0()
+                    .max_w(px(142.))
+                    .truncate()
+                    .text_color(rgb(ink))
+                    .child(latency),
+            )
+            .child(chrome::icon("memory", 16., ui.text_secondary).ml_1())
+            .child(
+                div()
+                    .debug_selector(|| "perf-memory".into())
+                    .min_w_0()
+                    .truncate()
+                    .child(value),
+            );
+        self.status_control(K::Performance, hint.clone(), face, w, cx)
+            .debug_selector(|| "perf-trigger".into())
+            .flex_shrink_0()
+            .aria_toggled(self.overlay.hud.into())
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
     }
 
-    pub(super) fn status(&mut self, width: f32, cx: &mut Cx) -> Option<Div> {
+    pub(super) fn status(&mut self, width: f32, w: &mut Window, cx: &mut Cx) -> Option<Div> {
         let project = self.session.project.as_ref()?;
         let badge = self.compile_badge(project);
         // Consume each publication even when writing mode hides the bar.
@@ -500,7 +572,6 @@ impl Workbench {
         let bar = row()
             .debug_selector(|| "status-bar".into())
             .h(px(METRICS.status_bar_height))
-            .overflow_hidden()
             .flex_shrink_0()
             .px(px(GROUP_GAP))
             .gap_1()
@@ -509,9 +580,9 @@ impl Workbench {
             .line_height(px(17.))
             .text_color(rgb(self.ui().text_secondary));
         Some(
-            bar.child(self.build_status(project, cx))
+            bar.child(self.build_status(project, w, cx))
                 .child(spacer().min_w(px(8.)))
-                .child(self.document_status(badge, width, cx)),
+                .child(self.document_status(badge, width, w, cx)),
         )
     }
 }

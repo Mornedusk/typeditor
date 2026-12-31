@@ -169,7 +169,7 @@ impl Workbench {
         let offset = px(outer_inset - METRICS.focus_ring_width);
         let host = self.ui().bg_window;
         let knockout = if active {
-            self.theme.active_surface(host)
+            self.theme.selected_bg()
         } else {
             host
         };
@@ -282,7 +282,7 @@ impl Workbench {
             .whitespace_nowrap()
             .text_color(rgb(ui.text_secondary))
             .when(active, |d| {
-                d.bg(rgb(ui.accent_selected))
+                d.bg(rgb(self.theme.selected_bg()))
                     .text_color(rgb(ui.text_primary))
                     .font_weight(FontWeight::SEMIBOLD)
             })
@@ -397,6 +397,37 @@ impl Workbench {
         self.primary_action_if(id, label, glyph, cx, Some(callback))
     }
 
+    pub(super) fn primary_frame(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        cx: &mut Cx,
+        callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
+    ) -> Stateful<Div> {
+        let mode = self.theme.mode();
+        let s = mode.surfaces();
+        let enabled = callback.is_some();
+        self.action_frame(id, label, false, Some(s.primary_hover), cx, callback)
+            .when(enabled, |d| {
+                d.text_color(rgb(s.primary_button_fg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgb(s.primary))
+                    .active(move |d| d.bg(rgb(s.primary_pressed)))
+                    .when_some(s.primary_border, |d, border| {
+                        let edge = BoxShadow::new(px(0.), px(0.), rgb(border).into())
+                            .spread_radius(px(1.))
+                            .inset();
+                        // GPUI replaces the entire shadow list on focus.
+                        d.shadow(vec![edge.clone()]).focus_visible(move |d| {
+                            d.border_color(rgb(s.focus)).shadow(vec![
+                                typeditor_theme::tokens::focus_ring_shadow(mode),
+                                edge,
+                            ])
+                        })
+                    })
+            })
+    }
+
     pub(super) fn primary_action_if(
         &self,
         id: impl Into<ElementId>,
@@ -405,37 +436,14 @@ impl Workbench {
         cx: &mut Cx,
         callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
     ) -> Stateful<Div> {
-        let theme = self.theme;
         let label = label.into();
-        let enabled = callback.is_some();
-        let button = self.action_frame(
-            id,
-            label.clone(),
-            false,
-            Some(theme.primary_button_bg(true)),
-            cx,
-            callback,
-        );
-        let s = theme.mode().surfaces();
-        let ink = if enabled {
-            s.primary_button_fg
+        let ink = if callback.is_some() {
+            self.theme.mode().surfaces().primary_button_fg
         } else {
             self.ui().text_muted
         };
+        let button = self.primary_frame(id, label.clone(), cx, callback);
         icon_caption(button, glyph, label, ink)
-            .text_color(rgb(ink))
-            .when(enabled, |d| {
-                d.font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(s.primary))
-                    .active(move |d| d.bg(rgb(s.primary_pressed)))
-                    .when_some(s.primary_border, |d, border| {
-                        d.shadow(vec![
-                            BoxShadow::new(px(0.), px(0.), rgb(border).into())
-                                .spread_radius(px(1.))
-                                .inset(),
-                        ])
-                    })
-            })
     }
     pub(super) fn button(
         &self,
@@ -523,7 +531,7 @@ impl Workbench {
                 cx.stop_propagation()
             })
     }
-    /// A selected rail or panel control keeps its host's wash on hover.
+    /// A selected rail or panel control keeps the shared selection fill on hover.
     pub(super) fn panel_toggle(
         &self,
         id: impl Into<ElementId>,
@@ -566,7 +574,7 @@ impl Workbench {
         let active = model.placement().visible.then_some(model.active());
         let mut rail = col()
             .debug_selector(|| "activity-rail".into())
-            .w(px(METRICS.activity_rail_width))
+            .w(px(self.layout.grid.rail))
             .h_full()
             .flex_shrink_0()
             .items_center()
@@ -1384,7 +1392,7 @@ impl Render for Workbench {
                     })
                     .children(self.handles(cx)),
             );
-            root = root.children(self.status(width, cx));
+            root = root.children(self.status(width, w, cx));
         } else {
             root = self.browse_body(root, width, w, cx);
         }

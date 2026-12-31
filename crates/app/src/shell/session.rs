@@ -415,9 +415,9 @@ impl Workbench {
             return false;
         }
         // A superseding edit can arrive before the previous compiler wake.
-        if let Some(manual) = p.manual_compile {
+        if let Some((manual, _)) = p.manual_compile {
             let status = p.compiler.status();
-            if build != manual || (status.running.is_none() && status.pending.is_none()) {
+            if build > manual || (status.running.is_none() && status.pending.is_none()) {
                 p.manual_compile = None;
             }
         }
@@ -610,7 +610,9 @@ impl Workbench {
         {
             return;
         }
-        if p.manual_compile.is_some_and(|manual| build >= manual) {
+        if p.manual_compile.is_some_and(|(manual, floor_seq)| {
+            build > manual || (build == manual && sequence > floor_seq)
+        }) {
             p.manual_compile = None;
         }
         self.session.sidebar.update(cx, |s, cx| {

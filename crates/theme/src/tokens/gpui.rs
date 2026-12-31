@@ -68,11 +68,11 @@ pub fn toggle_frame(
     host: crate::contracts::Rgb,
     active: bool,
 ) -> Stateful<Div> {
-    let s = mode.surfaces();
-    let hover = super::Theme::new(mode).hover_surface(host);
+    let theme = super::Theme::new(mode);
+    let hover = theme.hover_surface(host);
     keyboard_focus(button, mode)
         .aria_toggled(active.into())
-        .when(active, |d| d.bg(rgb(s.active_bg(host))))
+        .when(active, |d| d.bg(rgb(theme.selected_bg())))
         .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
 }
 

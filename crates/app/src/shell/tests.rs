@@ -495,7 +495,7 @@ fn open_project_stretches_workspace_to_window_height() {
     assert!(visual.debug_bounds("right-rail").is_none());
     assert_eq!(
         visual.debug_bounds("activity-rail").unwrap().size.width,
-        px(40.)
+        px(42.)
     );
     let rail = bounds(&mut visual, "activity-rail");
     let sidebar = bounds(&mut visual, "sidebar-island");
@@ -744,7 +744,7 @@ fn title_keeps_command_and_file_shortcuts_without_a_search_box() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
-fn filled_tabs_and_toggles_paint_the_host_wash_without_a_bottom_dash() {
+fn filled_tabs_and_toggles_paint_the_shared_selection_without_a_bottom_dash() {
     use gpui::{px, rgb, size};
     use typeditor_theme::contracts::{ThemeMode, ThemeProvider};
 
@@ -788,7 +788,7 @@ fn filled_tabs_and_toggles_paint_the_host_wash_without_a_bottom_dash() {
                     .debug_bounds(selector)
                     .unwrap_or_else(|| panic!("missing {selector}"))
                     .scale(scale);
-                let wash = mode.surfaces().active_bg(host);
+                let wash = typeditor_theme::tokens::Theme::new(mode).selected_bg();
                 assert_ne!(wash, host);
                 assert!(
                     quads
@@ -810,6 +810,59 @@ fn filled_tabs_and_toggles_paint_the_host_wash_without_a_bottom_dash() {
         }
     }
     app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn earlier_same_build_wake_cannot_end_a_manual_refresh() {
+    let _lane = WORKFLOW.lock();
+    for stop in [false, true] {
+        let (_dir, app, mut v, shell) = project_window("= Unchanged");
+        let hold = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                // Keep GPUI inside this update until the background wake is queued.
+                let p = s.session.project.as_ref().expect("project");
+                let id = p.wanted;
+                assert_eq!(p.latest.as_ref().expect("initial").sequence, 1);
+                p.compiler
+                    .request(id, BuildTrigger::Refresh)
+                    .expect("background refresh");
+                assert_eq!(wait_after(p, id, Some(1)).sequence, 2);
+                let hold = super::title::hold_compile_lane();
+                s.command(K::Compile, w, cx);
+                s.refresh_project(w, cx);
+                let p = s.session.project.as_ref().expect("project");
+                assert_eq!(p.latest.as_ref().expect("earlier wake").sequence, 2);
+                assert_eq!(p.compiler.status().pending, Some(id));
+                assert_eq!(p.manual_compile, Some((id, 2)));
+                hold
+            })
+        });
+        v.run_until_parked();
+        let rebuild = v.debug_bounds("build-action").expect("rebuild");
+        let cancel = v.debug_bounds("build-stop").expect("stop");
+        assert_eq!(rebuild.size, cancel.size);
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                if stop {
+                    s.stop_compile(cx);
+                    drop(hold);
+                } else {
+                    drop(hold);
+                    let p = s.session.project.as_ref().expect("project");
+                    assert_eq!(wait_after(p, p.wanted, Some(2)).sequence, 3);
+                    s.refresh_project(w, cx);
+                }
+                assert_eq!(
+                    s.session.project.as_ref().expect("project").manual_compile,
+                    None
+                );
+            })
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("build-stop").is_none());
+        app.quit();
+    }
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]
@@ -961,6 +1014,70 @@ fn status_retains_published_diagnostics_during_edit_recompilation() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn status_tab_order_paints_clear_focus_inside_full_height_targets() {
+    use gpui::{px, rgb, size};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    for (theme, width) in [
+        (K::ThemeDark, 1440.),
+        (K::ThemeLight, 1440.),
+        (K::ThemeLight, 340.),
+    ] {
+        v.simulate_resize(size(px(width), px(720.)));
+        v.update(|w, cx| shell.update(cx, |s, cx| s.command(theme, w, cx)));
+        v.run_until_parked();
+        let bar = v.debug_bounds("status-bar").expect("status bar");
+        let problems = v
+            .debug_bounds("status-face-DrawerProblems")
+            .expect("diagnostics");
+        v.simulate_keystrokes("tab");
+        // Enter the status strip through the window's current tab order.
+        for _ in 0..64 {
+            v.run_until_parked();
+            if v.update(|w, cx| {
+                let bounds = w.pixel_snap_bounds(problems).scale(w.scale_factor());
+                if w.painted_quads()
+                    .iter()
+                    .any(|q| q.bounds == bounds && q.border_color == rgb(0x3574F0).into())
+                {
+                    return true;
+                }
+                w.focus_next(cx);
+                false
+            }) {
+                break;
+            }
+        }
+        let mut faces = vec!["status-face-DrawerProblems"];
+        if width > 1180. {
+            faces.extend([
+                "status-face-GoToLine",
+                "status-face-FormatOnSave",
+                "status-face-JumpToPage",
+                "status-face-Zoom",
+            ]);
+        }
+        faces.push("status-face-Performance");
+        for (i, id) in faces.into_iter().enumerate() {
+            if i > 0 {
+                v.simulate_keystrokes("tab");
+                v.run_until_parked();
+            }
+            let face = v.debug_bounds(id).expect(id);
+            assert_eq!(face.size.height, px(18.));
+            v.update(|w, _| assert_field_paint(w, face, bar, 0x3574F0));
+        }
+        for id in ["status-problems", "perf-trigger"] {
+            let hit = v.debug_bounds(id).expect(id);
+            assert_eq!(hit.size.height, px(24.));
+            assert_eq!(hit.center().y, bar.center().y);
+        }
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn status_has_one_main_selector_and_one_frame_build_and_memory_trigger() {
     use gpui::{px, size};
     let _lane = WORKFLOW.lock();
@@ -1047,7 +1164,7 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
     let _lane = WORKFLOW.lock();
     let (_temp, app, mut v, shell) = project_window("= Heading");
     let rail = v.debug_bounds("activity-rail").unwrap();
-    assert_eq!(rail.size.width, px(40.));
+    assert_eq!(rail.size.width, px(42.));
     for (selector, icon) in [
         ("left-tool-files", "rail-icon-files"),
         ("left-tool-search", "rail-icon-search"),
@@ -1061,8 +1178,9 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
     ] {
         let button = v.debug_bounds(selector).unwrap();
         assert_eq!(button.size, size(px(34.), px(34.)), "{selector}");
-        assert_eq!(button.left() - rail.left(), px(3.), "{selector}");
-        assert_eq!(rail.right() - button.right(), px(3.), "{selector}");
+        assert!(button.left() >= px(4.), "{selector}");
+        assert!(button.left() - rail.left() >= px(4.), "{selector}");
+        assert!(rail.right() - button.right() >= px(4.), "{selector}");
         let glyph = v.debug_bounds(icon).expect(icon);
         assert_eq!(glyph.size, size(px(22.), px(22.)), "{icon}");
         assert_eq!(glyph.center(), button.center(), "{icon}");
@@ -3468,25 +3586,25 @@ fn pane_grid_keeps_four_minima_at_boundary_and_recovers_preferred_widths() {
             cx.notify();
         })
     });
-    for width in [1600., 1234., 1233., 510., 1600.] {
+    for width in [1600., 1236., 1235., 1234., 1233., 510., 1600.] {
         v.simulate_resize(size(px(width), px(900.)));
         v.run_until_parked();
         let ai = v.debug_bounds("assistant-panel").unwrap();
         assert!(ai.right() <= px(width));
         assert!(v.debug_bounds("right-rail").is_none());
-        if width >= 1234. {
+        if width >= 1236. {
             let side = v.debug_bounds("sidebar-island").unwrap();
             let ed = v.debug_bounds("editor-viewport").unwrap();
             let preview = v.debug_bounds("preview-pane").unwrap();
-            assert_eq!(side.left(), px(46.));
+            assert_eq!(side.left(), px(48.));
             assert_eq!(ed.left() - side.right(), px(6.));
             assert_eq!(preview.left() - ed.right(), px(6.));
             assert_eq!(ai.left() - preview.right(), px(6.));
             assert_eq!(
                 side.size.width,
-                px(if width == 1234. { 184. } else { 264. })
+                px(if width == 1236. { 184. } else { 264. })
             );
-            assert_eq!(ai.size.width, px(if width == 1234. { 260. } else { 384. }));
+            assert_eq!(ai.size.width, px(if width == 1236. { 260. } else { 384. }));
             assert!(ed.size.width >= px(400.) && preview.size.width >= px(320.));
         } else {
             assert!(v.debug_bounds("sidebar-island").is_none());
@@ -3654,7 +3772,7 @@ mod wave6 {
             });
             for scale in [1., 1.25, 1.5, 2., 1.] {
                 v.simulate_scale_factor_change(scale);
-                for width in [1440., 1234., 1235., 1367., 1599., 1600.] {
+                for width in [1440., 1234., 1235., 1236., 1237., 1367., 1599., 1600.] {
                     v.simulate_resize(gpui::size(px(width), px(900.)));
                     v.run_until_parked();
                     let mut get = |id: &'static str| {
@@ -3696,24 +3814,18 @@ mod wave6 {
                                 <= px(0.001)
                         );
                     } else {
-                        let sidebar = get("sidebar-island");
+                        let rail = get("activity-rail");
+                        let button = get("left-tool-outline");
+                        assert!(button.left() - rail.left() >= px(4.));
+                        assert!(rail.right() - button.right() >= px(4.));
                         let editor = get("file-tabs");
                         let preview = get("preview-pane");
-                        for id in [
-                            "sidebar-width-ink",
-                            "assistant-resize-ink",
-                            "split-resize-ink",
-                        ] {
-                            let ink = get(id);
+                        let check_span = |ink: gpui::Bounds<gpui::Pixels>| {
                             assert!((ink.top() - preview.top() - px(8.)).abs() <= px(0.001));
                             assert!((ink.bottom() - preview.bottom() + px(8.)).abs() <= px(0.001));
-                        }
-                        check(
-                            "sidebar-width-ink",
-                            get("sidebar-width-ink"),
-                            sidebar.right(),
-                            editor.left(),
-                        );
+                        };
+                        check_span(get("assistant-resize-ink"));
+                        check_span(get("split-resize-ink"));
                         check(
                             "split-resize-ink",
                             get("split-resize-ink"),
@@ -3732,6 +3844,14 @@ mod wave6 {
                             preview.bottom(),
                             get("bottom-drawer").top(),
                         );
+                        if width < 1236. {
+                            assert!(v.debug_bounds("sidebar-width-ink").is_none());
+                            continue;
+                        }
+                        let sidebar = get("sidebar-island");
+                        let ink = get("sidebar-width-ink");
+                        check_span(ink);
+                        check("sidebar-width-ink", ink, sidebar.right(), editor.left());
                         for ids in [
                             &[
                                 "outline-filter-heading",
@@ -4135,7 +4255,7 @@ mod wave6 {
             v.update(|_, cx| {
                 let p = shell.read(cx).session.project.as_ref().unwrap();
                 assert_eq!(p.deferred, expected);
-                assert_eq!(p.manual_compile, (!expected).then_some(p.wanted));
+                assert_eq!(p.manual_compile, (!expected).then_some((p.wanted, 1)));
                 if expected {
                     let status = p.compiler.status();
                     assert!(status.pending.is_none() && status.running.is_none())

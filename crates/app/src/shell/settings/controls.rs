@@ -883,7 +883,6 @@ impl Workbench {
         active: bool,
         icon: Option<Div>,
     ) -> Stateful<Div> {
-        let colors = self.theme.mode().surfaces();
         let hover = self.theme.hover_surface(self.well());
         let hint = title.clone();
         row()
@@ -901,7 +900,7 @@ impl Workbench {
             .rounded(px(ROW_RADIUS))
             .text_size(px(12.))
             .when(active, |d| {
-                d.bg(rgb(colors.active_bg(self.well())))
+                d.bg(rgb(self.theme.selected_bg()))
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))

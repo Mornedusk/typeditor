@@ -57,6 +57,10 @@ pub(super) fn dimensions_at(size: Size, p: f32) -> Option<TileRect> {
 
 /// Only split pages that exceed a single native image or scratch budget.
 pub(super) const TILE_EDGE: u32 = 1024;
+// Keep the scan converter's clip outside the visible AA fringe. Clamp at
+// paper edges so a crop never reveals content outside the original page.
+const OVERSCAN: u32 = 8;
+pub(super) const TILE_SCRATCH: usize = 4 * ((TILE_EDGE + 2 * OVERSCAN) as usize).pow(2);
 pub(crate) const UPLOAD_LIMIT: usize = MAX_BYTES;
 const _: () = assert!(TILE_EDGE as usize * TILE_EDGE as usize * 4 <= UPLOAD_LIMIT);
 const MIN_EDGE: u32 = 128;
@@ -450,7 +454,11 @@ impl Preflight<'_> {
             }
             match item {
                 FrameItem::Group(g) => {
-                    let cost = if g.clip.is_some() { mask } else { 0 };
+                    let cost = if g.clip.is_some() {
+                        mask + mask.min(frame::BAND_PIXELS as usize)
+                    } else {
+                        0
+                    };
                     let parent = if g.frame.kind().is_hard() {
                         g.frame.size()
                     } else {
@@ -480,7 +488,10 @@ impl Preflight<'_> {
                         // PDF is sampled directly from the capped LRU surface.
                         ImageKind::Pdf(_) if width.min(height) >= f64::from(MAX_EDGE) => 0.,
                         ImageKind::Pdf(_) => w.min(MAX_EDGE.into()) * h.min(MAX_EDGE.into()) * 4.,
-                        ImageKind::Raster(_) | ImageKind::Svg(_) => w * h * 12.,
+                        ImageKind::Raster(src) => {
+                            (w * h * 12.).max(w * h * 4. + frame::resize_scratch(src.dynamic(), w))
+                        }
+                        ImageKind::Svg(_) => w * h * 12.,
                     };
                     if bytes > available as f64 {
                         return Err(PreflightError::TooLarge);
@@ -686,21 +697,91 @@ fn render_region(
     {
         return None;
     }
-    let tile;
-    let source = if rect == full {
-        page
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut pixels = if rect == full {
+        render_at(page, full, paper, p, cancel, scratch)?.take()
     } else {
-        tile = crop(page, rect, p, paper);
-        &tile
+        // Clipping a long edge at different positions changes tiny-skia's
+        // fixed-point slope even well beyond its AA fringe. Split arbitrary
+        // overlapping requests at the same page-anchored cell boundaries.
+        // Refined cells retain their smaller scratch footprint.
+        let edge = rect
+            .width
+            .max(rect.height)
+            .next_power_of_two()
+            .clamp(MIN_EDGE, TILE_EDGE);
+        let mut output = vec![0; len];
+        let cells = |start: u32, length: u32| start / edge..(start + length).div_ceil(edge);
+        for row in cells(rect.y, rect.height) {
+            for col in cells(rect.x, rect.width) {
+                let (x, y) = (col * edge, row * edge);
+                let right = x.saturating_add(edge).min(full.width);
+                let bottom = y.saturating_add(edge).min(full.height);
+                let left = x.saturating_sub(OVERSCAN);
+                let top = y.saturating_sub(OVERSCAN);
+                let padded = TileRect {
+                    x: left,
+                    y: top,
+                    width: right.saturating_add(OVERSCAN).min(full.width) - left,
+                    height: bottom.saturating_add(OVERSCAN).min(full.height) - top,
+                };
+                let tile = crop(page, padded, p, paper);
+                let map = render_at(
+                    &tile,
+                    padded,
+                    paper,
+                    p,
+                    cancel,
+                    scratch.checked_add(padded.byte_len()?)?,
+                )?;
+                let x0 = x.max(rect.x);
+                let bytes = (right.min(rect.x + rect.width) - x0) as usize * 4;
+                for dy in y.max(rect.y)..bottom.min(rect.y + rect.height) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let src = ((dy - top) * padded.width + (x0 - left)) as usize * 4;
+                    let dst = ((dy - rect.y) * rect.width + (x0 - rect.x)) as usize * 4;
+                    output[dst..dst + bytes].copy_from_slice(&map.data()[src..src + bytes]);
+                }
+            }
+        }
+        output
     };
-    match Preflight::check(source, p, len / 4, cancel, scratch) {
-        Ok(()) => render_at(source, key, paper, p, cancel),
+    if pixels.capacity() > len {
+        return None;
+    }
+    for block in pixels.chunks_mut(4 * 4096) {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        for pixel in block.as_chunks_mut::<4>().0 {
+            swap_rgba_pa_to_bgra(pixel)
+        }
+    }
+    Some((key, BgraBuffer::new(rect.width, rect.height, pixels)?))
+}
+
+fn render_at(
+    page: &Page,
+    rect: TileRect,
+    paper: PaperColorMode,
+    p: f32,
+    cancel: &AtomicBool,
+    scratch: usize,
+) -> Option<tiny_skia::Pixmap> {
+    let mask = rect.byte_len()? / 4;
+    let filtered;
+    let source = match Preflight::check(page, p, mask, cancel, scratch) {
+        Ok(()) => page,
         Err(PreflightError::TooLarge) => {
-            let mut filtered = source.clone();
-            let clip = filtered.frame.size();
+            let mut clipped = page.clone();
+            let clip = clipped.frame.size();
             let mut remaining = PATCH_BUDGET;
             window_images(
-                &mut filtered.frame,
+                &mut clipped.frame,
                 Transform::identity(),
                 clip,
                 f64::from(p),
@@ -708,11 +789,13 @@ fn render_region(
                 cancel,
             )?;
             let copied = scratch + PATCH_BUDGET - remaining;
-            Preflight::check(&filtered, p, len / 4, cancel, copied).ok()?;
-            render_at(&filtered, key, paper, p, cancel)
+            Preflight::check(&clipped, p, mask, cancel, copied).ok()?;
+            filtered = clipped;
+            &filtered
         }
-        Err(_) => None,
-    }
+        Err(_) => return None,
+    };
+    frame::render(source, rect, p, paper, cancel, &pdf_assets::ASSETS)
 }
 
 #[cfg(test)]
@@ -734,39 +817,6 @@ pub(super) fn render(
     render_native(page, key, paper, density(key.dpi_bucket), cancel)
 }
 
-fn render_at(
-    page: &Page,
-    key: RasterKey,
-    paper: PaperColorMode,
-    p: f32,
-    cancel: &AtomicBool,
-) -> Option<(RasterKey, BgraBuffer)> {
-    let rect = key.tile_rect;
-    let len = rect.byte_len()?;
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    let pixmap = frame::render(page, rect, p, paper, cancel, &pdf_assets::ASSETS)?;
-    if cancel.load(Ordering::Relaxed)
-        || (pixmap.width(), pixmap.height()) != (rect.width, rect.height)
-    {
-        return None;
-    }
-    let mut pixels = pixmap.take();
-    if pixels.capacity() > len {
-        return None;
-    }
-    for block in pixels.chunks_mut(4 * 4096) {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        for pixel in block.as_chunks_mut::<4>().0 {
-            swap_rgba_pa_to_bgra(pixel)
-        }
-    }
-    Some((key, BgraBuffer::new(rect.width, rect.height, pixels)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::swap_rgba_pa_to_bgra;
@@ -783,4 +833,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod regressions;
+pub(super) mod regressions;

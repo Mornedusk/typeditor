@@ -42,7 +42,7 @@ impl World for Fixture {
     }
 }
 
-fn compile(body: &str, asset: Vec<u8>) -> Page {
+pub(in crate::layout) fn compile(body: &str, asset: Vec<u8>) -> Page {
     let id = RootedPath::new(
         VirtualRoot::Project,
         VirtualPath::new("sample.typ").unwrap(),
@@ -122,6 +122,33 @@ fn gradient_and_dashed_stroke_obey_curved_clip() {
     assert!(at(32, 60)[2] > at(32, 60)[0]);
     assert!(at(88, 60)[0] > at(88, 60)[2]);
     assert!((45..75).any(|x| at(x, 11)[0] < 80 && at(x, 11)[2] < 80));
+}
+
+#[test]
+fn row_resampling_matches_full_image_filters_and_alpha() {
+    use image::{DynamicImage, Rgba, RgbaImage, imageops::FilterType};
+    let source = DynamicImage::ImageRgba8(RgbaImage::from_fn(157, 129, |x, y| {
+        Rgba([x as u8, y as u8, (x * y) as u8, (x + 3 * y) as u8])
+    }));
+    for (w, h, filter) in [
+        (151, 301, FilterType::Nearest),
+        (157, 129, FilterType::Nearest),
+        (175, 287, FilterType::CatmullRom),
+        (41, 59, FilterType::Lanczos3),
+    ] {
+        let nearest = matches!(filter, FilterType::Nearest);
+        let actual = frame::resize(&source, w, h, nearest, &false.into()).unwrap();
+        let reference = source.resize_exact(w, h, filter).into_rgba8();
+        for (pixel, expected) in actual.pixels().iter().zip(reference.pixels()) {
+            let [r, g, b, a] = expected.0;
+            assert_eq!(
+                *pixel,
+                tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply(),
+                "{filter:?}"
+            );
+        }
+        assert!(frame::resize(&source, w, h, nearest, &true.into()).is_none());
+    }
 }
 
 #[test]
@@ -231,6 +258,233 @@ fn one_cold_pdf_serves_main_zoom_and_bright_thumbnail() {
     assert_eq!(stats.bytes, 1024 * 768 * 4);
     assets.reset_for_tests();
     assert_eq!(assets.stats().bytes, 0);
+}
+
+#[test]
+fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
+    use std::time::{Duration, Instant};
+    use tiny_skia as sk;
+    use typst::{
+        syntax::Span,
+        visualize::{Curve, FixedStroke},
+    };
+    let mut page = compile("", vec![]);
+    let size = Size::new(Abs::pt(1200.), Abs::pt(240.));
+    let rect = dimensions_at(size, 1.).unwrap();
+    for continuous in [false, true] {
+        let mut curve = Curve::new();
+        let mut reference = sk::PathBuilder::new();
+        for i in 0..50_000 {
+            let x = f64::from(625 + i % 500);
+            let y = f64::from(2 * (i / 500));
+            if i == 0 || !continuous {
+                curve.move_(Point::new(Abs::pt(x), Abs::pt(y)));
+                reference.move_to(x as f32, y as f32);
+            }
+            curve.line(Point::new(Abs::pt(x + 3.), Abs::pt(y + 4.)));
+            reference.line_to(x as f32 + 3., y as f32 + 4.);
+        }
+        if continuous {
+            curve.close();
+            reference.close();
+        }
+        page.frame = Frame::hard(size);
+        page.frame.push(
+            Point::zero(),
+            FrameItem::Shape(
+                Geometry::Curve(curve).stroked(FixedStroke::from_pair(Color::BLACK, Abs::pt(0.3))),
+                Span::detached(),
+            ),
+        );
+        let draw = |cancel: &AtomicBool| {
+            frame::render(
+                &page,
+                rect,
+                1.,
+                PaperColorMode::Standard,
+                cancel,
+                &pdf_assets::ASSETS,
+            )
+        };
+        let cancel = AtomicBool::new(false);
+        let (started, observed) = crossbeam_channel::bounded(0);
+        frame::STROKE_STARTED.set(Some(started));
+        std::thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                observed.recv_timeout(Duration::from_secs(5)).unwrap();
+                let start = Instant::now();
+                cancel.store(true, Ordering::Relaxed);
+                start
+            });
+            assert!(draw(&cancel).is_none());
+            let end = Instant::now();
+            let elapsed = end.duration_since(observer.join().unwrap());
+            eprintln!("dense stroke continuous={continuous}, cancellation {elapsed:?}");
+            assert!(elapsed < Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 2 }));
+        });
+        let mut expected = sk::Pixmap::new(rect.width, rect.height).unwrap();
+        expected.fill(sk::Color::WHITE);
+        expected.stroke_path(
+            &reference.finish().unwrap(),
+            &sk::Paint::default(),
+            &sk::Stroke {
+                width: 0.3,
+                ..Default::default()
+            },
+            sk::Transform::identity(),
+            None,
+        );
+        let actual = draw(&false.into()).unwrap();
+        assert!(expected.data().iter().any(|v| *v < 255));
+        assert!(actual.data() == expected.data(), "continuous={continuous}");
+    }
+}
+
+#[test]
+fn dense_closed_fill_and_clip_keep_winding_across_bands() {
+    use tiny_skia as sk;
+    use typst::{layout::GroupItem, syntax::Span, visualize::Curve};
+    let mut page = compile("", vec![]);
+    let size = Size::splat(Abs::pt(512.));
+    let mut outline = Curve::new();
+    let mut reference = sk::PathBuilder::new();
+    // Opposite winding on the inner contour makes a hole spanning bands.
+    for (left, right, top, bottom) in [(12, 490, 4, 510), (370, 90, 25, 460)] {
+        let mut point = |x, y, first| {
+            let p = Point::new(Abs::pt(f64::from(x)), Abs::pt(f64::from(y)));
+            if first {
+                outline.move_(p);
+                reference.move_to(x as f32, y as f32);
+            } else {
+                outline.line(p);
+                reference.line_to(x as f32, y as f32);
+            }
+        };
+        for y in top..=bottom {
+            point(left + y % 2, y, y == top);
+        }
+        for y in (top..=bottom).rev() {
+            point(right + y % 2, y, false);
+        }
+        outline.close();
+        reference.close();
+    }
+    let mut expected = sk::Pixmap::new(512, 512).unwrap();
+    expected.fill(sk::Color::WHITE);
+    expected.fill_path(
+        &reference.finish().unwrap(),
+        &sk::Paint::default(),
+        sk::FillRule::Winding,
+        sk::Transform::identity(),
+        None,
+    );
+    for clip in [false, true] {
+        page.frame = Frame::hard(size);
+        let mut group = GroupItem::new(Frame::soft(size));
+        let geometry = if clip {
+            group.clip = Some(outline.clone());
+            Geometry::Rect(size)
+        } else {
+            Geometry::Curve(outline.clone())
+        };
+        group.frame.push(
+            Point::zero(),
+            FrameItem::Shape(geometry.filled(Color::BLACK), Span::detached()),
+        );
+        page.frame.push(Point::zero(), FrameItem::Group(group));
+        let actual = native(&page, PaperColorMode::Standard);
+        let max_diff = actual
+            .pixels()
+            .iter()
+            .zip(expected.data())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(max_diff <= 1, "clip={clip}, maximum difference {max_diff}");
+    }
+}
+
+#[test]
+fn native_tile_seam_matches_overlapping_vector_crop() {
+    use typst::{
+        layout::GroupItem,
+        syntax::Span,
+        visualize::{Curve, FixedStroke},
+    };
+    let mut page = compile("", vec![]);
+    let size = Size::new(Abs::pt(3600.), Abs::pt(240.));
+    page.frame = Frame::hard(size);
+    let mut layer = Frame::soft(size);
+    let point = |x, y| Point::new(Abs::pt(x), Abs::pt(y));
+    for i in 0..100 {
+        let x = 625. + f64::from(i) * 3.75;
+        let mut curve = Curve::new();
+        curve.move_(point(x, 0.));
+        curve.line(point(x + 192.25, 131.75));
+        curve.line(point(x - 97.5, 240.));
+        let width = if i % 2 == 0 { 0.3 } else { 1.5 };
+        layer.push(
+            Point::zero(),
+            FrameItem::Shape(
+                Geometry::Curve(curve)
+                    .stroked(FixedStroke::from_pair(Color::BLACK, Abs::pt(width))),
+                Span::detached(),
+            ),
+        );
+    }
+    let mut group = GroupItem::new(layer);
+    let mut clip = Curve::new();
+    clip.move_(point(375., 0.));
+    clip.line(point(1250., 12.));
+    clip.line(point(1180., 240.));
+    clip.line(point(480., 227.));
+    clip.close();
+    group.clip = Some(clip);
+    page.frame.push(Point::zero(), FrameItem::Group(group));
+    let grid = OutputPlan::new(&page).native([1; 32], 0, 1.25).unwrap();
+    let full = grid.full.tile_rect;
+    assert_eq!((full.width, full.height), (4500, 300));
+    assert!(grid.tiled() && !grid.clipped());
+    let draw = |x| {
+        let key = RasterKey {
+            tile_rect: TileRect {
+                x,
+                width: 1024,
+                ..full
+            },
+            ..grid.full
+        };
+        let (actual, image) =
+            render_native(&page, key, PaperColorMode::Standard, 1.25, &false.into()).unwrap();
+        assert_eq!(actual, key);
+        assert_eq!((image.width(), image.height()), (1024, 300));
+        image
+    };
+    let tiles = [draw(0), draw(1024)];
+    let interior = draw(512);
+    let (mut count_gt8, mut max_channel_diff, mut seam_ink) = (0, 0, 0);
+    for y in 0..300 {
+        for x in 512..1536 {
+            let offset = (y * 1024 + x % 1024) * 4;
+            let reference = (y * 1024 + x - 512) * 4;
+            let pixel = &tiles[x / 1024].pixels()[offset..offset + 4];
+            let expected = &interior.pixels()[reference..reference + 4];
+            let diff = pixel
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            count_gt8 += usize::from(diff > 8);
+            max_channel_diff = max_channel_diff.max(diff);
+            if (1023..=1024).contains(&x) && expected[0] < 255 {
+                seam_ink += 1;
+            }
+        }
+    }
+    assert!(seam_ink > 0);
+    assert_eq!(count_gt8, 0, "max channel diff {max_channel_diff}");
+    assert!(max_channel_diff <= 1, "max channel diff {max_channel_diff}");
 }
 
 #[test]

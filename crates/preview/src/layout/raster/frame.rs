@@ -94,6 +94,121 @@ struct Renderer<'a> {
     pixels: Pixmap,
 }
 
+const CHUNK: usize = 64;
+// Bound both rows and work on a wide destination. A 1024 px tile uses
+// 64 rows, i.e. at most 256 KiB of RGBA output per pass.
+pub(super) const BAND_PIXELS: u32 = super::TILE_EDGE * 64;
+
+fn band_height(width: u32) -> u32 {
+    (BAND_PIXELS / width).clamp(1, 128)
+}
+
+fn push_segment(b: &mut PathBuilder, segment: sk::PathSegment) {
+    use sk::PathSegment::*;
+    match segment {
+        MoveTo(p) => b.move_to(p.x, p.y),
+        LineTo(p) => b.line_to(p.x, p.y),
+        QuadTo(a, p) => b.quad_to(a.x, a.y, p.x, p.y),
+        CubicTo(a, c, p) => b.cubic_to(a.x, a.y, c.x, c.y, p.x, p.y),
+        Close => b.close(),
+    }
+}
+
+// A narrow destination alone does not bound the path stroker's input.
+// Collapse runs wholly above or below this band to their chord. The convex
+// hull stays on the same side, so this preserves winding and every join
+// that can reach the band. Dashed contours need their original arc length.
+fn band_path(
+    path: &Path,
+    ts: Transform,
+    height: u32,
+    stroke: Option<&sk::Stroke>,
+    cancel: &AtomicBool,
+    draw: impl FnOnce(&Path),
+) -> Option<()> {
+    use sk::PathSegment::*;
+    if path.len() <= 512 || stroke.is_some_and(|s| s.dash.is_some()) {
+        draw(path);
+        return Some(());
+    }
+    let pad = 1.
+        + stroke.map_or(0., |s| {
+            s.width * s.miter_limit.max(2.) * (ts.ky.abs() + ts.sy.abs())
+        });
+    let side = |p: sk::Point| {
+        let y = ts.ky * p.x + ts.sy * p.y + ts.ty;
+        if y < -pad {
+            -1
+        } else if y > height as f32 + pad {
+            1
+        } else {
+            0
+        }
+    };
+    let mut b = PathBuilder::new();
+    let mut last = sk::Point::from_xy(0., 0.);
+    let mut start = last;
+    let mut emitted = false;
+    let mut skipped = false;
+    for (i, seg) in path.segments().enumerate() {
+        if i % CHUNK == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if matches!(seg, MoveTo(_) | Close) {
+            if emitted && skipped {
+                push_segment(&mut b, LineTo(last));
+            }
+            if emitted && matches!(seg, Close) {
+                b.close();
+            }
+            if let MoveTo(p) = seg {
+                start = p;
+            }
+            last = start;
+            emitted = false;
+            skipped = false;
+            continue;
+        }
+        let from = side(last);
+        let (end, controls_outside) = match seg {
+            LineTo(p) => (p, true),
+            QuadTo(a, p) => (p, side(a) == from),
+            CubicTo(a, c, p) => (p, side(a) == from && side(c) == from),
+            _ => unreachable!(),
+        };
+        if from != 0 && controls_outside && side(end) == from {
+            skipped = true;
+        } else {
+            if !emitted {
+                push_segment(&mut b, MoveTo(start));
+                emitted = true;
+            }
+            if skipped {
+                push_segment(&mut b, LineTo(last));
+            }
+            push_segment(&mut b, seg);
+            skipped = false;
+        }
+        last = end;
+    }
+    if emitted && skipped {
+        push_segment(&mut b, LineTo(last));
+    }
+    if let Some(local) = b.finish() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        draw(&local);
+    }
+    Some(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static STROKE_STARTED: std::cell::RefCell<Option<crossbeam_channel::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn render(
     page: &Page,
     rect: TileRect,
@@ -120,7 +235,17 @@ pub(super) fn render(
     match fill {
         Some(Paint::Solid(c)) => {
             let [r, g, b, a] = rgba(&c);
-            renderer.pixels.fill(sk::Color::from_rgba8(r, g, b, a));
+            let pixel = sk::ColorU8::from_rgba(r, g, b, a).premultiply();
+            for block in renderer
+                .pixels
+                .pixels_mut()
+                .chunks_mut(BAND_PIXELS as usize)
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                block.fill(pixel);
+            }
         }
         Some(paint) => renderer.shape(state, &Geometry::Rect(size).filled(paint))?,
         None => {}
@@ -181,6 +306,79 @@ impl Renderer<'_> {
         (!self.cancel.load(Ordering::Relaxed)).then_some(())
     }
 
+    // Use contiguous row views, so each destination pixel is composited
+    // exactly once. The shader and path share the translated transform.
+    fn bands(
+        &mut self,
+        state: State,
+        mut draw: impl FnMut(&mut sk::PixmapMut<'_>, Transform, Option<&Mask>) -> Option<()>,
+    ) -> Option<()> {
+        let w = self.pixels.width();
+        let h = self.pixels.height();
+        let rows = band_height(w);
+        for y in (0..h).step_by(rows as usize) {
+            self.active()?;
+            let height = rows.min(h - y);
+            let start = (y * w) as usize;
+            let end = start + (height * w) as usize;
+            let clip = match state.clip {
+                Some(mask) => Some(Mask::from_vec(
+                    mask.data()[start..end].to_vec(),
+                    sk::IntSize::from_wh(w, height)?,
+                )?),
+                None => None,
+            };
+            let mut dst = sk::PixmapMut::from_bytes(
+                &mut self.pixels.data_mut()[start * 4..end * 4],
+                w,
+                height,
+            )?;
+            draw(
+                &mut dst,
+                state.ts.post_translate(0., -(y as f32)),
+                clip.as_ref(),
+            )?;
+        }
+        self.active()
+    }
+
+    fn mask(&self, path: &Path, ts: Transform, parent: Option<&Mask>) -> Option<Mask> {
+        self.active()?;
+        let (w, h) = (self.pixels.width(), self.pixels.height());
+        let mut mask = Mask::new(w, h)?;
+        let rows = band_height(w);
+        if h <= rows {
+            band_path(path, ts, h, None, self.cancel, |local| {
+                mask.fill_path(local, sk::FillRule::Winding, true, ts);
+            })?;
+        } else {
+            for y in (0..h).step_by(rows as usize) {
+                self.active()?;
+                let mut strip = Mask::new(w, rows.min(h - y))?;
+                let ts = ts.post_translate(0., -(y as f32));
+                band_path(path, ts, strip.height(), None, self.cancel, |local| {
+                    strip.fill_path(local, sk::FillRule::Winding, true, ts);
+                })?;
+                let start = (w * y) as usize;
+                mask.data_mut()[start..start + strip.data().len()].copy_from_slice(strip.data());
+            }
+        }
+        if let Some(parent) = parent {
+            for (a, b) in mask
+                .data_mut()
+                .chunks_mut(4096)
+                .zip(parent.data().chunks(4096))
+            {
+                self.active()?;
+                for (a, b) in a.iter_mut().zip(b) {
+                    *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
+                }
+            }
+        }
+        self.active()?;
+        Some(mask)
+    }
+
     fn render_frame(&mut self, frame: &Frame, state: State) -> Option<()> {
         for (pos, item) in frame.items() {
             self.active()?;
@@ -200,7 +398,7 @@ impl Renderer<'_> {
                         child.parent = child.ts;
                         child.size = g.frame.size();
                     }
-                    let mut mask;
+                    let mask;
                     if let Some(curve) = &g.clip {
                         let Some(path) = self.curve(curve)? else {
                             continue;
@@ -208,13 +406,7 @@ impl Renderer<'_> {
                         if self.outside(child.ts, path.bounds(), None) {
                             continue;
                         }
-                        mask = Mask::new(self.pixels.width(), self.pixels.height())?;
-                        mask.fill_path(&path, sk::FillRule::Winding, true, child.ts);
-                        if let Some(parent) = state.clip {
-                            for (a, b) in mask.data_mut().iter_mut().zip(parent.data()) {
-                                *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
-                            }
-                        }
+                        mask = self.mask(&path, child.ts, state.clip)?;
                         child.clip = Some(&mask);
                     }
                     self.render_frame(&g.frame, child)?;
@@ -362,18 +554,114 @@ impl Renderer<'_> {
                 paint.shader = sk::Pattern::new(texture.as_ref(), spread, quality, 1., mapping);
             }
             self.active()?;
-            match outline {
-                Some(s) if s.thickness > Abs::zero() => {
-                    self.pixels
-                        .stroke_path(path, &paint, &stroke_style(s), state.ts, state.clip)
-                }
-                Some(_) => {}
-                None => self
-                    .pixels
-                    .fill_path(path, &paint, fill_rule, state.ts, state.clip),
+            if outline.is_some_and(|s| s.thickness <= Abs::zero()) {
+                continue;
+            }
+            let stroke = outline.map(stroke_style);
+            if let Some(style) = &stroke
+                && path.len() > CHUNK
+                && self.hairline_chunks(state, path, &paint, style)?
+            {
+                continue;
+            }
+            let cancel = self.cancel;
+            let draw = |dst: &mut sk::PixmapMut<'_>, ts, clip: Option<&Mask>| {
+                band_path(
+                    path,
+                    ts,
+                    dst.height(),
+                    stroke.as_ref(),
+                    cancel,
+                    |local| match &stroke {
+                        Some(style) => dst.stroke_path(local, &paint, style, ts, clip),
+                        None => dst.fill_path(local, &paint, fill_rule, ts, clip),
+                    },
+                )
+            };
+            if path.len() > 512
+                || path
+                    .bounds()
+                    .transform(state.ts)
+                    .is_some_and(|r| r.width() * r.height() > BAND_PIXELS as f32)
+            {
+                self.bands(state, draw)?;
+            } else {
+                draw(&mut self.pixels.as_mut(), state.ts, state.clip)?;
             }
         }
-        Some(())
+        self.active()
+    }
+
+    // Tiny-skia composites hairlines segment by segment. Wider strokes
+    // generate a single winding fill, so splitting those into independent
+    // paints would double-blend overlapping contours.
+    fn hairline_chunks(
+        &mut self,
+        state: State,
+        path: &Path,
+        paint: &sk::Paint<'_>,
+        stroke: &sk::Stroke,
+    ) -> Option<bool> {
+        use sk::PathSegment::*;
+        let ts = state.ts;
+        let bound = (ts.sx.abs() + ts.ky.abs()).max(ts.kx.abs() + ts.sy.abs());
+        if stroke.width * bound > 1. || !paint.anti_alias {
+            return Some(false);
+        }
+        let continuous = stroke.line_cap == sk::LineCap::Butt && stroke.dash.is_none();
+        if !continuous {
+            // Caps and dash phase only reset at a genuine MoveTo.
+            let mut count = 0;
+            for segment in path.segments() {
+                if matches!(segment, MoveTo(_)) {
+                    count = 0;
+                }
+                count += 1;
+                if count > CHUNK {
+                    return Some(false);
+                }
+                self.active()?;
+            }
+        }
+        let mut builder = PathBuilder::new();
+        let mut origin = sk::Point::from_xy(0., 0.);
+        for segment in path.segments() {
+            let at_move = matches!(segment, MoveTo(_));
+            if builder.len() >= CHUNK && (at_move || continuous) {
+                self.active()?;
+                let chunk = builder.finish()?;
+                let last = *chunk.points().last()?;
+                self.pixels
+                    .stroke_path(&chunk, paint, stroke, ts, state.clip);
+                #[cfg(test)]
+                if let Some(started) = STROKE_STARTED.take() {
+                    started.send(()).expect("cancellation observer");
+                }
+                self.active()?;
+                builder = chunk.clear();
+                if !at_move {
+                    builder.move_to(last.x, last.y);
+                }
+            }
+            if let MoveTo(p) = segment {
+                origin = p;
+            }
+            push_segment(
+                &mut builder,
+                if continuous && matches!(segment, Close) {
+                    LineTo(origin)
+                } else {
+                    segment
+                },
+            );
+        }
+        self.active()?;
+        if let Some(chunk) = builder.finish() {
+            self.pixels
+                .stroke_path(&chunk, paint, stroke, ts, state.clip);
+        }
+        self.active()?;
+        Some(true)
     }
 
     fn gradient(&self, g: &typst_library::visualize::Gradient, w: u32, h: u32) -> Option<Pixmap> {
@@ -525,46 +813,49 @@ impl Renderer<'_> {
                     w as f32 / svg.width() as f32,
                     h as f32 / svg.height() as f32,
                 );
-                resvg::render(svg.tree(), scale, &mut map.as_mut());
+                let rows = band_height(w);
+                for y in (0..h).step_by(rows as usize) {
+                    self.active()?;
+                    let offset = (y * w) as usize * 4;
+                    let mut strip = sk::PixmapMut::from_bytes(
+                        &mut map.data_mut()[offset..],
+                        w,
+                        rows.min(h - y),
+                    )?;
+                    resvg::render(
+                        svg.tree(),
+                        scale.post_translate(0., -(y as f32)),
+                        &mut strip,
+                    );
+                }
                 Arc::new(map)
             }
             ImageKind::Raster(raster) => {
-                use image::imageops::FilterType;
                 let src = raster.dynamic();
                 // A constant swatch is a common stand-in for a large backing
                 // layer. Avoid building a device-size intermediate for it.
-                if let Some(swatch) = src.as_rgba8()
-                    && let Some(first) = swatch.get_pixel_checked(0, 0)
-                    && swatch.pixels().all(|p| p == first)
-                {
-                    let [r, g, b, a] = first.0;
-                    let mut paint = sk::Paint::default();
-                    paint.set_color_rgba8(r, g, b, a);
-                    self.pixels.fill_rect(area, &paint, state.ts, state.clip);
-                    return self.active();
-                }
-                let filter = if nearest {
-                    FilterType::Nearest
-                } else if w < src.width() || h < src.height() {
-                    FilterType::Lanczos3
-                } else {
-                    FilterType::CatmullRom
-                };
-                let mut bytes = if src.width() == w && src.height() == h {
-                    src.to_rgba8()
-                } else {
-                    src.resize_exact(w, h, filter).into_rgba8()
-                }
-                .into_raw();
-                for pixel in bytes.as_chunks_mut::<4>().0 {
-                    let alpha = u16::from(pixel[3]);
-                    if alpha != 255 {
-                        for c in &mut pixel[..3] {
-                            *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
-                        }
+                let first = src
+                    .as_bytes()
+                    .get(..usize::from(src.color().bytes_per_pixel()))?;
+                let mut uniform = true;
+                for block in src.as_bytes().chunks(4096 * first.len()) {
+                    self.active()?;
+                    if !block.chunks_exact(first.len()).all(|pixel| pixel == first) {
+                        uniform = false;
+                        break;
                     }
                 }
-                Arc::new(Pixmap::from_vec(bytes, sk::IntSize::from_wh(w, h)?)?)
+                if uniform {
+                    use image::GenericImageView;
+                    let [r, g, b, a] = src.get_pixel(0, 0).0;
+                    let mut paint = sk::Paint::default();
+                    paint.set_color_rgba8(r, g, b, a);
+                    return self.bands(state, |dst, ts, clip| {
+                        dst.fill_rect(area, &paint, ts, clip);
+                        Some(())
+                    });
+                }
+                Arc::new(resize(src, w, h, nearest, self.cancel)?)
             }
         };
         self.active()?;
@@ -577,19 +868,156 @@ impl Renderer<'_> {
         } else {
             sk::FilterQuality::Bilinear
         };
-        self.pixels.draw_pixmap(
-            0,
-            0,
-            texture.as_ref().as_ref(),
-            &sk::PixmapPaint {
-                quality,
-                ..Default::default()
-            },
-            ts,
-            state.clip,
-        );
-        self.active()
+        let paint = sk::PixmapPaint {
+            quality,
+            ..Default::default()
+        };
+        let draw = |dst: &mut sk::PixmapMut<'_>, ts, clip: Option<&Mask>| {
+            dst.draw_pixmap(0, 0, texture.as_ref().as_ref(), &paint, ts, clip);
+            Some(())
+        };
+        if w.saturating_mul(h) > BAND_PIXELS {
+            self.bands(State { ts, ..state }, draw)
+        } else {
+            draw(&mut self.pixels.as_mut(), ts, state.clip)?;
+            self.active()
+        }
     }
+}
+
+// The global pixel centres and kernel support must not change at a row
+// boundary. Retain just one vertically filtered row instead of a floating
+// point source-width by target-height intermediate.
+type Taps = smallvec::SmallVec<[f32; 8]>;
+
+pub(super) fn resize_scratch(source: &image::DynamicImage, width: f64) -> f64 {
+    // One RGBA float row, a column index per output pixel and kernel
+    // weights. Lanczos support spans at most six source pixels per input
+    // sample plus rounding at the two edges of each output footprint.
+    let sw = f64::from(source.width());
+    let sh = f64::from(source.height());
+    16. * sw
+        + width * size_of::<(usize, Taps)>() as f64
+        + 4. * (6. * sw.max(width) + 2. * width + sh)
+}
+
+pub(super) fn resize(
+    src: &image::DynamicImage,
+    w: u32,
+    h: u32,
+    nearest: bool,
+    cancel: &AtomicBool,
+) -> Option<Pixmap> {
+    use image::GenericImageView;
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut output = Pixmap::new(w, h)?;
+    if nearest || (sw, sh) == (w, h) {
+        let index = |i: usize, src: u32, dst: u32| {
+            (((i as f32 + 0.5) * (src as f32 / dst as f32)) as u32).min(src - 1)
+        };
+        for (y, row) in output.pixels_mut().chunks_exact_mut(w as usize).enumerate() {
+            let sy = index(y, sh, h);
+            for (x, pixel) in row.iter_mut().enumerate() {
+                if x % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let [r, g, b, a] = src.get_pixel(index(x, sw, w), sy).0;
+                *pixel = sk::ColorU8::from_rgba(r, g, b, a).premultiply();
+            }
+        }
+        return Some(output);
+    }
+    let shrinking = w < sw || h < sh;
+    let taps = |index: u32, source: u32, target: u32| -> Option<(usize, Taps)> {
+        let ratio = source as f32 / target as f32;
+        let centre = (index as f32 + 0.5) * ratio;
+        let scale = ratio.max(1.);
+        let radius = if shrinking { 3. } else { 2. } * scale;
+        let lo = ((centre - radius).floor() as u32).min(source - 1);
+        let hi = ((centre + radius).ceil() as u32).clamp(lo + 1, source);
+        let mut weights = Taps::with_capacity((hi - lo) as usize);
+        let mut total = 0.;
+        for i in lo..hi {
+            if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let x = ((i as f32 - (centre - 0.5)) / scale).abs();
+            let weight = if shrinking {
+                // Lanczos-3
+                let sinc = |x: f32| {
+                    let t = x * std::f32::consts::PI;
+                    if t == 0. { 1. } else { t.sin() / t }
+                };
+                if x < 3. { sinc(x) * sinc(x / 3.) } else { 0. }
+            } else if x < 1. {
+                // Catmull-Rom
+                (9. * x.powi(3) - 15. * x.powi(2) + 6.) / 6.
+            } else if x < 2. {
+                (-3. * x.powi(3) + 15. * x.powi(2) - 24. * x + 12.) / 6.
+            } else {
+                0.
+            };
+            weights.push(weight);
+            total += weight;
+        }
+        for block in weights.chunks_mut(1024) {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            for weight in block {
+                *weight /= total;
+            }
+        }
+        Some((lo as usize, weights))
+    };
+    let mut columns = Vec::with_capacity(w as usize);
+    for x in 0..w {
+        if x % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        columns.push(taps(x, sw, w)?);
+    }
+    let mut line = vec![[0.; 4]; sw as usize];
+    for (y, row) in output.pixels_mut().chunks_exact_mut(w as usize).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (top, weights) = taps(y as u32, sh, h)?;
+        for (i, weight) in weights.iter().enumerate() {
+            for (x, pixel) in line.iter_mut().enumerate() {
+                if x % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let sample = src.get_pixel(x as u32, (top + i) as u32).0;
+                if i == 0 {
+                    *pixel = [0.; 4];
+                }
+                for c in 0..4 {
+                    pixel[c] += f32::from(sample[c]) * weight;
+                }
+            }
+        }
+        for (x, (left, weights)) in columns.iter().enumerate() {
+            if x % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut color = [0.; 4];
+            for (i, weight) in weights.iter().enumerate() {
+                if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                for c in 0..4 {
+                    color[c] += line[left + i][c] * weight;
+                }
+            }
+            let [r, g, b, a] = color.map(|c| c.round() as u8);
+            row[x] = sk::ColorU8::from_rgba(r, g, b, a).premultiply();
+        }
+    }
+    Some(output)
 }
 
 fn stroke_style(s: &FixedStroke) -> sk::Stroke {

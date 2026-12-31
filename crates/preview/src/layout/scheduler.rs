@@ -163,6 +163,7 @@ pub(super) struct Running {
     pub(super) page: u32,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) tier: Tier,
+    pub(super) rank: usize,
 }
 
 type Source = (RasterKey, Arc<dyn Pixels>);
@@ -331,12 +332,24 @@ impl Scheduler {
     pub(super) fn admit(&mut self, cache: &mut Cache, ctx: Admission<'_>) {
         let digests = ctx.digests;
         let mut index = self.stack.len();
-        while index > 0
-            && self.running.len() < self.limit
-            && self.running.len() + self.ready.len() < READY_LIMIT
-        {
+        while index > 0 && self.running.len() + self.ready.len() < READY_LIMIT {
             index -= 1;
             let job = self.stack[index];
+            // One cancelled PDF can still be inside hayro. Keep its slot,
+            // scratch and reservation until pump receives the completion.
+            let preempt = self.running.len() >= self.limit;
+            if preempt {
+                if self.limit != 1 || self.running.len() != 1 || !job.tier.foreground() {
+                    break;
+                }
+                let running = self.running.values().next().expect("one running job");
+                if !running.slow {
+                    break;
+                }
+                if !running.cancel.load(Relaxed) && job.priority() >= (running.tier, running.rank) {
+                    break;
+                }
+            }
             if job.charge.thumbnail && self.awaiting_source(job.charge.digest) {
                 // Rebuild after promotion so the reduction can borrow the pixels.
                 self.stack.remove(index);
@@ -351,7 +364,7 @@ impl Scheduler {
                 })
                 .flatten();
             let slow = source.is_none() && self.is_heavy_job(&ctx, job);
-            if slow && job.tier == Tier::Visible && ctx.settling {
+            if slow && (preempt || job.tier == Tier::Visible && ctx.settling) {
                 continue;
             }
             let scratch = if source.is_some() {
@@ -359,7 +372,12 @@ impl Scheduler {
             } else if job.charge.thumbnail {
                 raster::SCRATCH_PER_WORKER
             } else {
-                digests.scratch(job.page, job.paper)
+                let scratch = digests.scratch(job.page, job.paper);
+                if job.charge.grid.is_some() {
+                    scratch.max(raster::TILE_SCRATCH)
+                } else {
+                    scratch
+                }
             };
             if !self.has_slot(slow, scratch, job.tier) {
                 continue;
@@ -373,6 +391,11 @@ impl Scheduler {
                 // Retry on retirement ack, promotion, completion or new demand.
                 self.stack.clear();
                 break;
+            }
+            if preempt {
+                for running in self.running.values() {
+                    running.cancel.store(true, Relaxed);
+                }
             }
             self.stack.remove(index);
             if source.is_none() {
@@ -419,6 +442,7 @@ impl Scheduler {
                 page: job.page,
                 cancel: cancel.clone(),
                 tier: job.tier,
+                rank: job.rank,
             },
         );
 

@@ -763,6 +763,9 @@ impl RenderEngine {
 
     fn build_queue(&mut self, d: &RenderDemand) {
         self.seen.clear();
+        for running in self.scheduler.running.values_mut() {
+            running.rank = usize::MAX;
+        }
         // A refined grid or a shorter speculative window can leave a retained
         // buffer outside this walk. Never let it keep an old target's rank.
         for out in &mut self.scheduler.ready {
@@ -798,8 +801,14 @@ impl RenderEngine {
                     }
                     return;
                 }
+                if let Some(running) = this.scheduler.running.get_mut(&key) {
+                    if this.seen.insert(key) {
+                        running.tier = tier;
+                        running.rank = rank;
+                    }
+                    return;
+                }
                 if this.scheduler.stack.len() >= QUEUE_LIMIT
-                    || this.scheduler.running.contains_key(&key)
                     || this.blocked(key, d.view_epoch)
                     || (!tier.foreground() && this.prefetched.contains(&key))
                     || this.cache.retiring(key)
@@ -848,6 +857,7 @@ impl RenderEngine {
                             .iter()
                             .any(|r| r.job.key() == grid.full))
                 {
+                    enqueue(self, page, Tier::Visible, grid.full, Some(view));
                     continue;
                 }
                 #[cfg(feature = "canvas")]
@@ -989,6 +999,7 @@ impl RenderEngine {
             };
             let job = Job {
                 tier: task.tier,
+                rank: task.rank,
                 ..job
             };
             let current = !task.cancel.load(Relaxed) && self.valid(job);

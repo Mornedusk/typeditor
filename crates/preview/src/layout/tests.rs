@@ -2829,6 +2829,82 @@ fn closed_strip_waits_for_the_main_chain_then_reuses_its_pixels() {
 }
 
 #[test]
+fn single_worker_preempts_visible_cold_pdf_only_for_higher_priority_text() {
+    use raster::{RasterBackend, RasterRequest, TypstCpuBackend};
+    struct HeldPdf {
+        gate: Gate,
+        events: crossbeam_channel::Sender<(u64, String, bool)>,
+    }
+    impl RasterBackend for HeldPdf {
+        fn has_cold_pdf(&self, page: &Page, _: f32) -> bool {
+            page.number == 7
+        }
+        fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)> {
+            let number = request.page.number;
+            if number == 7 {
+                self.gate.block();
+            }
+            self.events
+                .send((
+                    number,
+                    std::thread::current().name()?.to_owned(),
+                    request.cancel.load(std::sync::atomic::Ordering::Relaxed),
+                ))
+                .unwrap();
+            TypstCpuBackend.render(request)
+        }
+    }
+    let mut pages = vec![page(200., 200., Color::WHITE); 13];
+    pages[6] = grid_pdf(&[21], 0.3);
+    pages[6].number = 7;
+    pages[12] = raster::regressions::compile("Foreground text", vec![]);
+    pages[12].number = 13;
+    let doc = snapshot(1, pages);
+    let (gate, arrived, release) = Gate::new();
+    let (events, log) = crossbeam_channel::unbounded();
+    let mut engine = RenderEngine::with_backend(192, Arc::new(HeldPdf { gate, events })).unwrap();
+    engine.set_worker_count(1);
+    engine.set_admission_policy(PreviewAdmissionPolicy {
+        allow_prefetch: false,
+        allow_thumbnails: false,
+    });
+    engine.publish(Some(doc.clone()));
+    until(&mut engine, |e| e.indexed());
+    engine.demand_native(demand(&doc, 1, [7]), &[], 1.);
+    until(&mut engine, |_| !arrived.is_empty());
+    let reserved = engine.stats().reserved;
+    let mut view = demand(&doc, 2, [7, 13]);
+    view.target_page = Some(7);
+    engine.demand_native(view, &[], 1.);
+    engine.pump();
+    assert_eq!(engine.stats().raster_count, 1);
+    let mut view = demand(&doc, 3, [7, 13]);
+    view.target_page = Some(13);
+    engine.demand_native(view, &[], 1.);
+    engine.pump();
+    assert_eq!(engine.stats().active_workers, 2);
+    until(&mut engine, |e| e.has_ready());
+    let text = engine.take_ready(raster::MAX_BYTES).unwrap();
+    assert_eq!(text.page_1based, 13);
+    assert!(text.buffer.pixels().iter().any(|&v| v < 128));
+    let (page, lane, cancelled) = log.try_recv().unwrap();
+    assert!(page == 13 && lane.contains("-fast-") && !cancelled);
+    assert_eq!(engine.stats().reserved, reserved);
+    drop(release);
+    let retried = settle(&mut engine);
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].page_1based, 7);
+    for expected in [true, false] {
+        let (page, lane, cancelled) = log.try_recv().unwrap();
+        assert!(page == 7 && lane.contains("-slow-"));
+        assert_eq!(cancelled, expected);
+    }
+    assert_eq!(engine.stats().stale_drops, 1);
+    assert_eq!(engine.stats().reserved, 0);
+    assert_eq!(engine.stats().active_workers, 0);
+}
+
+#[test]
 fn warm_pdf_moves_from_slow_to_fast_lane_at_a_compatible_density() {
     use raster::{RasterBackend, RasterRequest, TypstCpuBackend};
     struct Recording(crossbeam_channel::Sender<String>);

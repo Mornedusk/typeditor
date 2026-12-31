@@ -80,7 +80,7 @@
 | 解析 | `crates/core/src/lsp/locate.rs` 要求非空 `override_path` 为已有文件的绝对路径，失败即 `Unavailable`。未指定时依次检查应用同目录和相邻 `bin/`。调试与测试可检查 `target/sidecar/`，测试还可指定 `TYPEDITOR_TINYMIST_PATH`。不搜索 `PATH` |
 | 启动 | `crates/core/src/lsp/session.rs`、`crates/core/src/lsp/session/rpc.rs` 执行 `Starting → initialize → initialized`，握手限 15 s。核对服务名 `tinymist`，随附版本严格匹配，显式路径允许 0.15.x。优先协商 UTF-8，默认 UTF-16，先打开依赖再打开主文件，固定入口后进入 `Ready` |
 | 运行 | `crates/core/src/lsp/mod.rs` 的命令队列容量 128，满时立即返回 `LspError::Busy`。查询从创建起限 10 s。`crates/core/src/lsp/request.rs` 的未完成请求析构时取消。`crates/core/src/lsp/session/queries.rs` 在同文件同逻辑方法请求替换、取消或超时时对已发出的未决 ID 发送 `$/cancelRequest` |
-| 文本同步 | `session/sync.rs` 遵循服务端 `textDocumentSync`。增量模式以先前发送的 Rope 为基准，按字符边界剔除公共前后缀，只发送变化区间。全文模式发送完整快照，禁用模式跳过变更通知 |
+| 文本同步 | `session/sync.rs` 遵循服务端 `textDocumentSync`。增量模式以先前发送的 Rope 为基准，按 UTF-8 字符边界剔除公共前后缀。区间端点无法转换为合法编码位置（包括落在 CRLF 中间）、从首行开始的变更切换了首个换行符格式，或区间开销大于省下的文本时，本次回退到全文快照。全文模式发送完整快照，禁用模式跳过变更通知 |
 | 功能配置 | `session/rpc.rs` 发送 `semanticTokens: "disable"` 与 `lint: {"enabled":false}`。语法着色由编辑器承担 |
 | 行内提示 | `inlay_hints` 只请求 `textDocument/inlayHint`。`inferred_type_hints` 独立解析请求范围开头最多 64 KiB，最多为 24 个 `let` 绑定查询 hover 签名。类型查询使用独立取消键，避免打断光标悬停和其他文件 |
 | 写入 | `crates/core/src/lsp/decode/workspace.rs` 校验服务端文档版本，将范围转换为半开 UTF-8 字节区间，并计算 `LspFileTextEdit.base_digest`。`crates/app/src/shell/lsp_panel.rs` 重新计算目标内容的 BLAKE3，摘要不符时拒绝应用 |

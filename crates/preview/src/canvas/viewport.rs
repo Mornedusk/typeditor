@@ -813,7 +813,7 @@ impl Render for PreviewCanvas {
             .capture_key_down(cx.listener(Self::key))
             .text_size(px(13.))
             .text_color(rgb(self.ui.text_primary))
-            .child(self.toolbar(cx))
+            .child(self.toolbar(window, cx))
             .child(body)
             .children(self.overlays(now, frame, cx))
     }

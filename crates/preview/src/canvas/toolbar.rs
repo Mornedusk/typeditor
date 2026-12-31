@@ -15,7 +15,10 @@ use gpui_component::{
 use smallvec::SmallVec;
 use typeditor_theme::{
     contracts::{MotionKind, PANE_PADDING_X, ROW_RADIUS},
-    tokens::{field_border, keyboard_focus, popup_frame, popup_frame_compact, toggle_frame},
+    tokens::{
+        FOCUS_CLEARANCE, field_border, focus_ring_shadow, keyboard_focus, popup_frame,
+        popup_frame_compact, toggle_frame,
+    },
 };
 /// One-shot actions never acquire a pressed shape or toggle semantics.
 fn toggle_state(
@@ -120,8 +123,38 @@ struct Editing {
 }
 
 #[derive(Default)]
+struct ZoomList {
+    scroll: gpui::ScrollHandle,
+    stops: Vec<FocusHandle>,
+    focused: Option<usize>,
+}
+
+impl ZoomList {
+    // Move only on focus entry, so a wheel gesture can still scroll past the
+    // focused row. GPUI's scroll_to_item aligns the bare row with the mask.
+    fn reveal(&mut self, window: &Window, clearance: Pixels) {
+        let focused = self.stops.iter().position(|stop| stop.is_focused(window));
+        if focused == self.focused {
+            return;
+        }
+        self.focused = focused;
+        let Some(row) = focused.and_then(|i| self.scroll.bounds_for_item(i)) else {
+            return;
+        };
+        let view = self.scroll.bounds();
+        let mut offset = self.scroll.offset();
+        offset.y = offset.y.clamp(
+            view.top() + clearance - row.top(),
+            view.bottom() - clearance - row.bottom(),
+        );
+        self.scroll.set_offset(offset);
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Toolbar {
     zoom_open: bool,
+    zoom_list: ZoomList,
     editing: Option<Editing>,
     zoom: motion::Transition,
     zoom_origin: std::rc::Rc<std::cell::Cell<Option<gpui::Point<Pixels>>>>,
@@ -553,8 +586,27 @@ impl PreviewCanvas {
             .tooltip(label)
     }
 
-    fn zoom_menu(&self, cx: &Context<Self>) -> Popover {
+    fn zoom_clearance(&self) -> Pixels {
+        let halo = focus_ring_shadow(self.mode);
+        (halo.blur_radius + halo.spread_radius)
+            .ceil()
+            .max(px(FOCUS_CLEARANCE))
+    }
+
+    fn zoom_menu(&mut self, window: &Window, cx: &Context<Self>) -> Popover {
         let open = self.bar.zoom_open;
+        if open {
+            let clearance = self.zoom_clearance();
+            let list = &mut self.bar.zoom_list;
+            if list.stops.is_empty() {
+                list.stops = zoom_presets(self.tr.as_ref())
+                    .map(|_| cx.focus_handle().tab_stop(true))
+                    .collect();
+            }
+            list.reveal(window, clearance);
+        } else {
+            self.bar.zoom_list.focused = None;
+        }
         Popover::new("preview-zoom-presets")
             .trigger(self.zoom_trigger())
             .open(open)
@@ -562,6 +614,7 @@ impl PreviewCanvas {
                 this.bar.zoom_open = *open;
                 if *open {
                     this.bar.editing = None;
+                    this.bar.zoom_list.scroll.set_offset(Default::default());
                 }
                 cx.notify();
             }))
@@ -615,7 +668,7 @@ impl PreviewCanvas {
                     })
                     .when(open, |d| {
                         d.role(Role::Button)
-                            .tab_index(0)
+                            .track_focus(&self.bar.zoom_list.stops[i])
                             .aria_label(label.clone())
                             .cursor_pointer()
                             .aria_selected(selected)
@@ -643,12 +696,14 @@ impl PreviewCanvas {
             .top(px(-self.bar.zoom.offset()))
             .opacity(self.bar.zoom.value())
             .w(px(164.))
-            .p(px(4.))
             .text_color(rgb(ui.text_primary))
             .text_size(px(12.))
             .child(
                 div()
                     .id("preview-zoom-list")
+                    .debug_selector(|| "preview-zoom-list".into())
+                    .track_scroll(&self.bar.zoom_list.scroll)
+                    .p(self.zoom_clearance())
                     .max_h((self.area.paper.size.height - px(16.)).max(px(50.)))
                     .when(open, |d| d.overflow_y_scroll())
                     .when(!open, |d| d.overflow_hidden())
@@ -656,7 +711,12 @@ impl PreviewCanvas {
             )
     }
 
-    pub(super) fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn toolbar(
+        &mut self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let zoom_menu = self.zoom_menu(window, cx);
         let width = f64::from(self.area.body.size.width);
         let plan = self.captions.plan(width);
         let icon = |key, path| self.control(key, None, Some(path), cx);
@@ -703,7 +763,7 @@ impl PreviewCanvas {
                 d.child(icon(K::ZoomOut, "icons/zoom-out.svg"))
             })
             .child(self.field(Field::Zoom, cx))
-            .child(self.zoom_menu(cx))
+            .child(zoom_menu)
             .when(plan.navigation, |d| {
                 d.child(icon(K::ZoomIn, "icons/zoom-in.svg"))
             });
@@ -951,6 +1011,73 @@ mod menu_focus;
 mod tests {
     use super::*;
     use typeditor_theme::contracts::Locale;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn zoom_presets_reveal_the_whole_focus_halo_on_tab() {
+        use crate::canvas::tests::compile_status::{frame, pending};
+        use gpui::size;
+        use typeditor_theme::contracts::ThemeMode;
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for (height, scale) in [(480., 1.), (180., 1.), (480., 1.25), (180., 1.25)] {
+                let (_app, mut v, canvas) = pending();
+                v.simulate_scale_factor_change(scale);
+                v.simulate_resize(size(px(640.), px(height)));
+                v.update(|_, cx| {
+                    canvas.update(cx, |view, cx| {
+                        view.set_appearance(
+                            &Theme::new(mode),
+                            Arc::new(I18nBundle::default()),
+                            true,
+                        );
+                        cx.notify();
+                    });
+                });
+                frame(&mut v);
+                let trigger = v.debug_bounds("preview-zoom-trigger").unwrap();
+                v.simulate_click(trigger.center(), Default::default());
+                frame(&mut v);
+                let mask = v.debug_bounds("preview-zoom-list").unwrap();
+                let count = zoom_presets(&I18nBundle::default()).count();
+                let halo = focus_ring_shadow(mode);
+                for (key, i) in (0..count)
+                    .map(|i| ("tab", i))
+                    .chain((0..count - 1).rev().map(|i| ("shift-tab", i)))
+                {
+                    v.simulate_keystrokes(key);
+                    v.run_until_parked();
+                    v.update(|window, cx| {
+                        let list = &canvas.read(cx).bar.zoom_list;
+                        assert!(
+                            list.stops[i].is_focused(window),
+                            "{mode:?} {height} {key} {i}"
+                        );
+                        let row = list.scroll.bounds_for_item(i).unwrap() + list.scroll.offset();
+                        let outer = row.dilate(halo.blur_radius + halo.spread_radius);
+                        assert!(
+                            mask.contains(&outer.origin) && mask.contains(&outer.bottom_right()),
+                            "{mode:?} {height} {scale} {key} {i} mask {mask:?} halo {outer:?}"
+                        );
+                        assert_eq!(window.scale_factor(), scale);
+                        assert_eq!(window.viewport_size(), size(px(640.), px(height)));
+                        assert!(outer.top() >= px(0.) && outer.bottom() <= px(height));
+                        let painted = Bounds::from_corners(
+                            window.pixel_snap_point(row.origin).scale(scale),
+                            window.pixel_snap_point(row.bottom_right()).scale(scale),
+                        );
+                        assert!(
+                            window.painted_quads().iter().any(|q| {
+                                q.bounds == painted
+                                    && q.border_color == rgb(mode.surfaces().focus).into()
+                            }),
+                            "missing focus border {mode:?} {height} {key} {i}"
+                        );
+                    });
+                }
+            }
+        }
+    }
 
     #[cfg(debug_assertions)]
     #[test]

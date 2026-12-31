@@ -1,6 +1,6 @@
-**Scope**　编辑投影、公式与语义替换、预览画布、双向同步及语言服务浮层。\
-**Authoritative Code**　`72fdb45` · `crates/editor/src/view/`、`crates/preview/src/layout/`、`crates/preview/src/canvas/`、`crates/app/src/shell/navigation.rs`。\
-**Supersedes**　原设计文档 02、05 §3–4、09、17 §1–6。
+- **Scope**: 编辑投影、公式与语义替换、预览画布、双向同步及语言服务浮层。
+- **Authoritative Code**: `72fdb45` · `crates/editor/src/view/`、`crates/preview/src/layout/`、`crates/preview/src/canvas/`、`crates/app/src/shell/navigation.rs`。
+- **Supersedes**: 原设计文档 02、05 §3–4、09、17 §1–6。
 
 # 03 · 编辑、预览与语言服务交互
 

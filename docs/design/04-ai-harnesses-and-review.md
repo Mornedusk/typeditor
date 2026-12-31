@@ -1,6 +1,6 @@
-**Scope**　AI 本地适配器、双向会话、信任边界、聊天工作台与行内审阅。<br>
-**Authoritative Code**　`72fdb45` · `crates/ai/src/lib.rs`、`crates/ai/src/adapters/mod.rs`、`crates/app/src/shell/assistant.rs`、`crates/app/src/shell/chat.rs`。<br>
-**Supersedes**　原设计文档 06、07、15。
+- **Scope**: AI 本地适配器、双向会话、信任边界、聊天工作台与行内审阅。
+- **Authoritative Code**: `72fdb45` · `crates/ai/src/lib.rs`、`crates/ai/src/adapters/mod.rs`、`crates/app/src/shell/assistant.rs`、`crates/app/src/shell/chat.rs`。
+- **Supersedes**: 原设计文档 06、07、15。
 
 # 04 · AI 会话与审阅
 

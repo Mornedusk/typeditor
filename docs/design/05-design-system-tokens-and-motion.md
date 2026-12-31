@@ -1,6 +1,6 @@
-**Scope**　工作台双主题、语义颜色、度量、图标与动效的共享契约。<br>
-**Authoritative Code**　`72fdb45` · `crates/theme/src/contracts/mod.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。<br>
-**Supersedes**　原设计文档 01、08、10、11、12、16、18、19 中的设计令牌与动效条款。
+- **Scope**: 工作台双主题、语义颜色、度量、图标与动效的共享契约。
+- **Authoritative Code**: `72fdb45` · `crates/theme/src/contracts/mod.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。
+- **Supersedes**: 原设计文档 01、08、10、11、12、16、18、19 中的设计令牌与动效条款。
 
 # 05 · 设计系统与动效
 
@@ -61,13 +61,13 @@
 
 Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`。
 
-结构界面中性色面积目标 **> 95%**，由视觉审查判定。彩色强调限定在四类位置，分别为四角的项目、构建、诊断与性能信息，活动栏 6 px 状态点，AI 提供方全彩图标及几何 `Te_` 标志。内容、选区、焦点与数据可视化按语义取色。
+结构界面中性色面积目标 **> 95%**，作为视觉审查的色彩约束基线。彩色强调限定在四类位置，分别为四角的项目、构建、诊断与性能信息，活动栏 6 px 状态点，AI 提供方全彩图标及几何 `Te_` 标志。内容、选区、焦点与数据可视化按语义取色。
 
 | 局部色源（`crates/app/src/shell/`） | Dark | Light |
 |---|---|---|
-| `title.rs` · Rebuild 填充 | #2E7D4F | #2A824E |
-| `title.rs` · Stop 填充 | #C94F59 | #C94F59 |
-| `perf_hud.rs` · GPU 数据标记 | #8A919F | #707782 |
+| `title.rs` · `BuildControl::Rebuild` 填充 | #2E7D4F | #2A824E |
+| `title.rs` · `BuildControl::Stop` 填充 | #C94F59 | #C94F59 |
+| `perf_hud.rs` · `gpu_slate`（GPU 数据标记） | #8A919F | #707782 |
 
 `crates/app/src/shell/welcome.rs` 的 `avatar_colors` 对项目名 UTF-8 字节做 32 位 FNV-1a，结果模 5。`project_badge` 在两主题共用下表，白色粗体首字母按塑形宽度缩小以容纳全宽字形。对比度按内部填充计算。
 

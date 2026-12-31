@@ -1,6 +1,6 @@
-**Scope**　工程输入、构建发布、内存、工作区搜索、导出与 Tinymist 生命周期。\
-**Authoritative Code**　`72fdb45` · `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/export/src/engine/`。\
-**Supersedes**　原设计文档 04 §3–4、05 §1–2、17 核心语言服务生命周期。
+- **Scope**: 工程输入、构建发布、内存、工作区搜索、导出与 Tinymist 生命周期。
+- **Authoritative Code**: `72fdb45` · `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/export/src/engine/`。
+- **Supersedes**: 原设计文档 04 §3–4、05 §1–2、17 核心语言服务生命周期。
 
 # 02 · 工程快照、编译与输出
 

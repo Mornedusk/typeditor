@@ -13,8 +13,8 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
  ├── 编译内核部 — crates/core/src/{vfs,compiler,search,outline.rs}, crates/export/src/engine, crates/bench
  ├── 编辑预览部 — crates/editor/src/view, crates/preview/src/{layout,canvas}
  ├── 工作台界面部 — crates/theme/src/tokens, crates/sidebar/src/panels, crates/app/src/{shell,main.rs}
- ├── AI 接入部 — docs/design/06–07, crates/ai/src/adapters/**
- ├── 视觉设计院 — docs/design/08,10–16+ & mandatory live-screenshot visual audits (PASS/REJECT veto)
+ ├── AI 接入部 — docs/design/04-ai-harnesses-and-review.md, crates/ai/src/adapters/**
+ ├── 视觉设计院 — docs/design/05-design-system-tokens-and-motion.md, docs/design/06-workbench-shell-and-controls.md & mandatory live-screenshot visual audits (PASS/REJECT veto)
  └── 架构审计院 — independent read-only architecture, probe & gate audits (PASS/REJECT veto)
 ```
 

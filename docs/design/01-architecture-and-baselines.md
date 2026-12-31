@@ -1,6 +1,6 @@
-**Scope**　跨平台桌面 IDE 的依赖方向、并发边界、版本与全局预算。\
-**Authoritative Code**　`72fdb45` · `Cargo.toml`、`Cargo.lock`、`crates/core/src/contracts/document.rs`、`crates/bench/src/harness/cadence.rs` 及下表所列实现。\
-**Supersedes**　原设计文档 00、03、04 总览。
+- **Scope**: 跨平台桌面 IDE 的依赖方向、并发边界、版本与全局预算。
+- **Authoritative Code**: `72fdb45` · `Cargo.toml`、`Cargo.lock`、`crates/core/src/contracts/document.rs`、`crates/bench/src/harness/cadence.rs` 及下表所列实现。
+- **Supersedes**: 原设计文档 00、03、04 总览。
 
 # 01 · 系统架构与性能基线
 

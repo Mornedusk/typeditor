@@ -1,6 +1,6 @@
-**Scope**　工作台窗口结构、响应式布局、状态反馈、设置与通用控件。<br>
-**Authoritative Code**　`72fdb45` · `crates/app/src/shell/chrome.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`、`crates/theme/src/tokens/mod.rs`。<br>
-**Supersedes**　原设计文档 01、08、10、11、13、14、16、19 中的工作台与控件条款。
+- **Scope**: 工作台窗口结构、响应式布局、状态反馈、设置与通用控件。
+- **Authoritative Code**: `72fdb45` · `crates/app/src/shell/chrome.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`、`crates/theme/src/tokens/mod.rs`。
+- **Supersedes**: 原设计文档 01、08、10、11、13、14、16、19 中的工作台与控件条款。
 
 # 06 · 工作台与控件
 
@@ -49,7 +49,7 @@ WindowFrame
 | `CompileState` | 构建区 | 命令 |
 |---|---|---|
 | 非 `Busy` | Run，`play-outline`，Emerald 线框 | `Compile` |
-| `Busy` | Rebuild，深色 #2E7D4F、浅色 #2A824E。Stop，两主题 #C94F59。均用白色图标。 | `Compile` / `StopCompile` |
+| `Busy` | [构建按钮填充色](05-design-system-tokens-and-motion.md#语义色与用色范围)分别取自 `BuildControl::Rebuild` 和 `BuildControl::Stop`，图标均用 `primary_button_fg`。 | `Compile` / `StopCompile` |
 
 `ToolbarPlan::fit` 即使空闲也为两个构建键预留空间。`NATIVE_RESERVE` 在 Windows/Linux 为 144，macOS 为 80。扣除原生区域与 `MINIMAL_WIDTH = 152` 后得到 A。按表从上至下选第一个可容纳完整控件组的方案。回归样本取自 `toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip`，样本宽度与切换阈值分列。
 
@@ -86,7 +86,7 @@ WindowFrame
 | 实现 | 约束与交互 |
 |---|---|
 | `settings/ui.rs` · `SheetLayout::new` | 设计尺寸 968×688。外宽 `D = min(W − 32, 968)`。当 D ≥ 680，导航宽 `clamp(round(0.24D), 220, 240)`，否则改为搜索框旁的分类菜单。 |
-| `settings/ui.rs` · 导航树 | 4 个可折叠分组，共 10 个页面（含独立快捷键页）。顶部搜索过滤条目，行高 24，子级增加 14 缩进。选中底色 #2E436E / #D4E2FF。编译器、来源及预览页尾部显示 12 px 齿轮。助手配置与快捷键显示实际条目计数，徽标字号 11，启用 `tnum`。 |
+| `settings/ui.rs` · 导航树 | 4 个可折叠分组，共 10 个页面（含独立快捷键页）。顶部搜索过滤条目，行高 24，子级增加 14 缩进。选中底色用 [`tree_selected_bg`](05-design-system-tokens-and-motion.md#材质文字与状态)。编译器、来源及预览页尾部显示 12 px 齿轮。助手配置与快捷键显示实际条目计数，徽标字号 11，启用 `tnum`。 |
 | `settings/ui.rs`、`settings/controls.rs` · 属性表 | 内容宽 `max(0, D − 2 − 导航宽 − 50)`，标签宽 136，间隔 10，控件占余宽。可用表宽 < 352 时上下排列。主从列表在内容宽 < 560 时改为纵向。 |
 | `settings/controls.rs` · 字段 | 输入框、组合框和路径字段共用 26 高 R4 外框。文字输入取 `input_bg`，选择器取 `combo_bg`。浏览、来源和下拉后缀置于同一外框，内部不另加分隔边线。左置 14×14 R3 方形复选框，依赖项缩进 22。 |
 | `settings/toolchains.rs`、`settings/harnesses.rs` | 内置工具版本来自锁定依赖。Tinymist 提供路径、探测与重启，服务禁用、无状态或启动中时限制重启。助手配置按适配器能力提供协议、程序路径、工作目录与逐项参数。 |
@@ -118,7 +118,7 @@ WindowFrame
 |---|---|---|
 | Typeditor | 主进程 RSS | Blue |
 | 预览非显存缓存 | 缓存用量减逻辑显存，缺值或下溢保留未测量状态 | Neutral |
-| GPU | 逻辑显存用量 | #8A919F / #707782 |
+| GPU | 逻辑显存用量 | [`gpu_slate`](05-design-system-tokens-and-motion.md#语义色与用色范围) |
 | Tinymist LSP | 匹配服务 PID 的直接子进程 RSS | `text_primary` |
 
 分段按已知值的相对大小绘制，显式标注“指标相对大小 · 口径有重叠”，不得相加作为总驻留量。活跃进程表显示 Typeditor 及识别到的 Tinymist LSP、AI Harness 直接子进程，列出 PID 与 RSS。AI Harness 依据可执行文件路径匹配，不增加第五个内存分段。

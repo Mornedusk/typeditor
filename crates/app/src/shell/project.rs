@@ -5,7 +5,34 @@ use std::{
     fs,
     io::{self, Write},
 };
-use typeditor_core::{compiler::SearchIndex, vfs::WatchGuard};
+use typeditor_core::{
+    compiler::SearchIndex,
+    vfs::{WatchGuard, canonical_root},
+};
+
+/// Resolve an incoming path on an I/O worker, using the VFS spelling (including
+/// normal drive and UNC paths on Windows). A new file may only have a parent.
+/// Callers still enforce project containment before admitting a document.
+pub(super) fn canonical_or_clean(path: &Path) -> io::Result<PathBuf> {
+    match canonical_root(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(e);
+            };
+            Ok(canonical_root(parent)?.join(name))
+        }
+        result => result,
+    }
+}
+
+/// Convert a user-selected entry to the relative form required by ProjectConfig.
+/// The caller supplies a canonical workspace root.
+pub(super) fn relative_entry(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    canonical_or_clean(&root.join(path))?
+        .strip_prefix(root)
+        .map(Path::to_owned)
+        .map_err(|_| io::ErrorKind::InvalidInput.into())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Signal {
@@ -69,9 +96,9 @@ fn require_text(check: typeditor_core::vfs::FileKindCheck) -> io::Result<()> {
     }
 }
 impl Engine {
-    pub fn open(config: ProjectConfig, settings: &Settings) -> gpui::Result<Self> {
+    pub fn open(mut config: ProjectConfig, settings: &Settings) -> gpui::Result<Self> {
         // VFS construction eagerly loads main. Reject invalid entries first.
-        let path = resolve::entry_path(&config)?;
+        let path = resolve::entry_path(&mut config)?;
         require_text(typeditor_core::vfs::inspect_path_for_editor(
             &path,
             media::TEXT_LIMIT,

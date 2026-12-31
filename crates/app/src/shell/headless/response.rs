@@ -17,6 +17,13 @@ impl Response<'_> {
         cmd: Option<&str>,
         result: gpui::Result<Payload>,
     ) -> serde_json::Result<String> {
+        Self::serialize_reply(cmd, result).or_else(|e| Self::serialize_reply(cmd, Err(e.into())))
+    }
+
+    fn serialize_reply(
+        cmd: Option<&str>,
+        result: gpui::Result<Payload>,
+    ) -> serde_json::Result<String> {
         let ok = result.is_ok();
         let body = result.unwrap_or_else(|e| Payload::Error {
             error: e.to_string(),

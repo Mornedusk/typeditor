@@ -12,6 +12,7 @@ impl Session {
         save: bool,
     ) -> gpui::Result<Payload> {
         let vfs = &self.engine.vfs;
+        let path = project::canonical_or_clean(&vfs.config().root.join(path))?;
         if !matches!(
             vfs.inspect_for_editor(&path, media::TEXT_LIMIT)?,
             FileKindCheck::Text { .. }

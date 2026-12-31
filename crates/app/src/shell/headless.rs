@@ -175,6 +175,7 @@ impl Session {
             }
             Request::Memory => Payload::Memory(compiler.memory_status().into()),
             Request::InspectFile { path } => {
+                let path = project::canonical_or_clean(&vfs.config().root.join(path))?;
                 vfs.inspect_for_editor(path, media::TEXT_LIMIT)?.into()
             }
             Request::Diagnostics => {
@@ -235,6 +236,7 @@ impl Session {
             }
             Request::JumpFromCursor { file, offset } => {
                 let p = self.current().ok_or(ServiceError::NotReady)?;
+                let file = project::canonical_or_clean(&vfs.config().root.join(file))?;
                 if !matches!(
                     vfs.inspect_for_editor(&file, media::TEXT_LIMIT)?,
                     FileKindCheck::Text { .. }
@@ -336,8 +338,7 @@ pub(super) fn serve(
             }
             Err(e) => Err(e.into()),
         };
-        let reply = Response::encode(cmd.as_deref(), result)
-            .or_else(|e| Response::encode(cmd.as_deref(), Err(e.into())))?;
+        let reply = Response::encode(cmd.as_deref(), result)?;
         writeln!(output, "{reply}")?;
         output.flush()?;
         if quit {
@@ -399,19 +400,34 @@ fn invalid_file_identity_fails_only_the_listing_request() -> gpui::Result<()> {
         std::ffi::OsString::from_wide(&[0xd800])
     };
     std::fs::write(temp.0.join("main.typ"), "hello")?;
-    std::fs::write(temp.0.join(name), "invalid")?;
     std::fs::write(temp.0.join("\u{fffd}"), "literal")?;
-    let mut output = Vec::new();
-    serve(
+    let mut session = Session::open(
         ProjectConfig::new(&temp.0, "main.typ"),
         &Settings::default(),
-        b"{\"cmd\":\"list_dir\"}\n{\"cmd\":\"status\"}\n".as_slice(),
-        &mut output,
     )?;
-    let replies = serde_json::Deserializer::from_slice(&output)
-        .into_iter::<Value>()
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(replies.len(), 2);
+    let mut listing = session.execute(Request::ListDir {
+        rel_dir: PathBuf::new(),
+        include_ignored: false,
+    })?;
+    // APFS rejects malformed UTF-8 filenames at creation. Exercise the native
+    // path serializer alongside a real U+FFFD entry without requiring one on disk.
+    let Payload::Listing { entries } = &mut listing else {
+        panic!("expected a directory listing");
+    };
+    entries.push(Entry {
+        path: name.into(),
+        name: "\u{fffd}".into(),
+        is_dir: false,
+        bytes: 0,
+        ignored: false,
+    });
+    let replies: [Value; 2] = [
+        serde_json::from_str(&Response::encode(Some("list_dir"), Ok(listing))?)?,
+        serde_json::from_str(&Response::encode(
+            Some("status"),
+            session.execute(Request::Status),
+        )?)?,
+    ];
     assert_eq!(replies[0]["cmd"], "list_dir");
     assert_eq!(replies[0]["ok"], false);
     assert!(

@@ -205,7 +205,7 @@ impl Temp {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
-        Self(root)
+        Self(typeditor_core::vfs::canonical_root(&root).expect("canonical test workspace"))
     }
     pub(super) fn open(&self) -> Project {
         Project::open(
@@ -682,6 +682,67 @@ fn file_header_opens_only_the_two_creation_commands() {
     v.run_until_parked();
     assert!(v.debug_bounds("workbench-menu").is_none());
     app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions, any(unix, windows)))]
+#[test]
+fn aliased_workspace_paths_reuse_text_and_media_tabs_and_preserve_jumps() -> gpui::Result<()> {
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Hello");
+    #[cfg(unix)]
+    let links = Temp::new();
+    #[cfg(unix)]
+    let alias = {
+        let link = links.0.join("workspace");
+        std::os::unix::fs::symlink(&dir.0, &link)?;
+        link
+    };
+    #[cfg(windows)]
+    let alias = dir.0.canonicalize()?; // Windows verbatim path, unlike the VFS root.
+    assert_ne!(alias, dir.0);
+    assert_eq!(
+        project::canonical_or_clean(&alias.join("new.typ"))?,
+        dir.0.join("new.typ")
+    );
+
+    let target = dir.0.join("src/chapter.typ");
+    for path in [
+        target.clone(),
+        dir.0.join("main.typ"),
+        alias.join("src").join("chapter.typ"),
+    ] {
+        v.update(|w, cx| shell.update(cx, |s, cx| s.navigate(path, Some(2), w, cx)));
+        v.run_until_parked();
+    }
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().expect("chapter tab");
+        assert_eq!(s.session.tabs.len(), 2);
+        assert_eq!(tab.path, target);
+        assert_eq!(tab.view.read(cx).selection().head_utf8, 2);
+    });
+
+    v.update(|w, cx| shell.update(cx, |s, cx| s.open(alias.join("main.typ"), w, cx)));
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.session.tabs.len(), 2);
+        assert_eq!(s.active().expect("main tab").path, dir.0.join("main.typ"));
+    });
+
+    let pdf = dir.0.join("src/report.pdf");
+    fs::write(&pdf, b"%PDF-1.7")?;
+    for path in [alias.join("src").join("report.pdf"), pdf.clone()] {
+        v.update(|w, cx| shell.update(cx, |s, cx| s.open(path, w, cx)));
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.session.media.len(), 1);
+            assert_eq!(s.active_media().expect("PDF tab").file.path, pdf);
+        });
+    }
+    app.quit();
+    Ok(())
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]
@@ -4103,7 +4164,7 @@ mod wave6 {
     }
 
     #[test]
-    fn auto_save_coalesces_does_not_format_and_preserves_ctrl_s() {
+    fn auto_save_coalesces_does_not_format_and_preserves_manual_save_shortcut() {
         let _lane = WORKFLOW.lock();
         let (dir, app, mut v, shell) = project_window("Before");
         let file = dir.0.join("main.typ");
@@ -4149,7 +4210,11 @@ mod wave6 {
         v.run_until_parked();
         assert!(v.update(|_, cx| shell.read(cx).active().unwrap().dirty(cx)));
         assert_eq!(fs::read_to_string(&file).unwrap(), "#let a=12");
-        v.simulate_keystrokes("ctrl-s");
+        v.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        });
         v.run_until_parked();
         assert_eq!(fs::read_to_string(file).unwrap(), "Manual");
         app.quit();

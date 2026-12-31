@@ -463,29 +463,45 @@ impl Workbench {
         cx.notify()
     }
     pub(super) fn intent(&mut self, intent: AppIntent, w: &mut Window, cx: &mut Cx) {
-        if let Some(folder) = &self.session.folder
-            && let AppIntent::OpenFile(path) | AppIntent::SetMainEntry(path) = &intent
-            && project::is_typ(path)
-            && let Ok(rel) = path.strip_prefix(&folder.root)
-        {
-            self.open_request(
-                launch::Open::Exact(ProjectConfig::new(&folder.root, rel)),
-                w,
-                cx,
-            );
-            return;
-        }
         match intent {
-            AppIntent::OpenFile(path) => self.navigate(path, None, w, cx),
-            AppIntent::SetMainEntry(path) => {
-                let Some(p) = &self.session.project else {
-                    return;
-                };
-                let root = p.root().to_owned();
-                let entry = path.strip_prefix(&root).unwrap_or(&path);
-                if entry != p.main() {
-                    self.load(ProjectConfig::new(root, entry), true, w, cx)
-                }
+            AppIntent::OpenFile(path)
+                if self.session.folder.is_none() || !project::is_typ(&path) =>
+            {
+                self.navigate(path, None, w, cx)
+            }
+            AppIntent::OpenFile(path) | AppIntent::SetMainEntry(path) => {
+                let Some(tree) = self.explorer() else { return };
+                let root = tree.root.clone();
+                self.nav.nav_serial += 1;
+                let serial = self.nav.nav_serial;
+                work(
+                    w,
+                    cx,
+                    move || {
+                        project::relative_entry(&root, &path)
+                            .map(|main| ProjectConfig::new(root, main))
+                    },
+                    move |s, result, w, cx| {
+                        if s.nav.nav_serial != serial {
+                            return;
+                        }
+                        match result {
+                            Ok(config) if s.session.folder.is_some() => {
+                                s.open_request(launch::Open::Exact(config), w, cx)
+                            }
+                            Ok(config)
+                                if s.session
+                                    .project
+                                    .as_ref()
+                                    .is_some_and(|p| p.main() != config.main) =>
+                            {
+                                s.load(config, true, w, cx)
+                            }
+                            Ok(_) => {}
+                            Err(e) => s.notify_error(K::OpenFailed, e, cx),
+                        }
+                    },
+                );
             }
             AppIntent::JumpToSource(loc) => self.navigate(loc.path, Some(loc.byte_offset), w, cx),
             AppIntent::JumpToOutline { source, position } => self.navigate_target(
@@ -666,7 +682,12 @@ impl Workbench {
             Some(SourceJump::Explicit { .. }) => p.displayed_snapshot(),
             _ => None,
         };
-        let task = p.tab_task(cx, move |vfs| Opened::inspect(vfs, &path));
+        // Exact hits above avoid disk I/O. Resolve aliases on the tab worker
+        // before the VFS checks containment and assigns the document's FileId.
+        let task = p.tab_task(cx, move |vfs| {
+            let path = project::canonical_or_clean(&path)?;
+            Opened::inspect(vfs, &path)
+        });
         deliver(w, cx, task, move |s, result, w, cx| {
             if s.nav.nav_serial != serial {
                 return;
@@ -694,7 +715,12 @@ impl Workbench {
                 return;
             }
             let id = doc.id;
-            if s.session.tabs.iter().all(|t| t.id != id) {
+            if let Some(tab) = s.session.tabs.iter().find(|t| t.id == id) {
+                if jump.is_some() && (tab.conflict || tab.view.read(cx).revision() != doc.rev) {
+                    s.notify_error(K::FileChanged, name(&doc.path), cx);
+                    return;
+                }
+            } else {
                 s.add_tab(doc, w, cx)
             }
             s.activate(id, w, cx);

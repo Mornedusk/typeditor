@@ -50,9 +50,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Launch> {
     match (root, main, positional) {
         (None, None, path) if !headless => Ok(Launch::Desktop(path.map(Open::Path))),
         (Some(root), Some(main), None) => {
-            let root = std::path::absolute(root)?;
+            let root = typeditor_core::vfs::canonical_root(&root)?;
             let main = if main.is_absolute() {
-                main.strip_prefix(&root).map_err(|_| usage())?.to_owned()
+                project::relative_entry(&root, &main)?
             } else {
                 main
             };
@@ -95,6 +95,31 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> gpui::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Launch, Open, OsString, Path, io};
+
+    #[test]
+    fn absolute_main_is_relative_to_the_resolved_root_and_cannot_escape() -> io::Result<()> {
+        let dir = crate::shell::tests::Temp::new();
+        let root = dir.0.join("src");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("main.typ"), "Hello")?;
+        std::fs::write(dir.0.join("outside.typ"), "Outside")?;
+        let parse = |main: &str| {
+            super::parse([
+                OsString::from("--root"),
+                root.clone().into_os_string(),
+                OsString::from("--main"),
+                root.join(main).into_os_string(),
+            ])
+        };
+        let Launch::Desktop(Some(Open::Exact(config))) = parse("../src/main.typ")? else {
+            panic!("expected an explicit project")
+        };
+        assert_eq!(config.root, root);
+        assert_eq!(config.main, Path::new("main.typ"));
+        assert!(parse("../outside.typ").is_err());
+        Ok(())
+    }
+
     #[test]
     fn launch_forms_preserve_paths_and_disallow_ambiguous_targets() -> io::Result<()> {
         let parse = |args: &[&str]| super::parse(args.iter().map(OsString::from));

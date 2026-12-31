@@ -27,22 +27,19 @@ pub(crate) fn is_typ(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
 }
 
-pub(super) fn entry_path(config: &ProjectConfig) -> io::Result<PathBuf> {
-    let file = config.root.join(&config.main);
-    if !config
-        .main
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-        || !file
-            .canonicalize()?
-            .starts_with(config.root.canonicalize()?)
+pub(super) fn entry_path(config: &mut ProjectConfig) -> io::Result<PathBuf> {
+    if !config.root.is_absolute()
+        || !config
+            .main
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Ok(file)
+    config.root = canonical_root(&config.root)?;
+    config.main = relative_entry(&config.root, &config.main)?;
+    Ok(config.root.join(&config.main))
 }
-
-use typeditor_core::vfs::canonical_root;
 
 // Only score admitted files. Inspect a short syntax prefix to distinguish
 // top-level document markup from examples or headings inside #let bodies.
@@ -189,24 +186,24 @@ impl Sources {
     }
 }
 
-pub(crate) fn explicit(config: ProjectConfig) -> io::Result<Start> {
-    if let Some(file) = media::Attachment::inspect(&entry_path(&config)?)? {
+pub(crate) fn explicit(mut config: ProjectConfig) -> io::Result<Start> {
+    if let Some(file) = media::Attachment::inspect(&entry_path(&mut config)?)? {
         return Ok(Start::Media(file));
     }
     Ok(Start::Project(config.into()))
 }
 
 pub(crate) fn resolve(path: PathBuf, mains: &BTreeMap<String, String>) -> io::Result<Start> {
-    let path = std::path::absolute(path)?;
+    let path = canonical_root(&path)?;
     if path.is_dir() {
-        let root = canonical_root(&path)?;
+        let root = path;
         let primary = root.join("main.typ");
         let mut snapshot = None;
         let entry = if primary.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             PathBuf::from("main.typ")
         } else if let Some(saved) = root.to_str().and_then(|k| mains.get(k))
             && is_typ(Path::new(saved))
-            && entry_path(&ProjectConfig::new(&root, saved)).is_ok_and(|p| p.is_file())
+            && entry_path(&mut ProjectConfig::new(&root, saved)).is_ok_and(|p| p.is_file())
         {
             PathBuf::from(saved)
         } else {
@@ -221,8 +218,8 @@ pub(crate) fn resolve(path: PathBuf, mains: &BTreeMap<String, String>) -> io::Re
             snapshot = Some(listing);
             entry
         };
-        let config = ProjectConfig::new(root, entry);
-        if let Some(file) = media::Attachment::inspect(&entry_path(&config)?)? {
+        let mut config = ProjectConfig::new(root, entry);
+        if let Some(file) = media::Attachment::inspect(&entry_path(&mut config)?)? {
             return Ok(Start::Media(file));
         }
         return Ok(Start::Project(Plan {

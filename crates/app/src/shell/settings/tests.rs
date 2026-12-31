@@ -1,8 +1,6 @@
 use super::{AppSettings, Category, CompileMode, EditField, Label, Standard, Zoom};
-use std::{
-    fs,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use crate::shell::tests::Temp;
+use std::fs;
 use typeditor_core::{
     compiler::Compiler,
     contracts::{BuildTrigger, CompileOutcome, CompilerService, ProjectConfig},
@@ -161,24 +159,15 @@ fn serialized_preferences_preserve_font_order_and_skip_transient_state() {
 
 #[test]
 fn preference_file_is_replaced_without_leaving_temporary_files() {
-    let dir = std::env::temp_dir().join(format!(
-        "typeditor-settings-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let path = dir.join("settings.json");
+    let dir = Temp::new();
+    let path = dir.0.join("settings.json");
     let mut settings = AppSettings::default();
     settings.write(&path, 1).unwrap();
     settings.budget = 768;
     settings.write(&path, 2).unwrap();
     let loaded: AppSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(loaded.budget, 768);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-    fs::remove_file(path).unwrap();
-    fs::remove_dir(dir).unwrap();
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }
 
 #[test]
@@ -328,29 +317,23 @@ fn manual_build_and_on_save_do_not_schedule_per_edit() {
 
 #[test]
 fn custom_paths_and_embedded_fonts_reach_a_real_manual_build() {
-    let dir = std::env::temp_dir().join(format!(
-        "typeditor-compiler-settings-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let temp = Temp::new();
+    let dir = &temp.0;
     let fonts = dir.join("fonts");
     let cache = dir.join("packages");
     fs::create_dir_all(&fonts).unwrap();
     fs::create_dir(&cache).unwrap();
     fs::write(dir.join("main.typ"), "= Typst\n$ integral_0^1 x^2 dif x $").unwrap();
     let settings = AppSettings {
-        font_paths: vec![fonts.clone()],
-        package_cache_path: Some(cache.clone()),
+        font_paths: vec![fonts],
+        package_cache_path: Some(cache),
         scan_system_fonts: false,
         debounce_ms: Some(130),
         compile_mode: CompileMode::Manual,
         ..Default::default()
     };
     let vfs = settings
-        .open_vfs(ProjectConfig::new(&dir, "main.typ"))
+        .open_vfs(ProjectConfig::new(dir, "main.typ"))
         .unwrap();
     assert_eq!(vfs.config().font_paths, settings.font_paths);
     assert_eq!(vfs.config().package_cache_path, settings.packages().cache);
@@ -371,11 +354,6 @@ fn custom_paths_and_embedded_fonts_reach_a_real_manual_build() {
     assert_eq!(publication.id, build);
     assert_eq!(publication.outcome, CompileOutcome::Success);
     assert_eq!(publication.last_success.as_ref().unwrap().pages.len(), 1);
-    drop(compiler);
-    fs::remove_file(dir.join("main.typ")).unwrap();
-    fs::remove_dir(fonts).unwrap();
-    fs::remove_dir(cache).unwrap();
-    fs::remove_dir(dir).unwrap();
 }
 
 #[test]

@@ -24,7 +24,10 @@ impl Workbench {
                 {
                     path.set_extension("typ");
                 }
-                Some(std::fs::File::create_new(&path).map(|_| path))
+                Some(
+                    std::fs::File::create_new(&path)
+                        .and_then(|_| project::canonical_or_clean(&path)),
+                )
             },
             move |s, result, w, cx| match result {
                 Some(Ok(path))
@@ -75,12 +78,24 @@ impl Workbench {
             w,
             cx,
             move || match request {
-                launch::Open::Path(path) => project::resolve(path, &mains),
-                launch::Open::Exact(config) => project::explicit(config),
+                launch::Open::Path(path) => {
+                    let file = path.is_file();
+                    (project::resolve(path, &mains), file)
+                }
+                launch::Open::Exact(config) => (project::explicit(config), false),
             },
-            move |s, result, w, cx| {
+            move |s, (result, file), w, cx| {
                 if s.nav.nav_serial != serial {
                     return;
+                }
+                // A file picker or recent-file alias can refer to an open,
+                // unsaved tab even when root inference found a nested project.
+                if file && let Ok(Start::Project(plan)) = &result {
+                    let path = plan.config.root.join(&plan.config.main);
+                    if let Some(tab) = s.session.tabs.iter().find(|t| t.path == path) {
+                        s.activate(tab.id, w, cx);
+                        return;
+                    }
                 }
                 match result {
                     Err(e) => s.notify_error(K::OpenFailed, e, cx),

@@ -8,7 +8,10 @@ use std::{
     fs,
     io::{self, Write},
 };
-use typeditor_core::lsp::{LspClient, apply_text_edits};
+use typeditor_core::{
+    lsp::{LspClient, apply_text_edits},
+    vfs::canonical_root,
+};
 use typeditor_editor::view::{
     LspEditorEvent, WorkspaceBufferEdit, WorkspaceHistoryAction, WorkspaceHistoryRequest,
 };
@@ -37,6 +40,7 @@ impl LspUpdate {
 #[derive(Default)]
 pub(super) struct LanguageService {
     history: WorkspaceEditHistory,
+    references: Option<Task<()>>,
     stop: Option<crossbeam_channel::Sender<()>>,
     pending: Arc<parking_lot::Mutex<VecDeque<LspUpdate>>>,
 }
@@ -257,12 +261,29 @@ impl Workbench {
         match event {
             LspEditorEvent::NavigateLocation(loc) => self.navigate_lsp(loc, w, cx),
             LspEditorEvent::ReferencesReady { symbol, locations } => {
-                let Some(p) = &self.session.project else {
+                let Some(p) = &mut self.session.project else {
                     return;
                 };
-                let d = &mut self.session.drawer;
-                d.references = References::new(symbol.clone(), locations.clone(), p.vfs.build_id());
-                d.scroll[Page::References as usize] = UniformListScrollHandle::new();
+                let build = p.vfs.build_id();
+                let symbol = symbol.clone();
+                let targets = locations.clone();
+                // Resolving and grouping large reference sets belongs off the UI
+                // thread. Replacing this task cancels delivery of older results.
+                let task =
+                    cx.background_spawn(async move { References::new(symbol, targets, build) });
+                p.language.references = Some(cx.spawn_in(w, async move |this, cx| {
+                    let refs = task.await;
+                    let _ = this.update(cx, |s, cx| {
+                        if s.session.project.as_ref().map(|p| p.vfs.build_id()) != Some(build) {
+                            return;
+                        }
+                        s.session.drawer.references = refs;
+                        s.session.drawer.scroll[Page::References as usize] =
+                            UniformListScrollHandle::new();
+                        cx.notify();
+                    });
+                }));
+                self.session.drawer.references = References::default();
                 self.show_page(Page::References, w, cx);
                 if let [single] = locations.as_slice() {
                     self.navigate_lsp(single, w, cx)
@@ -441,10 +462,10 @@ struct Transaction {
 type OpenBuffers = HashMap<PathBuf, (FileId, FileRev, Rope)>;
 impl Transaction {
     fn stage(root: &Path, open: OpenBuffers, edit: LspWorkspaceEdit) -> io::Result<Self> {
-        let root = root.canonicalize()?;
+        let root = canonical_root(root)?;
         let mut buffers = HashMap::new();
         for (path, buffer) in open {
-            if let Ok(path) = path.canonicalize()
+            if let Ok(path) = canonical_root(&path)
                 && buffers.insert(path, buffer).is_some()
             {
                 return Err(io::Error::other("Ambiguous editor path"));
@@ -457,7 +478,7 @@ impl Transaction {
             if !change.path.is_absolute() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            let path = change.path.canonicalize()?;
+            let path = canonical_root(&change.path)?;
             if !path.starts_with(&root) || !seen.insert(path.clone()) || !path.is_file() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
@@ -547,7 +568,7 @@ impl Transaction {
     }
     fn publish(mut self) -> io::Result<Self> {
         for item in &mut self.files {
-            if item.path.canonicalize()? != item.path
+            if canonical_root(&item.path)? != item.path
                 || fs::read_to_string(&item.path)? != item.before.as_ref()
             {
                 return Err(io::ErrorKind::ResourceBusy.into());
@@ -684,7 +705,7 @@ impl Workbench {
                     let Some((id, rev, _)) = open.get(&active) else {
                         return Ok(None);
                     };
-                    let active = active.canonicalize()?;
+                    let active = canonical_root(&active)?;
                     if !entry.files.iter().any(|f| f.path == active) {
                         return Ok(None);
                     }
@@ -692,7 +713,7 @@ impl Workbench {
                     // Reopened tabs and local undo may have a different rev.
                     // Both cases still go through full digest verification.
                     for file in &entry.files {
-                        if file.path.canonicalize()? != file.path
+                        if canonical_root(&file.path)? != file.path
                             || (undo && file.committed == Some((*id, *rev)) && file.path != active)
                         {
                             return Err(io::ErrorKind::ResourceBusy.into());
@@ -1258,6 +1279,15 @@ enum Reference {
 }
 impl References {
     fn new(symbol: String, mut locations: Vec<LspLocation>, build: BuildId) -> Self {
+        let mut paths = HashMap::new();
+        for loc in &mut locations {
+            if loc.path.is_absolute() {
+                let path = paths.entry(loc.path.clone()).or_insert_with(|| {
+                    project::canonical_or_clean(&loc.path).unwrap_or_else(|_| loc.path.clone())
+                });
+                loc.path.clone_from(path);
+            }
+        }
         locations.sort_by(|a, b| (&a.path, a.range_utf8.start).cmp(&(&b.path, b.range_utf8.start)));
         let mut refs = Self {
             symbol,

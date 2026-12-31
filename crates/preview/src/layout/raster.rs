@@ -1,5 +1,8 @@
 mod backend;
+mod frame;
+mod glyph_cache;
 mod patch;
+mod pdf_assets;
 pub(crate) use backend::{RasterBackend, RasterRequest, RasterTarget, TypstCpuBackend};
 mod thumbnail;
 use super::geometry::density;
@@ -345,6 +348,7 @@ fn darken(paint: &mut Paint) {
     }
 }
 
+#[cfg(test)]
 fn dark_frame(frame: &mut Frame, cancel: &AtomicBool) {
     frame.retain(|item| {
         if cancel.load(Ordering::Relaxed) {
@@ -368,7 +372,7 @@ fn dark_frame(frame: &mut Frame, cancel: &AtomicBool) {
 }
 
 // A smaller density can recover texture and mask space. It cannot fix
-// invalid content, a cancelled request, or the size of a dark frame copy.
+// invalid content, a cancelled request, or invalid device dimensions.
 // A tiny density can also round a tiling to zero pixels.
 enum PreflightError {
     TooLarge,
@@ -381,23 +385,14 @@ type Check = Result<(), PreflightError>;
 pub(super) const SCRATCH_PER_WORKER: usize = 64 << 20;
 
 // Each worker gets 64 MiB of scratch in addition to its cache-reserved
-// output (up to 32 MiB). Preflight the allocations the pinned
-// renderer exposes in its model before materializing a dark copy or entering
-// render(). Native decoder internals and global comemo still need RSS monitoring.
+// output (up to 32 MiB). Only nested masks, tiling cells and the active
+// draw's temporary textures overlap. Cached PDFs have a separate ledger.
 struct Preflight<'a> {
     p: f32,
     cancel: &'a AtomicBool,
-    copy_remaining: Option<usize>,
 }
 
 impl Preflight<'_> {
-    fn copy(&mut self, bytes: usize) -> Check {
-        if let Some(n) = &mut self.copy_remaining {
-            *n = n.checked_sub(bytes).ok_or(PreflightError::Stop)?
-        }
-        Ok(())
-    }
-
     fn paint(
         &mut self,
         paint: &Paint,
@@ -408,7 +403,6 @@ impl Preflight<'_> {
         match paint {
             Paint::Solid(_) => Ok(()),
             Paint::Gradient(g) => {
-                self.copy(size_of_val(g.stops_ref()))?;
                 let size = match g.unwrap_relative(item.is_none()) {
                     RelativeTo::Self_ => item.unwrap_or_default(),
                     RelativeTo::Parent => container,
@@ -450,7 +444,6 @@ impl Preflight<'_> {
         mask: usize,
         available: usize,
     ) -> Check {
-        self.copy(size_of_val(frame.items().as_slice()))?;
         for (i, (_, item)) in frame.items().enumerate() {
             if i % 128 == 0 && self.cancel.load(Ordering::Relaxed) {
                 return Err(PreflightError::Stop);
@@ -474,27 +467,26 @@ impl Preflight<'_> {
                     )?;
                 }
                 FrameItem::Image(image, size, _) => {
-                    let aspect = image.width() / image.height();
-                    let scale = ts.sx.get().hypot(ts.kx.get()) * f64::from(self.p);
-                    let w = (scale * size.x.to_pt().max(aspect * size.y.to_pt())).ceil() + 1.;
-                    let h = (w / aspect).ceil() + 1.;
-                    if !w.is_finite() || !h.is_finite() {
+                    let width = ts.sx.get().hypot(ts.ky.get()) * size.x.to_pt() * f64::from(self.p);
+                    let height =
+                        ts.kx.get().hypot(ts.sy.get()) * size.y.to_pt() * f64::from(self.p);
+                    if !width.is_finite() || !height.is_finite() {
                         return Err(PreflightError::Stop);
                     }
-                    // typst-render transfers Hayro's RGBA allocation directly
-                    // into the texture. Budget a second surface for rendering,
-                    // without the separate resize buffer used by raster images.
-                    let bytes_per_pixel = if matches!(image.kind(), ImageKind::Pdf(_)) {
-                        8.
-                    } else {
-                        12.
+                    let w = width.ceil() + 1.;
+                    let h = height.ceil() + 1.;
+                    let bytes = match image.kind() {
+                        // Only a reduced copy is worker scratch. A magnified
+                        // PDF is sampled directly from the capped LRU surface.
+                        ImageKind::Pdf(_) if width.min(height) >= f64::from(MAX_EDGE) => 0.,
+                        ImageKind::Pdf(_) => w.min(MAX_EDGE.into()) * h.min(MAX_EDGE.into()) * 4.,
+                        ImageKind::Raster(_) | ImageKind::Svg(_) => w * h * 12.,
                     };
-                    if w * h * bytes_per_pixel > available as f64 {
+                    if bytes > available as f64 {
                         return Err(PreflightError::TooLarge);
                     }
                 }
                 FrameItem::Text(t) => {
-                    self.copy(size_of_val(t.glyphs.as_slice()))?;
                     self.paint(&t.fill, container, None, available)?;
                     if let Some(s) = &t.stroke {
                         self.paint(&s.paint, container, None, available)?
@@ -523,24 +515,14 @@ impl Preflight<'_> {
         Ok(())
     }
 
-    fn check(
-        page: &Page,
-        paper: PaperColorMode,
-        p: f32,
-        mask: usize,
-        cancel: &AtomicBool,
-        copied: usize,
-    ) -> Check {
+    fn check(page: &Page, p: f32, mask: usize, cancel: &AtomicBool, copied: usize) -> Check {
         if cancel.load(Ordering::Relaxed) {
             return Err(PreflightError::Stop);
         }
-        let copy_remaining = (paper == PaperColorMode::DarkPaper).then_some(16 << 20);
-        let available = SCRATCH_PER_WORKER - copy_remaining.unwrap_or_default() - copied;
-        let mut check = Preflight {
-            p,
-            cancel,
-            copy_remaining,
-        };
+        let available = SCRATCH_PER_WORKER
+            .checked_sub(copied)
+            .ok_or(PreflightError::TooLarge)?;
+        let mut check = Preflight { p, cancel };
         let size = page.frame.size();
         if let Some(fill) = page.fill_or_white() {
             check.paint(&fill, size, Some(size), available)?
@@ -577,7 +559,6 @@ fn crop(page: &Page, rect: TileRect, p: f32, paper: PaperColorMode) -> Page {
     tile
 }
 
-// typst-render builds image textures before testing the canvas clip.
 // On a scratch miss, drop disjoint draws and bound visible image windows.
 // Share one allocation ledger across the complete transformed layer stack.
 fn window_images(
@@ -712,7 +693,7 @@ fn render_region(
         tile = crop(page, rect, p, paper);
         &tile
     };
-    match Preflight::check(source, paper, p, len / 4, cancel, scratch) {
+    match Preflight::check(source, p, len / 4, cancel, scratch) {
         Ok(()) => render_at(source, key, paper, p, cancel),
         Err(PreflightError::TooLarge) => {
             let mut filtered = source.clone();
@@ -727,7 +708,7 @@ fn render_region(
                 cancel,
             )?;
             let copied = scratch + PATCH_BUDGET - remaining;
-            Preflight::check(&filtered, paper, p, len / 4, cancel, copied).ok()?;
+            Preflight::check(&filtered, p, len / 4, cancel, copied).ok()?;
             render_at(&filtered, key, paper, p, cancel)
         }
         Err(_) => None,
@@ -765,27 +746,7 @@ fn render_at(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let mut copy;
-    let page = if paper == PaperColorMode::DarkPaper {
-        copy = page.clone();
-        let mut fill = page.fill_or_white();
-        if let Some(paint) = &mut fill {
-            darken(paint)
-        }
-        copy.fill = Smart::Custom(fill);
-        dark_frame(&mut copy.frame, cancel);
-        &copy
-    } else {
-        page
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    let options = typst_render::RenderOptions {
-        pixel_per_pt: f64::from(p).into(),
-        render_bleed: false,
-    };
-    let pixmap = typst_render::render(page, &options);
+    let pixmap = frame::render(page, rect, p, paper, cancel, &pdf_assets::ASSETS)?;
     if cancel.load(Ordering::Relaxed)
         || (pixmap.width(), pixmap.height()) != (rect.width, rect.height)
     {
@@ -820,3 +781,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod regressions;

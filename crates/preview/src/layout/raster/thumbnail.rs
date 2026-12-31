@@ -7,8 +7,7 @@ use typst_layout::Page;
 
 pub(in crate::layout) const THUMB_EDGE: u32 = 320;
 
-// Hayro widens thin strokes to a device pixel. At low densities
-// the uncovered space between grid lines is lost before averaging.
+// PDF stroke quality is determined by the independent asset tier.
 #[derive(Clone, Copy)]
 pub(crate) struct ThumbnailPlan {
     pub(super) has_pdf: bool,
@@ -16,19 +15,15 @@ pub(crate) struct ThumbnailPlan {
 
 impl ThumbnailPlan {
     pub fn min_fallback(self) -> u32 {
-        if self.has_pdf { 6 * THUMB_EDGE } else { 0 }
+        if self.has_pdf { 2 * THUMB_EDGE } else { 0 }
     }
 
     pub fn min_source(self) -> u32 {
-        self.min_fallback().max(2 * THUMB_EDGE)
+        2 * THUMB_EDGE
     }
 
     pub fn cold_edge(self) -> u32 {
-        if self.has_pdf {
-            8 * THUMB_EDGE
-        } else {
-            3 * THUMB_EDGE
-        }
+        3 * THUMB_EDGE
     }
 }
 
@@ -42,8 +37,7 @@ pub(in crate::layout) fn render_thumbnail(
     let size = page.frame.size();
     let long = size.x.to_pt().max(size.y.to_pt()) as f32;
     // Charge the temporary target as well as renderer scratch. On a
-    // preflight miss (e.g. oversized clipped artwork), try 6x then the
-    // remaining integer ratios from largest to smallest.
+    // preflight miss, try the remaining smaller integer ratios.
     let fallback = (1..=plan.min_fallback() / THUMB_EDGE)
         .rev()
         .map(|n| n * THUMB_EDGE);
@@ -158,15 +152,15 @@ pub(in crate::layout) fn downsample(
     BgraBuffer::new(dw, dh, output)
 }
 
-struct Span {
-    first: usize,
-    last: usize,
+pub(super) struct Span {
+    pub(super) first: usize,
+    pub(super) last: usize,
     left: u32,
     right: u32,
 }
 
 impl Span {
-    fn new(i: u32, src: u32, dst: u32) -> Self {
+    pub(super) fn new(i: u32, src: u32, dst: u32) -> Self {
         let from = i * src;
         let to = from + src;
         Self {
@@ -177,7 +171,7 @@ impl Span {
         }
     }
 
-    fn weight(&self, index: usize, unit: u32) -> u32 {
+    pub(super) fn weight(&self, index: usize, unit: u32) -> u32 {
         if index == self.first {
             self.left
         } else if index == self.last {

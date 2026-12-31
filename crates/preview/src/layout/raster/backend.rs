@@ -25,12 +25,20 @@ pub(crate) struct RasterRequest<'a> {
 /// Worker boundary. Admission, cancellation ownership and GPU leases stay
 /// with the scheduler. Return straight BGRA at the reserved extent.
 pub(crate) trait RasterBackend: Send + Sync {
+    fn has_cold_pdf(&self, _page: &Page, _density: f32) -> bool {
+        false
+    }
+
     fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)>;
 }
 
 pub(crate) struct TypstCpuBackend;
 
 impl RasterBackend for TypstCpuBackend {
+    fn has_cold_pdf(&self, page: &Page, density: f32) -> bool {
+        super::frame::has_cold_pdf(&page.frame, density)
+    }
+
     fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)> {
         let RasterRequest {
             page,
@@ -40,7 +48,14 @@ impl RasterBackend for TypstCpuBackend {
             cancel,
         } = request;
         match target {
-            RasterTarget::Main { density } => render_native(page, key, paper, density, cancel),
+            RasterTarget::Main { density } => {
+                tracing::trace!(
+                    cold_pdf = self.has_cold_pdf(page, density),
+                    pdf_bytes = super::pdf_assets::ASSETS.stats().bytes,
+                    "preview raster"
+                );
+                render_native(page, key, paper, density, cancel)
+            }
             RasterTarget::Thumbnail { plan, source: None } => {
                 thumbnail::render_thumbnail(page, key, paper, plan, cancel)
             }

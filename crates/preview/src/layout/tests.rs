@@ -2386,10 +2386,7 @@ fn dense_pdf_mesh_preserves_white_space_on_cold_and_resident_paths() {
     // One full-height panel per pitch. Sample each interior separately
     // so a sparse grid cannot hide a blackout in its dense neighbor.
     let sheet = grid_pdf(&[4, 2, 1], 0.1);
-    assert_eq!(
-        raster::OutputPlan::new(&sheet).thumbnail().cold_edge(),
-        2560
-    );
+    assert_eq!(raster::OutputPlan::new(&sheet).thumbnail().cold_edge(), 960);
     let doc = snapshot(1, vec![sheet]);
     let mut cold = [0.; 3];
     for edge in [0, 640, 800, 1920, 2560] {
@@ -2401,7 +2398,7 @@ fn dense_pdf_mesh_preserves_white_space_on_cold_and_resident_paths() {
             let main = settle(&mut engine);
             assert_eq!(main.len(), 1);
             assert_eq!(main[0].buffer.height(), edge);
-            assert_eq!(engine.lookup(1, 0, true).is_some(), edge >= 1920);
+            assert_eq!(engine.lookup(1, 0, true).is_some(), edge >= 640);
             main
         } else {
             Vec::new()
@@ -2409,11 +2406,8 @@ fn dense_pdf_mesh_preserves_white_space_on_cold_and_resident_paths() {
         engine.demand_native(demand(&doc, 2, (edge > 0).then_some(1)), &[1], p);
         let thumb = settle(&mut engine);
         assert_eq!(thumb.len(), 1);
-        assert_eq!(engine.strip_backing(1).is_some(), edge >= 1920);
-        assert_eq!(
-            engine.stats().raster_count,
-            if matches!(edge, 640 | 800) { 2 } else { 1 }
-        );
+        assert_eq!(engine.strip_backing(1).is_some(), edge >= 640);
+        assert_eq!(engine.stats().raster_count, 1);
         for (i, (pitch, min_mean)) in [
             (4, 0.75),
             (2, 0.60),
@@ -2431,8 +2425,9 @@ fn dense_pdf_mesh_preserves_white_space_on_cold_and_resident_paths() {
             );
             if edge == 0 {
                 cold[i] = mean;
-            } else if edge < 1920 || edge == 2560 {
-                assert_eq!(mean, cold[i]);
+            } else {
+                // Different intermediate resolutions round fractional texels differently.
+                assert!((mean - cold[i]).abs() < 0.01);
             }
         }
         drop(resident);

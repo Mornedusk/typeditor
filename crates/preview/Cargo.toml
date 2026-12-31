@@ -7,13 +7,15 @@ publish.workspace = true
 
 [features]
 default = []
-layout = []
+layout = [
+    "dep:bytemuck", "dep:hayro", "dep:image", "dep:libm", "dep:parking_lot",
+    "dep:pixglyph", "dep:resvg", "dep:tiny-skia", "dep:ttf-parser", "dep:typst-assets",
+]
 canvas = [
     "layout",
     "typeditor-core/compiler",
     "dep:gpui",
     "dep:gpui-component",
-    "dep:image",
     "dep:typeditor-theme",
     "typeditor-theme/gpui",
 ]
@@ -23,11 +25,19 @@ typeditor-core.workspace = true
 typeditor-theme = { workspace = true, optional = true }
 gpui = { workspace = true, optional = true }
 gpui-component = { workspace = true, optional = true }
-image = { workspace = true, optional = true }
+image = { workspace = true, optional = true, features = ["png", "jpeg", "gif", "webp"] }
+bytemuck = { workspace = true, optional = true }
+hayro = { workspace = true, optional = true }
+libm = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+pixglyph = { workspace = true, optional = true }
+resvg = { workspace = true, optional = true }
+tiny-skia = { workspace = true, optional = true }
+ttf-parser = { workspace = true, optional = true }
+typst-assets = { workspace = true, optional = true }
 typst.workspace = true
 typst-library.workspace = true
 typst-layout.workspace = true
-typst-render.workspace = true
 blake3.workspace = true
 rayon.workspace = true
 tracing.workspace = true
@@ -37,4 +47,6 @@ rustc-hash.workspace = true
 lru.workspace = true
 
 [dev-dependencies]
+typst-render.workspace = true
+typst-assets = { workspace = true, features = ["fonts"] }
 gpui = { workspace = true, features = ["test-support"] }

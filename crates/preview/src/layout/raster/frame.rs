@@ -1,0 +1,678 @@
+//! Frame traversal in point space. Only the device transform changes for a
+//! crop. Hard frames establish paint coordinates independently of clipping.
+use super::{
+    glyph_cache,
+    pdf_assets::{ASSETS, PdfAssetCache},
+};
+use crate::contracts::{PaperColorMode, TileRect};
+use sk::{Mask, Path, PathBuilder, Pixmap, Transform};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tiny_skia as sk;
+use ttf_parser::{GlyphId, OutlineBuilder};
+use typst_layout::Page;
+use typst_library::{
+    foundations::Smart,
+    layout::{Abs, Frame, FrameItem, Size},
+    text::{
+        TextItem,
+        color::{glyph_frame, should_outline},
+    },
+    visualize::{
+        Color, Curve, CurveItem, FillRule, FixedStroke, Geometry, Image, ImageKind, ImageScaling,
+        LineCap, LineJoin, Paint, RelativeTo, Shape,
+    },
+};
+
+fn pt(n: Abs) -> f32 {
+    n.to_pt() as f32
+}
+fn transform(t: typst_library::layout::Transform) -> Transform {
+    Transform::from_row(
+        t.sx.get() as _,
+        t.ky.get() as _,
+        t.kx.get() as _,
+        t.sy.get() as _,
+        pt(t.tx),
+        pt(t.ty),
+    )
+}
+fn rgba(color: &Color) -> [u8; 4] {
+    let (r, g, b, a) = color.to_rgb().into_components();
+    [r, g, b, a].map(|c| (c * 255.).round() as u8)
+}
+
+fn extent(ts: Transform, size: Size) -> (u32, u32) {
+    let axis =
+        |a: f32, b: f32, length: Abs| (libm::hypotf(a, b) * pt(length)).ceil().max(1.) as u32;
+    (axis(ts.sx, ts.ky, size.x), axis(ts.kx, ts.sy, size.y))
+}
+
+pub(super) fn has_cold_pdf(frame: &Frame, density: f32) -> bool {
+    fn visit(frame: &Frame, ts: Transform) -> bool {
+        frame.items().any(|(_, item)| match item {
+            FrameItem::Group(g) => visit(&g.frame, ts.pre_concat(transform(g.transform))),
+            FrameItem::Image(img, size, _) => match img.kind() {
+                ImageKind::Pdf(pdf) => {
+                    let (w, h) = extent(ts, *size);
+                    !ASSETS.has_warm_pdf(pdf, w.max(h))
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+    visit(frame, Transform::from_scale(density, density))
+}
+
+#[derive(Clone, Copy)]
+struct State<'a> {
+    ts: Transform,
+    parent: Transform,
+    size: Size,
+    clip: Option<&'a Mask>,
+}
+
+impl State<'_> {
+    fn root(ts: Transform, size: Size) -> Self {
+        Self {
+            ts,
+            parent: ts,
+            size,
+            clip: None,
+        }
+    }
+}
+
+struct Renderer<'a> {
+    cancel: &'a AtomicBool,
+    assets: &'a PdfAssetCache,
+    density: f32,
+    paper: PaperColorMode,
+    pixels: Pixmap,
+}
+
+pub(super) fn render(
+    page: &Page,
+    rect: TileRect,
+    density: f32,
+    paper: PaperColorMode,
+    cancel: &AtomicBool,
+    assets: &PdfAssetCache,
+) -> Option<Pixmap> {
+    let mut renderer = Renderer {
+        cancel,
+        assets,
+        density,
+        paper,
+        pixels: Pixmap::new(rect.width, rect.height)?,
+    };
+    let size = page.frame.size();
+    let state = State::root(Transform::from_scale(density, density), size);
+    let mut fill = page.fill_or_white();
+    if paper == PaperColorMode::DarkPaper
+        && let Some(paint) = &mut fill
+    {
+        super::darken(paint);
+    }
+    match fill {
+        Some(Paint::Solid(c)) => {
+            let [r, g, b, a] = rgba(&c);
+            renderer.pixels.fill(sk::Color::from_rgba8(r, g, b, a));
+        }
+        Some(paint) => renderer.shape(state, &Geometry::Rect(size).filled(paint))?,
+        None => {}
+    }
+    renderer.render_frame(&page.frame, state)?;
+    renderer.active()?;
+    Some(renderer.pixels)
+}
+
+impl Renderer<'_> {
+    /// Test the entire transformed control hull, including a device pixel
+    /// for AA. Unknown or unrepresentable bounds must never drop a draw.
+    fn outside(&self, ts: Transform, bounds: sk::Rect, stroke: Option<&FixedStroke>) -> bool {
+        let pad = stroke.map_or(0., |s| {
+            pt(s.thickness).abs() * s.miter_limit.get().max(2.) as f32
+        });
+        sk::Rect::from_ltrb(
+            bounds.left() - pad,
+            bounds.top() - pad,
+            bounds.right() + pad,
+            bounds.bottom() + pad,
+        )
+        .and_then(|r| r.transform(ts))
+        .is_some_and(|r| {
+            r.right() < -1.
+                || r.bottom() < -1.
+                || r.left() > self.pixels.width() as f32 + 1.
+                || r.top() > self.pixels.height() as f32 + 1.
+        })
+    }
+
+    // An unclipped group may overflow. Only prune a disjoint nominal box
+    // when all its children are also provably outside. Limit lookahead to
+    // a single level to keep deep display-list traversal linear.
+    fn outside_group(&self, ts: Transform, frame: &Frame) -> bool {
+        let size = frame.size();
+        let disjoint = |ts, size: Size, stroke| {
+            sk::Rect::from_xywh(0., 0., pt(size.x), pt(size.y))
+                .is_some_and(|r| self.outside(ts, r, stroke))
+        };
+        disjoint(ts, size, None)
+            && frame.items().len() <= 32
+            && frame.items().all(|(pos, item)| {
+                let ts = ts.pre_translate(pt(pos.x), pt(pos.y));
+                match item {
+                    FrameItem::Image(_, size, _) => disjoint(ts, *size, None),
+                    FrameItem::Shape(s, _) => match s.geometry {
+                        Geometry::Rect(size) => disjoint(ts, size, s.stroke.as_ref()),
+                        _ => false,
+                    },
+                    FrameItem::Link(..) | FrameItem::Tag(_) => true,
+                    FrameItem::Group(_) | FrameItem::Text(_) => false,
+                }
+            })
+    }
+
+    fn active(&self) -> Option<()> {
+        (!self.cancel.load(Ordering::Relaxed)).then_some(())
+    }
+
+    fn render_frame(&mut self, frame: &Frame, state: State) -> Option<()> {
+        for (pos, item) in frame.items() {
+            self.active()?;
+            let mut child = State {
+                ts: state.ts.pre_translate(pt(pos.x), pt(pos.y)),
+                ..state
+            };
+            match item {
+                FrameItem::Group(g) => {
+                    child.ts = child.ts.pre_concat(transform(g.transform));
+                    if child.ts.invert().is_none()
+                        || (g.clip.is_none() && self.outside_group(child.ts, &g.frame))
+                    {
+                        continue;
+                    }
+                    if g.frame.kind().is_hard() {
+                        child.parent = child.ts;
+                        child.size = g.frame.size();
+                    }
+                    let mut mask;
+                    if let Some(curve) = &g.clip {
+                        let Some(path) = self.curve(curve)? else {
+                            continue;
+                        };
+                        if self.outside(child.ts, path.bounds(), None) {
+                            continue;
+                        }
+                        mask = Mask::new(self.pixels.width(), self.pixels.height())?;
+                        mask.fill_path(&path, sk::FillRule::Winding, true, child.ts);
+                        if let Some(parent) = state.clip {
+                            for (a, b) in mask.data_mut().iter_mut().zip(parent.data()) {
+                                *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
+                            }
+                        }
+                        child.clip = Some(&mask);
+                    }
+                    self.render_frame(&g.frame, child)?;
+                }
+                FrameItem::Text(text) => self.render_text(child, text)?,
+                FrameItem::Shape(shape, _) => self.shape(child, shape)?,
+                FrameItem::Image(image, size, _) => self.image(child, image, *size)?,
+                FrameItem::Link(..) | FrameItem::Tag(_) => {}
+            }
+        }
+        Some(())
+    }
+
+    fn curve(&self, curve: &Curve) -> Option<Option<Path>> {
+        let mut b = PathBuilder::new();
+        for (i, item) in curve.0.iter().enumerate() {
+            if i % 128 == 0 {
+                self.active()?;
+            }
+            match item {
+                CurveItem::Move(p) => b.move_to(pt(p.x), pt(p.y)),
+                CurveItem::Line(p) => b.line_to(pt(p.x), pt(p.y)),
+                CurveItem::Cubic(p, q, r) => {
+                    b.cubic_to(pt(p.x), pt(p.y), pt(q.x), pt(q.y), pt(r.x), pt(r.y))
+                }
+                CurveItem::Close => b.close(),
+            }
+        }
+        Some(b.finish())
+    }
+
+    fn shape(&mut self, state: State, shape: &Shape) -> Option<()> {
+        self.active()?;
+        let path = match &shape.geometry {
+            Geometry::Rect(size) => {
+                sk::Rect::from_xywh(0., 0., pt(size.x), pt(size.y)).map(PathBuilder::from_rect)
+            }
+            Geometry::Line(p) => {
+                let mut b = PathBuilder::new();
+                b.move_to(0., 0.);
+                b.line_to(pt(p.x), pt(p.y));
+                b.finish()
+            }
+            Geometry::Curve(curve) => self.curve(curve)?,
+        };
+        if let Some(path) = path
+            && !self.outside(state.ts, path.bounds(), shape.stroke.as_ref())
+        {
+            self.path(
+                state,
+                &path,
+                shape.fill.as_ref(),
+                shape.stroke.as_ref(),
+                shape.fill_rule,
+                false,
+            )?;
+        }
+        Some(())
+    }
+
+    fn path(
+        &mut self,
+        state: State,
+        path: &Path,
+        fill: Option<&Paint>,
+        stroke: Option<&FixedStroke>,
+        rule: FillRule,
+        text: bool,
+    ) -> Option<()> {
+        let fill_rule = match rule {
+            FillRule::NonZero => sk::FillRule::Winding,
+            FillRule::EvenOdd => sk::FillRule::EvenOdd,
+        };
+        for (source, outline) in fill
+            .map(|f| (f, None))
+            .into_iter()
+            .chain(stroke.map(|s| (&s.paint, Some(s))))
+        {
+            self.active()?;
+            let mut paint = sk::Paint::default();
+            let texture;
+            if let Paint::Solid(c) = source {
+                let [r, g, b, a] = rgba(c);
+                paint.set_color_rgba8(r, g, b, a);
+            } else {
+                let relative = match source {
+                    Paint::Gradient(g) => g.unwrap_relative(text),
+                    Paint::Tiling(t) => t.unwrap_relative(text),
+                    Paint::Solid(_) => unreachable!(),
+                };
+                let bounds = path.bounds();
+                let pad = outline.map_or(0., |s| pt(s.thickness) * 0.5);
+                let (mut mapping, w, h) = match relative {
+                    RelativeTo::Parent => (
+                        state.ts.invert()?.pre_concat(state.parent),
+                        pt(state.size.x),
+                        pt(state.size.y),
+                    ),
+                    RelativeTo::Self_ => (
+                        Transform::from_translate(bounds.left() - pad, bounds.top() - pad),
+                        bounds.width() + 2. * pad,
+                        bounds.height() + 2. * pad,
+                    ),
+                };
+                let (spread, quality) = match source {
+                    Paint::Gradient(g) => {
+                        let w = w.max(1.);
+                        let h = h.max(1.);
+                        let nx = (w * self.density).ceil().max(1.) as u32;
+                        let ny = (h * self.density).ceil().max(1.) as u32;
+                        mapping = mapping.pre_scale(w / nx as f32, h / ny as f32);
+                        texture = self.gradient(g, nx, ny)?;
+                        (
+                            sk::SpreadMode::Pad,
+                            if g.anti_alias() {
+                                sk::FilterQuality::Bilinear
+                            } else {
+                                sk::FilterQuality::Nearest
+                            },
+                        )
+                    }
+                    Paint::Tiling(t) => {
+                        let cell = t.size() + t.spacing();
+                        let nx = (pt(cell.x) * self.density).round().max(1.) as u32;
+                        let ny = (pt(cell.y) * self.density).round().max(1.) as u32;
+                        let sx = pt(cell.x) / nx as f32;
+                        let sy = pt(cell.y) / ny as f32;
+                        let mut pattern = Renderer {
+                            paper: PaperColorMode::Standard,
+                            pixels: Pixmap::new(nx, ny)?,
+                            ..*self
+                        };
+                        pattern.render_frame(
+                            t.frame(),
+                            State::root(Transform::from_scale(1. / sx, 1. / sy), t.size()),
+                        )?;
+                        texture = pattern.pixels;
+                        mapping = mapping
+                            .pre_translate(pt(t.offset().x), pt(t.offset().y))
+                            .pre_scale(sx, sy);
+                        (sk::SpreadMode::Repeat, sk::FilterQuality::Bilinear)
+                    }
+                    Paint::Solid(_) => unreachable!(),
+                };
+                paint.shader = sk::Pattern::new(texture.as_ref(), spread, quality, 1., mapping);
+            }
+            self.active()?;
+            match outline {
+                Some(s) if s.thickness > Abs::zero() => {
+                    self.pixels
+                        .stroke_path(path, &paint, &stroke_style(s), state.ts, state.clip)
+                }
+                Some(_) => {}
+                None => self
+                    .pixels
+                    .fill_path(path, &paint, fill_rule, state.ts, state.clip),
+            }
+        }
+        Some(())
+    }
+
+    fn gradient(&self, g: &typst_library::visualize::Gradient, w: u32, h: u32) -> Option<Pixmap> {
+        let mut image = Pixmap::new(w, h)?;
+        for (y, row) in image.pixels_mut().chunks_exact_mut(w as usize).enumerate() {
+            self.active()?;
+            for (x, p) in row.iter_mut().enumerate() {
+                let [r, g, b, a] =
+                    rgba(&g.sample_at((x as f32 + 0.5, y as f32 + 0.5), (w as f32, h as f32)));
+                *p = sk::ColorU8::from_rgba(r, g, b, a).premultiply();
+            }
+        }
+        Some(image)
+    }
+
+    fn render_text(&mut self, state: State, text: &TextItem) -> Option<()> {
+        let em = pt(text.size);
+        if em <= 0. {
+            return Some(());
+        }
+        let scale = em / text.font.units_per_em() as f32;
+        let ppem = em * state.ts.sx;
+        // Invert only the active paints. Cloning a long glyph run or the
+        // whole frame here would make cancellation depend on document size.
+        let (mut dark_fill, mut dark_stroke);
+        let (fill, stroke) = if self.paper == PaperColorMode::DarkPaper {
+            dark_fill = text.fill.clone();
+            super::darken(&mut dark_fill);
+            dark_stroke = text.stroke.clone();
+            if let Some(s) = &mut dark_stroke {
+                super::darken(&mut s.paint);
+            }
+            (&dark_fill, dark_stroke.as_ref())
+        } else {
+            (&text.fill, text.stroke.as_ref())
+        };
+        let fast = match fill {
+            Paint::Solid(color)
+                if stroke.is_none()
+                    && !state.ts.has_skew()
+                    && state.ts.sx == state.ts.sy
+                    && (0.0..=96.).contains(&ppem) =>
+            {
+                Some((glyph_cache::run(&text.font, ppem), rgba(color)))
+            }
+            _ => None,
+        };
+        let (mut x, mut y) = (0., 0.);
+        for (i, g) in text.glyphs.iter().enumerate() {
+            if i % 32 == 0 {
+                self.active()?;
+            }
+            let ts = state.ts.pre_translate(
+                (x + g.x_offset.at(text.size).to_pt()) as f32,
+                (y - g.y_offset.at(text.size).to_pt()) as f32,
+            );
+            x += g.x_advance.at(text.size).to_pt();
+            y -= g.y_advance.at(text.size).to_pt();
+            let id = GlyphId(g.id);
+            if !should_outline(&text.font, id) {
+                if let Some(frame) = glyph_frame(&text.font, g.id) {
+                    self.render_frame(
+                        &frame.into(),
+                        State {
+                            ts: ts.pre_scale(scale, scale),
+                            ..state
+                        },
+                    )?;
+                }
+            } else if let Some((ref run, color)) = fast {
+                if let Some(bitmap) = run.bitmap(id, ts.tx, ts.ty) {
+                    self.blend(&bitmap, ts, color, state.clip);
+                }
+            } else {
+                let mut builder = Outline(PathBuilder::new(), scale);
+                if text.font.ttf().outline_glyph(id, &mut builder).is_some()
+                    && let Some(path) = builder.0.finish()
+                {
+                    self.path(
+                        State { ts, ..state },
+                        &path,
+                        Some(fill),
+                        stroke,
+                        FillRule::NonZero,
+                        true,
+                    )?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn blend(
+        &mut self,
+        bitmap: &pixglyph::Bitmap,
+        ts: Transform,
+        color: [u8; 4],
+        clip: Option<&Mask>,
+    ) {
+        let left = (ts.tx.floor() as i32).saturating_add(bitmap.left);
+        let top = (ts.ty.floor() as i32).saturating_add(bitmap.top);
+        let w = self.pixels.width() as i32;
+        let h = self.pixels.height() as i32;
+        let start = left.max(0);
+        let end = left.saturating_add(bitmap.width as i32).min(w);
+        if start >= end {
+            return;
+        }
+        let output = self.pixels.data_mut().as_chunks_mut::<4>().0;
+        for y in top.max(0)..top.saturating_add(bitmap.height as i32).min(h) {
+            let src = (y - top) as usize * bitmap.width as usize + (start - left) as usize;
+            let dst = (y * w + start) as usize;
+            for (i, p) in output[dst..dst + (end - start) as usize]
+                .iter_mut()
+                .enumerate()
+            {
+                let mul = |a: u32, b: u8| (a * u32::from(b) + 127) / 255;
+                let mut alpha = mul(u32::from(color[3]), bitmap.coverage[src + i]);
+                if let Some(mask) = clip {
+                    alpha = mul(alpha, mask.data()[dst + i]);
+                }
+                if alpha == 0 {
+                    continue;
+                }
+                for c in 0..3 {
+                    p[c] = ((alpha * u32::from(color[c]) + (255 - alpha) * u32::from(p[c]) + 127)
+                        / 255) as u8;
+                }
+                p[3] = (alpha + mul(255 - alpha, p[3])) as u8;
+            }
+        }
+    }
+
+    fn image(&mut self, state: State, image: &Image, size: Size) -> Option<()> {
+        self.active()?;
+        let Some(area) = sk::Rect::from_xywh(0., 0., pt(size.x), pt(size.y)) else {
+            return Some(());
+        };
+        if self.outside(state.ts, area, None) {
+            return Some(());
+        }
+        let (w, h) = extent(state.ts, size);
+        let nearest = image.scaling() == Smart::Custom(ImageScaling::Pixelated);
+        let texture = match image.kind() {
+            ImageKind::Pdf(pdf) => self.assets.texture(pdf, w, h, self.cancel)?,
+            ImageKind::Svg(svg) => {
+                let mut map = Pixmap::new(w, h)?;
+                let scale = Transform::from_scale(
+                    w as f32 / svg.width() as f32,
+                    h as f32 / svg.height() as f32,
+                );
+                resvg::render(svg.tree(), scale, &mut map.as_mut());
+                Arc::new(map)
+            }
+            ImageKind::Raster(raster) => {
+                use image::imageops::FilterType;
+                let src = raster.dynamic();
+                // A constant swatch is a common stand-in for a large backing
+                // layer. Avoid building a device-size intermediate for it.
+                if let Some(swatch) = src.as_rgba8()
+                    && let Some(first) = swatch.get_pixel_checked(0, 0)
+                    && swatch.pixels().all(|p| p == first)
+                {
+                    let [r, g, b, a] = first.0;
+                    let mut paint = sk::Paint::default();
+                    paint.set_color_rgba8(r, g, b, a);
+                    self.pixels.fill_rect(area, &paint, state.ts, state.clip);
+                    return self.active();
+                }
+                let filter = if nearest {
+                    FilterType::Nearest
+                } else if w < src.width() || h < src.height() {
+                    FilterType::Lanczos3
+                } else {
+                    FilterType::CatmullRom
+                };
+                let mut bytes = if src.width() == w && src.height() == h {
+                    src.to_rgba8()
+                } else {
+                    src.resize_exact(w, h, filter).into_rgba8()
+                }
+                .into_raw();
+                for pixel in bytes.as_chunks_mut::<4>().0 {
+                    let alpha = u16::from(pixel[3]);
+                    if alpha != 255 {
+                        for c in &mut pixel[..3] {
+                            *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+                        }
+                    }
+                }
+                Arc::new(Pixmap::from_vec(bytes, sk::IntSize::from_wh(w, h)?)?)
+            }
+        };
+        self.active()?;
+        let ts = state.ts.pre_scale(
+            pt(size.x) / texture.width() as f32,
+            pt(size.y) / texture.height() as f32,
+        );
+        let quality = if nearest {
+            sk::FilterQuality::Nearest
+        } else {
+            sk::FilterQuality::Bilinear
+        };
+        self.pixels.draw_pixmap(
+            0,
+            0,
+            texture.as_ref().as_ref(),
+            &sk::PixmapPaint {
+                quality,
+                ..Default::default()
+            },
+            ts,
+            state.clip,
+        );
+        self.active()
+    }
+}
+
+fn stroke_style(s: &FixedStroke) -> sk::Stroke {
+    sk::Stroke {
+        width: pt(s.thickness),
+        miter_limit: s.miter_limit.get() as f32,
+        line_cap: match s.cap {
+            LineCap::Round => sk::LineCap::Round,
+            LineCap::Square => sk::LineCap::Square,
+            LineCap::Butt => sk::LineCap::Butt,
+        },
+        line_join: match s.join {
+            LineJoin::Miter => sk::LineJoin::Miter,
+            LineJoin::Bevel => sk::LineJoin::Bevel,
+            LineJoin::Round => sk::LineJoin::Round,
+        },
+        dash: s.dash.as_ref().and_then(|d| {
+            let mut intervals: Vec<_> = d.array.iter().copied().map(pt).collect();
+            if intervals.len() % 2 == 1 {
+                intervals.extend_from_within(..);
+            }
+            sk::StrokeDash::new(intervals, pt(d.phase))
+        }),
+    }
+}
+
+struct Outline(PathBuilder, f32);
+impl OutlineBuilder for Outline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x * self.1, -y * self.1);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x * self.1, -y * self.1);
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        let s = self.1;
+        self.0.quad_to(a * s, -b * s, x * s, -y * s);
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        let s = self.1;
+        self.0.cubic_to(a * s, -b * s, c * s, -d * s, x * s, -y * s);
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+#[test]
+fn cancel_during_frame_stops_before_the_final_item() {
+    use std::time::Duration;
+    use typst::{layout::Point, syntax::Span};
+    let cancel = AtomicBool::new(false);
+    let size = Size::splat(Abs::pt(256.));
+    let mut frame = Frame::hard(size);
+    let item = FrameItem::Shape(Geometry::Rect(size).filled(Color::RED), Span::detached());
+    for _ in 0..8192 {
+        frame.push(Point::zero(), item.clone());
+    }
+    frame.push(
+        Point::zero(),
+        FrameItem::Shape(Geometry::Rect(size).filled(Color::BLUE), Span::detached()),
+    );
+    let mut renderer = Renderer {
+        cancel: &cancel,
+        assets: &ASSETS,
+        density: 1.,
+        paper: PaperColorMode::Standard,
+        pixels: Pixmap::new(256, 256).unwrap(),
+    };
+    std::thread::scope(|s| {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other = barrier.clone();
+        let flag = &cancel;
+        s.spawn(move || {
+            other.wait();
+            std::thread::sleep(Duration::from_millis(10));
+            flag.store(true, Ordering::Relaxed);
+        });
+        barrier.wait();
+        assert!(
+            renderer
+                .render_frame(&frame, State::root(Transform::identity(), size))
+                .is_none()
+        );
+        assert_eq!(&renderer.pixels.data()[..4], &rgba(&Color::RED));
+    });
+}

@@ -3,11 +3,9 @@
 </p>
 <p align="center">
   <a href="#功能">功能</a> ·
-  <a href="#架构">架构</a> ·
   <a href="#构建">构建</a> ·
-  <a href="#tinymist-lsp">Tinymist LSP</a> ·
-  <a href="#基准测试">基准测试</a> ·
   <a href="#设计与致谢">设计与致谢</a> ·
+  <a href="docs/README.md">文档</a> ·
   <a href="#许可">许可</a>
 </p>
 
@@ -34,31 +32,10 @@
 
 - **在正文里读公式和引文。** 行内直接显示矢量公式、`@cite` 文献标记、`@label` 交叉引用和 `#footnote` 脚注，编辑时展开源码。输入 `$` 时按 Typst 语境自动配对，光标落在中间（`$|$`）。中英文混输时，输入法预编辑文本与高亮、行内提示和折叠区域保持对齐。
 - **在长文档中双向定位。** 点击编辑器正文或按 **F4** 跳到光标对应的纸面位置，朱红色标记持续 950 ms。点击预览可返回源码，输入时自动跟随不闪烁。借鉴 Tinymist 的静默预览会在编译出错时保留上一次有效页面，亮度不变。
-- **跨章节重构。** [Tinymist](#tinymist-lsp) 提供补全、文档、类型推断提示和跨文件跳转。一次重命名可修改多个文件，也可以一步撤销。
+- **跨章节重构。** 内置 **Tinymist** 语言服务集成，提供 IntelliJ 风格语义补全、快速文档、参数信息、类型推断行内提示和跨文件跳转。一次重命名可修改多个文件，也可以一步撤销。
 - **搜索尚未保存的内容。** 工作区沿用 VS Code 的搜索与替换交互，利用 ripgrep 的 `grep-searcher` 和 `ignore::WalkParallel` 并行扫描。已打开的文件优先读取编辑器缓冲区。可使用正则捕获组、保留大小写（`AB`）并勾选替换范围。写入前用 BLAKE3 排除过期结果，每个文件单独原子替换。
 - **逐段审阅 AI 修改。** 用 `@file` 或选区标签附上上下文。Antigravity（AGY）和 DSH 通过 ACP 接入，Codex 使用 App-Server，Custom 可接入命令行工具。持久双向 JSON-RPC 会话传递请求、工具调用与审批。对话支持流式公式、Markdown 推理内容和 Syntect 内置的 75 套语法高亮，可展开工具调用卡片、逐块审阅行内差异。
 - **定位错误并导出。** 构建日志将 `[ERROR]` 与 `↳ hint:` 配对展示。点击诊断位置可跳转到源码，交给 AI 修复时可附上错误行及上下各两行。分段式性能概览浮层显示编译耗时、内存、工作线程与缓存用量。通过 `typstyle-core` 在进程内格式化源码，导出 PDF、PDF/A、PNG 或 SVG 时逐个原子写入文件。
-
-## 架构
-
-编辑器持有唯一可写文本。Typst 编译冻结的项目快照，预览按视口请求页面，导出使用选定的成功编译版本。Tinymist 作为独立进程提供语言服务。
-
-```text
-第 0 层   core · theme
-             │
-第 1 层   editor · preview · sidebar · export · ai
-             │
-第 2 层   app (GPUI) ── core LSP 客户端 ⇄ Tinymist v0.15.14
-```
-
-| 环节 | 实现方式 |
-| --- | --- |
-| [编辑](crates/editor/src/view/projection/tree.rs) | 持久化 Rope 保存文本，平衡行树记录源码行与折行之间的对应关系。局部编辑通过 `RowTree::edit` 拼接，期望时间复杂度为 O(log N)。 |
-| [行内渲染](docs/design/09-inline-vector-math-architecture.md) | 三层机制减少刷新闪烁。编辑器保留 `typst-render` 渲染的有效公式，维护语义标签表，并逐段校验隐藏的源码。MiTeX 将 LaTeX 公式转换为 Typst。 |
-| [编译](crates/core/src/compiler/) | 同一时刻只执行一次编译，用单调递增的版本号拦截过期结果。Typst 通过 `comemo` 复用计算。连续输入时自适应防抖 250–450 ms，旧的 `Arc<PagedDocument>` 交给后台线程回收。 |
-| [预览](crates/preview/src/layout/) | 后台线程按原生 DPI 光栅化，由 GPU 合成。页面不超过 32 MiB 且单边不超过 4,096 px 时整页替换，更大的页面分块渲染。LRU 缓存默认 1 GiB，可调至 2 GiB。 |
-
-**240 Hz** 是设计目标，每帧约 4.17 ms，其中前台工作耗时的 P99 预算为 3.5 ms。CPU 实测见[基准测试](#基准测试)，架构、视觉规范和贡献入口见[文档索引](docs/README.md)。
 
 ## 构建
 
@@ -74,6 +51,9 @@ cargo build --release --locked -p typeditor-app --all-features
 
 **macOS · Linux**
 
+> [!NOTE]
+> Typeditor 在架构与图形层设计上是原生跨平台（Windows / macOS / Linux）的，但由于作者目前没有 macOS 设备，暂无法在 macOS 上实际编译与测试。欢迎拥有 macOS 设备的社区开发者协助验证与反馈。
+
 ```sh
 sh scripts/build-tinymist.sh --out-dir target/release
 cargo build --release --locked -p typeditor-app --all-features
@@ -86,48 +66,6 @@ cargo build --release --locked -p typeditor-app --all-features
 
 ```sh
 cargo test --locked --workspace --all-features
-```
-
-## Tinymist LSP
-
-[PowerShell 脚本](scripts/build-tinymist.ps1)和 [Shell 脚本](scripts/build-tinymist.sh)从上游固定提交 `6675f020fad3` 构建 **v0.15.14**，使用上游锁文件。脚本将二进制文件的 SHA-256 写入 `tinymist.version`，复用缓存前重新校验。上述输出参数将语言服务器复制到 Release 主程序旁。若设置了 `CARGO_TARGET_DIR`，请同步调整输出路径与启动路径。
-
-Typeditor 启动语言服务时核对内置版本，通过 Windows 作业对象或 Unix 进程组管理整个进程树。底部 **Tinymist LSP** 面板显示实时日志。若找不到服务，请检查 **设置 → 工具链与 Tinymist LSP**。路径留空使用内置版本，也可指定兼容的 0.15.x 可执行文件绝对路径。
-
-| 操作 | 快捷键 |
-| --- | --- |
-| IntelliJ 风格 Lookup 补全，支持 `InsertReplaceEdit` | Ctrl+Space |
-| 快速文档（QuickDoc） | 悬停或 Ctrl+Q |
-| 参数信息（Parameter Info） | Ctrl+Shift+Space |
-| 转到定义 / 查找引用 | F12 / Shift+F12 |
-| 重命名 / 撤销跨文件重命名 | F2 / Ctrl+Z |
-| 代码操作 | Alt+Enter |
-
-行内提示显示推断类型和参数名。跨文件重命名在暂存修改前核对 BLAKE3 摘要，逐个原子替换文件，并将全部变更合并为一次可撤销事务。
-
-## 基准测试
-
-[长行基准报告](crates/bench/long-line.md)记录了中文“以行代段”文稿的编辑开销。测试在含行内公式的 **1 MiB** 单段中部进行，开启自动折行和小地图。环境为 Windows、Intel Core i7-13790F、rustc 1.101.0、Release 构建，每项操作采样 240 次。
-
-| 前台耗时 P99 | 插入 | 退格 | 滚动 |
-| --- | ---: | ---: | ---: |
-| 首轮 | 319.0 µs | 324.2 µs | 257.9 µs |
-| 复测 | 342.3 µs | 421.9 µs | 256.8 µs |
-
-两轮插入和退格耗时的 P99 约为 **0.32–0.42 ms**。首轮全部五组样本预热后行树重置 **0** 次，最大绝对滚动偏移 **0.000 px**。计时包含前台命令、排版和小地图几何计算，不含绘制、GPU 上传、屏幕呈现或输入法端到端延迟。
-
-[工作区搜索基准报告](crates/bench/search.md)记录了 Windows 下使用默认测试配置的实测结果。两组样本各计时一次。
-
-| 工作区搜索 | 耗时 |
-| --- | ---: |
-| 并行扫描 500 个 Typst 文件，命中 10,000 次 | 21.11 ms |
-| 100 个文件，从取消到结果流关闭 | 28.4µs |
-
-长行基准使用 Release 构建，搜索测试使用默认测试配置。比较耗时时请避开并行构建。
-
-```sh
-cargo test --release --locked -p typeditor-editor --all-features --lib long_line::stress -- --ignored --nocapture --test-threads=1
-cargo test --locked -p typeditor-core --lib search::tests -- --nocapture --test-threads=1
 ```
 
 ## 设计与致谢

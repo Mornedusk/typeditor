@@ -3,11 +3,9 @@
 </p>
 <p align="center">
   <a href="#features">Features</a> ·
-  <a href="#architecture">Architecture</a> ·
   <a href="#build">Build</a> ·
-  <a href="#tinymist-lsp">Tinymist LSP</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#design--credits">Design &amp; Credits</a> ·
+  <a href="docs/README.md">Docs</a> ·
   <a href="#license">License</a>
 </p>
 
@@ -34,31 +32,10 @@
 
 - **Read equations and references in place.** See inline vector math, `@cite` bibliography badges, `@label` references and `#footnote` chips. Move the caret into a chip to edit its source. Typst-aware pairing inserts both dollar signs (`$|$`). During Chinese and English input, IME preedit keeps highlighting, hints and folds aligned.
 - **Navigate a long manuscript.** Click in the editor or press **F4** to locate the caret on the page with a 950 ms vermilion marker. Click the preview to jump back to the source. Typing moves the preview without flashing a marker. Tinymist-inspired Quiet Preview keeps the last valid pages at full brightness while you fix a compilation error.
-- **Refactor across chapters.** [Tinymist](#tinymist-lsp) supplies completion, documentation, inferred hints and cross-file navigation. Rename a symbol across multiple files and undo the change in one step.
+- **Refactor across chapters.** Built-in **Tinymist** language server integration supplies IntelliJ-style completion, QuickDoc, parameter info, inferred inlay hints, and cross-file navigation. Rename a symbol across multiple files and undo the change in one step.
 - **Search unsaved changes.** VS Code–style workspace search uses ripgrep’s `grep-searcher` and `ignore::WalkParallel` across CPU cores. Open buffers take precedence over disk. Review regex captures, apply Preserve Case (`AB`) and replace selected matches. BLAKE3 checks reject stale results before writing. Each file replacement is atomic.
 - **Review AI suggestions.** Attach an `@file` or selection as an inline chip. Antigravity (AGY) and DSH use ACP, Codex uses App-Server, and Custom supports a CLI fallback. Persistent bidirectional JSON-RPC sessions relay tool calls and approvals. Read streaming math, Markdown reasoning and code with Syntect’s 75 bundled syntaxes, expand tool cards and review individual diff hunks.
 - **Diagnose and export.** Click a Build Log diagnostic to jump to its source, read `[ERROR]` and `↳ hint:` together, or request an AI fix with up to two lines of context on either side. The segmented Performance Overview HUD shows compilation, memory, workers and cache use. Format in process with `typstyle-core` and export PDF, PDF/A, PNG or SVG with atomic writes per output file.
-
-## Architecture
-
-The editor owns the writable text. Typst compiles a frozen project snapshot, the preview requests visible pages, and export uses the selected successful build. Tinymist runs alongside the app for language services.
-
-```text
-Layer 0   core · theme
-             │
-Layer 1   editor · preview · sidebar · export · ai
-             │
-Layer 2   app (GPUI) ── core LSP client ⇄ Tinymist v0.15.14
-```
-
-| Path | How the work is divided |
-| --- | --- |
-| [Editing](crates/editor/src/view/projection/tree.rs) | A persistent Rope holds the text. A balanced row tree maps source lines to wrapped rows. Local `RowTree::edit` splices take expected O(log N) time. |
-| [Inline rendering](docs/design/09-inline-vector-math-architecture.md) | Three layers prevent flicker during edits. The editor retains valid math rendered with `typst-render`, tracks semantic labels and checks each concealed span against the source. MiTeX converts LaTeX math to Typst. |
-| [Compilation](crates/core/src/compiler/) | One build runs at a time. Increasing generation numbers keep stale results out of the preview. Typst reuses work through `comemo`. Live edits debounce for 250–450 ms. A worker retires old `Arc<PagedDocument>` values. |
-| [Preview](crates/preview/src/layout/) | Workers rasterize at native DPI for GPU composition. Pages up to 32 MiB and 4,096 px per edge swap in whole. Larger pages use tiles. The LRU cache defaults to 1 GiB and can grow to 2 GiB. |
-
-**240 Hz** is the design target. A frame lasts about 4.17 ms, with a 3.5 ms P99 foreground budget. See the [benchmarks](#benchmarks) for measured CPU times and the [documentation index](docs/README.md) for architecture, visual specs and contributor entry points.
 
 ## Build
 
@@ -74,6 +51,9 @@ cargo build --release --locked -p typeditor-app --all-features
 
 **macOS · Linux**
 
+> [!NOTE]
+> Typeditor is designed to be natively cross-platform (Windows, macOS, and Linux) on Rust + GPUI. However, I do not have a macOS device, so macOS builds have not been compiled or tested on real hardware yet. Verification reports and fixes from macOS contributors are welcome.
+
 ```sh
 sh scripts/build-tinymist.sh --out-dir target/release
 cargo build --release --locked -p typeditor-app --all-features
@@ -86,48 +66,6 @@ Run the workspace tests with all features enabled.
 
 ```sh
 cargo test --locked --workspace --all-features
-```
-
-## Tinymist LSP
-
-The [PowerShell](scripts/build-tinymist.ps1) and [shell](scripts/build-tinymist.sh) scripts build **v0.15.14** from pinned upstream commit `6675f020fad3` with its lockfile. They record the binary’s SHA-256 in `tinymist.version` and check it before reusing a cached build. The output option above places the server beside the Release executable. If you set `CARGO_TARGET_DIR`, adjust both paths accordingly.
-
-Typeditor checks the bundled server version at startup and owns its process tree through a Windows Job Object or Unix process group. Check the **Tinymist LSP** drawer for live logs. If the server is missing, check **Settings → Toolchains & Tinymist LSP**. Leave the path blank for the bundled binary or select an absolute path to a compatible 0.15.x build.
-
-| Action | Shortcut |
-| --- | --- |
-| IntelliJ-style Lookup completion with `InsertReplaceEdit` | Ctrl+Space |
-| QuickDoc | Hover or Ctrl+Q |
-| Parameter Info | Ctrl+Shift+Space |
-| Go to Definition / Find References | F12 / Shift+F12 |
-| Rename / Undo multi-file rename | F2 / Ctrl+Z |
-| Code Actions | Alt+Enter |
-
-Inlay hints show inferred types and parameter names. Multi-file rename verifies BLAKE3 digests before staging changes, replaces files atomically and groups the edits into one undo transaction.
-
-## Benchmarks
-
-The [wrapped paragraph report](crates/bench/long-line.md) measures edits near the middle of a single **1 MiB** Chinese paragraph with inline math, soft wrapping and a minimap. Windows Release, Intel Core i7-13790F, rustc 1.101.0, 240 samples per command.
-
-| Foreground P99 | Insert | Backspace | Scroll |
-| --- | ---: | ---: | ---: |
-| Initial run | 319.0 µs | 324.2 µs | 257.9 µs |
-| Repeat run | 342.3 µs | 421.9 µs | 256.8 µs |
-
-Insertion and backspace took **0.32–0.42 ms** at P99 across the two runs. All five original fixtures recorded **0** row-tree resets after warmup and **0.000 px** maximum absolute scroll drift. The timer covers foreground CPU work including layout and minimap geometry. Painting, GPU uploads, presentation and end-to-end IME latency are outside its scope.
-
-The [workspace search report](crates/bench/search.md) records one run per fixture on Windows using the default test profile.
-
-| Workspace search | Elapsed time |
-| --- | ---: |
-| Parallel scan of 500 Typst files, 10,000 matches | 21.11 ms |
-| Cancellation to stream close, 100 files | 28.4µs |
-
-Run the editor benchmark in Release and the search tests in the default test profile. Avoid concurrent builds when comparing timings.
-
-```sh
-cargo test --release --locked -p typeditor-editor --all-features --lib long_line::stress -- --ignored --nocapture --test-threads=1
-cargo test --locked -p typeditor-core --lib search::tests -- --nocapture --test-threads=1
 ```
 
 ## Design & Credits

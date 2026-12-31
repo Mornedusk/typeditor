@@ -600,6 +600,9 @@ impl EditorView {
             return;
         }
         let changed = self.ends() != (a, h) || self.selection.rev != self.rev;
+        if changed && (!self.folded.is_empty() || self.analysis.atoms.iter().len() != 0) {
+            self.projection.replacements_changed();
+        }
         self.selection.anchor_utf8 = a;
         self.selection.head_utf8 = h;
         self.selection.rev = self.rev;

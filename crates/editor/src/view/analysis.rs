@@ -90,6 +90,7 @@ pub(super) struct State {
     pub atoms: AtomStore,
     labels: Arc<parking_lot::Mutex<semantic::SemanticLabelTable>>,
     pub hints: Vec<inlay::Hint>,
+    pub covered: Option<Range<usize>>,
     pub incomplete: Vec<Range<usize>>,
     pub images: Vec<(Range<usize>, String)>,
 }
@@ -120,7 +121,20 @@ impl State {
     pub fn edit(&mut self, edit: &buffer::EditShift, cx: &mut App) {
         self.refresh();
         self.incomplete.retain_mut(|r| edit.range(r));
-        self.hints.retain_mut(|hint| edit.hint(&mut hint.at));
+        let first = self
+            .hints
+            .partition_point(|hint| hint.at < edit.removed.start);
+        self.hints
+            .extract_if(first.., |hint| !edit.hint(&mut hint.at))
+            .for_each(drop);
+        if let Some(covered) = &mut self.covered {
+            if !edit.hint(&mut covered.start) {
+                covered.start = edit.removed.start;
+            }
+            if !edit.hint(&mut covered.end) {
+                covered.end = edit.removed.start + edit.inserted;
+            }
+        }
         self.images.retain_mut(|(source, _)| edit.range(source));
         if edit.gaps.is_empty() {
             self.atoms.edit(edit.removed.clone(), edit.inserted, cx);
@@ -413,7 +427,7 @@ impl Candidates {
 }
 
 /// Ten context lines are cheap only on short paragraphs. Bound the source
-/// parsed for styles, hints and math together, so edits never have to shift
+/// parsed for styles and math together, so edits never have to shift
 /// an entire chapter of offscreen spans. Align overscan to stable blocks to
 /// avoid cancelling the worker on every sub-row scroll.
 pub(super) fn analysis_range(
@@ -440,6 +454,7 @@ impl EditorView {
         }
         let old = std::mem::replace(&mut self.analysis.provider, provider);
         self.analysis.reset(cx);
+        self.projection.replacements_changed();
         self.ide.dismiss();
         let cache = self.analysis.compiler.take();
         cx.background_spawn(async move { drop((old, cache)) })
@@ -471,6 +486,7 @@ impl EditorView {
         }
         self.analysis.config = config;
         self.analysis.reset(cx);
+        self.projection.replacements_changed();
         self.ide.leave();
         cx.notify();
     }
@@ -493,10 +509,10 @@ impl EditorView {
             Some(p) => p.source_window(src.len(), visible),
             None => visible,
         };
-        self.request_hints(visible.clone(), cx);
-        let src = &self.committed;
         let first = src.offset_to_point(visible.start.min(src.len())).row;
         let last = src.offset_to_point(visible.end.min(src.len())).row;
+        self.request_hints(first..last + 1, cx);
+        let src = &self.committed;
         let range = analysis_range(src, &visible, first..last + 1);
         let cursor = self.selection().head_utf8;
         let request = (self.rev, range.clone(), (!self.composing).then_some(cursor));
@@ -581,16 +597,22 @@ impl EditorView {
             let (parser, mut result, folds, visual, mini, clusters) = work.await;
             let _ = view.update(cx, move |this, cx| {
                 if this.document_epoch != epoch {
-                    cx.background_spawn(async move { drop(parser) }).detach();
+                    cx.background_spawn(async move { drop((parser, mini)) })
+                        .detach();
                     return;
                 }
                 this.parser = Some(parser);
                 if let Some(lines) = &result.reparsed {
                     this.chrome.map.invalidate(lines);
                 }
-                if this.rev == result.request.rev {
+                if this.rev != result.request.rev {
+                    if mini.is_some() {
+                        cx.background_spawn(async move { drop(mini) }).detach();
+                    }
+                } else {
                     if let Some(clusters) = clusters {
                         this.clusters.install(clusters);
+                        this.projection.replacements_changed();
                     }
                     if let Some(mini) = mini {
                         this.chrome.map.install(mini, cx);
@@ -733,6 +755,7 @@ impl EditorView {
                         state.ready = Some(key);
                         retire_images(&state.atoms.0, &atoms, None, cx);
                         state.atoms = AtomStore(atoms);
+                        this.projection.replacements_changed();
                         state.images = images;
                     }
                 } else {

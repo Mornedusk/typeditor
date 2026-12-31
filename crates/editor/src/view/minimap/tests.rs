@@ -142,9 +142,9 @@ fn resized_strip_retains_native_backing_until_new_columns_are_installed() {
     let (text, parser, colors) = setup("abc\ntext\n");
     let mut cache = Cache::default();
     show(&mut cache, 0..text.lines_len());
-    app.update(|cx| {
-        for width in [87., 117., 75.] {
-            let previous = cache.chunks.get(&0).map(|c| Arc::downgrade(&c.image));
+    for width in [87., 117., 75.] {
+        let previous = cache.chunks.get(&0).map(|c| Arc::downgrade(&c.image));
+        app.update(|cx| {
             cache.set_geometry(point(px(0.), px(0.)), width);
             let request = cache.request(1., colors, 2).unwrap();
             let style = cache.style.clone().unwrap();
@@ -155,11 +155,13 @@ fn resized_strip_retains_native_backing_until_new_columns_are_installed() {
                 assert!(cache.cached(0, &cache.layout.rows, &style).is_none());
             }
             cache.install(request.render(&text, &parser), cx);
-            assert!(previous.is_none_or(|old| old.upgrade().is_none()));
+            assert!(previous.as_ref().is_none_or(|old| old.upgrade().is_some()));
             let fresh = cache.cached(0, &cache.layout.rows, &style).unwrap();
             assert_eq!(fresh.image.size(0).width.0, width as i32);
-        }
-    });
+        });
+        app.run_until_parked();
+        assert!(previous.is_none_or(|old| old.upgrade().is_none()));
+    }
 }
 
 #[test]
@@ -235,13 +237,18 @@ fn loaded_faces_follow_the_user_font_and_ordered_fallbacks() {
     families.primary = "Libertinus Serif".into();
     glyphs.select(&families);
     assert_eq!(fallback, glyphs.mask('M', cell, false).unwrap());
-    // The embedded Typst fonts do not include Han. When the system has
-    // CJK faces, ensure the resolved outlines have distinct stroke density.
-    let wide = grid.cell(0, 0, 2);
-    if let Some(first) = glyphs.mask('一', wide, false).map(<[u8]>::to_vec) {
+    for scale in [1., 1.25, 1.5, 2.] {
+        let wide = Grid::new(point(px(0.), px(0.)), scale, 0.).cell(0, 0, 2);
+        let first = glyphs
+            .mask('一', wide, false)
+            .expect("thin stroke")
+            .to_vec();
         let second = glyphs.mask('中', wide, false).expect("CJK fallback");
-        assert!(first.iter().any(|&a| a > 0) && second.iter().any(|&a| a > 0));
-        assert_ne!(first, second);
+        assert_eq!(second.len(), wide.width * wide.height);
+        let ink = |pixels: &[u8]| pixels.iter().map(|&a| usize::from(a)).sum::<usize>();
+        assert!(ink(&first) > 0 && ink(&first) < ink(second));
+        let peak = second.iter().copied().max().expect("coverage");
+        assert!(second.iter().any(|&a| a > 0 && a < peak));
     }
 }
 
@@ -373,7 +380,7 @@ fn edited_strip_remains_paintable_until_replacement_and_releases_the_old_image()
     let (next, changed, _) = setup("xyz\ntext\n");
     let mut cache = Cache::default();
     show(&mut cache, 0..old.lines_len());
-    app.update(|cx| {
+    let retired = app.update(|cx| {
         let first = cache.request(1., colors, 2).unwrap().render(&old, &parser);
         let retired = Arc::downgrade(&first.0[0].image);
         cache.install(first, cx);
@@ -390,14 +397,17 @@ fn edited_strip_remains_paintable_until_replacement_and_releases_the_old_image()
         assert_eq!(stale.image.id, id);
         assert!(cache.cached(0, &cache.layout.rows, &style).is_none());
         cache.install(pending, cx);
-        assert!(retired.upgrade().is_none());
+        assert!(retired.upgrade().is_some());
         let fresh = cache.cached(0, &cache.layout.rows, &style).unwrap();
         assert_ne!(fresh.image.id, id);
         assert!(!fresh.stale);
         cache.layout.rows[0].end = 1;
         assert!(cache.cached(0, &cache.layout.rows, &style).is_none());
         assert!(cache.paintable(0, &style).is_some());
+        retired
     });
+    app.run_until_parked();
+    assert!(retired.upgrade().is_none());
 }
 
 #[test]

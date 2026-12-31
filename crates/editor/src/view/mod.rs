@@ -59,7 +59,16 @@ use typeditor_theme::contracts::{
     I18nBundle, LayoutMetrics, SyntaxColorTokens, SyntaxRole, TextKey, ThemeProvider, Translator,
     UiColorTokens,
 };
+use typst_kit::fonts::{self, FontStore};
 use typst_syntax::Source;
+
+// Both background consumers use the same immutable, binary-backed faces.
+// Project and system font discovery belongs to the compiler's world.
+static EMBEDDED_FONTS: std::sync::LazyLock<FontStore> = std::sync::LazyLock::new(|| {
+    let mut fonts = FontStore::new();
+    fonts.extend(fonts::embedded());
+    fonts
+});
 
 pub use crate::{InlayHintsConfig, LspEditorEvent};
 pub use buffer::{WorkspaceBufferEdit, WorkspaceHistoryAction, WorkspaceHistoryRequest};
@@ -488,7 +497,7 @@ impl EditorView {
         self.find = Default::default();
         self.ide.dismiss();
         self.ide.reset_document();
-        self.analysis.hints = Vec::new();
+        self.reset_hints(cx);
         self.analysis.incomplete = Vec::new();
         self.clear_diagnostics();
         self.set_preview_snapshot(None, cx);
@@ -570,6 +579,7 @@ impl EditorView {
                 self.ide.dismiss();
                 self.ide.reset_document();
                 self.analysis.reset(cx);
+                self.projection.replacements_changed();
                 self.clear_diagnostics();
             } else {
                 self.analysis.refresh();
@@ -697,11 +707,11 @@ impl EditorView {
         if start >= end {
             return false;
         }
+        if folded && intersects(&self.selection, &(start..end)) {
+            return false;
+        }
         self.folded.retain(|r| r.start != start);
         if folded {
-            if intersects(&self.selection, &(start..end)) {
-                return false;
-            }
             self.folded.push(start..end);
             self.folded.sort_unstable_by_key(|r| r.start);
         }

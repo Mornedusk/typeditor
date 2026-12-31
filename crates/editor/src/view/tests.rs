@@ -333,6 +333,7 @@ pub(super) fn hints_at(
         }))
         .collect();
     v.analysis.hints.sort_by_key(|h| h.at);
+    v.projection.replacements_changed();
     cx.notify();
 }
 

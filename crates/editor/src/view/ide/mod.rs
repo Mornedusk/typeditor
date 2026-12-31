@@ -157,7 +157,7 @@ impl EditorView {
         self.ide.retire(None, cx);
         self.ide.reset_document();
         self.ide.binding = client.zip(path);
-        self.analysis.hints = Vec::new();
+        self.reset_hints(cx);
         cx.notify();
     }
 

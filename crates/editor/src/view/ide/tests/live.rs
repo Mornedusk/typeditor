@@ -33,8 +33,7 @@ fn wait(visual: &mut VisualTestContext, mut ready: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-fn live_tinymist_editor_requests_and_events() {
+fn workspace(name: &str) -> Option<Workspace> {
     let binary = std::env::var_os("TYPEDITOR_TINYMIST_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("D:/projects/typeditor/target/sidecar/tinymist.exe"));
@@ -43,11 +42,11 @@ fn live_tinymist_editor_requests_and_events() {
             "Live editor test skipped, no sidecar at {}",
             binary.display()
         );
-        return;
+        return None;
     }
-    let root = std::env::temp_dir().join(format!("typeditor-lsp-ui-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("typeditor-lsp-{name}-{}", std::process::id()));
     fs::create_dir(&root).expect("isolated workspace");
-    let workspace = Workspace {
+    Some(Workspace {
         client: LspClient::start(
             &root,
             LspConfig {
@@ -56,6 +55,98 @@ fn live_tinymist_editor_requests_and_events() {
             },
         ),
         root,
+    })
+}
+
+#[test]
+fn live_eager_hints_scroll_without_rpc_and_typing_refreshes_once() {
+    let Some(workspace) = workspace("hints") else {
+        return;
+    };
+    let client = &workspace.client;
+    let path = workspace.root.join("main.typ");
+    let call = "#calc(1, 2)\n";
+    let source = format!(
+        "#let calc(left, right) = left + right\n{}",
+        call.repeat(100)
+    );
+    fs::write(&path, &source).expect("main.typ");
+    client
+        .open_document(&path, source.as_str())
+        .expect("open main");
+    client.set_main_file(Some(path.clone())).expect("main");
+    let (mut app, mut visual, editor) = mounted(&source);
+    let count = || {
+        client
+            .logs_since(0)
+            .iter()
+            .filter(|e| e.level == LspLogLevel::Request && e.method == "textDocument/inlayHint")
+            .count()
+    };
+    editor.update(&mut app, |v, cx| {
+        v.set_lsp_client(Some(client.clone()), Some(path.clone()), cx)
+    });
+    wait(&mut visual, || {
+        app.read(|cx| editor.read(cx).analysis.covered.is_some())
+    });
+    let original = app.read(|cx| editor.read(cx).analysis.hints.clone());
+    assert_eq!(count(), 1);
+    let last = source.rfind("1, 2").unwrap();
+    assert!(original.iter().any(|h| h.at == last));
+    for line in [99, 40, 2] {
+        editor.update(&mut app, |v, cx| {
+            v.projection.seek_line(&v.committed, line);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(300));
+        visual.run_until_parked();
+        app.read(|cx| {
+            let v = editor.read(cx);
+            assert_eq!(v.analysis.hints, original);
+            assert!(
+                v.projection
+                    .rows()
+                    .flat_map(|(r, _)| &r.pieces)
+                    .any(|p| matches!(p.ink, projection::Ink::Hint(..)))
+            );
+        });
+        assert_eq!(count(), 1);
+    }
+    for i in 1..=2 {
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                assert!(v.insert_text(Some(0..0), " ", w, cx));
+                client
+                    .change_document(&path, v.snapshot())
+                    .expect("didChange");
+                assert_eq!(v.analysis.hints.len(), original.len());
+                assert!(v.analysis.hints.iter().any(|h| h.at == last + i));
+            })
+        });
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(150));
+        visual.run_until_parked();
+        assert_eq!(count(), 1);
+    }
+    wait(&mut visual, || {
+        count() == 2
+            && client
+                .logs_since(0)
+                .iter()
+                .filter(|e| {
+                    e.level == LspLogLevel::Response && e.method == "textDocument/inlayHint"
+                })
+                .count()
+                == 2
+    });
+    assert_eq!(count(), 2);
+}
+
+#[test]
+fn live_tinymist_editor_requests_and_events() {
+    let Some(workspace) = workspace("ui") else {
+        return;
     };
     let client = &workspace.client;
     let path = workspace.root.join("main.typ");

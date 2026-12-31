@@ -281,7 +281,16 @@ impl Shaper<'_> {
         let length = (size / step).ceil() as usize;
         let old = previous.filter(|g| {
             let (spans, items) = self.parts(g.band.clone());
-            g.items == items && g.spans.iter().eq(exposed(spans, items))
+            if g.replacements_epoch.get() != self.replacements_epoch {
+                if g.items
+                    != super::super::band_items(self.view, &self.hint_cursor, &g.band, items)
+                        .as_ref()
+                {
+                    return false;
+                }
+                g.replacements_epoch.set(self.replacements_epoch);
+            }
+            g.spans.iter().eq(exposed(spans, &g.items))
         });
         if let Some(g) = old {
             let (lo, hi) = extent(g, wrapped);

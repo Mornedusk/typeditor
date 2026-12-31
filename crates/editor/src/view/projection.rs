@@ -23,6 +23,13 @@ use std::{
 };
 use tree::{Metrics, RowTree};
 
+#[cfg(test)]
+thread_local! {
+    static METRIC_RESOLVES: Cell<usize> = const { Cell::new(0) };
+    static REPLACEMENT_BUILDS: Cell<usize> = const { Cell::new(0) };
+    static HINT_SLICES: Cell<usize> = const { Cell::new(0) };
+}
+
 #[derive(Clone)]
 struct Replacement {
     source: Range<usize>,
@@ -65,6 +72,8 @@ fn outermost(ranges: &mut Vec<Replacement>) {
 }
 
 fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
+    #[cfg(test)]
+    REPLACEMENT_BUILDS.set(REPLACEMENT_BUILDS.get() + 1);
     result.clear();
     result.extend(view.visible_folds().map(|source| Replacement {
         source,
@@ -104,26 +113,113 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
         }));
         outermost(result);
     }
-    let count = result.len();
-    for hint in &view.analysis.hints {
+}
+
+/// Layout walks contiguous groups in both directions from a scroll anchor.
+/// Seek once on a jump, then reuse the preceding slice boundary. Never
+/// linearly seek through source hidden by a fold or IME replacement.
+#[derive(Default)]
+struct HintCursor(Cell<usize>);
+
+impl HintCursor {
+    fn slice<'a>(
+        &self,
+        hints: &'a [super::inlay::Hint],
+        source: Range<usize>,
+        concealed: bool,
+    ) -> &'a [super::inlay::Hint] {
+        let i = self.0.get();
+        let (before, after) = hints.split_at(i);
+        if !concealed
+            && before.last().is_none_or(|h| h.at < source.start)
+            && after.first().is_none_or(|h| h.at >= source.start)
+        {
+            let n = after.iter().take_while(|h| h.at <= source.end).count();
+            self.0.set(i + n);
+            return &after[..n];
+        }
+        if !concealed
+            && before.last().is_none_or(|h| h.at <= source.end)
+            && after.first().is_none_or(|h| h.at > source.end)
+        {
+            let n = before
+                .iter()
+                .rev()
+                .take_while(|h| h.at >= source.start)
+                .count();
+            self.0.set(i - n);
+            return &before[i - n..];
+        }
+        let first = hints.partition_point(|h| h.at < source.start);
+        let end = hints.partition_point(|h| h.at <= source.end);
+        self.0.set(if end <= i { first } else { end });
+        &hints[first..end]
+    }
+}
+
+// Hints cannot join lines or affect long-line slot estimates. Merge them
+// only into the exact band we are shaping, including a hint at end of line.
+// Both inputs are already sorted, including after an IME projection.
+fn band_items<'a>(
+    view: &EditorView,
+    cursor: &HintCursor,
+    band: &Range<usize>,
+    mut items: &'a [Replacement],
+) -> std::borrow::Cow<'a, [Replacement]> {
+    let hints = &view.analysis.hints;
+    if hints.is_empty() {
+        return items.into();
+    }
+    #[cfg(test)]
+    HINT_SLICES.set(HINT_SLICES.get() + 1);
+    let source = view.preedit.as_ref().map_or_else(
+        || band.clone(),
+        |p| p.source_window(view.committed.len(), band.clone()),
+    );
+    let mut pending = cursor.slice(hints, source, !items.is_empty() || view.composing);
+    if pending.is_empty() {
+        return items.into();
+    }
+    let shift = view.display_shift();
+    let mut merged = Vec::new();
+    while let Some((hint, rest)) = pending.split_first() {
+        pending = rest;
         let mut at = hint.at;
         if !shift.hint(&mut at) {
+            pending = &pending[pending.partition_point(|h| h.at < shift.removed.end)..];
             continue;
         }
-        let i = result[..count].partition_point(|r| r.source.end <= at);
-        if (i < count && result[i].source.start <= at)
-            || (!view.composing && !view.review.touching(at..at).is_empty())
+        if at < band.start || at > band.end {
+            continue;
+        }
+        while let Some((item, rest)) = items.split_first() {
+            if item.source.end > at {
+                break;
+            }
+            merged.push(item.clone());
+            items = rest;
+        }
+        if let Some(item) = items.first()
+            && item.source.start <= at
         {
+            // Jump over the hidden body of a multiline fold.
+            let stop = view.preedit.as_ref().map_or(item.source.end, |p| {
+                p.source_window(view.committed.len(), item.source.clone())
+                    .end
+            });
+            pending = &pending[pending.partition_point(|h| h.at < stop)..];
             continue;
         }
-        result.push(Replacement {
+        if !view.composing && !view.review.touching(at..at).is_empty() {
+            continue;
+        }
+        merged.push(Replacement {
             source: at..at,
             visual: ReplacementKind::Atom(AtomVisual::Hint(hint.label.clone(), hint.kind)),
         });
     }
-    if result.len() > count {
-        result.sort_unstable_by_key(|r| r.source.start);
-    }
+    merged.extend_from_slice(items);
+    merged.into()
 }
 
 /// Connected components of source lines joined by multiline replacements.
@@ -264,6 +360,7 @@ impl Row {
 }
 
 struct Group {
+    replacements_epoch: Cell<u64>,
     first: usize,
     metrics: Metrics,
     band: Range<usize>,
@@ -326,6 +423,8 @@ pub(super) struct SourceProjection {
     joined: Vec<Range<usize>>,
     next_joined: Vec<Range<usize>>,
     replacements: Vec<Replacement>,
+    replacements_epoch: u64,
+    cached_epoch: Option<u64>,
     frame: VecDeque<Rc<Group>>,
     next_frame: VecDeque<Rc<Group>>,
     tops: Vec<f64>,
@@ -339,7 +438,7 @@ pub(super) struct SourceProjection {
     caret: usize,
     pub viewport: Bounds<Pixels>,
     pub gutter: f32,
-    scale: f32,
+    font_metrics: Option<shape::FontMetrics>,
     font: Option<gpui::Font>,
 }
 
@@ -439,10 +538,16 @@ impl SourceProjection {
     }
 
     pub fn invalidate(&mut self) {
+        self.replacements_changed();
         self.dirty = true;
     }
 
+    pub fn replacements_changed(&mut self) {
+        self.replacements_epoch = self.replacements_epoch.wrapping_add(1);
+    }
+
     pub fn edit(&mut self, old: &Rope, replaced: Range<usize>, new: &Rope) {
+        self.replacements_changed();
         // Keep the viewport fixed for local typing, paste and history. Only
         // offscreen changes should translate a surviving screen anchor.
         let visible = self
@@ -689,8 +794,34 @@ impl SourceProjection {
         let text = view.text();
         let head = view.selection.head_utf8.min(text.len());
         let mut items = std::mem::take(&mut self.replacements);
-        replacements(view, &mut items);
-        let shape = Shaper::new(view, window, bounds, font.clone(), &items);
+        let changed = self.cached_epoch != Some(self.replacements_epoch);
+        if changed {
+            replacements(view, &mut items);
+            self.cached_epoch = Some(self.replacements_epoch);
+        }
+        let size = view.palette.metrics.editor_font_size;
+        let metrics = match &self.font_metrics {
+            Some(m)
+                if self.font.as_ref() == Some(&font) && m.matches(size, window.scale_factor()) =>
+            {
+                m
+            }
+            _ => {
+                self.dirty = true;
+                self.font = Some(font.clone());
+                self.font_metrics
+                    .insert(shape::FontMetrics::resolve(&font, size, window))
+            }
+        };
+        let shape = Shaper::new(
+            view,
+            window,
+            bounds,
+            font,
+            metrics,
+            &items,
+            self.replacements_epoch,
+        );
         let resized = self.viewport.size.width != shape.viewport.size.width;
         let anchor = std::mem::take(&mut self.anchor);
         let lock = match anchor {
@@ -700,12 +831,8 @@ impl SourceProjection {
             ViewAnchor::Infer => self.lock(head),
         };
         let total = self.tree.total();
-        if self.dirty
-            || total.lines != text.lines_len()
-            || total.bytes != text.len()
-            || self.font.as_ref() != Some(&font)
-            || self.scale != window.scale_factor()
-        {
+        let reset = self.dirty || total.lines != text.lines_len() || total.bytes != text.len();
+        if reset {
             self.frame.clear();
             self.joined.clear();
             self.tree.reset(text, f64::from(shape.step));
@@ -715,13 +842,13 @@ impl SourceProjection {
             self.frame.clear();
             self.upstream = None;
         }
-        self.font = Some(font);
-        self.scale = window.scale_factor();
         self.viewport = shape.viewport;
         self.gutter = f32::from(shape.viewport.left() - bounds.left());
         self.caret = head;
         self.dirty = false;
-        self.sync_groups(text, &items, f64::from(shape.step));
+        if changed || reset {
+            self.sync_groups(text, &items, f64::from(shape.step));
+        }
         let height = f64::from(f32::from(bounds.size.height)).max(1.);
         let margin = f64::from(shape.step) * 2.;
         let reveal = self.pending.take();
@@ -797,7 +924,6 @@ impl SourceProjection {
             // Preserve every on-screen baseline as estimates above resolve.
             self.scroll_y += self.prepend_group(&shape, &mut frame, &mut start);
         }
-        items.clear();
         self.replacements = items;
         std::mem::swap(&mut self.frame, &mut frame);
         frame.clear();
@@ -1022,6 +1148,7 @@ mod tests {
             ..Default::default()
         };
         projection.frame.push_back(Rc::new(Group {
+            replacements_epoch: Cell::default(),
             first: 0,
             band: range.clone(),
             skipped: 0,

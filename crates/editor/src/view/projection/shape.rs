@@ -208,7 +208,41 @@ pub(in crate::view) fn color(colors: SyntaxColorTokens, role: SyntaxRole) -> u32
     }
 }
 
+pub(super) struct FontMetrics {
+    size: u32,
+    scale: u32,
+    digit: f32,
+    space: f32,
+    ascent: f32,
+    descent: f32,
+}
+
+impl FontMetrics {
+    pub fn matches(&self, size: f32, scale: f32) -> bool {
+        self.size == size.to_bits() && self.scale == scale.to_bits()
+    }
+
+    pub fn resolve(font: &Font, size: f32, window: &Window) -> Self {
+        #[cfg(test)]
+        super::METRIC_RESOLVES.set(super::METRIC_RESOLVES.get() + 1);
+        let system = window.text_system();
+        let id = system.resolve_font(font);
+        let advance = |ch| f32::from(system.layout_width(id, px(size), ch));
+        Self {
+            size: size.to_bits(),
+            scale: window.scale_factor().to_bits(),
+            digit: ('0'..='9').map(advance).fold(1., f32::max),
+            space: advance(' ').max(1.),
+            ascent: f32::from(system.ascent(id, px(size))),
+            descent: f32::from(system.descent(id, px(size))),
+        }
+    }
+}
+
 pub(super) struct Shaper<'a> {
+    view: &'a EditorView,
+    hint_cursor: super::HintCursor,
+    replacements_epoch: u64,
     pub text: &'a Rope,
     pub viewport: Bounds<Pixels>,
     pub step: f32,
@@ -237,14 +271,13 @@ impl<'a> Shaper<'a> {
         window: &'a Window,
         bounds: Bounds<Pixels>,
         font: Font,
+        metrics: &FontMetrics,
         items: &'a [Replacement],
+        replacements_epoch: u64,
     ) -> Self {
         let text = view.text();
         let size_px = view.palette.metrics.editor_font_size;
-        let system = window.text_system();
-        let id = system.resolve_font(&font);
-        let advance = |ch| f32::from(system.layout_width(id, px(size_px), ch));
-        let digit = ('0'..='9').map(advance).fold(1., f32::max);
+        let digit = metrics.digit;
         let digits = (text.lines_len().max(1).ilog10() + 1).max(4);
         let review = (!view.composing && !view.review.0.is_empty()).then_some(&view.review);
         let gutter = px(
@@ -257,6 +290,9 @@ impl<'a> Shaper<'a> {
             size(width, bounds.size.height),
         );
         Self {
+            view,
+            hint_cursor: Default::default(),
+            replacements_epoch,
             text,
             viewport,
             review,
@@ -266,7 +302,7 @@ impl<'a> Shaper<'a> {
             font,
             size: size_px,
             advance: digit,
-            tab: advance(' ').max(1.) * view.typography.as_ref().map_or(2, |t| t.tab_width) as f32,
+            tab: metrics.space * view.typography.as_ref().map_or(2, |t| t.tab_width) as f32,
             limit: if view.soft_wrap {
                 (f32::from(width) - 8.).max(1.)
             } else {
@@ -275,17 +311,16 @@ impl<'a> Shaper<'a> {
             colors: view.palette.syntax,
             spans: view.preedit.as_ref().map_or(&view.spans, |p| &p.spans),
             items,
-            ascent: f32::from(system.ascent(id, px(size_px))),
-            descent: f32::from(system.descent(id, px(size_px))),
+            ascent: metrics.ascent,
+            descent: metrics.descent,
         }
     }
 
     fn parts(&self, Range { start, end }: Range<usize>) -> (&[SyntaxSpan], &[Replacement]) {
         let a = self.spans.partition_point(|s| s.range_utf8.end <= start);
         let b = self.spans.partition_point(|s| s.range_utf8.start < end);
-        let i = self.items.partition_point(|s| {
-            s.source.end < start || s.source.end == start && !s.source.is_empty()
-        });
+        // Zero-width hints are merged only after this structural slice.
+        let i = self.items.partition_point(|s| s.source.end <= start);
         let j = self.items.partition_point(|s| s.source.start < end);
         (&self.spans[a..b.max(a)], &self.items[i..j.max(i)])
     }
@@ -343,6 +378,7 @@ impl<'a> Shaper<'a> {
 
     fn build(&self, lines: &Range<usize>, band: Range<usize>, origin: f64, tail: usize) -> Group {
         let (spans, items) = self.parts(band.clone());
+        let items = super::band_items(self.view, &self.hint_cursor, &band, items).into_owned();
         let start = band.start;
         let end = band.end;
         let first_line = if start == self.text.line_start_offset(lines.start) {
@@ -365,7 +401,7 @@ impl<'a> Shaper<'a> {
             width: 0.,
         };
         let mut at = start;
-        for item in items {
+        for item in &items {
             layout.text(at..item.source.start);
             layout.atom(item);
             at = item.source.end;
@@ -412,14 +448,15 @@ impl<'a> Shaper<'a> {
             },
         };
         Group {
+            replacements_epoch: self.replacements_epoch.into(),
             first: lines.start,
             band,
             skipped,
             reversed: false,
             metrics,
             rows: layout.rows,
-            spans: exposed(spans, items).cloned().collect(),
-            items: items.to_vec(),
+            spans: exposed(spans, &items).cloned().collect(),
+            items,
         }
     }
 }

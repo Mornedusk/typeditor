@@ -120,6 +120,27 @@ impl OutlineBuilder for Outline {
     }
 }
 
+/// Integrate a centered ink bar over each device pixel. Leave air between
+/// adjacent cells, with lighter coverage than a solid glyph bounding box.
+pub(super) fn wide_bar(cell: Cell, thin: bool) -> Box<[u8]> {
+    let scale = f32::from_bits(cell.scale);
+    let [dx, dy] = cell.phase.map(f32::from_bits);
+    let center = super::PITCH as f32 * scale * 0.5;
+    let half = super::EM * scale * 0.5;
+    let coverage = |i: usize, phase: f32, radius: f32| {
+        let pos = center + phase - i as f32;
+        ((pos + radius).min(1.) - (pos - radius).max(0.)).max(0.)
+    };
+    let mut pixels = Vec::with_capacity(cell.width * cell.height);
+    for y in 0..cell.height {
+        let height = coverage(y, dy, if thin { half * 0.25 } else { half });
+        for x in 0..cell.width {
+            pixels.push((coverage(x, dx, half) * height * 112.).round() as u8);
+        }
+    }
+    pixels.into()
+}
+
 pub(super) fn raster(face: &Face<'_>, id: GlyphId, cell: Cell, mark: bool) -> Box<[u8]> {
     let scale = f32::from_bits(cell.scale) * SAMPLES as f32;
     let [dx, dy] = cell.phase.map(|v| f32::from_bits(v) * SAMPLES as f32);

@@ -143,6 +143,18 @@ impl Request {
 
 pub(super) struct ResultStrip(Vec<Chunk>);
 
+// GPUI can queue an Arc for a window currently being updated. Keep a lease
+// until those GPU retirements have run, then release the full batch off-thread.
+fn retire_chunks(chunks: Vec<Chunk>, mut window: Option<&mut Window>, cx: &mut App) {
+    if chunks.is_empty() {
+        return;
+    }
+    for chunk in &chunks {
+        cx.drop_image(chunk.image.clone(), window.as_deref_mut());
+    }
+    cx.defer(move |cx| cx.background_spawn(async move { drop(chunks) }).detach());
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     glyphs: Arc<Mutex<Glyphs>>,
@@ -164,11 +176,9 @@ impl Cache {
         self.layout = Layout::default();
     }
 
-    pub fn retire(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+    pub fn retire(&mut self, window: Option<&mut Window>, cx: &mut App) {
         self.warm.clear();
-        for (_, chunk) in self.chunks.drain() {
-            cx.drop_image(chunk.image, window.as_deref_mut());
-        }
+        retire_chunks(self.chunks.drain().map(|(_, c)| c).collect(), window, cx);
     }
 
     pub fn edit(&mut self, old: &Rope, range: Range<usize>, next: &Rope) {
@@ -344,16 +354,19 @@ impl Cache {
     }
 
     pub fn install(&mut self, result: ResultStrip, cx: &mut App) {
-        let Some(style) = &self.style else {
-            return;
-        };
+        let mut retired = Vec::new();
+        let mut stale = Vec::new();
         for chunk in result.0 {
-            if chunk.key.style != *style {
+            if self.style.as_ref() != Some(&chunk.key.style) {
+                stale.push(chunk);
                 continue;
             }
             if let Some(old) = self.chunks.insert(chunk.key.first, chunk) {
-                cx.drop_image(old.image, None);
+                retired.push(old);
             }
+        }
+        if !stale.is_empty() {
+            cx.background_spawn(async move { drop(stale) }).detach();
         }
         if self.chunks.len() > CACHE_LEN {
             let center = self.layout.first + self.layout.rows.len() / 2;
@@ -366,10 +379,11 @@ impl Cache {
             });
             for at in order.into_iter().take(self.chunks.len() - CACHE_LEN) {
                 if let Some(old) = self.chunks.remove(&at) {
-                    cx.drop_image(old.image, None);
+                    retired.push(old);
                 }
             }
         }
+        retire_chunks(retired, None, cx);
     }
 
     pub fn slider(&self) -> ScrollbarThumb {

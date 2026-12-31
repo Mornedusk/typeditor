@@ -1,5 +1,6 @@
 //! A fresh read tracker for each formula. This never commits dependencies to
 //! the provider, which would replace the project compiler's reverse index.
+use crate::view::EMBEDDED_FONTS;
 use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock};
 use typeditor_core::contracts::{BuildId, FrozenWorld, WorldProvider};
@@ -10,15 +11,9 @@ use typst::{
     text::{Font, FontBook},
     utils::{LazyHash, hash128},
 };
-use typst_kit::fonts::{self, FontStore};
 use typst_syntax::{FileId, Source};
 
 static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| Library::default().into());
-static FONTS: LazyLock<FontStore> = LazyLock::new(|| {
-    let mut fonts = FontStore::new();
-    fonts.extend(fonts::embedded());
-    fonts
-});
 
 #[derive(Default)]
 pub(super) struct Verification {
@@ -69,13 +64,13 @@ impl Environment {
     fn book(&self) -> &LazyHash<FontBook> {
         self.0
             .as_ref()
-            .map_or_else(|| FONTS.book(), |world| world.book())
+            .map_or_else(|| EMBEDDED_FONTS.book(), |world| world.book())
     }
 
     fn font(&self, index: usize) -> Option<Font> {
         self.0
             .as_ref()
-            .map_or_else(|| FONTS.font(index), |world| world.font(index))
+            .map_or_else(|| EMBEDDED_FONTS.font(index), |world| world.font(index))
     }
 
     pub(super) fn identity(&self, id: FileId) -> u128 {

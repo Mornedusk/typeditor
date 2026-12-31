@@ -44,6 +44,46 @@ fn stable(view: &EditorView, scroll: f64, resets: usize) {
 }
 
 #[test]
+fn idle_layout_reuses_metrics_and_replacements_and_scroll_only_slices_new_bands() {
+    let (_, mut visual, editor) = mounted(&"abc\n".repeat(300));
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            let anchors: Vec<_> = (0..300).map(|i| 4 * i + 1).collect();
+            hints_at(v, &anchors, &[], cx);
+            let mut p = std::mem::take(&mut v.projection);
+            let font = p.font.clone().unwrap();
+            let bounds = v.ide.bounds.unwrap();
+            p.layout(v, bounds, font.clone(), w);
+            let resolves = METRIC_RESOLVES.get();
+            let builds = REPLACEMENT_BUILDS.get();
+            let slices = HINT_SLICES.get();
+            for _ in 0..20 {
+                p.layout(v, bounds, font.clone(), w);
+            }
+            assert_eq!(HINT_SLICES.get(), slices);
+            p.seek_line(&v.committed, 150);
+            p.layout(v, bounds, font.clone(), w);
+            assert!(HINT_SLICES.get() > slices);
+            assert_eq!(METRIC_RESOLVES.get(), resolves);
+            assert_eq!(REPLACEMENT_BUILDS.get(), builds);
+            p.replacements_changed();
+            p.layout(v, bounds, font.clone(), w);
+            assert_eq!(REPLACEMENT_BUILDS.get(), builds + 1);
+            v.palette.metrics.editor_font_size += 1.;
+            p.layout(v, bounds, font, w);
+            assert_eq!(METRIC_RESOLVES.get(), resolves + 1);
+            assert!(
+                !p.font_metrics
+                    .as_ref()
+                    .unwrap()
+                    .matches(v.palette.metrics.editor_font_size, w.scale_factor() + 0.5)
+            );
+            v.projection = p;
+        })
+    });
+}
+
+#[test]
 fn chinese_composition_projects_each_frame_and_restores_on_cancel() {
     let src = document();
     let at = src.find("文乙").unwrap();

@@ -49,10 +49,25 @@ impl Chapters {
     }
 }
 
-struct Scrub {
+pub(super) struct Scrub {
     grab: f32,
     thumb: ScrollbarThumb,
     range: f64,
+}
+
+impl Scrub {
+    pub(super) fn new(thumb: ScrollbarThumb, y: f32, range: f64) -> Self {
+        let grab = if (thumb.top..=thumb.top + thumb.height).contains(&y) {
+            y - thumb.top
+        } else {
+            thumb.height / 2.
+        };
+        Self { grab, thumb, range }
+    }
+
+    pub(super) fn offset(&self, y: f32) -> f64 {
+        self.thumb.progress(y, self.grab) * self.range
+    }
 }
 
 struct Motion {
@@ -366,25 +381,18 @@ impl Navigation {
 
     pub fn begin_scrub(&mut self, y: f64, now: u64) {
         if let Some(thumb) = self.thumb().filter(|t| t.travel > 0.) {
-            let local_y = y as f32;
-            let grab = if (thumb.top..=thumb.top + thumb.height).contains(&local_y) {
-                local_y - thumb.top
-            } else {
-                thumb.height / 2.
-            };
-            self.scrub = Some(Scrub {
-                grab,
+            self.scrub = Some(Scrub::new(
                 thumb,
-                range: self.layout.extent(self.view).1 - self.view.height,
-            });
+                y as f32,
+                self.layout.extent(self.view).1 - self.view.height,
+            ));
             self.drag(y, now);
         }
     }
 
     pub fn drag(&mut self, y: f64, now: u64) {
         if let Some(scrub) = &self.scrub {
-            let ratio = scrub.thumb.progress(y as f32, scrub.grab);
-            self.scroll(0., ratio * scrub.range - self.view.scroll_y, now);
+            self.scroll(0., scrub.offset(y as f32) - self.view.scroll_y, now);
         }
     }
 

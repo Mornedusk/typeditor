@@ -161,7 +161,12 @@ pub(super) mod compile_status {
                 assert!(frame(&mut visual) > 0);
             }
             assert_eq!(frame(&mut visual), 0);
-            app.read(|cx| assert_eq!(canvas.read(cx).strip.width(), if open { 112. } else { 0. }));
+            app.read(|cx| {
+                assert_eq!(
+                    canvas.read(cx).strip.width(),
+                    if open { thumbnails::WIDTH as f32 } else { 0. }
+                )
+            });
         }
         for open in [true, false] {
             canvas.update(&mut app, |view, cx| {
@@ -171,7 +176,12 @@ pub(super) mod compile_status {
                 cx.notify();
             });
             visual.run_until_parked();
-            app.read(|cx| assert_eq!(canvas.read(cx).strip.width(), if open { 112. } else { 0. }));
+            app.read(|cx| {
+                assert_eq!(
+                    canvas.read(cx).strip.width(),
+                    if open { thumbnails::WIDTH as f32 } else { 0. }
+                )
+            });
             assert_eq!(frame(&mut visual), 0);
         }
     }
@@ -902,6 +912,97 @@ pub(super) mod compile_status {
                 Some([225, 100, 71, 255])
             )
         });
+    }
+
+    #[test]
+    fn thumbnail_track_paints_scrubs_independently_and_hides_when_pages_fit() {
+        use gpui::{Hsla, MouseButton, point, rgb};
+        use typeditor_theme::contracts::{
+            SCROLLBAR_HOVER_OPACITY, SCROLLBAR_IDLE_OPACITY, SCROLLBAR_THUMB_WIDTH,
+            SCROLLBAR_TRACK_WIDTH,
+        };
+
+        for pages in [2, 22] {
+            let (mut app, mut visual, canvas) = pending();
+            canvas.update(&mut app, |view, cx| {
+                view.nav.reduced = true;
+                view.publish(Some(sized_snapshot(&vec![(612., 792.); pages])));
+                view.set_thumbnails(true);
+                cx.notify();
+            });
+            visual.run_until_parked();
+            frame(&mut visual);
+            let (strip, ink, page) = app.read(|cx| {
+                let v = canvas.read(cx);
+                (
+                    v.area.strip,
+                    Hsla::from(rgb(v.ui.text_muted)),
+                    v.current_page(),
+                )
+            });
+            assert_eq!(strip.size.width, px(thumbnails::WIDTH as f32));
+            let lane_right = strip.right() - px(SCROLLBAR_TRACK_WIDTH);
+            let center = point(
+                lane_right + px(SCROLLBAR_TRACK_WIDTH / 2.),
+                strip.center().y,
+            );
+            let painted = |v: &mut VisualTestContext, opacity| {
+                v.update(|w, _| {
+                    w.painted_quads().into_iter().any(|q| {
+                        q.bounds.size.width == px(SCROLLBAR_THUMB_WIDTH).scale(w.scale_factor())
+                            && q.bounds.center().x == center.x.scale(w.scale_factor())
+                            && q.background == ink.opacity(opacity).into()
+                    })
+                })
+            };
+            if pages == 2 {
+                assert!(!painted(&mut visual, SCROLLBAR_IDLE_OPACITY));
+                visual.simulate_mouse_down(center, MouseButton::Left, Default::default());
+                app.read(|cx| assert!(!canvas.read(cx).strip.scrubbing()));
+                visual.simulate_mouse_up(center, MouseButton::Left, Default::default());
+                continue;
+            }
+            assert!(painted(&mut visual, SCROLLBAR_IDLE_OPACITY));
+            visual.update(|w, cx| {
+                let scale = w.scale_factor();
+                let accent = rgb(canvas.read(cx).ui.accent_brand);
+                assert!(
+                    w.painted_quads()
+                        .iter()
+                        .any(|q| q.border_color == accent.into()
+                            && q.border_widths.top == px(2.).scale(scale)
+                            && q.bounds.right() < lane_right.scale(scale)
+                            && q.bounds.center().x
+                                == ((strip.left() + lane_right) / 2.).scale(scale))
+                );
+            });
+            visual.simulate_mouse_move(center, None, Default::default());
+            visual.run_until_parked();
+            assert!(painted(&mut visual, SCROLLBAR_HOVER_OPACITY));
+            visual.simulate_click(center, Default::default());
+            visual.run_until_parked();
+            app.read(|cx| {
+                let v = canvas.read(cx);
+                assert_eq!(v.current_page(), page);
+                assert!(!v.strip.scrubbing());
+                assert!(
+                    (11..=12)
+                        .contains(&v.strip.hit(f64::from(center.y - strip.top()), 22).unwrap())
+                );
+            });
+            visual.simulate_mouse_down(center, MouseButton::Left, Default::default());
+            app.read(|cx| assert!(canvas.read(cx).strip.scrubbing()));
+            let outside = point(strip.right() + px(30.), strip.bottom() + px(12.));
+            visual.simulate_mouse_move(outside, MouseButton::Left, Default::default());
+            visual.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+            visual.run_until_parked();
+            app.read(|cx| {
+                let v = canvas.read(cx);
+                assert!(!v.strip.scrubbing());
+                assert_eq!(v.strip.hit(v.area.strip_height() - 1., 22), Some(22));
+                assert_eq!(v.current_page(), page);
+            });
+        }
     }
 
     #[test]

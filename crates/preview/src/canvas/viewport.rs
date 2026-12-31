@@ -17,7 +17,7 @@ use typeditor_theme::{
     contracts::{
         ISLAND_GAP, MotionKind, PAPER_RADIUS, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH as TRACK, ThemeMode,
     },
-    tokens::scrollbar::paint_vertical_scrollbar,
+    tokens::scrollbar::{ScrollbarThumb, paint_vertical_scrollbar},
 };
 
 /// Snap shared edges in window space before subtracting them. The chrome
@@ -54,7 +54,7 @@ struct PaperViewport(WeakEntity<PreviewCanvas>);
 /// the scrubber continue tracking outside the pane until the button comes up.
 impl Element for PaperViewport {
     type RequestLayoutState = ();
-    type PrepaintState = gpui::HitboxId;
+    type PrepaintState = [gpui::HitboxId; 2];
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -86,18 +86,21 @@ impl Element for PaperViewport {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let paper = self
+        let area = self
             .0
             .update(cx, |canvas, _| {
                 canvas.redraw |= canvas.resize_pane(bounds, window.scale_factor());
-                canvas.area.paper
+                canvas.area
             })
             .unwrap_or_default();
-        let track = Bounds::new(
-            point(paper.right() - px(TRACK), paper.top()),
-            size(px(TRACK), paper.size.height),
-        );
-        window.insert_hitbox(track, gpui::HitboxBehavior::Normal).id
+        [area.paper, area.strip].map(|pane| {
+            let width = px(TRACK).min(pane.size.width);
+            let track = Bounds::new(
+                point(pane.right() - width, pane.top()),
+                size(width, pane.size.height),
+            );
+            window.insert_hitbox(track, gpui::HitboxBehavior::Normal).id
+        })
     }
 
     fn paint(
@@ -111,7 +114,7 @@ impl Element for PaperViewport {
         cx: &mut App,
     ) {
         let track = *track;
-        let hovered = track.is_hovered(window);
+        let hovered = track.map(|id| id.is_hovered(window));
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let _ = self
                 .0
@@ -125,17 +128,13 @@ impl Element for PaperViewport {
             let Some(entity) = view.upgrade() else {
                 return;
             };
-            if entity.read(cx).nav.scrubbing() {
+            if entity.read(cx).scrubbing() {
                 entity.update(cx, |this, cx| {
-                    let (_, y) = this.local(e.position);
-                    this.nav.drag(y, this.now());
-                    if e.pressed_button != Some(MouseButton::Left) {
-                        this.nav.release();
-                    }
+                    this.drag_scrollbar(e.position, e.pressed_button != Some(MouseButton::Left));
                     cx.stop_propagation();
                     cx.notify();
                 });
-            } else if track.is_hovered(window) != hovered {
+            } else if track.map(|id| id.is_hovered(window)) != hovered {
                 cx.notify(entity.entity_id());
             }
         });
@@ -144,12 +143,10 @@ impl Element for PaperViewport {
             if phase.capture()
                 && e.button == MouseButton::Left
                 && let Some(entity) = view.upgrade()
-                && entity.read(cx).nav.scrubbing()
+                && entity.read(cx).scrubbing()
             {
                 entity.update(cx, |this, cx| {
-                    let (_, y) = this.local(e.position);
-                    this.nav.drag(y, this.now());
-                    this.nav.release();
+                    this.drag_scrollbar(e.position, true);
                     cx.stop_propagation();
                     cx.notify();
                 });
@@ -259,7 +256,7 @@ impl PreviewCanvas {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.nav.scrubbing() {
+        if self.scrubbing() {
             return;
         }
         let delta = event.delta.pixel_delta(px(32.));
@@ -287,11 +284,51 @@ impl PreviewCanvas {
         cx.notify();
     }
 
+    fn scrubbing(&self) -> bool {
+        self.nav.scrubbing() || self.strip.scrubbing()
+    }
+
+    fn drag_scrollbar(&mut self, pos: Point<Pixels>, release: bool) {
+        if self.strip.scrubbing() {
+            self.strip
+                .drag(f32::from(pos.y - self.area.strip.top()), release);
+            self.last_demand = None;
+        } else {
+            let (_, y) = self.local(pos);
+            self.nav.drag(y, self.now());
+            if release {
+                self.nav.release();
+            }
+        }
+    }
+
+    fn strip_track(&self, pos: Point<Pixels>) -> Option<ScrollbarThumb> {
+        let strip = self.area.strip;
+        if strip.contains(&pos)
+            && strip.size.width >= px(TRACK)
+            && pos.x >= strip.right() - px(TRACK)
+        {
+            self.strip
+                .thumb(self.total_pages(), self.area.strip_height())
+        } else {
+            None
+        }
+    }
+
     fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.bar.dismiss();
         let (x, y) = self.local(e.position);
-        if self.area.paper.contains(&e.position)
+        if let Some(thumb) = self.strip_track(e.position) {
+            self.strip.begin_scrub(
+                thumb,
+                f32::from(e.position.y - self.area.strip.top()),
+                self.total_pages(),
+                self.area.strip_height(),
+            );
+            self.last_demand = None;
+            cx.stop_propagation();
+        } else if self.area.paper.contains(&e.position)
             && x >= self.nav.view.width - f64::from(TRACK)
             && self.nav.thumb().is_some()
         {
@@ -372,7 +409,12 @@ impl PreviewCanvas {
         self.last_demand = Some(demand);
     }
 
-    fn paint(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn paint(
+        &mut self,
+        [paper_hovered, strip_hovered]: [bool; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let now = self.now();
         let v = self.nav.view;
         let bucket = dpi_bucket(v.zoom, self.nav.scale);
@@ -464,7 +506,7 @@ impl PreviewCanvas {
                             self.area.paper,
                             t,
                             self.ui.text_muted,
-                            hovered || self.nav.scrubbing(),
+                            paper_hovered || self.nav.scrubbing(),
                         );
                     }
                 },
@@ -482,7 +524,7 @@ impl PreviewCanvas {
                     Default::default(),
                 ));
             });
-            self.paint_strip(bucket, window, cx);
+            self.paint_strip(bucket, strip_hovered, window, cx);
             if now >= self.nav.zoom_until
                 && !self.nav.scrubbing()
                 && !self.engine.pending()
@@ -861,6 +903,7 @@ impl Render for PreviewCanvas {
                     let (x, y) = this.local(pos);
                     if this.strip.open
                         && this.area.strip.contains(&pos)
+                        && this.strip_track(pos).is_none()
                         && let Some(page) = this
                             .strip
                             .hit(f64::from(pos.y - this.area.strip.top()), this.total_pages())
@@ -965,7 +1008,7 @@ mod tests {
     fn snapped_inner_well_drives_fit_demand_and_pointer_geometry() {
         let body = Bounds::new(point(px(21.3), px(83.7)), size(px(687.2), px(582.4)));
         for scale in [1., 1.25, 1.5, 2., 2.25] {
-            for width in [0., 38.5, 112.] {
+            for width in [0., 38.5, thumbnails::WIDTH as f32] {
                 let area = PaneBounds::new(body, width, scale);
                 let paper = area.paper;
                 let pixels = |x: Pixels| f32::from(x) * scale;

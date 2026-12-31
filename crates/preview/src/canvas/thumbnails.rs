@@ -4,8 +4,12 @@ use super::*;
 use gpui::{ContentMask, Hsla, SharedString, TextAlign, fill, point, px, quad, rgb, size};
 use rustc_hash::FxHashMap;
 use std::ops::Range;
+use typeditor_theme::{
+    contracts::SCROLLBAR_TRACK_WIDTH,
+    tokens::scrollbar::{ScrollbarThumb, paint_vertical_scrollbar},
+};
 
-pub(super) const WIDTH: f64 = 112.;
+pub(super) const WIDTH: f64 = 120.;
 const ROW: f64 = 146.;
 
 #[derive(Default)]
@@ -13,6 +17,7 @@ pub(super) struct Strip {
     pub open: bool,
     pub transition: motion::Transition,
     offset: f64,
+    scrub: Option<navigation::Scrub>,
     focused: Option<u32>,
     labels: FxHashMap<(u32, bool), gpui::ShapedLine>,
     style: Option<(u32, u32, u32, gpui::Font)>,
@@ -28,6 +33,35 @@ impl Strip {
         }
     }
 
+    pub fn thumb(&self, total: u32, height: f64) -> Option<ScrollbarThumb> {
+        let thumb = ScrollbarThumb::layout(height as f32, self.offset, ROW * f64::from(total));
+        (self.open && thumb.height > 0.).then_some(thumb)
+    }
+
+    pub fn scrubbing(&self) -> bool {
+        self.scrub.is_some()
+    }
+
+    pub fn begin_scrub(&mut self, thumb: ScrollbarThumb, y: f32, total: u32, height: f64) {
+        if thumb.travel > 0. {
+            self.scrub = Some(navigation::Scrub::new(
+                thumb,
+                y,
+                ROW * f64::from(total) - height,
+            ));
+            self.drag(y, false);
+        }
+    }
+
+    pub fn drag(&mut self, y: f32, release: bool) {
+        if let Some(scrub) = &self.scrub {
+            self.offset = scrub.offset(y);
+            if release {
+                self.scrub = None;
+            }
+        }
+    }
+
     pub fn scroll(&mut self, delta: f64, total: u32, height: f64) {
         self.offset = (self.offset + delta).clamp(0., (ROW * f64::from(total) - height).max(0.));
     }
@@ -35,6 +69,9 @@ impl Strip {
     pub fn track(&mut self, page: Option<u32>, total: u32, height: f64) {
         if !self.open {
             return;
+        }
+        if ROW * f64::from(total) <= height {
+            self.scrub = None;
         }
         if let Some(page) = page
             && self.focused != Some(page)
@@ -69,6 +106,7 @@ impl PreviewCanvas {
         if self.strip.open != open {
             // Keep the scroll offset and visible images through exit/reversal.
             self.strip.open = open;
+            self.strip.scrub = None;
             if open {
                 self.strip.focused = None;
             }
@@ -80,14 +118,30 @@ impl PreviewCanvas {
         self.strip.open
     }
 
-    pub(super) fn paint_strip(&mut self, bucket: i16, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paint_strip(
+        &mut self,
+        bucket: i16,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.strip.width() == 0. || self.area.strip.is_empty() {
             return;
         }
         let bounds = self.area.strip;
+        let thumb = self
+            .strip
+            .thumb(self.total_pages(), self.area.strip_height());
+        let lane = bounds.size.width
+            - px(if thumb.is_some() {
+                SCROLLBAR_TRACK_WIDTH
+            } else {
+                0.
+            });
         let origin = bounds.origin;
         let page = self.strip.focused;
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        let content = Bounds::new(origin, size(lane.max(px(0.)), bounds.size.height));
+        window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
             let mut run = window.text_style().to_run(0);
             let style = (
                 window.scale_factor().to_bits(),
@@ -123,7 +177,7 @@ impl PreviewCanvas {
                 let rect = Bounds::new(
                     origin
                         + point(
-                            px(((WIDTH - width) / 2.) as f32),
+                            (lane - px(width as f32)) / 2.,
                             px((y + 64. - height / 2.) as f32),
                         ),
                     size(px(width as f32), px(height as f32)),
@@ -169,11 +223,20 @@ impl PreviewCanvas {
                     origin + point(px(0.), px((y + 123.) as f32)),
                     px(17.),
                     TextAlign::Center,
-                    Some(px(WIDTH as f32)),
+                    Some(lane),
                     window,
                     cx,
                 );
             }
         });
+        if let Some(thumb) = thumb {
+            paint_vertical_scrollbar(
+                window,
+                bounds,
+                thumb,
+                self.ui.text_muted,
+                hovered || self.strip.scrubbing(),
+            );
+        }
     }
 }

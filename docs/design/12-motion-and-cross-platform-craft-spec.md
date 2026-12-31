@@ -1,10 +1,10 @@
 # 12 · 动效与跨平台视觉规范
 
-**Wave 4A · W01 / Workbench**　Windows、macOS、Linux 共用一套时序。所有时间用 ms，尺寸用 GPUI 逻辑 px。第 0 帧提交用户意图、焦点与命令，容器只过渡视觉值。无启动延时、串行等待、回弹或过冲。任何一次界面切换都不得设计成超过 180 ms。
+工作台在 Windows、macOS 和 Linux 上共用一套动效时序。所有时间用 ms，尺寸用 GPUI 逻辑 px。第 0 帧提交用户意图、焦点与命令，容器只过渡视觉值。无启动延时、串行等待、回弹或过冲。任何一次界面切换都不得设计成超过 180 ms。
 
 ## 1 · Layer 0 时序契约
 
-W01 在 `crates/theme/src/contracts/motion.rs` 维护 `MotionTokens`、`MotionSpec`、`MotionTrack` 与 `CycleTrack`。此层只收数值，不读时钟或 GPUI。下表为验收值。令 `p∈[0,1]` 为当前展开量，0 关闭、1 展开，退出沿原路径返回。坐标向右、向下为正。
+主题层在 `crates/theme/src/contracts/motion.rs` 维护 `MotionTokens`、`MotionSpec`、`MotionTrack` 与 `CycleTrack`。此层只收数值，不读时钟或 GPUI。下表为验收值。令 `p∈[0,1]` 为当前展开量，0 关闭、1 展开，退出沿原路径返回。坐标向右、向下为正。
 
 | MotionKind | 进入 / 退出 | 进入 / 退出曲线 | 同一 p 驱动的属性 |
 | --- | --- | --- | --- |
@@ -61,6 +61,6 @@ W01 在 `crates/theme/src/contracts/motion.rs` 维护 `MotionTokens`、`MotionSp
 - **设置双栏**　沿用当前设置壳 980×720，最大为窗宽−28、窗高−48，R10、外边 1，内距和列间距均为 0。通栏头高 44，左右内距 16，下边 1 计入高度。下方左右列从同一 y 铺至内底边，外壳统一裁角，内接缝直通，不嵌第二张卡。设内容净宽 W，左列含唯一 1 px 右分隔线，初宽 `clamp(0.225W,160,0.4W)`，右列取余。W<400 时将分类入口移到正文上方，下拉选择分类。正文上 16、下 18、左右 24，窗口宽 <810 时左右 12。
 - **导航对齐**　按 [11 号规范](11-brand-icon-and-surface-system.md) 保留行高 30、R6、左右 8、行距 2。列表上下各 10。指示条相对列表视口 `x=12, y=10+32i+7−scrollY`，i 为过滤后从 0 起的行号。只插值内容坐标，滚动量实时扣除并裁剪。过滤掉目标时直接绑定新的可见选中项。
 
-**迁移清单**　W01 将草稿中 Popover、Modal、Panel 的退出曲线由 Cubic 改为 Expo，模态退出偏移 6 改为 8，三点等分相位改为 0 / 0.22 / 0.44，最低 alpha 从 0.28 改为 0.30，同步修订契约测试。主题桥接移除 `tokens/gpui.rs` 的 `hover_duration(false)` 和旧 80 ms 悬停值。Workbench 移除 `sidebar/src/panels/view.rs` 的 `OverlaySlide`（140 ms、24 px）及行内反复创建的设置指示条，避免双重驱动。
+**迁移清单**　将草稿中 Popover、Modal、Panel 的退出曲线由 Cubic 改为 Expo，模态退出偏移 6 改为 8，三点等分相位改为 0 / 0.22 / 0.44，最低 alpha 从 0.28 改为 0.30，同步修订契约测试。主题桥接移除 `tokens/gpui.rs` 的 `hover_duration(false)` 和旧 80 ms 悬停值。Workbench 移除 `sidebar/src/panels/view.rs` 的 `OverlaySlide`（140 ms、24 px）及行内反复创建的设置指示条，避免双重驱动。
 
 **验收**　用可注入 dt 逐一回放 60 / 120 / 144 / 240 Hz，正常帧在 D 后首个刷新点落值。覆盖同目标重复、连续反向、100 ms 卡顿、拖动接管、打开中切换减少动态、后台恢复及 AI 取消。三平台检查 1×、1.25×、1.5×、1.75×、2×、2.25×、3× 可用缩放档与跨屏。240 Hz 下前台 P99 ≤3.5 ms；最后一帧后观察 1 秒，动效新增帧请求必须为 0。

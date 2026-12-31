@@ -1,6 +1,6 @@
-# 13 · Wave 5 窗格、小地图、表单与 AI 助手
+# 13 · 窗格、小地图、表单与 AI 助手
 
-本规范覆盖 [06](06-ai-harness-product-spec.md)、[10](10-openidea-visual-and-component-spec.md)、[11](11-brand-icon-and-surface-system.md) 中与本轮冲突的布局和交互，沿用 [12](12-motion-and-cross-platform-craft-spec.md) 的容器动效、直接拖动和减少动态规则。尺寸均为逻辑 px，颜色按深色／浅色排列。界面文字走 i18n，图标用命名 SVG。
+如有冲突，本规范的布局和交互要求优先于 [06](06-ai-harness-product-spec.md)、[10](10-openidea-visual-and-component-spec.md)、[11](11-brand-icon-and-surface-system.md)。动效沿用 [12](12-motion-and-cross-platform-craft-spec.md) 的容器动效、直接拖动和减少动态规则。尺寸均为逻辑 px，颜色按深色／浅色排列。界面文字走 i18n，图标用命名 SVG。
 
 ## 1 · 四个窗格共用外壳，纸张单独下沉
 
@@ -97,6 +97,6 @@ AI 设置删除“单次上下文预算（32 KiB）”及档位、校验与“�
 
 ## 交付检查
 
-- **W01 / Workbench**　主题、网格、侧栏、表单与会话容器。`frame_palette` 分别断言窗框、窗格和纸张视口的深浅色值，移除 `bg_canvas == bg_window` 旧断言。检查 510、1233、1234、1600 宽下无右轨残位、无负宽、无重复间距。四窗格头部同线。深浅主题及 1×、1.25×、1.5×、2× 下首末表单焦点环完整。
+- **Theme / Workbench**　主题、网格、侧栏、表单与会话容器。`frame_palette` 分别断言窗框、窗格和纸张视口的深浅色值，移除 `bg_canvas == bg_window` 旧断言。检查 510、1233、1234、1600 宽下无右轨残位、无负宽、无重复间距。四窗格头部同线。深浅主题及 1×、1.25×、1.5×、2× 下首末表单焦点环完整。
 - **Editor / Preview**　验证混合中文、空白、语法换色、折叠、变高数学、长文首尾拖动、选区越界翻转与纸面跳转。大文档滚动保持前台 P99 ≤3.5 ms，复用现有 GPU 上传预算。
 - **AI / Workbench**　以真实可用、禁用、缺失及多协议档案覆盖发送、停止、失败、重新打开、流式摘要与差异冲突。验证中文 IME 回车不误发，带空格的单个参数往返后仍为一项。

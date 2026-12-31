@@ -1,6 +1,6 @@
-# 14 · Wave 6 全窗格对齐、编译、微缩字形与对话
+# 14 · 全窗格对齐、编译、微缩字形与对话
 
-本轮以用户标注的 Windows Release 截图为准。覆盖 [10](10-openidea-visual-and-component-spec.md)、[11](11-brand-icon-and-surface-system.md)、[13](13-wave5-pane-minimap-forms-ai-spec.md) 中冲突的尺寸、附件位置及高亮形态，沿用 [12](12-motion-and-cross-platform-craft-spec.md) 的动效调度与直接操控。以下是实现与验收契约。图号取上传文件序号，截图坐标指裁切图内的物理像素，其余均为逻辑 px，区间左闭右开。
+本规范以用户标注的 Windows Release 截图为准。覆盖 [10](10-openidea-visual-and-component-spec.md)、[11](11-brand-icon-and-surface-system.md)、[13](13-pane-minimap-forms-ai-spec.md) 中冲突的尺寸、附件位置及高亮形态，沿用 [12](12-motion-and-cross-platform-craft-spec.md) 的动效调度与直接操控。以下是实现与验收契约。图号取上传文件序号，截图坐标指裁切图内的物理像素，其余均为逻辑 px，区间左闭右开。
 
 ## 1 · 所有岛共享一条对齐线
 
@@ -51,7 +51,7 @@
 
 **同一编译动作，三个入口。** 按钮、菜单、快捷键共用状态及命令。空闲用 `diagnostic_success` 播放三角和“编译”，即使为手动模式也常显，直接调用现有 `compile_now`。提示组合当前模式（实时增量 Watch／仅保存时编译／手动编译）、上次实际耗时（无记录显示 —）与实际快捷键。编译中原位切换 `diagnostic_error` 方块和“停止”，点击当帧调用 `Compiler::cancel()`。取消中禁重复点击，保留上次成功纸页，不发布过期诊断。失败后允许立即重编。后台的下一次真实修改仍按用户模式触发。
 
-- `dialogs.rs` 审查时 Ctrl+B 属于侧栏，编译为 Ctrl+Enter。本轮建议 Ctrl+B 与 F5 绑定编译，侧栏迁到 Ctrl+Alt+B，保留原 Ctrl+Enter 编译入口。同步更新键盘派发、菜单、提示、快捷键页与预览重试。macOS 映射主修饰键，输入法确认优先。单次按键只能派发一次。
+- `dialogs.rs` 审查时 Ctrl+B 属于侧栏，编译为 Ctrl+Enter。建议 Ctrl+B 与 F5 绑定编译，侧栏迁到 Ctrl+Alt+B，保留原 Ctrl+Enter 编译入口。同步更新键盘派发、菜单、提示、快捷键页与预览重试。macOS 映射主修饰键，输入法确认优先。单次按键只能派发一次。
 - `CompilerService::cancel` 有默认成功分支。必须走 `Compiler` 的实际实现，撤回 pending、标记在途构建失效。验收覆盖等待中取消、连续点击停止、旧结果晚到和取消后立即重编，确认新构建不被误杀。
 
 ## 3 · 物理像素小地图

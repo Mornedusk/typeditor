@@ -1,6 +1,6 @@
 # Typeditor documentation · 文档索引
 
-[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Benchmark results / 基准实测](../crates/bench/long-line.md)
+[English README](../README.md) · [简体中文 README](../README.zh-CN.md) · [Wrapped paragraph benchmark / 长行基准](../crates/bench/long-line.md) · [Workspace search benchmark / 工作区搜索基准](../crates/bench/search.md)
 
 The design notes are in Simplified Chinese. Start with **00** for module boundaries, **05** for long documents or **19** for the current workbench. The specs describe design goals. Check the linked code and benchmark results for implementation details and measurements.
 
@@ -33,7 +33,7 @@ The design notes are in Simplified Chinese. Start with **00** for module boundar
 | --- | --- |
 | [06 · Writing collaboration / 写作协作](design/06-ai-harness-product-spec.md) | Context selection, conversations and proposed edits · 上下文选择、对话与修改建议 |
 | [07 · Protocol adapters / 协议适配器](design/07-ai-harness-protocol-adapters.md) | Session lifecycle, permissions and tool calls · 会话生命周期、权限与工具调用 |
-| [15 · Sessions and review / 持久会话与审阅](design/15-wave7-universal-harness-ui-and-review-spec.md) | Streaming responses, usage and diff review · 流式回复、用量与差异审阅 |
+| [15 · Sessions and review / 持久会话与审阅](design/15-universal-harness-ui-and-review-spec.md) | Streaming responses, usage and diff review · 流式回复、用量与差异审阅 |
 
 [Adapters / 适配器](../crates/ai/src/adapters/) · [Chat / 对话](../crates/app/src/shell/chat/) · [Assistant mockup / 助手原型](design/ai-harness-mockup.html)
 
@@ -48,8 +48,8 @@ For overlapping guidance, **19** updates shell geometry, surfaces and jump feedb
 | [19 · CLion-style workbench / 工作台与性能概览](design/19-clion-shell-settings-welcome-and-telemetry-spec.md) | Shell, settings, welcome screen, status and telemetry · 窗口、设置、欢迎页、状态与性能读数 |
 | [18 · Color and contrast / 色彩与对比度](design/18-chromatic-restraint-and-industrial-gravitas-spec.md) | Neutral surfaces, accent rules and icon weight · 中性表面、点色规则与图标重量 |
 | [16 · JetBrains New UI / 桌面控件规范](design/16-jetbrains-new-ui-industrial-craft-spec.md) | Control geometry, density and focus · 控件尺寸、信息密度与焦点 |
-| [14 · Alignment and feedback / 对齐与反馈](design/14-wave6-alignment-titlebar-minimap-chat-spec.md) | Title bar, build status, minimap glyphs and chat · 标题栏、编译状态、微缩字形与对话 |
-| [13 · Panes and forms / 窗格与表单](design/13-wave5-pane-minimap-forms-ai-spec.md) | Pane layout, minimap, settings and assistant · 窗格布局、小地图、设置与助手 |
+| [14 · Alignment and feedback / 对齐与反馈](design/14-alignment-titlebar-minimap-chat-spec.md) | Title bar, build status, minimap glyphs and chat · 标题栏、编译状态、微缩字形与对话 |
+| [13 · Panes and forms / 窗格与表单](design/13-pane-minimap-forms-ai-spec.md) | Pane layout, minimap, settings and assistant · 窗格布局、小地图、设置与助手 |
 | [12 · Motion and platforms / 动效与跨平台](design/12-motion-and-cross-platform-craft-spec.md) | Transitions, input and platform conventions · 过渡、输入与平台惯例 |
 | [11 · Brand and surfaces / 品牌与界面](design/11-brand-icon-and-surface-system.md) | Folded mark, icon shapes and surfaces · 折页标志、图标与表面 |
 | [10 · Desktop components / 桌面组件](design/10-openidea-visual-and-component-spec.md) | Island layout and component patterns · 岛式布局与组件形态 |

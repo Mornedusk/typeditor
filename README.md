@@ -116,12 +116,12 @@ The [wrapped paragraph report](crates/bench/long-line.md) measures edits near th
 
 Insertion and backspace took **0.32–0.42 ms** at P99 across the two runs. All five original fixtures recorded **0** row-tree resets after warmup and **0.000 px** maximum absolute scroll drift. The timer covers foreground CPU work including layout and minimap geometry. Painting, GPU uploads, presentation and end-to-end IME latency are outside its scope.
 
-The [workspace search tests](crates/core/src/search/tests.rs) use separate fixtures for throughput and cancellation. Each cell is a single elapsed time.
+The [workspace search report](crates/bench/search.md) records one run per fixture on Windows using the default test profile.
 
-| Search operation | Reported baseline | Windows debug run |
-| --- | ---: | ---: |
-| 500 Typst files, 10,000 matches | **22.47 ms** | 18.27 ms |
-| Cancel to stream close, 100 files | **8.9 µs** | 9.3 µs |
+| Workspace search | Elapsed time |
+| --- | ---: |
+| Parallel scan of 500 Typst files, 10,000 matches | 21.11 ms |
+| Cancellation to stream close, 100 files | 28.4µs |
 
 Run the editor benchmark in Release and the search tests in the default test profile. Avoid concurrent builds when comparing timings.
 

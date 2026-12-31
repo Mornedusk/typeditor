@@ -36,6 +36,56 @@ fn virtual_id(root: VirtualRoot, path: &str) -> FileId {
 }
 
 #[test]
+fn edit_log_preserves_a_displayed_base_when_validation_is_superseded() {
+    let (_dir, vfs) = project("target");
+    let id = vfs.main();
+    let validate = || {
+        let world = freeze(&vfs);
+        world.source(id).unwrap();
+        assert_eq!(vfs.validate_read_set(&*world, Success).unwrap(), Valid);
+        world
+    };
+    let displayed = validate();
+    vfs.apply_edit(txn(id, 0, 0..0, "a")).unwrap();
+    drop(validate());
+    vfs.apply_edit(txn(id, 1, 1..1, "b")).unwrap();
+    assert_eq!(vfs.map_to_current(id, FileRev(0), FileRev(2), 0), Some(2));
+    assert_eq!(vfs.map_to_compiled(id, FileRev(0), FileRev(2), 2), Some(0));
+    let next = validate();
+    drop(displayed);
+    vfs.apply_edit(txn(id, 2, 1..2, "中文")).unwrap();
+    assert_eq!(vfs.map_to_current(id, FileRev(2), FileRev(3), 2), Some(7));
+    drop(next);
+    drop(validate());
+    assert!(vfs.0.state.lock().edits.is_empty());
+}
+
+#[test]
+fn edit_log_maps_utf8_batches_and_resets_only_on_success() {
+    let (_dir, vfs) = project("alpha\nbeta\ngamma");
+    let id = vfs.main();
+    let start = FileRev(0);
+    vfs.apply_batch(vec![txn(id, 0, 0..5, "文"), txn(id, 0, 6..10, "🙂beta")])
+        .unwrap();
+    vfs.apply_edit(txn(id, 1, 4..8, "")).unwrap();
+    vfs.apply_edit(txn(id, 2, 4..4, "另一个\n")).unwrap();
+    let latest = FileRev(3);
+    let end = "文\n另一个\nbeta\n".len();
+    assert_eq!(vfs.map_to_compiled(id, start, latest, end), Some(11));
+    assert_eq!(vfs.map_to_current(id, start, latest, 11), Some(end));
+    assert_eq!(vfs.map_to_compiled(id, start, latest, 7), Some(6));
+    assert_eq!(vfs.map_to_compiled(id, start, latest, 1), None);
+    assert_eq!(vfs.map_to_current(id, start, FileRev(2), 11), None);
+    let world = freeze(&vfs);
+    world.source(id).unwrap();
+    assert_eq!(vfs.validate_read_set(&*world, Failure).unwrap(), Valid);
+    assert_eq!(vfs.map_to_current(id, start, latest, 11), Some(end));
+    assert_eq!(vfs.validate_read_set(&*world, Success).unwrap(), Valid);
+    assert_eq!(vfs.map_to_current(id, start, latest, 11), None);
+    assert_eq!(vfs.map_to_current(id, latest, latest, end), Some(end));
+}
+
+#[test]
 fn canonical_root_resolves_directory_and_preserves_not_found() -> io::Result<()> {
     let dir = tempdir()?;
     let child = dir.path().join("child");

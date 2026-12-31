@@ -26,6 +26,100 @@ fn usable(item: &LspCodeAction) -> bool {
     item.edit.as_ref().is_some_and(applicable)
 }
 
+/// Translate only known Tinymist titles. The menu and workspace-edit
+/// confirmation share this label, while the edit itself stays untouched.
+fn action_title_zh(title: &str) -> Option<String> {
+    let fixed = match title {
+        "Create missing variable" => "创建缺失的变量",
+        "Add spaces between letters" => "在字母之间添加空格",
+        "Convert to relative path" => "转换为相对路径",
+        "Convert to absolute path" => "转换为绝对路径",
+        "Wrap with content block" => "用内容块包裹",
+        "Decrease depth of heading" => "提升标题级别",
+        "Increase depth of heading" => "降低标题级别",
+        "Convert to inline equation" | "Convert equation to inline" => "转换为行内公式",
+        "Convert to block equation" | "Convert equation to block" => "转换为独立公式",
+        "Convert to multiple-line block equation" => "转换为多行独立公式",
+        "Invert condition" => "反转条件",
+        "Invert if statement" => "反转 if 语句",
+        "Extract variable" => "提取变量",
+        "Extract function" => "提取函数",
+        "Remove unused import" => "移除未使用的导入",
+        "Remove unused variable" => "移除未使用的变量",
+        "Inline variable" => "内联变量",
+        "Inline function" => "内联函数",
+        "Export PDF" | "Export to PDF" => "导出为 PDF",
+        "Export HTML" | "Export to HTML" => "导出为 HTML",
+        "Export to SVG" => "导出为 SVG",
+        "Export to PNG" => "导出为 PNG",
+        _ => {
+            if let Some(path) = title
+                .strip_prefix("Create missing file at `")
+                .and_then(|s| s.strip_suffix('`'))
+            {
+                return Some(format!("创建缺失的文件 `{path}`"));
+            }
+            if let Some(target) = title.strip_prefix("Rewrite equation to ") {
+                let form = match target {
+                    "inline" | "inline equation" => "行内公式",
+                    "block" | "block equation" => "独立公式",
+                    "multiple-line block equation" => "多行独立公式",
+                    code if code.starts_with('`') && code.ends_with('`') => code,
+                    _ => return None,
+                };
+                return Some(format!("将公式改写为{form}"));
+            }
+            let kind = match title
+                .strip_prefix("Wrap ")?
+                .strip_suffix(" in figure with a caption")?
+            {
+                "content block" => "内容块",
+                "code block" => "代码块",
+                "raw block" => "原样文本块",
+                "raw" => "原样文本",
+                "image" => "图片",
+                "table" => "表格",
+                _ => return None,
+            };
+            return Some(format!("将{kind}放入带题注的图表中"));
+        }
+    };
+    Some(fixed.to_owned())
+}
+
+#[test]
+fn action_titles_preserve_payloads_and_leave_unrecognized_actions_alone() {
+    for (title, expected) in [
+        ("Convert to block equation", "转换为独立公式"),
+        ("Convert equation to inline", "转换为行内公式"),
+        (
+            "Convert to multiple-line block equation",
+            "转换为多行独立公式",
+        ),
+        (
+            "Wrap table in figure with a caption",
+            "将表格放入带题注的图表中",
+        ),
+        (
+            "Create missing file at `src/示例.typ`",
+            "创建缺失的文件 `src/示例.typ`",
+        ),
+        ("Rewrite equation to `$a$`", "将公式改写为`$a$`"),
+        ("Increase depth of heading", "降低标题级别"),
+        ("Decrease depth of heading", "提升标题级别"),
+    ] {
+        assert_eq!(action_title_zh(title).as_deref(), Some(expected));
+    }
+    for title in [
+        "Rewrite equation to future form",
+        "Wrap unknown in figure with a caption",
+        "Inline extension",
+        "已翻译",
+    ] {
+        assert_eq!(action_title_zh(title), None);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ActionGroup {
     QuickFix,
@@ -414,6 +508,13 @@ impl EditorView {
             return;
         }
         items.sort_by_key(|item| (action_group(item), !item.is_preferred));
+        if self.strings.locale().tag().starts_with("zh") {
+            for item in &mut items {
+                if let Some(title) = action_title_zh(&item.title) {
+                    item.title = title;
+                }
+            }
+        }
         let menu = Menu::new(
             Choices::Actions(items),
             self.selection.head_utf8,

@@ -114,17 +114,12 @@ struct Failure {
 }
 
 impl Publications {
-    fn accepts_click(
-        &self,
-        query: &ClickQuery,
-        latest: u64,
-        epoch: ViewEpoch,
-        displayed: Option<BuildId>,
-    ) -> bool {
-        self.current(query.build_id)
+    fn accepts_click(&self, query: &ClickQuery, latest: u64, displayed: Option<BuildId>) -> bool {
+        // Coordinates were converted to page points at mouse-up. Viewport
+        // changes cannot invalidate them, but replacing the document can.
+        self.success == Some(query.build_id)
             && self.success_sequence == Some(query.sequence)
             && latest == query.query_id
-            && epoch == query.view_epoch
             && displayed == Some(query.build_id)
     }
 
@@ -391,7 +386,7 @@ impl PreviewCanvas {
         self.start.elapsed().as_millis() as u64
     }
 
-    /// Invalidate click results before compile debounce. Active edits restore
+    /// Retain navigation on the displayed success through debounce. Edits restore
     /// a paused lock and leave the user's explicit click-only choice intact.
     pub fn expect_build(&mut self, id: BuildId, active_edit: bool) {
         // An explicit refresh may reuse the generation of a pending edit.
@@ -550,23 +545,26 @@ impl PreviewCanvas {
         self.notice = Some((TextKey::WaitingForLayout, self.now() + 1500));
     }
 
+    /// A scaled backing is navigable before the native raster is ready.
+    /// A skeleton or a page from a different publication is not.
+    fn shown_page(&self, page: u32) -> Option<(BuildId, u64)> {
+        let id = self.active_build()?;
+        let sequence = self.builds.success_sequence?;
+        let shown = self.images.matches(page, id, Some(sequence))
+            || self.images.shown.get(&page).is_some_and(|drawn| {
+                drawn.inherited && (drawn.id, drawn.sequence) == (id, sequence)
+            });
+        (self.builds.success == Some(id) && shown).then_some((id, sequence))
+    }
+
     fn click(&mut self, position: PagePosition, cx: &mut Context<Self>) {
-        let Some(snapshot) = self.book.as_ref().map(|book| &book.snapshot) else {
-            return;
-        };
-        let (build_id, sequence) = (snapshot.id, snapshot.sequence);
         self.nav.focus = Some(position.page_1based);
         self.query_id = self.query_id.wrapping_add(1);
         self.nav.cancel_follow();
-        if self.builds.success_sequence != Some(sequence)
-            || !self.builds.current(build_id)
-            || !self
-                .images
-                .matches(position.page_1based, build_id, self.builds.success_sequence)
-        {
+        let Some((build_id, sequence)) = self.shown_page(position.page_1based) else {
             self.waiting();
             return;
-        }
+        };
         let query = ClickQuery {
             build_id,
             sequence,
@@ -579,12 +577,10 @@ impl PreviewCanvas {
         cx.spawn(async move |entity, cx| {
             let result = task.await;
             let _ = entity.update(cx, |this, cx| {
-                if !this.builds.accepts_click(
-                    &query,
-                    this.query_id,
-                    this.nav.epoch,
-                    this.active_build(),
-                ) {
+                if !this
+                    .builds
+                    .accepts_click(&query, this.query_id, this.active_build())
+                {
                     return;
                 }
                 match result {

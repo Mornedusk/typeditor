@@ -1,4 +1,4 @@
-use super::{Compiler, index};
+use super::{Compiler, index, sync_map::SyncMap};
 use crate::contracts::*;
 use std::ops::RangeInclusive;
 use typst::{
@@ -51,24 +51,29 @@ fn source_version(lease: &IdeLease, id: FileId) -> Result<(Source, FileRev), Ser
 
 impl IdeService for Compiler {
     fn jump_from_click(&self, q: ClickQuery) -> Result<JumpTarget, ServiceError> {
-        let lease = self.ide_lease(q.build_id, q.sequence)?;
-        let target = click(&lease, q.position)?;
+        let navigation = self.displayed_lease(q.build_id)?;
+        let lease = navigation.ide;
+        if lease.snapshot.sequence != q.sequence {
+            return Err(ServiceError::Stale);
+        }
+        let target = click(&lease, &navigation.map, q.position)?;
         self.check_lease(&lease)?;
         Ok(target)
     }
     fn jump_from_cursor(&self, q: CursorQuery) -> Result<Vec<PagePosition>, ServiceError> {
-        let lease = self.displayed_lease(q.build_id)?;
+        let navigation = self.displayed_lease(q.build_id)?;
+        let lease = navigation.ide;
         let (source, rev) = source_version(&lease, q.file_id)?;
         if rev != q.rev {
             return Err(ServiceError::Stale);
         }
-        let positions = cursor_matches(&lease, &source, q.byte_offset)?;
+        let positions = cursor_matches(&lease, &navigation.map, &source, q.byte_offset)?;
         self.check_lease(&lease)?;
         Ok(positions)
     }
 }
 
-fn click(lease: &IdeLease, pos: PagePosition) -> Result<JumpTarget, ServiceError> {
+fn click(lease: &IdeLease, map: &SyncMap, pos: PagePosition) -> Result<JumpTarget, ServiceError> {
     let Ok(p) = PagedPosition::try_from(pos) else {
         return Ok(JumpTarget::None);
     };
@@ -81,13 +86,17 @@ fn click(lease: &IdeLease, pos: PagePosition) -> Result<JumpTarget, ServiceError
                 .map_err(|_| ServiceError::Stale)?
                 .into(),
             Some(Jump::Url(url)) => JumpTarget::Url(url.into_inner().to_string()),
-            None => JumpTarget::None,
+            None => map
+                .reverse(&*lease.world, &lease.snapshot.doc, pos)
+                .and_then(|(id, byte)| index::location(&*lease.world, id, byte))
+                .map_or(JumpTarget::None, Into::into),
         },
     )
 }
 
 fn cursor_matches(
     lease: &IdeLease,
+    map: &SyncMap,
     src: &Source,
     byte: usize,
 ) -> Result<Vec<PagePosition>, ServiceError> {
@@ -99,26 +108,29 @@ fn cursor_matches(
     let native = typst_ide::jump_from_cursor(doc, src, byte);
     let mut found = vec![];
     if !native.is_empty() {
-        let node = [Side::Before, Side::After]
+        if let Some(node) = [Side::Before, Side::After]
             .into_iter()
             .filter_map(|s| root.leaf_at(byte, s))
             .find(|n| matches!(n.kind(), SyntaxKind::Text | SyntaxKind::MathText))
-            .ok_or(ServiceError::Stale)?;
-        let offset = byte
-            .saturating_sub(node.offset())
-            .min(node.len().saturating_sub(1));
-        // Typst 0.15 returns one hit per page, at the start of the span.
-        // Refine those pages to the requested cluster and all their instances.
-        for &hit in &native {
-            let p = PagePosition::try_from(hit).map_err(|_| ServiceError::Stale)?;
-            glyphs(
-                &doc.pages()[hit.page.get() - 1].frame,
-                Transform::identity(),
-                p.page_1based,
-                node.span(),
-                offset,
-                &mut found,
-            );
+        {
+            let offset = byte
+                .saturating_sub(node.offset())
+                .min(node.len().saturating_sub(1));
+            // Typst 0.15 returns one hit per page, at the start of the span.
+            // Refine those pages to the requested cluster and all their instances.
+            for &hit in &native {
+                let Ok(p) = PagePosition::try_from(hit) else {
+                    continue;
+                };
+                glyphs(
+                    &doc.pages()[hit.page.get() - 1].frame,
+                    Transform::identity(),
+                    p.page_1based,
+                    node.span(),
+                    offset,
+                    &mut found,
+                );
+            }
         }
         // One span can wrap across many pages. Only fall back to the span
         // when the exact cluster is absent from the entire document.
@@ -129,37 +141,8 @@ fn cursor_matches(
                     .filter_map(|hit| PagePosition::try_from(hit).ok()),
             );
         }
-    } else if let Some(leaf) = root
-        .leaf_at(byte, Side::After)
-        .or_else(|| root.leaf_at(byte, Side::Before))
-    {
-        // Evaluated values (for example #round(area(1), digits: 4)) carry
-        // the enclosing expression's span, not a Text or MathText leaf.
-        let mut node = Some(&leaf);
-        while let Some(n) = node {
-            if matches!(
-                n.kind(),
-                SyntaxKind::FuncCall
-                    | SyntaxKind::Ident
-                    | SyntaxKind::FieldAccess
-                    | SyntaxKind::MathIdent
-            ) {
-                for (i, page) in doc.pages().iter().enumerate() {
-                    glyphs(
-                        &page.frame,
-                        Transform::identity(),
-                        (i + 1) as u32,
-                        n.span(),
-                        0,
-                        &mut found,
-                    );
-                }
-                if !found.is_empty() {
-                    break;
-                }
-            }
-            node = n.parent();
-        }
+    } else {
+        return Ok(map.forward(src.id(), byte));
     }
     Ok(found)
 }

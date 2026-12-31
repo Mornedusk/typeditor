@@ -400,6 +400,41 @@ pub(super) mod compile_status {
             (build_id, sequence, loc),
             (recovery.id, recovery.sequence, location)
         );
+        let hold = canvas.update(&mut app, |view, cx| {
+            let hold = view.engine.park_rasters();
+            view.nav.reduced = true;
+            view.expect_build(BuildId::new(4, 2), true);
+            view.command(PreviewCommand::Zoom(2.));
+            view.nav.zoom_until = view.now() + 60_000;
+            cx.notify();
+            hold
+        });
+        frame(&mut visual);
+        canvas.update(&mut app, |view, cx| {
+            assert!(view.images.shown[&1].inherited);
+            assert!(!view.builds.current(recovery.id));
+            view.click(
+                PagePosition {
+                    page_1based: 1,
+                    x_pt: 12.,
+                    y_pt: 8.,
+                },
+                cx,
+            );
+            // Simulate an intervening viewport update before dispatch.
+            view.nav.invalidate();
+        });
+        wait_for(&mut visual, &canvas, |view| {
+            view.nav.beacon.is_some_and(|b| {
+                view.images.shown[&1].inherited
+                    && view.nav.next_wake(b.started_at_ms) == Some(b.started_at_ms + 950)
+            })
+        });
+        assert!(
+            matches!(events.try_recv(), Ok(CanvasEvent::Source { build_id, sequence, .. })
+            if (build_id, sequence) == (recovery.id, recovery.sequence))
+        );
+        drop(hold);
     }
 
     #[test]
@@ -1835,11 +1870,11 @@ fn real_layout_release_defers_accounting_until_after_last_draw() {
 }
 
 #[test]
-fn latest_click_has_to_match_every_generation_and_the_visible_frame() {
+fn latest_click_tracks_the_displayed_success_independently_of_pending_builds() {
     let build = BuildId::new(7, 42);
     let old = BuildId::new(7, 41);
     let state = Publications {
-        wanted: Some(build),
+        wanted: Some(BuildId::new(7, 43)),
         success: Some(build),
         success_sequence: Some(9),
         ..Default::default()
@@ -1851,26 +1886,23 @@ fn latest_click_has_to_match_every_generation_and_the_visible_frame() {
         query_id: 3,
         position: position(42),
     };
-    assert!(state.accepts_click(&query, 3, ViewEpoch(2), Some(build)));
+    assert!(state.accepts_click(&query, 3, Some(build)));
     assert!(!state.accepts_click(
         &ClickQuery {
             sequence: 8,
             ..query
         },
         3,
-        ViewEpoch(2),
         Some(build)
     ));
-    assert!(!state.accepts_click(&query, 4, ViewEpoch(2), Some(build)));
-    assert!(!state.accepts_click(&query, 3, ViewEpoch(3), Some(build)));
-    assert!(!state.accepts_click(&query, 3, ViewEpoch(2), Some(old)));
+    assert!(!state.accepts_click(&query, 4, Some(build)));
+    assert!(!state.accepts_click(&query, 3, Some(old)));
     assert!(!state.accepts_click(
         &ClickQuery {
             build_id: old,
             ..query
         },
         3,
-        ViewEpoch(2),
         Some(old)
     ));
     let mut images = Images::default();

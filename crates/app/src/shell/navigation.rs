@@ -92,6 +92,7 @@ pub(super) enum SourceJump {
         position: Option<PagePosition>,
     },
     FromPreview {
+        publication: (BuildId, u64),
         byte: usize,
         at: u64,
     },
@@ -220,42 +221,33 @@ fn same_page_outline_rows_and_badges_beacon_at_their_compiled_points() {
     app.quit();
 }
 
-#[cfg(feature = "desktop")]
-fn retained_offset(current: &str, retained: &str, byte: usize) -> Option<usize> {
-    // Include the character under the cursor. An empty prefix/suffix alone
-    // would make any insertion at the start/end look like a match.
-    let tail = current.get(byte..)?;
-    let end = byte + tail.chars().next().map_or(0, char::len_utf8);
-    let prefix = end > 0 && retained.starts_with(&current[..end]);
-    let suffix = !tail.is_empty() && retained.ends_with(tail);
-    match (prefix, suffix) {
-        (true, true) if current.len() != retained.len() => return None,
-        (true, _) => return Some(byte),
-        (_, true) => return Some(retained.len() - tail.len()),
-        _ => {}
+impl Project {
+    fn preview_key(&self) -> Option<(BuildId, u64)> {
+        let snapshot = self.latest.as_ref()?.last_success.as_ref()?;
+        (snapshot.id.project_epoch == self.wanted.project_epoch)
+            .then_some((snapshot.id, snapshot.sequence))
     }
 
-    // Edits on both sides can leave an intact line in the middle. Require
-    // a unique full line in both versions, including its indentation.
-    let start = current[..byte].rfind('\n').map_or(0, |i| i + 1);
-    let line = current[start..].lines().next()?;
-    let column = byte - start;
-    if line.trim().is_empty() || column > line.len() {
-        return None;
+    // The worker may have published another success before its wake reaches
+    // the shell. Check both ends, including same-generation refreshes.
+    fn holds_preview(&self, key: (BuildId, u64)) -> bool {
+        self.preview_key() == Some(key) && self.compiler.ide_lease(key.0, key.1).is_ok()
     }
-    let unique = |text: &str| {
-        let mut offset = 0;
-        let mut found = None;
-        for part in text.split_inclusive('\n') {
-            if part.trim_end_matches(['\r', '\n']) == line && found.replace(offset).is_some() {
-                return None;
-            }
-            offset += part.len();
+
+    #[cfg(feature = "desktop")]
+    fn preview_source(&self, key: (BuildId, u64), loc: &SourceLocation) -> Option<usize> {
+        if !self.holds_preview(key) || self.vfs.build_id() != self.wanted {
+            return None;
         }
-        found
-    };
-    unique(current)?;
-    Some(unique(retained)? + column)
+        let snapshot = self.latest.as_ref()?.last_success.as_ref()?;
+        let source = snapshot.source_map.get(&loc.file_id)?;
+        if source.path != loc.path {
+            return None;
+        }
+        let live = self.vfs.revision(loc.file_id)?;
+        self.vfs
+            .map_to_current(loc.file_id, source.rev, live, loc.byte_offset)
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -267,88 +259,16 @@ fn resolve_position(
     page: u32,
     explicit: bool,
 ) -> Option<PagePosition> {
-    let hit = |query| {
-        let hits = compiler.jump_from_cursor(query).ok()?;
-        typeditor_core::compiler::nearest_visible(&hits, page..=page, page)
-    };
     let snapshot = &lease.snapshot;
     let rev = snapshot.source_map.get(&q.file_id)?.rev;
-    if snapshot.id != q.build_id {
-        if !explicit {
-            return None;
-        }
-        let (current_rev, current) = vfs.source(q.file_id).ok()?;
-        if current_rev != q.rev {
-            return None;
-        }
-        let retained = lease.world.source(q.file_id).ok()?;
-        q.byte_offset = retained_offset(current.text(), retained.text(), q.byte_offset)?;
-        q.build_id = snapshot.id;
-        q.rev = rev;
-    } else if q.rev != rev {
+    if !explicit && (snapshot.id != q.build_id || rev != q.rev) {
         return None;
     }
-    let exact = hit(q);
-    if !explicit || exact.is_some() {
-        return exact;
-    }
-
-    // Heading markers and diagnostic spans can be non-printing syntax.
-    // Resolve them only within the leased, displayed document.
-    let heading = snapshot
-        .outline
-        .iter()
-        .filter(|e| e.file_id == q.file_id && e.byte_offset <= q.byte_offset && e.page.is_some())
-        .max_by_key(|e| e.byte_offset);
-    let source = lease.world.source(q.file_id).ok()?;
-    let offset = q.byte_offset;
-    if !source.text().is_char_boundary(offset) {
-        return None;
-    }
-    let root = typst_syntax::LinkedNode::new(source.root());
-    let leaf = root
-        .leaf_at(offset, typst_syntax::Side::After)
-        .or_else(|| root.leaf_at(offset, typst_syntax::Side::Before))?;
-    let next = std::iter::successors(Some(leaf.clone()), |n| n.next_leaf());
-    let prev = std::iter::successors(Some(leaf), |n| n.prev_leaf());
-    [
-        next.take(24)
-            .find(|n| n.kind() == typst_syntax::SyntaxKind::Text),
-        prev.take(24)
-            .find(|n| n.kind() == typst_syntax::SyntaxKind::Text),
-    ]
-    .into_iter()
-    .flatten()
-    .min_by_key(|n| n.offset().abs_diff(offset))
-    .and_then(|node| {
-        hit(CursorQuery {
-            byte_offset: node.offset(),
-            ..q
-        })
-    })
-    .filter(|pos| {
-        heading.is_none_or(|h| h.byte_offset != offset || h.page == Some(pos.page_1based))
-    })
-    .or_else(|| {
-        Some(PagePosition {
-            page_1based: heading?.page?,
-            x_pt: 0.,
-            y_pt: 0.,
-        })
-    })
-}
-
-#[cfg(all(test, feature = "desktop"))]
-#[::core::prelude::v1::test]
-fn retained_offsets_require_verified_utf8_context() {
-    assert_eq!(retained_offset("文a new", "文a old", 3), Some(3));
-    assert_eq!(retained_offset("文a new", "文a old", 1), None);
-    assert_eq!(retained_offset("文a new", "文a old", 99), None);
-    assert_eq!(retained_offset("a\n文🙂\nz", "bb\r\n文🙂\r\ny", 5), Some(7));
-    assert_eq!(retained_offset("a\n文🙂\nz", "b\n文🙂\n文🙂\ny", 5), None);
-    assert_eq!(retained_offset("a\nnew\nz", "a\nold\nz", 3), None);
-    assert_eq!(retained_offset("new\ntext", "text", 0), None);
-    assert_eq!(retained_offset("text\nnew", "text", 8), None);
+    q.byte_offset = vfs.map_to_compiled(q.file_id, rev, q.rev, q.byte_offset)?;
+    q.build_id = snapshot.id;
+    q.rev = rev;
+    let hits = compiler.jump_from_cursor(q).ok()?;
+    typeditor_core::compiler::nearest_visible(&hits, page..=page, page)
 }
 
 #[cfg(all(test, feature = "desktop"))]
@@ -400,7 +320,8 @@ fn retained_jump_tracks_first_page_after_a_failing_prefix() {
     };
     assert_eq!(lookup(q, true).unwrap().page_1based, 1);
     assert!(lookup(q, false).is_none());
-    assert!(
+    // A click inside the inserted prefix clamps to its insertion point.
+    assert_eq!(
         lookup(
             CursorQuery {
                 byte_offset: 2,
@@ -408,7 +329,9 @@ fn retained_jump_tracks_first_page_after_a_failing_prefix() {
             },
             true
         )
-        .is_none()
+        .unwrap()
+        .page_1based,
+        1
     );
     assert!(
         lookup(
@@ -420,6 +343,87 @@ fn retained_jump_tracks_first_page_after_a_failing_prefix() {
         )
         .is_none()
     );
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn explicit_jumps_map_both_ways_through_two_pending_edits() {
+    use super::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let text = "First paragraph\n\nSecond paragraph\n#pagebreak()\nThird paragraph";
+    let (_temp, app, mut visual, shell) = project_window(text);
+    let (editor, canvas, key, id, path) = visual.update(|_, cx| {
+        shell.update(cx, |s, _| {
+            let project = s.session.project.as_ref().unwrap();
+            project.compiler.set_debounce(Some(Duration::from_secs(1)));
+            let id = project.vfs.main();
+            let key = project.preview_key().unwrap();
+            let path = s.active().unwrap().path.clone();
+            (
+                s.editor().unwrap(),
+                s.session.canvas.clone().unwrap(),
+                key,
+                id,
+                path,
+            )
+        })
+    });
+    let prefix = "插入 ";
+    let second = "new ";
+    for (at, insert) in [(text.find("Second").unwrap(), second), (0, prefix)] {
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                assert!(v.insert_text(Some(at..at), insert, w, cx))
+            });
+        });
+    }
+    let shift = prefix.len() + second.len();
+    let old = text.find("Third").unwrap() + 1;
+    visual.update(|w, cx| {
+        let byte = old + shift;
+        editor.update(cx, |v, cx| v.select_range(byte..byte, w, cx));
+    });
+    visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let project = s.session.project.as_ref().unwrap();
+            assert!(project.current().is_none());
+            assert_eq!(project.compiler.status().pending, Some(project.wanted));
+            s.jump_to_preview(w, cx);
+            assert!(s.nav.settled.is_none());
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        assert!(canvas.read(cx).beacon_active());
+        assert_eq!(canvas.read(cx).current_page(), Some(2));
+        let at = shell.read(cx).now();
+        canvas.update(cx, |_, cx| {
+            cx.emit(CanvasEvent::Source {
+                build_id: key.0,
+                sequence: key.1,
+                pulse: EditorPulseTarget {
+                    file_path: path.clone(),
+                    line_0based: 2,
+                    started_at_ms: at,
+                },
+                intent: AppIntent::JumpToSource(SourceLocation {
+                    file_id: id,
+                    path,
+                    byte_offset: text.find("Second").unwrap() + 2,
+                    line: 2,
+                    col: 2,
+                }),
+            });
+        });
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(
+            editor.read(cx).selection().head_utf8,
+            text.find("Second").unwrap() + 2 + shift
+        )
+    });
+    app.quit();
 }
 
 impl Workbench {
@@ -657,10 +661,11 @@ impl Workbench {
         let serial = self.nav.nav_serial;
         // Capture the UI publication synchronously. A compiler wake can
         // arrive before this read finishes, even for an unchanged BuildId.
-        let displayed = jump
-            .as_ref()
-            .filter(|j| !matches!(j, SourceJump::Language(_)))
-            .and_then(|_| p.displayed_snapshot());
+        let displayed = match &jump {
+            Some(SourceJump::FromPreview { publication, .. }) => Some(*publication),
+            Some(SourceJump::Explicit { .. }) => p.displayed_snapshot(),
+            _ => None,
+        };
         let task = p.tab_task(cx, move |vfs| Opened::inspect(vfs, &path));
         deliver(w, cx, task, move |s, result, w, cx| {
             if s.nav.nav_serial != serial {
@@ -679,7 +684,10 @@ impl Workbench {
             };
             if (jump.is_some()
                 && (p.vfs.build_id() != build
-                    || displayed.is_some_and(|key| !p.accepts_source(key))))
+                    || displayed.is_some_and(|key| match jump {
+                        Some(SourceJump::FromPreview { .. }) => !p.holds_preview(key),
+                        _ => !p.accepts_source(key),
+                    })))
                 || p.vfs.revision(doc.id) != Some(doc.rev)
             {
                 s.notify_error(K::WaitingForLayout, "", cx);
@@ -719,7 +727,7 @@ impl Workbench {
                 self.focus_editor(w, cx);
                 return;
             }
-            SourceJump::FromPreview { byte, at } => {
+            SourceJump::FromPreview { byte, at, .. } => {
                 self.jump(byte, at, w, cx);
                 return;
             }
@@ -863,7 +871,7 @@ impl Workbench {
                 .session
                 .project
                 .as_ref()
-                .is_some_and(|p| p.current().is_none())
+                .is_some_and(|p| p.preview_key().is_none() && p.current().is_none())
             {
                 self.compile_now(w, cx);
             }
@@ -887,14 +895,13 @@ impl Workbench {
                 return;
             }
             let Some((build, sequence)) = p
-                .current()
-                .and_then(|b| b.last_success.as_ref())
-                .filter(|snapshot| explicit || snapshot.id == q.build_id)
-                .map(|snapshot| (snapshot.id, snapshot.sequence))
+                .preview_key()
+                .filter(|(id, _)| explicit || *id == q.build_id)
             else {
                 self.nav.settled = Some(jump);
                 return;
             };
+            self.nav.settled = None;
             self.nav.follow_serial += 1;
             let serial = self.nav.follow_serial;
             let compiler = p.compiler.clone();
@@ -909,7 +916,7 @@ impl Workbench {
                     compiler.ide_lease(build, sequence).ok()?;
                     pos
                 },
-                move |s, pos, _, cx| {
+                move |s, pos, w, cx| {
                     let (Some(canvas), Some(editor), Some(p)) =
                         (&s.session.canvas, s.editor(), &s.session.project)
                     else {
@@ -919,11 +926,7 @@ impl Workbench {
                     let sel = v.selection();
                     if s.nav.follow_serial != serial
                         || p.vfs.build_id() != q.build_id
-                        || p.current()
-                            .and_then(|b| b.last_success.as_ref())
-                            .is_none_or(|snapshot| {
-                                (snapshot.id, snapshot.sequence) != (build, sequence)
-                            })
+                        || p.wanted != q.build_id
                         || sel.file_id != q.file_id
                         || sel.rev != q.rev
                         || sel.head_utf8 != q.byte_offset
@@ -932,9 +935,20 @@ impl Workbench {
                     {
                         return;
                     }
+                    if p.preview_key() != Some((build, sequence)) {
+                        // A newer layout won the race, but the cursor still matches.
+                        s.resolve_jump(jump, w, cx);
+                        return;
+                    }
+                    if !p.holds_preview((build, sequence)) {
+                        s.nav.settled = Some(jump);
+                        return;
+                    }
                     let Some(pos) = pos else {
-                        if explicit && build != q.build_id {
+                        if explicit && p.current().is_none() && !p.deferred {
                             s.nav.settled = Some(jump);
+                        } else if explicit {
+                            s.notify_error(K::NoResults, "No matching preview position", cx);
                         }
                         return;
                     };
@@ -995,15 +1009,18 @@ impl Workbench {
                         build_id,
                         sequence,
                     } => {
-                        if s.session
+                        let publication = (*build_id, *sequence);
+                        if let Some(byte) = s
+                            .session
                             .project
                             .as_ref()
-                            .is_some_and(|p| p.accepts_source((*build_id, *sequence)))
+                            .and_then(|p| p.preview_source(publication, loc))
                         {
                             s.navigate_target(
                                 loc.path.clone(),
                                 Some(SourceJump::FromPreview {
-                                    byte: loc.byte_offset,
+                                    publication,
+                                    byte,
                                     at: pulse.started_at_ms,
                                 }),
                                 None,

@@ -802,12 +802,7 @@ impl PreviewCanvas {
         let (Some(b), Some(limits)) = (self.nav.beacon, &self.nav.probe.limits) else {
             return;
         };
-        if !self.active_build().is_some_and(|id| {
-            self.builds.success == Some(id)
-                && self
-                    .images
-                    .matches(b.page_1based, id, self.builds.success_sequence)
-        }) {
+        if self.shown_page(b.page_1based).is_none() {
             return;
         }
         let Some(band) = beacon_bounds(

@@ -580,6 +580,110 @@ $ integral_0^infinity e^(-a x^2) dif x = 1/2 sqrt(pi / a) $ <gauss>
 }
 
 #[test]
+fn sync_map_coalesces_glyphs_across_three_thousand_pages() {
+    let text = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n\n".repeat(20);
+    let world = TestWorld::new(build(1), &text, "", None);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(16 << 20)
+        .build()
+        .unwrap();
+    let one = pool.install(|| typst::compile::<PagedDocument>(&world).output.unwrap());
+    assert_eq!(one.pages().len(), 1);
+    let doc = PagedDocument::new(
+        vec![one.pages()[0].clone(); 3000].into(),
+        Default::default(),
+    );
+    let start = Instant::now();
+    let map = pool.install(|| sync_map::SyncMap::build(&world, &doc));
+    let (anchors, bytes) = map.storage();
+    eprintln!(
+        "3000 repeated pages: {anchors} anchors, {bytes} index bytes, {:?}",
+        start.elapsed()
+    );
+    assert_eq!(anchors, 3000 * 20);
+    assert!(bytes <= 5 * 1024 * 1024);
+    assert_eq!(map.forward(file(MAIN), 12).len(), 3000);
+}
+
+#[test]
+fn sync_map_covers_nonprinting_syntax_and_repeated_includes() {
+    let text = "#set heading(numbering: \"1.\")\n= Section <sec>\n\n#ref(<sec>)\n\n// gap\n\n#figure(rect(width: 30pt, height: 20pt, fill: red), caption: [Caption])\n\n#include \"chapters/six.typ\"\n#pagebreak()\n#include \"chapters/six.typ\"";
+    let chapter = "$ E times B $";
+    let (_, c, rx) = Provider::setup(text, chapter);
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    for byte in 0..=text.len() {
+        let positions = c.jump_from_cursor(query(MAIN, byte)).unwrap();
+        assert!(!positions.is_empty(), "missing position at {byte}");
+    }
+    for token in ["#ref", "#figure", "\n\n", "// gap"] {
+        let byte = text.find(token).unwrap() + 1;
+        assert_eq!(
+            c.jump_from_cursor(query(MAIN, byte)).unwrap()[0].page_1based,
+            1
+        );
+    }
+    let hits = c
+        .jump_from_cursor(query(CHAPTER, chapter.find("times").unwrap() + 2))
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|p| p.page_1based).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let mut padding = hits[1];
+    padding.y_pt += 4.;
+    assert!(matches!(c.jump_from_click(click(padding)).unwrap(),
+        JumpTarget::File { file_id, line: 0, .. } if file_id == file(CHAPTER)));
+    let mut border = c
+        .jump_from_cursor(query(MAIN, text.find("rect").unwrap() + 1))
+        .unwrap()[0];
+    border.x_pt -= 4.;
+    border.y_pt -= 5.;
+    assert!(matches!(c.jump_from_click(click(border)).unwrap(),
+        JumpTarget::File { file_id, line: 7, .. } if file_id == file(MAIN)));
+}
+
+#[test]
+fn math_identifier_and_leading_resolve_in_page_space() {
+    let text = "$ E times B $\n#pagebreak()\n#move(dx: 13pt, dy: 10pt)[Été Target]";
+    let (_, c, rx) = Provider::setup(text, "");
+    let p = publish(&c, &rx, build(1));
+    assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);
+    let math = c
+        .jump_from_cursor(query(MAIN, text.find("times").unwrap() + 2))
+        .unwrap();
+    assert_eq!(math[0].page_1based, 1);
+    let byte = text.find("Target").unwrap() + 2;
+    let pos = c.jump_from_cursor(query(MAIN, byte)).unwrap()[0];
+    assert_eq!(pos.page_1based, 2);
+    let below = |distance| PagePosition {
+        x_pt: pos.x_pt + 0.1,
+        y_pt: pos.y_pt + distance,
+        ..pos
+    };
+    let lease = c.ide_lease(build(1), 1).unwrap();
+    assert!(
+        typst_ide::jump_from_click(
+            &*lease.world,
+            &*lease.snapshot.doc,
+            &below(4.).try_into().unwrap()
+        )
+        .is_none()
+    );
+    for distance in [4., 18.] {
+        assert!(matches!(
+            c.jump_from_click(click(below(distance))).unwrap(),
+            JumpTarget::File { file_id, byte_offset, .. } if file_id == file(MAIN) && byte_offset == byte
+        ));
+    }
+    assert_eq!(
+        c.jump_from_click(click(below(18.1))).unwrap(),
+        JumpTarget::None
+    );
+}
+
+#[test]
 fn repeated_chapter_exact_utf8_click_round_trip() {
     let chapter = "= Sample\n\nÉté Target";
     let main = "#include \"chapters/six.typ\"\n#include \"chapters/six.typ\"\n#pagebreak()\n#include \"chapters/six.typ\"";

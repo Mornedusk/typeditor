@@ -17,6 +17,7 @@ struct Frozen {
     fonts: Arc<FontStore>,
     date: OffsetDateTime,
     reads: Mutex<HashMap<FileId, Arc<FileVersion>>>,
+    navigation: Arc<()>,
 }
 
 impl Frozen {
@@ -119,6 +120,7 @@ impl WorldProvider for Vfs {
             fonts: state.fonts.clone(),
             date,
             reads: Mutex::default(),
+            navigation: Arc::new(()),
         }))
     }
 
@@ -171,6 +173,11 @@ impl WorldProvider for Vfs {
             return Err(ServiceError::NotReady);
         }
         if outcome == CompileOutcome::Success {
+            // Validation precedes publication. A cancellation between the
+            // two can leave the old world displayed, so keep its deltas
+            // until that lease is retired. No journal retains a world.
+            state.edits.retain(|_, log| log.prune());
+            state.navigation_base = Arc::downgrade(&world.navigation);
             state.dependencies.clear();
             state.dependencies.insert(self.main());
         }

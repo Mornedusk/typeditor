@@ -299,13 +299,20 @@ fn quickdoc_allows_copying_wrapped_plain_identifiers() {
 
 #[test]
 fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
+    use typeditor_theme::contracts::{I18nBundle, Locale};
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let title = "Wrap content block in figure with a caption";
+        let (locale, expected) = match mode {
+            ThemeMode::Dark => (Locale::ZhCn, "将内容块放入带题注的图表中"),
+            ThemeMode::Light => (Locale::EnUs, title),
+        };
         let src = "\n\n\n#te";
         let (mut app, mut visual, editor) = mounted(src);
         let mut events = app.events::<LspEditorEvent, _>(&editor);
         visual.update(|w, cx| {
             editor.update(cx, |v, cx| {
                 v.set_theme(&Theme::new(mode), cx);
+                v.set_translator(Arc::new(I18nBundle::from_json(locale, "{}").unwrap()), cx);
                 v.set_reduce_motion(true);
                 v.focus(w, cx);
                 v.select(src.len(), src.len(), false, w, cx);
@@ -420,7 +427,7 @@ fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
         visual.update(|w, cx| {
             editor.update(cx, |v, cx| {
                 let action = LspCodeAction {
-                    title: "Fix".into(),
+                    title: title.into(),
                     kind: Some("quickfix".into()),
                     is_preferred: true,
                     edit: Some(edit.clone()),
@@ -434,7 +441,7 @@ fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
                 v.show_actions(
                     vec![
                         make("Extract", "refactor.extract", false),
-                        make("Other fix", "quickfix", false),
+                        make("Convert to future format", "quickfix", false),
                         make("Inline", "refactor.inline", true),
                         action,
                     ],
@@ -449,7 +456,7 @@ fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
                 };
                 assert_eq!(
                     items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
-                    ["Fix", "Other fix", "Inline", "Extract"]
+                    [expected, "Convert to future format", "Inline", "Extract"]
                 );
                 assert_ne!(
                     refactor::action_group(&items[0]).icon(),
@@ -474,7 +481,7 @@ fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
         assert_eq!(
             events.try_recv().expect("ApplyWorkspaceEdit"),
             LspEditorEvent::ApplyWorkspaceEdit {
-                title: "Fix".into(),
+                title: expected.into(),
                 edit
             }
         );

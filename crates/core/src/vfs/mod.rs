@@ -18,6 +18,7 @@
 
 mod dir;
 mod disk;
+mod edit_log;
 mod resources;
 #[cfg(test)]
 mod tests;
@@ -135,6 +136,8 @@ struct State {
     watched: watch::PathIndex,
     // A reopened file must not reuse a revision held by an old tab or world.
     next_rev: HashMap<FileId, FileRev>,
+    edits: HashMap<FileId, edit_log::EditLog>,
+    navigation_base: std::sync::Weak<()>,
 }
 
 #[derive(Default)]
@@ -184,6 +187,7 @@ impl State {
         self.next_rev
             .insert(id, FileRev(version.rev.0.saturating_add(1)));
         self.snapshot.files.remove_mut(&id);
+        self.edits.remove(&id);
         self.forget_record(id);
         Some(version)
     }
@@ -301,6 +305,8 @@ impl Vfs {
             file_signals: Subscribers::default(),
             watched: watch::PathIndex::new(&packages),
             next_rev: HashMap::new(),
+            edits: HashMap::new(),
+            navigation_base: Default::default(),
         };
         let inner = Arc::new(Inner {
             config,
@@ -465,6 +471,25 @@ impl Vfs {
             }
         }
         changes.push(next);
+        // Only contiguous, validated transactions have meaningful offsets.
+        // A recovery snapshot following a revision gap replaces the buffer.
+        let contiguous = old.rev == first.base_rev;
+        for version in &changes {
+            if contiguous
+                && (state.dependencies.contains(&version.id)
+                    || state.edits.contains_key(&version.id))
+            {
+                let base = state.snapshot.files[&version.id].rev;
+                let pin = state.navigation_base.clone();
+                state
+                    .edits
+                    .entry(version.id)
+                    .or_default()
+                    .push(base, version.rev, edits, pin);
+            } else {
+                state.edits.remove(&version.id);
+            }
+        }
         Ok(state.publish_edits(changes, path))
     }
 

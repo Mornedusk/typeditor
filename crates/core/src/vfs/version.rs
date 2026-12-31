@@ -121,6 +121,12 @@ impl FileVersion {
             .map_err(Clone::clone)
     }
 
+    pub(super) fn valid_offset(&self, byte: usize) -> bool {
+        self.rope
+            .get()
+            .is_some_and(|rope| byte <= rope.len() && rope.is_char_boundary(byte))
+    }
+
     #[cfg(test)]
     pub fn reparsed(&self) -> Option<Vec<Range<usize>>> {
         Some(self.parsed.get()?.as_ref().ok()?.reparsed.clone())

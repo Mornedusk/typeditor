@@ -27,7 +27,7 @@
 //!
 //! After each affecting VFS commit call [CompilerService::request] immediately.
 //! Use a greater epoch for entry/root/config switches. Run [IdeService] on a
-//! query worker and check query ID, view epoch, revision and cursor again at
+//! query worker and check query ID, publication, revision and cursor again at
 //! application time. Pass only the successful snapshot to preview/export.
 //! Read [Compiler::memory_status] on subscriber wakes. Shutdown is asynchronous.
 //! Release UI leases after removing their views so reclamation can finish.
@@ -53,6 +53,7 @@ mod index;
 mod memory;
 mod process;
 mod retire;
+mod sync_map;
 #[cfg(test)]
 mod tests;
 
@@ -96,9 +97,15 @@ struct Project {
 /// Its own frozen world is retired as soon as compilation finishes.
 struct Published {
     publication: Arc<BuildPublication>,
-    lease: Option<IdeLease>,
+    lease: Option<NavigationLease>,
     search: Arc<SearchIndex>,
     graph: Arc<DependencyGraph>,
+}
+
+#[derive(Clone)]
+struct NavigationLease {
+    ide: IdeLease,
+    map: Arc<sync_map::SyncMap>,
 }
 
 // Until publication, early returns (including validation errors) and unwinds
@@ -263,21 +270,21 @@ impl Compiler {
     }
     /// Lease only the displayed success, including after a failed refresh.
     pub fn ide_lease(&self, id: BuildId, sequence: u64) -> Result<IdeLease, ServiceError> {
-        let lease = self.displayed_lease(id)?;
+        let lease = self.displayed_lease(id)?.ide;
         if lease.snapshot.sequence != sequence {
             return Err(ServiceError::Stale);
         }
         Ok(lease)
     }
 
-    fn displayed_lease(&self, id: BuildId) -> Result<IdeLease, ServiceError> {
+    fn displayed_lease(&self, id: BuildId) -> Result<NavigationLease, ServiceError> {
         let p = self
             .entry
             .latest
             .load_full()
             .ok_or(ServiceError::NotReady)?;
         let lease = p.lease.as_ref().ok_or(ServiceError::NotReady)?;
-        if lease.snapshot.id != id {
+        if lease.ide.snapshot.id != id {
             return Err(ServiceError::Stale);
         }
         Ok(lease.clone())
@@ -446,16 +453,21 @@ impl Entry {
             return Err(ServiceError::Stale);
         }
         let mut messages = Vec::new();
-        let pages = transient
-            .document
-            .as_ref()
-            .and_then(|doc| match index::pages(doc, pool) {
-                Ok(pages) => Some(pages),
+        let indexed = transient.document.as_ref().and_then(|doc| {
+            let (pages, map) = pool.install(|| {
+                rayon::join(
+                    || index::pages(doc, pool),
+                    || sync_map::SyncMap::build(world.as_ref(), doc),
+                )
+            });
+            match pages {
+                Ok(pages) => Some((pages, Arc::new(map))),
                 Err(error) => {
                     messages.push(index::project_error(error.to_string()));
                     None
                 }
-            });
+            }
+        });
         messages.extend(
             errors
                 .iter()
@@ -463,7 +475,7 @@ impl Entry {
                 .map(|d| index::diagnostic(world.as_ref(), d)),
         );
         let diagnostics: Arc<[DiagnosticItem]> = messages.into();
-        let outcome = if pages.is_some() {
+        let outcome = if indexed.is_some() {
             CompileOutcome::Success
         } else {
             CompileOutcome::Failure
@@ -474,7 +486,7 @@ impl Entry {
         let sources = world.source_map();
         let (search, graph) = {
             let mut syntax = project.syntax.lock();
-            let document = pages.as_ref().and(transient.document.as_ref());
+            let document = indexed.as_ref().and(transient.document.as_ref());
             let search = syntax.build(world.as_ref(), &sources, document);
             let graph = dag::build(world.as_ref(), &sources, |id| syntax.dependencies(id));
             (Arc::new(search), Arc::new(graph))
@@ -511,7 +523,7 @@ impl Entry {
         let sequence = s.sequence + 1;
         let incremental = s.timing.ewma.is_some();
         s.timing.sample(ms);
-        let lease = if let Some(pages) = pages
+        let lease = if let Some((pages, map)) = indexed
             && let Some(doc) = transient.document.take()
         {
             let snapshot = Arc::new(PreviewSnapshot {
@@ -530,9 +542,12 @@ impl Entry {
                 is_incremental: incremental,
             });
             s.timing.pages = snapshot.pages.len();
-            Some(IdeLease {
-                snapshot,
-                world: transient.world.take().expect("compiled world"),
+            Some(NavigationLease {
+                map,
+                ide: IdeLease {
+                    snapshot,
+                    world: transient.world.take().expect("compiled world"),
+                },
             })
         } else {
             self.previous()
@@ -541,7 +556,7 @@ impl Entry {
             sequence,
             id,
             outcome,
-            last_success: lease.as_ref().map(|l| l.snapshot.clone()),
+            last_success: lease.as_ref().map(|l| l.ide.snapshot.clone()),
             source_map: sources,
             diagnostics,
             compile_ms: ms,
@@ -558,7 +573,7 @@ impl Entry {
         Ok(())
     }
 
-    fn previous(&self) -> Option<IdeLease> {
+    fn previous(&self) -> Option<NavigationLease> {
         self.latest.load().as_ref().and_then(|p| p.lease.clone())
     }
 
@@ -570,7 +585,7 @@ impl Entry {
             sequence: s.sequence + 1,
             id,
             outcome: CompileOutcome::Failure,
-            last_success: lease.as_ref().map(|l| l.snapshot.clone()),
+            last_success: lease.as_ref().map(|l| l.ide.snapshot.clone()),
             source_map,
             diagnostics,
             compile_ms: 0.,

@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="240" viewBox="0 0 960 240" role="img" aria-labelledby="title desc">
+  <title id="title">Typeditor</title>
+  <desc id="desc">Pure Rust · GPU-Accelerated · Local-First Typst IDE. Typst 0.15.1 · GPUI 0.3 · Tinymist 0.15.14 · 240 Hz design target.</desc>
+  <defs>
+    <linearGradient id="obsidian" x2="1" y2="0.3">
+      <stop stop-color="#141518"/>
+      <stop offset="1" stop-color="#1E1F22"/>
+    </linearGradient>
+    <clipPath id="card">
+      <rect x=".5" y=".5" width="959" height="239" rx="8"/>
+    </clipPath>
+    <linearGradient id="teal" gradientUnits="userSpaceOnUse" x1="12" y1="10" x2="31" y2="57">
+      <stop stop-color="#00B8C4"/>
+      <stop offset="1" stop-color="#0097A7"/>
+    </linearGradient>
+    <linearGradient id="cobalt" gradientUnits="userSpaceOnUse" x1="54" y1="10" x2="26" y2="57">
+      <stop stop-color="#1A73F8"/>
+      <stop offset="1" stop-color="#1456D1"/>
+    </linearGradient>
+    <linearGradient id="crossing" gradientUnits="userSpaceOnUse" x1="2" y1="46.5" x2="28" y2="29">
+      <stop stop-color="#00A9C9"/>
+      <stop offset="1" stop-color="#1A73F8"/>
+    </linearGradient>
+    <linearGradient id="signal" gradientUnits="userSpaceOnUse" x1="59" y1="24" x2="43" y2="60">
+      <stop stop-color="#FF6B1A"/>
+      <stop offset="1" stop-color="#FF3B4E"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect width="960" height="240" fill="url(#obsidian)"/>
+    <path fill="#00B8C4" opacity=".08" d="M0 0H173L83 90 0 62Z"/>
+    <path fill="#1A73F8" opacity=".13" d="M0 62 83 90 31 240H0Z"/>
+    <path fill="#1456D1" opacity=".09" d="M0 173 93 205 58 240H0Z"/>
+    <path fill="#1A73F8" opacity=".09" d="M805 0H960V174L913 158 885 78Z"/>
+    <path fill="#00B8C4" opacity=".06" d="M885 78 960 3V104Z"/>
+    <path fill="#FF5741" opacity=".1" d="M960 117 913 158 885 240H960Z"/>
+    <path fill="none" stroke="#7FAEFF" opacity=".19" d="M173 0 83 90 31 240M805 0 885 78 913 158"/>
+    <path fill="none" stroke="#F98562" opacity=".28" d="M885 240 913 158 960 117"/>
+  </g>
+  <rect x=".5" y=".5" width="959" height="239" rx="8" fill="none" stroke="#393C44"/>
+
+  <!-- Original 64-unit artwork from crates/app/assets/icons/mark-brand.svg. -->
+  <g transform="translate(112 32) scale(2.75)">
+    <path fill="#FF3B4E" d="M49 14 61.75 18.25 51 29Z"/>
+    <path fill="url(#cobalt)" d="M10 44 16 12.7 49.25 2 62 38.5 61.25 48.5 48.5 56.25 46.5 62 14 48Z"/>
+    <path fill="#105CCD" d="M29 8.5 34 6.91 46 14 34 15Z"/>
+    <path fill="url(#teal)" d="M7.25 32.75 2.5 18.25 17 3.75 47 14 16 15Z"/>
+    <path fill="#0097A7" d="M5.9 28.64 13.5 13.5 9 32 7.25 32.75Z"/>
+    <path fill="url(#crossing)" d="M2 46.5 13.5 13.5 34 24 46.5 62Z"/>
+    <path fill="url(#teal)" d="M2 46.5 16 41.5 27.75 55.47 20.25 62Z"/>
+    <path fill="#008A9E" d="M14 50.68 27.75 55.47 25.5 57.43Z"/>
+    <path fill="#105CCD" d="M48.5 56.25 58.4 28.2 59.75 32Z"/>
+    <path fill="url(#signal)" d="M36 33.5 61.75 18.25 46.5 62Z"/>
+    <rect shape-rendering="crispEdges" x="13.5" y="13.5" width="37" height="37" fill="#0A0C0F"/>
+    <g fill="#FFFFFF">
+      <path shape-rendering="crispEdges" d="M16.75 16.5H29V20H24.5V32.25H21V20H16.75Z"/>
+      <path fill-rule="evenodd" d="M42.5 26.25H32.5C32.8 28.25 34.2 29.5 36.35 29.5C37.85 29.5 39 28.9 40 27.9L42 29.85C40.6 31.6 38.75 32.5 36.25 32.5C32 32.5 29 29.6 29 25.65C29 21.5 31.9 18.25 35.8 18.25C40 18.25 42.75 21.5 42.5 26.25ZM32.6 24H38.75C38.5 22.1 37.5 20.9 35.8 20.9C34.15 20.9 33 22.1 32.6 24Z"/>
+      <rect shape-rendering="crispEdges" x="17" y="40.5" width="15" height="3.25"/>
+    </g>
+  </g>
+
+  <!-- Geometric wordmark, drawn on a 56-unit cap height. -->
+  <g transform="translate(324 44)" fill="#F5F6FA" fill-rule="evenodd" aria-label="Typeditor">
+    <path d="M0 0H46V11H29V56H17V11H0Z"/>
+    <path d="M43 14H56L66 42 75 14H87L70 60Q66 73 53 73H47V63H52Q58 63 60 56Z"/>
+    <path d="M91 14H102V19Q107 13 115 13C127 13 134 23 134 35S127 57 115 57Q107 57 103 52V72H91ZM102 35C102 42 106 47 112 47S122 42 122 35 118 23 112 23 102 28 102 35Z"/>
+    <path d="M180 38H150Q151 48 161 48Q168 48 172 43L179 49Q173 57 160 57C147 57 138 48 138 35S147 13 159 13Q181 13 180 38ZM150 30H169Q168 22 159 22Q152 22 150 30Z"/>
+    <path d="M216 0H228V56H217V51Q212 57 204 57C192 57 185 47 185 35S192 13 204 13Q212 13 216 18ZM217 35C217 28 213 23 207 23S197 28 197 35 201 47 207 47 217 42 217 35Z"/>
+    <path d="M236 14H248V56H236ZM236 -2H248V9H236Z"/>
+    <path d="M259 4H271V14H281V24H271V41Q271 46 276 46H281V56Q278 57 273 57Q259 57 259 43V24H253V14H259Z"/>
+    <path d="M307 13A22 22 0 1 1 307 57 22 22 0 1 1 307 13ZM307 23C301 23 297 28 297 35S301 47 307 47 317 42 317 35 313 23 307 23Z"/>
+    <path d="M335 14H346V22Q350 12 362 13V25Q347 24 347 39V56H335Z"/>
+  </g>
+  <text x="324" y="148" fill="#E1E5EC" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Pure Rust · GPU-Accelerated · Local-First Typst IDE</text>
+  <path stroke="#41454D" d="M325 166.5H830"/>
+  <path stroke="#4189F8" stroke-width="2" d="M325 166H363"/>
+  <text x="324" y="195" fill="#AEBACB" font-family="Consolas, Menlo, monospace" font-size="17">Typst 0.15.1 · GPUI 0.3 · Tinymist 0.15.14 · 240 Hz</text>
+</svg>

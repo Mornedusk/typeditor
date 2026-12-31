@@ -76,13 +76,14 @@ fn live_eager_hints_scroll_without_rpc_and_typing_refreshes_once() {
         .expect("open main");
     client.set_main_file(Some(path.clone())).expect("main");
     let (mut app, mut visual, editor) = mounted(&source);
-    let count = || {
+    let requests = |method: &str| {
         client
             .logs_since(0)
             .iter()
-            .filter(|e| e.level == LspLogLevel::Request && e.method == "textDocument/inlayHint")
+            .filter(|e| e.level == LspLogLevel::Request && e.method == method)
             .count()
     };
+    let count = || requests("textDocument/inlayHint");
     editor.update(&mut app, |v, cx| {
         v.set_lsp_client(Some(client.clone()), Some(path.clone()), cx)
     });
@@ -91,6 +92,7 @@ fn live_eager_hints_scroll_without_rpc_and_typing_refreshes_once() {
     });
     let original = app.read(|cx| editor.read(cx).analysis.hints.clone());
     assert_eq!(count(), 1);
+    assert_eq!(requests("typeditor/inferredTypeHints"), 1);
     let last = source.rfind("1, 2").unwrap();
     assert!(original.iter().any(|h| h.at == last));
     for line in [99, 40, 2] {
@@ -112,6 +114,7 @@ fn live_eager_hints_scroll_without_rpc_and_typing_refreshes_once() {
             );
         });
         assert_eq!(count(), 1);
+        assert_eq!(requests("typeditor/inferredTypeHints"), 1);
     }
     for i in 1..=2 {
         visual.update(|w, cx| {
@@ -141,6 +144,20 @@ fn live_eager_hints_scroll_without_rpc_and_typing_refreshes_once() {
                 == 2
     });
     assert_eq!(count(), 2);
+    wait(&mut visual, || requests("typeditor/inferredTypeHints") == 2);
+    editor.update(&mut app, |v, cx| {
+        v.set_inlay_hints(
+            InlayHintsConfig {
+                type_hints: false,
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    wait(&mut visual, || {
+        count() == 3 && app.read(|cx| editor.read(cx).analysis.covered.is_some())
+    });
+    assert_eq!(requests("typeditor/inferredTypeHints"), 2);
 }
 
 #[test]
@@ -180,7 +197,24 @@ fn live_tinymist_editor_requests_and_events() {
         }
     );
     wait(&mut visual, || {
-        app.read(|cx| !editor.read(cx).analysis.hints.is_empty())
+        app.read(|cx| {
+            editor
+                .read(cx)
+                .analysis
+                .hints
+                .iter()
+                .any(|h| h.kind == LspInlayKind::Parameter)
+        })
+    });
+    wait(&mut visual, || {
+        app.read(|cx| {
+            editor
+                .read(cx)
+                .analysis
+                .hints
+                .iter()
+                .any(|h| h.kind == LspInlayKind::Type)
+        })
     });
     app.read(|cx| {
         let hints = &editor.read(cx).analysis.hints;

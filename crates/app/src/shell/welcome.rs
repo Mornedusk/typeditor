@@ -47,8 +47,8 @@ fn avatar_colors(name: &str) -> (u32, u32) {
     AVATARS[hash as usize % AVATARS.len()]
 }
 
-pub(super) fn project_badge(name: &str, compact: bool, w: &Window) -> Div {
-    let (edge, radius, font) = if compact {
+pub(super) fn project_badge(name: &str, title: Option<&title::Width>, w: &Window) -> Div {
+    let (edge, radius, font) = if title.is_some() {
         (20., 5., 10.5)
     } else {
         (28., TAB_RADIUS, 12.)
@@ -57,10 +57,13 @@ pub(super) fn project_badge(name: &str, compact: bool, w: &Window) -> Div {
     let letters = initials(name);
     let mut run = w.text_style().to_run(letters.len());
     run.font.weight = FontWeight::BOLD;
-    let advance = w
-        .text_system()
-        .shape_line(letters.clone().into(), px(font), &[run], None)
-        .width;
+    let advance = if let Some(cache) = title {
+        cache.measure(w, &letters, font, run)
+    } else {
+        w.text_system()
+            .shape_line(letters.clone().into(), px(font), &[run], None)
+            .width
+    };
     // Two full-width CJK graphemes can exceed a 20 px badge even at 10.5 px.
     let font = font * ((edge - 2.) / f32::from(advance).max(1.)).min(1.);
     row()
@@ -519,7 +522,7 @@ impl Workbench {
                         .hover(move |d| d.bg(rgb(ui.bg_elevated)))
                         .on_click(cx.listener(move |s, _, w, cx| s.open(open.clone(), w, cx)))
                         .child(
-                            project_badge(&name(path), false, w)
+                            project_badge(&name(path), None, w)
                                 .debug_selector(move || format!("recent-badge-{i}")),
                         )
                         .child(

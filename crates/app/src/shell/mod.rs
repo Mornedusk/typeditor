@@ -211,6 +211,7 @@ struct LayoutState {
     fraction: f32,
     temporary: bool,
     tab_strip: tabs::TabStrip,
+    title_widths: title::Widths,
     grid: pane_grid::PaneGrid,
     scale_factor: f32,
 }
@@ -332,6 +333,7 @@ impl LayoutState {
             fraction: METRICS.editor_fraction,
             temporary: false,
             tab_strip: Default::default(),
+            title_widths: Default::default(),
             grid: Default::default(),
             scale_factor: w.scale_factor(),
         }

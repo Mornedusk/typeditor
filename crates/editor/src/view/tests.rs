@@ -325,11 +325,13 @@ pub(super) fn hints_at(
             at,
             label: ": int".into(),
             kind: Type,
+            origin: inlay::Origin::Inferred,
         })
         .chain(parameters.iter().map(|&at| inlay::Hint {
             at,
             label: "red:".into(),
             kind: Parameter,
+            origin: inlay::Origin::Native,
         }))
         .collect();
     v.analysis.hints.sort_by_key(|h| h.at);

@@ -4,6 +4,53 @@ use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
 
+// One entry per title slot and window. A project badge must not evict
+// the extension measurement on every frame.
+#[derive(Default)]
+pub(super) struct Widths {
+    extension: Width,
+    badge: Width,
+}
+
+#[derive(Default)]
+pub(super) struct Width(std::cell::RefCell<Option<Measurement>>);
+
+struct Measurement {
+    text: SharedString,
+    scale: u32,
+    size: u32,
+    font: Font,
+    width: Pixels,
+}
+
+impl Width {
+    pub fn measure(&self, w: &Window, text: &str, size: f32, run: TextRun) -> Pixels {
+        let scale = w.scale_factor().to_bits();
+        let mut slot = self.0.borrow_mut();
+        if let Some(hit) = slot.as_ref()
+            && hit.scale == scale
+            && hit.size == size.to_bits()
+            && hit.font == run.font
+            && hit.text.as_ref() == text
+        {
+            return hit.width;
+        }
+        let text = SharedString::from(text.to_owned());
+        let width = w
+            .text_system()
+            .shape_line(text.clone(), px(size), std::slice::from_ref(&run), None)
+            .width;
+        *slot = Some(Measurement {
+            text,
+            scale,
+            size: size.to_bits(),
+            font: run.font,
+            width,
+        });
+        width
+    }
+}
+
 #[derive(Default)]
 pub(super) struct History {
     entries: Vec<TabId>,
@@ -434,7 +481,7 @@ impl Workbench {
             .project
             .as_ref()
             .and_then(|p| p.latest.as_ref())
-            .map_or_else(|| "—".into(), |b| format!("{:.0} ms", b.compile_ms));
+            .map_or_else(|| "—".into(), |b| self.tr.fmt_compile_ms(b.compile_ms));
         let tip = format!(
             "{} · {} · {}",
             self.toolbar_tip(Run(key)),
@@ -564,8 +611,15 @@ impl Workbench {
             _ => None,
         };
         let label = name(project.main());
-        let text =
-            plan.target > BUTTON && surface::advance(w, ".typ", 12.) <= px(plan.target - 48.);
+        const EXT: &str = ".typ";
+        let text = plan.target > BUTTON
+            && self
+                .layout
+                .title_widths
+                .extension
+                .measure(w, EXT, 12., w.text_style().to_run(EXT.len()))
+                .ceil()
+                <= px(plan.target - 48.);
         let tip = format!(
             "{} · {}",
             self.t(K::SwitchMainEntry),
@@ -771,7 +825,7 @@ impl Workbench {
                 .gap(px(4.))
                 .text_size(px(13.))
                 .child(
-                    welcome::project_badge(&project_name, true, w)
+                    welcome::project_badge(&project_name, Some(&self.layout.title_widths.badge), w)
                         .mr(px(2.))
                         .debug_selector(|| "title-project-badge".into()),
                 )

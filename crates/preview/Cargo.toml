@@ -10,6 +10,7 @@ default = []
 layout = []
 canvas = [
     "layout",
+    "typeditor-core/compiler",
     "dep:gpui",
     "dep:gpui-component",
     "dep:image",

@@ -30,6 +30,17 @@ pub fn request_comemo_evict(max_age: usize) {
     }
 }
 
+#[test]
+fn preview_trim_coalesces_without_waiting_for_maintenance() {
+    let runtime = Runtime::get().unwrap();
+    let resume = super::tests::park(&runtime);
+    for age in [2, 1, 2] {
+        request_comemo_evict(age);
+    }
+    assert_eq!(runtime.evict_age.load(Ordering::Relaxed), 1);
+    resume.send(()).unwrap();
+}
+
 pub(super) struct Runtime {
     entries: Mutex<Vec<Weak<Entry>>>,
     signal: Sender<()>,

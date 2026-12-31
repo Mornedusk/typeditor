@@ -238,6 +238,7 @@ pub struct RenderEngine {
     walk: WarmWalk,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     interactive: bool,
+    #[cfg(feature = "canvas")]
     evict_on_idle: bool,
     thumbs: Vec<u32>,
     cache: Cache,
@@ -325,6 +326,7 @@ impl RenderEngine {
             walk: WarmWalk::default(),
             wake: None,
             interactive: false,
+            #[cfg(feature = "canvas")]
             evict_on_idle: false,
             thumbs: Vec::new(),
             cache: Cache::new(budget_mib),
@@ -1151,9 +1153,15 @@ impl RenderEngine {
             self.dispatch(job, scratch);
         }
         self.prewarm();
+    }
+
+    // Check after the canvas drains uploads and retirements. The last
+    // promotion may empty the queue without scheduling another frame.
+    #[cfg(feature = "canvas")]
+    pub(crate) fn evict_if_idle(&mut self, request: impl FnOnce(usize)) {
         if self.evict_on_idle && !self.interactive && !self.pending() {
             self.evict_on_idle = false;
-            self.index_pool.spawn(|| typst::comemo::evict(1));
+            request(1);
         }
     }
 

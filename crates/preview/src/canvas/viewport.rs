@@ -503,6 +503,8 @@ impl PreviewCanvas {
         self.images
             .retire(&mut self.engine, Some(window), cx, images::RETIRE_BATCH);
         self.after_frame(window, cx);
+        self.engine
+            .evict_if_idle(typeditor_core::compiler::request_comemo_evict);
         // A fling can end without another input sample. Resize may also
         // change the zoom deadline during prepaint after schedule_overlays.
         if let Some(delay) = self.engine.cooldown() {

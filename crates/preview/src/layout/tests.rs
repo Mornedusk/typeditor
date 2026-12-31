@@ -2406,6 +2406,28 @@ fn fractional_box_weights_are_exact_in_both_axes_and_alpha_composites_before_fil
     assert_eq!(&out.pixels()[4..], &[28, 14, 14, 255].repeat(3));
 }
 
+#[cfg(feature = "canvas")]
+#[test]
+fn settled_zoom_requests_one_background_trim_after_the_final_upload() {
+    let mut engine = RenderEngine::try_default().unwrap();
+    let doc = snapshot(1, vec![page(100., 100., Color::WHITE)]);
+    engine.publish(Some(doc.clone()));
+    engine.zoom_settled();
+    engine.zoom_settled();
+    engine.demand_native(demand(&doc, 1, [1]), &[], 4. / 3.);
+    until(&mut engine, |engine| engine.has_ready());
+    engine.evict_if_idle(|_| panic!("upload still pending"));
+    assert_eq!(settle(&mut engine).len(), 1);
+    let mut requests = Vec::new();
+    for _ in 0..2 {
+        engine.evict_if_idle(|age| {
+            requests.push(age);
+            typeditor_core::compiler::request_comemo_evict(age);
+        });
+    }
+    assert_eq!(requests, [1]);
+}
+
 #[test]
 fn backed_continuous_zoom_coalesces_and_prunes_only_after_settled_coverage() {
     let mut engine = RenderEngine::try_default().unwrap();

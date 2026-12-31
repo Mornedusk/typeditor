@@ -961,7 +961,7 @@ fn flush(runtime: &Runtime) {
 
 /// Freeze maintenance after all prior handoffs. While parked we can prove
 /// that dropping the last UI lease does not run a destructor on that thread.
-fn park(runtime: &Runtime) -> Sender<()> {
+pub(super) fn park(runtime: &Runtime) -> Sender<()> {
     struct Park(Gate);
     impl Drop for Park {
         fn drop(&mut self) {

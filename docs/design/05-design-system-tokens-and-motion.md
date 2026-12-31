@@ -1,5 +1,5 @@
 - **Scope**: 工作台双主题、语义颜色、度量、图标与动效的共享契约。
-- **Authoritative Code**: `8213347` · `crates/theme/src/contracts/mod.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。
+- **Authoritative Code**: `crates/theme/src/contracts/mod.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。
 - **Supersedes**: 原设计文档 01、08、10、11、12、16、18、19 中的设计令牌与动效条款。
 
 # 05 · 设计系统与动效
@@ -25,8 +25,8 @@
 | `border_strong` | #393B40 | #CFD4DE |
 | `control_border` | #4E5157 | #C2C8D2 |
 | `control_border_hover` | #62666F | #9EA6B3 |
-| `checkbox_border` | #585C64 | #9DA5B2 |
-| `active_wash` | #637B9A | #708EB8 |
+| `checkbox_border` | #686D78 | #7C8390 |
+| `active_wash` | #637B9A | #7B9EC8 |
 | `text_primary` | #DFE3EB | #222630 |
 | `text_secondary`、`neutral` | #B9C0CE | #404753 |
 | `text_muted`、`gutter_line_number` | #ADB7C7 | #495460 |
@@ -42,7 +42,7 @@
 | `modal_scrim_rgba` | #00000066 | #00000033 |
 
 - 相对亮度严格满足 `bg_window < bg_sidebar < bg_editor < bg_elevated < popup_bg`。画布与纸张单独取色。
-- `active_bg(base)` 在实际宿主上只混合一次。每通道整数计算 `(82 × base + 18 × active_wash + 50) / 100`，结果不透明。`accent_selected` 与选中标签页取 `bg_editor` 为底，结果为 #2A3038 / #DFE5EE。菜单 `selected_bg()` 取 `popup_bg` 为底，结果为 #333945 / #E5EBF2，前景为 `text_primary`。编辑器文本选区另用 `selection_bg` 与 `selection_fg`。
+- `active_bg(base)` 在实际宿主上只混合一次。每通道整数计算 `(82 × base + 18 × active_wash + 50) / 100`，结果不透明。`accent_selected` 取 `bg_editor` 为底，结果为 #2A3038 / #E1E8F1。侧栏选中行和活动标签页取 `bg_sidebar` 为底，结果为 #262B34 / #DAE2EC。菜单 `selected_bg()` 取 `popup_bg` 为底，结果为 #333945 / #E7EEF5，前景为 `text_primary`。编辑器文本选区另用 `selection_bg` 与 `selection_fg`。
 - `hover_surface(host)` 在 `popup_bg` 或 `bg_elevated` 上返回 `bg_editor`，其他宿主返回 `bg_elevated`。
 
 ## 语义色与用色范围
@@ -87,8 +87,8 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 | 被测组合 | 最低对比度 |
 |---|---|
 | 正文、次级文字、弱化文字、语法墨色、语义图标与各自测试背景，嵌入提示前景与底色，主按钮文字与三态填充，项目首字母与五种填充 | 4.5:1 |
-| 活动拖柄、品牌强调色、合成后的静态滚动条滑块、主按钮外缘与宿主（浅色用填充，深色另测边线与填充） | 3.0:1 |
-| 焦点实线与各宿主、输入框及组合框材质 | 3.20:1 |
+| 活动拖柄、复选框边线与输入底色、状态强调色、品牌强调色、合成后的静态滚动条滑块、主按钮外缘与宿主（浅色用填充，深色另测边线与填充） | 3.0:1 |
+| 焦点实线与侧栏选中行、活动标签页、各宿主、输入框及组合框材质 | 3.20:1 |
 | HUD 图例和分段与 `popup_bg`（`perf_hud.rs`） | 4.5:1 |
 
 ### 钴蓝色柔边焦点环与滚动条

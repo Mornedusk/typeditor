@@ -1,5 +1,5 @@
 - **Scope**: 工作台窗口结构、响应式布局、状态反馈、设置与通用控件。
-- **Authoritative Code**: `8213347` · `crates/app/src/shell/chrome.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`、`crates/theme/src/tokens/mod.rs`。
+- **Authoritative Code**: `crates/app/src/shell/chrome.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`、`crates/theme/src/tokens/mod.rs`。
 - **Supersedes**: 原设计文档 01、08、10、11、13、14、16、19 中的工作台与控件条款。
 
 # 06 · 工作台与控件

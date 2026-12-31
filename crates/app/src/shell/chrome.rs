@@ -613,10 +613,11 @@ impl Workbench {
         }
         rail = rail.child(spacer()).child(
             div()
+                .debug_selector(|| "rail-divider".into())
                 .w(px(24.))
                 .h(px(1.))
                 .flex_shrink_0()
-                .bg(rgb(ui.border_strong)),
+                .bg(rgb(ui.border_subtle)),
         );
         if self.session.project.is_some() {
             for (key, glyph) in [
@@ -1263,9 +1264,9 @@ impl Workbench {
                     self.motion.loading,
                     surface::PopoverOrigin::AnchoredTop(METRICS.title_bar_height),
                 )
+                .debug_selector(|| "index-hint".into())
                 .right(px(14.))
                 .max_w((w.viewport_size().width - px(28.)).max(px(0.)))
-                .border_color(rgb(self.theme.action_border()))
                 .p_2()
                 .child(self.t(K::Indexing)),
             )
@@ -1290,9 +1291,9 @@ impl Workbench {
                 )
                 .flex_row()
                 .items_center()
+                .debug_selector(|| "notice-toast".into())
                 .right(px(12.))
                 .max_w((w.viewport_size().width - px(24.)).max(px(0.)))
-                .border_color(rgb(self.theme.action_border()))
                 .p_2()
                 .gap_2()
                 .child(div().min_w_0().child(if key == K::Error {

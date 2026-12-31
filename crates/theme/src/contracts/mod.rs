@@ -175,7 +175,7 @@ impl ThemeMode {
                 sand: 0xCFB58A,
                 control_border: 0x4E5157,
                 control_border_hover: 0x62666F,
-                checkbox_border: 0x585C64,
+                checkbox_border: 0x686D78,
                 focus: FOCUS_COBALT,
                 focus_halo_rgba: (FOCUS_COBALT << 8) | 0x52,
                 input_bg: 0x1E1F22,
@@ -212,13 +212,13 @@ impl ThemeMode {
                 sand: 0x6A502F,
                 control_border: 0xC2C8D2,
                 control_border_hover: 0x9EA6B3,
-                checkbox_border: 0x9DA5B2,
+                checkbox_border: 0x7C8390,
                 focus: FOCUS_COBALT,
                 focus_halo_rgba: (FOCUS_COBALT << 8) | 0x3D,
                 input_bg: 0xFFFFFF,
                 combo_bg: 0xFFFFFF,
                 tree_selected_bg: 0xD4E2FF,
-                active_wash: 0x708EB8,
+                active_wash: 0x7B9EC8,
                 primary: 0x3062C6,
                 primary_hover: 0x2856AD,
                 primary_pressed: 0x224A97,
@@ -379,7 +379,7 @@ mod tests {
         );
         assert_eq!(
             (DARK.checkbox_border, LIGHT.checkbox_border),
-            (0x585C64, 0x9DA5B2)
+            (0x686D78, 0x7C8390)
         );
         assert_eq!((DARK.focus, LIGHT.focus), (0x3574F0, 0x3574F0));
         assert_eq!(
@@ -412,9 +412,9 @@ mod tests {
         assert_eq!(dark.active_bg(0x141518), 0x22272F);
         assert_eq!(dark.active_bg(0x191A1E), 0x262B34);
         assert_eq!(dark.active_bg(dark.popup_bg), 0x333945);
-        assert_eq!(light.active_bg(0xE4E7EC), 0xCFD7E3);
-        assert_eq!(light.active_bg(0xEFF1F4), 0xD8DFE9);
-        assert_eq!(light.active_bg(light.popup_bg), 0xE5EBF2);
+        assert_eq!(light.active_bg(0xE4E7EC), 0xD1DAE6);
+        assert_eq!(light.active_bg(0xEFF1F4), 0xDAE2EC);
+        assert_eq!(light.active_bg(light.popup_bg), 0xE7EEF5);
     }
 
     #[test]

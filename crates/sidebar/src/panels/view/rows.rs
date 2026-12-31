@@ -151,6 +151,7 @@ impl Sidebar {
         let current = tab == SidebarTab::Outline && self.model.highlighted() == Some(id);
         let tree = matches!(tab, SidebarTab::Files | SidebarTab::Outline);
         let pad = inset_padding(window.scale_factor());
+        let trailing = pad + typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH;
         let indent = (row.depth as f32 * INDENT).min((self.model.placement().width - 160.).max(0.));
         let palette = self.mode.surfaces();
         let mut line = div()
@@ -162,7 +163,7 @@ impl Sidebar {
             .h(px(Self::height(tab)))
             .when(!tree, |d| d.gap(px(4.)))
             .pl(px(indent + pad))
-            .pr(px(pad + typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH))
+            .pr(px(trailing))
             .rounded(px(ROW_RADIUS))
             .border_1()
             .border_color(transparent_black())

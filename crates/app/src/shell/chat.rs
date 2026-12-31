@@ -518,7 +518,7 @@ impl Workbench {
                         }),
                         |bar, lang| {
                             bar.child(div().flex_shrink_0().px(px(6.)).child(lang))
-                                .child(div().w(px(1.)).h(px(14.)).bg(rgb(ui.border_strong)))
+                                .child(div().w(px(1.)).h(px(14.)).bg(rgb(ui.border_subtle)))
                         },
                     )
                     .child(CopyText {

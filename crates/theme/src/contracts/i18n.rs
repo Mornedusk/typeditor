@@ -307,6 +307,8 @@ catalog! {
     TooltipSync => "跟随编辑器光标定位预览",
     TooltipDarkPaper => "仅改变预览纸色，导出保留原色",
     TooltipExport => "选择格式、页码范围和保存位置",
+    UiFrameTime => "界面帧耗时",
+    LastCompile => "上次编译",
     TooltipPerformance => "查看编译、绘制和内存占用",
 }
 

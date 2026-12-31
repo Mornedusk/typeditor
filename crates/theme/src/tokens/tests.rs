@@ -38,7 +38,7 @@ fn frame_palette() {
         (
             MODES[1],
             [0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xFFFFFF, 0xE6E9EF],
-            [0xCFD7E3, 0xD8DFE9, 0xDFE5EE, 0xE2E8F1, 0xE5EBF2, 0xD1D9E5],
+            [0xD1DAE6, 0xDAE2EC, 0xE1E8F1, 0xE4EBF3, 0xE7EEF5, 0xD3DCE8],
             [0x222630, 0x404753, 0x495460, 0xCFD4DE],
             [
                 0x1D52A6, 0x0F653D, 0xA02638, 0x11569A, 0x603CAE, 0x794D00, 0x005F65, 0x6A502F,
@@ -97,7 +97,7 @@ fn frame_palette() {
             (s.primary_button_fg, s.primary_border),
             (0xffffff, (th.mode() == ThemeMode::Dark).then_some(0xA2C3FF))
         );
-        assert_eq!(s.active_wash, th.pair(0x637B9A, 0x708EB8));
+        assert_eq!(s.active_wash, th.pair(0x637B9A, 0x7B9EC8));
         let syntax = th.syntax();
         assert_eq!(
             [
@@ -147,9 +147,15 @@ fn assert_contrast(foreground: Rgb, background: Rgb, minimum: f64) {
 }
 
 #[test]
-fn file_ink_contrasts_with_the_sidebar_and_window() {
+fn file_ink_and_focus_contrast_on_active_sidebar_rows_and_tabs() {
     for theme in MODES {
         let ui = theme.ui();
+        let s = theme.mode().surfaces();
+        let active = [s.active_bg(ui.bg_sidebar), theme.tab_selected_bg()];
+        for bg in active {
+            assert_contrast(s.focus, bg, 3.2);
+        }
+        assert_contrast(s.checkbox_border, s.input_bg, 3.);
         for (role, dark, light) in [
             (IconRole::Neutral, 0x9AA1AE, 0x58606E),
             (IconRole::Teal, 0x56B2AC, 0x1E6F6B),
@@ -161,6 +167,9 @@ fn file_ink_contrasts_with_the_sidebar_and_window() {
         ] {
             let ink = theme.mode().file_icon(role);
             assert_eq!(ink, theme.pair(dark, light));
+            for bg in active {
+                assert_contrast(ink, bg, 4.5);
+            }
             for bg in [ui.bg_sidebar, ui.bg_window, ui.bg_editor, ui.bg_elevated] {
                 assert_contrast(ink, bg, 4.5);
                 assert_contrast(ink, theme.active_surface(bg), 3.);

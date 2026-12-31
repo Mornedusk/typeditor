@@ -57,7 +57,7 @@ impl Theme {
         palette(self.0).bg_sidebar
     }
     pub const fn tab_selected_bg(self) -> Rgb {
-        self.active_surface(palette(self.0).bg_editor)
+        self.active_surface(palette(self.0).bg_sidebar)
     }
     pub const fn tab_selected_border(self) -> Rgb {
         self.control_border()

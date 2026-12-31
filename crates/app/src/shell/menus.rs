@@ -528,7 +528,7 @@ impl ContextMenu {
                                 .mx(px(8.))
                                 .my(px(4.))
                                 .h(px(1.))
-                                .bg(rgb(theme.ui().border_strong)),
+                                .bg(rgb(theme.ui().border_subtle)),
                         )
                     })
                     .child(

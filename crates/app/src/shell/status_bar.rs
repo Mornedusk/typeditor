@@ -448,9 +448,9 @@ impl Workbench {
         }
         let hint = format!(
             "{hint} · {} {} · {} {} · {} {value}",
-            self.bilingual("界面帧耗时", "UI frame"),
+            self.t(K::UiFrameTime),
             duration(live),
-            self.bilingual("上次编译", "Last compile"),
+            self.t(K::LastCompile),
             duration(last_build),
             self.t(K::PreviewCache)
         );

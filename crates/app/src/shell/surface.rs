@@ -219,7 +219,7 @@ impl Workbench {
             .occlude()
             .h(px(30.))
             .border_1()
-            .border_color(rgb(self.theme.action_border()))
+            .border_color(rgb(ui.border_strong))
             .p(px(2.))
             .rounded(px(8.))
             .bg(rgb(self.theme.popup_bg()))
@@ -269,7 +269,13 @@ impl Workbench {
         let show_labels = required <= width;
         for (i, a) in actions.into_iter().enumerate() {
             if i > 0 {
-                bar = bar.child(div().w(px(1.)).h(px(14.)).bg(rgb(ui.border_strong)));
+                bar = bar.child(
+                    div()
+                        .debug_selector(move || format!("{id}-divider-{i}"))
+                        .w(px(1.))
+                        .h(px(14.))
+                        .bg(rgb(ui.border_subtle)),
+                );
             }
             let run = a.run;
             let mouse = run.clone();

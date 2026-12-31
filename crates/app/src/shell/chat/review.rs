@@ -368,7 +368,6 @@ impl Workbench {
                 .overflow_hidden()
                 .w(width)
                 .bg(rgb(ui.bg_canvas))
-                .border_color(rgb(self.theme.action_border()))
                 .opacity(track.value())
                 .text_size(px(12.))
                 .line_height(px(18.))

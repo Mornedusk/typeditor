@@ -13,6 +13,8 @@ use typeditor_theme::contracts::{
     TextKey as Key, ThemeMode, ThemeProvider, Translator, UiColorTokens,
 };
 
+use typeditor_theme::tokens::FOCUS_CLEARANCE;
+
 const OUTLINE_FILTERS: [(OutlineKind, Key, &str); 5] = [
     (OutlineKind::Heading, Key::OutlineHeadings, "heading"),
     (OutlineKind::Figure, Key::OutlineFigures, "figure"),
@@ -108,7 +110,7 @@ fn snapped_stroke(scale: f32) -> f32 {
 }
 
 fn inset_padding(scale: f32) -> f32 {
-    ROW_INSET - snapped_stroke(scale)
+    PANE_PADDING_X - FOCUS_CLEARANCE - snapped_stroke(scale)
 }
 
 pub struct Sidebar {
@@ -1060,24 +1062,29 @@ impl Sidebar {
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .mx(px(ROW_INSET))
                 .child(
                     uniform_list(
                         ("sidebar-list", tab as usize),
                         self.model.len(),
                         cx.processor(Self::visible_rows),
                     )
+                    // Nearest reveals against the padded viewport while GPUI
+                    // clips to the full list, including room for the halo.
+                    .p(px(FOCUS_CLEARANCE))
                     .track_scroll(&self.scroll[tab as usize])
                     .debug_selector(|| "sidebar-list".into())
                     .flex_1()
                     .min_h_0()
                     .size_full(),
                 )
-                .child(typeditor_theme::vertical_scrollbar!(
-                    "sidebar-scroll",
-                    &self.scroll[tab as usize],
-                    ui.text_muted
-                )),
+                .child(
+                    typeditor_theme::vertical_scrollbar!(
+                        "sidebar-scroll",
+                        &self.scroll[tab as usize],
+                        ui.text_muted
+                    )
+                    .right(px(FOCUS_CLEARANCE)),
+                ),
         )
     }
 }
@@ -1172,6 +1179,129 @@ mod tests {
                     (frame, icon, text)
                 });
                 assert_eq!(geometry[0], geometry[1], "{tab:?} {mode:?}");
+            }
+            app.quit();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn keyboard_reveal_keeps_the_row_halo_inside_the_list_clip() {
+        use super::{
+            FOCUS_CLEARANCE, FileKind, OutlineKind, PackageCatalog, RowId, RowKind, index,
+        };
+        use gpui::{AppContext, TestAppContext, VisualTestContext, px, rgb, size};
+        use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
+
+        fn populate(model: &mut SidebarModel, tab: SidebarTab) {
+            match tab {
+                SidebarTab::Files | SidebarTab::Outline => {
+                    let rows = (0..40).map(|i| {
+                        let title = format!("item-{i}.typ");
+                        let kind = if tab == SidebarTab::Files {
+                            RowKind::File {
+                                path: title.clone().into(),
+                                kind: FileKind::Typst,
+                                dependency: false,
+                            }
+                        } else {
+                            RowKind::Outline {
+                                kind: OutlineKind::Heading,
+                                level: 1,
+                                location: None,
+                                position: None,
+                            }
+                        };
+                        index::Node::new(RowId(i), title, kind, None, 0)
+                    });
+                    model.active_mut().replace(rows.collect());
+                }
+                SidebarTab::Packages => {
+                    let mut catalog = PackageCatalog::default();
+                    let items: Vec<_> = (0..40)
+                        .map(
+                            |i| serde_json::json!({"name": format!("pkg-{i}"), "version": "1.0.0"}),
+                        )
+                        .collect();
+                    catalog
+                        .merge_index(&serde_json::to_vec(&items).unwrap())
+                        .unwrap();
+                    model.set_packages(catalog);
+                    model.show_registry(true);
+                }
+                SidebarTab::Symbols => {} // Built into the sidebar model.
+                SidebarTab::Search => unreachable!(),
+            }
+        }
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::new(mode);
+            let mut app = TestAppContext::single();
+            app.update(|cx| {
+                gpui_component::init(cx);
+                typeditor_theme::sync_gpui_theme!(cx, &theme);
+            });
+            let mut view = None;
+            let window = app.open_window(size(px(320.), px(336.)), |w, cx| {
+                let sidebar = cx.new(|cx| Sidebar::new(&theme, Default::default(), w, cx));
+                view = Some(sidebar.clone());
+                gpui_component::Root::new(sidebar, w, cx)
+            });
+            let mut v = VisualTestContext::from_window(*window, &app);
+            let sidebar = view.unwrap();
+            for tab in [
+                SidebarTab::Files,
+                SidebarTab::Outline,
+                SidebarTab::Symbols,
+                SidebarTab::Packages,
+            ] {
+                let count = v.update(|w, cx| {
+                    sidebar.update(cx, |s, cx| {
+                        s.local_loaded = true;
+                        s.update_model(cx, |m| {
+                            m.show(tab);
+                            populate(m, tab);
+                        });
+                        w.focus(&s.focus, cx);
+                        s.model.len()
+                    })
+                });
+                v.run_until_parked();
+                for (target, key) in [(count / 2, "down"), (count - 1, "down"), (0, "up")] {
+                    let from = if key == "down" { target - 1 } else { 1 };
+                    v.update(|_, cx| {
+                        sidebar.update(cx, |s, cx| {
+                            s.update_model(cx, |m| m.select(m.row(from).unwrap().id));
+                        })
+                    });
+                    v.simulate_keystrokes(key);
+                    v.run_until_parked();
+                    let clip = v.debug_bounds("sidebar-list").unwrap();
+                    v.update(|w, cx| {
+                        let m = sidebar.read(cx).model();
+                        assert_eq!(m.state(tab).selected, Some(m.row(target).unwrap().id));
+                        let scale = w.scale_factor();
+                        let safe = clip.dilate(px(-FOCUS_CLEARANCE)).scale(scale);
+                        let row = w
+                            .painted_quads()
+                            .into_iter()
+                            .find(|q| {
+                                q.border_color == rgb(mode.surfaces().focus).into()
+                                    && q.bounds.size.height == px(Sidebar::height(tab)).scale(scale)
+                                    && clip.scale(scale).contains(&q.bounds.center())
+                            })
+                            .unwrap_or_else(|| {
+                                panic!("missing focus core on {mode:?} {tab:?} {target}")
+                            })
+                            .bounds;
+                        assert_eq!(
+                            row.intersect(&safe),
+                            row,
+                            "{mode:?} {tab:?} {target}, safe {safe:?}"
+                        );
+                        assert_eq!(row.size.width, safe.size.width);
+                    });
+                }
             }
             app.quit();
         }

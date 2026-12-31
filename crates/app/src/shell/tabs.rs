@@ -305,7 +305,6 @@ impl Workbench {
         };
         let hint = meta.hint.clone();
         let typ = project::is_typ(path);
-        let palette = th.mode().surfaces();
         let text = StyledText::new(meta.display.clone());
         #[cfg(test)]
         meta.layout.replace(Some(text.layout().clone()));
@@ -322,7 +321,7 @@ impl Workbench {
             .font_family(self.layout.tab_strip.family.clone())
             .text_size(px(TAB_FONT))
             .gap(px(TAB_GAP))
-            .when(active, |d| d.bg(rgb(palette.active_bg(ui.bg_sidebar))))
+            .when(active, |d| d.bg(rgb(th.tab_selected_bg())))
             .on_click(cx.listener(move |s, _, w, cx| s.select_tab(id, w, cx)))
             .on_mouse_down(
                 MouseButton::Middle,

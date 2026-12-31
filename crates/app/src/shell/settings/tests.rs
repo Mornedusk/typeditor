@@ -716,7 +716,7 @@ mod sheet {
         use typeditor_theme::contracts::{DIALOG_RADIUS, ThemeProvider};
         let _lane = WORKFLOW.lock();
         let (tmp, app, mut v, shell) = project_window("Hello");
-        for (light, wash) in [(false, 0x262b34), (true, 0xcfd7e3)] {
+        for (light, wash) in [(false, 0x262b34), (true, 0xd1dae6)] {
             v.update(|w, cx| {
                 shell.update(cx, |s, cx| {
                     s.settings.light = light;

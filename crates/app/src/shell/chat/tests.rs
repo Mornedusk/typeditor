@@ -1,5 +1,5 @@
 use super::{
-    super::tests::{WORKFLOW, project_window},
+    super::tests::{WORKFLOW, assert_surface_paint, project_window},
     *,
 };
 use typeditor_ai::{SessionCommand as Cmd, SessionEvent as Ev, *};
@@ -580,6 +580,7 @@ fn wave7_interactive_requests_review_and_vector_math() {
     );
     click(&mut v, "comment-0");
     let card = v.debug_bounds("comment-entry").unwrap();
+    assert_surface_paint(&mut v, &shell, &["comment-entry"], &[]);
     let excerpt = v.debug_bounds("comment-excerpt").unwrap();
     let input = v.debug_bounds("comment-input-ring").unwrap();
     let actions = v.debug_bounds("comment-actions").unwrap();
@@ -725,6 +726,12 @@ fn wave7_selection_popover_freezes_only_the_highlighted_excerpt() {
     });
     assert!(!selected.is_empty() && !selected.contains("delta"));
     let bar = v.debug_bounds("quote-selection").unwrap();
+    assert_surface_paint(
+        &mut v,
+        &shell,
+        &["quote-selection"],
+        &["quote-selection-divider-1", "quote-selection-divider-2"],
+    );
     let button = v.debug_bounds("selection-quote").unwrap();
     let end = v.debug_bounds("selection-copy").unwrap();
     let middle = v.debug_bounds("selection-comment").unwrap();

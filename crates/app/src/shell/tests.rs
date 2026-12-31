@@ -23,6 +23,57 @@ use typeditor_export::{
 };
 
 #[cfg(all(feature = "desktop", debug_assertions))]
+pub(super) fn assert_surface_paint(
+    v: &mut gpui::VisualTestContext,
+    shell: &gpui::Entity<super::Workbench>,
+    frames: &[&'static str],
+    dividers: &[&'static str],
+) {
+    use gpui::{Edges, px, rgb};
+    let (ui, quads, scale) =
+        v.update(|w, cx| (shell.read(cx).ui(), w.painted_quads(), w.scale_factor()));
+    for &id in frames.iter().chain(dividers) {
+        let bounds = v.debug_bounds(id).expect(id);
+        let rect = v.update(|w, _| w.pixel_snap_bounds(bounds)).scale(scale);
+        assert!(
+            quads.iter().any(|q| q.bounds == rect
+                && if frames.contains(&id) {
+                    q.border_color == rgb(ui.border_strong).into()
+                        && q.border_widths == Edges::all(px(1.).scale(scale))
+                } else {
+                    q.background == rgb(ui.border_subtle).into()
+                }),
+            "wrong paint at {id} {rect:?}"
+        );
+    }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
+fn notifications_and_rail_paint_frame_and_divider_tokens() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    for key in [K::ThemeDark, K::ThemeLight] {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.command(key, w, cx);
+                s.session.loading = true;
+                s.overlay.notice = Some(K::FileChanged);
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        assert_surface_paint(
+            &mut v,
+            &shell,
+            &["index-hint", "notice-toast"],
+            &["rail-divider"],
+        );
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
 pub(super) fn assert_field_paint(
     window: &gpui::Window,
     frame: gpui::Bounds<gpui::Pixels>,
@@ -815,6 +866,39 @@ fn status_problems_and_rail_toggle_only_the_visible_drawer_tab() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn performance_tooltip_uses_custom_frame_and_compile_labels() {
+    use typeditor_theme::contracts::{I18nBundle, Locale};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.simulate_accessibility_activation();
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.tr = I18nBundle::from_json(
+                Locale::Custom("test".into()),
+                r#"{"UiFrameTime":"Frame latency","LastCompile":"Build duration"}"#,
+            )
+            .unwrap();
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, _| {
+        let tree: serde_json::Value =
+            serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+        assert!(
+            tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter_map(|n| n["aria"]["label"].as_str())
+                .any(|label| label.contains("Frame latency") && label.contains("Build duration"))
+        );
+    });
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn status_has_one_main_selector_and_one_frame_build_and_memory_trigger() {
     use gpui::{px, size};
     let _lane = WORKFLOW.lock();
@@ -836,14 +920,8 @@ fn status_has_one_main_selector_and_one_frame_build_and_memory_trigger() {
             .filter(|label| label.starts_with(&hint));
         let label = triggers.next().unwrap();
         assert!(triggers.next().is_none());
-        assert!(
-            label.contains(s.bilingual("界面帧耗时", "UI frame")),
-            "{label}"
-        );
-        assert!(
-            label.contains(s.bilingual("上次编译", "Last compile")),
-            "{label}"
-        );
+        assert!(label.contains(&s.t(K::UiFrameTime)), "{label}");
+        assert!(label.contains(&s.t(K::LastCompile)), "{label}");
         assert!(
             label.contains(&s.t(K::PreviewCache)) && label.contains("MiB"),
             "{label}"
@@ -1044,13 +1122,19 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
 fn tab_popup_uses_compact_rows_and_dismisses_with_escape() {
     use gpui::{MouseButton, px};
     let _lane = WORKFLOW.lock();
-    let (_temp, app, mut v, _shell) = project_window("= Heading");
+    let (_temp, app, mut v, shell) = project_window("= Heading");
     let tab = v.debug_bounds("file-tab-0").unwrap();
     v.simulate_mouse_down(tab.center(), MouseButton::Right, Default::default());
     v.simulate_mouse_up(tab.center(), MouseButton::Right, Default::default());
     v.run_until_parked();
     let menu = v.debug_bounds("workbench-menu").unwrap();
     let first = v.debug_bounds("menu-row-0").unwrap();
+    assert_surface_paint(
+        &mut v,
+        &shell,
+        &["workbench-menu"],
+        &["menu-divider-3", "menu-divider-6"],
+    );
     assert_eq!(first.top() - menu.top(), px(6.));
     assert_eq!(first.size.height, px(26.));
     v.simulate_keystrokes("down escape");
@@ -3236,6 +3320,12 @@ fn selection_pill_freezes_lines_and_focuses_a_deduplicated_composer() {
     });
     v.run_until_parked();
     let pill = v.debug_bounds("selection-pill").unwrap();
+    assert_surface_paint(
+        &mut v,
+        &shell,
+        &["selection-pill"],
+        &["selection-pill-divider-1"],
+    );
     assert_eq!(pill.size.height, px(30.));
     let add = v.debug_bounds("add-to-chat").unwrap();
     let preview = v.debug_bounds("selection-preview").unwrap();

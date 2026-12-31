@@ -234,6 +234,8 @@ impl TextKey {
                 "Change preview paper only. Exports keep the original colors."
             }
             Self::TooltipExport => "Choose a format, page range, and destination",
+            Self::UiFrameTime => "UI frame",
+            Self::LastCompile => "Last compile",
             Self::TooltipPerformance => "View build time, rendering time, and memory use",
             Self::AcceptHunk => "Accept",
             Self::RejectHunk => "Reject",

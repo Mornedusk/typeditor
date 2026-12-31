@@ -23,6 +23,7 @@ from pathlib import Path
 import platform
 import shutil
 import signal
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -57,7 +58,7 @@ def parse_args(argv=None):
     default = ROOT / "target" / "release" / executable("typeditor", platform.system())
     parser.add_argument("--binary", type=Path, default=default)
     parser.add_argument("--project", type=Path, help=".typ entry or project directory")
-    parser.add_argument("--root", type=Path, help="optional project root directory passed via --root")
+    parser.add_argument("--root", type=Path, help="project root for a .typ entry passed as --main")
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--themes", choices=THEMES, nargs="+", default=THEMES)
     parser.add_argument("--states", choices=STATES, nargs="+", default=DEFAULT_STATES)
@@ -605,6 +606,50 @@ def transition(desktop, args, state):
         desktop.key("settings")
 
 
+def launch_command(args):
+    """
+    >>> argv = ["--binary", "typeditor", "--project", "my paper.typ", "--out-dir", "out"]
+    >>> launch_command(parse_args(argv + ["--root", "my project"]))
+    ['typeditor', '--root', 'my project', '--main', 'my paper.typ']
+    >>> launch_command(parse_args(argv))
+    ['typeditor', '--', 'my paper.typ']
+    """
+    if args.root:
+        return [str(args.binary), "--root", str(args.root), "--main", str(args.project)]
+    return [str(args.binary), "--", str(args.project)]
+
+
+def copy_user_fonts(host_local, isolated_local):
+    """Copy only font files so read-only attributes never affect the originals.
+
+    >>> with tempfile.TemporaryDirectory() as tmp:
+    ...     host, local = Path(tmp) / "host", Path(tmp) / "local"
+    ...     fonts = Path("Microsoft/Windows/Fonts")
+    ...     copy_user_fonts(host, local)
+    ...     assert not local.exists()
+    ...     (host / fonts).mkdir(parents=True)
+    ...     original = host / fonts / "Example.OTF"
+    ...     _ = original.write_bytes(b"font")
+    ...     (host / fonts / "desktop.ini").touch()
+    ...     copy_user_fonts(host, local)
+    ...     copied, = (local / fonts).iterdir()
+    ...     assert copied.read_bytes() == original.read_bytes() and not copied.samefile(original)
+    ...     assert original.stat().st_mode & stat.S_IWRITE and not copied.stat().st_mode & stat.S_IWRITE
+    """
+    if not host_local:
+        return
+    fonts = Path("Microsoft/Windows/Fonts")
+    source = Path(host_local) / fonts
+    if not source.is_dir():
+        return
+    destination = isolated_local / fonts
+    destination.mkdir(parents=True)
+    for font in source.iterdir():
+        if font.suffix.lower() in {".otf", ".ttf", ".otc", ".ttc"} and font.is_file():
+            copy = shutil.copyfile(font, destination / font.name)
+            copy.chmod(stat.S_IREAD)
+
+
 def capture_theme(args, system, theme, shots):
     backend = {"Windows": Windows, "Linux": X11, "Darwin": Mac}[system]
     with tempfile.TemporaryDirectory(prefix="typeditor-shots-", ignore_cleanup_errors=True) as directory:
@@ -612,14 +657,13 @@ def capture_theme(args, system, theme, shots):
         env, settings = profile(root, system, os.environ)
         settings.parent.mkdir(parents=True)
         if system == "Windows":
-            Path(env["LOCALAPPDATA"]).mkdir()
+            local = Path(env["LOCALAPPDATA"])
+            local.mkdir()
+            copy_user_fonts(os.environ.get("LOCALAPPDATA"), local)
         # AppSettings reads light (boolean) and has no window geometry fields.
         settings.write_text(json.dumps({"light": theme == "light", "auto_save": False}), encoding="utf-8")
         desktop = backend(env)
-        command = [str(args.binary)]
-        if args.root:
-            command.extend(["--root", str(args.root)])
-        command.extend(["--", str(args.project)])
+        command = launch_command(args)
         started = time.monotonic()
         with desktop.process(command, env) as pid:
             desktop.attach(pid, args.width, args.height)

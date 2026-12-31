@@ -90,8 +90,6 @@ impl TextKey {
             Self::CollapseAll => "Collapse All",
             Self::ExpandAll => "Expand All",
             Self::CollapseToLevel => "Collapse to Heading Level {level}",
-            Self::Heading => "Heading",
-            Self::Equation => "Equation",
             Self::InsertHeading => "Insert Level 1 Heading",
             Self::CachedPackages => "Cached",
             Self::PackageRegistry => "Online Packages",

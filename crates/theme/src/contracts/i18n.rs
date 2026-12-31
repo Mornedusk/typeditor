@@ -156,8 +156,6 @@ catalog! {
     OutlineTables => "表",
     OutlineEquations => "公式",
     OutlineLabels => "标签",
-    Heading => "标题",
-    Equation => "公式",
     FootnoteMarker => "[注{number}]",
     InsertHeading => "插入一级标题",
     CachedPackages => "已缓存",

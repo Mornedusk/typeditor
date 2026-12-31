@@ -2244,8 +2244,7 @@ fn visible_raster_completes_with_index_and_speculation_parked_at_every_limit() {
     }
 }
 
-#[test]
-fn dense_pdf_figure_stays_bright_on_the_cold_thumbnail_path() {
+fn grid_pdf(pitches: &[usize], stroke: f32) -> Page {
     use std::fmt::Write;
     use typst::{
         Library, LibraryExt, World,
@@ -2257,12 +2256,19 @@ fn dense_pdf_figure_stays_bright_on_the_cold_thumbnail_path() {
     };
     // Build an actual PDF so the regression exercises Hayro's minimum
     // device stroke, including a dense series of short axis ticks.
-    let mut stream = String::from("1 g 0 0 600 800 re f 0 G 0.4 w\n");
-    for x in (0..=600).step_by(18) {
-        writeln!(stream, "{x} 0 m {x} 800 l S").unwrap();
-    }
-    for y in (0..=800).step_by(18) {
-        writeln!(stream, "0 {y} m 600 {y} l S").unwrap();
+    let mut stream = format!("1 g 0 0 600 800 re f 0 G {stroke} w\n");
+    let width = 600 / pitches.len();
+    for (i, &pitch) in pitches.iter().enumerate() {
+        let left = i * width;
+        let right = left + width;
+        for x in (left..=right).step_by(pitch) {
+            writeln!(stream, "{x} 0 m {x} 800 l").unwrap();
+        }
+        stream.push_str("S\n");
+        for y in (0..=800).step_by(pitch) {
+            writeln!(stream, "{left} {y} m {right} {y} l").unwrap();
+        }
+        stream.push_str("S\n");
     }
     for x in (0..600).step_by(4) {
         writeln!(stream, "{x} 395 m {x} 405 l S").unwrap();
@@ -2327,14 +2333,17 @@ fn dense_pdf_figure_stays_bright_on_the_cold_thumbnail_path() {
         Bytes::from_string(pdf),
     );
     let compiled = typst::compile::<PagedDocument>(&world).output.unwrap();
-    let sheet = compiled.pages()[0].clone();
-    assert_eq!(raster::OutputPlan::new(&sheet).thumbnail_edge(), 960);
-    let doc = snapshot(1, vec![sheet]);
-    let mut engine = RenderEngine::try_default().unwrap();
-    engine.publish(Some(doc.clone()));
-    engine.demand_native(demand(&doc, 1, []), &[1], 1.);
-    let results = settle(&mut engine);
-    let image = &results[0].buffer;
+    let mut sheet = compiled.pages()[0].clone();
+    let mut nested = Frame::hard(sheet.frame.size());
+    nested.push(
+        Point::zero(),
+        FrameItem::Group(typst::layout::GroupItem::new(sheet.frame)),
+    );
+    sheet.frame = nested;
+    sheet
+}
+
+fn grid_luminance(image: &BgraBuffer, columns: std::ops::Range<usize>) -> f64 {
     assert_eq!((image.width(), image.height()), (240, 320));
     let interior = image
         .pixels()
@@ -2343,15 +2352,110 @@ fn dense_pdf_figure_stays_bright_on_the_cold_thumbnail_path() {
         .iter()
         .skip(10)
         .take(300)
-        .flat_map(|row| row.as_chunks::<4>().0.iter().skip(10).take(220));
+        .flat_map(|row| &row.as_chunks::<4>().0[columns.clone()]);
     let mut sum = 0u64;
     for pixel in interior {
         assert_eq!(pixel[3], 255);
-        assert!(pixel[0] > 0, "crushed grid intersection");
+        assert!(pixel[0] >= 8, "crushed grid intersection");
         sum += u64::from(pixel[0]);
     }
-    let mean = sum as f64 / (220. * 300. * 255.);
+    sum as f64 / (columns.len() as f64 * 300. * 255.)
+}
+
+#[test]
+fn dense_pdf_figure_stays_bright_on_the_cold_thumbnail_path() {
+    let sheet = grid_pdf(&[18], 0.4);
+    let doc = snapshot(1, vec![sheet]);
+    let mut engine = RenderEngine::try_default().unwrap();
+    engine.publish(Some(doc.clone()));
+    engine.demand_native(demand(&doc, 1, []), &[1], 1.);
+    let mean = grid_luminance(&settle(&mut engine)[0].buffer, 10..230);
     assert!((0.85..0.995).contains(&mean), "figure luminance {mean:.4}");
+}
+
+#[test]
+fn dense_pdf_mesh_preserves_white_space_on_cold_and_resident_paths() {
+    // One full-height panel per pitch. Sample each interior separately
+    // so a sparse grid cannot hide a blackout in its dense neighbor.
+    let sheet = grid_pdf(&[4, 2, 1], 0.1);
+    assert_eq!(
+        raster::OutputPlan::new(&sheet).thumbnail().cold_edge(),
+        2560
+    );
+    let doc = snapshot(1, vec![sheet]);
+    let mut cold = [0.; 3];
+    for edge in [0, 640, 800, 1920, 2560] {
+        let mut engine = RenderEngine::try_default().unwrap();
+        engine.publish(Some(doc.clone()));
+        let p = if edge == 0 { 1. } else { edge as f32 / 800. };
+        let resident = if edge > 0 {
+            engine.demand_native(demand(&doc, 1, [1]), &[], p);
+            let main = settle(&mut engine);
+            assert_eq!(main.len(), 1);
+            assert_eq!(main[0].buffer.height(), edge);
+            assert_eq!(engine.lookup(1, 0, true).is_some(), edge >= 1920);
+            main
+        } else {
+            Vec::new()
+        };
+        engine.demand_native(demand(&doc, 2, (edge > 0).then_some(1)), &[1], p);
+        let thumb = settle(&mut engine);
+        assert_eq!(thumb.len(), 1);
+        assert_eq!(
+            engine.stats().raster_count,
+            if matches!(edge, 640 | 800) { 2 } else { 1 }
+        );
+        for (i, (pitch, min_mean)) in [
+            (4, 0.75),
+            (2, 0.60),
+            (1, if edge == 1920 { 0.33 } else { 0.45 }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = 80 * i + 10;
+            let mean = grid_luminance(&thumb[0].buffer, start..start + 60);
+            eprintln!("grid pitch={pitch} pt resident={edge} px mean={mean:.5}");
+            assert!(
+                (min_mean..0.99).contains(&mean),
+                "pitch={pitch} edge={edge} mean={mean:.5}"
+            );
+            if edge == 0 {
+                cold[i] = mean;
+            } else if edge < 1920 || edge == 2560 {
+                assert_eq!(mean, cold[i]);
+            }
+        }
+        drop(resident);
+    }
+}
+
+#[test]
+fn eight_by_eight_box_rounds_once_and_composites_transparent_pixels() {
+    let source = TileRect {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 8,
+    };
+    let dest = TileRect {
+        width: 2,
+        height: 1,
+        ..source
+    };
+    let mut input = [0, 0, 0, 255].repeat(16 * 8);
+    for (i, pixel) in input.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        if i % 16 < 8 {
+            *pixel = [i as u8, 255, 3, 255];
+        }
+    }
+    let reduce = |input: &[u8]| {
+        raster::downsample(input, source, dest, PaperColorMode::Standard, &false.into())
+            .expect("8x downsample")
+    };
+    assert_eq!(reduce(&input).pixels(), &[60, 255, 3, 255, 0, 0, 0, 255]);
+    input[8 * 4 + 3] = 0;
+    assert_eq!(reduce(&input).pixels(), &[60, 255, 3, 255, 4, 4, 4, 255]);
 }
 
 #[test]

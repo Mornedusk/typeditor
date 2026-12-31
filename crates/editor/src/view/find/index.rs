@@ -81,9 +81,17 @@ fn join(a: Link, b: Link) -> Link {
 }
 
 fn split(tree: Link, at: usize) -> (Link, Link) {
+    // Repeated edits between the same two hits land exactly on a run
+    // boundary. Leave translated subtrees intact in that case.
+    if at == 0 {
+        return (None, tree);
+    }
     let Some(mut node) = tree else {
         return (None, None);
     };
+    if at == node.count {
+        return (Some(node), None);
+    }
     node.push();
     let first = count(&node.left);
     let end = first + node.slice.len();
@@ -103,6 +111,11 @@ fn split(tree: Link, at: usize) -> (Link, Link) {
 
 impl From<Vec<Range<usize>>> for Index {
     fn from(data: Vec<Range<usize>>) -> Self {
+        // A pending regex scan splices out intersecting hits without
+        // inserting any. Do not allocate a backing Arc for that empty run.
+        if data.is_empty() {
+            return Self::default();
+        }
         let len = data.len();
         Self(Run::new(Arc::new(data), 0..len, 0))
     }

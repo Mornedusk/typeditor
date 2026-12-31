@@ -46,7 +46,7 @@ impl World for Frozen {
         self.access(id).bytes()
     }
     fn font(&self, index: usize) -> Option<Font> {
-        self.fonts.font(index)
+        resources::font(&self.fonts, index)
     }
     fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
         let date = if let Some(offset) = offset {

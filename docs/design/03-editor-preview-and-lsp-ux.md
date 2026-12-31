@@ -53,14 +53,14 @@
 | 环节 | 规则与代码 |
 | --- | --- |
 | 内容身份 | `crates/preview/src/layout/digest.rs` 以 BLAKE3 对页面绘制内容及纸张模式建立页面摘要（PageDigest，代码别名 `Digest = [u8; 32]`）。`crates/preview/src/contracts/mod.rs` 的 `RasterKey` 仅含 `page_digest`、`dpi_bucket`、`tile_rect`。滚动、拖动、构建和视口版本不参与像素身份 |
-| 原生密度 | `crates/preview/src/canvas/viewport.rs` 以 `s = zoom × 96/72`、`p = (s × window_scale) as f32` 请求原生图。`crates/preview/src/layout/raster.rs` 的 `OutputPlan::native` 仅在整页且密度与桶值完全相等时直接复用摘要。其余情况将 `"typeditor/native/v1"`、页面摘要和 `p.to_bits()` 的小端字节一起散列 |
+| 原生密度 | `crates/preview/src/canvas/viewport.rs` 以 `s = zoom × 96/72`、`p = (s × window_scale) as f32` 请求原生图。`crates/preview/src/layout/raster.rs` 的 `OutputPlan::native` 始终用 BLAKE3 依次散列原生命名空间 `"typeditor/native/v1"`、包含纸张模式的页面摘要和 `p.to_bits().to_le_bytes()`，生成原生 `RasterKey.page_digest`。整页密度恰好等于桶值时也遵循此规则 |
 | 整页与分块 | 整页像素 ≤ 32 MiB 且单边 ≤ 4,096 px 时优先一次绘制。超限，或长边 > 1,024 px 且最大嵌入图像的 `largest × p² × 12` 超过单线程暂存限额时，按纸面原点对齐的 1,024 px 网格分块。`crates/preview/src/layout/raster/patch.rs` 以纯 Rust 裁切图像和矢量绘制窗口。预检仍超限时细分并逐次减半，`MIN_EDGE = 128 px` |
 | 并发与优先级 | `crates/preview/src/layout/engine.rs` 的光栅池上限 6，默认准入数 `clamp(ceil(逻辑核数/2), 2, 6)`。`BinaryHeap` 最多排队 64 项，在途和就绪任务合计上限 8。可见任务优先，单线程暂存 ≤ 64 MiB，总暂存 ≤ 256 MiB，后台任务留出一份可见任务的暂存额度 |
 
 ### 缩放、缩略图与唤醒
 
 - 连续缩放与改变有效密度的窗格调整共用 130 ms 静止期限。`page_backing` 让 GPU 缩放已有整页以覆盖未就绪区域，优先选可缩小的相近密度，再选可放大的最大整页，最后才取缩略图。已有精细分块可叠加在底图上。精确覆盖确认后清理旧密度整页和分块，保留缩略图。
-- `layout/raster/thumbnail.rs` 将缩略图长边固定为 `THUMB_EDGE = 320 px`。优先借用驻留整页像素，否则在工作线程先绘制较大图像，再按两个方向的像素覆盖面积加权平均。这样可避免 Hayro 在目标尺寸直接绘制时将密集 PDF 细线扩成 1 px、图形连成黑块。`canvas/thumbnails.rs` 按页号和选中态复用页码塑形结果。
+- `layout/raster/thumbnail.rs` 将缩略图长边固定为 `THUMB_EDGE = 320 px`。工作线程按两轴像素覆盖面积加权平均。普通页面冷绘长边为 960 px（3 倍）。页面帧树中含 PDF 图像时，冷绘长边为 2,560 px（8 倍），暂存预检超限则降至 1,920 px 或更小的可用尺寸。仅当驻留整页长边 ≥ 1,920 px 时才可将其用于含 PDF 页面的缩略图或临时底图，避免 Hayro 将密集细线扩成 1 px 后连成黑块。`canvas/thumbnails.rs` 按页号和选中态复用页码塑形结果。
 - 直通 BGRA 转换在 `alpha == 255` 时仅交换红蓝通道，每 4,096 个像素检查取消。后台整页预热限可见区前后各 6 页，超大分块页只预测相邻区域。索引进展与光栅完成通过事件唤醒，缩放期限和冷却期按时唤醒，空闲时停止逐帧轮询。
 
 ### 缓存、提升与退役

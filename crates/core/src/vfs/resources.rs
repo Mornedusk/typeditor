@@ -13,7 +13,27 @@ use typst_kit::{
 
 struct FontFile {
     path: PathBuf,
-    bytes: OnceLock<Option<Bytes>>,
+    fingerprint: Option<blake3::Hash>,
+    bytes: Mutex<Option<Bytes>>,
+}
+
+impl FontFile {
+    // Serialize the first read across collection faces. A failed read or
+    // a replacement between discovery and load leaves the cell empty.
+    fn read(&self) -> Option<Bytes> {
+        let mut bytes = self.bytes.lock();
+        if let Some(data) = &*bytes {
+            return Some(data.clone());
+        }
+        let data = std::fs::read(&self.path).ok()?;
+        if self
+            .fingerprint
+            .is_some_and(|hash| hash != blake3::hash(&data))
+        {
+            return None;
+        }
+        Some(bytes.insert(Bytes::new(data)).clone())
+    }
 }
 
 struct Face {
@@ -23,43 +43,83 @@ struct Face {
 
 impl FontSource for Face {
     fn load(&self) -> Option<Font> {
-        let bytes = self
-            .file
-            .bytes
-            .get_or_init(|| std::fs::read(&self.file.path).ok().map(Bytes::new));
-        Font::new(bytes.clone()?, self.index)
+        Font::new(self.file.read()?, self.index)
     }
 }
 
-// Each face still has its own lazy FontStore slot. Only the file allocation
-// is shared. Weak entries let project-only paths go with their last world.
+// FontStore also memoizes None in each face slot. Retry through its source
+// so a transient failure never hides a subsequently available collection.
+pub(super) fn font(store: &FontStore, index: usize) -> Option<Font> {
+    store.font(index).or_else(|| store.source(index)?.load())
+}
+
+type Generation = (PathBuf, blake3::Hash);
+
 #[derive(Default)]
 struct FontCache {
-    stores: HashMap<(Vec<PathBuf>, bool), Weak<FontStore>>,
-    files: HashMap<PathBuf, Weak<FontFile>>,
+    stores: HashMap<(Vec<Generation>, bool), Weak<FontStore>>,
+    files: HashMap<Generation, Weak<FontFile>>,
 }
 
-impl FontCache {
-    fn index(&mut self, store: &mut FontStore, faces: impl Iterator<Item = (FontPath, FontInfo)>) {
-        for (FontPath { path, index }, info) in faces {
-            let entry = self.files.entry(disk::key(&path)).or_default();
-            let file = entry.upgrade().unwrap_or_else(|| {
-                let file = Arc::new(FontFile {
-                    path,
-                    bytes: OnceLock::new(),
-                });
-                *entry = Arc::downgrade(&file);
-                file
-            });
-            store.push((Face { file, index }, info));
-        }
-    }
+// Derive face indices, metadata and fingerprint from a single snapshot.
+// Drop the temporary bytes after each file, before taking the cache lock.
+struct ScannedFile {
+    path: PathBuf,
+    fingerprint: blake3::Hash,
+    faces: Vec<(u32, FontInfo)>,
+}
+
+fn scan(path: &Path) -> impl Iterator<Item = ScannedFile> {
+    ignore::WalkBuilder::new(path)
+        .standard_filters(false)
+        .follow_links(true)
+        .build()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.into_path();
+            let ext = path.extension()?.to_str()?;
+            if !["otf", "ttf", "otc", "ttc"]
+                .iter()
+                .any(|s| ext.eq_ignore_ascii_case(s))
+                || !path.is_file()
+            {
+                return None;
+            }
+            let data = std::fs::read(&path).ok()?;
+            let fingerprint = blake3::hash(&data);
+            let faces = Font::iter(Bytes::new(data))
+                .map(|font| (font.index(), font.info().clone()))
+                .collect();
+            Some(ScannedFile {
+                path,
+                fingerprint,
+                faces,
+            })
+        })
 }
 
 static FONTS: LazyLock<Mutex<FontCache>> = LazyLock::new(Mutex::default);
 static SYSTEM: LazyLock<Arc<FontStore>> = LazyLock::new(|| {
+    // System discovery is process-wide. Its lazy files never participate
+    // in custom path rescans, even if the paths happen to overlap.
     let mut store = FontStore::new();
-    FONTS.lock().index(&mut store, fonts::system());
+    let mut files = HashMap::new();
+    for (FontPath { path, index }, info) in fonts::system() {
+        let file = files.entry(disk::key(&path)).or_insert_with(|| {
+            Arc::new(FontFile {
+                path,
+                fingerprint: None,
+                bytes: Mutex::default(),
+            })
+        });
+        store.push((
+            Face {
+                file: file.clone(),
+                index,
+            },
+            info,
+        ));
+    }
     store.extend(fonts::embedded());
     Arc::new(store)
 });
@@ -76,27 +136,49 @@ struct SystemFace(usize);
 
 impl FontSource for SystemFace {
     fn load(&self) -> Option<Font> {
-        shared_font_store().font(self.0)
+        font(shared_font_store(), self.0)
     }
 }
 
 pub(super) fn fonts(paths: &[PathBuf], scan_system_fonts: bool, reload: bool) -> Arc<FontStore> {
-    // Initialize outside the cache lock, which discovery itself needs.
     let system = scan_system_fonts.then(|| LazyLock::force(&SYSTEM));
     if paths.is_empty()
         && let Some(system) = system
     {
         return system.clone();
     }
-    let key = (paths.to_vec(), scan_system_fonts);
+    let scanned: Vec<_> = paths.iter().flat_map(|path| scan(path)).collect();
+    let generations: Vec<_> = scanned
+        .iter()
+        .map(|file| (disk::key(&file.path), file.fingerprint))
+        .collect();
+    let key = (generations, scan_system_fonts);
     let mut cache = FONTS.lock();
     if !reload && let Some(found) = cache.stores.get(&key).and_then(Weak::upgrade) {
         return found;
     }
     cache.files.retain(|_, value| value.strong_count() > 0);
     let mut store = FontStore::new();
-    for path in paths {
-        cache.index(&mut store, fonts::scan(path));
+    for (generation, scanned) in key.0.iter().zip(scanned) {
+        let entry = cache.files.entry(generation.clone()).or_default();
+        let file = entry.upgrade().unwrap_or_else(|| {
+            let file = Arc::new(FontFile {
+                path: scanned.path,
+                fingerprint: Some(scanned.fingerprint),
+                bytes: Mutex::default(),
+            });
+            *entry = Arc::downgrade(&file);
+            file
+        });
+        for (index, info) in scanned.faces {
+            store.push((
+                Face {
+                    file: file.clone(),
+                    index,
+                },
+                info,
+            ));
+        }
     }
     if let Some(system) = system {
         let mut index = 0;
@@ -228,63 +310,6 @@ impl Packages {
                     inner.packages.inflight.lock().remove(&spec);
                 }
             })?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod font_tests {
-    use super::*;
-
-    #[test]
-    fn collection_metadata_is_lazy_and_faces_share_one_read()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // Construct a portable two-face TTC from bundled SFNTs. Table
-        // offsets in a collection are relative to the collection header.
-        let mut data = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
-        data.resize(20, 0);
-        for (index, (font, _)) in fonts::embedded().take(2).enumerate() {
-            let start = data.len().next_multiple_of(4);
-            data.resize(start, 0);
-            let offset = u32::try_from(start)?;
-            data[12 + index * 4..16 + index * 4].copy_from_slice(&offset.to_be_bytes());
-            data.extend_from_slice(font.data().as_slice());
-            let count = u16::from_be_bytes(data[start + 4..start + 6].try_into()?);
-            for i in 0..usize::from(count) {
-                let pos = start + 12 + i * 16 + 8;
-                let old = u32::from_be_bytes(data[pos..pos + 4].try_into()?);
-                data[pos..pos + 4].copy_from_slice(&(old + offset).to_be_bytes());
-            }
-        }
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("faces.ttc");
-        std::fs::write(&path, data)?;
-        let mut store = FontStore::new();
-        let mut cache = FontCache::default();
-        cache.index(
-            &mut store,
-            fonts::scan(dir.path()).map(|(path, mut info)| {
-                info.family = "Microsoft YaHei".into();
-                (path, info)
-            }),
-        );
-        assert_eq!(store.book().select_family("microsoft yahei").count(), 2);
-        assert_eq!(cache.files.len(), 1);
-        let file = cache
-            .files
-            .values()
-            .next()
-            .and_then(Weak::upgrade)
-            .ok_or("missing file")?;
-        assert!(file.bytes.get().is_none());
-        let first = store.font(0).ok_or("missing first face")?;
-        std::fs::remove_file(path)?;
-        let second = store.font(1).ok_or("second face tried to reread file")?;
-        assert_ne!(first.index(), second.index());
-        assert_eq!(
-            first.data().as_slice().as_ptr(),
-            second.data().as_slice().as_ptr()
-        );
         Ok(())
     }
 }

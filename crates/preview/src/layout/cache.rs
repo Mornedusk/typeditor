@@ -154,10 +154,20 @@ impl Cache {
     }
 
     pub fn best_main_fallback(&self, digest: Digest, target_bucket: i16) -> Option<RasterKey> {
+        self.best_whole(digest, target_bucket, 0)
+    }
+
+    pub fn best_whole(
+        &self,
+        digest: Digest,
+        target_bucket: i16,
+        min_edge: u32,
+    ) -> Option<RasterKey> {
         self.variants
             .get(&digest)?
             .whole
             .iter()
+            .filter(|k| k.tile_rect.width.max(k.tile_rect.height) >= min_edge)
             .min_by_key(|k| {
                 (
                     k.dpi_bucket < target_bucket,
@@ -189,7 +199,7 @@ impl Cache {
         }
     }
 
-    pub fn source(&self, digest: Digest) -> Option<(RasterKey, Arc<dyn Pixels>)> {
+    pub fn source(&self, digest: Digest, min_edge: u32) -> Option<(RasterKey, Arc<dyn Pixels>)> {
         self.variants
             .get(&digest)?
             .whole
@@ -197,7 +207,7 @@ impl Cache {
             .rev()
             .find_map(|&key| {
                 let r = key.tile_rect;
-                if r.width.max(r.height) < 2 * super::raster::THUMB_EDGE {
+                if r.width.max(r.height) < min_edge {
                     return None;
                 }
                 Some((key, self.main.peek(&key)?.source.as_ref()?.upgrade()?))

@@ -180,6 +180,114 @@ fn editor_limits_and_ignored_tree_dirs_do_not_restrict_world_reads()
     Ok(())
 }
 
+fn custom_fonts() -> io::Result<(TempDir, ProjectConfig)> {
+    let dir = tempdir()?;
+    fs::create_dir(dir.path().join("fonts"))?;
+    fs::write(dir.path().join("main.typ"), "Hello")?;
+    let mut config = ProjectConfig::new(dir.path(), "main.typ");
+    config.font_paths.push("fonts".into());
+    Ok((dir, config))
+}
+
+fn embedded(family: &str) -> typst::text::Font {
+    typst_kit::fonts::embedded()
+        .find(|(_, info)| info.family == family)
+        .expect("bundled test typeface")
+        .0
+}
+
+#[test]
+fn replacing_custom_font_separates_overlapping_books_and_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, mut config) = custom_fonts()?;
+    let path = dir.path().join("fonts/face.otf");
+    let old = embedded("Libertinus Serif");
+    let new = embedded("New Computer Modern Math");
+    fs::write(&path, old.data().as_slice())?;
+    let vfs = Vfs::with_system_fonts(config.clone(), false)?;
+    let before = freeze(&vfs);
+    let check = |world: &dyn FrozenWorld, expected: &typst::text::Font| {
+        assert_eq!(
+            world.book().info(0).expect("book entry").family,
+            expected.info().family
+        );
+        let font = world.font(0).expect("loaded custom face");
+        assert_eq!(font.info().family, expected.info().family);
+        assert_eq!(font.data().as_slice(), expected.data().as_slice());
+    };
+    check(before.as_ref(), &old);
+    fs::write(&path, new.data().as_slice())?;
+    let after = freeze(&Vfs::with_system_fonts(config.clone(), false)?);
+    check(after.as_ref(), &new);
+    config.font_paths.push("extra".into());
+    fs::create_dir(dir.path().join("extra"))?;
+    fs::write(dir.path().join("extra/other.otf"), old.data().as_slice())?;
+    let extended = freeze(&Vfs::with_system_fonts(config, false)?);
+    check(extended.as_ref(), &new);
+    assert!(std::ptr::eq(
+        after.font(0).expect("new font").data().as_slice(),
+        extended.font(0).expect("shared font").data().as_slice()
+    ));
+    vfs.reload_fonts();
+    check(freeze(&vfs).as_ref(), &new);
+    check(before.as_ref(), &old);
+    Ok(())
+}
+
+#[test]
+fn lazy_font_read_retries_missing_and_changed_files() -> Result<(), Box<dyn std::error::Error>> {
+    let (dir, config) = custom_fonts()?;
+    let path = dir.path().join("fonts/face.otf");
+    let face = embedded("Libertinus Serif");
+    fs::write(&path, face.data().as_slice())?;
+    let world = freeze(&Vfs::with_system_fonts(config, false)?);
+    fs::remove_file(&path)?;
+    assert!(world.font(0).is_none());
+    fs::write(
+        &path,
+        embedded("New Computer Modern Math").data().as_slice(),
+    )?;
+    assert!(world.font(0).is_none());
+    fs::write(&path, face.data().as_slice())?;
+    assert_eq!(world.font(0).ok_or("retry failed")?.data(), face.data());
+    Ok(())
+}
+
+#[test]
+fn collection_metadata_is_lazy_and_faces_share_one_read() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Construct a portable two-face TTC from bundled SFNTs. Table
+    // offsets in a collection are relative to the collection header.
+    let mut data = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+    data.resize(20, 0);
+    for (index, (font, _)) in typst_kit::fonts::embedded().take(2).enumerate() {
+        let start = data.len().next_multiple_of(4);
+        data.resize(start, 0);
+        let offset = u32::try_from(start)?;
+        data[12 + index * 4..16 + index * 4].copy_from_slice(&offset.to_be_bytes());
+        data.extend_from_slice(font.data().as_slice());
+        let count = u16::from_be_bytes(data[start + 4..start + 6].try_into()?);
+        for i in 0..usize::from(count) {
+            let pos = start + 12 + i * 16 + 8;
+            let old = u32::from_be_bytes(data[pos..pos + 4].try_into()?);
+            data[pos..pos + 4].copy_from_slice(&(old + offset).to_be_bytes());
+        }
+    }
+    let (dir, config) = custom_fonts()?;
+    let path = dir.path().join("fonts/faces.ttc");
+    std::fs::write(&path, data)?;
+    let world = freeze(&Vfs::with_system_fonts(config, false)?);
+    let first = world.font(0).ok_or("missing first face")?;
+    fs::remove_file(path)?;
+    let second = world.font(1).ok_or("second face tried to reread file")?;
+    assert_ne!(first.index(), second.index());
+    assert!(std::ptr::eq(
+        first.data().as_slice(),
+        second.data().as_slice()
+    ));
+    Ok(())
+}
+
 #[test]
 fn system_font_policy_separates_caches_and_survives_reload()
 -> Result<(), Box<dyn std::error::Error>> {

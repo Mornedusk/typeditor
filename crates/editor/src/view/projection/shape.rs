@@ -670,13 +670,17 @@ impl Builder<'_> {
         self.fragment(&string[start..], range.start + start);
     }
 
-    fn piece(&mut self, base: usize, line: ShapedLine) {
+    fn piece(&mut self, base: usize, line: ShapedLine, direct: bool) {
         let (w, a, d) = (
             f32::from(line.width),
             f32::from(line.ascent),
             f32::from(line.descent),
         );
-        let stops = Carets::new(&line);
+        let stops = if direct {
+            Carets::default()
+        } else {
+            Carets::new(&line)
+        };
         self.push(
             base..base + line.len(),
             Ink::Text(Box::new(line), stops),
@@ -692,7 +696,7 @@ impl Builder<'_> {
         }
         let line = self.shape.shape(text, base);
         if f32::from(line.width) + self.pen <= self.shape.limit {
-            self.piece(base, line);
+            self.piece(base, line, false);
             return;
         }
         // Measure once. Cluster boundaries must be both glyph boundaries
@@ -705,8 +709,10 @@ impl Builder<'_> {
             .collect();
         let reordered = !glyphs.iter().map(|g| g.0).is_sorted();
         let mut x = f32::from(line.width);
+        let mut monotone = !reordered;
         for (_, pos) in glyphs.iter_mut().rev() {
             let before = *pos;
+            monotone &= before <= x;
             *pos = (x - before).max(0.);
             x = before;
         }
@@ -718,7 +724,12 @@ impl Builder<'_> {
         let mut start = 0;
         let mut width = 0.;
         let mut i = 0;
-        while let Some((at, _)) = chars.next() {
+        // Wrapping already visits every grapheme. If the ordered glyphs
+        // match those exact boundaries, GPUI supplies all caret stops.
+        // Avoid sorting and segmenting each CJK row a second time.
+        let mut direct = monotone;
+        while let Some((at, cluster)) = chars.next() {
+            let first = i;
             let end = chars.peek().map_or(text.len(), |g| g.0);
             let mut w = 0.;
             while i < glyphs.len() && glyphs[i].0 < end {
@@ -735,12 +746,14 @@ impl Builder<'_> {
                     } else {
                         cursor.take_until(at)
                     };
-                    self.piece(base + start, part);
+                    self.piece(base + start, part, direct);
                 }
                 self.finish();
                 start = at;
                 width = 0.;
+                direct = monotone;
             }
+            direct &= i == first + 1 && glyphs[first].0 == at && cluster.chars().nth(1).is_none();
             width += w;
         }
         let tail = if reordered {
@@ -748,7 +761,7 @@ impl Builder<'_> {
         } else {
             cursor.take_until(text.len())
         };
-        self.piece(base + start, tail);
+        self.piece(base + start, tail, direct);
     }
 }
 

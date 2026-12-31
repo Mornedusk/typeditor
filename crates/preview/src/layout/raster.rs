@@ -6,12 +6,12 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-pub(super) use thumbnail::{THUMB_EDGE, downsample, render_thumbnail};
+pub(super) use thumbnail::{THUMB_EDGE, ThumbnailPlan, downsample, render_thumbnail};
 use typst_layout::Page;
 use typst_library::{
     foundations::Smart,
     layout::{Abs, Frame, FrameItem, Point, Size, Transform},
-    visualize::{Color, Geometry, Gradient, Paint, RelativeTo},
+    visualize::{Color, Geometry, Gradient, ImageKind, Paint, RelativeTo},
 };
 
 pub(crate) const MAX_BYTES: usize = 32 << 20;
@@ -173,8 +173,10 @@ impl OutputPlan {
         }
     }
 
-    pub fn thumbnail_edge(&self) -> u32 {
-        if self.images.largest > 0. { 960 } else { 768 }
+    pub fn thumbnail(&self) -> ThumbnailPlan {
+        ThumbnailPlan {
+            has_pdf: self.images.has_pdf,
+        }
     }
 
     pub fn native(&self, digest: [u8; 32], dpi_bucket: i16, p: f32) -> Option<NativePage> {
@@ -230,6 +232,7 @@ impl OutputPlan {
 struct ImageProfile {
     largest: f64,
     raster_layers: usize,
+    has_pdf: bool,
     scratch: bool,
 }
 
@@ -262,8 +265,10 @@ impl ImageProfile {
                     let w = ts.sx.get().hypot(ts.kx.get())
                         * size.x.to_pt().max(aspect * size.y.to_pt());
                     self.largest = self.largest.max(w * w / aspect);
-                    if matches!(image.kind(), typst::visualize::ImageKind::Raster(_)) {
-                        self.raster_layers += 1;
+                    match image.kind() {
+                        ImageKind::Raster(_) => self.raster_layers += 1,
+                        ImageKind::Pdf(_) => self.has_pdf = true,
+                        ImageKind::Svg(_) => {}
                     }
                 }
                 _ => {}
@@ -472,7 +477,15 @@ impl Preflight<'_> {
                     if !w.is_finite() || !h.is_finite() {
                         return Err(PreflightError::Stop);
                     }
-                    if w * h * 12. > available as f64 {
+                    // typst-render transfers Hayro's RGBA allocation directly
+                    // into the texture. Budget a second surface for rendering,
+                    // without the separate resize buffer used by raster images.
+                    let bytes_per_pixel = if matches!(image.kind(), ImageKind::Pdf(_)) {
+                        8.
+                    } else {
+                        12.
+                    };
+                    if w * h * bytes_per_pixel > available as f64 {
                         return Err(PreflightError::TooLarge);
                     }
                 }
@@ -629,7 +642,6 @@ fn window_images(
                 if right <= left || bottom <= top {
                     return false;
                 }
-                use typst::visualize::ImageKind;
                 let bounds = [left, top, right, bottom];
                 let patch = match image.kind() {
                     ImageKind::Raster(source) => patch::raster(

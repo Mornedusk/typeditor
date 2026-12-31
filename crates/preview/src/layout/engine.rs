@@ -1004,12 +1004,13 @@ impl RenderEngine {
                 tier: job.tier,
             },
         );
-        let source = if job.charge.thumbnail {
-            self.cache.source(job.charge.digest)
-        } else {
-            None
-        };
-        let edge = self.digests.thumbnail_edge(job.page);
+        let thumbnail = job
+            .charge
+            .thumbnail
+            .then(|| self.digests.thumbnail(job.page))
+            .flatten();
+        let source =
+            thumbnail.and_then(|plan| self.cache.source(job.charge.digest, plan.min_source()));
         let wake = self.wake.clone();
         if source.is_none() {
             self.cache.stats.raster_count += 1;
@@ -1041,9 +1042,13 @@ impl RenderEngine {
                             )?;
                             Some((job.key(), thumb))
                         }
-                        None => {
-                            raster::render_thumbnail(page, job.key(), job.paper, edge?, &cancel)
-                        }
+                        None => raster::render_thumbnail(
+                            page,
+                            job.key(),
+                            job.paper,
+                            thumbnail?,
+                            &cancel,
+                        ),
                     },
                 }
             }))
@@ -1223,7 +1228,9 @@ impl RenderEngine {
                     self.cache.attach(job.key(), buffer.shared_pixels().clone());
                     if !self.thumbs.is_empty()
                         && self.policy.allow_thumbnails
-                        && buffer.width().max(buffer.height()) >= raster::THUMB_EDGE * 2
+                        && self.digests.thumbnail(job.page).is_some_and(|plan| {
+                            buffer.width().max(buffer.height()) >= plan.min_source()
+                        })
                         && !self.thumbs.contains(&job.page)
                     {
                         self.thumbs.push(job.page);
@@ -1266,7 +1273,10 @@ impl RenderEngine {
             let digest = self.digests.pixels(page, paper)?;
             let wanted = self.digests.key(page, paper, bucket, true)?.dpi_bucket;
             let thumb = self.cache.thumb(digest);
-            let key = thumb.or_else(|| self.cache.best_main_fallback(digest, wanted))?;
+            let key = thumb.or_else(|| {
+                let plan = self.digests.thumbnail(page)?;
+                self.cache.best_whole(digest, wanted, plan.min_fallback())
+            })?;
             CacheHit {
                 key,
                 is_fallback: thumb.is_none(),

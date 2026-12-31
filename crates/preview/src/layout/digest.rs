@@ -284,8 +284,8 @@ impl Digests {
             .native(self.pixels(page, paper)?, bucket, p)
     }
 
-    pub fn thumbnail_edge(&self, page: u32) -> Option<u32> {
-        Some(self.identity(page)?.plan.thumbnail_edge())
+    pub fn thumbnail(&self, page: u32) -> Option<super::raster::ThumbnailPlan> {
+        Some(self.identity(page)?.plan.thumbnail())
     }
 
     pub fn scratch(&self, page: u32, paper: PaperColorMode) -> usize {

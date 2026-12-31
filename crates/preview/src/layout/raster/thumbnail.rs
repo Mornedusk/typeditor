@@ -7,27 +7,67 @@ use typst_layout::Page;
 
 pub(in crate::layout) const THUMB_EDGE: u32 = 320;
 
+// Hayro widens thin strokes to a device pixel. At low densities
+// the uncovered space between grid lines is lost before averaging.
+#[derive(Clone, Copy)]
+pub(in crate::layout) struct ThumbnailPlan {
+    pub(super) has_pdf: bool,
+}
+
+impl ThumbnailPlan {
+    pub fn min_fallback(self) -> u32 {
+        if self.has_pdf { 6 * THUMB_EDGE } else { 0 }
+    }
+
+    pub fn min_source(self) -> u32 {
+        self.min_fallback().max(2 * THUMB_EDGE)
+    }
+
+    pub fn cold_edge(self) -> u32 {
+        if self.has_pdf {
+            8 * THUMB_EDGE
+        } else {
+            3 * THUMB_EDGE
+        }
+    }
+}
+
 pub(in crate::layout) fn render_thumbnail(
     page: &Page,
     key: RasterKey,
     paper: PaperColorMode,
-    edge: u32,
+    plan: ThumbnailPlan,
     cancel: &AtomicBool,
 ) -> Option<(RasterKey, BgraBuffer)> {
     let size = page.frame.size();
-    let p = edge as f32 / size.x.to_pt().max(size.y.to_pt()) as f32;
-    let rect = dimensions_at(size, p)?;
-    let (_, source) = render_region(
-        page,
-        RasterKey {
-            tile_rect: rect,
-            ..key
-        },
-        paper,
-        p,
-        cancel,
-        rect.byte_len()?,
-    )?;
+    let long = size.x.to_pt().max(size.y.to_pt()) as f32;
+    // Charge the temporary target as well as renderer scratch. On a
+    // preflight miss (e.g. oversized clipped artwork), try 6x then the
+    // remaining integer ratios from largest to smallest.
+    let fallback = (1..=plan.min_fallback() / THUMB_EDGE)
+        .rev()
+        .map(|n| n * THUMB_EDGE);
+    let (rect, source) = std::iter::once(plan.cold_edge())
+        .chain(fallback)
+        .find_map(|edge| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let p = edge as f32 / long;
+            let rect = dimensions_at(size, p)?;
+            let (_, source) = render_region(
+                page,
+                RasterKey {
+                    tile_rect: rect,
+                    ..key
+                },
+                paper,
+                p,
+                cancel,
+                rect.byte_len()?,
+            )?;
+            Some((rect, source))
+        })?;
     let thumb = downsample(source.pixels(), rect, key.tile_rect, paper, cancel)?;
     Some((key, thumb))
 }
@@ -47,20 +87,26 @@ pub(in crate::layout) fn downsample(
         return None;
     }
     let len = dest.byte_len()?;
-    // Image-heavy pages commonly reduce by exactly 3 on both axes.
-    // This fixed-size loop has independent lanes and no fractional edges.
-    if w == dw * 3 && h == dh * 3 {
-        let mut output = vec![0; len];
-        if reduce_three(bytes, &mut output, w as usize * 4, cancel) {
-            return BgraBuffer::new(dw, dh, output);
-        }
-        // Transparent input needs exact source-over weighting below.
+    let mut output = vec![0; len];
+    let stride = w as usize * 4;
+    let reduced = if w == dw * 8 && h == dh * 8 {
+        reduce_eight(bytes, &mut output, stride, cancel)
+    } else if w == dw * 3 && h == dh * 3 {
+        reduce_three(bytes, &mut output, stride, cancel)
+    } else {
+        false
+    };
+    if reduced {
+        return BgraBuffer::new(dw, dh, output);
     }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Fractional edges or transparency need exact source-over weighting.
     let bg = match paper {
         PaperColorMode::Standard => 255,
         PaperColorMode::DarkPaper => 13, // invert(white) in the paper transform
     };
-    let mut output = vec![0; len];
     let pixels = bytes.as_chunks::<4>().0;
     let opaque = pixels.iter().fold(255, |alpha, pixel| alpha & pixel[3]) == 255;
     let norm = u64::from(w) * u64::from(h) * if opaque { 1 } else { 255 };
@@ -169,6 +215,44 @@ fn reduce_three(bytes: &[u8], output: &mut [u8], stride: usize, cancel: &AtomicB
             let sum = |i: usize| src[i] + src[i + 4] + src[i + 8];
             opaque &= sum(3) == 9 * 255;
             *dst = [0, 1, 2, 3].map(|i| ((sum(i) + 4) / 9) as u8);
+        }
+    }
+    opaque
+}
+
+#[inline(never)]
+fn reduce_eight(bytes: &[u8], output: &mut [u8], stride: usize, cancel: &AtomicBool) -> bool {
+    // Independent contiguous lanes for the widening adds. Even the final
+    // rounded sum fits u16 (64 * 255 + 32).
+    let mut vertical = vec![0u16; stride];
+    let mut opaque = true;
+    for (rows, out) in bytes
+        .chunks_exact(stride * 8)
+        .zip(output.chunks_exact_mut(stride / 8))
+    {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        vertical.fill(0);
+        for row in rows.chunks_exact(stride) {
+            for (sum, &value) in vertical.iter_mut().zip(row) {
+                *sum += u16::from(value);
+            }
+        }
+        for (src, dst) in vertical
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0)
+        {
+            let mut sums = [0u16; 4];
+            for pixel in src.as_chunks::<4>().0 {
+                for i in 0..4 {
+                    sums[i] += pixel[i];
+                }
+            }
+            opaque &= sums[3] == 64 * 255;
+            *dst = sums.map(|sum| ((sum + 32) >> 6) as u8);
         }
     }
     opaque

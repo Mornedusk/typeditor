@@ -19,7 +19,7 @@ fn get<T>(request: LspRequest<T>) -> T {
     request.recv_timeout(Duration::from_secs(12)).unwrap()
 }
 
-fn alive(pid: u32) -> bool {
+pub(super) fn alive(pid: u32) -> bool {
     use sysinfo::{Pid, ProcessesToUpdate, System};
     let mut system = System::new().unwrap();
     let pid = Pid::from_u32(pid);
@@ -61,6 +61,7 @@ fn live_tinymist() {
         }
     );
     let pid = client.process_id().unwrap();
+    assert_eq!(client.pid(), Some(pid));
     assert!(alive(pid));
     let calc = source.find("#calc").unwrap() + 2;
     for (word, docs) in [
@@ -165,6 +166,7 @@ fn live_tinymist() {
     client.close_document(&utils).unwrap();
     client.shutdown();
     wait_for(&client, |s| *s == LspStatus::Stopped);
+    assert_eq!(client.pid(), None);
     assert!(!alive(pid));
 }
 
@@ -269,10 +271,12 @@ fn live_crash_restart_and_drop() {
     assert_eq!(process.parent(), Some(Pid::from_u32(std::process::id())));
     assert!(process.kill());
     wait_for(&client, |s| matches!(s, LspStatus::Failed { .. }));
+    assert_eq!(client.pid(), None);
     assert!(!alive(pid));
     client.update_config(LspConfig::default()).unwrap();
     wait_for(&client, |s| matches!(s, LspStatus::Ready { .. }));
     let restarted = client.process_id().unwrap();
+    assert_eq!(client.pid(), Some(restarted));
     assert!(
         get(client.complete(&main, 3))
             .iter()
@@ -299,6 +303,7 @@ fn unavailable_path_can_be_disabled() {
     let client = LspClient::start(root.path(), config);
     wait_for(&client, |s| matches!(s, LspStatus::Unavailable { .. }));
     assert!(client.process_id().is_none());
+    assert_eq!(client.pid(), None);
     client
         .update_config(LspConfig {
             enabled: false,

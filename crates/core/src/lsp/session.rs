@@ -6,6 +6,8 @@ use transport::Transport;
 
 mod queries;
 mod rpc;
+mod sync;
+use sync::SyncKind;
 
 pub(super) struct Document {
     pub path: PathBuf,
@@ -36,6 +38,7 @@ pub(super) struct Session {
     wake: Receiver<()>,
     docs: HashMap<PathBuf, Document>,
     encoding: Encoding,
+    sync: SyncKind,
     next_id: u64,
     pending: Vec<Flight>,
 }
@@ -59,6 +62,7 @@ impl Session {
             main: None,
             docs: HashMap::new(),
             encoding: Encoding::default(),
+            sync: SyncKind::None,
             next_id: 0,
             pending: vec![],
         }
@@ -132,8 +136,16 @@ impl Session {
                     reason: format!("{}: {e}", path.display()),
                 }
             })?;
+        self.serve_child(process, &io)
+    }
+
+    fn serve_child(
+        &mut self,
+        process: process::Process,
+        io: &Transport,
+    ) -> std::result::Result<bool, LspStatus> {
         self.state.process(Some(process.child.id()));
-        let result = self.serve(&io);
+        let result = self.serve(io);
         drop(process);
         self.state.process(None);
         for f in self.pending.drain(..) {
@@ -168,7 +180,9 @@ impl Session {
                 reason: format!("Expected Tinymist {expected}, received {info}"),
             });
         }
-        self.encoding = match init["capabilities"]["positionEncoding"].as_str() {
+        let capabilities = &init["capabilities"];
+        self.sync = SyncKind::parse(&capabilities["textDocumentSync"]);
+        self.encoding = match capabilities["positionEncoding"].as_str() {
             Some("utf-8") => Encoding::Utf8,
             None | Some("utf-16") => Encoding::Utf16,
             Some(s) => {
@@ -257,16 +271,20 @@ impl Session {
             Command::Open(path, text) | Command::Change(path, text) => {
                 let k = key(&path);
                 if let Some(doc) = self.docs.get_mut(&k) {
-                    doc.version += 1;
-                    doc.text = text;
-                    if let Some(io) = io {
-                        io.notify(
-                            "textDocument/didChange",
-                            json!({
-                                "textDocument":{"uri":uri(&doc.path)?,"version":doc.version},
-                                "contentChanges":[{"text":doc.text.to_string()}]
-                            }),
-                        )?;
+                    // Retain the latest snapshot even if enqueueing fails. A
+                    // reconnect replays it with didOpen before the next edit.
+                    let previous = std::mem::replace(&mut doc.text, text);
+                    if let Some(io) = io
+                        && let Some(change) = self.sync.change(&previous, &doc.text, self.encoding)
+                    {
+                        // Versioned workspace edits must match the last
+                        // notification, including after a duplicate snapshot.
+                        doc.version += 1;
+                        let mut params = json!({
+                            "textDocument":{"uri":uri(&doc.path)?,"version":doc.version}
+                        });
+                        params["contentChanges"] = Value::Array(vec![change]);
+                        io.notify("textDocument/didChange", params)?;
                     }
                 } else {
                     let count = self.docs.len() + 1;

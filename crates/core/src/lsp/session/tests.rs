@@ -13,6 +13,9 @@ impl Peer {
         Self::with_config(LspConfig::default(), None)
     }
     fn with_config(config: LspConfig, replay: Option<PathBuf>) -> Self {
+        Self::start(config, replay, None)
+    }
+    fn start(config: LspConfig, replay: Option<PathBuf>, child: Option<process::Process>) -> Self {
         let (commands, rx) = bounded(8);
         let (stop, shutdown) = bounded(1);
         let (wake, cancel) = bounded(1);
@@ -31,7 +34,13 @@ impl Peer {
         }
         let (outgoing, from_client) = bounded(64);
         let (to_client, incoming) = bounded(64);
-        let join = thread::spawn(move || session.serve(&Transport { outgoing, incoming }));
+        let join = thread::spawn(move || {
+            let io = Transport { outgoing, incoming };
+            match child {
+                Some(child) => session.serve_child(child, &io),
+                None => session.serve(&io),
+            }
+        });
         Self {
             client,
             from_client,
@@ -48,8 +57,15 @@ impl Peer {
         self.to_client.send(Ok(msg)).unwrap()
     }
     fn init(&self, version: &str) {
+        self.init_with(version, json!({"positionEncoding":"utf-8"}));
+    }
+    fn init_with(&self, version: &str, capabilities: Value) {
         let msg = self.next();
         assert_eq!(msg["method"], "initialize");
+        assert_eq!(
+            msg["params"]["capabilities"]["general"]["positionEncodings"],
+            json!(["utf-8", "utf-16"])
+        );
         assert_eq!(
             msg["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["insertReplaceSupport"],
             true
@@ -60,7 +76,160 @@ impl Peer {
         assert_eq!(opts["semanticTokens"], "disable");
         assert_eq!(opts["lint"], json!({"enabled":false}));
         self.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":{
-            "capabilities":{"positionEncoding":"utf-8"},"serverInfo":{"name":"tinymist","version":version}}}));
+            "capabilities":capabilities,"serverInfo":{"name":"tinymist","version":version}}}));
+    }
+    fn finish(self) {
+        self.client.shutdown();
+        let shutdown = self.next();
+        assert_eq!(shutdown["method"], "shutdown");
+        self.send(json!({"id":shutdown["id"],"result":null}));
+        assert_eq!(self.next()["method"], "exit");
+        drop(self.to_client);
+        assert_eq!(self.join.join().unwrap(), Ok(true));
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn pid_lives_until_child_is_reaped() {
+    use std::process::{Command, Stdio};
+    // Keep a real child waiting for EOF while the in-memory peer drives RPC.
+    let reader = if cfg!(windows) { "more.com" } else { "cat" };
+    let child = process::spawn(Command::new(reader).stdin(Stdio::piped())).unwrap();
+    let pid = child.child.id();
+    let peer = Peer::start(LspConfig::default(), None, Some(child));
+    let client = peer.client.clone();
+    peer.init(BUNDLED_TINYMIST_VERSION);
+    assert_eq!(peer.next()["method"], "initialized");
+    assert!(super::super::tests::alive(pid));
+    assert_eq!(client.pid(), Some(pid));
+    assert_eq!(client.process_id(), client.pid());
+    assert_eq!(client.telemetry().pid, client.pid());
+    peer.finish();
+    assert!(!super::super::tests::alive(pid));
+    assert_eq!(client.pid(), None);
+    assert_eq!(client.telemetry().pid, None);
+}
+
+#[test]
+fn sync_kind_controls_did_change_for_both_capability_shapes() {
+    let path = std::env::temp_dir().join("sync.typ");
+    let old = "a".repeat(256);
+    let new = format!("{old}b");
+    for kind in 0..=2 {
+        for sync in [json!(kind), json!({"change":kind})] {
+            let peer = Peer::new();
+            peer.init_with(BUNDLED_TINYMIST_VERSION, json!({"textDocumentSync":sync}));
+            assert_eq!(peer.next()["method"], "initialized");
+            peer.client.open_document(&path, old.as_str()).unwrap();
+            assert_eq!(peer.next()["method"], "textDocument/didOpen");
+            peer.client.change_document(&path, new.as_str()).unwrap();
+            peer.client.save_document(&path).unwrap();
+            if kind != 0 {
+                let msg = peer.next();
+                assert_eq!(msg["method"], "textDocument/didChange");
+                let pos = json!({"line":0, "character":256});
+                let expected = if kind == 1 {
+                    json!({"text":new})
+                } else {
+                    json!({"range":{"start":pos,"end":pos},"text":"b"})
+                };
+                assert_eq!(msg["params"]["contentChanges"], json!([expected]));
+            }
+            assert_eq!(peer.next()["method"], "textDocument/didSave");
+            peer.finish();
+        }
+    }
+}
+
+#[test]
+fn consecutive_changes_reconstruct_each_snapshot_in_negotiated_units() {
+    let path = std::env::temp_dir().join("edits.typ");
+    let padding = "段落\r\n".repeat(512);
+    for (name, encoding, column) in [
+        ("utf-8", Encoding::Utf8, 11),
+        ("utf-16", Encoding::Utf16, 5),
+    ] {
+        let peer = Peer::new();
+        peer.init_with(
+            BUNDLED_TINYMIST_VERSION,
+            json!({
+                "positionEncoding":name, "textDocumentSync":{"change":2}
+            }),
+        );
+        assert_eq!(peer.next()["method"], "initialized");
+        let mut server = format!("{padding}a汉字🦀x!{padding}");
+        peer.client.open_document(&path, server.as_str()).unwrap();
+        assert_eq!(peer.next()["params"]["textDocument"]["text"], server);
+        // Retrying the same snapshot must not consume a wire version.
+        peer.client.change_document(&path, server.as_str()).unwrap();
+        for (i, (body, inserted)) in [
+            ("a汉字🦀y!", "y"),
+            ("a汉字🦀\r\n行二\r\n🦀y!", "\r\n行二\r\n🦀"),
+            ("a汉字🦀\r\n行二\r\n🦁y!", "🦁"),
+            ("a汉字🦀\r\n行二\r\n😁y!", "😁"),
+            ("a汉字🦀y!", ""),
+            ("a汉字🦀汉字y!", "汉字"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let next = format!("{padding}{body}{padding}");
+            peer.client.change_document(&path, next.as_str()).unwrap();
+            let msg = peer.next();
+            assert_eq!(msg["method"], "textDocument/didChange");
+            assert_eq!(msg["params"]["textDocument"]["version"], i + 2);
+            let changes = msg["params"]["contentChanges"].as_array().unwrap();
+            assert_eq!(changes.len(), 1);
+            let range = &changes[0]["range"];
+            assert_eq!(changes[0]["text"], inserted);
+            if i == 0 {
+                assert_eq!(range["start"], json!({"line":512,"character":column}));
+                assert_eq!(range["end"], json!({"line":512,"character":column+1}));
+            }
+            let bytes = encoding.range(&Rope::from(server.as_str()), range).unwrap();
+            server.replace_range(bytes, changes[0]["text"].as_str().unwrap());
+            assert_eq!(server, next);
+        }
+        peer.finish();
+    }
+}
+
+#[test]
+fn shared_rope_edits_keep_a_small_payload_even_at_leaf_boundaries() {
+    let old = Rope::from("汉字🦀\n".repeat(20_000));
+    let split = old.chunks().take(50).map(str::len).sum::<usize>();
+    for start in [0, split, old.len()] {
+        let mut new = old.clone();
+        new.insert(start, "new");
+        let change = SyncKind::Incremental
+            .change(&old, &new, Encoding::Utf8)
+            .unwrap();
+        assert_eq!(change["text"], "new");
+        assert_eq!(
+            Encoding::Utf8.range(&old, &change["range"]),
+            Ok(start..start)
+        );
+        assert!(change.to_string().len() < 160);
+    }
+}
+
+#[test]
+fn incremental_falls_back_for_line_ending_conversion_and_oversized_ranges() {
+    let pad = "a".repeat(256);
+    for (old, new) in [
+        ("x".into(), "xy".into()),
+        ("abc".into(), String::new()),
+        (format!("{pad}\nx\n"), format!("{pad}\r\nx\r\n")),
+        (format!("{pad}\r\nx\r\n"), format!("{pad}\nx\n")),
+        (format!("{pad}\rx\r"), format!("{pad}\nx\n")),
+    ] {
+        let change = SyncKind::Incremental.change(
+            &Rope::from(old.as_str()),
+            &Rope::from(new.as_str()),
+            Encoding::Utf8,
+        );
+        assert_eq!(change, Some(json!({"text":new})));
     }
 }
 

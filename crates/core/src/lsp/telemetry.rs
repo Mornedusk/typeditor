@@ -4,7 +4,7 @@ use super::*;
 use crossbeam_channel::TrySendError;
 use std::{
     collections::VecDeque,
-    sync::MutexGuard,
+    sync::{MutexGuard, atomic::AtomicU32},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,7 +12,10 @@ pub(super) const HISTORY: usize = 1000;
 pub(super) const MAX_DETAIL: usize = 4096;
 
 #[derive(Default)]
-pub(super) struct State(Mutex<Journal>);
+pub(super) struct State {
+    journal: Mutex<Journal>,
+    pid: AtomicU32,
+}
 
 #[derive(Default)]
 struct Journal {
@@ -50,7 +53,7 @@ impl Journal {
 
 impl State {
     fn lock(&self) -> MutexGuard<'_, Journal> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.journal.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set(&self, status: LspStatus) {
@@ -76,7 +79,7 @@ impl State {
 
     pub fn process(&self, pid: Option<u32>) {
         let mut journal = self.lock();
-        journal.snapshot.pid = pid;
+        self.pid.store(pid.unwrap_or_default(), Ordering::Release);
         journal.wake();
     }
 
@@ -117,7 +120,11 @@ impl State {
 
 impl LspClient {
     pub fn telemetry(&self) -> LspTelemetry {
-        self.state.lock().snapshot.clone()
+        let journal = self.state.lock();
+        LspTelemetry {
+            pid: self.pid(),
+            ..journal.snapshot.clone()
+        }
     }
 
     pub fn status(&self) -> LspStatus {
@@ -125,7 +132,13 @@ impl LspClient {
     }
 
     pub fn process_id(&self) -> Option<u32> {
-        self.state.lock().snapshot.pid
+        self.pid()
+    }
+
+    /// The current Tinymist child, available without locking the journal.
+    /// Cleared after the session reaps the child, including on restart.
+    pub fn pid(&self) -> Option<u32> {
+        std::num::NonZeroU32::new(self.state.pid.load(Ordering::Acquire)).map(u32::from)
     }
 
     /// Return retained entries newer than the exclusive cursor, oldest first.

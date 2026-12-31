@@ -7,7 +7,10 @@ impl Transport {
             .map_err(|e| protocol(format!("Tinymist writer unavailable: {e}")))
     }
     pub(super) fn notify(&self, method: &str, params: Value) -> Result<()> {
-        self.send(json!({"jsonrpc":"2.0","method":method,"params": params}))
+        // Move potentially large document changes into the outgoing frame.
+        let mut message = json!({"jsonrpc":"2.0","method":method});
+        message["params"] = params;
+        self.send(message)
     }
     pub(super) fn open(&self, doc: &Document, state: &State) -> Result<()> {
         self.notify("textDocument/didOpen", json!({"textDocument":{
@@ -58,7 +61,7 @@ impl Session {
             "processId":std::process::id(),"clientInfo":{"name":"Typeditor","version":env!("CARGO_PKG_VERSION")},
             "rootUri":root,"workspaceFolders":[{"name":"Typeditor","uri":root}],
             "capabilities":{
-                "general":{"positionEncodings":["utf-16","utf-8"]},
+                "general":{"positionEncodings":["utf-8","utf-16"]},
                 "workspace":{"configuration":true,"workspaceEdit":{"documentChanges":true}},
                 "textDocument":{
                     "completion":{"completionItem":{"snippetSupport":true,"insertReplaceSupport":true,"documentationFormat":["markdown","plaintext"]}},

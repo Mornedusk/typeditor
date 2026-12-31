@@ -1352,7 +1352,6 @@ impl Render for Workbench {
         self.sync_chat(w, cx);
         self.solve_grid(w, cx);
         self.refresh_tabs(w, cx);
-        self.sync_search(w, cx);
         let pane_grid::PaneGrid {
             assistant_docked: dock_assistant,
             assistant_slot,

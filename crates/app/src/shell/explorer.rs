@@ -187,6 +187,8 @@ impl Workbench {
         });
         w.set_window_title(&format!("{} · {}", name(&tree.root), self.t(K::AppName)));
         self.session.folder = Some(tree);
+        self.sync_search_target(w, cx);
+        self.search_changed(cx);
         self.sync_files(cx);
         cx.notify()
     }

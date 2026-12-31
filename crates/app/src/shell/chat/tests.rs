@@ -563,6 +563,7 @@ fn wave7_interactive_requests_review_and_vector_math() {
             assert!(matches!(command,Cmd::RespondApproval{option_id,..} if option_id=="ok"));
             let command = rx.try_recv().unwrap();
             assert!(matches!(command,Cmd::RespondQuestion{answers,..} if answers==["foo"]));
+            assert!(!s.assistant.chat.messages[0].requests[1].has_custom());
             s.consume(Ev::TextDelta(body.into()), w, cx);
             s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
             cx.notify();
@@ -792,7 +793,9 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
                 cx,
             );
             assert!(s.assistant.chat.waiting());
+            assert!(s.assistant.chat.messages[0].requests[0].has_custom());
             s.stop_turn(cx);
+            assert!(!s.assistant.chat.messages[0].requests[0].has_custom());
             s.stop_turn(cx);
             assert!(s.assistant.chat.cancelling() && !s.assistant.chat.waiting());
             s.assistant.draft.update(cx, |d, cx| d.insert("Two", w, cx));
@@ -1099,7 +1102,20 @@ fn compact_footer_keeps_full_quote_available_and_code_controls_inside_header() {
         assert!(v.debug_bounds(tip).is_some(), "{name} shows {tip}");
     }
     click_chat(&mut v, "quote-full-0");
-    v.update(|_, cx| assert_eq!(shell.read(cx).assistant.review.quotes[0].excerpt, reply));
+    v.update(|_, cx| {
+        assert_eq!(
+            shell
+                .read(cx)
+                .assistant
+                .review
+                .quotes
+                .values()
+                .next()
+                .unwrap()
+                .excerpt,
+            reply
+        )
+    });
     app.quit();
 }
 
@@ -1509,6 +1525,59 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
                 value: "custom".into()
             }
         );
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn old_tool_bodies_are_released_and_deleted_composer_tokens_drop_payloads() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            for _ in 0..5 {
+                start(s, w, cx);
+                s.consume(
+                    Ev::ToolActivity {
+                        call_id: Some("tool".into()),
+                        name: "shell".into(),
+                        detail: "界".repeat(200),
+                        input: Some("in".repeat(2048)),
+                        output: Some("out".repeat(2048)),
+                        status: None,
+                        done: true,
+                        exit_code: Some(0),
+                    },
+                    w,
+                    cx,
+                );
+                s.consume(Ev::TextDelta("Answer".into()), w, cx);
+                s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            }
+            let messages = &s.assistant.chat.messages;
+            assert!(!messages[0].steps.rows[0].has_details());
+            assert!(messages[1].steps.rows[0].has_details());
+            assert_eq!(messages[0].text.display(), "Answer");
+            s.attach_reference(w, cx);
+        })
+    });
+    v.run_until_parked();
+    click_chat(&mut v, "quote-full-4");
+    v.update(|_, cx| {
+        let a = &shell.read(cx).assistant;
+        assert_eq!(a.references.len(), 1);
+        assert_eq!(a.review.quotes.len(), 1);
+    });
+    v.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a backspace"
+    } else {
+        "ctrl-a backspace"
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let a = &shell.read(cx).assistant;
+        assert!(a.draft.read(cx).value().is_empty());
+        assert!(a.references.is_empty() && a.review.quotes.is_empty());
     });
     app.quit();
 }

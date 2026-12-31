@@ -306,37 +306,90 @@ struct BufferEdit {
     replacement: Arc<str>,
 }
 
-struct FileImage {
-    text: Arc<str>,
-    digest: [u8; 32],
+const HISTORY_BYTES: usize = 8 * 1024 * 1024;
+
+struct Delta {
+    start: usize,
+    old: Box<str>,
+    new: Box<str>,
 }
 
 struct HistoryFile {
     path: PathBuf,
-    pre: FileImage,
-    post: FileImage,
+    pre: [u8; 32],
+    post: [u8; 32],
     committed: Option<(FileId, FileRev)>,
-    prefix: usize,
-    suffix: usize,
+    deltas: Box<[Delta]>,
 }
 
 impl HistoryFile {
-    // Preserve the original splice boundaries in both directions. Replaying
-    // the whole document would unnecessarily invalidate unrelated syntax.
+    fn bytes(&self) -> usize {
+        self.deltas
+            .iter()
+            .map(|d| d.old.len() + d.new.len() + size_of::<Delta>())
+            .sum::<usize>()
+            + size_of::<Self>()
+            + self.path.as_os_str().len()
+    }
+
+    // Ranges were validated against the original buffer by apply_text_edits.
+    // Match its stable ordering, including multiple inserts at a single offset.
+    fn deltas(before: &str, mut edits: Vec<LspTextEdit>) -> Box<[Delta]> {
+        edits.sort_by_key(|e| (e.range_utf8.start, e.range_utf8.end));
+        edits
+            .into_iter()
+            .filter_map(|e| {
+                let old = &before[e.range_utf8.clone()];
+                let new = e.new_text.as_str();
+                if old == new {
+                    return None;
+                }
+                let prefix = old.floor_char_boundary(
+                    old.bytes()
+                        .zip(new.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count(),
+                );
+                let suffix = old[prefix..]
+                    .bytes()
+                    .rev()
+                    .zip(new[prefix..].bytes().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let end = old.ceil_char_boundary(old.len() - suffix);
+                Some(Delta {
+                    start: e.range_utf8.start + prefix,
+                    old: old[prefix..end].into(),
+                    new: new[prefix..new.len() - (old.len() - end)].into(),
+                })
+            })
+            .collect()
+    }
+
     fn replay(&self, undo: bool) -> LspFileTextEdit {
-        let (from, to) = if undo {
-            (&self.post, &self.pre)
-        } else {
-            (&self.pre, &self.post)
-        };
+        let mut shift = 0isize;
+        let edits = self
+            .deltas
+            .iter()
+            .map(|d| {
+                let (start, from, to) = if undo {
+                    let start = d.start.wrapping_add_signed(shift);
+                    shift += d.new.len() as isize - d.old.len() as isize;
+                    (start, &d.new, &d.old)
+                } else {
+                    (d.start, &d.old, &d.new)
+                };
+                LspTextEdit {
+                    range_utf8: start..start + from.len(),
+                    new_text: to.to_string(),
+                }
+            })
+            .collect();
         LspFileTextEdit {
             path: self.path.clone(),
-            base_digest: Some(from.digest),
+            base_digest: Some(if undo { self.post } else { self.pre }),
             version: None,
-            edits: vec![LspTextEdit {
-                range_utf8: self.prefix..from.text.len() - self.suffix,
-                new_text: to.text[self.prefix..to.text.len() - self.suffix].to_owned(),
-            }],
+            edits,
         }
     }
 }
@@ -365,8 +418,7 @@ impl WorkspaceEditHistory {
         }
     }
 
-    // Keep the newest transaction even if it alone exceeds the byte budget.
-    // Moving between stacks never duplicates images or increases the total.
+    // Moving between stacks never duplicates deltas or increases the total.
     fn commit(&mut self, action: WorkspaceHistoryAction, tx: &mut Transaction, cx: &mut Cx) {
         use WorkspaceHistoryAction::*;
         match action {
@@ -375,14 +427,11 @@ impl WorkspaceEditHistory {
             Record(id) => {
                 let files = std::mem::take(&mut tx.history);
                 retire(std::mem::take(&mut self.redo), cx);
-                let bytes = files
-                    .iter()
-                    .map(|f| f.pre.text.len() + f.post.text.len())
-                    .sum();
+                let bytes = tx.history_bytes;
                 self.undo
                     .push_back(Arc::new(WorkspaceEntry { id, files, bytes }));
                 let mut total: usize = self.undo.iter().map(|e| e.bytes).sum();
-                while self.undo.len() > 32 || self.undo.len() > 1 && total > 64 * 1024 * 1024 {
+                while self.undo.len() > 32 || total > HISTORY_BYTES {
                     if let Some(old) = self.undo.pop_front() {
                         total -= old.bytes;
                         retire(old, cx);
@@ -458,10 +507,16 @@ struct Transaction {
     buffers: Vec<BufferEdit>,
     files: Vec<DiskEdit>,
     history: Vec<HistoryFile>,
+    history_bytes: usize,
 }
 type OpenBuffers = HashMap<PathBuf, (FileId, FileRev, Rope)>;
 impl Transaction {
-    fn stage(root: &Path, open: OpenBuffers, edit: LspWorkspaceEdit) -> io::Result<Self> {
+    fn stage(
+        root: &Path,
+        open: OpenBuffers,
+        edit: LspWorkspaceEdit,
+        record: bool,
+    ) -> io::Result<Self> {
         let root = canonical_root(root)?;
         let mut buffers = HashMap::new();
         for (path, buffer) in open {
@@ -538,20 +593,23 @@ impl Transaction {
                 }
                 pending.push((path.clone(), before.clone(), after.clone(), permissions));
             }
-            transaction.history.push(HistoryFile {
-                path,
-                pre: FileImage {
-                    text: before,
-                    digest,
-                },
-                post: FileImage {
-                    digest: *blake3::hash(after.as_bytes()).as_bytes(),
-                    text: after,
-                },
-                committed,
-                prefix: start,
-                suffix,
-            });
+            if record {
+                let file = HistoryFile {
+                    path,
+                    pre: digest,
+                    post: blake3::hash(after.as_bytes()).into(),
+                    committed,
+                    deltas: HistoryFile::deltas(&before, change.edits),
+                };
+                transaction.history_bytes += file.bytes();
+                // Fail before staging disk writes or creating editor undo markers.
+                if transaction.history_bytes > HISTORY_BYTES {
+                    return Err(io::Error::other(
+                        "Workspace edit exceeds the 8 MiB undo budget",
+                    ));
+                }
+                transaction.history.push(file);
+            }
         }
         // No temporary files until every decoded snapshot and range has passed.
         for (path, before, after, permissions) in pending {
@@ -724,7 +782,8 @@ impl Workbench {
                     }
                 }
             };
-            let tx = Transaction::stage(&vfs.config().root, open, edit)?;
+            let tx =
+                Transaction::stage(&vfs.config().root, open, edit, matches!(action, Record(_)))?;
             if tx
                 .buffers
                 .iter()
@@ -1516,6 +1575,7 @@ mod tests {
                 LspWorkspaceEdit {
                     changes: vec![edit(a.clone(), 3), second],
                 },
+                true,
             )
         };
         for invalid in [
@@ -1526,6 +1586,10 @@ mod tests {
             assert!(stage(invalid).is_err());
             assert_eq!(fs::read_to_string(&a)?, "文档");
         }
+        let mut large = edit(b.clone(), 3);
+        large.edits[0].new_text = "a".repeat(HISTORY_BYTES);
+        assert!(stage(large).is_err());
+        assert_eq!(fs::read_dir(&root.0)?.count(), 2);
         let tx = stage(edit(b.clone(), 3))?;
         fs::write(&b, "concurrent")?;
         assert!(tx.publish().is_err());
@@ -1932,7 +1996,8 @@ mod tests {
                 main.clone(),
                 (project.vfs.main(), FileRev(0), Rope::from(source)),
             )]);
-            let result = Transaction::stage(&root.0, open, batch).and_then(Transaction::publish);
+            let result =
+                Transaction::stage(&root.0, open, batch, true).and_then(Transaction::publish);
             assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::ResourceBusy));
             assert_eq!(fs::read_to_string(lib)?, newer);
             assert_eq!(fs::read_to_string(main)?, source);
@@ -2071,4 +2136,40 @@ mod tests {
             Ok(())
         }
     }
+}
+
+#[::core::prelude::v1::test]
+fn sparse_utf8_history_excludes_unchanged_gaps_and_reverses_offsets() {
+    let before = format!("甲{}abc", "x".repeat(1024 * 1024));
+    let changes = vec![
+        LspTextEdit {
+            range_utf8: before.len() - 3..before.len(),
+            new_text: "ab🙂".into(),
+        },
+        LspTextEdit {
+            range_utf8: 0..3,
+            new_text: String::new(),
+        },
+        LspTextEdit {
+            range_utf8: 3..3,
+            new_text: "B".into(),
+        },
+    ];
+    let after = apply_text_edits(&before, &changes).unwrap();
+    let file = HistoryFile {
+        path: "test.typ".into(),
+        pre: blake3::hash(before.as_bytes()).into(),
+        post: blake3::hash(after.as_bytes()).into(),
+        committed: None,
+        deltas: HistoryFile::deltas(&before, changes),
+    };
+    assert!(file.bytes() < 512);
+    assert_eq!(
+        apply_text_edits(&after, &file.replay(true).edits).unwrap(),
+        before
+    );
+    assert_eq!(
+        apply_text_edits(&before, &file.replay(false).edits).unwrap(),
+        after
+    );
 }

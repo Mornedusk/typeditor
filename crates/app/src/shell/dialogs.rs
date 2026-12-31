@@ -542,6 +542,8 @@ impl Workbench {
         if self.overlay.modal.is_none() {
             self.overlay.restore = w.focused(cx)
         }
+        self.unmount_settings(cx);
+        self.motion.exiting_sheet = None;
         if matches!(modal, Modal::About) {
             self.overlay.about = about::AboutState::default();
         }
@@ -551,16 +553,7 @@ impl Workbench {
             }
             self.settings.reset_input();
             self.settings.begin_dialog();
-            let fonts: Arc<gpui::TextSystem> = Arc::clone(w.text_system());
-            work(
-                w,
-                cx,
-                move || fonts.all_font_names(),
-                |s, names, _, cx| {
-                    s.settings.dialog.system_fonts = names.into();
-                    cx.notify();
-                },
-            );
+            self.mount_settings(w, cx);
         }
         self.motion.exiting_modal = None;
         self.overlay.modal = Some(modal);
@@ -572,6 +565,7 @@ impl Workbench {
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Cx) {
         self.session.close_queue.clear();
         self.session.closing = None;
+        self.unmount_settings(cx);
         if let Some(modal) = self.overlay.modal.take() {
             self.motion.exiting_modal = Some(modal);
         }
@@ -899,7 +893,7 @@ impl Workbench {
                 }),
                 self.palette_body(w, cx),
             ),
-            Modal::Settings => (self.t(K::Settings), self.settings_body(w, cx)),
+            Modal::Settings => (self.t(K::Settings), self.settings_surface(w, cx)),
             Modal::Export => (self.t(K::Export), self.export_body(cx)),
             Modal::Unsaved(id) => {
                 let target = *id;

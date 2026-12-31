@@ -143,11 +143,41 @@ impl Matches {
     }
 }
 
-// This entity lives only as long as the modal. Its input never aliases the
-// font/delay editor or the command palette. Filtering uses a separate scroll
-// handle so switching between hits cannot move the original scroll anchor.
-struct Filter {
-    input: Entity<InputState>,
+/// Only the mounted sheet owns input handlers and async font enumeration.
+/// The shell keeps its regular palette field and regains it on dismissal.
+pub(in crate::shell) struct SettingsModalView {
+    owner: WeakEntity<Workbench>,
+    filter: Entity<Filter>,
+    search: Entity<InputState>,
+    palette: Entity<InputState>,
+    system_fonts: Arc<Vec<String>>,
+    _events: Subscription,
+    _keys: Subscription,
+    _draft_events: Subscription,
+    _invalidate: Subscription,
+    _fonts: Task<()>,
+}
+
+impl Render for SettingsModalView {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner
+            .update(cx, |s, cx| {
+                let label = s.settings.label(L::SearchSettings);
+                if self.filter.read(cx).placeholder != label {
+                    self.search
+                        .update(cx, |i, cx| i.set_placeholder(label.clone(), w, cx));
+                    self.filter.update(cx, |f, _| f.placeholder = label);
+                }
+                s.settings_body(self.filter.clone(), w, cx)
+            })
+            .unwrap_or_else(|_| div())
+    }
+}
+
+// While the sheet fades out the inert frame can still draw its tree and
+// scroll positions. It cannot retain an input, subscription or font catalog.
+pub(in crate::shell) struct Filter {
+    input: WeakEntity<InputState>,
     query: String,
     selected: Option<Category>,
     restore: Option<FocusHandle>,
@@ -169,37 +199,134 @@ struct Filter {
     filtered_tree: ScrollHandle,
     results: ScrollHandle,
     tree: ScrollHandle,
-    _events: Subscription,
-    _keys: Subscription,
 }
-impl Filter {
+
+impl SettingsModalView {
     fn new(
-        shell: WeakEntity<Workbench>,
+        owner: WeakEntity<Workbench>,
         placeholder: String,
+        palette: Entity<InputState>,
+        draft: &Entity<InputState>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder(placeholder.clone()));
-        let events = cx.subscribe_in(&input, w, |this, _, event: &InputEvent, w, cx| {
-            if !matches!(event, InputEvent::Change) {
-                return;
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder(placeholder.clone()));
+        let filter = cx.new(|cx| Filter::new(search.downgrade(), placeholder, cx));
+        let events = cx.subscribe_in(&search, w, |view, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.filter.update(cx, |f, cx| {
+                    f.refresh_query(w, cx);
+                    cx.notify();
+                });
             }
-            this.refresh_query(w, cx);
-            cx.notify();
         });
-        let weak = cx.weak_entity();
+        let draft_events =
+            cx.subscribe_in(
+                draft,
+                w,
+                |view, input, event: &InputEvent, w, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
+                        let _ = view.owner.update(cx, |s, cx| s.confirm_setting(w, cx));
+                    }
+                    _ => {}
+                },
+            );
+        let weak = filter.downgrade();
+        let shell = owner.clone();
         let keys = cx.intercept_keystrokes(move |e, w, cx| {
             let _ = weak.update(cx, |this, cx| {
                 let _ = shell.update(cx, |s, cx| {
-                    if !matches!(s.overlay.modal, Some(Modal::Settings))
-                        || !s.focus.contains_focused(w, cx) && !s.focus.is_focused(w)
+                    if matches!(s.overlay.modal, Some(Modal::Settings))
+                        && (s.focus.contains_focused(w, cx) || s.focus.is_focused(w))
                     {
-                        return;
+                        this.key(s, e, w, cx);
                     }
-                    this.key(s, e, w, cx);
                 });
             });
         });
+        let invalidate = cx.observe(&filter, |_, _, cx| cx.notify());
+        let fonts = Arc::clone(w.text_system());
+        let fonts = cx.spawn(async move |view, cx| {
+            let names = cx
+                .background_spawn(async move { fonts.all_font_names() })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.system_fonts = Arc::new(names);
+                let catalog = Arc::downgrade(&view.system_fonts);
+                let mounted = cx.entity_id();
+                let _ = view.owner.update(cx, |s, _| {
+                    if s.overlay
+                        .settings
+                        .as_ref()
+                        .is_some_and(|sheet| sheet.entity_id() == mounted)
+                    {
+                        s.settings.dialog.system_fonts = catalog;
+                    }
+                });
+                cx.notify();
+            });
+        });
+        Self {
+            owner,
+            filter,
+            search,
+            palette,
+            system_fonts: Arc::default(),
+            _events: events,
+            _keys: keys,
+            _draft_events: draft_events,
+            _invalidate: invalidate,
+            _fonts: fonts,
+        }
+    }
+}
+
+impl Workbench {
+    pub(in crate::shell) fn mount_settings(&mut self, w: &mut Window, cx: &mut Cx) {
+        let owner = cx.weak_entity();
+        let placeholder = self.settings.label(L::SearchSettings);
+        let draft = cx.new(|cx| InputState::new(w, cx));
+        let palette = std::mem::replace(&mut self.overlay.input, draft.clone());
+        self.overlay.settings =
+            Some(cx.new(|cx| SettingsModalView::new(owner, placeholder, palette, &draft, w, cx)));
+    }
+
+    pub(in crate::shell) fn unmount_settings(&mut self, cx: &mut Cx) {
+        if let Some(sheet) = self.overlay.settings.take() {
+            let sheet = sheet.read(cx);
+            self.overlay.input = sheet.palette.clone();
+            self.motion.exiting_sheet = Some(sheet.filter.clone());
+            let dialog = &mut self.settings.dialog;
+            dialog.system_fonts = Default::default();
+            dialog.tools.invalidate();
+            dialog.source_menu = None;
+            // The inert Agent page still indexes argument keys during its fade.
+            // These identifiers follow the profile and contain no input state.
+            dialog.focus_arg = None;
+            self.settings.reset_input();
+        }
+    }
+
+    pub(in crate::shell) fn settings_surface(&self, w: &mut Window, cx: &mut Cx) -> Div {
+        if let Some(view) = &self.overlay.settings {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(view.clone())
+        } else if let Some(filter) = &self.motion.exiting_sheet {
+            self.settings_body(filter.clone(), w, cx)
+        } else {
+            div()
+        }
+    }
+}
+
+impl Filter {
+    fn new(input: WeakEntity<InputState>, placeholder: String, cx: &mut Context<Self>) -> Self {
         Self {
             input,
             query: String::new(),
@@ -223,8 +350,6 @@ impl Filter {
             filtered_tree: Default::default(),
             results: Default::default(),
             tree: Default::default(),
-            _events: events,
-            _keys: keys,
         }
     }
     fn page(&self, c: &AppSettings, hits: &Matches) -> Category {
@@ -342,7 +467,12 @@ impl Filter {
         }
     }
     fn bookmark(&mut self, w: &Window, cx: &App) {
-        if self.query.is_empty() && !self.input.focus_handle(cx).is_focused(w) {
+        if self.query.is_empty()
+            && self
+                .input
+                .upgrade()
+                .is_some_and(|i| !i.focus_handle(cx).is_focused(w))
+        {
             self.restore = w.focused(cx);
             self.restore_slot = w
                 .context_stack()
@@ -354,7 +484,10 @@ impl Filter {
         if self.query.is_empty() {
             self.saved_cursor = self.cursor
         }
-        self.query = self.input.read(cx).value().trim().to_owned();
+        let Some(input) = self.input.upgrade() else {
+            return;
+        };
+        self.query = input.read(cx).value().trim().to_owned();
         self.cursor = if self.query.is_empty() {
             self.saved_cursor.take()
         } else {
@@ -371,16 +504,21 @@ impl Filter {
         }
     }
     fn clear(&mut self, w: &mut Window, cx: &mut App) {
-        self.input.update(cx, |i, cx| i.set_value("", w, cx));
+        let Some(input) = self.input.upgrade() else {
+            return;
+        };
+        input.update(cx, |i, cx| i.set_value("", w, cx));
         // GPUI deliberately suppresses Change during a programmatic write.
         self.refresh_query(w, cx);
         w.refresh();
     }
     fn key(&mut self, s: &mut Workbench, e: &KeystrokeEvent, w: &mut Window, cx: &mut Cx) {
         let k = &e.keystroke;
-        let search = self.input.focus_handle(cx).is_focused(w);
-        if self.input.read(cx).is_composing() || e.context_stack.iter().any(|c| c.contains("List"))
-        {
+        let Some(input) = self.input.upgrade() else {
+            return;
+        };
+        let search = input.focus_handle(cx).is_focused(w);
+        if input.read(cx).is_composing() || e.context_stack.iter().any(|c| c.contains("List")) {
             return;
         }
         let navigation = s.focus.is_focused(w)
@@ -395,7 +533,7 @@ impl Filter {
                 }
                 self.bookmark(w, cx);
                 self.menu = false;
-                self.input.update(cx, |i, cx| {
+                input.update(cx, |i, cx| {
                     i.focus(w, cx);
                     i.select_all(w, cx)
                 });
@@ -464,7 +602,7 @@ impl Filter {
                     w.focus_next(cx)
                 }
                 if !self.root.contains_focused(w, cx) {
-                    w.focus(&self.input.focus_handle(cx), cx);
+                    w.focus(&input.focus_handle(cx), cx);
                 }
             }
             _ => return,
@@ -478,7 +616,18 @@ impl Filter {
 impl Workbench {
     fn settings_search(&self, filter: &Entity<Filter>, cx: &mut Cx) -> Div {
         let f = filter.read(cx);
-        let input = f.input.clone();
+        let Some(input) = f.input.upgrade() else {
+            return row()
+                .flex_1()
+                .h(px(26.))
+                .gap(px(4.))
+                .child(chrome::icon("search", 14., self.ui().text_secondary))
+                .child(if f.query.is_empty() {
+                    f.placeholder.clone()
+                } else {
+                    f.query.clone()
+                });
+        };
         let filtered = !f.query.is_empty();
         let clear = filter.clone();
         let bookmark = filter.clone();
@@ -769,20 +918,7 @@ impl Workbench {
             .child(spacer())
             .child(self.settings_done(cx))
     }
-    pub(in crate::shell) fn settings_body(&self, w: &mut Window, cx: &mut Cx) -> Div {
-        let shell = cx.weak_entity();
-        let label = self.settings.label(L::SearchSettings);
-        let filter = w.use_keyed_state("settings-filter", cx, |w, cx| {
-            Filter::new(shell, label.clone(), w, cx)
-        });
-        let f = filter.read(cx);
-        if f.placeholder != label {
-            filter.update(cx, |f, cx| {
-                f.input
-                    .update(cx, |i, cx| i.set_placeholder(label.clone(), w, cx));
-                f.placeholder = label;
-            });
-        }
+    fn settings_body(&self, filter: Entity<Filter>, w: &mut Window, cx: &mut Cx) -> Div {
         let f = filter.read(cx);
         let hits = Matches::new(self, &f.query);
         let page = f.page(&self.settings, &hits);
@@ -1308,4 +1444,40 @@ fn focus_slot(
         .id(key)
         .key_context(context)
         .track_focus(&focus)
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn dismiss_releases_settings_and_draft_even_during_exit_motion() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.overlay.settings.is_none());
+            s.settings.reduce = false;
+            s.show(Modal::Settings, w, cx);
+        })
+    });
+    v.run_until_parked();
+    let (modal, search, draft, fonts) = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let sheet = s.overlay.settings.as_ref().unwrap();
+            let modal = sheet.downgrade();
+            let search = sheet.read(cx).search.downgrade();
+            let draft = s.overlay.input.downgrade();
+            let fonts = s.settings.dialog.system_fonts.clone();
+            assert!(fonts.upgrade().is_some());
+            s.dismiss(w, cx);
+            assert!(s.overlay.settings.is_none());
+            assert!(s.settings.dialog.system_fonts.upgrade().is_none());
+            (modal, search, draft, fonts)
+        })
+    });
+    v.run_until_parked();
+    assert!(modal.upgrade().is_none());
+    assert!(search.upgrade().is_none());
+    assert!(draft.upgrade().is_none());
+    assert!(fonts.upgrade().is_none());
+    app.quit();
 }

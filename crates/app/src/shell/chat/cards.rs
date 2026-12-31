@@ -2,25 +2,60 @@
 use super::*;
 use typeditor_ai::{ApprovalKind, ApprovalRequest, QuestionRequest};
 
-enum Content {
+enum Content<I = Entity<InputState>> {
     Approval(ApprovalRequest),
     Question {
         request: QuestionRequest,
         selected: Vec<bool>,
-        custom: Option<Entity<InputState>>,
+        custom: Option<I>,
     },
 }
-pub(super) struct Request {
+pub(super) struct Request<I = Entity<InputState>> {
     generation: u64,
     id: String,
-    content: Content,
+    content: Content<I>,
     settled: Option<String>,
 }
+impl<I> Request<I> {
+    // Strip all UI handles at the archive boundary, even on a forced switch.
+    pub fn settled_as<J>(self) -> Request<J> {
+        let content = match self.content {
+            Content::Approval(a) => Content::Approval(a),
+            Content::Question {
+                request, selected, ..
+            } => Content::Question {
+                request,
+                selected,
+                custom: None,
+            },
+        };
+        Request {
+            generation: self.generation,
+            id: self.id,
+            content,
+            settled: Some(self.settled.unwrap_or_default()),
+        }
+    }
+}
+
 impl Request {
+    #[cfg(all(test, feature = "desktop", debug_assertions))]
+    pub fn has_custom(&self) -> bool {
+        matches!(
+            self.content,
+            Content::Question {
+                custom: Some(_),
+                ..
+            }
+        )
+    }
     pub fn open(&self) -> bool {
         self.settled.is_none()
     }
     pub fn expire(&mut self) {
+        if let Content::Question { custom, .. } = &mut self.content {
+            *custom = None;
+        }
         self.settled.get_or_insert_with(String::new);
     }
     fn insert(list: &mut Vec<Self>, generation: u64, id: String, content: Content) {
@@ -171,7 +206,8 @@ impl Workbench {
             }
         };
         if self.live.send(cmd) {
-            r.settled = Some(label)
+            r.settled = Some(label);
+            r.expire();
         }
         cx.notify()
     }
@@ -266,7 +302,7 @@ impl Workbench {
                                 .bg(rgb(ui.bg_canvas))
                                 .child(
                                     gpui_component::text::TextView::markdown(
-                                        "detail",
+                                        SharedString::from(format!("detail-{i}-{j}")),
                                         a.detail
                                             .lines()
                                             .map(|line| format!("    {line}\n"))

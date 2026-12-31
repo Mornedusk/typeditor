@@ -251,6 +251,7 @@ impl Workbench {
                 rx.recv()
                     .map_err(|e| e.to_string())
                     .and_then(|r| r.map_err(|e| e.to_string()))
+                    .map(|saved| (saved, project::DiskStamp::from_rope(&disk)))
             },
             move |s, result, w, cx| {
                 let Some(p) = s
@@ -271,7 +272,11 @@ impl Workbench {
                 if tab.auto_save.writing == Some(rev) {
                     tab.auto_save.writing = None
                 }
-                if result.as_ref() != Ok(&rev) || rev < tab.saved {
+                let Some((_, stamp)) = result
+                    .as_ref()
+                    .ok()
+                    .filter(|(saved, _)| *saved == rev && rev >= tab.saved)
+                else {
                     if closing {
                         s.abort_close(cx);
                     }
@@ -281,11 +286,11 @@ impl Workbench {
                         s.notify_error(K::FileChanged, "", cx)
                     }
                     return;
-                }
+                };
                 tab.saved = rev;
                 p.sync_lsp(lsp_panel::LspUpdate::Save(tab.path.clone()), cx);
                 s.layout.tab_strip.dirty(id, tab.dirty(cx));
-                retire(std::mem::replace(&mut tab.disk, disk), cx);
+                tab.disk = *stamp;
                 let stale = editor.read(cx).revision() != rev
                     || editor.read(cx).is_composing(cx)
                     || tab.conflict

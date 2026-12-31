@@ -13,7 +13,7 @@ const LIMIT: usize = 192;
 // its markup and all of its fences together.
 const MAX_PLANS: usize = 64;
 pub(in crate::shell) struct MathCache {
-    compiler: Arc<Mutex<MathSnippetCompiler>>,
+    pub(super) compiler: Arc<Mutex<MathSnippetCompiler>>,
     rendered: LruCache<Arc<MathSnippetKey>, RenderedMathSnippet>,
     plans: LruCache<usize, Plan>,
     highlight_bytes: usize,

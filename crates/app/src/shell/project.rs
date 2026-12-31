@@ -222,7 +222,7 @@ impl Project {
             require_text(vfs.inspect_for_editor(&saved.path, media::TEXT_LIMIT)?)?;
             let id = vfs.file_id(&saved.path)?;
             let (base_rev, source) = vfs.source(id)?;
-            if id != saved.id || saved.disk != source.text() {
+            if id != saved.id || saved.disk != DiskStamp::new(source.text()) {
                 return Err(io::Error::other(saved.path.display().to_string()).into());
             }
             if saved.rev != saved.saved {
@@ -244,7 +244,7 @@ impl Project {
                             base_rev,
                             vfs.build_id(),
                             source,
-                            saved.disk,
+                            saved.text,
                         ),
                     ),
                 );
@@ -293,11 +293,39 @@ pub(super) struct Overlay {
     pub id: FileId,
     pub rev: FileRev,
     pub saved: FileRev,
-    pub disk: Rope,
+    pub disk: DiskStamp,
     pub text: Rope,
 }
 
+/// Content identity of the last accepted disk revision. Computed on I/O workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DiskStamp {
+    len: u64,
+    blake3: [u8; 32],
+}
+
+impl DiskStamp {
+    pub fn new(text: &str) -> Self {
+        Self {
+            len: text.len() as u64,
+            blake3: blake3::hash(text.as_bytes()).into(),
+        }
+    }
+
+    pub fn from_rope(text: &Rope) -> Self {
+        let mut hash = blake3::Hasher::new();
+        for chunk in text.chunks() {
+            hash.update(chunk.as_bytes());
+        }
+        Self {
+            len: text.len() as u64,
+            blake3: hash.finalize().into(),
+        }
+    }
+}
+
 pub(super) struct Opened {
+    pub disk: DiskStamp,
     pub path: PathBuf,
     pub id: FileId,
     pub rev: FileRev,
@@ -305,7 +333,7 @@ pub(super) struct Opened {
     pub doc: EditorDocument,
 }
 pub(super) enum TabContent {
-    Document(Opened),
+    Document(Box<Opened>),
     Attachment(media::Attachment),
 }
 
@@ -315,7 +343,9 @@ impl Opened {
         if let Some(file) = media::Attachment::from_check(path, check) {
             return Ok(TabContent::Attachment(file));
         }
-        Self::read(vfs, path).map(TabContent::Document)
+        Self::read(vfs, path)
+            .map(Box::new)
+            .map(TabContent::Document)
     }
     fn read(vfs: &Vfs, path: &Path) -> gpui::Result<Self> {
         if media::Kind::of(path).is_some() {
@@ -332,6 +362,7 @@ impl Opened {
             path,
             id,
             rev,
+            disk: DiskStamp::new(source.text()),
             source,
             doc,
         })
@@ -408,4 +439,16 @@ fn template_text(template: K, en: bool) -> String {
         _ => return String::new(),
     };
     settings.to_owned() + &body
+}
+
+#[::core::prelude::v1::test]
+fn stamp_matches_saved_rope_and_distinguishes_same_length_external_rewrites() {
+    let text = "甲🙂
+"
+    .repeat(2048);
+    let stamp = DiskStamp::from_rope(&Rope::from_str(&text));
+    assert!(size_of::<DiskStamp>() <= 48);
+    assert_eq!(stamp, DiskStamp::new(&text));
+    assert_ne!(stamp, DiskStamp::new(&text.replacen('甲', "乙", 1)));
+    assert_ne!(stamp, DiskStamp::new(text.trim_end()));
 }

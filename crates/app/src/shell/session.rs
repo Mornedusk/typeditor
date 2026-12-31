@@ -155,7 +155,7 @@ impl Workbench {
                     path: t.path.clone(),
                     id: t.id,
                     rev: t.view.read(cx).revision(),
-                    disk: t.disk.clone(),
+                    disk: t.disk,
                     saved: t.saved,
                     text: t.view.read(cx).snapshot(),
                 })
@@ -274,6 +274,7 @@ impl Workbench {
         {
             self.activate(p.vfs.main(), w, cx)
         }
+        self.search_changed(cx);
         self.listen_project(w, cx);
         self.refresh_file_state(w, cx);
         cx.notify()
@@ -375,13 +376,14 @@ impl Workbench {
         self.session.tabs.push(Tab {
             id: doc.id,
             path: doc.path,
-            disk: view.read(cx).snapshot(),
+            disk: doc.disk,
             auto_save: Default::default(),
             saved: doc.rev,
             view,
             conflict: false,
             _subscriptions: subs,
         });
+        self.search_tab_changed(cx);
     }
 
     fn commit(&mut self, edit: EditTxn, w: &mut Window, cx: &mut Cx) {
@@ -412,6 +414,7 @@ impl Workbench {
                 self.notify_error(K::FileChanged, e, cx)
             }
         }
+        self.search_changed(cx);
         cx.notify()
     }
 
@@ -794,11 +797,11 @@ impl Workbench {
                         cx,
                     );
                     v.set_build(p.wanted, cx);
-                    let old = std::mem::replace(&mut t.disk, v.snapshot());
-                    cx.background_spawn(async move { drop(old) }).detach();
+                    t.disk = doc.disk;
                 });
                 view.update(cx, |v, cx| s.style_editor(v, w, cx));
                 s.selection(cx);
+                s.search_changed(cx);
                 cx.notify();
             });
         }
@@ -853,6 +856,7 @@ impl Workbench {
         self.nav.history.remove(TabId::Text(id));
         self.layout.tab_strip.invalidate();
         self.session.tabs.retain(|t| t.id != id);
+        self.search_changed(cx);
         if self.session.active == Some(TabId::Text(id)) {
             self.select_remaining(w, cx);
         }

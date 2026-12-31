@@ -35,7 +35,7 @@ pub(super) struct TokenPaint {
 impl TokenPaint {
     pub fn new(a: &AssistantState, t: &InlineToken) -> Self {
         let kind = reference_id(t.id())
-            .and_then(|i| a.references.get(i))
+            .and_then(|i| a.references.get(&i))
             .map(|r| r.kind);
         Self {
             track: motion::Track::collapsed(),
@@ -62,11 +62,28 @@ impl TokenPaint {
 }
 mod slash;
 pub(super) use slash::SlashMenu;
-fn reference_id(id: &str) -> Option<usize> {
+fn reference_id(id: &str) -> Option<u64> {
     id.split_once(':')?.0.parse().ok()
 }
 
 impl AssistantState {
+    pub(super) fn collect_draft_payloads(&mut self, cx: &App) {
+        if self.references.is_empty() && self.review.quotes.is_empty() {
+            return;
+        }
+        let mut pins = std::collections::HashSet::new();
+        let mut quotes = std::collections::HashSet::new();
+        for span in self.draft.read(cx).tokens() {
+            let id = span.token().id();
+            if let Some(i) = reference_id(id) {
+                pins.insert(i);
+            } else if let Some(i) = id.strip_prefix("quote:").and_then(reference_id) {
+                quotes.insert(i);
+            }
+        }
+        self.references.retain(|id, _| pins.contains(id));
+        self.review.quotes.retain(|id, _| quotes.contains(id));
+    }
     pub(super) fn token_id(&mut self, key: impl std::fmt::Display) -> String {
         self.token_serial += 1;
         format!("{key}:{}", self.token_serial)
@@ -79,6 +96,7 @@ impl AssistantState {
             }
             match event {
                 InputEvent::Change => {
+                    s.assistant.collect_draft_payloads(cx);
                     s.assistant.completion = s.reference_completion(cx);
                     s.refresh_slash(cx);
                     s.assistant.copied = false;
@@ -106,7 +124,7 @@ impl AssistantState {
             trace_open: false,
             copied: false,
             _draft_events: events,
-            references: Vec::new(),
+            references: HashMap::new(),
             completion: None,
             draft,
         }
@@ -172,7 +190,7 @@ impl Workbench {
             },
         })
     }
-    // Payloads live as long as the input's undo stack. Only live spans count as explicit pins.
+    // Multiple inline tokens can point at one live pin.
     fn live_references<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Reference> + Clone {
         let mut seen = std::collections::HashSet::new();
         self.assistant
@@ -185,7 +203,7 @@ impl Workbench {
                 if !seen.insert(i) {
                     return None;
                 }
-                self.assistant.references.get(i)
+                self.assistant.references.get(&i)
             })
     }
     fn pin(&mut self, reference: Reference, w: &mut Window, cx: &mut Cx) {
@@ -206,21 +224,20 @@ impl Workbench {
         let pins = &self.assistant.references;
         let id = pins
             .iter()
-            .position(|r| {
+            .find(|(_, r)| {
                 r.kind == reference.kind
                     && r.item.path == reference.item.path
                     && r.selection == reference.selection
             })
-            .unwrap_or(pins.len());
+            .map(|(id, _)| *id)
+            .unwrap_or(self.assistant.token_serial);
         let token = InlineToken::new(self.assistant.token_id(id), text).with_label(label);
         let result = self.assistant.draft.update(cx, |d, cx| match range {
             Some(r) => d.replace_range_with_token(r, token, w, cx),
             None => d.replace_with_token(token, w, cx),
         });
         if result.is_ok() {
-            if id == self.assistant.references.len() {
-                self.assistant.references.push(reference)
-            }
+            self.assistant.references.entry(id).or_insert(reference);
             self.assistant.open = true;
             self.assistant.completion = None;
             self.assistant.copied = false;
@@ -406,10 +423,17 @@ impl Workbench {
                 offset = range.end;
                 continue;
             }
-            let reference = self
+            let Some(reference) = self
                 .assistant
                 .references
-                .get(reference_id(span.token().id())?)?;
+                .get(&reference_id(span.token().id())?)
+            else {
+                // Undo can restore a token whose private payload has been collected.
+                // Keep its literal text and never attach a different selection.
+                nodes.push(MessageNode::Text(value.get(range.clone())?.to_owned()));
+                offset = range.end;
+                continue;
+            };
             let item = &reference.item;
             nodes.push(MessageNode::Reference {
                 kind: reference.kind,
@@ -443,7 +467,7 @@ impl Workbench {
                 .filter_map(|span| {
                     let i = span.token().id().strip_prefix("quote:")?;
                     let i = reference_id(i)?;
-                    self.assistant.review.quotes.get(i).cloned()
+                    self.assistant.review.quotes.get(&i).cloned()
                 })
                 .collect();
             (prompt, contexts, quotes)
@@ -535,7 +559,7 @@ impl Workbench {
                             .assistant
                             .review
                             .quotes
-                            .get(i)
+                            .get(&i)
                             .map(|q| SharedString::from(q.excerpt.clone()))
                     })
                     .unwrap_or_else(|| token.token().text().clone());

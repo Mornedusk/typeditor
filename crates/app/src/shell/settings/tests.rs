@@ -114,6 +114,7 @@ fn custom_font_and_delay_edits_validate_before_changing_live_values() {
 
 #[test]
 fn serialized_preferences_preserve_font_order_and_skip_transient_state() {
+    let fonts = std::sync::Arc::new(vec!["Example Mono".into()]);
     let settings = AppSettings {
         primary_font: "JetBrains Mono".into(),
         fallback_fonts: vec![
@@ -131,7 +132,7 @@ fn serialized_preferences_preserve_font_order_and_skip_transient_state() {
             category: Category::Editor,
             editing: EditField::Delay,
             invalid: true,
-            system_fonts: vec!["Example Mono".into()].into(),
+            system_fonts: std::sync::Arc::downgrade(&fonts),
             ..Default::default()
         },
         ..Default::default()
@@ -181,7 +182,8 @@ fn assistant_preferences_round_trip_without_transient_ui() {
     cfg.agent.implicit_selection = false;
     cfg.dialog.editing = EditField::AgentCommand;
     assert!(cfg.accept("C:/Program Files/tools/agent.exe"));
-    cfg.dialog.system_fonts = vec!["test".into()].into();
+    let fonts = std::sync::Arc::new(vec!["test".into()]);
+    cfg.dialog.system_fonts = std::sync::Arc::downgrade(&fonts);
     let json = serde_json::to_value(&cfg).unwrap();
     assert_eq!(json["assistant_width"], 730.);
     assert!(json.get("system_fonts").is_none());

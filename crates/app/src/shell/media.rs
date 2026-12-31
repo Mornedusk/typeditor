@@ -148,10 +148,10 @@ pub(super) struct MediaTab {
 }
 
 impl MediaTab {
-    fn release(self, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn retire_image(self, w: Option<&mut Window>, cx: &mut App) {
         if let Content::Image(image) = self.content {
-            cx.drop_image(image.clone(), Some(w));
-            retire(image, cx);
+            cx.drop_image(image.clone(), w);
+            cx.background_spawn(async move { drop(image) }).detach();
         }
     }
 }
@@ -227,6 +227,7 @@ impl Workbench {
             self.activate(tab.id, w, cx)
         } else {
             self.session.active = None;
+            self.sync_search_target(w, cx);
             self.nav.nav_serial += 1;
             self.selection(cx);
             w.focus(&self.focus, cx);
@@ -239,7 +240,7 @@ impl Workbench {
             TabId::Media(id) => {
                 if let Some(i) = self.session.media.iter().position(|t| t.id == id) {
                     self.layout.tab_strip.invalidate();
-                    self.session.media.remove(i).release(w, cx);
+                    self.session.media.remove(i).retire_image(Some(w), cx);
                     self.nav.history.remove(selected);
                     if self.session.active == Some(selected) {
                         self.select_remaining(w, cx)
@@ -252,7 +253,7 @@ impl Workbench {
     pub(super) fn clear_media(&mut self, w: &mut Window, cx: &mut Cx) {
         self.layout.tab_strip.invalidate();
         for tab in self.session.media.drain(..) {
-            tab.release(w, cx)
+            tab.retire_image(Some(w), cx)
         }
     }
 

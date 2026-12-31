@@ -579,6 +579,7 @@ impl Workbench {
         self.nav.nav_serial += 1;
         self.stop_follow(cx);
         self.session.active = Some(id);
+        self.sync_search_target(w, cx);
         self.layout.temporary = false;
         if self.layout.preset == LayoutPreset::Review
             || matches!(id, TabId::Media(_)) && self.layout.preset == LayoutPreset::Write
@@ -694,7 +695,7 @@ impl Workbench {
             }
             let Some(p) = &s.session.project else { return };
             let doc = match result {
-                Ok(project::TabContent::Document(doc)) => doc,
+                Ok(project::TabContent::Document(doc)) => *doc,
                 Ok(project::TabContent::Attachment(file)) => {
                     return s.open_attachment(file, w, cx);
                 }

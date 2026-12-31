@@ -192,10 +192,10 @@ struct Flight {
     proposals: Vec<proposals::Proposal>,
 }
 #[derive(Default)]
-struct Message {
+struct Message<R = Vec<cards::Request>> {
     prompt: Prompt,
     quotes: Vec<QuoteAnchor>,
-    requests: Vec<cards::Request>,
+    requests: R,
     summary: Block,
     expanded: bool,
     steps: Timeline,
@@ -291,6 +291,26 @@ impl ToolStep {
         }
     }
 }
+impl<R> Message<R> {
+    fn map_requests<S>(self, map: impl FnOnce(R) -> S) -> Message<S> {
+        Message {
+            prompt: self.prompt,
+            quotes: self.quotes,
+            requests: map(self.requests),
+            summary: self.summary,
+            expanded: self.expanded,
+            steps: self.steps,
+            tools_open: self.tools_open,
+            started: self.started,
+            completed: self.completed,
+            text: self.text,
+            error: self.error,
+            divider_after: self.divider_after,
+            unaccepted: self.unaccepted,
+        }
+    }
+}
+
 impl Message {
     fn duration_label(&self, en: bool) -> String {
         let secs = self

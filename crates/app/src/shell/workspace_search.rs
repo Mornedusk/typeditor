@@ -15,7 +15,7 @@ pub(super) struct Controller {
     cancel: Arc<AtomicBool>,
     task: Option<Task<()>>,
     root: Option<PathBuf>,
-    versions: Vec<(EntityId, FileRev)>,
+    search_stale: bool,
     jump: Option<(PathBuf, SearchMatch, u64)>,
 }
 
@@ -37,6 +37,7 @@ async fn stream(
     root: PathBuf,
     query: SearchQuery,
     buffers: Buffers,
+    clean_open: Vec<PathBuf>,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<Vec<SearchEvent>>,
 ) {
@@ -46,6 +47,16 @@ async fn stream(
             return;
         }
         overlays.insert(path, rope.to_string());
+    }
+    // The core open-only mode enumerates the supplied map and skips walking.
+    // Source clean entries directly from disk without snapshotting any editors.
+    for path in clean_open {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            overlays.insert(path, text);
+        }
     }
     let rx = search::search_workspace(root, query, Some(overlays), cancel.clone());
     // A single bounded async handoff per batch. Never poll an idle window.
@@ -157,6 +168,7 @@ impl Workbench {
                     s.find.clear(cx);
                     s.intent(AppIntent::OpenFile(path.clone()), w, cx);
                     s.workspace_search.jump = Some((path.clone(), hit.clone(), s.nav.nav_serial));
+                    s.sync_search_target(w, cx);
                     cx.notify();
                 }
                 Request::FocusEditor => {
@@ -173,32 +185,74 @@ impl Workbench {
         self.session
             .tabs
             .iter()
+            .filter(|t| t.dirty(cx))
             .map(|t| (t.path.clone(), t.view.read(cx).snapshot()))
             .collect()
     }
 
+    fn search_visible(&self, cx: &App) -> bool {
+        let model = self.session.sidebar.read(cx).model();
+        model.placement().visible && model.active() == SidebarTab::Search
+    }
+
+    pub(super) fn search_visibility_changed(&mut self, cx: &mut Cx) {
+        if !self.search_visible(cx) {
+            if self.workspace_search.task.is_some() {
+                self.workspace_search.cancel();
+                self.workspace_search.search_stale = true;
+            }
+        } else if self.workspace_search.search_stale
+            || self.workspace_search.root.as_deref()
+                != self.explorer().map(|tree| tree.root.as_path())
+        {
+            self.run_workspace_search(false, cx);
+        }
+    }
+
+    pub(super) fn search_changed(&mut self, cx: &mut Cx) {
+        self.workspace_search.search_stale = true;
+        if self.search_visible(cx) {
+            self.run_workspace_search(false, cx);
+        }
+    }
+
+    pub(super) fn search_tab_changed(&mut self, cx: &mut Cx) {
+        if self.search_panel(cx).read(cx).query().only_open_files {
+            self.search_changed(cx);
+        }
+    }
+
     fn run_workspace_search(&mut self, immediate: bool, cx: &mut Cx) {
+        if !self.search_visible(cx) {
+            self.workspace_search.search_stale = true;
+            return;
+        }
+        self.workspace_search.search_stale = false;
         self.workspace_search.cancel();
         let panel = self.search_panel(cx);
         let query = panel.read(cx).query().clone();
         panel.update(cx, |s, cx| s.begin(cx));
         self.workspace_search.root = self.explorer().map(|tree| tree.root.clone());
-        self.workspace_search.versions = self
-            .session
-            .tabs
-            .iter()
-            .map(|t| (t.view.entity_id(), t.view.read(cx).revision()))
-            .collect();
         let Some(root) = self.workspace_search.root.clone() else {
             return;
         };
         if query.pattern.is_empty() {
             return;
         }
+        let clean_open = if query.only_open_files {
+            self.session
+                .tabs
+                .iter()
+                .filter(|t| !t.dirty(cx))
+                .map(|t| t.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let buffers = self.buffers(cx);
         let cancel = Arc::new(AtomicBool::new(false));
         self.workspace_search.cancel = cancel.clone();
-        self.workspace_search.task = Some(cx.spawn(async move |_, cx| {
+        self.workspace_search.task = Some(cx.spawn(async move |shell, cx| {
             if !immediate {
                 cx.background_executor().timer(DEBOUNCE).await;
             }
@@ -207,7 +261,7 @@ impl Workbench {
             }
             let (tx, rx) = async_channel::bounded(2);
             let flag = cancel.clone();
-            cx.background_spawn(stream(root, query, buffers, flag, tx))
+            cx.background_spawn(stream(root, query, buffers, clean_open, flag, tx))
                 .detach();
             while let Ok(batch) = rx.recv().await {
                 if cancel.load(Ordering::Relaxed) {
@@ -215,6 +269,13 @@ impl Workbench {
                 }
                 panel.update(cx, |s, cx| s.receive(batch, cx));
             }
+            let _ = shell.update(cx, |s, _| {
+                if Arc::ptr_eq(&cancel, &s.workspace_search.cancel)
+                    && let Some(task) = s.workspace_search.task.take()
+                {
+                    task.detach();
+                }
+            });
         }));
     }
 
@@ -265,7 +326,7 @@ impl Workbench {
     }
 
     /// Normal navigation may finish synchronously or on a later frame.
-    pub(super) fn sync_search(&mut self, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn sync_search_target(&mut self, w: &mut Window, cx: &mut Cx) {
         self.find.sync_target(self.editor(), cx);
         if let Some((path, hit, serial)) = self.workspace_search.jump.take() {
             if self.active().is_some_and(|tab| tab.path == path) {
@@ -282,32 +343,6 @@ impl Workbench {
                 self.workspace_search.jump = Some((path, hit, serial));
             }
         }
-        let panel = self.search_panel(cx);
-        let query = panel.read(cx).query();
-        if query.pattern.is_empty() {
-            return;
-        }
-        // Opening a clean result does not change the searched text. Keep
-        // dismissals, scroll and the keyboard cursor through that activation.
-        let known = self.workspace_search.versions.len();
-        if !query.only_open_files && self.session.tabs.len() > known {
-            self.workspace_search.versions.extend(
-                self.session.tabs[known..]
-                    .iter()
-                    .take_while(|t| !t.dirty(cx))
-                    .map(|t| (t.view.entity_id(), t.view.read(cx).revision())),
-            );
-        }
-        let state = &self.workspace_search;
-        if state.root.as_deref() != self.explorer().map(|t| t.root.as_path())
-            || state.versions.iter().copied().ne(self
-                .session
-                .tabs
-                .iter()
-                .map(|t| (t.view.entity_id(), t.view.read(cx).revision())))
-        {
-            self.run_workspace_search(false, cx);
-        }
     }
 
     fn replace_workspace(&mut self, plan: Replacement, w: &mut Window, cx: &mut Cx) {
@@ -322,7 +357,17 @@ impl Workbench {
             });
             return;
         };
-        let buffers = self.buffers(cx);
+        // Replacement must route every targeted open file through the editor
+        // undo stack, even when a clean file was searched on disk.
+        let targets: std::collections::HashSet<_> =
+            plan.files.iter().map(|file| &file.path).collect();
+        let buffers = self
+            .session
+            .tabs
+            .iter()
+            .filter(|t| targets.contains(&t.path))
+            .map(|t| (t.path.clone(), t.view.read(cx).snapshot()))
+            .collect();
         let versions: HashMap<_, _> = self
             .session
             .tabs
@@ -378,7 +423,9 @@ impl Workbench {
                     Ok((changes.count, changes.files))
                 });
                 panel.update(cx, |p, cx| p.finish_replace(result, cx));
-                s.run_workspace_search(true, cx);
+                // Drain the editor Committed events before the immediate refresh.
+                // Otherwise a debounced edit cancels the replacement results.
+                cx.defer_in(w, |s, _, cx| s.run_workspace_search(true, cx));
             },
         );
     }
@@ -455,6 +502,59 @@ mod tests {
         } else {
             "ctrl-shift-h"
         };
+
+        #[test]
+        fn hidden_edits_only_invalidate_and_reopen_search_uses_one_dirty_overlay() {
+            let _lane = WORKFLOW.lock();
+            let (dir, app, mut v, shell) = project_window("clean");
+            for path in ["src/chapter.typ", "src/deeper/part.typ"] {
+                v.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.settings.auto_save = false;
+                        s.navigate(dir.0.join(path), None, w, cx);
+                    })
+                });
+                v.run_until_parked();
+            }
+            v.simulate_keystrokes(FIND);
+            v.simulate_input("needle");
+            v.simulate_keystrokes("enter");
+            v.run_until_parked();
+            click(&mut v, "left-tool-search");
+            let previous = v.update(|w, cx| {
+                let s = shell.read(cx);
+                assert!(!s.search_visible(cx));
+                assert_eq!(s.session.tabs.len(), 3);
+                assert!(s.buffers(cx).is_empty());
+                let previous = s.workspace_search.cancel.clone();
+                let editor = s.editor().unwrap();
+                editor.update(cx, |e, cx| {
+                    assert!(e.insert_text(Some(0..0), "needle", w, cx))
+                });
+                previous
+            });
+            v.run_until_parked();
+            v.executor().advance_clock(DEBOUNCE);
+            v.run_until_parked();
+            v.update(|_, cx| {
+                let s = shell.read(cx);
+                assert!(s.workspace_search.search_stale);
+                assert!(s.workspace_search.task.is_none());
+                assert!(std::sync::Arc::ptr_eq(
+                    &previous,
+                    &s.workspace_search.cancel
+                ));
+                let overlays = s.buffers(cx);
+                assert_eq!(overlays.len(), 1);
+                assert_eq!(overlays[0].0, dir.0.join("src/deeper/part.typ"));
+            });
+            click(&mut v, "left-tool-search");
+            v.executor().advance_clock(DEBOUNCE);
+            v.run_until_parked();
+            assert!(v.debug_bounds("workspace-result-1").is_some());
+            v.update(|_, cx| assert!(!shell.read(cx).workspace_search.search_stale));
+            app.quit();
+        }
 
         #[test]
         fn workspace_shortcuts_globs_ignore_open_only_and_jump() {

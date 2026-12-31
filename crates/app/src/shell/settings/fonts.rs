@@ -45,9 +45,8 @@ impl FallbackAction {
 
 impl AppSettings {
     fn font_choices(&self, primary: bool) -> Options {
-        let mut names = self
-            .dialog
-            .system_fonts
+        let catalog = self.dialog.system_fonts.upgrade().unwrap_or_default();
+        let mut names = catalog
             .iter()
             .chain(&self.fallback_fonts)
             .map(String::as_str)
@@ -355,11 +354,12 @@ mod tests {
 
     #[test]
     fn primary_and_fallback_pickers_keep_custom_names_and_exclude_the_current_primary() {
+        let fonts = std::sync::Arc::new(vec!["Other".into(), "Primary".into(), "Installed".into()]);
         let cfg = AppSettings {
             primary_font: "Primary".into(),
             fallback_fonts: vec!["Custom".into(), "Other".into()],
             dialog: SettingsDialogState {
-                system_fonts: vec!["Other".into(), "Primary".into(), "Installed".into()].into(),
+                system_fonts: std::sync::Arc::downgrade(&fonts),
                 ..Default::default()
             },
             ..Default::default()

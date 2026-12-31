@@ -47,8 +47,8 @@ pub(in crate::shell) struct Review {
     pub editor: Option<CommentEditor>,
     pub comments: Arc<Vec<Comment>>,
     pub expanded: bool,
-    pub quotes: Vec<QuoteAnchor>,
-    serial: u64,
+    pub quotes: HashMap<u64, QuoteAnchor>,
+    pub(super) serial: u64,
 }
 fn first_paragraph(reply: &str) -> String {
     reply
@@ -134,7 +134,8 @@ impl Workbench {
                 draft,
             });
         } else {
-            let key = format!("quote:{}", self.assistant.review.quotes.len());
+            let id = self.assistant.token_serial;
+            let key = format!("quote:{id}");
             let label = quote_preview(&x.anchor.excerpt);
             let token = InlineToken::new(
                 self.assistant.token_id(key),
@@ -147,7 +148,7 @@ impl Workbench {
                 .update(cx, |d, cx| d.replace_with_token(token, w, cx))
                 .is_ok()
             {
-                self.assistant.review.quotes.push(x.anchor);
+                self.assistant.review.quotes.insert(id, x.anchor);
                 w.focus(&self.assistant.draft.focus_handle(cx), cx)
             }
         }

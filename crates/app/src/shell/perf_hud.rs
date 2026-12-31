@@ -109,6 +109,7 @@ const SHELL: f32 = 2. * (PADDING + 1.);
 #[derive(Default)]
 pub(super) struct HudDetails {
     inflight: bool,
+    sampler: ProcessSampler,
     processes: Vec<Process>,
     refreshed: Option<Instant>,
     over_budget: bool,
@@ -203,7 +204,15 @@ struct Process {
     rss: u64,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Default)]
+struct ProcessSampler {
+    system: Option<sysinfo::System>,
+    query: Option<ProcessQuery>,
+    executable: Option<PathBuf>,
+    children: Vec<sysinfo::Pid>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct ProcessQuery {
     service: Option<u32>,
     harness: Option<(String, Option<PathBuf>)>,
@@ -229,7 +238,7 @@ impl ProcessQuery {
     }
 
     // Discovery, filesystem access and all sysinfo work stay in the background task.
-    fn sample(&self) -> Vec<Process> {
+    fn sample(&self, cache: &mut ProcessSampler) -> Vec<Process> {
         use sysinfo::{
             Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
         };
@@ -237,24 +246,33 @@ impl ProcessQuery {
 
         let app = Pid::from_u32(std::process::id());
         let service = self.service.map(Pid::from_u32);
-        let executable = self.harness.as_ref().and_then(|(adapter, path)| {
-            path.clone()
-                .or_else(|| {
-                    HarnessRegistry::with_builtins()
-                        .get(adapter)?
-                        .detect()
-                        .map(|d| d.executable_path)
-                })?
-                .canonicalize()
-                .ok()
-        });
-        let Ok(mut system) = System::new() else {
+        let discover = cache.query.as_ref() != Some(self);
+        if cache.query.as_ref().and_then(|q| q.harness.as_ref()) != self.harness.as_ref() {
+            cache.executable = self.harness.as_ref().and_then(|(adapter, path)| {
+                path.clone()
+                    .or_else(|| {
+                        HarnessRegistry::with_builtins()
+                            .get(adapter)?
+                            .detect()
+                            .map(|d| d.executable_path)
+                    })?
+                    .canonicalize()
+                    .ok()
+            });
+        }
+        let executable = &cache.executable;
+        if cache.system.is_none() {
+            cache.system = System::new().ok();
+        }
+        let Some(system) = cache.system.as_mut() else {
             return Vec::new();
         };
         let mut pids = vec![app];
         pids.extend(service);
         let mut kind = ProcessRefreshKind::nothing().without_tasks();
-        if executable.is_some() {
+        if !discover {
+            pids.extend_from_slice(&cache.children);
+        } else if executable.is_some() {
             // LiveSession exposes no PID. Discover the parent graph without reading
             // arguments or opening executables of unrelated processes.
             system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
@@ -283,7 +301,11 @@ impl ProcessQuery {
             true,
             kind.with_memory(),
         );
+        if discover {
+            cache.query = Some(self.clone());
+        }
         let mut processes = Vec::new();
+        cache.children.clear();
         let mut assistant = std::collections::HashSet::new();
         // Parents precede their children. Each PID contributes to at most one group.
         for pid in pids {
@@ -302,6 +324,7 @@ impl ProcessQuery {
                     && executable.as_ref().is_some_and(|path| is_harness(p, path)))
             {
                 assistant.insert(pid);
+                cache.children.push(pid);
                 ProcessKind::Assistant
             } else {
                 continue;
@@ -380,19 +403,25 @@ impl Workbench {
             return;
         };
         let request = ProcessQuery::capture(self);
-        samples.update(cx, |h, _| h.inflight = true);
+        let mut sampler = samples.update(cx, |h, _| {
+            h.inflight = true;
+            std::mem::take(&mut h.sampler)
+        });
         let task = cx.background_spawn(async move {
-            let processes = request.as_ref().map_or_else(Vec::new, ProcessQuery::sample);
-            (request, processes)
+            let processes = request
+                .as_ref()
+                .map_or_else(Vec::new, |query| query.sample(&mut sampler));
+            (request, processes, sampler)
         });
         cx.spawn(async move |view, cx| {
-            let (request, processes) = task.await;
+            let (request, processes, sampler) = task.await;
             let _ = view.update(cx, |s, cx| {
                 if s.activity.hud.as_ref() != Some(&samples) {
                     return;
                 }
                 let redraw = samples.update(cx, |hud, cx| {
                     hud.inflight = false;
+                    hud.sampler = sampler;
                     if !s.overlay.hud || ProcessQuery::capture(s) != request {
                         return false;
                     }
@@ -938,11 +967,13 @@ fn process_sampling_requires_a_running_child() -> std::io::Result<()> {
         harness: Some(("custom".into(), Some(executable))),
         generation: 0,
     };
-    let live = query.sample();
+    let mut cache = ProcessSampler::default();
+    let live = query.sample(&mut cache);
+    let repeated = query.sample(&mut cache);
     query.service = Some(child.id());
-    let service = query.sample();
+    let service = query.sample(&mut cache);
     assert!(child.wait()?.success());
-    let exited = query.sample();
+    let exited = query.sample(&mut cache);
     let kinds = |processes: &[Process]| {
         processes
             .iter()
@@ -951,6 +982,7 @@ fn process_sampling_requires_a_running_child() -> std::io::Result<()> {
             .collect::<Vec<_>>()
     };
     assert_eq!(kinds(&live), [ProcessKind::Assistant]);
+    assert_eq!(kinds(&repeated), [ProcessKind::Assistant]);
     assert_eq!(kinds(&service), [ProcessKind::Tinymist]);
     assert!(kinds(&exited).is_empty());
     assert_eq!(exited[0].pid, std::process::id());

@@ -175,7 +175,7 @@ struct Tab {
     id: FileId,
     path: PathBuf,
     view: Editor,
-    disk: Rope,
+    disk: project::DiskStamp,
     auto_save: closing::AutoSave,
     saved: FileRev,
     conflict: bool,
@@ -228,6 +228,7 @@ struct NavSync {
 }
 
 struct OverlayState {
+    settings: Option<Entity<settings::SettingsModalView>>,
     restore: Option<FocusHandle>,
     hud: bool,
     modal: Option<Modal>,
@@ -251,7 +252,7 @@ struct AssistantState {
     trace_open: bool,
     copied: bool,
     _draft_events: Subscription,
-    references: Vec<assistant::Reference>,
+    references: HashMap<u64, assistant::Reference>,
     completion: Option<assistant::Completion>,
     draft: Entity<gpui_component::input::TextareaState>,
 }
@@ -375,8 +376,13 @@ impl ActivityState {
 impl Workbench {
     fn new(settings: Settings, tr: I18nBundle, w: &mut Window, cx: &mut Cx) -> Self {
         let theme = settings.theme();
-        cx.on_release(|s, cx| s.assistant.chat.math.retire(None, cx))
-            .detach();
+        cx.on_release(|s, cx| {
+            s.assistant.chat.math.retire(None, cx);
+            for tab in s.session.media.drain(..) {
+                tab.retire_image(None, cx);
+            }
+        })
+        .detach();
         let mut shell = Self {
             find: find_replace::FindBar::new(w, cx),
             workspace_search: workspace_search::Controller::default(),
@@ -386,6 +392,7 @@ impl Workbench {
             nav: NavSync::default(),
             activity: ActivityState::new(w, cx),
             overlay: OverlayState {
+                settings: None,
                 restore: None,
                 hud: false,
                 modal: None,
@@ -443,7 +450,10 @@ impl Workbench {
                 |s, _, event: &SidebarEvent, w, cx| match event {
                     SidebarEvent::Intent(intent) => s.intent(intent.clone(), w, cx),
                     SidebarEvent::FocusEditor => s.focus_editor(w, cx),
-                    SidebarEvent::LayoutChanged => cx.notify(),
+                    SidebarEvent::LayoutChanged => {
+                        s.search_visibility_changed(cx);
+                        cx.notify();
+                    }
                     SidebarEvent::ScopeMenu(at, scope) => s.scope_menu(*at, *scope, w, cx),
                     SidebarEvent::CreateMenu(position) => s.create_menu(*position, w, cx),
                     SidebarEvent::Locate => s.locate_current(w, cx),

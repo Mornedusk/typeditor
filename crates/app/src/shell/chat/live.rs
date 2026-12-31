@@ -8,8 +8,8 @@ use gpui_component::input::InputContent;
 /// Keep exactly what was taken out of the editable UI until we see a real response.
 pub(super) struct Backup {
     draft: Option<InputContent>,
-    references: Vec<assistant::Reference>,
-    quotes: Vec<QuoteAnchor>,
+    references: HashMap<u64, assistant::Reference>,
+    quotes: HashMap<u64, QuoteAnchor>,
     comments: Arc<Vec<Comment>>,
 }
 impl Backup {
@@ -17,8 +17,8 @@ impl Backup {
     fn take(a: &mut AssistantState, comments_only: bool, w: &mut Window, cx: &mut Cx) -> Self {
         let mut backup = Self {
             draft: None,
-            references: vec![],
-            quotes: vec![],
+            references: HashMap::new(),
+            quotes: HashMap::new(),
             comments: std::mem::take(&mut a.review.comments),
         };
         a.review.expanded = false;
@@ -97,6 +97,47 @@ impl Snapshot {
     }
 }
 
+type SessionKey = (String, String);
+type Transcript<I> = Vec<Message<Vec<cards::Request<I>>>>;
+
+// InputContent is just text and token spans. No UI objects, subscriptions,
+// pending turns or render caches can cross this boundary.
+#[derive(Default)]
+struct ParkedSession {
+    messages: Transcript<()>,
+    draft: Option<InputContent>,
+    references: HashMap<u64, assistant::Reference>,
+    quotes: HashMap<u64, QuoteAnchor>,
+    comments: Arc<Vec<Comment>>,
+    serial: u64,
+    expanded: bool,
+    trace_open: bool,
+    handoff: bool,
+}
+
+fn settled_messages<I, O>(messages: Transcript<I>) -> Transcript<O> {
+    messages
+        .into_iter()
+        .map(|m| {
+            m.map_requests(|requests| {
+                requests
+                    .into_iter()
+                    .map(cards::Request::settled_as)
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+struct Sessions(lru::LruCache<SessionKey, ParkedSession>);
+impl Default for Sessions {
+    fn default() -> Self {
+        Self(lru::LruCache::new(
+            std::num::NonZeroUsize::new(8).expect("positive session capacity"),
+        ))
+    }
+}
+
 #[derive(Default)]
 pub(in crate::shell) struct Connection {
     profile: Option<HarnessProfile>,
@@ -110,7 +151,7 @@ pub(in crate::shell) struct Connection {
     pub snapshot: Snapshot,
     pub error: Option<String>,
     handoff_pending: bool,
-    parked: HashMap<(String, String), (AssistantState, bool)>,
+    parked: Sessions,
     #[cfg(all(test, feature = "desktop", debug_assertions))]
     pub test_commands: Option<std::sync::mpsc::Receiver<Cmd>>,
 }
@@ -190,25 +231,52 @@ impl Workbench {
             ..Default::default()
         };
     }
-    fn switch_draft(&mut self, key: (String, String), w: &mut Window, cx: &mut Cx) {
-        let (mut next, handoff) = self.live.parked.remove(&key).unwrap_or_else(|| {
-            (
-                AssistantState::new(self.assistant.origin.clone(), w, cx),
-                false,
-            )
-        });
-        next.open = self.assistant.open;
-        let mut last = std::mem::replace(&mut self.assistant, next);
-        last.chat.math.clear(w, cx);
-        last.slash = None;
-        last.review.selection = None;
+    fn switch_draft(&mut self, key: SessionKey, w: &mut Window, cx: &mut Cx) {
+        let next = self.live.parked.0.pop(&key).unwrap_or_default();
+        let a = &mut self.assistant;
+        a.collect_draft_payloads(cx);
+        a.chat.math.clear(w, cx);
+        a.chat.review_source = None;
+        a.slash = None;
+        a.completion = None;
+        a.copied = false;
+        let review = std::mem::take(&mut a.review);
+        let messages = std::mem::take(&mut a.chat.messages);
+        let references = std::mem::take(&mut a.references);
         if let Some(p) = &self.live.profile {
-            self.live.parked.insert(
-                (p.id.clone(), self.live.snapshot.id.clone()),
-                (last, self.live.handoff_pending),
-            );
+            let last = ParkedSession {
+                messages: settled_messages(messages),
+                draft: Some(a.draft.read(cx).content()),
+                references,
+                quotes: review.quotes,
+                comments: review.comments,
+                serial: review.serial,
+                expanded: review.expanded,
+                trace_open: a.trace_open,
+                handoff: self.live.handoff_pending,
+            };
+            let evicted = self
+                .live
+                .parked
+                .0
+                .push((p.id.clone(), self.live.snapshot.id.clone()), last);
+            if let Some(old) = evicted {
+                retire(old, cx);
+            }
         }
-        self.live.handoff_pending = handoff;
+        a.chat.messages = settled_messages(next.messages);
+        a.chat.scroll = ListState::new(a.chat.messages.len(), ListAlignment::Top, px(90.));
+        a.chat.scroll.set_follow_mode(FollowMode::Tail);
+        a.trace_open = next.trace_open;
+        a.references = next.references;
+        a.review.quotes = next.quotes;
+        a.review.comments = next.comments;
+        a.review.serial = next.serial;
+        a.review.expanded = next.expanded;
+        a.draft.update(cx, |d, cx| {
+            d.set_value(next.draft.unwrap_or_else(|| InputContent::new("")), w, cx)
+        });
+        self.live.handoff_pending = next.handoff;
         self.motion.reset_assistant();
     }
     fn change_transport(&mut self, profile: Option<HarnessProfile>, w: &mut Window, cx: &mut Cx) {
@@ -569,6 +637,21 @@ impl Workbench {
         ));
         m.summary.finish();
         m.text.finish();
+        // Preserve row identity for quotes, but keep raw tool payloads only
+        // for the last four completed turns. Each turn is retired once.
+        const RECENT: usize = 4;
+        if let Some(i) = chat.messages.len().checked_sub(RECENT + 1) {
+            let timeline = &mut chat.messages[i].steps;
+            for step in &mut timeline.rows {
+                step.input = None;
+                step.output = None;
+                step.expanded = false;
+                if step.detail.len() > 256 {
+                    step.detail =
+                        format!("{}…", &step.detail[..step.detail.floor_char_boundary(256)]).into();
+                }
+            }
+        }
         if resolve && let Some(target) = f.target {
             let turn = chat.messages.len() - 1;
             self.resolve_proposals(turn, target, f.proposals, w, cx);
@@ -727,4 +810,51 @@ impl Workbench {
             cx,
         );
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn switching_sessions_reuses_one_composer_and_bounds_inactive_data() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.test_live(w, cx);
+            let composer = s.assistant.draft.clone();
+            let compiler = s.assistant.chat.math.compiler.clone();
+            let switch = |s: &mut Workbench, i: usize, w: &mut Window, cx: &mut Cx| {
+                s.live.switching = true;
+                s.consume(
+                    Ev::Connected {
+                        session_id: i.to_string(),
+                        agent_name: "agent".into(),
+                        capabilities: Default::default(),
+                    },
+                    w,
+                    cx,
+                );
+            };
+            for i in 0..12 {
+                switch(s, i, w, cx);
+                s.assistant
+                    .draft
+                    .update(cx, |d, cx| d.set_value(format!("draft {i}"), w, cx));
+                let mut m = Message::default();
+                m.text.frozen = format!("answer {i}").into();
+                s.assistant.chat.messages.push(m);
+                assert!(s.live.parked.0.len() <= 8);
+                assert_eq!(s.assistant.draft, composer);
+                assert!(Arc::ptr_eq(&compiler, &s.assistant.chat.math.compiler));
+            }
+            assert_eq!(s.live.parked.0.len(), 8);
+            switch(s, 3, w, cx);
+            assert_eq!(s.assistant.draft.read(cx).value(), "draft 3");
+            assert_eq!(s.assistant.chat.messages[0].text.display(), "answer 3");
+            switch(s, 0, w, cx);
+            assert!(s.assistant.chat.messages.is_empty());
+            assert!(s.assistant.draft.read(cx).value().is_empty());
+        })
+    });
+    app.quit();
 }

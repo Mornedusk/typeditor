@@ -1623,7 +1623,7 @@ fn live_overlay_survives_entry_switch_but_changed_disk_rejects_transfer() {
             id,
             rev: FileRev(7),
             saved: FileRev(0),
-            disk: Rope::from_str("original"),
+            disk: project::DiskStamp::new("original"),
             text: Rope::from_str("unsaved"),
         }]
     };
@@ -2522,7 +2522,7 @@ fn saved_tab_repins_cleanly_reloads_external_text_and_reopens_after_release() {
             id: t.id,
             rev: t.view.read(cx).revision(),
             saved: t.saved,
-            disk: t.disk.clone(),
+            disk: t.disk,
             text: t.view.read(cx).snapshot(),
         }
     });

@@ -12,6 +12,7 @@ pub(super) use runtime::LspSettingsChanged;
 #[cfg(test)]
 mod tests;
 mod ui;
+pub(super) use ui::{Filter, SettingsModalView};
 
 use super::*;
 use catalog::Catalog;
@@ -113,8 +114,8 @@ enum Standard {
     A3b,
 }
 
-/// Local to the settings dialog. Font enumeration is shared by the two
-/// searchable selectors and discarded when preferences are serialized.
+/// The mounted view owns enumerated fonts. Cloning settings for worker
+/// jobs must never extend the lifetime of the catalog.
 #[derive(Clone, Default)]
 pub(super) struct SettingsDialogState {
     category: Category,
@@ -127,7 +128,7 @@ pub(super) struct SettingsDialogState {
     arg_keys: Vec<SharedString>,
     next_arg: u64,
     focus_arg: Option<usize>,
-    pub(super) system_fonts: Arc<[String]>,
+    system_fonts: std::sync::Weak<Vec<String>>,
 }
 
 /// The destination belongs to the launcher. Defaults and decoded JSON are

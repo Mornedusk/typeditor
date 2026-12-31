@@ -1,5 +1,4 @@
 //! Controls are projections of a single, replaceable protocol snapshot.
-use super::harnesses::icon;
 use super::*;
 use crate::shell::menus::{Command, ContextMenu, MenuRow};
 use Label as L;
@@ -283,7 +282,7 @@ impl Workbench {
             rows.extend(self.settings.profiles().iter().enumerate().map(|(i, p)| {
                 MenuRow::new(
                     p.display_name.clone(),
-                    Some(icon(p)),
+                    Some(brand_icons::harness_glyph(&p.adapter_id, &p.icon_id)),
                     Command::Harness(HarnessChoice::Profile(p.id.clone())),
                 )
                 .enabled(p.enabled)

@@ -365,14 +365,6 @@ fn protocols(p: &HarnessProfile) -> impl Iterator<Item = (ProtocolKind, String)>
             )
         })
 }
-pub(super) fn icon(p: &HarnessProfile) -> &'static str {
-    match p.icon_id.as_str() {
-        "harness-codex" => "harness-codex",
-        "harness-dsh" => "harness-dsh",
-        "harness-agy" => "harness-agy",
-        _ => "harness-custom",
-    }
-}
 impl Workbench {
     pub(in crate::shell) fn configure_harness(&mut self, w: &mut Window, cx: &mut Cx) {
         self.settings.dialog.category = Category::Agent;
@@ -558,6 +550,12 @@ impl Workbench {
                     i,
                     p.display_name.clone(),
                     id == c.agent.detail_id(),
+                    Some(brand_icons::harness_icon(
+                        &p.adapter_id,
+                        &p.icon_id,
+                        14.,
+                        self.ui().text_secondary,
+                    )),
                 )
                 .when(!p.enabled, |d| d.text_color(rgb(self.ui().text_muted)))
                 .on_click(cx.listener(move |s, _, w, cx| {

@@ -875,6 +875,7 @@ impl Workbench {
         i: usize,
         title: String,
         active: bool,
+        icon: Option<Div>,
     ) -> Stateful<Div> {
         let colors = self.theme.mode().surfaces();
         let hover = self.theme.hover_surface(self.well());
@@ -899,6 +900,7 @@ impl Workbench {
             })
             .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
             .focus_visible(move |d| d.border_2().border_color(rgb(colors.focus)).px(px(4.)))
+            .when_some(icon, |d, icon| d.gap(px(6.)).child(icon))
             .child(div().min_w_0().truncate().child(title))
     }
     pub(super) fn master_detail(

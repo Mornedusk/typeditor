@@ -222,7 +222,7 @@ impl Workbench {
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy()
                     .into_owned();
-                self.master_item("font-dir", j, name, i == j)
+                self.master_item("font-dir", j, name, i == j, None)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.commit_pending(w, cx) {
                             s.settings.dialog.font_index = j;

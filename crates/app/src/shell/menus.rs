@@ -63,9 +63,10 @@ fn menu_origin(at: Pixels, extent: Pixels, limit: Pixels, prefer_before: bool) -
     origin.clamp(start, (end - extent).max(start))
 }
 
-// The shell asset set has no lightbulb yet. Use the same monochrome 16 px mask grammar.
 fn menu_icon(glyph: &'static str, ink: u32) -> Div {
-    if glyph == "lightbulb" {
+    if glyph.starts_with("harness-") {
+        brand_icons::harness_icon("", glyph, ICON_SIZE, ink)
+    } else if glyph == "lightbulb" {
         const BULB: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M6 11c0-2-2.5-2.5-2.5-5.5a4.5 4.5 0 0 1 9 0C12.5 8.5 10 9 10 11zM6.5 13h3M7.5 15h1"/></svg>"#;
         div()
             .size(px(ICON_SIZE))

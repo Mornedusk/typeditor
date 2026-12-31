@@ -358,10 +358,6 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "M8 2a6 6 0 1 0 0 12q3 0 1-3t3-2Q16 9 13 4Q11 2 8 2M5 6h.1M8 4h.1M11 6h.1",
     ),
     ("compiler", "M2 4h12v9H2zM4 7l2 2-2 2M8 11h4"),
-    ("harness-codex", "M8 1l6 4v6l-6 4-6-4V5zM5 6l2 2-2 2m4 0h2"),
-    ("harness-dsh", "M2 4h6q9 0 5 6T2 12zM4 6q1 5 6 3M11 5l3-3"),
-    ("harness-agy", "M1 13Q6 12 8 2q2 10 7 11M5 12l3-2 3 2"),
-    ("harness-custom", "M3 5h10M3 11h10M6 3v4M10 9v4"),
     (
         "link",
         "M6 5l2-2a3 3 0 0 1 5 5l-2 2M5 6 3 8a3 3 0 0 0 5 5l2-2M6 10l4-4",

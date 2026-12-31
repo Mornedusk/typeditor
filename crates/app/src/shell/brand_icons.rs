@@ -67,9 +67,21 @@ impl RenderOnce for HarnessMark {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         let edge = DevicePixels((self.1 * w.scale_factor()).round() as i32);
         match w.use_asset::<AssetLogger<Mark>>(&(self.0, edge), cx) {
-            Some(Ok(image)) => img(image).size_full().into_any_element(),
+            Some(Ok(image)) => img(image)
+                .debug_selector(|| format!("harness-image-{:?}", self.0))
+                .size_full()
+                .into_any_element(),
             _ => div().size_full().into_any_element(),
         }
+    }
+}
+
+pub(super) fn harness_glyph(adapter_id: &str, icon_id: &str) -> &'static str {
+    match Mark::lookup(adapter_id, icon_id) {
+        Some(Mark::Antigravity) => "harness-agy",
+        Some(Mark::Codex) => "harness-codex",
+        Some(Mark::Dsh) => "harness-dsh",
+        None => "harness-custom",
     }
 }
 
@@ -101,11 +113,51 @@ mod tests {
             ("dsh", "harness-dsh", Mark::Dsh),
         ] {
             assert_eq!(Mark::lookup(id, ""), Some(mark));
+            assert_eq!(harness_glyph(id, ""), glyph);
             assert_eq!(Mark::lookup("", glyph), Some(mark));
         }
+        assert_eq!(harness_glyph("custom", "harness-agy"), "harness-custom");
         assert_eq!(Mark::lookup("custom", "harness-agy"), None);
         assert_eq!(Mark::lookup("other", "harness-codex"), None);
         assert_eq!(Mark::lookup("", "harness-custom"), None);
+    }
+
+    #[cfg(all(feature = "desktop", debug_assertions))]
+    #[test]
+    fn switcher_and_settings_render_full_color_harness_images() {
+        use crate::shell::{
+            K,
+            tests::{WORKFLOW, project_window},
+        };
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut visual, shell) = project_window("= Heading");
+        visual.update(|w, cx| shell.update(cx, |s, cx| s.attach_reference(w, cx)));
+        for key in [K::ThemeDark, K::ThemeLight] {
+            visual.update(|w, cx| shell.update(cx, |s, cx| s.command(key, w, cx)));
+            visual.run_until_parked();
+            let trigger = visual.debug_bounds("assistant-model").expect("switcher");
+            visual.simulate_click(trigger.center(), Default::default());
+            for (host, edge) in [("workbench-menu", px(16.)), ("harness-profiles", px(14.))] {
+                visual.run_until_parked();
+                let bounds = visual.debug_bounds(host).expect(host);
+                // Only a successfully rasterized, unmasked image has this selector.
+                for id in [
+                    "harness-image-Antigravity",
+                    "harness-image-Codex",
+                    "harness-image-Dsh",
+                ] {
+                    let image = visual.debug_bounds(id).expect(id);
+                    assert_eq!(image.size, size(edge, edge));
+                    assert!(bounds.contains(&image.center()), "{id} outside {host}");
+                }
+                visual.simulate_keystrokes("escape");
+                visual.run_until_parked();
+                if host == "workbench-menu" {
+                    visual.update(|w, cx| shell.update(cx, |s, cx| s.configure_harness(w, cx)));
+                }
+            }
+        }
+        app.quit();
     }
 
     #[cfg(all(feature = "desktop", debug_assertions))]

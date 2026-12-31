@@ -21,11 +21,12 @@ pub fn toggle_frame(
         .focus_visible(move |d| {
             if active {
                 d.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), rgb(s.blue).into()).spread_radius(px(4.)),
-                    BoxShadow::new(px(0.), px(0.), rgb(host).into()).spread_radius(px(2.)),
+                    BoxShadow::new(px(0.), px(0.), rgb(s.focus).into()).spread_radius(px(4.)),
+                    BoxShadow::new(px(0.), px(0.), rgb(s.focus_backdrop).into())
+                        .spread_radius(px(2.)),
                 ])
             } else {
-                d.border_2().border_color(rgb(s.blue))
+                d.border_2().border_color(rgb(s.focus))
             }
         })
 }
@@ -109,7 +110,7 @@ macro_rules! sync_gpui_theme {
             c.scrollbar_thumb_hover = color(ui.text_muted).opacity($crate::contracts::SCROLLBAR_HOVER_OPACITY);
             c.switch = c.input;
             c.switch_thumb = color(ui.bg_editor);
-            c.ring = color(ui.accent_brand);
+            c.ring = color(provider.mode().surfaces().focus);
             c.drag_border = c.ring;
             c.caret = c.ring;
             c.link = color(palette.link());

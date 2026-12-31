@@ -81,52 +81,48 @@ impl Workbench {
         let editing = enabled && self.settings.dialog.editing == field;
         let label = path.map_or(default, |p| p.display().to_string());
         let tip = label.clone();
-        let ui = self.ui();
+        let mode = self.theme.mode();
+        let colors = mode.surfaces();
+        let suffix = self.path_suffix(
+            field,
+            path.is_some() && !matches!(field, EditField::FontPath(_)),
+            cx,
+            move |s, w, cx| s.browse_path(field, w, cx),
+        );
         col()
-            .child(
-                row()
-                    .map(|row| {
-                        if editing {
-                            row.child(
-                                div().flex_1().min_w_0().child(
-                                    controls::input_frame(&self.overlay.input, self.well(), 26.)
-                                        .with_parts(|i| i.rounded_r_none()),
-                                ),
-                            )
-                        } else {
-                            let id = SharedString::from(format!("path-{field:?}"));
-                            let value = if enabled {
-                                super::row()
-                                    .id(id)
-                                    .tab_index(0)
-                                    .cursor_text()
-                                    .focus_visible(move |d| {
-                                        d.shadow(controls::focus_ring(ui.accent_brand))
-                                    })
-                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                    .on_click(
-                                        cx.listener(move |s, _, w, cx| s.start_edit(field, w, cx)),
-                                    )
-                            } else {
-                                self.disabled_control(
-                                    id,
-                                    Role::TextInput,
-                                    label.clone(),
-                                    L::EnableService,
-                                )
-                                .rounded_r_none()
-                            };
-                            row.child(
+            .map(|column| {
+                if editing {
+                    column.child(
+                        controls::input_frame(&self.overlay.input, mode).suffix(Some(suffix)),
+                    )
+                } else {
+                    let id = SharedString::from(format!("path-{field:?}"));
+                    let value = if enabled {
+                        row()
+                            .id(id)
+                            .tab_index(0)
+                            .cursor_text()
+                            .focus_visible(move |d| d.shadow(controls::focus_ring(mode)))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .on_click(cx.listener(move |s, _, w, cx| s.start_edit(field, w, cx)))
+                    } else {
+                        self.disabled_control(id, Role::TextInput, label.clone(), L::EnableService)
+                    };
+                    let fill = if path.is_none() {
+                        colors.combo_bg
+                    } else {
+                        colors.input_bg
+                    };
+                    column.child(
+                        controls::field_frame(mode, fill, enabled)
+                            .child(
                                 value
                                     .debug_selector(move || format!("path-{field:?}"))
-                                    .h(px(26.))
+                                    .h_full()
                                     .flex_1()
                                     .min_w_0()
-                                    .px(px(8.))
-                                    .border_1()
-                                    .border_color(rgb(self.theme.control_border()))
-                                    .rounded_l(px(ROW_RADIUS))
-                                    .bg(rgb(self.well()))
+                                    .px(px(7.))
+                                    .rounded(px(ROW_RADIUS - 1.))
                                     .text_size(px(12.))
                                     .child(
                                         div()
@@ -136,15 +132,10 @@ impl Workbench {
                                             .child(label),
                                     ),
                             )
-                        }
-                    })
-                    .child(self.path_suffix(
-                        field,
-                        path.is_some() && !matches!(field, EditField::FontPath(_)),
-                        cx,
-                        move |s, w, cx| s.browse_path(field, w, cx),
-                    )),
-            )
+                            .child(suffix),
+                    )
+                }
+            })
             .when(editing, |d| {
                 d.child(
                     controls::choices()
@@ -173,7 +164,7 @@ impl Workbench {
                             d.child(
                                 div()
                                     .debug_selector(|| "path-error".into())
-                                    .text_color(rgb(ui.diagnostic_error))
+                                    .text_color(rgb(self.ui().diagnostic_error))
                                     .child(self.settings.label(L::InvalidSetting)),
                             )
                         }),

@@ -69,7 +69,16 @@ pub struct SurfaceTokens {
     pub amber: Rgb,
     pub teal: Rgb,
     pub sand: Rgb,
+    /// Quiet resting outline for fields and dialogs. Focus has its own ink.
     pub control_border: Rgb,
+    pub checkbox_border: Rgb,
+    pub focus: Rgb,
+    /// Contrasting keyline under the focus ring on variable host materials.
+    pub focus_backdrop: Rgb,
+    pub input_bg: Rgb,
+    /// Raised material shared by pickers and secondary buttons.
+    pub combo_bg: Rgb,
+    pub tree_selected_bg: Rgb,
     /// Tint source only. Use `active_bg` for an opaque selected surface.
     pub active_wash: Rgb,
     pub primary: Rgb,
@@ -142,7 +151,13 @@ impl ThemeMode {
                 amber: 0xE2B665,
                 teal: 0x5DCCC7,
                 sand: 0xCFB58A,
-                control_border: 0x7E8590,
+                control_border: 0x4E525B,
+                checkbox_border: 0x686D78,
+                focus: 0x548AF7,
+                focus_backdrop: 0x0B0C0E,
+                input_bg: 0x1E1F22,
+                combo_bg: 0x2B2D30,
+                tree_selected_bg: 0x2E436E,
                 active_wash: 0x637B9A,
                 primary: 0x3062C6,
                 primary_hover: 0x2856AD,
@@ -172,7 +187,13 @@ impl ThemeMode {
                 amber: 0x794D00,
                 teal: 0x005F65,
                 sand: 0x6A502F,
-                control_border: 0x707782,
+                control_border: 0xB8BEC8,
+                checkbox_border: 0x7C8390,
+                focus: 0x1D52A6,
+                focus_backdrop: 0xFFFFFF,
+                input_bg: 0xFFFFFF,
+                combo_bg: 0xFFFFFF,
+                tree_selected_bg: 0xD4E2FF,
                 active_wash: 0x708EB8,
                 primary: 0x3062C6,
                 primary_hover: 0x2856AD,
@@ -326,7 +347,18 @@ mod tests {
         );
         assert_eq!(
             (DARK.control_border, LIGHT.control_border),
-            (0x7E8590, 0x707782)
+            (0x4E525B, 0xB8BEC8)
+        );
+        assert_eq!(
+            (DARK.checkbox_border, LIGHT.checkbox_border),
+            (0x686D78, 0x7C8390)
+        );
+        assert_eq!((DARK.focus, LIGHT.focus), (0x548AF7, 0x1D52A6));
+        assert_eq!((DARK.input_bg, LIGHT.input_bg), (0x1E1F22, 0xFFFFFF));
+        assert_eq!((DARK.combo_bg, LIGHT.combo_bg), (0x2B2D30, 0xFFFFFF));
+        assert_eq!(
+            (DARK.tree_selected_bg, LIGHT.tree_selected_bg),
+            (0x2E436E, 0xD4E2FF)
         );
         assert_eq!(
             (DARK.modal_scrim_rgba, LIGHT.modal_scrim_rgba),

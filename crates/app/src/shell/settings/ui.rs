@@ -491,7 +491,7 @@ impl Workbench {
             .flex_1()
             .h(px(26.))
             .child(
-                controls::input_frame(&input, self.well(), 26.)
+                controls::input_frame(&input, self.theme.mode())
                     .aria_label(label)
                     .with_parts(|input| {
                         input
@@ -512,6 +512,44 @@ impl Workbench {
                             })
                     }),
             )
+    }
+
+    fn tree_detail(&self, node: Node, collapsed: bool) -> Option<Div> {
+        let ui = self.ui();
+        let (id, count) = match node {
+            Node::Group(i) if collapsed && GROUPS[i].1 == [Agent] => {
+                ("settings-profile-count", self.settings.profiles().len())
+            }
+            Node::Page(Agent) => ("settings-profile-count", self.settings.profiles().len()),
+            Node::Page(Shortcuts) => ("settings-shortcut-count", dialogs::SHORTCUTS.len()),
+            Node::Page(page @ (Compiler | Sources | Preview)) => {
+                return Some(
+                    row()
+                        .debug_selector(move || format!("settings-scope-{}", page as usize))
+                        .flex_shrink_0()
+                        .size(px(12.))
+                        .child(chrome::icon("settings", 12., ui.text_muted)),
+                );
+            }
+            _ => return None,
+        };
+        Some(
+            row()
+                .debug_selector(move || id.into())
+                .flex_shrink_0()
+                .justify_center()
+                .min_w(px(16.))
+                .h(px(16.))
+                .px(px(4.))
+                .rounded(px(ROW_RADIUS))
+                .bg(rgb(ui.bg_elevated))
+                .text_color(rgb(ui.text_muted))
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .font_weight(FontWeight::NORMAL)
+                .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+                .child(count.to_string()),
+        )
     }
 
     fn category_tree(
@@ -557,13 +595,16 @@ impl Workbench {
                             ),
                         };
                         let selected = f.cursor == Some(node);
+                        let collapsed = matches!(node, Node::Group(i) if !filtered && f.folded[i]);
                         let state = filter.clone();
+                        let hint = label.clone();
                         let item = row()
                             .id(SharedString::from(id.clone()))
                             .debug_selector(move || id)
                             .role(Role::TreeItem)
                             .aria_selected(active)
                             .aria_label(label.clone())
+                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                             .h(px(24.))
                             .flex_shrink_0()
                             .pl(px(6. + indent))
@@ -624,10 +665,11 @@ impl Workbench {
                             item
                         };
                         item.when(active, |d| {
-                            d.bg(rgb(colors.active_bg(ui.bg_sidebar)))
+                            d.bg(rgb(colors.tree_selected_bg))
                                 .font_weight(FontWeight::BOLD)
                         })
-                        .child(div().min_w_0().truncate().child(label))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .children(self.tree_detail(node, collapsed))
                     })),
             )
             .child(typeditor_theme::vertical_scrollbar!(
@@ -678,7 +720,8 @@ impl Workbench {
     }
     fn settings_footer(&self, page: Category, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let s = self.theme.mode().surfaces();
+        let mode = self.theme.mode();
+        let s = mode.surfaces();
         row()
             .debug_selector(|| "settings-footer".into())
             .rounded_bl(px(DIALOG_RADIUS - 1.))
@@ -699,6 +742,13 @@ impl Workbench {
                 )
                 .debug_selector(|| "reset-settings".into())
                 .tab_index(0)
+                .h(px(26.))
+                .rounded(px(BUTTON_RADIUS))
+                .bg(rgb(s.combo_bg))
+                .border_1()
+                .border_color(rgb(s.control_border))
+                .text_color(rgb(ui.text_primary))
+                .focus_visible(move |d| d.shadow(controls::focus_ring(mode)))
                 .px(px(12.)),
             )
             .child(spacer())
@@ -707,13 +757,13 @@ impl Workbench {
                     .id("settings-done")
                     .role(Role::Button)
                     .aria_label(self.settings.label(L::Done))
-                    .h(px(28.))
+                    .h(px(26.))
                     .rounded(px(BUTTON_RADIUS))
                     .cursor_pointer()
                     .justify_center()
                     .child(self.settings.label(L::Done))
                     .on_click(cx.listener(|s, _, w, cx| s.finish_settings(w, cx)))
-                    .focus_visible(move |d| d.shadow(controls::focus_ring(s.blue)))
+                    .focus_visible(move |d| d.shadow(controls::focus_ring(mode)))
                     .debug_selector(|| "settings-done".into())
                     .tab_index(0)
                     .px(px(12.))

@@ -47,14 +47,13 @@ impl Workbench {
         col()
             .gap(px(4.))
             .child(
-                row()
-                    .h(px(26.))
-                    .px(px(8.))
-                    .rounded(px(ROW_RADIUS))
-                    .bg(rgb(self.well()))
-                    .border_1()
-                    .border_color(rgb(self.ui().border_strong))
-                    .child(c.label(L::Bundled)),
+                controls::field_frame(
+                    self.theme.mode(),
+                    self.theme.mode().surfaces().combo_bg,
+                    false,
+                )
+                .px(px(8.))
+                .child(c.label(L::Bundled)),
             )
             .when_some(version, |d, v| {
                 d.child(self.verification_row(Some(true), format!("Version: {v}")))

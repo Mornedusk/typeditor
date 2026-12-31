@@ -4,7 +4,7 @@ use Label as L;
 use std::hash::{Hash, Hasher};
 
 use gpui_component::{
-    ActiveTheme, FocusableExt, IndexPath, Sizable,
+    FocusableExt, IndexPath, Sizable,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
 };
 
@@ -63,7 +63,8 @@ struct FormInput {
 }
 #[derive(IntoElement)]
 pub(super) struct HarnessInput {
-    pub background: u32,
+    pub mode: ThemeMode,
+    pub suffix: Option<Div>,
     pub profile: String,
     pub field: EditField,
     pub value: String,
@@ -128,14 +129,9 @@ impl RenderOnce for HarnessInput {
             .min_w_0()
             .flex_1()
             .child(
-                input_frame(&state, self.background, 26.)
+                input_frame(&state, self.mode)
                     .aria_label(self.label)
-                    .with_parts(|input| {
-                        input.when(
-                            matches!(field, EditField::AgentCommand | EditField::AgentWorkDir),
-                            |d| d.rounded_r_none(),
-                        )
-                    }),
+                    .suffix(self.suffix),
             )
     }
 }
@@ -153,7 +149,7 @@ struct Picker {
     search: String,
     empty: String,
     apply: ApplyChoice,
-    background: u32,
+    mode: ThemeMode,
 }
 
 impl RenderOnce for Picker {
@@ -197,18 +193,17 @@ impl RenderOnce for Picker {
                 s.set_selected_index(self.selected.map(IndexPath::new), w, cx)
             });
         }
-        let divider = cx.theme().input;
-        let select = Select::new(&state)
+        Select::new(&state)
             .focus_ring(false)
             .when(state.focus_handle(cx).contains_focused(w, cx), |d| {
-                d.shadow(focus_ring_color(cx.theme().ring))
+                d.shadow(focus_ring(self.mode))
             })
             .small()
             .h(px(26.))
             .rounded(px(ROW_RADIUS))
             .pl(px(8.))
             .pr(px(6.))
-            .bg(rgb(self.background))
+            .bg(rgb(self.mode.surfaces().combo_bg))
             .text_size(px(12.))
             .line_height(px(18.))
             .id(id)
@@ -216,16 +211,7 @@ impl RenderOnce for Picker {
             .placeholder(self.placeholder)
             .search_placeholder(self.search)
             .menu_max_h(px(250.))
-            .empty(move |_, _| div().p_2().child(self.empty.clone()));
-        div().relative().size_full().child(select).child(
-            div()
-                .absolute()
-                .right(px(24.))
-                .top(px(1.))
-                .bottom(px(1.))
-                .w(px(1.))
-                .bg(divider),
-        )
+            .empty(move |_, _| div().p_2().child(self.empty.clone()))
     }
 }
 
@@ -339,7 +325,7 @@ impl Workbench {
                     .px(px(6.))
                     .border_1()
                     .border_color(rgb(self.theme.control_border()))
-                    .bg(rgb(self.well()))
+                    .bg(rgb(self.theme.mode().surfaces().combo_bg))
                     .text_size(px(12.))
                     .child(value)
                     .child(spacer())
@@ -347,7 +333,7 @@ impl Workbench {
             );
         }
         frame.child(Picker {
-            background: self.well(),
+            mode: self.theme.mode(),
             id,
             options,
             selected,
@@ -413,11 +399,12 @@ impl Workbench {
             .gap_1()
             .child(
                 choices()
-                    .child(div().min_w(px(94.)).flex_1().child(input_frame(
-                        &self.overlay.input,
-                        self.well(),
-                        26.,
-                    )))
+                    .child(
+                        div()
+                            .min_w(px(94.))
+                            .flex_1()
+                            .child(input_frame(&self.overlay.input, self.theme.mode())),
+                    )
                     .child(self.form_button(
                         "setting-commit",
                         "check",
@@ -468,11 +455,15 @@ const INDENT: f32 = 22.;
 const CHECK_MARK:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13" width="13" height="13"><path d="M2 6.5 5 9.5 11 3.5" fill="none" stroke="black" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>"#;
 const RESTORE:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="M2 3v4h4M2 7a6 6 0 1 1 1 5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
-pub(super) fn focus_ring(color: u32) -> Vec<BoxShadow> {
-    focus_ring_color(rgb(color).into())
-}
-fn focus_ring_color(color: Hsla) -> Vec<BoxShadow> {
-    vec![BoxShadow::new(px(0.), px(0.), color).spread_radius(px(METRICS.focus_ring_width))]
+pub(super) fn focus_ring(mode: ThemeMode) -> Vec<BoxShadow> {
+    let s = mode.surfaces();
+    let band =
+        |color, width| BoxShadow::new(px(0.), px(0.), rgb(color).into()).spread_radius(px(width));
+    // One outer keyline keeps the blue legible even against elevated fills.
+    vec![
+        band(s.focus_backdrop, METRICS.focus_ring_width + 1.),
+        band(s.focus, METRICS.focus_ring_width),
+    ]
 }
 
 impl Check {
@@ -611,11 +602,11 @@ impl Workbench {
                 .justify_center()
                 .whitespace_nowrap();
         }
-        let accent = self.ui().accent_brand;
+        let mode = self.theme.mode();
         self.action(id, "", false, cx, run)
             .tab_index(0)
             .icon_hint(title)
-            .focus_visible(move |d| d.shadow(focus_ring(accent)))
+            .focus_visible(move |d| d.shadow(focus_ring(mode)))
     }
 
     pub(super) fn form_button(
@@ -719,7 +710,8 @@ impl Workbench {
 
     pub(super) fn check_row(&self, check: Check, entry: &Entry, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let s = self.theme.mode().surfaces();
+        let mode = self.theme.mode();
+        let s = mode.surfaces();
         let enabled = check.enabled(&self.settings);
         let checked = check.value(&self.settings);
         let id = ("settings-check", check as usize);
@@ -741,7 +733,7 @@ impl Workbench {
                 .cursor_pointer()
                 .text_color(rgb(ui.text_primary))
                 .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                .focus_visible(move |d| d.shadow(focus_ring(s.blue)))
+                .focus_visible(move |d| d.shadow(focus_ring(mode)))
                 .on_click(cx.listener(move |s, _, w, cx| check.change(s, w, cx)))
         } else {
             let reason = if !self.settings.lsp_enabled
@@ -763,24 +755,24 @@ impl Workbench {
             .debug_selector(move || format!("square-{check:?}"))
             .justify_center()
             .flex_shrink_0()
-            .size(px(15.))
+            .size(px(14.))
             .rounded(px(CHECKBOX_RADIUS))
             .border_1()
             .border_color(rgb(if checked && enabled {
                 s.primary_border.unwrap_or(s.primary)
             } else {
-                s.control_border
+                s.checkbox_border
             }))
             .bg(rgb(if checked && enabled {
                 s.primary
             } else {
-                self.well()
+                s.input_bg
             }))
             .when(checked, |d| {
                 d.child(
                     svg()
                         .data(CHECK_MARK)
-                        .size(px(13.))
+                        .size(px(12.))
                         .text_color(rgb(if enabled {
                             s.primary_button_fg
                         } else {
@@ -802,30 +794,49 @@ impl Workbench {
             )
     }
 }
-/// GPUI's component ring is 3px and translucent. Settings reserves an
-/// opaque 2px band around each actual input, outside the R4 border.
-pub(super) fn input_frame(state: &Entity<InputState>, background: u32, height: f32) -> InputFrame {
+/// One frame encloses the editor and any path actions, including on hover.
+pub(super) fn field_frame(mode: ThemeMode, fill: u32, enabled: bool) -> Div {
+    let s = mode.surfaces();
+    row()
+        .h(px(26.))
+        .rounded(px(ROW_RADIUS))
+        .border_1()
+        .border_color(rgb(s.control_border))
+        .bg(rgb(fill))
+        .when(enabled, |d| {
+            d.hover(move |d| d.border_color(rgb(s.checkbox_border)))
+        })
+}
+
+pub(super) fn input_frame(state: &Entity<InputState>, mode: ThemeMode) -> InputFrame {
     let input = Input::new(state)
         .small()
-        .focus_bordered(false)
-        .bg(rgb(background))
+        .bordered(false)
+        .bg(rgb(mode.surfaces().input_bg))
         .text_size(px(12.))
         .line_height(px(18.))
         .px(px(7.))
         .gap(px(6.))
-        .rounded(px(ROW_RADIUS));
+        .rounded(px(ROW_RADIUS - 1.));
     InputFrame {
         state: state.clone(),
-        input: Styled::h(input, px(height)),
+        mode,
+        suffix: None,
+        input: Styled::h(input, px(24.)),
     }
 }
 
 #[derive(IntoElement)]
 pub(super) struct InputFrame {
     state: Entity<InputState>,
+    mode: ThemeMode,
+    suffix: Option<Div>,
     input: Input,
 }
 impl InputFrame {
+    pub(super) fn suffix(self, suffix: Option<Div>) -> Self {
+        Self { suffix, ..self }
+    }
     pub(super) fn aria_label(self, title: String) -> Self {
         Self {
             input: self.input.aria_label(title),
@@ -841,10 +852,12 @@ impl InputFrame {
 }
 impl RenderOnce for InputFrame {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.input
+        field_frame(self.mode, self.mode.surfaces().input_bg, true)
             .when(self.state.focus_handle(cx).is_focused(w), |d| {
-                d.shadow(focus_ring_color(cx.theme().ring))
+                d.shadow(focus_ring(self.mode))
             })
+            .child(div().min_w_0().flex_1().h_full().child(self.input))
+            .children(self.suffix)
     }
 }
 
@@ -885,7 +898,7 @@ impl Workbench {
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
-            .focus_visible(move |d| d.border_2().border_color(rgb(colors.blue)).px(px(4.)))
+            .focus_visible(move |d| d.border_2().border_color(rgb(colors.focus)).px(px(4.)))
             .child(div().min_w_0().truncate().child(title))
     }
     pub(super) fn master_detail(
@@ -974,26 +987,15 @@ impl Workbench {
         let disabled = (field == EditField::Tinymist && !self.settings.lsp_enabled)
             .then_some(L::EnableService);
         let sources = disabled.or_else(|| (!available).then_some(L::NoSources));
-        let border = self.theme.control_border();
         row()
             .flex_shrink_0()
-            .h(px(26.))
-            .border_y_1()
-            .border_r_1()
-            .border_color(rgb(border))
-            .rounded_r(px(ROW_RADIUS))
-            .bg(rgb(self.well()))
+            .h_full()
             .child(
-                self.form_button_if(
-                    button("browse"),
-                    ("folder", self.t(K::Browse)),
-                    false,
-                    disabled,
-                    cx,
-                    browse,
-                )
-                .debug_selector(move || format!("browse-{field:?}"))
-                .rounded_none(),
+                self.form_action(button("browse"), self.t(K::Browse), disabled, cx, browse)
+                    .debug_selector(move || format!("browse-{field:?}"))
+                    .size(px(24.))
+                    .p_0()
+                    .child(chrome::icon("folder", 14., ui.text_muted)),
             )
             .child(
                 self.form_action(
@@ -1010,18 +1012,7 @@ impl Workbench {
                 .debug_selector(move || format!("sources-{field:?}"))
                 .size(px(24.))
                 .p_0()
-                .rounded_l_none()
-                .border_l_1()
-                .border_color(rgb(border))
-                .child(chrome::icon(
-                    "chevron-down",
-                    12.,
-                    if sources.is_some() {
-                        ui.text_muted
-                    } else {
-                        ui.text_secondary
-                    },
-                )),
+                .child(chrome::icon("chevron-down", 12., ui.text_muted)),
             )
     }
     pub(super) fn source_choices(&self, field: EditField, cx: &mut Cx) -> Div {

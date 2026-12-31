@@ -1099,7 +1099,7 @@ mod tests {
     use typeditor_theme::contracts::{ISLAND_GAP, ROW_INSET};
 
     #[test]
-    fn package_controls_have_contrasting_edges_inside_and_out() {
+    fn package_controls_use_gunmetal_edges_and_legible_ink() {
         use gpui::{Styled, rgb};
         use typeditor_theme::{
             contracts::{ThemeMode, ThemeProvider},
@@ -1124,6 +1124,7 @@ mod tests {
             let ui = theme.ui();
             let active = theme.active_surface(ui.bg_sidebar);
             let edge = theme.control_border();
+            assert_eq!(edge, theme.pair(0x4E525B, 0xB8BEC8));
             for id in ["cache", "registry"] {
                 let mut toggle = Sidebar::package_toggle(mode, id, id.into(), true);
                 assert_eq!(toggle.style().background, Some(rgb(active).into()));
@@ -1138,9 +1139,11 @@ mod tests {
                 ui.bg_window,
                 theme.hover_surface(ui.bg_sidebar),
             ] {
-                let (a, b) = (luminance(edge), luminance(bg));
-                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                assert!(ratio >= 3.11, "#{edge:06x} on #{bg:06x}: {ratio}");
+                for ink in [ui.text_primary, theme.icon_fg(), ui.text_muted] {
+                    let (a, b) = (luminance(ink), luminance(bg));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 4.5, "#{ink:06x} on #{bg:06x}: {ratio}");
+                }
             }
         }
     }

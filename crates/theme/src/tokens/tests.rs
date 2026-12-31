@@ -30,7 +30,7 @@ fn frame_palette() {
             MODES[0],
             [0x141518, 0x191A1E, 0x1E1F22, 0x24262C, 0x292B32, 0x111215],
             [0x22272F, 0x262B34, 0x2A3038, 0x2F3540, 0x333945, 0x20252D],
-            [0xDFE3EB, 0xB9C0CE, 0xADB7C7, 0x7E8590],
+            [0xDFE3EB, 0xB9C0CE, 0xADB7C7, 0x4E525B],
             [
                 0x8DB9FF, 0x68C995, 0xFF9399, 0x79B8FF, 0xBCA5FF, 0xE2B665, 0x5DCCC7, 0xCFB58A,
             ],
@@ -39,7 +39,7 @@ fn frame_palette() {
             MODES[1],
             [0xE4E7EC, 0xEFF1F4, 0xF7F8FA, 0xFBFCFD, 0xFFFFFF, 0xE6E9EF],
             [0xCFD7E3, 0xD8DFE9, 0xDFE5EE, 0xE2E8F1, 0xE5EBF2, 0xD1D9E5],
-            [0x222630, 0x404753, 0x495460, 0x707782],
+            [0x222630, 0x404753, 0x495460, 0xB8BEC8],
             [
                 0x1D52A6, 0x0F653D, 0xA02638, 0x11569A, 0x603CAE, 0x794D00, 0x005F65, 0x6A502F,
             ],
@@ -157,7 +157,6 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
         if theme.mode() == ThemeMode::Dark {
             assert_eq!((s.inlay_fg, s.inlay_bg), (0xA2A5AA, 0x252830));
             assert_contrast(s.inlay_fg, s.inlay_bg, 5.96);
-            assert_contrast(s.control_border, s.active_bg(s.popup_bg), 3.11);
         }
         for base in [
             ui.bg_window,
@@ -202,7 +201,7 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
                 ] {
                     assert_contrast(ink, bg, 4.5);
                 }
-                for edge in [s.control_border, theme.grip_hover(), ui.accent_brand] {
+                for edge in [theme.grip_hover(), ui.accent_brand] {
                     assert_contrast(edge, bg, 3.);
                 }
                 for fill in [s.primary, s.primary_hover, s.primary_pressed] {
@@ -216,6 +215,24 @@ fn semantic_ink_is_legible_on_selected_surfaces() {
         }
         assert_eq!(theme.selected_bg(), s.active_bg(s.popup_bg));
         assert_eq!(theme.selected_fg(), ui.text_primary);
+    }
+}
+
+#[test]
+fn field_and_tree_ink_stays_legible_with_gunmetal_frames() {
+    for theme in MODES {
+        let s = theme.mode().surfaces();
+        let ui = theme.ui();
+        let minimum = match theme.mode() {
+            ThemeMode::Dark => 5.8,
+            ThemeMode::Light => 5.15,
+        };
+        assert_contrast(s.focus, s.focus_backdrop, minimum);
+        for bg in [s.input_bg, s.combo_bg, s.tree_selected_bg] {
+            for ink in [ui.text_primary, ui.text_muted, s.icon(IconRole::Neutral)] {
+                assert_contrast(ink, bg, 4.5);
+            }
+        }
     }
 }
 

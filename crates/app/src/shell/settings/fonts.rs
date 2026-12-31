@@ -298,7 +298,7 @@ impl Workbench {
                     .w(px(76.))
                     .h(px(26.))
                     .flex_shrink_0()
-                    .child(controls::input_frame(&input, self.well(), 26.).aria_label(label)),
+                    .child(controls::input_frame(&input, self.theme.mode()).aria_label(label)),
             )
             .child(
                 self.form_button(

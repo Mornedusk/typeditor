@@ -646,18 +646,19 @@ impl Workbench {
                     });
                 }
                 return row().child(
-                    row()
-                        .debug_selector(|| "protocol".into())
-                        .h(px(20.))
-                        .px(px(6.))
-                        .rounded(px(ROW_RADIUS))
-                        .text_size(px(12.))
-                        .bg(rgb(self.well()))
-                        .child(
-                            protocols
-                                .next()
-                                .map_or_else(|| c.label(L::Undeclared), |(_, label)| label),
-                        ),
+                    controls::field_frame(
+                        self.theme.mode(),
+                        self.theme.mode().surfaces().combo_bg,
+                        false,
+                    )
+                    .debug_selector(|| "protocol".into())
+                    .px(px(8.))
+                    .text_size(px(12.))
+                    .child(
+                        protocols
+                            .next()
+                            .map_or_else(|| c.label(L::Undeclared), |(_, label)| label),
+                    ),
                 );
             }
             _ => unreachable!(),
@@ -673,27 +674,21 @@ impl Workbench {
             .when(field == EditField::AgentModel, |d| {
                 d.debug_selector(|| "agent-model".into())
             })
-            .child(
-                row()
-                    .gap(px(0.))
-                    .child(div().flex_1().min_w(px(120.)).child(row().child(
-                        controls::HarnessInput {
-                            profile: p.id.clone(),
-                            field,
-                            value: c.agent.field_value(field),
-                            label: entry.title.clone(),
-                            shell: cx.weak_entity(),
-                            key: format!("harness-{}-{field:?}", p.id).into(),
-                            focus: false,
-                            background: self.well(),
-                        },
-                    )))
-                    .when(path, |d| {
-                        d.child(self.path_suffix(field, true, cx, move |s, w, cx| {
-                            s.browse_harness_path(field, w, cx)
-                        }))
-                    }),
-            )
+            .child(row().child(controls::HarnessInput {
+                profile: p.id.clone(),
+                field,
+                value: c.agent.field_value(field),
+                label: entry.title.clone(),
+                shell: cx.weak_entity(),
+                key: format!("harness-{}-{field:?}", p.id).into(),
+                focus: false,
+                mode: self.theme.mode(),
+                suffix: path.then(|| {
+                    self.path_suffix(field, true, cx, move |s, w, cx| {
+                        s.browse_harness_path(field, w, cx)
+                    })
+                }),
+            }))
             .when(path, |d| d.child(self.source_choices(field, cx)))
             .when(field == EditField::AgentName && c.dialog.invalid, |d| {
                 d.child(
@@ -755,7 +750,8 @@ impl Workbench {
                 row()
                     .gap(px(6.))
                     .child(controls::HarnessInput {
-                        background: self.well(),
+                        mode: self.theme.mode(),
+                        suffix: None,
                         profile: p.id.clone(),
                         field: EditField::AgentArg(i),
                         value: value.clone(),

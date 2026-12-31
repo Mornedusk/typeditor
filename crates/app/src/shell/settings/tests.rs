@@ -12,7 +12,7 @@ use typeditor_preview::contracts::PreviewCommand;
 use typeditor_theme::contracts::{TextKey as K, ThemeProvider, Translator};
 
 #[test]
-fn opaque_disabled_ink_and_borders_clear_three_to_one() {
+fn settings_ink_and_focus_are_distinct_from_resting_outlines() {
     fn luminance(color: u32) -> f64 {
         let linear = |shift: u32| {
             let c = f64::from((color >> shift) & 255) / 255.;
@@ -31,11 +31,25 @@ fn opaque_disabled_ink_and_borders_clear_three_to_one() {
         }
         .theme();
         let ui = theme.ui();
-        for bg in [ui.bg_sidebar, ui.bg_window, ui.bg_editor, theme.dialog_bg()] {
-            for ink in [ui.text_muted, theme.control_border()] {
+        let s = theme.mode().surfaces();
+        assert_eq!(ui.border_strong, theme.pair(0x4E525B, 0xB8BEC8));
+        let ring = super::controls::focus_ring(theme.mode());
+        assert_eq!(ring[0].color, gpui::rgb(s.focus_backdrop).into());
+        assert_eq!(ring[1].color, gpui::rgb(s.focus).into());
+        let (a, b) = (luminance(s.focus), luminance(s.focus_backdrop));
+        assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 5.);
+        for bg in [
+            ui.bg_sidebar,
+            ui.bg_window,
+            ui.bg_editor,
+            s.input_bg,
+            s.combo_bg,
+            s.tree_selected_bg,
+        ] {
+            for ink in [ui.text_muted, theme.icon_fg()] {
                 let (a, b) = (luminance(bg), luminance(ink));
                 let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                assert!(contrast >= 3., "{ink:x} on {bg:x} = {contrast}");
+                assert!(contrast >= 4.5, "{ink:x} on {bg:x} = {contrast}");
             }
         }
     }
@@ -617,9 +631,9 @@ mod sheet {
     }
 
     #[test]
-    fn settings_paint_inset_corners_and_well_selection_in_both_themes() {
+    fn settings_paint_gunmetal_frames_and_distinct_selections_in_both_themes() {
         use gpui::rgb;
-        use typeditor_theme::contracts::DIALOG_RADIUS;
+        use typeditor_theme::contracts::{DIALOG_RADIUS, ThemeProvider};
         let _lane = WORKFLOW.lock();
         let (tmp, app, mut v, shell) = project_window("Hello");
         for (light, wash) in [(false, 0x262b34), (true, 0xcfd7e3)] {
@@ -633,6 +647,33 @@ mod sheet {
                 })
             });
             v.run_until_parked();
+            click(&mut v, "settings-tab-0");
+            let colors = v.update(|_, cx| shell.read(cx).theme.mode().surfaces());
+            let assert_frame = |v: &mut VisualTestContext, id, fill| {
+                let (quads, scale) = v.update(|w, _| (w.painted_quads(), w.scale_factor()));
+                let frame = bounds(v, id).scale(scale);
+                // GPUI paints the fill before children and the border after them.
+                assert!(
+                    quads
+                        .iter()
+                        .any(|q| q.bounds == frame && q.background == rgb(fill).into()),
+                    "incorrect fill on {id}, light={light}"
+                );
+                assert!(
+                    quads.iter().any(|q| q.bounds == frame
+                        && q.border_color == rgb(colors.control_border).into()),
+                    "incorrect frame on {id}, light={light}"
+                );
+                assert!(
+                    !quads.iter().any(|q| frame.contains(&q.bounds.center())
+                        && q.bounds.size == size(px(1.), px(24.)).scale(scale)
+                        && q.background == rgb(colors.control_border).into()),
+                    "unexpected internal divider on {id}, light={light}"
+                );
+            };
+            assert_frame(&mut v, "settings-search", colors.input_bg);
+            assert_frame(&mut v, "theme-select", colors.combo_bg);
+            assert_frame(&mut v, "reset-settings", colors.combo_bg);
             let footer = bounds(&mut v, "settings-footer");
             v.update(|w, cx| {
                 let scale = w.scale_factor();
@@ -653,7 +694,15 @@ mod sheet {
             ] {
                 click(&mut v, tab);
                 let item = bounds(&mut v, id);
+                let selected = bounds(&mut v, tab);
                 v.update(|w, _| {
+                    assert!(
+                        w.painted_quads()
+                            .iter()
+                            .any(|q| q.bounds == selected.scale(w.scale_factor())
+                                && q.background == rgb(colors.tree_selected_bg).into()),
+                        "incorrect selection for {tab}, light={light}"
+                    );
                     assert!(
                         w.painted_quads()
                             .iter()
@@ -663,6 +712,12 @@ mod sheet {
                     );
                 });
             }
+            assert_frame(&mut v, "harness-input-AgentCommand", colors.input_bg);
+            let path = bounds(&mut v, "harness-input-AgentCommand");
+            let folder = bounds(&mut v, "browse-AgentCommand");
+            let sources = bounds(&mut v, "sources-AgentCommand");
+            assert_eq!(path.right() - sources.right(), px(1.));
+            assert_eq!(folder.right(), sources.left());
             click(&mut v, "settings-done");
         }
         app.quit();
@@ -771,6 +826,22 @@ mod sheet {
         assert_eq!(first.top() - nav.top(), px(66.));
         assert_eq!(first.size.height, px(24.));
         assert_eq!(bounds(&mut v, "settings-footer").size.height, px(50.));
+        for id in ["reset-settings", "settings-done"] {
+            assert_eq!(bounds(&mut v, id).size.height, px(26.));
+        }
+        for (page, detail, height) in [
+            ("settings-tab-5", "settings-scope-5", 12.),
+            ("settings-tab-6", "settings-scope-6", 12.),
+            ("settings-tab-7", "settings-scope-7", 12.),
+            ("settings-tab-8", "settings-profile-count", 16.),
+            ("settings-tab-9", "settings-shortcut-count", 16.),
+        ] {
+            let row = bounds(&mut v, page);
+            let mark = bounds(&mut v, detail);
+            assert_eq!(row.right() - mark.right(), px(6.), "{detail}");
+            assert_eq!(row.center().y, mark.center().y, "{detail}");
+            assert_eq!(mark.size.height, px(height), "{detail}");
+        }
         let form = bounds(&mut v, "property-sheet");
         assert_eq!(form.size.width, px(684.));
         assert_eq!(form.left() - nav.right(), px(20.));
@@ -821,7 +892,7 @@ mod sheet {
             click(&mut v, tab);
             for id in checks {
                 let square = bounds(&mut v, id);
-                assert_eq!(square.size, size(px(15.), px(15.)), "{id}");
+                assert_eq!(square.size, size(px(14.), px(14.)), "{id}");
                 let indent = if matches!(*id, "square-Parameters" | "square-Types") {
                     22.
                 } else {

@@ -4,40 +4,58 @@ Typeditor is a cross-platform (Windows / macOS / Linux), industrial-grade local 
 
 ---
 
-## 1. Self-Organizing Swarm Topology & Proactive Protocol
+## 1. Three-Tier Self-Organizing Swarm Topology & Proactive Protocol
 
 ```text
-总架构院 (Chief Architect · Main Agent)
-  — Strictly 2 functions:
+Tier 1 · 总架构院 (Chief Architect · Main Agent)
+  — Strictly 2 functions (NEVER bypass Tier 2 to micromanage Tier 3):
     (1) Align granularity with Owner (intent, constraints, trade-offs, acceptance bar)
-    (2) Dispatch precision directives to Division Leads (exact scope, invariants, upstream proof, gates)
+    (2) Dispatch precision, complete, unambiguous directives strictly to Tier 2 Division Managers
  │
- ▼  Self-Organizing Parallel Swarm Cluster (Default 6–10 concurrent · Cap 16 · Disjoint Child Worktrees)
- ├── 契约集成部 — Cargo.toml, Cargo.lock, crates/*/src/{lib.rs,contracts/**}, build.rs, assets/icons/*, multi-worktree integration
- ├── 编译内核部 — crates/core/src/{vfs,compiler,lsp,search,outline.rs}, crates/export/src/engine, crates/bench
- ├── 编辑预览部 — crates/editor/src/view, crates/preview/src/{layout,canvas}
- ├── 工作台界面部 — crates/theme/src/tokens, crates/sidebar/src/panels, crates/app/src/{shell,main.rs}
- ├── AI 接入部 — docs/design/04-ai-harnesses-and-review.md, crates/ai/src/adapters/**
- ├── 视觉设计院 — docs/design/05-design-system-tokens-and-motion.md, docs/design/06-workbench-shell-and-controls.md & live-screenshot veto
- └── 架构审计院 — independent read-only architecture, memory/VRAM & adversarial probe veto
+ ▼  Uniform Single-Path Dispatch (Zero "standard vs hard" ambiguity · Up to 16 concurrent agents)
+Tier 2 · 部门经理层 (Division Managers · High-Reasoning `GPT-6.3 xhigh` · One isolated worktree per division)
+  — Owns domain architecture, sub-task decomposition, and mandatory 8-Point Red-Team Code Review:
+    ├── 契约集成部 — Cargo.toml, Cargo.lock, crates/*/src/{lib.rs,contracts/**}, build.rs, assets/icons/*, multi-worktree integration
+    ├── 编译内核部 — crates/core/src/{vfs,compiler,lsp,search,outline.rs}, crates/export/src/engine, crates/bench
+    ├── 编辑预览部 — crates/editor/src/view, crates/preview/src/{layout,canvas}
+    ├── 工作台界面部 — crates/theme/src/tokens, crates/sidebar/src/panels, crates/app/src/{shell,main.rs}
+    ├── AI 接入部 — docs/design/04-ai-harnesses-and-review.md, crates/ai/src/adapters/**
+    ├── 视觉设计院 — docs/design/05-design-system-tokens-and-motion.md, docs/design/06-workbench-shell-and-controls.md & live-screenshot veto
+    └── 架构审计院 — independent read-only architecture, memory/VRAM & adversarial probe veto
+ │
+ ▼  Delegated Implementation & Immediate Bounce-Back Loop (Author ≠ Reviewer)
+Tier 3 · 编码执行层 (Coding Workers · Fast/Mid-Tier Model, e.g. `6.2So`)
+  — Focused implementation & unit tests inside exact contracts assigned by its Tier 2 Division Manager.
+  — Never self-approves; every diff MUST clear Tier 2's 8-Point Red-Team Review before escalation to Tier 1.
 ```
 
-### Swarm Self-Organization & Initiative Rules (主动探测 · 主动实现 · AI 自组织)
-1. **Chief Architect Minimalism (只做两件事)**:
-   - **Align granularity with Owner**: Clarify goal, quality bar, and architectural trade-offs concisely before large refactors; never dump raw trivia or stall on trivial confirmations.
-   - **Precision Directives**: Every dispatched spec MUST be self-contained and unambiguous — exact allowed/forbidden paths, root cause, architectural invariants, upstream references, mandatory realistic tests, and locked verification gates. Never write production code in the main agent when a Swarm division owns it.
-2. **High-Concurrency Fan-Out & Speculative Pipelining (6–16 路并发流水线)**:
-   - Override conservative 2–4 worker defaults: fan out **6–10 concurrent agents** by default (up to **16** across disjoint child Git worktrees + read-only research/audit/benchmark nodes).
+### Swarm Self-Organization, Initiative & Tier-2 Review Rules (主动探测 · 主动实现 · AI 自组织)
+1. **Strict Uniform 3-Tier Chain of Command (层级绝对清晰)**:
+   - Accept the small handoff overhead between Tier 1 → Tier 2 → Tier 3 in exchange for zero ambiguity, strict accountability, and mandatory **Author ≠ Reviewer** separation on EVERY engineering task (no vague "simple vs hard" bypass rules).
+   - **Tier 1 (总架构院)** ONLY aligns granularity with Owner, writes precision Specs for Tier 2, oversees cross-division integration, and performs final sign-off before reporting to Owner.
+   - **Tier 2 (部门经理 · `GPT-6.3 xhigh`)** absorbs Tier 1's Spec, verifies exact codebase invariants & upstream prior art, fans out implementation to Tier 3 Coding Workers, enforces the **8-Point Red-Team Review** (bouncing defects directly back to Tier 3 until clean), verifies all locked gates, and delivers clean commits + structured `Follow-up Defects` to Tier 1.
+2. **Mandatory Tier-2 8-Point Red-Team Code Review Gate (部门经理八刀严审)**:
+   Every Tier-3 diff MUST be stripped of AI bloat and verified against all 8 cuts before Tier 2 signs off:
+   1. *Over-defensive / dead code*: redundant `if let`/checks on impossible states, silent error swallowing (`.ok()` / `let _ =`), needless `.clone()`, legacy shims.
+   2. *Pseudo-abstractions & duplication*: single-caller empty wrappers, unnecessary indirection layers, or copy-pasted logic that belongs in a shared primitive.
+   3. *Arbitrary magic constants*: cache sizes, timeouts, retry counts, or layout dimensions lacking upstream precedent or mathematical derivation.
+   4. *CPU/GPU memory lifetime leaks*: unbounded `Vec`/`HashMap`, missing `cx.drop_image` in `on_release`, allocations/I/O/async spawns inside `render()`, full-file `Rope::to_string()`.
+   5. *Concurrency, race & fake-cancellation flaws*: holding locks across I/O/heavy work, TOCTOU windows, non-preemptible black-box calls, orphan threads/processes.
+   6. *Cross-platform traps*: hardcoded `/` or `\`, unnormalized macOS symlinks (`/private/var`) or Windows 8.3 short paths, `ctrl-` without macOS `cmd-`.
+   7. *Toy or weakened tests*: happy-path-only or single-image fake stress tests, `sleep()` timing guesses, weakened assertions.
+   8. *Scope & gate violations*: edits outside allowed paths, `#[allow(...)]` Clippy bypasses, unintended `Cargo.lock` changes, broken downstream contracts.
+3. **High-Concurrency Fan-Out & Speculative Pipelining (6–16 路并发流水线)**:
+   - Override conservative 2–4 worker defaults: fan out **6–10 concurrent agents** by default (up to **16** across disjoint child Git worktrees + Tier-2/Tier-3 nodes + read-only research/audit/benchmark streams).
    - Overlap streams continuously: while coding divisions run in isolated worktrees, run upstream prior-art research, sibling memory/architecture audits, and stress-harness preparation in parallel so zero wall-clock time is spent waiting.
-3. **Event-Driven Autonomous Execution (事件驱动自动续波)**:
+4. **Event-Driven Autonomous Execution (事件驱动自动续波)**:
    - Once Owner intent is aligned, advance waves autonomously on every `worker_done` / audit signal (spot-check → reject & bounce back immediately if flawed, or unlock downstream branches → integrate → build Release → run dual-gate audit).
    - Interrupt the Owner ONLY for genuine architectural forks, unresolvable blockers, or external publish actions (push/tag/release).
-4. **Active Sensing & Bottom-Up Defect Spawning (主动探测 · 自底向上孵化)**:
+5. **Active Sensing & Bottom-Up Defect Spawning (主动探测 · 自底向上孵化)**:
    - Every division agent operates as an active sensor: while working strictly inside its write scope, it MUST scan adjacent boundaries for sibling memory/VRAM leaks, god-object rot, non-preemptible blocking, or contract mismatches and report structured **`Follow-up Defects`** (`file:line`, impact, root cause).
    - Whenever any systemic defect class surfaces in one crate, the Swarm immediately spawns parallel read-only audit + sibling refactor nodes to sweep the entire repository before the Owner ever encounters a symptom.
-5. **2-Strike Architectural Rewrite Breaker (二振出局熔断)**:
+6. **2-Strike Architectural Rewrite Breaker (二振出局熔断)**:
    - If the same subsystem regresses or requires patching twice, **local patching is strictly forbidden**. Halt immediately → spawn parallel upstream prior-art research agents + realistic heavy-workload profiling → execute a clean-room architectural rewrite.
-6. **Upstream Prior-Art & First-Principles Grounding Gate (禁止拍脑袋定魔数)**:
+7. **Upstream Prior-Art & First-Principles Grounding Gate (禁止拍脑袋定魔数)**:
    - Before setting any non-trivial cache size, scheduler policy, sync strategy, or UI lifecycle boundary, spawn read-only research agents to verify real open-source production precedents (**Zed / VS Code / IntelliJ Platform / SumatraPDF / Tinymist**) and derive thresholds from mathematical invariants.
    - **Clean-Room IP Hygiene**: Absorb only public algorithms and architectural principles; remove temporary upstream reference notes before coding; write 100% original Rust (zero GPL/C++ code translation).
 

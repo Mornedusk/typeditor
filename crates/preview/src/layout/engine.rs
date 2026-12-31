@@ -1068,7 +1068,7 @@ impl RenderEngine {
             || (!self.interactive && self.resume.is_some())
     }
 
-    #[cfg(feature = "canvas")]
+    #[cfg(any(feature = "canvas", test))]
     pub(crate) fn has_ready(&self) -> bool {
         !self.scheduler.ready.is_empty()
     }

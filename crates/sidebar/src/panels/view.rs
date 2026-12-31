@@ -899,24 +899,19 @@ pub fn search_field(
     focused: bool,
 ) -> Div {
     let palette = typeditor_theme::tokens::Theme::new(mode);
-    let search = typeditor_theme::tokens::input_frame(Input::new(input))
+    let frame = typeditor_theme::tokens::input_frame(Input::new(input));
+    let search = search::field_frame(frame, mode, focused, 6.)
         .cleanable(true)
         .prefix(
             svg()
+                .debug_selector(|| "search-prefix".into())
                 .path("icons/search.svg")
                 .size(px(14.))
                 .text_color(rgb(palette.input_muted())),
         )
         .focus_bordered(false)
         .bg(rgb(palette.ui().bg_elevated))
-        .border_2()
-        .px(px(6.))
         .gap(px(6.))
-        .border_color(rgb(if focused {
-            palette.ui().accent_brand
-        } else {
-            palette.control_border()
-        }))
         .context_menu(move |menu, _, _| {
             menu.menu(bundle.text(Key::Undo).to_owned(), Box::new(input::Undo))
                 .menu(bundle.text(Key::Redo).to_owned(), Box::new(input::Redo))
@@ -1097,6 +1092,67 @@ impl Render for Sidebar {
 mod tests {
     use super::{ISLAND_RADIUS, ROW_RADIUS, Sidebar, SidebarModel, SidebarTab, inset_padding};
     use typeditor_theme::contracts::{ISLAND_GAP, ROW_INSET};
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn search_and_outline_focus_change_only_the_field_stroke() {
+        use gpui::{AppContext, TestAppContext, VisualTestContext, px, rgb, size};
+        use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
+
+        for (mode, focus) in [(ThemeMode::Dark, 0x548AF7), (ThemeMode::Light, 0x285CB6)] {
+            let mut app = TestAppContext::single();
+            let theme = Theme::new(mode);
+            app.update(|cx| {
+                gpui_component::init(cx);
+                typeditor_theme::sync_gpui_theme!(cx, &theme);
+            });
+            let mut sidebar = None;
+            let window = app.open_window(size(px(320.), px(600.)), |w, cx| {
+                let view = cx.new(|cx| Sidebar::new(&theme, Default::default(), w, cx));
+                sidebar = Some(view.clone());
+                gpui_component::Root::new(view, w, cx)
+            });
+            let mut v = VisualTestContext::from_window(*window, &app);
+            let sidebar = sidebar.unwrap();
+            for (tab, field, icon) in [
+                (SidebarTab::Search, "search-query", "search-case"),
+                (SidebarTab::Outline, "search-field", "search-prefix"),
+            ] {
+                let input = v.update(|w, cx| {
+                    w.blur(cx);
+                    sidebar.update(cx, |s, cx| {
+                        s.update_model(cx, |m| m.show(tab));
+                        s.inputs[tab as usize].clone()
+                    })
+                });
+                v.run_until_parked();
+                let geometry =
+                    [(1., mode.surfaces().control_border), (2., focus)].map(|(width, color)| {
+                        if width == 2. {
+                            v.update(|w, cx| sidebar.update(cx, |s, cx| s.focus_search(w, cx)));
+                            v.run_until_parked();
+                        }
+                        let frame = v.debug_bounds(field).expect(field);
+                        let icon = v.debug_bounds(icon).expect(icon);
+                        let text = v.update(|w, cx| {
+                            let scale = w.scale_factor();
+                            assert!(
+                                w.painted_quads().iter().any(|q| {
+                                    q.bounds == frame.scale(scale)
+                                        && q.border_color == rgb(color).into()
+                                        && q.border_widths.left == px(width).scale(scale)
+                                }),
+                                "{tab:?} {mode:?} {width}px"
+                            );
+                            input.read(cx).text_bounds().expect("input text")
+                        });
+                        (frame, icon, text)
+                    });
+                assert_eq!(geometry[0], geometry[1], "{tab:?} {mode:?}");
+            }
+            app.quit();
+        }
+    }
 
     #[test]
     fn package_controls_use_gunmetal_edges_and_legible_ink() {

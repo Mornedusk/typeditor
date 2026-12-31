@@ -10,7 +10,9 @@ use super::{
 use crate::contracts::{RowId, SidebarTab};
 use gpui::{AppContext, Context};
 use std::{collections::HashMap, mem, path::PathBuf, sync::Arc};
-use typeditor_core::contracts::{BuildId, OutlineEntry, OutlineKind, SourceMap};
+use typeditor_core::contracts::{
+    BuildId, OutlineEntry, OutlineKind, PagePosition, PreviewSnapshot, SourceMap,
+};
 use typst_syntax::Source;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,6 +45,7 @@ enum Input {
     },
     Layout {
         entries: Arc<[OutlineEntry]>,
+        positions: Arc<HashMap<u64, PagePosition>>,
         sources: Arc<SourceMap>,
         total_pages: usize,
     },
@@ -107,12 +110,12 @@ impl Job {
                 Target::Layout(build, _),
                 Input::Layout {
                     entries,
+                    positions,
                     sources,
                     total_pages,
                 },
             ) => {
-                let mut chapters =
-                    Chapters::prepare(build, &entries, &sources, &HashMap::new(), None);
+                let mut chapters = Chapters::prepare(build, &entries, &sources, &positions, None);
                 chapters.total_pages = total_pages.max(chapters.total_pages);
                 let nodes = categories.nodes(&chapters.rows);
                 (Some(chapters), nodes)
@@ -345,19 +348,17 @@ impl Sidebar {
     /// over source-only rows even if source extraction finishes later.
     pub fn queue_outline(
         &mut self,
-        build: BuildId,
-        sequence: u64,
-        entries: Arc<[OutlineEntry]>,
-        sources: Arc<SourceMap>,
-        total_pages: usize,
+        snapshot: &PreviewSnapshot,
+        positions: Arc<HashMap<u64, PagePosition>>,
         cx: &mut Context<Self>,
     ) {
         self.enqueue(
-            Target::Layout(build, sequence),
+            Target::Layout(snapshot.id, snapshot.sequence),
             Input::Layout {
-                entries,
-                sources,
-                total_pages,
+                entries: snapshot.outline.clone(),
+                positions,
+                sources: snapshot.source_map.clone(),
+                total_pages: snapshot.pages.len(),
             },
             cx,
         );

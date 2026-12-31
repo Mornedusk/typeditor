@@ -28,6 +28,7 @@ fn layout(text: &str, page: u32) -> Input {
     Input::Layout {
         total_pages: page as usize,
         entries: entries.into(),
+        positions: Arc::default(),
         sources: Arc::new(SourceMap::from([(
             src.id(),
             SourceVersion {

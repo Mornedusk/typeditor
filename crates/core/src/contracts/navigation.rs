@@ -151,6 +151,11 @@ pub enum AppIntent {
     OpenFile(PathBuf),
     SetMainEntry(PathBuf),
     JumpToSource(SourceLocation),
+    /// Select the source while revealing this exact rendered instance.
+    JumpToOutline {
+        source: SourceLocation,
+        position: PagePosition,
+    },
     JumpToPage(PagePosition),
     InsertText(String),
     InsertImport(String),

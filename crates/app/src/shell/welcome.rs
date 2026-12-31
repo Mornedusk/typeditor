@@ -3,6 +3,7 @@ use super::*;
 use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
+use typeditor_sidebar::panels::search::focus_color;
 use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -106,7 +107,7 @@ impl Workbench {
 
     fn home_tab(&self, key: K, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
-        let palette = self.theme.mode().surfaces();
+        let focus = focus_color(self.theme.mode());
         let active = self.home.tab == key;
         let label = self.home_label(key);
         self.panel_toggle(
@@ -130,7 +131,7 @@ impl Workbench {
             d.text_color(rgb(ui.text_primary))
                 .font_weight(FontWeight::SEMIBOLD)
         })
-        .focus_visible(move |d| d.border_2().border_color(rgb(palette.blue)).px(px(12.)))
+        .focus_visible(move |d| d.border_2().border_color(rgb(focus)).px(px(12.)))
         .child(
             div()
                 .debug_selector(move || format!("home-label-{key:?}"))
@@ -140,6 +141,7 @@ impl Workbench {
 
     pub(super) fn welcome(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
+        let focus = focus_color(self.theme.mode());
         let compact = width < 640.;
         let nav_width = if compact {
             0.
@@ -171,7 +173,7 @@ impl Workbench {
                 .size(px(28.))
                 .p_0()
                 .rounded(px(TAB_RADIUS))
-                .focus_visible(move |d| d.border_2().border_color(rgb(ui.accent_brand)))
+                .focus_visible(move |d| d.border_2().border_color(rgb(focus)))
                 .child(icon(glyph, 16., ui.text_secondary))
             }),
         );
@@ -300,6 +302,7 @@ impl Workbench {
     }
     fn first_launch(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
+        let focus = focus_color(self.theme.mode());
         let slot = ACTIONS
             .iter()
             .map(|(key, _)| surface::advance(w, &self.home_label(*key), 12.))
@@ -361,12 +364,8 @@ impl Workbench {
                                     .rounded(px(TAB_RADIUS))
                                     .focus_visible(move |d| {
                                         d.shadow(vec![
-                                            BoxShadow::new(
-                                                px(0.),
-                                                px(0.),
-                                                rgb(ui.accent_brand).into(),
-                                            )
-                                            .spread_radius(px(2.)),
+                                            BoxShadow::new(px(0.), px(0.), rgb(focus).into())
+                                                .spread_radius(px(2.)),
                                         ])
                                     })
                                     .child(
@@ -433,6 +432,7 @@ impl Workbench {
     }
     fn recents(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
+        let focus = focus_color(self.theme.mode());
         let query = self.home.search.read(cx).value().trim().to_lowercase();
         let matches = self
             .settings
@@ -492,9 +492,7 @@ impl Workbench {
                     .border_color(rgb(ui.border_strong))
                     .text_color(rgb(ui.text_primary))
                     .tab_index(0)
-                    .focus_visible(move |d| {
-                        d.border_2().border_color(rgb(ui.accent_brand)).px(px(5.))
-                    })
+                    .focus_visible(move |d| d.border_2().border_color(rgb(focus)).px(px(5.)))
                     .h(px(26.))
                     .px(px(6.))
                     .aria_label(caption.clone())
@@ -521,9 +519,7 @@ impl Workbench {
                         .role(Role::Button)
                         .aria_label(path.display().to_string())
                         .debug_selector(move || format!("recent-row-{i}"))
-                        .focus_visible(move |d| {
-                            d.border_2().border_color(rgb(ui.accent_brand)).px(px(6.))
-                        })
+                        .focus_visible(move |d| d.border_2().border_color(rgb(focus)).px(px(6.)))
                         .rounded(px(ROW_RADIUS))
                         .px(px(8.))
                         .gap(px(10.))
@@ -582,7 +578,7 @@ impl Workbench {
                                     .tab_index(0)
                                     .invisible()
                                     .focus_visible(move |d| {
-                                        d.visible().border_2().border_color(rgb(ui.accent_brand))
+                                        d.visible().border_2().border_color(rgb(focus))
                                     })
                                     .group_hover("recent", |d| d.visible()),
                                 )
@@ -601,7 +597,7 @@ impl Workbench {
                                     .tab_index(0)
                                     .invisible()
                                     .focus_visible(move |d| {
-                                        d.visible().border_2().border_color(rgb(ui.accent_brand))
+                                        d.visible().border_2().border_color(rgb(focus))
                                     })
                                     .group_hover("recent", |d| d.visible()),
                                 ),
@@ -671,6 +667,48 @@ mod tests {
             ("a\u{301}bc", "A\u{301}B"),
         ] {
             assert_eq!(initials(name), badge);
+        }
+    }
+
+    #[test]
+    fn welcome_search_focus_changes_only_the_field_stroke() {
+        for (light, focus) in [(false, 0x548AF7), (true, 0x285CB6)] {
+            let (app, mut v, shell) = welcome_window(light, false);
+            let (input, idle) = v.update(|w, cx| {
+                w.blur(cx);
+                shell.update(cx, |s, cx| {
+                    s.settings.recent.push(PathBuf::from("Project Alpha"));
+                    cx.notify();
+                    (
+                        s.home.search.clone(),
+                        s.theme.mode().surfaces().control_border,
+                    )
+                })
+            });
+            v.run_until_parked();
+            let geometry = [(1., idle), (2., focus)].map(|(width, color)| {
+                if width == 2. {
+                    v.update(|w, cx| w.focus(&input.focus_handle(cx), cx));
+                    v.run_until_parked();
+                }
+                let frame = v.debug_bounds("search-field").unwrap();
+                let icon = v.debug_bounds("search-prefix").unwrap();
+                let text = v.update(|w, cx| {
+                    let scale = w.scale_factor();
+                    assert!(
+                        w.painted_quads().iter().any(|q| {
+                            q.bounds == frame.scale(scale)
+                                && q.border_color == rgb(color).into()
+                                && q.border_widths.left == px(width).scale(scale)
+                        }),
+                        "light={light} {width}px"
+                    );
+                    input.read(cx).text_bounds().expect("input text")
+                });
+                (frame, icon, text)
+            });
+            assert_eq!(geometry[0], geometry[1]);
+            app.quit();
         }
     }
 

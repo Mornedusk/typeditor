@@ -87,8 +87,14 @@ fn typing_follows_silently_and_click_beacons_without_stealing_focus() {
 
 pub(super) enum SourceJump {
     Language(LspLocation),
-    Explicit(usize),
-    FromPreview { byte: usize, at: u64 },
+    Explicit {
+        byte: usize,
+        position: Option<PagePosition>,
+    },
+    FromPreview {
+        byte: usize,
+        at: u64,
+    },
 }
 
 /// A reference may point at an unopened file outside the compiler's read set.
@@ -141,6 +147,77 @@ fn beacon(pos: PagePosition, started_at_ms: u64) -> BeaconTarget {
         height_pt: 0.,
         started_at_ms,
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn same_page_outline_rows_and_badges_beacon_at_their_compiled_points() {
+    use super::tests::{WORKFLOW, project_window};
+    use typst::model::HeadingElem;
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, mut app, mut visual, shell) =
+        project_window("= Heading A\nBody\n\n#align(center)[\n= Heading B\n]");
+    let (sidebar, points) = visual.update(|_, cx| {
+        let s = shell.read(cx);
+        let publication = s.session.project.as_ref().unwrap().current().unwrap();
+        let snapshot = project::current_success(publication).unwrap();
+        assert_eq!(snapshot.pages.len(), 1);
+        let intro = snapshot.doc.introspector();
+        let points: Vec<_> = intro
+            .elements()
+            .all()
+            .filter(|elem| elem.is::<HeadingElem>())
+            .map(|elem| {
+                PagePosition::try_from(intro.position(elem.location().unwrap()).unwrap()).unwrap()
+            })
+            .collect();
+        (s.session.sidebar.clone(), points)
+    });
+    assert_eq!(points.len(), 2);
+    assert!(points[1].y_pt > points[0].y_pt && points[0].y_pt > 0.);
+    assert!(points.iter().all(|p| p.x_pt > 0. && p.page_1based == 1));
+    visual.update(|_, cx| {
+        sidebar.update(cx, |side, cx| {
+            side.update_model(cx, |m| m.show(SidebarTab::Outline))
+        })
+    });
+    visual.run_until_parked();
+    let mut events = app.events::<SidebarEvent, _>(&sidebar);
+    static BADGES: [std::sync::OnceLock<String>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    for (i, row) in ["outline-row-Heading A", "outline-row-Heading B"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = visual.update(|_, cx| sidebar.read(cx).model().row(i).unwrap().id.0);
+        let badge = BADGES[i].get_or_init(|| format!("outline-page-{id}"));
+        for selector in [row, badge.as_str()] {
+            let bounds = visual.debug_bounds(selector).expect(selector);
+            visual.simulate_click(bounds.center(), Default::default());
+            visual.run_until_parked();
+            let position = match events.try_recv().expect("outline click") {
+                SidebarEvent::Intent(AppIntent::JumpToOutline { position, .. })
+                    if selector == row =>
+                {
+                    position
+                }
+                SidebarEvent::Intent(AppIntent::JumpToPage(position)) if selector != row => {
+                    position
+                }
+                other => panic!("unexpected event for {selector}: {other:?}"),
+            };
+            let target = beacon(position, 0);
+            assert_eq!(
+                (target.page_1based, target.x_pt, target.y_pt),
+                (1, points[i].x_pt, points[i].y_pt)
+            );
+            visual.update(|_, cx| {
+                let canvas = shell.read(cx).session.canvas.as_ref().unwrap();
+                assert!(canvas.read(cx).beacon_active());
+            });
+        }
+    }
+    app.quit();
 }
 
 #[cfg(feature = "desktop")]
@@ -407,10 +484,17 @@ impl Workbench {
                 }
             }
             AppIntent::JumpToSource(loc) => self.navigate(loc.path, Some(loc.byte_offset), w, cx),
-            AppIntent::JumpToPage(pos) => {
-                self.show_preview(w, cx);
-                self.preview(PreviewCommand::Beacon(beacon(pos, self.now())), cx)
-            }
+            AppIntent::JumpToOutline { source, position } => self.navigate_target(
+                source.path,
+                Some(SourceJump::Explicit {
+                    byte: source.byte_offset,
+                    position: Some(position),
+                }),
+                None,
+                w,
+                cx,
+            ),
+            AppIntent::JumpToPage(pos) => self.reveal_position(pos, w, cx),
             AppIntent::InsertText(text) => {
                 if let Some(v) = self.editor() {
                     v.update(cx, |v, cx| v.insert_text(None, &text, w, cx));
@@ -496,7 +580,16 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        self.navigate_target(path, byte.map(SourceJump::Explicit), None, w, cx)
+        self.navigate_target(
+            path,
+            byte.map(|byte| SourceJump::Explicit {
+                byte,
+                position: None,
+            }),
+            None,
+            w,
+            cx,
+        )
     }
     pub(super) fn navigate_lsp(&mut self, loc: &LspLocation, w: &mut Window, cx: &mut Cx) {
         self.navigate_target(
@@ -606,8 +699,14 @@ impl Workbench {
         })
     }
 
+    fn reveal_position(&mut self, pos: PagePosition, w: &mut Window, cx: &mut Cx) {
+        self.stop_follow(cx);
+        self.show_preview(w, cx);
+        self.preview(PreviewCommand::Beacon(beacon(pos, self.now())), cx)
+    }
+
     fn reveal_source(&mut self, target: SourceJump, w: &mut Window, cx: &mut Cx) {
-        let byte = match target {
+        let (byte, position) = match target {
             SourceJump::Language(loc) => {
                 if !self
                     .editor()
@@ -624,7 +723,7 @@ impl Workbench {
                 self.jump(byte, at, w, cx);
                 return;
             }
-            SourceJump::Explicit(byte) => byte,
+            SourceJump::Explicit { byte, position } => (byte, position),
         };
         if !self.jump(byte, self.now(), w, cx) {
             return;
@@ -639,7 +738,13 @@ impl Workbench {
                     && s.editor()
                         .is_some_and(|e| e.read(cx).selection().head_utf8 == byte)
                 {
-                    s.jump_to_preview(w, cx);
+                    // Resolving the cursor again can select another instance
+                    // of the same source span in a repeated include.
+                    if let Some(pos) = position {
+                        s.reveal_position(pos, w, cx);
+                    } else {
+                        s.jump_to_preview(w, cx);
+                    }
                     s.focus_editor(w, cx);
                 }
             });

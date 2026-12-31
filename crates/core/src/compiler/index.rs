@@ -106,6 +106,8 @@ pub enum SearchHit {
 #[derive(Default)]
 pub struct SearchIndex {
     pub outline: Arc<[OutlineEntry]>,
+    /// Physical points keyed by layout instance, including repeated includes.
+    pub outline_positions: Arc<HashMap<u64, PagePosition>>,
     rows: Vec<(String, SearchHit)>,
     file_rows: usize,
     by_source: HashMap<FileId, Vec<usize>>,
@@ -258,6 +260,7 @@ impl SyntaxCache {
             }
         }
         let mut outline = vec![];
+        let mut outline_positions = HashMap::new();
         let mut by_page = Vec::new();
         let mut placed = HashSet::new();
         if let Some(doc) = doc {
@@ -350,10 +353,11 @@ impl SyntaxCache {
                         .entry(kind, offset, *n);
                     *n += 1;
                     placed.insert((file_id, kind, offset));
-                    if kind == OutlineKind::Heading
-                        && let Some(pos) = position
-                    {
-                        by_page.push((pos.page_1based, pos.y_pt, outline.len()));
+                    if let Some(pos) = position {
+                        outline_positions.insert(id, pos);
+                        if kind == OutlineKind::Heading {
+                            by_page.push((pos.page_1based, pos.y_pt, outline.len()));
+                        }
                     }
                     outline.push(OutlineEntry {
                         id,
@@ -425,6 +429,7 @@ impl SyntaxCache {
         by_page.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         SearchIndex {
             outline: outline.into(),
+            outline_positions: Arc::new(outline_positions),
             rows,
             file_rows,
             by_source,

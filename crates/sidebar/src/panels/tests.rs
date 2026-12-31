@@ -363,8 +363,9 @@ fn compiled_filters_keep_repeated_table_instances_and_page_badges() {
         matches!(m.execute(Command::Preview), Some(Action::Intent(AppIntent::JumpToPage(p))) if p.page_1based==1428)
     );
     assert!(
-        matches!(m.execute(Command::Enter), Some(Action::Intent(AppIntent::JumpToSource(loc)))
-        if loc.path == Path::new("included.typ") && loc.byte_offset == entries[1].byte_offset)
+        matches!(m.execute(Command::Enter), Some(Action::Intent(AppIntent::JumpToOutline {source: loc, position}))
+        if loc.path == Path::new("included.typ") && loc.byte_offset == entries[1].byte_offset
+            && position == PagePosition { page_1based: 1428, x_pt: 0., y_pt: 0. })
     );
     m.expect_build(BuildId::new(8, 1));
     assert!(m.categories.contains(Table) && !m.categories.contains(Heading));
@@ -405,7 +406,7 @@ fn repeated_layout_instances_page_and_source_targets_and_stale_gate() {
     m.execute(Command::Down);
     assert!(matches!(
         m.execute(Command::Enter),
-        Some(Action::Intent(AppIntent::JumpToSource(_)))
+        Some(Action::Intent(AppIntent::JumpToOutline { position, .. })) if position == pos
     ));
     assert!(m.placement().visible);
     m.set_pinned(false);

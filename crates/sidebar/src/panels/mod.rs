@@ -369,6 +369,7 @@ impl SidebarModel {
                 Action::Reveal(path.clone())
             });
         }
+        let layout_current = !self.chapters.stale;
         let node = self.active_mut().get_mut(id)?;
         let intent = match (&mut node.row.kind, command) {
             (
@@ -390,6 +391,17 @@ impl SidebarModel {
                 },
                 Command::SetMain,
             ) => AppIntent::SetMainEntry(path.clone()),
+            (
+                RowKind::Outline {
+                    location: Some(loc),
+                    position: Some(pos),
+                    ..
+                },
+                Command::Enter,
+            ) if layout_current => AppIntent::JumpToOutline {
+                source: loc.clone(),
+                position: *pos,
+            },
             (
                 RowKind::Outline {
                     location: Some(loc),
@@ -428,9 +440,10 @@ impl SidebarModel {
         }
         match &intent {
             AppIntent::SetMainEntry(path) => self.set_main(Some(path.clone())),
-            AppIntent::OpenFile(_) | AppIntent::JumpToPage(_) | AppIntent::JumpToSource(_) => {
-                self.dismiss_overlay()
-            }
+            AppIntent::OpenFile(_)
+            | AppIntent::JumpToPage(_)
+            | AppIntent::JumpToOutline { .. }
+            | AppIntent::JumpToSource(_) => self.dismiss_overlay(),
             _ => {}
         }
         Some(Action::Intent(intent))

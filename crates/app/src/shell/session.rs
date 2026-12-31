@@ -599,20 +599,15 @@ impl Workbench {
         self.session.sidebar.update(cx, |s, cx| {
             s.update_model(cx, |m| m.expect_publication(build, sequence))
         });
-        if let Some(snapshot) = project::current_success(&next) {
-            if let Ok(index) = p.compiler.search_index(build) {
-                retire(p.last_search_index.replace(index), cx);
-            }
+        if let Some(snapshot) = project::current_success(&next)
+            && let Ok(index) = p.compiler.search_index(build)
+            // A refresh can publish a different layout with the same BuildId.
+            && Arc::ptr_eq(&index.outline, &snapshot.outline)
+        {
             self.session.sidebar.update(cx, |s, cx| {
-                s.queue_outline(
-                    build,
-                    sequence,
-                    snapshot.outline.clone(),
-                    snapshot.source_map.clone(),
-                    snapshot.pages.len(),
-                    cx,
-                )
+                s.queue_outline(snapshot, index.outline_positions.clone(), cx)
             });
+            retire(p.last_search_index.replace(index), cx);
         }
         for tab in &self.session.tabs {
             tab.view.update(cx, |v, cx| {

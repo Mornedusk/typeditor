@@ -54,22 +54,38 @@ fn strip() -> Div {
     div().flex().items_center().min_w_0().flex_shrink_0()
 }
 
-/// Both search surfaces use the same input geometry and pressed states.
+/// Shared keyboard focus ink for the workbench and its search fields.
+pub const fn focus_color(mode: ThemeMode) -> u32 {
+    match mode {
+        ThemeMode::Dark => mode.surfaces().focus,
+        ThemeMode::Light => 0x285CB6,
+    }
+}
+
+/// Reserve two pixels on every side so the prefix, text and actions stay put.
+pub(super) fn field_frame<T: Styled>(frame: T, mode: ThemeMode, focused: bool, inset: f32) -> T {
+    if focused {
+        frame
+            .border_2()
+            .border_color(rgb(focus_color(mode)))
+            .px(px(inset))
+            .py_0()
+    } else {
+        frame
+            .border_1()
+            .border_color(rgb(mode.surfaces().control_border))
+            .px(px(inset + 1.))
+            .py(px(1.))
+    }
+}
+
 pub fn field(input: &Entity<InputState>, mode: ThemeMode, focused: bool) -> Div {
     let theme = Theme::new(mode);
-    let stroke = if focused {
-        theme.ui().accent_brand
-    } else {
-        mode.surfaces().control_border
-    };
-    strip()
+    field_frame(strip(), mode, focused, 1.)
         .flex_1()
         .h(px(28.))
         .rounded(px(BUTTON_RADIUS))
         .bg(rgb(theme.ui().bg_elevated))
-        .when(focused, |d| d.border_2().px(px(1.)))
-        .when(!focused, |d| d.border_1().px(px(2.)))
-        .border_color(rgb(stroke))
         .child(
             div().min_w_0().flex_1().overflow_hidden().child(
                 Input::new(input)

@@ -223,16 +223,51 @@ fn field_and_tree_ink_stays_legible_with_gunmetal_frames() {
     for theme in MODES {
         let s = theme.mode().surfaces();
         let ui = theme.ui();
-        let minimum = match theme.mode() {
-            ThemeMode::Dark => 5.8,
-            ThemeMode::Light => 5.15,
+        let hosts: &[u32] = match theme.mode() {
+            ThemeMode::Dark => &[
+                0x111215, 0x141518, 0x191A1E, 0x1E1F22, 0x24262C, 0x292B32, 0x2B2D30,
+            ],
+            ThemeMode::Light => &[0xF0F2F5, 0xF7F8FA, 0xFBFCFD, 0xFFFFFF],
         };
-        assert_contrast(s.focus, s.focus_backdrop, minimum);
+        assert_eq!(s.focus, 0x3574F0);
+        for host in hosts.iter().copied().chain([
+            ui.bg_window,
+            ui.bg_sidebar,
+            ui.bg_canvas,
+            ui.bg_editor,
+            ui.bg_elevated,
+            s.popup_bg,
+            s.input_bg,
+            s.combo_bg,
+        ]) {
+            assert_contrast(s.focus, host, 3.20);
+        }
         for bg in [s.input_bg, s.combo_bg, s.tree_selected_bg] {
             for ink in [ui.text_primary, ui.text_muted, s.icon(IconRole::Neutral)] {
                 assert_contrast(ink, bg, 4.5);
             }
         }
+    }
+}
+
+#[cfg(feature = "gpui")]
+#[test]
+fn focus_halo_is_centered_and_leaves_layout_unchanged() {
+    use ::gpui::{Styled, div, px, rgba};
+    for theme in MODES {
+        let mode = theme.mode();
+        let mut idle = field_border(div(), mode, false);
+        let mut focused = field_border(div(), mode, true);
+        assert_eq!(idle.style().border_widths, focused.style().border_widths);
+        assert!(idle.style().box_shadow.is_none());
+        let shadows = focused.style().box_shadow.as_ref().unwrap();
+        assert_eq!(shadows.len(), 1);
+        let halo = &shadows[0];
+        assert_eq!(halo.offset, Default::default());
+        assert_eq!(halo.blur_radius, px(3.));
+        assert_eq!(halo.spread_radius, px(1.5));
+        assert_eq!(halo.color, rgba(mode.surfaces().focus_halo_rgba).into());
+        assert!(!halo.inset);
     }
 }
 

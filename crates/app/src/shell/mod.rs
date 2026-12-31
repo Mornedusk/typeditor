@@ -93,7 +93,7 @@ use typeditor_theme::{
         I18nBundle, Locale, TAB_RADIUS, TextKey as K, ThemeMode, ThemeProvider, Translator,
         UiColorTokens,
     },
-    tokens::{METRICS, PILL, Theme},
+    tokens::{METRICS, PILL, Theme, field_border, focus_ring, keyboard_focus},
 };
 
 type Cx<'a> = Context<'a, Workbench>;

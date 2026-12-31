@@ -1,34 +1,59 @@
-/// Keep the pressed outline visible under keyboard focus. Two concentric
-/// shadows leave a host-colored gap without moving the glyph or hit target.
+#[cfg(feature = "gpui")]
+use crate::contracts::ThemeMode;
+#[cfg(feature = "gpui")]
+use ::gpui::{BoxShadow, Div, Stateful, prelude::*, px, rgb, rgba, transparent_black};
+
+/// Shared zero-offset cobalt falloff, painted behind the one-pixel core.
+#[cfg(feature = "gpui")]
+pub fn focus_ring_shadow(mode: ThemeMode) -> BoxShadow {
+    BoxShadow::new(px(0.), px(0.), rgba(mode.surfaces().focus_halo_rgba).into())
+        .blur_radius(px(3.))
+        .spread_radius(px(1.5))
+}
+
+/// Apply to a frame that already reserves its border at rest.
+#[cfg(feature = "gpui")]
+pub fn focus_ring<T: Styled>(frame: T, mode: ThemeMode) -> T {
+    frame
+        .border_color(rgb(mode.surfaces().focus))
+        .shadow(vec![focus_ring_shadow(mode)])
+}
+
+#[cfg(feature = "gpui")]
+pub fn field_border<T: Styled>(frame: T, mode: ThemeMode, focused: bool) -> T {
+    let frame = frame.border(px(super::METRICS.focus_ring_width));
+    if focused {
+        focus_ring(frame, mode)
+    } else {
+        frame.border_color(rgb(mode.surfaces().control_border))
+    }
+}
+
+/// Reserve the stroke on unframed buttons so keyboard navigation never reflows content.
+#[cfg(feature = "gpui")]
+pub fn keyboard_focus(button: Stateful<Div>, mode: ThemeMode) -> Stateful<Div> {
+    button
+        .border(px(super::METRICS.focus_ring_width))
+        .border_color(transparent_black())
+        .focus_visible(move |d| focus_ring(d, mode))
+}
+
 #[cfg(feature = "gpui")]
 pub fn toggle_frame(
-    button: ::gpui::Stateful<::gpui::Div>,
-    mode: crate::contracts::ThemeMode,
+    button: Stateful<Div>,
+    mode: ThemeMode,
     host: crate::contracts::Rgb,
     active: bool,
-) -> ::gpui::Stateful<::gpui::Div> {
-    use ::gpui::{BoxShadow, prelude::*, px, rgb};
+) -> Stateful<Div> {
     let s = mode.surfaces();
     let hover = super::Theme::new(mode).hover_surface(host);
-    button
+    keyboard_focus(button, mode)
         .aria_toggled(active.into())
         .when(active, |d| {
             d.bg(rgb(s.active_bg(host)))
-                .border_1()
                 .border_color(rgb(s.control_border))
         })
         .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
-        .focus_visible(move |d| {
-            if active {
-                d.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), rgb(s.focus).into()).spread_radius(px(4.)),
-                    BoxShadow::new(px(0.), px(0.), rgb(s.focus_backdrop).into())
-                        .spread_radius(px(2.)),
-                ])
-            } else {
-                d.border_2().border_color(rgb(s.focus))
-            }
-        })
 }
 
 #[cfg(feature = "gpui")]
@@ -156,7 +181,8 @@ macro_rules! sync_gpui_theme {
             c.list_hover = color(palette.hover_surface(ui.bg_sidebar));
             c.list_active = c.sidebar_accent;
             c.list_active_border = c.ring;
-            c.list_highlight_foreground = c.ring;
+            // Matched glyphs need text contrast, even on a selected list row.
+            c.list_highlight_foreground = color(ui.accent_brand);
             c.tab = theme.transparent;
             c.tab_bar = c.sidebar;
             c.tab_bar_segmented = theme.transparent;
@@ -186,7 +212,8 @@ macro_rules! sync_gpui_theme {
             theme.mono_font_size = ::gpui::px(provider.metrics().editor_font_size);
             theme.radius = ::gpui::px($crate::tokens::BUTTON_RADIUS);
             theme.radius_lg = ::gpui::px($crate::tokens::DIALOG_RADIUS);
-            theme.focus_ring = true;
+            // Our fields paint the halo. Suppress the component library's hard outer band.
+            theme.focus_ring = false;
             theme.motion.duration_fast = $crate::tokens::hover_duration(reduced);
         });
     }};

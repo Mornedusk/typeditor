@@ -339,7 +339,8 @@ impl Workbench {
             .when(
                 !locked && !rows.is_empty() && (arrow || model || more),
                 |d| {
-                    d.cursor_pointer()
+                    keyboard_focus(d, self.theme.mode())
+                        .cursor_pointer()
                         .tab_index(0)
                         .hover({
                             let bg = self.ui().bg_editor;

@@ -3,7 +3,6 @@ use super::*;
 use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
-use typeditor_sidebar::panels::search::focus_color;
 use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -107,7 +106,6 @@ impl Workbench {
 
     fn home_tab(&self, key: K, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
-        let focus = focus_color(self.theme.mode());
         let active = self.home.tab == key;
         let label = self.home_label(key);
         self.panel_toggle(
@@ -124,14 +122,13 @@ impl Workbench {
         .justify_start()
         .h(px(30.))
         .rounded(px(ROW_RADIUS))
-        .px(px(14.))
+        .px(px(13.))
         .text_size(px(13.))
         .line_height(px(18.))
         .when(active, |d| {
             d.text_color(rgb(ui.text_primary))
                 .font_weight(FontWeight::SEMIBOLD)
         })
-        .focus_visible(move |d| d.border_2().border_color(rgb(focus)).px(px(12.)))
         .child(
             div()
                 .debug_selector(move || format!("home-label-{key:?}"))
@@ -141,7 +138,6 @@ impl Workbench {
 
     pub(super) fn welcome(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let focus = focus_color(self.theme.mode());
         let compact = width < 640.;
         let nav_width = if compact {
             0.
@@ -173,7 +169,6 @@ impl Workbench {
                 .size(px(28.))
                 .p_0()
                 .rounded(px(TAB_RADIUS))
-                .focus_visible(move |d| d.border_2().border_color(rgb(focus)))
                 .child(icon(glyph, 16., ui.text_secondary))
             }),
         );
@@ -216,6 +211,9 @@ impl Workbench {
                 .child(
                     col()
                         .id("welcome-tabs")
+                        .mx(px(-4.))
+                        .px(px(4.))
+                        .pb(px(4.))
                         .flex_1()
                         .overflow_y_scroll()
                         .pt(px(20.))
@@ -292,6 +290,7 @@ impl Workbench {
             .child(
                 div()
                     .id("welcome")
+                    .debug_selector(|| "welcome-viewport".into())
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -302,7 +301,6 @@ impl Workbench {
     }
     fn first_launch(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let focus = focus_color(self.theme.mode());
         let slot = ACTIONS
             .iter()
             .map(|(key, _)| surface::advance(w, &self.home_label(*key), 12.))
@@ -362,12 +360,7 @@ impl Workbench {
                                     .items_center()
                                     .aria_label(label.clone())
                                     .rounded(px(TAB_RADIUS))
-                                    .focus_visible(move |d| {
-                                        d.shadow(vec![
-                                            BoxShadow::new(px(0.), px(0.), rgb(focus).into())
-                                                .spread_radius(px(2.)),
-                                        ])
-                                    })
+                                    .map(|d| keyboard_focus(d, self.theme.mode()))
                                     .child(
                                         row()
                                             .debug_selector(move || format!("welcome-tile-{g}"))
@@ -432,7 +425,6 @@ impl Workbench {
     }
     fn recents(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let focus = focus_color(self.theme.mode());
         let query = self.home.search.read(cx).value().trim().to_lowercase();
         let matches = self
             .settings
@@ -448,6 +440,7 @@ impl Workbench {
                 surface::advance(w, &self.home_label(*key), 13.) + px(16. + 6. + 12. + 2. + 4.)
             })
             .sum::<Pixels>();
+        let mode = self.theme.mode();
         let labels = px(width) >= action_width + px(90. + 48. + 4.);
         let header = row()
             .text_size(px(13.))
@@ -492,7 +485,6 @@ impl Workbench {
                     .border_color(rgb(ui.border_strong))
                     .text_color(rgb(ui.text_primary))
                     .tab_index(0)
-                    .focus_visible(move |d| d.border_2().border_color(rgb(focus)).px(px(5.)))
                     .h(px(26.))
                     .px(px(6.))
                     .aria_label(caption.clone())
@@ -519,9 +511,9 @@ impl Workbench {
                         .role(Role::Button)
                         .aria_label(path.display().to_string())
                         .debug_selector(move || format!("recent-row-{i}"))
-                        .focus_visible(move |d| d.border_2().border_color(rgb(focus)).px(px(6.)))
+                        .map(|d| keyboard_focus(d, self.theme.mode()))
                         .rounded(px(ROW_RADIUS))
-                        .px(px(8.))
+                        .px(px(7.))
                         .gap(px(10.))
                         .cursor_pointer()
                         .hover(move |d| d.bg(rgb(ui.bg_elevated)))
@@ -577,9 +569,7 @@ impl Workbench {
                                     .child(icon("external", 14., ui.text_secondary))
                                     .tab_index(0)
                                     .invisible()
-                                    .focus_visible(move |d| {
-                                        d.visible().border_2().border_color(rgb(focus))
-                                    })
+                                    .focus_visible(move |d| focus_ring(d.visible(), mode))
                                     .group_hover("recent", |d| d.visible()),
                                 )
                                 .child(
@@ -596,9 +586,7 @@ impl Workbench {
                                     .child(icon("x", 14., ui.text_secondary))
                                     .tab_index(0)
                                     .invisible()
-                                    .focus_visible(move |d| {
-                                        d.visible().border_2().border_color(rgb(focus))
-                                    })
+                                    .focus_visible(move |d| focus_ring(d.visible(), mode))
                                     .group_hover("recent", |d| d.visible()),
                                 ),
                         )
@@ -672,7 +660,7 @@ mod tests {
 
     #[test]
     fn welcome_search_focus_changes_only_the_field_stroke() {
-        for (light, focus) in [(false, 0x548AF7), (true, 0x285CB6)] {
+        for light in [false, true] {
             let (app, mut v, shell) = welcome_window(light, false);
             let (input, idle) = v.update(|w, cx| {
                 w.blur(cx);
@@ -686,23 +674,16 @@ mod tests {
                 })
             });
             v.run_until_parked();
-            let geometry = [(1., idle), (2., focus)].map(|(width, color)| {
-                if width == 2. {
+            let geometry = [idle, 0x3574F0].map(|color| {
+                if color == 0x3574F0 {
                     v.update(|w, cx| w.focus(&input.focus_handle(cx), cx));
                     v.run_until_parked();
                 }
                 let frame = v.debug_bounds("search-field").unwrap();
                 let icon = v.debug_bounds("search-prefix").unwrap();
+                let host = v.debug_bounds("welcome-viewport").unwrap();
                 let text = v.update(|w, cx| {
-                    let scale = w.scale_factor();
-                    assert!(
-                        w.painted_quads().iter().any(|q| {
-                            q.bounds == frame.scale(scale)
-                                && q.border_color == rgb(color).into()
-                                && q.border_widths.left == px(width).scale(scale)
-                        }),
-                        "light={light} {width}px"
-                    );
+                    crate::shell::tests::assert_field_paint(w, frame, host, color);
                     input.read(cx).text_bounds().expect("input text")
                 });
                 (frame, icon, text)
@@ -851,8 +832,8 @@ mod tests {
                     );
                     let has_ring = quads.iter().any(|q| {
                         q.bounds == bounds
-                            && q.border_color == rgb(palette.blue).into()
-                            && q.border_widths.left == px(2.).scale(scale)
+                            && q.border_color == rgb(palette.focus).into()
+                            && q.border_widths.left == px(1.).scale(scale)
                     });
                     assert_eq!(has_ring, focused);
                     assert!(!quads.iter().any(|q| {

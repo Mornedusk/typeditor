@@ -158,7 +158,6 @@ impl Workbench {
             .h(px(26.))
             .border_1()
             .border_color(rgb(ui.border_strong))
-            .focus_visible(move |d| d.border_color(rgb(ui.accent_brand)))
             .bg(rgb(ui.bg_elevated));
         let name = row()
             .gap(px(8.))

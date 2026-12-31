@@ -143,13 +143,13 @@ impl Workbench {
         let popup = self
             .composer_popup(track)
             .h(px(height))
-            .p(px(3.))
             .occlude()
             .debug_selector(|| "slash-menu".into())
             .child(
                 col()
                     .size_full()
                     .id("commands")
+                    .p(px(3.))
                     .aria_label(self.t(K::SlashCommands))
                     .track_scroll(&list.scroll)
                     .overflow_y_scroll()
@@ -164,17 +164,16 @@ impl Workbench {
                             .h(px(34.))
                             .flex_shrink_0()
                             .rounded(px(4.))
-                            .px(px(8.))
-                            .py(px(2.))
+                            .px(px(7.))
+                            .py(px(1.))
+                            .border_1()
+                            .border_color(transparent_black())
                             .cursor_pointer()
                             .debug_selector(move || format!("slash-row-{i}"))
                             .when(active, |d| {
                                 d.bg(rgb(bg.active_bg(bg.popup_bg)))
                                     .text_color(rgb(ui.text_primary))
-                                    .border_2()
-                                    .px(px(6.))
-                                    .py_0()
-                                    .border_color(rgb(ui.accent_brand))
+                                    .map(|d| focus_ring(d, self.theme.mode()))
                             })
                             .when(!active, |d| d.hover(move |d| d.bg(rgb(ui.bg_editor))))
                             .child(
@@ -285,8 +284,10 @@ impl Workbench {
                         .child(div().flex_1().truncate().child(h.title.clone()))
                         .children(h.updated_at.clone())
                         .when(can, |d| {
-                            d.cursor_pointer().tab_index(0).on_click(cx.listener(
-                                move |s, _, _, cx| {
+                            keyboard_focus(d, self.theme.mode())
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .on_click(cx.listener(move |s, _, _, cx| {
                                     if s.live.generation == epoch {
                                         s.switch_session(
                                             SessionCommand::ResumeSession {
@@ -295,8 +296,7 @@ impl Workbench {
                                             cx,
                                         );
                                     }
-                                },
-                            ))
+                                }))
                         })
                 })),
         );

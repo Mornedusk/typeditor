@@ -54,6 +54,7 @@ pub(super) fn copy_verified(text: &str, cx: &mut App) -> bool {
 
 #[derive(IntoElement)]
 struct CopyText {
+    mode: ThemeMode,
     key: SharedString,
     text: SharedString,
     label: String,
@@ -77,6 +78,7 @@ impl RenderOnce for CopyText {
         let selector = self.key.clone();
         row()
             .id(self.key)
+            .map(|d| keyboard_focus(d, self.mode))
             .debug_selector(move || selector.to_string())
             .tab_index(0)
             .cursor_pointer()
@@ -456,6 +458,7 @@ impl Workbench {
         let code_label = self.t(K::CopyCode);
         let border = self.theme.action_border();
         let column = self.chat_width();
+        let mode = self.theme.mode();
         let hover = self.theme.toolbar_hover_bg();
         let copied = self.t(K::Copied);
         let extensions = MarkdownExtensions::default().raw_html(false);
@@ -519,6 +522,7 @@ impl Workbench {
                         },
                     )
                     .child(CopyText {
+                        mode,
                         key: "copy-code".into(),
                         hover,
                         code: true,
@@ -603,6 +607,7 @@ impl Workbench {
     }
     fn chat_copy(&self, id: String, text: SharedString) -> CopyText {
         CopyText {
+            mode: self.theme.mode(),
             key: id.into(),
             text,
             color: self.ui().text_secondary,
@@ -703,7 +708,8 @@ impl Workbench {
                 )
             })
             .when(step.has_details(), |d| {
-                d.tab_index(0)
+                keyboard_focus(d, self.theme.mode())
+                    .tab_index(0)
                     .role(Role::Button)
                     .aria_expanded(step.expanded)
                     .cursor_pointer()

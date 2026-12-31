@@ -23,7 +23,10 @@ mod chrome;
 mod english;
 mod gpui;
 #[cfg(feature = "gpui")]
-pub use gpui::{input_frame, popup_frame, popup_frame_compact, toggle_frame};
+pub use gpui::{
+    field_border, focus_ring, focus_ring_shadow, input_frame, keyboard_focus, popup_frame,
+    popup_frame_compact, toggle_frame,
+};
 mod locale;
 #[cfg(feature = "gpui")]
 pub mod scrollbar;
@@ -70,6 +73,9 @@ impl ThemeProvider for Theme {
     }
 }
 
+/// Space to reserve between a focusable frame and a clipping edge.
+pub const FOCUS_CLEARANCE: f32 = 4.;
+
 pub const METRICS: LayoutMetrics = LayoutMetrics {
     title_bar_height: 40.0,
     activity_rail_width: 40.0,
@@ -95,7 +101,7 @@ pub const METRICS: LayoutMetrics = LayoutMetrics {
     ui_line_height: 18.2,
     status_font_size: 12.,
     status_line_height: 16.8,
-    focus_ring_width: 2.,
+    focus_ring_width: 1.,
 };
 
 pub const DARK_UI: UiColorTokens = palette(ThemeMode::Dark);

@@ -33,11 +33,7 @@ fn settings_ink_and_focus_are_distinct_from_resting_outlines() {
         let ui = theme.ui();
         let s = theme.mode().surfaces();
         assert_eq!(ui.border_strong, theme.pair(0x4E525B, 0xB8BEC8));
-        let ring = super::controls::focus_ring(theme.mode());
-        assert_eq!(ring[0].color, gpui::rgb(s.focus_backdrop).into());
-        assert_eq!(ring[1].color, gpui::rgb(s.focus).into());
-        let (a, b) = (luminance(s.focus), luminance(s.focus_backdrop));
-        assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 5.);
+        assert_ne!(s.focus, s.control_border);
         for bg in [
             ui.bg_sidebar,
             ui.bg_window,
@@ -674,6 +670,16 @@ mod sheet {
             assert_frame(&mut v, "settings-search", colors.input_bg);
             assert_frame(&mut v, "theme-select", colors.combo_bg);
             assert_frame(&mut v, "reset-settings", colors.combo_bg);
+            let host = bounds(&mut v, "settings-nav");
+            let search = bounds(&mut v, "settings-search");
+            let icon = bounds(&mut v, "settings-search-icon");
+            v.update(|w, _| {
+                crate::shell::tests::assert_field_paint(w, search, host, colors.control_border)
+            });
+            click(&mut v, "settings-search");
+            assert_eq!(search, bounds(&mut v, "settings-search"));
+            assert_eq!(icon, bounds(&mut v, "settings-search-icon"));
+            v.update(|w, _| crate::shell::tests::assert_field_paint(w, search, host, 0x3574F0));
             let footer = bounds(&mut v, "settings-footer");
             v.update(|w, cx| {
                 let scale = w.scale_factor();
@@ -1171,6 +1177,44 @@ mod sheet {
         }
         app.quit();
         Ok(())
+    }
+
+    #[test]
+    fn settings_path_focus_keeps_the_editor_and_suffix_aligned() {
+        use typeditor_theme::contracts::ThemeProvider;
+        let _lane = WORKFLOW.lock();
+        for light in [false, true] {
+            let (_tmp, app, mut v, shell) = project_window("Hello");
+            let idle = v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.change_settings(w, cx, |settings| settings.light = light);
+                    s.show(Modal::Settings, w, cx);
+                    s.theme.mode().surfaces().control_border
+                })
+            });
+            v.run_until_parked();
+            click(&mut v, "settings-tab-5");
+            click(&mut v, "path-Tinymist");
+            let geometry = [0x3574F0, idle].map(|color| {
+                if color == idle {
+                    // Leave the hover state as well as keyboard focus.
+                    let outside = bounds(&mut v, "settings-header").center();
+                    v.simulate_mouse_move(outside, None, Default::default());
+                    v.update(|w, cx| w.blur(cx));
+                    v.run_until_parked();
+                }
+                let frame = bounds(&mut v, "editing-path");
+                let host = bounds(&mut v, "settings-viewport");
+                let icon = bounds(&mut v, "browse-Tinymist");
+                let text = v.update(|w, cx| {
+                    crate::shell::tests::assert_field_paint(w, frame, host, color);
+                    shell.read(cx).overlay.input.read(cx).text_bounds().unwrap()
+                });
+                (frame, icon, text)
+            });
+            assert_eq!(geometry[0], geometry[1]);
+            app.quit();
+        }
     }
 
     #[test]

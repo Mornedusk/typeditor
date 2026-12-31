@@ -163,13 +163,15 @@ impl Sidebar {
             .pl(px(indent + pad))
             .pr(px(pad + typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH))
             .rounded(px(ROW_RADIUS))
-            .border_2()
+            .border_1()
             .border_color(transparent_black())
             .cursor_pointer()
             .when(selected || current, |d| d.font_weight(FontWeight::SEMIBOLD))
             .when(selected || current, |d| {
                 d.bg(rgb(palette.active_bg(ui.bg_sidebar)))
-                    .when(focused, |d| d.border_color(rgb(palette.blue)))
+                    .when(focused, |d| {
+                        typeditor_theme::tokens::focus_ring(d, self.mode)
+                    })
             })
             .when(!selected && !current, |d| {
                 d.hover(move |s| s.bg(rgb(ui.bg_elevated)))
@@ -184,7 +186,7 @@ impl Sidebar {
                         div()
                             .absolute()
                             .left(px(x + pad + 8.))
-                            .top(px(-2.))
+                            .top(px(-1.))
                             .w(px(1.))
                             .h(px(if continues { 24. } else { 12. }))
                             .bg(rgb(ui.border_strong))

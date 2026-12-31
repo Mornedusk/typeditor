@@ -16,6 +16,8 @@ pub enum ThemeMode {
 /// Opaque sRGB in 0xRRGGBB format, suitable for gpui::rgb.
 pub type Rgb = u32;
 
+const FOCUS_COBALT: Rgb = 0x3574F0;
+
 /// Shared workbench dimensions in logical pixels.
 pub const PAPER_RADIUS: f32 = 2.;
 pub const CHECKBOX_RADIUS: f32 = 3.;
@@ -72,9 +74,9 @@ pub struct SurfaceTokens {
     /// Quiet resting outline for fields and dialogs. Focus has its own ink.
     pub control_border: Rgb,
     pub checkbox_border: Rgb,
+    /// Opaque focus stroke and its translucent outer shadow.
     pub focus: Rgb,
-    /// Contrasting keyline under the focus ring on variable host materials.
-    pub focus_backdrop: Rgb,
+    pub focus_halo_rgba: u32,
     pub input_bg: Rgb,
     /// Raised material shared by pickers and secondary buttons.
     pub combo_bg: Rgb,
@@ -153,8 +155,8 @@ impl ThemeMode {
                 sand: 0xCFB58A,
                 control_border: 0x4E525B,
                 checkbox_border: 0x686D78,
-                focus: 0x548AF7,
-                focus_backdrop: 0x0B0C0E,
+                focus: FOCUS_COBALT,
+                focus_halo_rgba: (FOCUS_COBALT << 8) | 0x52,
                 input_bg: 0x1E1F22,
                 combo_bg: 0x2B2D30,
                 tree_selected_bg: 0x2E436E,
@@ -189,8 +191,8 @@ impl ThemeMode {
                 sand: 0x6A502F,
                 control_border: 0xB8BEC8,
                 checkbox_border: 0x7C8390,
-                focus: 0x1D52A6,
-                focus_backdrop: 0xFFFFFF,
+                focus: FOCUS_COBALT,
+                focus_halo_rgba: (FOCUS_COBALT << 8) | 0x3D,
                 input_bg: 0xFFFFFF,
                 combo_bg: 0xFFFFFF,
                 tree_selected_bg: 0xD4E2FF,
@@ -353,7 +355,11 @@ mod tests {
             (DARK.checkbox_border, LIGHT.checkbox_border),
             (0x686D78, 0x7C8390)
         );
-        assert_eq!((DARK.focus, LIGHT.focus), (0x548AF7, 0x1D52A6));
+        assert_eq!((DARK.focus, LIGHT.focus), (0x3574F0, 0x3574F0));
+        assert_eq!(
+            (DARK.focus_halo_rgba, LIGHT.focus_halo_rgba),
+            (0x3574F052, 0x3574F03D)
+        );
         assert_eq!((DARK.input_bg, LIGHT.input_bg), (0x1E1F22, 0xFFFFFF));
         assert_eq!((DARK.combo_bg, LIGHT.combo_bg), (0x2B2D30, 0xFFFFFF));
         assert_eq!(

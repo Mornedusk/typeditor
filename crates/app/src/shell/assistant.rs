@@ -511,7 +511,7 @@ impl Workbench {
     fn composer(&self, width: f32, cx: &mut Cx) -> Stateful<Div> {
         let review_height = self.review_height();
         let focus = self.motion.ai_focus.value();
-        let ring = self.ui().accent_brand;
+        let mode = self.theme.mode();
         let accent = self.ui().accent_brand;
         let ui = self.ui();
         let draft = self.assistant.draft.clone();
@@ -613,9 +613,7 @@ impl Workbench {
         col()
             .id("composer-drop")
             .group("composer-drop")
-            .drag_over::<DraggedWorkspacePath>(move |d, _, _, _| {
-                d.border(px(1.5)).border_color(rgb(accent))
-            })
+            .drag_over::<DraggedWorkspacePath>(move |d, _, _, _| d.border_color(rgb(accent)))
             .on_drop(cx.listener(Self::drop_reference))
             .debug_selector(|| "assistant-composer".into())
             .relative()
@@ -625,8 +623,14 @@ impl Workbench {
             .p(px(CARD_PADDING))
             .gap(px(GAP))
             .rounded(px(ISLAND_RADIUS))
-            .border_1()
-            .border_color(rgb(self.theme.control_border()))
+            .map(|d| field_border(d, mode, focus >= 1.))
+            .when(focus > 0. && focus < 1., |d| {
+                let mut halo = typeditor_theme::tokens::focus_ring_shadow(mode);
+                halo.color = halo.color.opacity(focus);
+                let s = mode.surfaces();
+                d.shadow(vec![halo])
+                    .border_color(rgb(s.control_border).blend(rgb(s.focus).opacity(focus)))
+            })
             .bg(rgb(self.ui().bg_elevated))
             .child(editor)
             .child(
@@ -693,26 +697,6 @@ impl Workbench {
                 d.child(self.slash_popup(menu, cx))
             })
             .child(self.composer_actions(width - 14., cx))
-            // Paint inside the card without changing the text's available width.
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, _| {
-                        if focus > 0. {
-                            w.paint_quad(quad(
-                                bounds,
-                                px(ISLAND_RADIUS),
-                                transparent_black(),
-                                px(2.),
-                                rgb(ring).opacity(focus),
-                                BorderStyle::default(),
-                            ));
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
     }
 
     pub(super) fn can_stop(&self) -> bool {

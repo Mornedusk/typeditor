@@ -196,7 +196,7 @@ impl RenderOnce for Picker {
         Select::new(&state)
             .focus_ring(false)
             .when(state.focus_handle(cx).contains_focused(w, cx), |d| {
-                d.shadow(focus_ring(self.mode))
+                focus_ring(d, self.mode)
             })
             .small()
             .h(px(26.))
@@ -455,17 +455,6 @@ const INDENT: f32 = 22.;
 const CHECK_MARK:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13" width="13" height="13"><path d="M2 6.5 5 9.5 11 3.5" fill="none" stroke="black" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>"#;
 const RESTORE:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="M2 3v4h4M2 7a6 6 0 1 1 1 5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
-pub(super) fn focus_ring(mode: ThemeMode) -> Vec<BoxShadow> {
-    let s = mode.surfaces();
-    let band =
-        |color, width| BoxShadow::new(px(0.), px(0.), rgb(color).into()).spread_radius(px(width));
-    // One outer keyline keeps the blue legible even against elevated fills.
-    vec![
-        band(s.focus_backdrop, METRICS.focus_ring_width + 1.),
-        band(s.focus, METRICS.focus_ring_width),
-    ]
-}
-
 impl Check {
     pub(super) fn value(self, c: &AppSettings) -> bool {
         match self {
@@ -602,11 +591,9 @@ impl Workbench {
                 .justify_center()
                 .whitespace_nowrap();
         }
-        let mode = self.theme.mode();
         self.action(id, "", false, cx, run)
             .tab_index(0)
             .icon_hint(title)
-            .focus_visible(move |d| d.shadow(focus_ring(mode)))
     }
 
     pub(super) fn form_button(
@@ -708,13 +695,24 @@ impl Workbench {
             )
     }
 
-    pub(super) fn check_row(&self, check: Check, entry: &Entry, cx: &mut Cx) -> Div {
+    pub(super) fn check_row(
+        &self,
+        check: Check,
+        entry: &Entry,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Div {
         let ui = self.ui();
         let mode = self.theme.mode();
         let s = mode.surfaces();
         let enabled = check.enabled(&self.settings);
         let checked = check.value(&self.settings);
         let id = ("settings-check", check as usize);
+        let handle = w
+            .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let focused = enabled && handle.is_focused(w) && w.last_input_was_keyboard();
         let toggled = if checked {
             Toggled::True
         } else {
@@ -724,6 +722,7 @@ impl Workbench {
             let hint = entry.hint.clone();
             row()
                 .id(id)
+                .track_focus(&handle)
                 .role(Role::CheckBox)
                 .aria_label(entry.title.clone())
                 .aria_description(hint.clone())
@@ -733,7 +732,6 @@ impl Workbench {
                 .cursor_pointer()
                 .text_color(rgb(ui.text_primary))
                 .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                .focus_visible(move |d| d.shadow(focus_ring(mode)))
                 .on_click(cx.listener(move |s, _, w, cx| check.change(s, w, cx)))
         } else {
             let reason = if !self.settings.lsp_enabled
@@ -768,6 +766,7 @@ impl Workbench {
             } else {
                 s.input_bg
             }))
+            .when(focused, |d| focus_ring(d, mode))
             .when(checked, |d| {
                 d.child(
                     svg()
@@ -794,18 +793,12 @@ impl Workbench {
             )
     }
 }
-/// One frame encloses the editor and any path actions, including on hover.
-pub(super) fn field_frame(mode: ThemeMode, fill: u32, enabled: bool) -> Div {
-    let s = mode.surfaces();
-    row()
+/// One outline encloses both the editor and any path actions.
+pub(super) fn property_frame<T: Styled>(frame: T, mode: ThemeMode, fill: u32) -> T {
+    field_border(frame, mode, false)
         .h(px(26.))
         .rounded(px(ROW_RADIUS))
-        .border_1()
-        .border_color(rgb(s.control_border))
         .bg(rgb(fill))
-        .when(enabled, |d| {
-            d.hover(move |d| d.border_color(rgb(s.checkbox_border)))
-        })
 }
 
 pub(super) fn input_frame(state: &Entity<InputState>, mode: ThemeMode) -> InputFrame {
@@ -852,9 +845,12 @@ impl InputFrame {
 }
 impl RenderOnce for InputFrame {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        field_frame(self.mode, self.mode.surfaces().input_bg, true)
-            .when(self.state.focus_handle(cx).is_focused(w), |d| {
-                d.shadow(focus_ring(self.mode))
+        let focused = self.state.focus_handle(cx).is_focused(w);
+        let colors = self.mode.surfaces();
+        property_frame(row(), self.mode, colors.input_bg)
+            .when(focused, |d| focus_ring(d, self.mode))
+            .when(!focused, |d| {
+                d.hover(move |d| d.border_color(rgb(colors.checkbox_border)))
             })
             .child(div().min_w_0().flex_1().h_full().child(self.input))
             .children(self.suffix)
@@ -890,7 +886,7 @@ impl Workbench {
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
             .h(px(24.))
             .flex_shrink_0()
-            .px(px(6.))
+            .px(px(5.))
             .cursor_pointer()
             .rounded(px(ROW_RADIUS))
             .text_size(px(12.))
@@ -899,7 +895,7 @@ impl Workbench {
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!active, |d| d.hover(move |d| d.bg(rgb(hover))))
-            .focus_visible(move |d| d.border_2().border_color(rgb(colors.focus)).px(px(4.)))
+            .map(|d| keyboard_focus(d, self.theme.mode()))
             .when_some(icon, |d, icon| d.gap(px(6.)).child(icon))
             .child(div().min_w_0().truncate().child(title))
     }
@@ -928,7 +924,7 @@ impl Workbench {
                     .border_color(rgb(ui.border_subtle))
                     .child(actions),
             )
-            .child(rows);
+            .child(rows.p(px(typeditor_theme::tokens::FOCUS_CLEARANCE)));
         if narrow {
             col().gap(px(12.)).child(master.h(px(126.))).child(detail)
         } else {

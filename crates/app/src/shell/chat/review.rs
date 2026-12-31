@@ -317,8 +317,8 @@ impl Workbench {
                 button_height
             };
             let line = px(20.);
-            let input_pad = px(5.);
-            let focus_width = px(2.);
+            let input_pad = px(6.);
+            let focus_width = px(METRICS.focus_ring_width);
             let input_chrome = (input_pad + focus_width) * 2.;
             let fixed = actions_h + input_chrome + gap * 2. + px(2.);
             let room = height - fixed - line;
@@ -361,7 +361,7 @@ impl Workbench {
                 )
                 .debug_selector(|| "submit-comment".into())
                 .h(button_height)
-                .px(button_pad)
+                .px(button_pad - focus_width)
                 .when(!can_send, |d| d.opacity(0.45).cursor_default());
             let focused = ed.draft.focus_handle(cx).is_focused(w);
             let card = typeditor_theme::tokens::popup_frame(self.theme.mode())
@@ -394,12 +394,7 @@ impl Workbench {
                     div()
                         .debug_selector(|| "comment-input-ring".into())
                         .rounded(px(8.))
-                        .border(focus_width)
-                        .border_color(if focused {
-                            rgb(ui.accent_brand).into()
-                        } else {
-                            transparent_black()
-                        })
+                        .map(|d| field_border(d, self.theme.mode(), focused))
                         .child(
                             div()
                                 .rounded(px(6.))

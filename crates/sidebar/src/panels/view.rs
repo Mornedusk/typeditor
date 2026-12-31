@@ -98,10 +98,17 @@ fn labels(tab: SidebarTab) -> (Key, Key) {
     }
 }
 
-// GPUI 0.3 snaps a 2px focus border to the nearest device pixel, with
+// GPUI 0.3 snaps a 1px focus border to the nearest device pixel, with
 // half-pixel ties rounded down. Count it once in the island's 4px inset.
+fn snapped_stroke(scale: f32) -> f32 {
+    (typeditor_theme::tokens::METRICS.focus_ring_width * scale - 0.5)
+        .ceil()
+        .max(1.)
+        / scale
+}
+
 fn inset_padding(scale: f32) -> f32 {
-    ROW_INSET - (2. * scale - 0.5).ceil().max(1.) / scale
+    ROW_INSET - snapped_stroke(scale)
 }
 
 pub struct Sidebar {
@@ -534,6 +541,7 @@ impl Sidebar {
         div().flex().flex_1().min_w_0().child(
             div()
                 .id("scope")
+                .map(|d| typeditor_theme::tokens::keyboard_focus(d, self.mode))
                 .rounded(px(BUTTON_RADIUS))
                 .role(Role::Button)
                 .tab_index(0)
@@ -574,6 +582,7 @@ impl Sidebar {
     fn header(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         // Snap the trigger once; the remaining inset ends on the common optical rail.
         let inset = (6. * window.scale_factor()).round() / window.scale_factor();
+        let trigger_inset = inset + snapped_stroke(window.scale_factor());
         let pinned = self.model.placement.pinned;
         let ui = self.ui;
         let action = |name: &'static str, key| {
@@ -621,7 +630,7 @@ impl Sidebar {
             )
             .flex_shrink_0()
             .when(files, |d| {
-                d.child(self.scope_switcher(inset, cx))
+                d.child(self.scope_switcher(trigger_inset, cx))
                     .child(
                         action("plus", Key::NewFile)
                             .debug_selector(|| "sidebar-create".into())
@@ -891,7 +900,7 @@ impl Sidebar {
     }
 }
 
-/// Inset focus ring keeps the input and text fixed while focus changes.
+/// The prefix and text keep their resting offsets through focus changes.
 pub fn search_field(
     input: &Entity<InputState>,
     bundle: I18nBundle,
@@ -900,7 +909,9 @@ pub fn search_field(
 ) -> Div {
     let palette = typeditor_theme::tokens::Theme::new(mode);
     let frame = typeditor_theme::tokens::input_frame(Input::new(input));
-    let search = search::field_frame(frame, mode, focused, 6.)
+    let search = typeditor_theme::tokens::field_border(frame, mode, focused)
+        .px(px(7.))
+        .py(px(1.))
         .cleanable(true)
         .prefix(
             svg()
@@ -1099,12 +1110,19 @@ mod tests {
         use gpui::{AppContext, TestAppContext, VisualTestContext, px, rgb, size};
         use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
 
-        for (mode, focus) in [(ThemeMode::Dark, 0x548AF7), (ThemeMode::Light, 0x285CB6)] {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let mut app = TestAppContext::single();
             let theme = Theme::new(mode);
             app.update(|cx| {
                 gpui_component::init(cx);
                 typeditor_theme::sync_gpui_theme!(cx, &theme);
+                let colors = &gpui_component::Theme::global(cx).colors;
+                assert_eq!(colors.ring, rgb(0x3574F0).into());
+                assert_eq!(colors.input, rgb(mode.surfaces().control_border).into());
+                assert_eq!(
+                    colors.list_highlight_foreground,
+                    rgb(mode.surfaces().blue).into()
+                );
             });
             let mut sidebar = None;
             let window = app.open_window(size(px(320.), px(600.)), |w, cx| {
@@ -1117,6 +1135,8 @@ mod tests {
             for (tab, field, icon) in [
                 (SidebarTab::Search, "search-query", "search-case"),
                 (SidebarTab::Outline, "search-field", "search-prefix"),
+                (SidebarTab::Packages, "search-field", "search-prefix"),
+                (SidebarTab::Symbols, "search-field", "search-prefix"),
             ] {
                 let input = v.update(|w, cx| {
                     w.blur(cx);
@@ -1126,28 +1146,31 @@ mod tests {
                     })
                 });
                 v.run_until_parked();
-                let geometry =
-                    [(1., mode.surfaces().control_border), (2., focus)].map(|(width, color)| {
-                        if width == 2. {
-                            v.update(|w, cx| sidebar.update(cx, |s, cx| s.focus_search(w, cx)));
-                            v.run_until_parked();
-                        }
-                        let frame = v.debug_bounds(field).expect(field);
-                        let icon = v.debug_bounds(icon).expect(icon);
-                        let text = v.update(|w, cx| {
-                            let scale = w.scale_factor();
-                            assert!(
-                                w.painted_quads().iter().any(|q| {
-                                    q.bounds == frame.scale(scale)
-                                        && q.border_color == rgb(color).into()
-                                        && q.border_widths.left == px(width).scale(scale)
-                                }),
-                                "{tab:?} {mode:?} {width}px"
-                            );
-                            input.read(cx).text_bounds().expect("input text")
-                        });
-                        (frame, icon, text)
+                let geometry = [mode.surfaces().control_border, 0x3574F0].map(|color| {
+                    if color == 0x3574F0 {
+                        v.update(|w, cx| sidebar.update(cx, |s, cx| s.focus_search(w, cx)));
+                        v.run_until_parked();
+                    }
+                    let frame = v.debug_bounds(field).expect(field);
+                    let icon = v.debug_bounds(icon).expect(icon);
+                    let host = v.debug_bounds("sidebar-island").unwrap();
+                    let clearance = frame.dilate(px(4.));
+                    assert_eq!(host.intersect(&clearance), clearance);
+                    let text = v.update(|w, cx| {
+                        let scale = w.scale_factor();
+                        let frame = w.pixel_snap_bounds(frame);
+                        assert!(
+                            w.painted_quads().iter().any(|q| {
+                                q.bounds == frame.scale(scale)
+                                    && q.border_color == rgb(color).into()
+                                    && q.border_widths == gpui::Edges::all(px(1.).scale(scale))
+                            }),
+                            "{tab:?} {mode:?} {color:x}"
+                        );
+                        input.read(cx).text_bounds().expect("input text")
                     });
+                    (frame, icon, text)
+                });
                 assert_eq!(geometry[0], geometry[1], "{tab:?} {mode:?}");
             }
             app.quit();
@@ -1226,7 +1249,9 @@ mod tests {
                     active.style().border_color,
                     Some(rgb(mode.surfaces().control_border).into())
                 );
-                assert_eq!(idle.style().border_color, None);
+                assert_eq!(idle.style().border_color, Some(gpui::transparent_black()));
+                assert_eq!(idle.style().border_widths, active.style().border_widths);
+                assert!(idle.style().box_shadow.is_none());
                 assert_eq!(active.style().text.color, Some(rgb(tint).into()));
                 assert_eq!(idle.style().text.color, active.style().text.color);
             }
@@ -1265,7 +1290,7 @@ mod tests {
             assert_eq!(Sidebar::scroll_y(tab, row, offset), y);
             assert_eq!(Sidebar::scroll_anchor(tab, y + 0.5), (1428, 0.));
         }
-        for (scale, stroke) in [(1., 2.), (1.25, 2.), (1.5, 3.), (1.75, 3.), (2., 4.)] {
+        for (scale, stroke) in [(1., 1.), (1.25, 1.), (1.5, 1.), (1.75, 2.), (2., 2.)] {
             let inset = inset_padding(scale) + stroke / scale;
             assert_eq!(ROW_RADIUS + ROW_INSET, ISLAND_RADIUS);
             assert_eq!(240. - 2. * (ISLAND_GAP + inset), 220.);

@@ -361,7 +361,11 @@ impl Workbench {
                         )
                     })
                     .when_some(custom.as_ref(), |d, input| {
-                        d.child(div().p(px(2.)).child(Input::new(input)))
+                        d.child(
+                            div()
+                                .p(px(typeditor_theme::tokens::FOCUS_CLEARANCE))
+                                .child(surface::TextField(input.clone(), self.theme.mode())),
+                        )
                     })
                     .child(
                         row()

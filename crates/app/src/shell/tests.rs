@@ -22,6 +22,34 @@ use typeditor_export::{
     engine::ExportEngine,
 };
 
+#[cfg(all(feature = "desktop", debug_assertions))]
+pub(super) fn assert_field_paint(
+    window: &gpui::Window,
+    frame: gpui::Bounds<gpui::Pixels>,
+    host: gpui::Bounds<gpui::Pixels>,
+    color: u32,
+) {
+    use gpui::{Edges, px, rgb};
+    let scale = window.scale_factor();
+    // GPUI splits border quads into four masked strips. The shadow is painted
+    // against the enclosing viewport, before the strips and the frame fill.
+    let clearance = frame.dilate(px(4.));
+    assert_eq!(
+        host.intersect(&clearance),
+        clearance,
+        "halo clipped by {host:?}"
+    );
+    let frame = window.pixel_snap_bounds(frame);
+    assert!(
+        window.painted_quads().iter().any(|q| {
+            q.bounds == frame.scale(scale)
+                && q.border_color == rgb(color).into()
+                && q.border_widths == Edges::all(px(1.).scale(scale))
+        }),
+        "expected unclipped 1px #{color:06x} at {frame:?}"
+    );
+}
+
 pub(super) fn contrast(a: u32, b: u32) -> f64 {
     fn luminance(color: u32) -> f64 {
         let channel = |shift: u32| {
@@ -2494,6 +2522,9 @@ mod motion_tests {
             w.focus(&s.assistant.draft.focus_handle(cx), cx);
         });
         settle(&mut v, &shell);
+        let composer = v.debug_bounds("assistant-composer").unwrap();
+        let panel = v.debug_bounds("assistant-panel").unwrap();
+        v.update(|w, _| super::assert_field_paint(w, composer, panel, 0x3574F0));
         v.simulate_input("/");
         v.run_until_parked();
         frame(&mut v, 16);

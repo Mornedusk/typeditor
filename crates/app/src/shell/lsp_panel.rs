@@ -1182,6 +1182,7 @@ impl Workbench {
             base.when(i + 1 == c.len(), |row| {
                 row.debug_selector(|| "lsp-tail".into())
             })
+            .map(|d| keyboard_focus(d, self.theme.mode()))
             .tab_index(0)
             .role(Role::ListBoxOption)
             .aria_selected(selected)
@@ -1349,7 +1350,10 @@ impl Workbench {
     ) -> Option<AnyElement> {
         let refs = &self.session.drawer.references;
         let ui = self.ui();
-        let base = base.cursor_pointer().tab_index(0).role(Role::Button);
+        let base = keyboard_focus(base, self.theme.mode())
+            .cursor_pointer()
+            .tab_index(0)
+            .role(Role::Button);
         Some(
             match *refs.rows.get(i)? {
                 Reference::Group(index) => {

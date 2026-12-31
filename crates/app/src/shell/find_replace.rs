@@ -10,7 +10,6 @@ pub(super) struct FindBar {
     inputs: [Entity<InputState>; 2],
     _events: Vec<Subscription>,
     target: Option<(Editor, Subscription)>,
-    focused: Option<usize>,
     expanded: bool,
     query: FindQuery,
     options: ReplaceOptions,
@@ -41,8 +40,7 @@ impl FindBar {
             .map(|(i, input)| {
                 cx.subscribe(input, move |s, input, event: &InputEvent, cx| {
                     match event {
-                        InputEvent::Focus => s.find.focused = Some(i),
-                        InputEvent::Blur if s.find.focused == Some(i) => s.find.focused = None,
+                        InputEvent::Focus | InputEvent::Blur => {}
                         InputEvent::Change if !input.read(cx).is_composing() => {
                             let value = input.read(cx).value().to_string();
                             if i == 1 {
@@ -63,7 +61,6 @@ impl FindBar {
             inputs,
             _events: events,
             target: None,
-            focused: None,
             expanded: false,
             query: Default::default(),
             options: Default::default(),
@@ -105,7 +102,6 @@ impl FindBar {
         }
         self.query.in_selection = None;
         self.selection = None;
-        self.focused = None;
     }
 
     pub(super) fn sync_target(&mut self, active: Option<Editor>, cx: &mut Cx) {
@@ -299,7 +295,7 @@ impl Workbench {
             button(id, icon, hint, pressed, mode)
                 .on_click(cx.listener(move |s, _, w, cx| s.find_command(cmd, w, cx)))
         };
-        let query = field(&bar.inputs[0], mode, bar.focused == Some(0))
+        let query = field(&bar.inputs[0], mode, "find-query")
             .child(tool(
                 "find-case",
                 Glyph::Text("Aa"),
@@ -408,15 +404,13 @@ impl Workbench {
             lines = lines.child(
                 row()
                     .gap(px(4.))
-                    .child(
-                        field(&bar.inputs[1], mode, bar.focused == Some(1)).child(tool(
-                            "find-preserve",
-                            Glyph::Text("AB"),
-                            self.t(K::PreserveCase),
-                            bar.options.preserve_case,
-                            Command::Preserve,
-                        )),
-                    )
+                    .child(field(&bar.inputs[1], mode, "find-replacement").child(tool(
+                        "find-preserve",
+                        Glyph::Text("AB"),
+                        self.t(K::PreserveCase),
+                        bar.options.preserve_case,
+                        Command::Preserve,
+                    )))
                     .child(tool(
                         "find-replace",
                         Glyph::Replace,
@@ -493,6 +487,51 @@ impl Workbench {
 mod tests {
     use crate::shell::tests::{WORKFLOW, project_window};
     use gpui::{Focusable, px, size};
+
+    #[test]
+    fn both_find_fields_keep_their_text_and_actions_fixed_through_focus() {
+        use typeditor_theme::contracts::ThemeProvider;
+        let _lane = WORKFLOW.lock();
+        for light in [false, true] {
+            let (_dir, app, mut v, shell) = project_window("abc");
+            let (inputs, idle) = v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.change_settings(w, cx, |settings| settings.light = light);
+                    s.show_find(true, w, cx);
+                    (
+                        s.find.inputs.clone(),
+                        s.theme.mode().surfaces().control_border,
+                    )
+                })
+            });
+            v.run_until_parked();
+            let frames = [0, 1].map(|focused| {
+                v.update(|w, cx| w.focus(&inputs[focused].focus_handle(cx), cx));
+                v.run_until_parked();
+                [
+                    (0, "find-query", "find-case"),
+                    (1, "find-replacement", "find-preserve"),
+                ]
+                .map(|(index, id, icon)| {
+                    let host = v.debug_bounds("find-widget").unwrap();
+                    let frame = v.debug_bounds(id).unwrap();
+                    let icon = v.debug_bounds(icon).unwrap();
+                    let text = v.update(|w, cx| {
+                        crate::shell::tests::assert_field_paint(
+                            w,
+                            frame,
+                            host,
+                            if focused == index { 0x3574F0 } else { idle },
+                        );
+                        inputs[index].read(cx).text_bounds().unwrap()
+                    });
+                    (frame, icon, text)
+                })
+            });
+            assert_eq!(frames[0], frames[1]);
+            app.quit();
+        }
+    }
 
     #[test]
     fn replace_bar_clears_the_active_row_in_both_themes() {

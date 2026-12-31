@@ -645,10 +645,10 @@ impl Workbench {
                     });
                 }
                 return row().child(
-                    controls::field_frame(
+                    controls::property_frame(
+                        row(),
                         self.theme.mode(),
                         self.theme.mode().surfaces().combo_bg,
-                        false,
                     )
                     .debug_selector(|| "protocol".into())
                     .px(px(8.))

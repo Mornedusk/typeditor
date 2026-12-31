@@ -3,7 +3,6 @@ use super::*;
 use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
-use typeditor_sidebar::panels::search::focus_color;
 
 #[derive(Default)]
 pub(super) struct History {
@@ -480,7 +479,6 @@ impl Workbench {
         cx: &mut Cx,
         run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
-        let focus = focus_color(self.theme.mode());
         self.action(id, "", false, cx, run)
             .debug_selector(move || id.into())
             .icon_hint(tip)
@@ -488,7 +486,6 @@ impl Workbench {
             .size(px(BUTTON))
             .rounded(px(TAB_RADIUS))
             .p_0()
-            .focus_visible(move |d| d.border_2().border_color(rgb(focus)))
     }
 
     fn recent_projects(&self) -> impl Iterator<Item = MenuRow> {
@@ -613,7 +610,6 @@ impl Workbench {
 
     fn layout_control(&self, width: f32, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let focus = focus_color(self.theme.mode());
         if width == BUTTON {
             let current = match self.layout.preset {
                 LayoutPreset::Split => K::LayoutSplit,
@@ -661,7 +657,6 @@ impl Workbench {
                 .p_0()
                 .rounded(px(TAB_RADIUS))
                 .text_size(px(12.))
-                .focus_visible(move |d| d.border_2().border_color(rgb(focus)))
                 .when(active, |d| {
                     d.font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(ui.text_primary))

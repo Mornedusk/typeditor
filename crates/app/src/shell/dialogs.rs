@@ -869,7 +869,10 @@ impl Workbench {
             });
         col()
             .gap_2()
-            .child(Input::new(&self.overlay.input))
+            .child(surface::TextField(
+                self.overlay.input.clone(),
+                self.theme.mode(),
+            ))
             .when(
                 self.session
                     .project
@@ -952,7 +955,13 @@ impl Workbench {
                     Modal::Create(dir) => (K::CreateMain, div().child(dir.display().to_string())),
                     #[cfg(feature = "desktop")]
                     Modal::Url(url) => (K::OpenExternalLink, div().child(url.clone())),
-                    Modal::Number(k) => (*k, div().child(Input::new(&self.overlay.input))),
+                    Modal::Number(k) => (
+                        *k,
+                        div().child(surface::TextField(
+                            self.overlay.input.clone(),
+                            self.theme.mode(),
+                        )),
+                    ),
                     _ => unreachable!(),
                 };
                 (

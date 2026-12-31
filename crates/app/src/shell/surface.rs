@@ -3,6 +3,21 @@
 use super::*;
 use typeditor_theme::contracts::ISLAND_RADIUS;
 
+/// Keep component inputs in dialogs and prompt cards on the same focus
+/// treatment as compound fields without changing the component's sizing.
+#[derive(IntoElement)]
+pub(super) struct TextField(pub Entity<InputState>, pub ThemeMode);
+
+impl RenderOnce for TextField {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        field_border(
+            Input::new(&self.0).focus_bordered(false),
+            self.1,
+            self.0.focus_handle(cx).is_focused(w),
+        )
+    }
+}
+
 fn floating_card(theme: Theme) -> Div {
     typeditor_theme::tokens::popup_frame(theme.mode())
         .flex()
@@ -267,15 +282,13 @@ impl Workbench {
                 .tab_index(0)
                 .icon_hint(tooltip)
                 .h(px(24.))
-                .px(px(6.))
-                .border_2()
-                .border_color(transparent_black())
+                .px(px(7.))
+                .map(|d| keyboard_focus(d, self.theme.mode()))
                 .rounded(px(5.))
                 .gap(px(5.))
                 .cursor_pointer()
                 .whitespace_nowrap()
                 .hover(move |d| d.bg(rgb(hover)))
-                .focus_visible(move |d| d.border_color(rgb(ui.accent_brand)))
                 .child(chrome::icon(a.glyph, 13., ui.text_secondary))
                 .when(show_labels, |d| {
                     d.child(

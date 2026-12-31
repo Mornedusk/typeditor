@@ -54,34 +54,39 @@ fn strip() -> Div {
     div().flex().items_center().min_w_0().flex_shrink_0()
 }
 
-/// Shared keyboard focus ink for the workbench and its search fields.
-pub const fn focus_color(mode: ThemeMode) -> u32 {
-    match mode {
-        ThemeMode::Dark => mode.surfaces().focus,
-        ThemeMode::Light => 0x285CB6,
+/// Resolve focus while laying out the field, including the first frame of a
+/// newly mounted Find bar where the input may already hold keyboard focus.
+#[derive(IntoElement)]
+struct Field {
+    input: Entity<InputState>,
+    mode: ThemeMode,
+    frame: Div,
+}
+impl ParentElement for Field {
+    fn extend(&mut self, children: impl IntoIterator<Item = AnyElement>) {
+        self.frame.extend(children);
+    }
+}
+impl RenderOnce for Field {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        typeditor_theme::tokens::field_border(
+            self.frame,
+            self.mode,
+            self.input.focus_handle(cx).is_focused(w),
+        )
     }
 }
 
-/// Reserve two pixels on every side so the prefix, text and actions stay put.
-pub(super) fn field_frame<T: Styled>(frame: T, mode: ThemeMode, focused: bool, inset: f32) -> T {
-    if focused {
-        frame
-            .border_2()
-            .border_color(rgb(focus_color(mode)))
-            .px(px(inset))
-            .py_0()
-    } else {
-        frame
-            .border_1()
-            .border_color(rgb(mode.surfaces().control_border))
-            .px(px(inset + 1.))
-            .py(px(1.))
-    }
-}
-
-pub fn field(input: &Entity<InputState>, mode: ThemeMode, focused: bool) -> Div {
+pub fn field(
+    input: &Entity<InputState>,
+    mode: ThemeMode,
+    selector: &'static str,
+) -> impl IntoElement + ParentElement + use<> {
     let theme = Theme::new(mode);
-    field_frame(strip(), mode, focused, 1.)
+    let frame = strip()
+        .debug_selector(move || selector.into())
+        .px(px(2.))
+        .py(px(1.))
         .flex_1()
         .h(px(28.))
         .rounded(px(BUTTON_RADIUS))
@@ -96,7 +101,12 @@ pub fn field(input: &Entity<InputState>, mode: ThemeMode, focused: bool) -> Div 
                     .px(px(3.))
                     .py_0(),
             ),
-        )
+        );
+    Field {
+        input: input.clone(),
+        mode,
+        frame,
+    }
 }
 
 // Keep the shell's asset coverage test exhaustive as either search surface grows.
@@ -770,22 +780,18 @@ impl SearchPanel {
             )
     }
 
-    fn controls(&self, w: &Window, cx: &Cx) -> Div {
+    fn controls(&self, cx: &Cx) -> Div {
         let field_at = |i: usize| {
             field(
                 &self.inputs[i],
                 self.mode,
-                self.inputs[i].focus_handle(cx).is_focused(w),
-            )
-            .debug_selector(move || {
                 [
                     "search-query",
                     "search-replacement",
                     "search-include",
                     "search-exclude",
-                ][i]
-                    .into()
-            })
+                ][i],
+            )
         };
         let mut query = field_at(0);
         for (id, mark, k, on) in [
@@ -1174,7 +1180,7 @@ impl SearchPanel {
 }
 
 impl Render for SearchPanel {
-    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let ui = *Theme::new(self.mode).ui();
         div()
             .flex()
@@ -1205,7 +1211,7 @@ impl Render for SearchPanel {
                 cx.stop_propagation();
             }))
             .child(self.header(cx))
-            .child(self.controls(w, cx))
+            .child(self.controls(cx))
             .when(!self.results.rows.is_empty(), |d| {
                 d.child(
                     div()

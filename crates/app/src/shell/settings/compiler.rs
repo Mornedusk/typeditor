@@ -92,17 +92,17 @@ impl Workbench {
         col()
             .map(|column| {
                 if editing {
-                    column.child(
+                    column.child(div().debug_selector(|| "editing-path".into()).child(
                         controls::input_frame(&self.overlay.input, mode).suffix(Some(suffix)),
-                    )
+                    ))
                 } else {
                     let id = SharedString::from(format!("path-{field:?}"));
-                    let value = if enabled {
+                    let frame = if enabled {
                         row()
                             .id(id)
                             .tab_index(0)
                             .cursor_text()
-                            .focus_visible(move |d| d.shadow(controls::focus_ring(mode)))
+                            .focus_visible(move |d| focus_ring(d, mode))
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                             .on_click(cx.listener(move |s, _, w, cx| s.start_edit(field, w, cx)))
                     } else {
@@ -114,25 +114,24 @@ impl Workbench {
                         colors.input_bg
                     };
                     column.child(
-                        controls::field_frame(mode, fill, enabled)
+                        frame
+                            .debug_selector(move || format!("path-{field:?}"))
+                            .map(|d| controls::property_frame(d, mode, fill))
+                            .text_size(px(12.))
                             .child(
-                                value
-                                    .debug_selector(move || format!("path-{field:?}"))
-                                    .h_full()
+                                div()
                                     .flex_1()
                                     .min_w_0()
                                     .px(px(7.))
-                                    .rounded(px(ROW_RADIUS - 1.))
-                                    .text_size(px(12.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_ellipsis_middle()
-                                            .child(label),
-                                    ),
+                                    .truncate()
+                                    .text_ellipsis_middle()
+                                    .child(label),
                             )
-                            .child(suffix),
+                            .child(
+                                suffix
+                                    .id("path-actions")
+                                    .on_click(|_, _, cx| cx.stop_propagation()),
+                            ),
                     )
                 }
             })
@@ -174,7 +173,12 @@ impl Workbench {
                 d.child(self.source_choices(field, cx))
             })
     }
-    pub(super) fn font_directories(&self, layout: ui::SheetLayout, w: &Window, cx: &mut Cx) -> Div {
+    pub(super) fn font_directories(
+        &self,
+        layout: ui::SheetLayout,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Div {
         let c = &self.settings;
         let i = c.dialog.font_index;
         let no_dir = (i >= c.font_paths.len()).then_some(L::NoFontDirectory);
@@ -253,6 +257,7 @@ impl Workbench {
                         field: Field::Check(Check::FontPath),
                         ..entry
                     },
+                    w,
                     cx,
                 ))
                 .child(self.font_report(path, w, cx))

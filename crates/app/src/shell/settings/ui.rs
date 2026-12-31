@@ -495,7 +495,10 @@ impl Workbench {
                     .aria_label(label)
                     .with_parts(|input| {
                         input
-                            .prefix(chrome::icon("search", 14., ui.text_secondary))
+                            .prefix(
+                                chrome::icon("search", 14., ui.text_secondary)
+                                    .debug_selector(|| "settings-search-icon".into()),
+                            )
                             .when(filtered, |d| {
                                 d.suffix(
                                     self.form_button(
@@ -748,7 +751,6 @@ impl Workbench {
                 .border_1()
                 .border_color(rgb(s.control_border))
                 .text_color(rgb(ui.text_primary))
-                .focus_visible(move |d| d.shadow(controls::focus_ring(mode)))
                 .px(px(12.)),
             )
             .child(spacer())
@@ -763,7 +765,7 @@ impl Workbench {
                     .justify_center()
                     .child(self.settings.label(L::Done))
                     .on_click(cx.listener(|s, _, w, cx| s.finish_settings(w, cx)))
-                    .focus_visible(move |d| d.shadow(controls::focus_ring(mode)))
+                    .map(|d| keyboard_focus(d, mode))
                     .debug_selector(|| "settings-done".into())
                     .tab_index(0)
                     .px(px(12.))
@@ -1046,7 +1048,7 @@ impl Workbench {
                 );
             }
             let content = match entry.field {
-                Field::Check(c) => self.check_row(c, entry, cx),
+                Field::Check(c) => self.check_row(c, entry, w, cx),
                 Field::Fonts => self.font_directories(layout, w, cx),
                 Field::Shortcut(i) => self.shortcut_line(
                     layout,
@@ -1256,7 +1258,7 @@ impl Workbench {
     }
 }
 
-// Keep the ring plus two pixels of clearance inside the viewport. Only
+// Keep the focus halo inside the viewport. Only
 // entering a slot scrolls it into view, so wheel scrolling remains free.
 fn focus_slot(
     field: Field,
@@ -1296,7 +1298,7 @@ fn focus_slot(
                     return;
                 };
                 let view = scroll.bounds();
-                let gap = px(METRICS.focus_ring_width + 2.);
+                let gap = px(typeditor_theme::tokens::FOCUS_CLEARANCE);
                 let delta = if bounds.top() < view.top() + gap {
                     view.top() + gap - bounds.top()
                 } else if bounds.bottom() > view.bottom() - gap {

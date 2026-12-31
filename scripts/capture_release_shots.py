@@ -57,6 +57,7 @@ def parse_args(argv=None):
     default = ROOT / "target" / "release" / executable("typeditor", platform.system())
     parser.add_argument("--binary", type=Path, default=default)
     parser.add_argument("--project", type=Path, help=".typ entry or project directory")
+    parser.add_argument("--root", type=Path, help="optional project root directory passed via --root")
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--themes", choices=THEMES, nargs="+", default=THEMES)
     parser.add_argument("--states", choices=STATES, nargs="+", default=DEFAULT_STATES)
@@ -591,7 +592,7 @@ def transition(desktop, args, state):
 
 def capture_theme(args, system, theme, shots):
     backend = {"Windows": Windows, "Linux": X11, "Darwin": Mac}[system]
-    with tempfile.TemporaryDirectory(prefix="typeditor-shots-") as directory:
+    with tempfile.TemporaryDirectory(prefix="typeditor-shots-", ignore_cleanup_errors=True) as directory:
         root = Path(directory).resolve()
         env, settings = profile(root, system, os.environ)
         settings.parent.mkdir(parents=True)
@@ -600,7 +601,10 @@ def capture_theme(args, system, theme, shots):
         # AppSettings reads light (boolean) and has no window geometry fields.
         settings.write_text(json.dumps({"light": theme == "light", "auto_save": False}), encoding="utf-8")
         desktop = backend(env)
-        command = [str(args.binary), "--", str(args.project)]
+        command = [str(args.binary)]
+        if args.root:
+            command.extend(["--root", str(args.root)])
+        command.extend(["--", str(args.project)])
         started = time.monotonic()
         with desktop.process(command, env) as pid:
             desktop.attach(pid, args.width, args.height)
@@ -650,6 +654,12 @@ def audit(args):
             raise ValueError(f"missing, empty or non-executable: {file}")
 
     out = args.out_dir = args.out_dir.expanduser().resolve()
+    if args.root:
+        root_dir = args.root = args.root.expanduser().resolve(strict=True)
+        if not root_dir.is_dir():
+            raise ValueError("--root must be an existing directory")
+        if out.is_relative_to(root_dir):
+            raise ValueError("choose an output directory outside the read-only project root")
     if args.project:
         project = args.project = args.project.expanduser().resolve(strict=True)
         if not project.is_dir() and not (project.is_file() and project.suffix.lower() == ".typ"):

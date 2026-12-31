@@ -33,7 +33,7 @@
 ## Features
 
 - **Read equations and references in place.** See inline vector math, `@cite` bibliography badges, `@label` references and `#footnote` chips. Move the caret into a chip to edit its source. Typst-aware pairing inserts both dollar signs (`$|$`). During Chinese and English input, IME preedit keeps highlighting, hints and folds aligned.
-- **Navigate a long manuscript.** Press **F4** to locate the caret on the page with a 950 ms vermilion marker. Click the preview to jump back to the source. Typing moves the preview without flashing a marker. Tinymist-inspired Quiet Preview keeps the last valid pages at full brightness while you fix a compilation error.
+- **Navigate a long manuscript.** Click in the editor or press **F4** to locate the caret on the page with a 950 ms vermilion marker. Click the preview to jump back to the source. Typing moves the preview without flashing a marker. Tinymist-inspired Quiet Preview keeps the last valid pages at full brightness while you fix a compilation error.
 - **Refactor across chapters.** [Tinymist](#tinymist-lsp) supplies completion, documentation, inferred hints and cross-file navigation. Rename a symbol across multiple files and undo the change in one step.
 - **Search unsaved changes.** VS Code–style workspace search uses ripgrep’s `grep-searcher` and `ignore::WalkParallel` across CPU cores. Open buffers take precedence over disk. Review regex captures, apply Preserve Case (`AB`) and replace selected matches. BLAKE3 checks reject stale results before writing. Each file replacement is atomic.
 - **Review AI suggestions.** Attach an `@file` or selection as an inline chip. Antigravity (AGY) and DSH use ACP, Codex uses App-Server, and Custom supports a CLI fallback. Persistent bidirectional JSON-RPC sessions relay tool calls and approvals. Read streaming math, Markdown reasoning and code with Syntect’s 75 bundled syntaxes, expand tool cards and review individual diff hunks.
@@ -132,7 +132,7 @@ cargo test --locked -p typeditor-core --lib search::tests -- --nocapture --test-
 
 ## Design & Credits
 
-Typeditor models its desktop controls directly on **JetBrains New UI** in **CLion** and **IntelliJ IDEA**. The Obsidian Dark palette runs from `#111215` to `#292B32`. The design goal is to keep over 95% of the chrome neutral and reserve color for 6 px activity-rail status dots, full-color provider icons and the geometric [Te_ badge](crates/app/assets/icons/mark-brand.svg). The ☰ menu collapses to save space. A searchable tree groups related settings.
+Typeditor models its desktop controls directly on **JetBrains New UI** in **CLion** and **IntelliJ IDEA**. The Obsidian Dark palette runs from `#111215` to `#292B32` with calm gunmetal resting borders (`#4E525B`). The design keeps over 95% of the chrome neutral and reserves color for balanced four-corner accents (deterministic project avatars, hollow-to-solid emerald compile button, status bar diagnostic and latency signals), 6 px activity-rail status dots, full-color AI provider icons, and the geometric [Te_ badge](crates/app/assets/icons/mark-brand.svg). The ☰ menu collapses into a cascading flyout to save space, and a searchable collapsible tree groups related settings.
 
 Editing and search draw on **VS Code**. **Zed / GPUI** inspired the GPU-native architecture, and **Orca** inspired the resource HUD.
 

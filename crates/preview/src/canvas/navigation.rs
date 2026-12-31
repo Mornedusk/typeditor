@@ -49,24 +49,31 @@ impl Chapters {
     }
 }
 
+/// Keep pointer coordinates only. A new layout or viewport can change both
+/// the thumb travel and the document range before the next pointer event.
 pub(super) struct Scrub {
     grab: f32,
-    thumb: ScrollbarThumb,
-    range: f64,
+    pub(super) y: f32,
 }
 
 impl Scrub {
-    pub(super) fn new(thumb: ScrollbarThumb, y: f32, range: f64) -> Self {
+    pub(super) fn new(thumb: ScrollbarThumb, y: f32) -> Self {
         let grab = if (thumb.top..=thumb.top + thumb.height).contains(&y) {
             y - thumb.top
         } else {
             thumb.height / 2.
         };
-        Self { grab, thumb, range }
+        Self { grab, y }
     }
 
-    pub(super) fn offset(&self, y: f32) -> f64 {
-        self.thumb.progress(y, self.grab) * self.range
+    pub(super) fn offset(&self, height: f64, current: f64, content: f64) -> Option<f64> {
+        let thumb = ScrollbarThumb::layout(height as f32, current, content);
+        if thumb.height <= 0. {
+            return None;
+        }
+        let range = (content - height).max(0.);
+        let grab = self.grab.clamp(0., thumb.height);
+        Some(thumb.progress(self.y, grab) * range)
     }
 }
 
@@ -328,9 +335,6 @@ impl Navigation {
     }
 
     pub fn resize(&mut self, width: f64, height: f64, scale: f64) -> bool {
-        if self.scrubbing() {
-            return false;
-        }
         let mut view = self.view;
         view.width = width;
         view.height = height;
@@ -356,14 +360,22 @@ impl Navigation {
             view.scroll_x = (self.layout.extent(view).0 - width).max(0.) / 2.;
             self.layout.clamp(view)
         };
-        self.center_fit();
+        self.reconcile_geometry();
         self.invalidate();
         true
     }
 
-    fn center_fit(&mut self) {
+    fn reconcile_geometry(&mut self) {
+        let (width, content) = self.layout.extent(self.view);
         if self.zoom_mode != ZoomMode::Fixed {
-            self.view.scroll_x = (self.layout.extent(self.view).0 - self.view.width).max(0.) / 2.;
+            self.view.scroll_x = (width - self.view.width).max(0.) / 2.;
+        }
+        if let Some(scrub) = &self.scrub {
+            let offset = scrub.offset(self.view.height, self.view.scroll_y, content);
+            self.view.scroll_y = offset.unwrap_or(0.);
+            if offset.is_none() {
+                self.release();
+            }
         }
     }
 
@@ -381,18 +393,23 @@ impl Navigation {
 
     pub fn begin_scrub(&mut self, y: f64, now: u64) {
         if let Some(thumb) = self.thumb().filter(|t| t.travel > 0.) {
-            self.scrub = Some(Scrub::new(
-                thumb,
-                y as f32,
-                self.layout.extent(self.view).1 - self.view.height,
-            ));
+            self.scrub = Some(Scrub::new(thumb, y as f32));
             self.drag(y, now);
         }
     }
 
     pub fn drag(&mut self, y: f64, now: u64) {
-        if let Some(scrub) = &self.scrub {
-            self.scroll(0., scrub.offset(y as f32) - self.view.scroll_y, now);
+        if let Some(scrub) = &mut self.scrub {
+            scrub.y = y as f32;
+            let offset = scrub.offset(
+                self.view.height,
+                self.view.scroll_y,
+                self.layout.extent(self.view).1,
+            );
+            self.scroll_to(self.view.scroll_x, offset.unwrap_or(0.), now);
+            if offset.is_none() {
+                self.release();
+            }
         }
     }
 
@@ -406,6 +423,11 @@ impl Navigation {
     }
 
     pub fn scroll(&mut self, dx: f64, dy: f64, now: u64) {
+        self.scroll_to(self.view.scroll_x + dx, self.view.scroll_y + dy, now);
+    }
+
+    fn scroll_to(&mut self, scroll_x: f64, scroll_y: f64, now: u64) {
+        let dy = scroll_y - self.view.scroll_y;
         if self.sync == SyncLockState::Following {
             self.sync = SyncLockState::PausedByScroll;
         }
@@ -417,8 +439,8 @@ impl Navigation {
         self.velocity = dy / self.view.height.max(1.) * 1000. / elapsed as f64;
         self.scrolled = Some(now);
         self.view = self.layout.clamp(Viewport {
-            scroll_x: self.view.scroll_x + dx,
-            scroll_y: self.view.scroll_y + dy,
+            scroll_x,
+            scroll_y,
             ..self.view
         });
         self.invalidate();
@@ -615,7 +637,7 @@ impl Navigation {
             self.view.scroll_x = (self.layout.extent(self.view).0 - self.view.width).max(0.) / 2.;
             self.layout.clamp(self.view)
         };
-        self.center_fit();
+        self.reconcile_geometry();
         self.motion = None;
         self.set_beacon(None);
         self.automatic = false;

@@ -1005,6 +1005,139 @@ pub(super) mod compile_status {
         }
     }
 
+    fn scrub_across_geometry_change(
+        rail: bool,
+        initial_pages: usize,
+        initial_height: f32,
+        pages: usize,
+    ) {
+        use gpui::{MouseButton, point};
+
+        let (mut app, mut visual, canvas) = pending();
+        let pane = |v: &PreviewCanvas| if rail { v.area.strip } else { v.area.paper };
+        let thumb = |v: &PreviewCanvas| {
+            if rail {
+                v.strip.thumb(v.total_pages(), v.area.strip_height())
+            } else {
+                v.nav.thumb()
+            }
+        };
+        // Allow for the toolbar and the paper well's bottom inset.
+        let chrome =
+            visual.update(|w, cx| w.viewport_size().height - pane(canvas.read(cx)).size.height);
+        visual.simulate_resize(size(px(600.), px(initial_height) + chrome));
+        canvas.update(&mut app, |v, cx| {
+            v.nav.reduced = true;
+            v.set_thumbnails(rail);
+            v.publish(Some(sized_snapshot(&vec![(595., 842.); initial_pages])));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| thumb(v).is_some());
+        let start = app.read(|cx| {
+            let v = canvas.read(cx);
+            let area = pane(v);
+            assert_eq!(area.size.height, px(initial_height));
+            let t = thumb(v).unwrap();
+            point(
+                area.right() - px(4.),
+                area.top() + px(t.top + t.height - 1.),
+            )
+        });
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            start + point(px(0.), px(75.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            assert!(if rail {
+                v.strip.scrubbing()
+            } else {
+                v.nav.scrubbing()
+            });
+            assert!(thumb(v).unwrap().top > 0.);
+        });
+        if initial_pages != pages {
+            // Two short pages fit the paper viewport as well as the rail.
+            let page_height = if pages == 2 { 80. } else { 842. };
+            canvas.update(&mut app, |v, cx| {
+                v.publish(Some(colored_snapshot(
+                    &vec![(595., page_height); pages],
+                    2,
+                    71,
+                )));
+                cx.notify();
+            });
+            wait_for(&mut visual, &canvas, |v| v.total_pages() == pages as u32);
+        } else {
+            visual.simulate_resize(size(px(600.), px(440.) + chrome));
+            visual.run_until_parked();
+        }
+        let bottom = app.read(|cx| {
+            let v = canvas.read(cx);
+            if pages == 2 {
+                assert!(!v.nav.scrubbing() && !v.strip.scrubbing());
+                assert_eq!(v.nav.view.scroll_y, 0.);
+                assert_eq!(v.strip.scroll_offset(), 0.);
+            }
+            let area = pane(v);
+            assert_eq!(area.size.height, px(440.));
+            point(area.right() - px(4.), area.bottom())
+        });
+        visual.simulate_mouse_move(bottom, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            if pages == 2 {
+                assert!(thumb(v).is_none());
+                assert!(!v.nav.scrubbing() && !v.strip.scrubbing());
+                assert_eq!(v.nav.view.scroll_y, 0.);
+                assert_eq!(v.strip.scroll_offset(), 0.);
+            } else {
+                let t = thumb(v).unwrap();
+                assert_eq!(t.top, t.travel);
+                if rail {
+                    assert!(v.strip.scrubbing());
+                    assert_eq!(v.strip.scroll_offset(), 22. * 146. - v.area.strip_height());
+                    assert_eq!(v.strip.hit(v.area.strip_height() - 1., 22), Some(22));
+                } else {
+                    assert!(v.nav.scrubbing());
+                    let view = v.nav.view;
+                    assert_eq!(view.height, 440.);
+                    assert_eq!(view.scroll_y, v.nav.layout.extent(view).1 - view.height);
+                    assert_eq!(v.current_page(), Some(22));
+                }
+            }
+        });
+        visual.simulate_mouse_up(bottom, MouseButton::Left, Default::default());
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            assert!(!v.nav.scrubbing() && !v.strip.scrubbing());
+        });
+    }
+
+    #[test]
+    fn scrub_reaches_last_page_after_document_growth() {
+        for rail in [true, false] {
+            scrub_across_geometry_change(rail, 11, 440., 22);
+        }
+    }
+
+    #[test]
+    fn scrub_reaches_last_page_after_viewport_resize() {
+        for rail in [true, false] {
+            scrub_across_geometry_change(rail, 22, 860., 22);
+        }
+    }
+
+    #[test]
+    fn scrub_ends_when_recompiled_document_fits() {
+        for rail in [true, false] {
+            scrub_across_geometry_change(rail, 22, 440., 2);
+        }
+    }
+
     #[test]
     fn preview_track_captures_only_its_width_and_releases_outside() {
         use gpui::{MouseButton, point};
@@ -1146,12 +1279,16 @@ fn same_point_survives_zoom_and_dpi_change_near_tail() {
 }
 
 #[test]
-fn scrub_freezes_geometry_and_requests_only_landing() {
+fn scrub_tracks_geometry_and_requests_only_landing() {
     let mut nav = nav(3000);
     assert_eq!(nav.thumb().unwrap().height, 28.);
     nav.begin_scrub(2., 0);
     assert!(nav.scrubbing());
-    assert!(!nav.resize(1000., 400., 2.));
+    assert!(nav.resize(1000., 400., 2.));
+    assert_eq!(
+        (nav.view.width, nav.view.height, nav.scale),
+        (1000., 400., 2.)
+    );
     nav.drag(350., 40);
     assert_eq!(nav.target, None);
     assert_eq!(nav.sync, SyncLockState::PausedByScroll);

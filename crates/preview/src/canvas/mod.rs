@@ -503,11 +503,14 @@ impl PreviewCanvas {
             })
             .detach();
         }
-        if self.nav.scrubbing() {
-            return;
-        }
         if let Some(book) = self.prepared.take() {
-            let anchor = self.nav.center_anchor();
+            // The live pointer owns the landing until release. A late digest
+            // match must not pull a scrub back to its pre-build anchor.
+            let anchor = if self.nav.scrubbing() {
+                None
+            } else {
+                self.nav.center_anchor()
+            };
             let digest = anchor.and_then(|a| self.engine.digest(a.page_1based));
             self.nav.replace(book.layout.clone(), None, None);
             self.restore = anchor.zip(digest).map(|(a, d)| (self.nav.epoch, a, d));
@@ -515,7 +518,9 @@ impl PreviewCanvas {
             if let Some(old) = self.book.replace(book) {
                 cx.background_spawn(async move { drop(old) }).detach();
             }
-            self.nav.target = self.nav.current();
+            if !self.nav.scrubbing() {
+                self.nav.target = self.nav.current();
+            }
             self.apply_pending();
         }
     }

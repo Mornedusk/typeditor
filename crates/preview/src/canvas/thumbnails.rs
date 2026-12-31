@@ -38,25 +38,37 @@ impl Strip {
         (self.open && thumb.height > 0.).then_some(thumb)
     }
 
+    #[cfg(test)]
+    pub(super) fn scroll_offset(&self) -> f64 {
+        self.offset
+    }
+
     pub fn scrubbing(&self) -> bool {
         self.scrub.is_some()
     }
 
     pub fn begin_scrub(&mut self, thumb: ScrollbarThumb, y: f32, total: u32, height: f64) {
         if thumb.travel > 0. {
-            self.scrub = Some(navigation::Scrub::new(
-                thumb,
-                y,
-                ROW * f64::from(total) - height,
-            ));
-            self.drag(y, false);
+            self.scrub = Some(navigation::Scrub::new(thumb, y));
+            self.update_scrub(total, height);
         }
     }
 
-    pub fn drag(&mut self, y: f32, release: bool) {
-        if let Some(scrub) = &self.scrub {
-            self.offset = scrub.offset(y);
+    pub fn drag(&mut self, y: f32, total: u32, height: f64, release: bool) {
+        if let Some(scrub) = &mut self.scrub {
+            scrub.y = y;
+            self.update_scrub(total, height);
             if release {
+                self.scrub = None;
+            }
+        }
+    }
+
+    fn update_scrub(&mut self, total: u32, height: f64) {
+        if let Some(scrub) = &self.scrub {
+            let offset = scrub.offset(height, self.offset, ROW * f64::from(total));
+            self.offset = offset.unwrap_or(0.);
+            if offset.is_none() {
                 self.scrub = None;
             }
         }
@@ -70,8 +82,10 @@ impl Strip {
         if !self.open {
             return;
         }
-        if ROW * f64::from(total) <= height {
-            self.scrub = None;
+        if self.scrubbing() {
+            self.focused = page;
+            self.update_scrub(total, height);
+            return;
         }
         if let Some(page) = page
             && self.focused != Some(page)

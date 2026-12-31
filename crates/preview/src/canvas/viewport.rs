@@ -290,8 +290,12 @@ impl PreviewCanvas {
 
     fn drag_scrollbar(&mut self, pos: Point<Pixels>, release: bool) {
         if self.strip.scrubbing() {
-            self.strip
-                .drag(f32::from(pos.y - self.area.strip.top()), release);
+            self.strip.drag(
+                f32::from(pos.y - self.area.strip.top()),
+                self.total_pages(),
+                self.area.strip_height(),
+                release,
+            );
             self.last_demand = None;
         } else {
             let (_, y) = self.local(pos);

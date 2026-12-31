@@ -124,8 +124,8 @@ impl Theme {
     }
 }
 
-pub const RAIL_BUTTON_SIZE: f32 = 32.;
-pub const RAIL_ICON_SIZE: f32 = 20.;
+pub const RAIL_BUTTON_SIZE: f32 = 34.;
+pub const RAIL_ICON_SIZE: f32 = 22.;
 pub const FRAME_INSET_Y: f32 = 3.;
 /// The track nests inside the 36 px slot. Its inset is independent of the
 /// padding around each segment's text.

@@ -68,7 +68,7 @@ const FRAMEWORK_ICONS: &[(&str, &str)] = &[
     ("close", "M4 4l8 8M4 12L12 4"),
     (
         "search",
-        "M11.5 7a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M10 10l4 4",
+        "M12 6.75a5.25 5.25 0 1 1-10.5 0 5.25 5.25 0 1 1 10.5 0ZM10.5 10.5l4 4",
     ),
     ("x", "M4 4l8 8M4 12L12 4"),
     ("chevron-down", "M3.5 6l4.5 4.5 4.5-4.5"),
@@ -191,10 +191,7 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "M1.5 3.5h13v9h-13zM4 6h.2M6.5 6h.2M9 6h.2M11.5 6h.2M4 8.5h.2M6.5 8.5h.2M9 8.5h.2M11.5 8.5h.2M5.5 10.5h5",
     ),
     ("diff", "M2 2h12v12H2zM4.5 5.5h3M6 4v3M8.5 10.5h3"),
-    (
-        "files",
-        "M6 2h4.5l2.5 2.5v7.5H6z M10.5 2v3.5h2.5 M3.5 4.5H2.5v9.5h7.5v-0.5",
-    ),
+    ("files", "M5 1.5h6l3 3v7H5zM10.5 1.5V5H14M2 4.5v10h9"),
     (
         "document",
         "M3.5 2h6l3.5 3.5v8.5H3.5zM9.5 2v4h3.5M5.5 8h5.5M5.5 10.5h3.5",
@@ -220,15 +217,18 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
         "file-typst",
         "M3.5 1.5H9.5L12.5 4.5V14.5H3.5ZM9.5 1.5V4.5H12.5M5.5 7.5H10.5M8 7.5V12",
     ),
-    ("outline", "M2 2v5m4-5v5M2 4.5h4M9 3h5M9 6h3M4 9v3h3M9 12h5"),
+    (
+        "outline",
+        "M1.5 2v5.5M6 2v5.5M1.5 4.75H6M9 3h5.5M9 6.5h3.5M3.75 10v3.5H6M9 13.5h5.5",
+    ),
     (
         "packages",
-        "M2 4.5l6-3.5 6 3.5v6.5l-6 3.5-6-3.5z M2 4.5l6 3.5 6-3.5M8 8v6.5M5 3l6 3.5",
+        "M1.5 5 8 1.5 14.5 5v6L8 14.5 1.5 11zM1.5 5 8 8.5 14.5 5M8 8.5v6M4.75 3.25l6.5 3.5",
     ),
-    ("symbols", "M12.5 4.5V2.5H3.5l5.5 5.5-5.5 5.5h9.5v-2"),
+    ("symbols", "M13.5 4V1.5h-11L9 8l-6.5 6.5h11V12"),
     (
         "settings",
-        "M6.5 1.5h3L10 3l2 1 1.5-.5L15 6l-1.5 1v2l1.5 1-1.5 2.5L12 12l-2 1-.5 1.5h-3L6 13l-2-1-1.5.5L1 10l1.5-1V7L1 6l1.5-2.5L4 4l2-1zM10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0",
+        "M6.5 1.5h3L10 3l1.5 1 1.5-.5L14.5 6 13 7v2l1.5 1-1.5 2.5-1.5-.5-1.5 1-.5 1.5h-3L6 13l-1.5-1-1.5.5L1.5 10 3 9V7L1.5 6 3 3.5l1.5.5L6 3zM10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z",
     ),
     ("pin", "M5.5 2h5.5m-4.5 0v4.5l-2 2.5h8l-2-2.5V2m-2 7.5v4.5"),
     (
@@ -332,15 +332,15 @@ const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ),
     (
         "problems",
-        "M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 1 1 0-13M8 4.5v4M8 11v.2",
+        "M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 1 1 0-13ZM8 4.5v4.25M8 11.25v.25",
     ),
     (
         "build-log",
-        "M3 1.5h7l3 3v10H3zM10 1.5v3.5h3M5.5 7h5M5.5 9.5h5M5.5 12h3",
+        "M2.5 1.5H10L13.5 5v9.5h-11zM10 1.5V5h3.5M5 6h2.5M5 9h6M5 12h4.5",
     ),
     (
         "lsp",
-        "M6 4a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM4 6v4q0 2 2 2h4M6 4h3",
+        "M6 3.75a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 1 1 4.5 0ZM14.5 12.25a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 1 1 4.5 0ZM3.75 6v4q0 2.25 2.25 2.25h4M6 3.75h4",
     ),
     ("references", "M2 2h7v5H2zM4 7v4q0 1 1 1h3M8 9h6v5H8z"),
     ("warning", "M1 14L8 2l7 12zM8 6v3M8 11.5v.2"),
@@ -397,6 +397,10 @@ fn mask_svg(id: &str, path: &str) -> Vec<u8> {
         }
         "dirty" | "play" | "stop" | "radio" | "more-horizontal" | "main-mark" => {
             r#"fill="black" stroke="none""#
+        }
+        "files" | "search" | "outline" | "packages" | "symbols" | "problems" | "build-log"
+        | "lsp" | "settings" => {
+            r#"fill="none" stroke="black" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round""#
         }
         _ => {
             r#"fill="none" stroke="black" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round""#
@@ -459,10 +463,23 @@ fn optical_masks_are_addressable_and_unique() {
             .load(&format!("icons/{id}.svg"))
             .expect("load")
             .expect("known id");
+        let rail = matches!(
+            id,
+            "files"
+                | "search"
+                | "outline"
+                | "packages"
+                | "symbols"
+                | "problems"
+                | "build-log"
+                | "lsp"
+                | "settings"
+        );
+        let edge = DevicePixels(if rail { 22 } else { 16 });
         let raster = renderer
             .render_parsed(
                 &renderer.parse_svg(&mask).expect("valid SVG"),
-                SvgSize::ExactSize(size(DevicePixels(16), DevicePixels(16))),
+                SvgSize::ExactSize(size(edge, edge)),
             )
             .expect("rasterize vector mask");
         assert!(
@@ -497,9 +514,20 @@ fn optical_masks_are_addressable_and_unique() {
                 assert!(source.contains(attr), "{id}: {attr}");
             }
         } else {
+            let stroke = if rail {
+                let [left, top, right, bottom] = mask_bounds(&raster, 22);
+                assert!(
+                    left > 0 && top > 0 && right < 21 && bottom < 21,
+                    "{id} clipped"
+                );
+                assert!((right - left).max(bottom - top) >= 18, "{id} undersized");
+                r#"stroke-width="1.2""#
+            } else {
+                r#"stroke-width="1.5""#
+            };
             for attr in [
                 r#"fill="none""#,
-                r#"stroke-width="1.5""#,
+                stroke,
                 r#"stroke-linejoin="round""#,
                 r#"stroke-linecap="round""#,
             ] {
@@ -532,11 +560,17 @@ fn brand_artwork_retains_its_original_fills() -> gpui::Result<()> {
         &renderer.parse_svg(MARK)?,
         SvgSize::ExactSize(size(edge, edge)),
     )?;
+    assert_eq!(mask_bounds(&image, 16), [1, 2, 13, 13]);
+    Ok(())
+}
+
+#[cfg(test)]
+fn mask_bounds(image: &RenderImage, edge: usize) -> [usize; 4] {
     let pixels = image.as_bytes(0).expect("monochrome frame");
-    let mut bounds = [16, 16, 0, 0];
+    let mut bounds = [edge, edge, 0, 0];
     for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         if pixel[3] >= 128 {
-            let (x, y) = (i % 16, i / 16);
+            let (x, y) = (i % edge, i / edge);
             bounds = [
                 bounds[0].min(x),
                 bounds[1].min(y),
@@ -545,8 +579,7 @@ fn brand_artwork_retains_its_original_fills() -> gpui::Result<()> {
             ];
         }
     }
-    assert_eq!(bounds, [1, 2, 13, 13]);
-    Ok(())
+    bounds
 }
 
 #[test]

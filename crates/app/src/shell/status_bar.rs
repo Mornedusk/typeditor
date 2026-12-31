@@ -26,6 +26,28 @@ fn diagnostic_count(count: usize, color: u32) -> Div {
         .child(count.to_string())
 }
 
+/// Compiler state belongs to the glyph and tooltip. Only frame samples
+/// carry a budget color, even while the compiler is running or paused.
+fn latency_readout(
+    theme: Theme,
+    live: Option<f64>,
+    last_build: Option<f64>,
+) -> Option<(String, u32)> {
+    let Some(ms) = live else {
+        return last_build.map(|ms| (format!("{ms:.0} ms"), theme.ui().text_secondary));
+    };
+    let palette = theme.mode().surfaces();
+    let ink = if ms <= perf_hud::UI_BUDGET_MS {
+        palette.emerald
+    } else if ms <= 8.3 {
+        palette.amber
+    } else {
+        palette.crimson
+    };
+    let precision = usize::from(ms < 10.);
+    Some((format!("{ms:.precision$} ms"), ink))
+}
+
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn status_accents_keep_zero_counts_quiet_and_latency_readable() {
@@ -37,7 +59,6 @@ fn status_accents_keep_zero_counts_quiet_and_latency_readable() {
         assert_eq!(diagnostic_colors(theme, 0, 0), [neutral; 2]);
         assert_eq!(diagnostic_colors(theme, 1, 0), [p.crimson, neutral]);
         assert_eq!(diagnostic_colors(theme, 0, 2), [neutral, p.amber]);
-        let success = CompileState::Success((BuildId::new(1, 1), 1), 147.);
         for (ms, caption, color) in [
             (0., "0.0 ms", p.emerald),
             (1.2, "1.2 ms", p.emerald),
@@ -49,29 +70,22 @@ fn status_accents_keep_zero_counts_quiet_and_latency_readable() {
             (12.3, "12 ms", p.crimson),
         ] {
             assert_eq!(
-                success.readout(theme, "147 ms".into(), Some(ms)),
-                (caption.into(), color)
+                latency_readout(theme, Some(ms), Some(147.)),
+                Some((caption.into(), color))
             );
             for bg in [theme.ui().bg_window, theme.ui().bg_sidebar] {
                 assert!(super::tests::contrast(color, bg) >= 4.5);
             }
         }
         assert_eq!(
-            success.readout(theme, "147 ms".into(), None),
-            ("147 ms".into(), neutral)
+            latency_readout(theme, None, Some(147.)),
+            Some(("147 ms".into(), neutral))
         );
-        for (state, caption, color) in [
-            (CompileState::Failure, "3 errors", p.crimson),
-            (CompileState::Busy, "Compiling", neutral),
-            (CompileState::Paused, "Paused", neutral),
-            (CompileState::Deferred, "Deferred", neutral),
-            (CompileState::Waiting, "Waiting", neutral),
-        ] {
-            assert_eq!(
-                state.readout(theme, caption.into(), Some(1.2)),
-                (caption.into(), color)
-            );
-        }
+        assert_eq!(latency_readout(theme, None, None), None);
+        assert_eq!(
+            latency_readout(theme, Some(1.2), None),
+            Some(("1.2 ms".into(), p.emerald))
+        );
     }
 }
 
@@ -143,27 +157,6 @@ impl CompileState {
         }
     }
 
-    /// The build log keeps the compiler caption. Only a successful status
-    /// readout can give its place to a measured UI frame.
-    fn readout(self, theme: Theme, caption: String, live: Option<f64>) -> (String, u32) {
-        let palette = theme.mode().surfaces();
-        match (self, live) {
-            (Self::Success(..), Some(ms)) => {
-                let ink = if ms <= perf_hud::UI_BUDGET_MS {
-                    palette.emerald
-                } else if ms <= 8.3 {
-                    palette.amber
-                } else {
-                    palette.crimson
-                };
-                let precision = usize::from(ms < 10.);
-                (format!("{ms:.precision$} ms"), ink)
-            }
-            (Self::Failure, _) => (caption, palette.crimson),
-            _ => (caption, theme.ui().text_secondary),
-        }
-    }
-
     fn icon(self, theme: Theme, feedback: &CompileFeedback) -> (&'static str, u32) {
         let ui = theme.ui();
         match self {
@@ -213,6 +206,10 @@ fn compile_success_expires_once_and_never_replays_on_redraw_or_cancellation() {
                 assert_eq!(
                     CompileState::Failure.icon(theme, feedback),
                     ("error", theme.ui().diagnostic_error)
+                );
+                assert_eq!(
+                    CompileState::Paused.icon(theme, feedback),
+                    ("memory", theme.ui().diagnostic_warning)
                 );
             }
         });
@@ -272,17 +269,26 @@ impl Workbench {
             CompileState::Deferred => self.t(K::CompileDeferred),
             CompileState::Busy => self.t(K::Compiling),
             CompileState::Waiting => self.t(K::WaitingForBuild),
-            CompileState::Failure => self.current_counts(p).map_or_else(
-                || self.t(K::CompileFailed),
-                |(errors, _)| self.tr.fmt_errors(errors),
-            ),
+            CompileState::Failure => p
+                .current()
+                .and_then(|b| self.session.drawer.counts(b))
+                .map_or_else(
+                    || self.t(K::CompileFailed),
+                    |(errors, _)| self.tr.fmt_errors(errors),
+                ),
             CompileState::Success(_, ms) => format!("{ms:.0} ms"),
         };
         (caption, state)
     }
 
-    fn current_counts(&self, p: &Project) -> Option<(usize, usize)> {
-        self.session.drawer.counts(p.current()?)
+    pub(super) fn published_counts(&self, p: &Project) -> Option<(usize, usize)> {
+        let latest = p.latest.as_ref()?;
+        let drawer = &self.session.drawer;
+        // The drawer deduplicates diagnostics off-thread. Keep the previous
+        // publication visible during both edit debounce and that handoff.
+        let (build, _) = drawer.publication?;
+        (build.project_epoch == latest.id.project_epoch)
+            .then_some((drawer.problems.errors, drawer.problems.warnings))
     }
 
     fn status_button(&self, key: K, label: String, cx: &mut Cx) -> Stateful<Div> {
@@ -298,7 +304,7 @@ impl Workbench {
             .gap_1()
             .min_w_0()
             .overflow_hidden();
-        if let Some((errors, warnings)) = self.current_counts(p) {
+        if let Some((errors, warnings)) = self.published_counts(p) {
             let [error_icon, warning_icon] = diagnostic_icons(self.theme);
             let [error, warning] = diagnostic_colors(self.theme, errors, warnings);
             group = group.child(
@@ -454,7 +460,8 @@ impl Workbench {
             duration(last_build),
             self.t(K::PreviewCache)
         );
-        let (caption, ink) = state.readout(self.theme, caption, live);
+        let (latency, ink) = latency_readout(self.theme, live, last_build)
+            .unwrap_or_else(|| (self.t(K::Unmeasured), ui.text_secondary));
         self.panel_toggle(
             "performance-status",
             self.overlay.hud,
@@ -475,7 +482,7 @@ impl Workbench {
                 .max_w(px(142.))
                 .truncate()
                 .text_color(rgb(ink))
-                .child(caption),
+                .child(latency),
         )
         .child(chrome::icon("memory", 16., ui.text_secondary).ml_1())
         .child(div().debug_selector(|| "perf-memory".into()).child(value))

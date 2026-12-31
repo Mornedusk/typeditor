@@ -899,6 +899,68 @@ fn performance_tooltip_uses_custom_frame_and_compile_labels() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn status_retains_published_diagnostics_during_edit_recompilation() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.simulate_accessibility_activation();
+    v.run_until_parked();
+    for (text, before, after) in [("#unknown", (0, 0), (1, 0)), ("Hello", (1, 0), (0, 0))] {
+        let bounds = v.debug_bounds("status-problems").expect("published counts");
+        v.update(|w, cx| {
+            let s = shell.read(cx);
+            let p = s.session.project.as_ref().unwrap();
+            assert_eq!(s.published_counts(p), Some(before));
+            p.compiler.set_debounce(Some(Duration::from_secs(1)));
+            s.editor().unwrap().update(cx, |e, cx| {
+                assert!(e.insert_text(Some(0..e.snapshot().len()), text, w, cx));
+            });
+        });
+        v.run_until_parked();
+        assert_eq!(v.debug_bounds("status-problems"), Some(bounds));
+        assert_eq!(
+            v.debug_bounds("status-dot-problems").is_some(),
+            before.0 > 0
+        );
+        assert!(v.debug_bounds("perf-latency").is_some());
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let p = s.session.project.as_ref().unwrap();
+                assert!(p.current().is_none());
+                assert_eq!(p.compiler.status().pending, Some(p.wanted));
+                assert_eq!(s.published_counts(p), Some(before));
+                assert!(s.activity.frames.read(cx).live_frame_ms().is_some());
+                let tree: serde_json::Value =
+                    serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+                assert!(tree["nodes"].as_object().unwrap().values().any(|node| {
+                    node["aria"]["label"].as_str().is_some_and(|label| {
+                        label.starts_with(&s.t(K::TooltipPerformance))
+                            && label.contains(&s.t(K::Compiling))
+                            && label.matches(" ms").count() == 2
+                    })
+                }));
+                p.compiler.set_debounce(Some(Duration::ZERO));
+                wait(p, p.wanted);
+                s.refresh_project(w, cx);
+                // The new publication is installed before drawer indexing finishes.
+                let p = s.session.project.as_ref().unwrap();
+                assert!(p.current().is_some());
+                assert_eq!(s.published_counts(p), Some(before));
+            })
+        });
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(
+                s.published_counts(s.session.project.as_ref().unwrap()),
+                Some(after)
+            );
+        });
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn status_has_one_main_selector_and_one_frame_build_and_memory_trigger() {
     use gpui::{px, size};
     let _lane = WORKFLOW.lock();
@@ -985,25 +1047,27 @@ fn left_rail_outline_and_hud_have_distinct_bounded_surfaces() {
     let _lane = WORKFLOW.lock();
     let (_temp, app, mut v, shell) = project_window("= Heading");
     let rail = v.debug_bounds("activity-rail").unwrap();
-    for selector in [
-        "left-tool-files",
-        "left-tool-search",
-        "left-tool-outline",
-        "left-tool-packages",
-        "left-tool-symbols",
-        "left-tool-problems",
-        "left-tool-build-log",
-        "left-tool-settings",
+    assert_eq!(rail.size.width, px(40.));
+    for (selector, icon) in [
+        ("left-tool-files", "rail-icon-files"),
+        ("left-tool-search", "rail-icon-search"),
+        ("left-tool-outline", "rail-icon-outline"),
+        ("left-tool-packages", "rail-icon-packages"),
+        ("left-tool-symbols", "rail-icon-symbols"),
+        ("left-tool-problems", "rail-icon-problems"),
+        ("left-tool-build-log", "rail-icon-build-log"),
+        ("left-tool-lsp", "rail-icon-lsp"),
+        ("left-tool-settings", "rail-icon-settings"),
     ] {
         let button = v.debug_bounds(selector).unwrap();
-        assert_eq!(button.size, size(px(32.), px(32.)), "{selector}");
-        assert_eq!(button.left() - rail.left(), px(4.), "{selector}");
-        assert_eq!(rail.right() - button.right(), px(4.), "{selector}");
+        assert_eq!(button.size, size(px(34.), px(34.)), "{selector}");
+        assert_eq!(button.left() - rail.left(), px(3.), "{selector}");
+        assert_eq!(rail.right() - button.right(), px(3.), "{selector}");
+        let glyph = v.debug_bounds(icon).expect(icon);
+        assert_eq!(glyph.size, size(px(22.), px(22.)), "{icon}");
+        assert_eq!(glyph.center(), button.center(), "{icon}");
     }
     let files = v.debug_bounds("left-tool-files").unwrap();
-    let glyph = v.debug_bounds("rail-icon-files").expect("file glyph");
-    assert_eq!(glyph.size, size(px(20.), px(20.)));
-    assert_eq!(glyph.center(), files.center());
     let indicator = v.debug_bounds("rail-indicator-files").unwrap();
     assert_eq!(indicator.size, size(px(2.), px(14.)));
     assert_eq!(indicator.left() - files.left(), px(2.));

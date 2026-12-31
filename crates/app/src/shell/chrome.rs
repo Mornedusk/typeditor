@@ -217,7 +217,7 @@ impl Workbench {
             return (None, String::new());
         };
         if key == K::DrawerProblems {
-            let counts = p.current().and_then(|b| self.session.drawer.counts(b));
+            let counts = self.published_counts(p);
             let label = counts.map_or_else(
                 || self.t(K::WaitingForBuild),
                 |(e, w)| {

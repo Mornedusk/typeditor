@@ -118,6 +118,8 @@ JetBrains CLion 风格的单色边线按用途分级。Dark 的相对亮度满�
 | `ui_font_size` / `ui_line_height` | 13 / 18.2 |
 | `status_font_size` / `status_line_height` / `focus_ring_width` | 12 / 16.8 / 1 |
 
+活动栏宽 40 px，`RAIL_BUTTON_SIZE` 为 34 px，左右各留 3 px，按钮纵向间隔 6 px。`RAIL_ICON_SIZE` 为 22 px，图标在按钮内居中，四边各留 6 px。
+
 计数徽标 11 px，启用 OpenType `tnum` 等宽数字（`crates/app/src/shell/settings/ui.rs`）。辅助信息 12 px，正文 13 px，标题 14–16 px，见 `crates/app/src/shell/welcome.rs` 与 `crates/app/src/shell/about.rs`。
 
 ## 图形资源
@@ -126,7 +128,7 @@ JetBrains CLion 风格的单色边线按用途分级。Dark 的相对亮度满�
 |---|---|
 | `crates/app/src/shell/assets.rs` | `crates/app/assets/icons/mark-brand.svg` 保留 `Te_` 多边形轮廓与原色，标题栏边长 24 px。白色字标统一采用几何精度渲染，`e` 的字腔高 4 个设计单位。Windows 的 `typeditor.ico` 由同一 SVG 生成。 |
 | `crates/app/src/shell/brand_icons.rs` | `crates/app/assets/icons/` 下的 `brand-agy.svg`、`brand-codex.svg`、`brand-codex-light.svg`、`brand-dsh.svg` 按主题选取，按 `round(逻辑边长 × scale_factor)` 光栅化为 `RenderImage`，保留原始填色。 |
-| `assets.rs` · `optical_masks_are_addressable_and_unique` | 单色遮罩使用 16×16 viewBox。文件和文件夹采用 1.1 px 黑色描边、平端点与斜接角，直边优先对齐半像素。文件夹内用 14% 不透明度的同色填充。其他线性图标使用 1.5 px 黑色描边、圆端点与圆连接。仅 `play`、`stop`、`radio`、`dirty`、`more-horizontal`、`main-mark` 使用黑色实心填充且无描边。 |
+| `assets.rs` · `optical_masks_are_addressable_and_unique` | 单色遮罩使用 16×16 viewBox。文件和文件夹采用 1.1 px 黑色描边、平端点与斜接角，直边优先对齐半像素。文件夹内用 14% 不透明度的同色填充。活动栏的 `files`、`search`、`outline`、`packages`、`symbols`、`problems`、`build-log`、`lsp`、`settings` 采用 1.2 单位描边，主轴轮廓约从 1.5 延伸至 14.5，放大到 22 px 后线宽为 1.65 px。其他线性图标使用 1.5 单位描边。两组均用圆端点与圆连接。仅 `play`、`stop`、`radio`、`dirty`、`more-horizontal`、`main-mark` 使用黑色实心填充且无描边。 |
 
 全彩标志用 `image_size` 共用一次取整结果。物理边长为 `round(逻辑边长 × scale_factor)`，图像布局边长为该值除以 `scale_factor`。DeepSeek 的 `brand-dsh.svg` 使用同一鲸鱼轮廓，Light 采用 `cobalt` 渐变，Dark 采用更亮的 `night` 渐变。
 

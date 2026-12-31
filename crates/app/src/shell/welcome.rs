@@ -29,48 +29,54 @@ fn initials(name: &str) -> String {
         .collect()
 }
 
-pub(super) fn project_badge(name: &str, compact: bool, theme: Theme, w: &Window) -> Div {
+// The original project colors form a 1 px rim. Only the letter field
+// needs a darker shade of the same hue for AA contrast against white.
+const AVATARS: [(u32, u32); 5] = [
+    (0x7C5CFC, 0x7A5AF7),
+    (0x00A3A3, 0x008484),
+    (0x2970F5, 0x286EF0),
+    (0x2B9E68, 0x258658),
+    (0xDC5648, 0xC84E42),
+];
+
+fn avatar_colors(name: &str) -> (u32, u32) {
+    // Stable across sessions, platforms and themes, including non-ASCII names.
+    let hash = name.bytes().fold(0x811C9DC5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
+    });
+    AVATARS[hash as usize % AVATARS.len()]
+}
+
+pub(super) fn project_badge(name: &str, compact: bool, w: &Window) -> Div {
     let (edge, radius, font) = if compact {
-        (20., 4., 10.5)
+        (20., 5., 10.5)
     } else {
-        (28., 6., 12.)
+        (28., TAB_RADIUS, 12.)
     };
-    let ui = theme.ui();
+    let (rim, fill) = avatar_colors(name);
     let letters = initials(name);
     let mut run = w.text_style().to_run(letters.len());
-    run.font.weight = FontWeight::SEMIBOLD;
+    run.font.weight = FontWeight::BOLD;
     let advance = w
         .text_system()
         .shape_line(letters.clone().into(), px(font), &[run], None)
         .width;
     // Two full-width CJK graphemes can exceed a 20 px badge even at 10.5 px.
-    let font = font * ((edge - 1.) / f32::from(advance).max(1.)).min(1.);
-    let facets: &[u8] = if name.bytes().fold(0u8, u8::wrapping_add) & 1 != 0 {
-        br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M0 4Q0 0 4 0H14L10 2H4L0 5ZM20 16Q20 20 16 20H6L10 18H16L20 15Z"/></svg>"#
-    } else {
-        br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M20 4Q20 0 16 0H6L10 2H16L20 5ZM0 16Q0 20 4 20H14L10 18H4L0 15Z"/></svg>"#
-    };
+    let font = font * ((edge - 2.) / f32::from(advance).max(1.)).min(1.);
     row()
-        .relative()
         .flex_shrink_0()
         .size(px(edge))
         .rounded(px(radius))
         .overflow_hidden()
         .justify_center()
-        .bg(rgb(ui.bg_elevated))
+        .border_1()
+        .border_color(rgb(rim))
+        .bg(rgb(fill))
         .text_size(px(font))
-        .line_height(px(edge))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(ui.text_primary))
+        .line_height(px(edge - 2.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(0xFFFFFF))
         .whitespace_nowrap()
-        .child(
-            svg()
-                .data(facets)
-                .absolute()
-                .inset_0()
-                .size(px(edge))
-                .text_color(rgb(ui.border_strong)),
-        )
         .child(letters)
 }
 
@@ -525,7 +531,7 @@ impl Workbench {
                         .hover(move |d| d.bg(rgb(ui.bg_elevated)))
                         .on_click(cx.listener(move |s, _, w, cx| s.open(open.clone(), w, cx)))
                         .child(
-                            project_badge(&name(path), false, self.theme, w)
+                            project_badge(&name(path), false, w)
                                 .debug_selector(move || format!("recent-badge-{i}")),
                         )
                         .child(
@@ -636,6 +642,22 @@ mod tests {
         let visual = VisualTestContext::from_window(*window, &app);
         visual.run_until_parked();
         (app, visual, shell.expect("welcome window"))
+    }
+
+    #[test]
+    fn avatar_colors_are_stable_and_readable() {
+        for (_, fill) in AVATARS {
+            assert!(super::super::tests::contrast(0xFFFFFF, fill) >= 4.5);
+        }
+        let colors = (0..64)
+            .map(|n| {
+                let name = format!("论文-{n}");
+                let colors = avatar_colors(&name);
+                assert_eq!(colors, avatar_colors(&name));
+                colors
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(colors.len(), AVATARS.len());
     }
 
     #[test]

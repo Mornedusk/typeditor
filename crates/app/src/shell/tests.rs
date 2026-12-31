@@ -22,6 +22,22 @@ use typeditor_export::{
     engine::ExportEngine,
 };
 
+pub(super) fn contrast(a: u32, b: u32) -> f64 {
+    fn luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let c = f64::from((color >> shift) & 255) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 #[test]
 fn every_text_key_has_a_production_reference() -> std::io::Result<()> {
     use std::{collections::HashSet, fs, path::Path};
@@ -1856,13 +1872,11 @@ fn deep_breadcrumb_keeps_the_extension_when_the_filename_shrinks() {
     app.quit();
 }
 
-#[cfg(all(feature = "desktop", debug_assertions, not(target_os = "macos")))]
+#[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
 fn title_menus_clear_the_brand_mark_and_fit_the_chinese_drawer_label_at_fractional_dpi() {
     use super::{settings::Label, surface::advance, title::MenuCommand};
     use gpui::px;
-    static FILE: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuFile as usize));
     static VIEW: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuView as usize));
     let _lane = WORKFLOW.lock();
@@ -1871,8 +1885,10 @@ fn title_menus_clear_the_brand_mark_and_fit_the_chinese_drawer_label_at_fraction
         v.simulate_scale_factor_change(scale);
         v.run_until_parked();
         let brand = v.debug_bounds("title-brand-mark").expect("brand mark");
-        let file = v.debug_bounds(&FILE).expect("File menu");
-        assert!(file.left() - brand.right() >= px(8.), "{brand:?} {file:?}");
+        let menu = v.debug_bounds("main-menu").expect("hamburger");
+        assert!((menu.left() - brand.right() - px(8.)).abs() <= px(0.5));
+        v.simulate_click(menu.center(), Default::default());
+        v.run_until_parked();
         let button = v.debug_bounds(&VIEW).unwrap();
         v.simulate_click(button.center(), Default::default());
         v.run_until_parked();
@@ -1893,7 +1909,7 @@ fn title_menus_clear_the_brand_mark_and_fit_the_chinese_drawer_label_at_fraction
         );
         assert!(keys.size.width >= key_width - px(1.));
         assert!(keys.left() >= label.right() + px(15.));
-        v.simulate_keystrokes("escape");
+        v.simulate_keystrokes("escape escape");
         v.run_until_parked();
     }
     app.quit();
@@ -3879,7 +3895,12 @@ mod wave6 {
         });
         v.run_until_parked();
         for expected in [true, false] {
-            let button = v.debug_bounds("build-action").unwrap();
+            let id = if expected {
+                "build-stop"
+            } else {
+                "build-action"
+            };
+            let button = v.debug_bounds(id).unwrap();
             assert_eq!(button.size.width, px(26.));
             assert_eq!(button.size.height, px(26.));
             assert!(v.debug_bounds("build-label").is_none());

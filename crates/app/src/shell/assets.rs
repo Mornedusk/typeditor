@@ -87,6 +87,9 @@ const FRAMEWORK_ICONS: &[(&str, &str)] = &[
 const TYPEDITOR_ICONS: &[(&str, &str)] = &[
     ("spinner", "M14 8a6 6 0 1 1-6-6"),
     ("send", "M8 14V2M2.5 7.5L8 2l5.5 5.5"),
+    ("menu", "M2 3.5h12M2 8h12M2 12.5h12"),
+    ("play-outline", "M4 2.5L13.5 8L4 13.5Z"),
+    ("rebuild", "M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2v4h-4"),
     ("play", "M4 2.5L13 8L4 13.5Z"),
     ("stop", "M3 3h10v10H3z"),
     (

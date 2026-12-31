@@ -19,6 +19,7 @@ pub(super) enum Command {
     CollapseFiles,
     Create(PathBuf, bool),
     CopyPath(PathBuf),
+    Category(settings::Label, Vec<MenuRow>),
     Title(title::MenuCommand),
     Tab(TabId, K),
     Harness(settings::HarnessChoice),
@@ -153,6 +154,9 @@ impl MenuRow {
             text = text.max(surface::advance(w, desc, DETAIL_SIZE));
         }
         let mut width = text + inset;
+        if matches!(self.command, Command::Category(..)) {
+            width += px(ICON_SIZE + COLUMN_GAP);
+        }
         if columns.icons {
             width += px(ICON_COLUMN + COLUMN_GAP);
         }
@@ -215,6 +219,36 @@ impl MenuRow {
                         .child(self.label.clone()),
                 );
         }
+        if let Command::Category(label, _) = self.command {
+            return Self::item_frame(("category", i), theme, active, true)
+                .debug_selector(move || format!("title-menu-{}", label as usize))
+                .role(Role::MenuItem)
+                .aria_label(self.label.clone())
+                .text_size(px(LABEL_SIZE))
+                .line_height(px(18.))
+                .text_color(rgb(theme.ui().text_primary))
+                .px(px(ROW_PADDING))
+                .gap(px(COLUMN_GAP))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(self.label.clone()),
+                )
+                .child(
+                    chrome::icon("chevron-right", ICON_SIZE, theme.ui().text_secondary)
+                        .flex_shrink_0(),
+                )
+                .when(interactive, |d| {
+                    d.cursor_pointer()
+                        .on_mouse_move(cx.listener(move |s, _, _, cx| s.open_category(i, cx)))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.open_category(i, cx)
+                        }))
+                });
+        }
         let ink = self.leading_ink(theme);
         Self::item_frame(("menu-row", i), theme, active, self.enabled)
             .line_height(px(18.))
@@ -240,10 +274,10 @@ impl MenuRow {
                 let command = self.command.clone();
                 d.cursor_pointer()
                     .on_mouse_move(cx.listener(move |s, _, _, cx| {
-                        if let Some(active) = s.overlay.menu.as_mut()
-                            && active.menu.selected != Some(i)
+                        if let Some(menu) = s.overlay.menu.as_mut().map(|a| a.menu.leaf_mut())
+                            && menu.selected != Some(i)
                         {
-                            active.menu.selected = Some(i);
+                            menu.selected = Some(i);
                             cx.notify();
                         }
                     }))
@@ -331,6 +365,7 @@ pub(super) struct ContextMenu {
     items: Vec<MenuRow>,
     selected: Option<usize>,
     scroll: ScrollHandle,
+    flyout: Option<Box<ContextMenu>>,
 }
 impl ContextMenu {
     pub fn new(anchor: Point<Pixels>, items: impl IntoIterator<Item = MenuRow>) -> Self {
@@ -347,12 +382,20 @@ impl ContextMenu {
                 .collect(),
             selected: None,
             scroll: ScrollHandle::new(),
+            flyout: None,
         }
     }
     pub fn above(mut self) -> Self {
         self.corner = Anchor::BottomLeft;
         self
     }
+    fn leaf_mut(&mut self) -> &mut Self {
+        match self.flyout {
+            Some(ref mut child) => child,
+            None => self,
+        }
+    }
+
     fn step(&mut self, down: bool) {
         let n = self.items.len();
         let mut index = self
@@ -375,6 +418,27 @@ impl ContextMenu {
         w: &Window,
         cx: &mut Cx,
     ) -> Deferred {
+        let root = self.card(focus, motion, theme, None, w, cx);
+        let Some((flyout, index)) = self.flyout.as_deref().zip(self.selected) else {
+            return deferred(root).with_priority(3);
+        };
+        // Attach to the actual, scrolled row. GPUI flips the flyout to the
+        // opposite edge of this rectangle if there is more room on the left.
+        let mut target = self.scroll.bounds_for_item(index).unwrap_or_default();
+        target.origin += self.scroll.offset();
+        let child = flyout.card(focus, motion, theme, Some(target), w, cx);
+        deferred(div().child(root).child(child)).with_priority(3)
+    }
+
+    fn card(
+        &self,
+        focus: Option<&FocusHandle>,
+        motion: motion::Track,
+        theme: Theme,
+        parent: Option<Bounds<Pixels>>,
+        w: &Window,
+        cx: &mut Cx,
+    ) -> impl IntoElement + use<> {
         let columns = Columns {
             icons: self.items.iter().any(|item| item.glyph.is_some()),
             checks: self.items.iter().any(|item| item.checked),
@@ -485,6 +549,11 @@ impl ContextMenu {
                 self.corner == Anchor::BottomLeft,
             ),
         );
+        let id = if parent.is_some() {
+            "menu-flyout"
+        } else {
+            "workbench-menu"
+        };
         let card = surface::popover(
             theme,
             motion,
@@ -494,9 +563,11 @@ impl ContextMenu {
                 surface::PopoverOrigin::Top
             },
         )
-        .id("workbench-menu")
-        .when_some(focus, |d, focus| d.track_focus(focus))
-        .debug_selector(|| "workbench-menu".into())
+        .id(id)
+        .when_some(focus.filter(|_| parent.is_none()), |d, focus| {
+            d.track_focus(focus)
+        })
+        .debug_selector(move || id.into())
         .occlude()
         .w(width)
         .max_h(max_height)
@@ -505,17 +576,37 @@ impl ContextMenu {
             BoxShadow::new(px(0.), px(2.), black().opacity(contact)).blur_radius(px(6.)),
         ])
         .p(px(MENU_INSET - 1.)) // popup_frame already contributes a 1 px border.
-        .when(focus.is_some(), |d| {
-            d.on_mouse_down_out(cx.listener(|s, _, w, cx| s.dismiss_menu(w, cx)))
+        .when(focus.is_some() && parent.is_none(), |d| {
+            // Both cards share a focus handle and one outside-click policy.
+            d.on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, w, cx| {
+                let in_child = s
+                    .overlay
+                    .menu
+                    .as_ref()
+                    .and_then(|a| a.menu.flyout.as_ref())
+                    .is_some_and(|child| {
+                        child
+                            .scroll
+                            .bounds()
+                            .dilate(px(MENU_INSET))
+                            .contains(&event.position)
+                    });
+                if !in_child {
+                    s.dismiss_menu(w, cx)
+                }
+            }))
         })
         .child(body);
-        deferred(
+        let placement = if let Some(target) = parent {
             anchored()
-                .position(position)
-                .snap_to_window_with_margin(px(MENU_MARGIN))
-                .child(surface::interactive(card, focus.is_some())),
-        )
-        .with_priority(3)
+                .attach(target, Anchor::TopRight)
+                .offset(point(px(MENU_INSET), px(-MENU_INSET)))
+        } else {
+            anchored().position(position)
+        };
+        placement
+            .snap_to_window_with_margin(px(MENU_MARGIN))
+            .child(surface::interactive(card, focus.is_some()))
     }
 }
 
@@ -561,12 +652,32 @@ impl Workbench {
         ));
         self.open_menu(ContextMenu::new(at, actions), w, cx);
     }
-    pub(super) fn open_menu(&mut self, mut menu: ContextMenu, w: &mut Window, cx: &mut Cx) {
-        for item in menu
-            .items
-            .iter_mut()
-            .filter(|item| !item.enabled && !item.is_heading())
-        {
+    fn open_category(&mut self, index: usize, cx: &mut Cx) {
+        let Some(active) = self.overlay.menu.as_mut() else {
+            return;
+        };
+        let menu = &mut active.menu;
+        if menu.selected == Some(index) && menu.flyout.is_some() {
+            return;
+        }
+        let Some(Command::Category(_, rows)) = menu.items.get(index).map(|r| &r.command) else {
+            return;
+        };
+        let mut child = ContextMenu::new(menu.anchor, rows.iter().cloned());
+        child.step(true);
+        menu.selected = Some(index);
+        menu.flyout = Some(Box::new(child));
+        cx.notify();
+    }
+
+    fn prepare_items(&self, items: &mut [MenuRow]) {
+        for item in items {
+            if let Command::Category(_, rows) = &mut item.command {
+                self.prepare_items(rows);
+            }
+            if item.enabled || item.is_heading() {
+                continue;
+            }
             let reason = item
                 .disabled_hint
                 .take()
@@ -589,6 +700,10 @@ impl Workbench {
                 format!("{} · {reason}", self.t(K::Disabled))
             });
         }
+    }
+
+    pub(super) fn open_menu(&mut self, mut menu: ContextMenu, w: &mut Window, cx: &mut Cx) {
+        self.prepare_items(&mut menu.items);
         let scope = menu
             .items
             .first()
@@ -661,6 +776,7 @@ impl Workbench {
                     self.intent(AppIntent::SetMainEntry(path), w, cx);
                 }
             }
+            Some(Command::Category(..)) => unreachable!("categories open in place"),
             Some(Command::Title(op)) => self.menu_command(&op, w, cx),
             Some(Command::Harness(choice)) => self.select_harness(choice, w, cx),
             Some(Command::Attach(id, path)) => self.attach_file(id, path, w, cx),
@@ -684,12 +800,30 @@ impl Workbench {
         let menu = &mut active.menu;
         match key {
             "up" | "down" => {
-                menu.step(key == "down");
+                menu.leaf_mut().step(key == "down");
                 cx.notify();
             }
+            "left" | "escape" if menu.flyout.is_some() => {
+                menu.flyout = None;
+                cx.notify();
+            }
+            "right" | "enter"
+                if menu.flyout.is_none()
+                    && menu
+                        .items
+                        .first()
+                        .is_some_and(|r| matches!(r.command, Command::Category(..))) =>
+            {
+                let index = menu.selected.unwrap_or(0);
+                self.open_category(index, cx);
+            }
             "enter" => {
-                let command = menu.selected.map(|i| menu.items[i].command.clone());
-                self.finish_menu(command, w, cx);
+                let in_flyout = menu.flyout.is_some();
+                let leaf = menu.leaf_mut();
+                let command = leaf.selected.map(|i| leaf.items[i].command.clone());
+                if command.is_some() || !in_flyout {
+                    self.finish_menu(command, w, cx);
+                }
             }
             "escape" => self.finish_menu(None, w, cx),
             _ => {}
@@ -925,6 +1059,123 @@ mod tests {
     use super::*;
     use std::prelude::v1::test;
     use typeditor_editor::contracts::LspEditorEvent;
+
+    fn click(v: &mut VisualTestContext, id: &'static str) {
+        let center = v.debug_bounds(id).expect(id).center();
+        v.simulate_click(center, Default::default());
+        v.run_until_parked();
+    }
+
+    #[test]
+    fn hamburger_exposes_all_six_groups_and_opens_about_from_welcome() {
+        use settings::Label;
+        use title::MenuCommand::{About, Run};
+        static FILE: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuFile as usize));
+        static HELP: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuHelp as usize));
+        let _lane = WORKFLOW.lock();
+        let mut settings = Settings::default();
+        settings.reduce = true;
+        let (app, mut v, shell) =
+            super::super::tests::welcome_window(settings, size(px(1024.), px(680.)));
+        click(&mut v, "main-menu");
+        let root = v.debug_bounds("workbench-menu").expect("categories");
+        let file = v.debug_bounds(&FILE).expect("File");
+        assert_eq!(file.size.height, px(ROW_HEIGHT));
+        assert!(v.debug_bounds("menu-flyout").is_none());
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let menu = &s.overlay.menu.as_ref().expect("main menu").menu;
+            assert_eq!(menu.items.len(), 6);
+            for (row, (name, count)) in menu.items.iter().zip([
+                ("文件", 7),
+                ("编辑", 4),
+                ("查看", 10),
+                ("转到", 7),
+                ("编译", 6),
+                ("帮助", 3),
+            ]) {
+                assert_eq!(row.label, name);
+                let Command::Category(_, items) = &row.command else {
+                    panic!("expected category")
+                };
+                assert_eq!(items.len(), count);
+                assert!(items.iter().all(|r| matches!(r.command, Command::Title(_))));
+            }
+        });
+        v.simulate_mouse_move(file.center(), None, Default::default());
+        v.run_until_parked();
+        let child = v.debug_bounds("menu-flyout").expect("File flyout");
+        assert_eq!(child.left(), root.right());
+        assert_eq!(
+            v.debug_bounds("menu-row-0").expect("Open folder").top(),
+            file.top()
+        );
+        v.update(|_, cx| {
+            let menu = &shell.read(cx).overlay.menu.as_ref().expect("menu").menu;
+            let first = &menu.flyout.as_ref().expect("File").items[0];
+            assert!(first.enabled && matches!(first.command, Command::Title(Run(K::OpenFolder))));
+            assert!(first.label.contains("打开文件夹"));
+        });
+        click(&mut v, &HELP);
+        v.update(|_, cx| {
+            let menu = &shell.read(cx).overlay.menu.as_ref().expect("menu").menu;
+            let about = &menu.flyout.as_ref().expect("Help").items[2];
+            assert!(about.enabled && matches!(about.command, Command::Title(About)));
+            assert_eq!(about.label, "关于 Typeditor");
+        });
+        click(&mut v, "menu-row-2");
+        assert!(v.debug_bounds("about-dialog").is_some());
+        app.quit();
+    }
+
+    #[test]
+    fn workspace_flyouts_flip_and_keyboard_navigation_preserves_focus() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Hello");
+        click(&mut v, "main-menu");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let menu = &mut s.overlay.menu.as_mut().expect("menu").menu;
+                menu.anchor.x = w.viewport_size().width - px(10.);
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        v.simulate_keystrokes("down right");
+        v.run_until_parked();
+        let root = v.debug_bounds("workbench-menu").expect("categories");
+        let child = v.debug_bounds("menu-flyout").expect("File");
+        assert_eq!(child.right(), root.left());
+        v.simulate_keystrokes("left");
+        v.run_until_parked();
+        assert!(v.debug_bounds("menu-flyout").is_none());
+        v.simulate_keystrokes("up enter escape");
+        v.run_until_parked();
+        assert!(v.debug_bounds("menu-flyout").is_none());
+        assert!(v.debug_bounds("workbench-menu").is_some());
+        v.simulate_keystrokes("right up enter");
+        v.run_until_parked();
+        assert!(v.debug_bounds("about-dialog").is_some());
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+        click(&mut v, "main-menu");
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+        assert!(v.debug_bounds("workbench-menu").is_none());
+        v.update(|w, cx| {
+            assert!(
+                shell
+                    .read(cx)
+                    .editor()
+                    .expect("editor")
+                    .focus_handle(cx)
+                    .is_focused(w)
+            );
+        });
+        app.quit();
+    }
 
     fn request(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
         v.update(|_, cx| {

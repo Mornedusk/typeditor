@@ -299,27 +299,48 @@ impl Workbench {
             Run(k) => self.command(k, w, cx),
         }
     }
-    fn menu_button(&self, label: L, items: Sections, cx: &mut Cx) -> Stateful<Div> {
-        self.action(
-            ("title-menu", label as usize),
-            self.settings.label(label),
-            false,
-            cx,
-            move |s, w, cx| {
-                let rows = commands(items)
-                    .map(|(divider, op)| s.command_row(op, s.menu_label(op), cx).divider(divider));
-                s.open_menu(toolbar_menu(w, rows), w, cx)
-            },
-        )
-        .h(px(26.))
-        .px(px(6.))
-        .text_size(px(12.))
-        .tab_index(0)
-        .focus_visible({
-            let blue = self.ui().accent_brand;
-            move |d| d.border_2().border_color(rgb(blue)).px(px(4.))
-        })
-        .debug_selector(move || format!("title-menu-{}", label as usize))
+    fn main_menu_button(&self, folded_project: bool, cx: &mut Cx) -> Div {
+        // Track the actual button, including the macOS traffic-light inset and
+        // the second toolbar line in narrow windows. Keyboard opens need no pointer.
+        let anchor = std::rc::Rc::new(std::cell::Cell::new(Point::default()));
+        let position = anchor.clone();
+        div()
+            .flex_shrink_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(button) = bounds.first() {
+                    position.set(button.bottom_left() + point(px(0.), px(4.)));
+                }
+            })
+            .child(
+                self.toolbar_button(
+                    "main-menu",
+                    self.settings.label(L::MoreMenus),
+                    cx,
+                    move |s, w, cx| {
+                        let categories = GROUPS.iter().map(|&(label, sections)| {
+                            let mut rows = commands(sections)
+                                .map(|(divider, op)| {
+                                    s.command_row(op, s.menu_label(op), cx).divider(divider)
+                                })
+                                .collect::<Vec<_>>();
+                            if folded_project && label == L::MenuFile {
+                                rows.push(
+                                    s.command_row(Run(K::ExportPdf), s.t(K::ExportPdf), cx)
+                                        .divider(true),
+                                );
+                                rows.extend(s.recent_projects());
+                            }
+                            MenuRow::new(
+                                s.settings.label(label),
+                                None,
+                                Command::Category(label, rows),
+                            )
+                        });
+                        s.open_menu(ContextMenu::new(anchor.get(), categories), w, cx)
+                    },
+                )
+                .child(icon("menu", 16., self.ui().text_primary)),
+            )
     }
     fn checked(&self, op: MenuCommand, cx: &App) -> bool {
         match op {
@@ -342,25 +363,6 @@ impl Workbench {
             .enabled(self.available(op))
             .checked(self.checked(op, cx))
     }
-    fn more_menus(&mut self, folded_project: bool, w: &mut Window, cx: &mut Cx) {
-        let mut rows = Vec::new();
-        if folded_project {
-            rows.extend(self.project_rows(cx));
-            rows.push(self.command_row(Run(K::ExportPdf), self.t(K::ExportPdf), cx));
-            rows.push(self.mode_row(cx));
-        }
-        for &(label, items) in GROUPS {
-            for (i, (divider, op)) in commands(items).enumerate() {
-                let text = format!("{}  /  {}", self.settings.label(label), self.menu_label(op));
-                rows.push(
-                    self.command_row(op, text, cx)
-                        .divider(divider || (i == 0 && !rows.is_empty())),
-                );
-            }
-        }
-        self.open_menu(toolbar_menu(w, rows), w, cx);
-    }
-
     pub(super) fn preview_shown(&self) -> bool {
         match self.layout.preset {
             LayoutPreset::Review => true,
@@ -421,9 +423,12 @@ impl Workbench {
         }
         cx.notify()
     }
-    fn build_button(&self, running: bool, cx: &mut Cx) -> Stateful<Div> {
-        let key = if running { K::StopCompile } else { K::Compile };
-        let palette = self.theme.mode().surfaces();
+    fn build_button(&self, control: BuildControl, cx: &mut Cx) -> Stateful<Div> {
+        let key = if control == BuildControl::Stop {
+            K::StopCompile
+        } else {
+            K::Compile
+        };
         let duration = self
             .session
             .project
@@ -436,20 +441,28 @@ impl Workbench {
             self.settings.mode_label(),
             duration
         );
-        self.toolbar_button("build-action", tip, cx, move |s, w, cx| {
-            s.command(key, w, cx)
-        })
-        .child(icon(
-            Run(key).glyph(),
-            14.,
-            if running {
-                palette.crimson
-            } else {
-                palette.emerald
-            },
-        ))
+        let id = if control == BuildControl::Stop {
+            "build-stop"
+        } else {
+            "build-action"
+        };
+        let (glyph, fill) = control.style(self.theme.mode());
+        let palette = self.theme.mode().surfaces();
+        let button = self.toolbar_button(id, tip, cx, move |s, w, cx| s.command(key, w, cx));
+        if let Some(fill) = fill {
+            // Keep the active fill under the pointer, inside the keyboard focus ring.
+            button.child(
+                row()
+                    .size_full()
+                    .justify_center()
+                    .rounded(px(TAB_RADIUS))
+                    .bg(rgb(fill))
+                    .child(icon(glyph, 16., palette.primary_button_fg)),
+            )
+        } else {
+            button.child(icon(glyph, 16., palette.emerald))
+        }
     }
-
     fn toolbar_tip(&self, op: MenuCommand) -> String {
         let mut label = self.menu_label(op);
         if let Some(keys) = op.shortcut() {
@@ -477,40 +490,26 @@ impl Workbench {
             .focus_visible(move |d| d.border_2().border_color(rgb(blue)))
     }
 
-    fn project_rows(&self, cx: &App) -> Vec<MenuRow> {
-        let mut rows = self
-            .settings
-            .recent
-            .iter()
-            .map(|p| {
-                MenuRow::new(
-                    p.display().to_string(),
-                    Some("folder"),
-                    Command::Recent(p.clone()),
-                )
-            })
-            .collect::<Vec<_>>();
-        rows.extend([
+    fn recent_projects(&self) -> impl Iterator<Item = MenuRow> {
+        self.settings.recent.iter().enumerate().map(|(i, p)| {
+            MenuRow::new(
+                p.display().to_string(),
+                Some("folder"),
+                Command::Recent(p.clone()),
+            )
+            .divider(i == 0)
+        })
+    }
+    fn switch_project(&mut self, w: &mut Window, cx: &mut Cx) {
+        let rows = self.recent_projects().chain([
             self.command_row(Run(K::OpenFolder), self.t(K::OpenFolder), cx)
                 .divider(true),
             self.command_row(Run(K::OpenFile), self.t(K::OpenFile), cx),
         ]);
-        rows
+        self.open_menu(toolbar_menu(w, rows), w, cx)
     }
 
-    fn switch_project(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.open_menu(toolbar_menu(w, self.project_rows(cx)), w, cx)
-    }
-
-    fn mode_row(&self, cx: &App) -> MenuRow {
-        self.command_row(
-            Run(K::Settings),
-            format!("{} · {}…", self.settings.mode_label(), self.t(K::Settings)),
-            cx,
-        )
-    }
-
-    fn target_menu(&mut self, folded_mode: bool, w: &mut Window, cx: &mut Cx) {
+    fn target_menu(&mut self, w: &mut Window, cx: &mut Cx) {
         let Some(project) = &self.session.project else {
             return;
         };
@@ -548,9 +547,6 @@ impl Workbench {
             self.command_row(Run(K::SwitchMainEntry), self.t(K::SwitchMainEntry), cx)
                 .divider(true),
         );
-        if folded_mode {
-            rows.push(self.mode_row(cx));
-        }
         self.open_menu(toolbar_menu(w, rows), w, cx);
     }
 
@@ -577,43 +573,41 @@ impl Workbench {
             self.t(K::SwitchMainEntry),
             project.root().join(project.main()).display()
         );
-        self.toolbar_button("title-target", tip, cx, move |s, w, cx| {
-            s.target_menu(plan.mode == 0., w, cx)
-        })
-        .w(px(if text { plan.target } else { BUTTON }))
-        .gap(px(4.))
-        .child(
-            div()
-                .relative()
-                .flex_shrink_0()
-                .size(px(16.))
-                .child(icon("file-typst", 16., palette.neutral))
-                .when_some(dot, |d, color| {
-                    d.child(
+        self.toolbar_button("title-target", tip, cx, Self::target_menu)
+            .w(px(if text { plan.target } else { BUTTON }))
+            .gap(px(4.))
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .size(px(16.))
+                    .child(icon("file-typst", 16., palette.neutral))
+                    .when_some(dot, |d, color| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(0.5))
+                                .right(px(0.5))
+                                .debug_selector(|| "target-status".into())
+                                .size(px(5.))
+                                .rounded(px(2.5))
+                                .bg(rgb(color)),
+                        )
+                    }),
+            )
+            .when(text, |d| {
+                d.px(px(6.))
+                    .text_size(px(12.))
+                    .child(
                         div()
-                            .absolute()
-                            .top(px(0.5))
-                            .right(px(0.5))
-                            .debug_selector(|| "target-status".into())
-                            .size(px(5.))
-                            .rounded(px(2.5))
-                            .bg(rgb(color)),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_start()
+                            .child(label),
                     )
-                }),
-        )
-        .when(text, |d| {
-            d.px(px(6.))
-                .text_size(px(12.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_ellipsis_start()
-                        .child(label),
-                )
-                .child(icon("chevron-down", 12., palette.neutral).flex_shrink_0())
-        })
+                    .child(icon("chevron-down", 12., palette.neutral).flex_shrink_0())
+            })
     }
 
     fn layout_control(&self, width: f32, cx: &mut Cx) -> Div {
@@ -752,48 +746,17 @@ impl Workbench {
 
     fn workspace_title(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let measured = GROUPS
-            .iter()
-            .map(|(label, _)| {
-                f32::from(surface::advance(w, &self.settings.label(*label), 12.)) + 12.
-            })
-            .sum::<f32>();
-        let plan = ToolbarPlan::fit(width, NATIVE_RESERVE, measured);
-        let mut left = row().flex_shrink_0().gap(px(10.));
-        if !plan.minimal {
-            left = left.child(
+        let plan = ToolbarPlan::fit(width, NATIVE_RESERVE);
+        let mut left = row()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .child(
                 div()
                     .debug_selector(|| "title-brand-mark".into())
                     .flex_shrink_0()
                     .child(assets::BrandMark(22.)),
-            );
-        }
-        if plan.menus > BUTTON && !cfg!(target_os = "macos") {
-            left = left.child(
-                row()
-                    .debug_selector(|| "title-menu-strip".into())
-                    .w(px(plan.menus))
-                    .flex_shrink_0()
-                    .justify_between()
-                    .children(
-                        GROUPS
-                            .iter()
-                            .map(|&(label, items)| self.menu_button(label, items, cx)),
-                    ),
-            );
-        } else if !cfg!(target_os = "macos") || plan.project == 0. {
-            left = left.child(
-                self.toolbar_button(
-                    "more-menus",
-                    self.settings.label(L::MoreMenus),
-                    cx,
-                    move |s, w, cx| {
-                        s.more_menus(plan.project == 0. && s.session.project.is_some(), w, cx)
-                    },
-                )
-                .child(icon("more-horizontal", 16., ui.text_secondary)),
-            );
-        }
+            )
+            .child(self.main_menu_button(plan.project == 0. && self.session.project.is_some(), cx));
         let Some(project) = self.session.project.as_ref() else {
             return left;
         };
@@ -811,7 +774,7 @@ impl Workbench {
                 .gap(px(4.))
                 .text_size(px(13.))
                 .child(
-                    welcome::project_badge(&project_name, true, self.theme, w)
+                    welcome::project_badge(&project_name, true, w)
                         .mr(px(2.))
                         .debug_selector(|| "title-project-badge".into()),
                 )
@@ -831,29 +794,14 @@ impl Workbench {
         let mut right = row().flex_shrink_0().gap(px(4.));
         if !plan.minimal {
             right = right.child(self.target_button(project, plan, state, w, cx));
-            if plan.mode > 0. {
-                let label = self.settings.mode_label();
-                let full = surface::advance(w, &label, 12.) <= px(plan.mode - 24.);
-                right = right.child(
-                    self.toolbar_button("title-compile-mode", label.clone(), cx, |s, w, cx| {
-                        s.open_menu(toolbar_menu(w, [s.mode_row(cx)]), w, cx);
-                    })
-                    .ml(px(2.))
-                    .w(px(plan.mode))
-                    .text_size(px(12.))
-                    .gap(px(4.))
-                    .map(|d| {
-                        if full {
-                            d.child(label)
-                                .child(icon("chevron-down", 12., ui.text_secondary))
-                        } else {
-                            d.child(icon("compiler", 16., ui.text_secondary))
-                        }
-                    }),
-                );
-            }
         }
-        right = right.child(self.build_button(running, cx));
+        right = if running {
+            right
+                .child(self.build_button(BuildControl::Rebuild, cx))
+                .child(self.build_button(BuildControl::Stop, cx))
+        } else {
+            right.child(self.build_button(BuildControl::Run, cx))
+        };
         if !plan.minimal {
             right = right.child(
                 self.toolbar_button(
@@ -885,8 +833,32 @@ impl Workbench {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BuildControl {
+    Run,
+    Rebuild,
+    Stop,
+}
+
+impl BuildControl {
+    fn style(self, mode: ThemeMode) -> (&'static str, Option<u32>) {
+        match self {
+            Self::Run => ("play-outline", None),
+            Self::Rebuild => (
+                "rebuild",
+                Some(match mode {
+                    ThemeMode::Dark => 0x2E7D4F,
+                    ThemeMode::Light => 0x2A824E,
+                }),
+            ),
+            Self::Stop => ("stop", Some(0xC94F59)),
+        }
+    }
+}
+
 const BUTTON: f32 = 26.;
-const MINIMAL_WIDTH: f32 = 104.;
+const BRAND_MENU: f32 = 22. + 8. + BUTTON;
+const MINIMAL_WIDTH: f32 = BRAND_MENU + 32. + BUTTON * 2. + 4. + 8.;
 const NATIVE_RESERVE: f32 = if cfg!(target_os = "macos") { 80. } else { 144. };
 const LAYOUTS: [K; 3] = [K::LayoutSplit, K::LayoutWrite, K::LayoutReview];
 const PANELS: [MenuCommand; 4] = [
@@ -919,58 +891,34 @@ impl RenderOnce for MainToolbar {
 // before laying out the two fixed groups. Only the strip takes surplus space.
 #[derive(Clone, Copy, Debug)]
 struct ToolbarPlan {
-    menus: f32,
     project: f32,
     target: f32,
-    mode: f32,
     layout: f32,
     minimal: bool,
 }
 impl ToolbarPlan {
-    fn fit(width: f32, native: f32, measured: f32) -> Self {
-        for (breakpoint, menu_budget, project, target, mode, layout) in [
-            (1320., 280., 164., 140., 78., 152.),
-            (1100., 248., 128., 110., BUTTON, 80.),
-            (720., BUTTON, 80., 80., BUTTON, BUTTON),
-        ] {
-            if width < breakpoint {
-                continue;
-            }
-            let menus = if measured > menu_budget {
-                BUTTON
-            } else {
-                menu_budget
-            };
-            let need = 54.
-                + menus
-                + project
-                + 32.
-                + target
-                + mode
-                + 78.
-                + layout
-                + 12.
-                + 142.
-                + 8.
-                + native;
-            if need <= width {
+    fn fit(width: f32, native: f32) -> Self {
+        // Budget both build buttons even when idle, so starting a build
+        // never folds a project or a group of utility controls.
+        let available = width - native - MINIMAL_WIDTH;
+        for (project, target, layout) in [(164., 140., 152.), (128., 110., 80.), (80., 80., BUTTON)]
+        {
+            let left = 8. + project;
+            let right = target + 4. + BUTTON + 4. + 12. + layout + 12. + 142.;
+            if left + right <= available {
                 return Self {
-                    menus,
                     project,
                     target,
-                    mode,
                     layout,
                     minimal: false,
                 };
             }
         }
         Self {
-            menus: BUTTON,
             project: 0.,
             target: BUTTON,
-            mode: 0.,
             layout: 0.,
-            minimal: width < 266. + native,
+            minimal: available < 2. * (BUTTON + 4.) + 12. + 2. * BUTTON + 6.,
         }
     }
 }
@@ -981,25 +929,29 @@ mod tests {
     #[test]
     fn toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip() {
         for (width, expected) in [
-            (1320., (164., 140., 78., 152.)),
-            (1319., (128., 110., 26., 80.)),
-            (1100., (128., 110., 26., 80.)),
-            (1099., (80., 80., 26., 26.)),
-            (720., (80., 80., 26., 26.)),
-            (719., (0., 26., 0., 0.)),
-            (410., (0., 26., 0., 0.)),
+            (1320., (164., 140., 152.)),
+            (900., (128., 110., 80.)),
+            (760., (80., 80., 26.)),
+            (680., (0., 26., 0.)),
+            (426., (0., 26., 0.)),
         ] {
-            let plan = super::ToolbarPlan::fit(width, 144., 238.);
-            assert_eq!(
-                (plan.project, plan.target, plan.mode, plan.layout),
-                expected
-            );
+            let plan = super::ToolbarPlan::fit(width, 144.);
+            assert_eq!((plan.project, plan.target, plan.layout), expected);
             assert!(!plan.minimal);
         }
-        assert!(super::ToolbarPlan::fit(409., 144., 0.).minimal);
-        assert_eq!(super::ToolbarPlan::fit(1440., 144., 400.).menus, 26.);
+        assert!(super::ToolbarPlan::fit(425., 144.).minimal);
     }
 
+    #[test]
+    fn build_controls_use_outline_at_rest_and_filled_rebuild_and_stop() {
+        use super::{BuildControl::*, ThemeMode};
+        for (mode, fill) in [(ThemeMode::Dark, 0x2E7D4F), (ThemeMode::Light, 0x2A824E)] {
+            assert_eq!(Run.style(mode), ("play-outline", None));
+            assert_eq!(Rebuild.style(mode), ("rebuild", Some(fill)));
+            assert_eq!(Stop.style(mode), ("stop", Some(0xC94F59)));
+            assert_eq!(mode.surfaces().primary_button_fg, 0xFFFFFF);
+        }
+    }
     #[cfg(all(feature = "desktop", debug_assertions))]
     #[test]
     fn toolbar_scales_without_colliding_with_native_controls() {
@@ -1019,49 +971,51 @@ mod tests {
             });
             for scale in [1., 1.25, 1.5, 2.] {
                 v.simulate_scale_factor_change(scale);
+                // A snapped right edge is origin + width, which can differ
+                // from the next origin by a floating-point rounding error.
+                let physical = |edge: gpui::Pixels| (f32::from(edge) * scale).round();
                 for width in [1440., 1180., 900., 680.] {
                     v.simulate_resize(size(px(width), px(760.)));
                     v.run_until_parked();
-                    let plan = super::ToolbarPlan::fit(width, super::NATIVE_RESERVE, 0.);
+                    let plan = super::ToolbarPlan::fit(width, super::NATIVE_RESERVE);
                     let drag = v.debug_bounds("title-drag-space").expect("drag region");
                     assert!(drag.size.width >= px(31.5), "{width} {scale} {drag:?}");
                     let brand = v.debug_bounds("title-brand-mark").expect("brand");
-                    if !cfg!(target_os = "macos") {
-                        let strip = v
-                            .debug_bounds("title-menu-strip")
-                            .or_else(|| v.debug_bounds("more-menus"))
-                            .expect("menu access");
-                        assert!((strip.left() - brand.right() - px(10.)).abs() <= px(1.));
-                        assert!(strip.right() <= drag.left());
-                        if let Some(project) = v.debug_bounds("switch-project") {
-                            assert!((project.left() - strip.right() - px(10.)).abs() <= px(1.));
-                        }
+                    let menu = v.debug_bounds("main-menu").expect("hamburger");
+                    for extent in [menu.size.width, menu.size.height] {
+                        assert!((physical(extent) - super::BUTTON * scale).abs() <= 0.5);
                     }
+                    assert!((menu.left() - brand.right() - px(8.)).abs() <= px(1.));
+                    assert!(physical(menu.right()) <= physical(drag.left()));
+                    if let Some(project) = v.debug_bounds("switch-project") {
+                        assert!((project.left() - menu.right() - px(8.)).abs() <= px(1.));
+                    }
+                    assert!(v.debug_bounds("title-menu-strip").is_none());
+                    assert!(v.debug_bounds("title-compile-mode").is_none());
                     let mut last = drag.right();
                     for (id, expected) in [
                         ("title-target", plan.target),
-                        ("title-compile-mode", plan.mode),
                         ("build-action", 26.),
                         ("title-export", 26.),
                         ("title-layout", plan.layout),
                         ("search-everywhere", 26.),
                         (
                             "title-toggle-left-panel",
-                            if width >= 720. { 26. } else { 0. },
+                            if plan.layout > 0. { 26. } else { 0. },
                         ),
                         (
                             "title-toggle-bottom-panel",
-                            if width >= 720. { 26. } else { 0. },
+                            if plan.layout > 0. { 26. } else { 0. },
                         ),
                         (
                             "title-toggle-preview-panel",
-                            if width >= 720. { 26. } else { 0. },
+                            if plan.layout > 0. { 26. } else { 0. },
                         ),
                         (
                             "title-toggle-assistant",
-                            if width >= 720. { 26. } else { 0. },
+                            if plan.layout > 0. { 26. } else { 0. },
                         ),
-                        ("title-more", if width < 720. { 26. } else { 0. }),
+                        ("title-more", if plan.layout == 0. { 26. } else { 0. }),
                     ] {
                         let bounds = v.debug_bounds(id);
                         if expected == 0. {
@@ -1070,7 +1024,8 @@ mod tests {
                         }
                         let bounds = bounds.expect(id);
                         assert!(
-                            bounds.left() >= last && bounds.right() <= px(width - 8.),
+                            physical(bounds.left()) >= physical(last)
+                                && physical(bounds.right()) <= physical(px(width - 8.)),
                             "{width} {id} {bounds:?} after {last:?}"
                         );
                         assert!(
@@ -1089,7 +1044,10 @@ mod tests {
                     if plan.project > 0. {
                         let badge = v.debug_bounds("title-project-badge").expect("badge");
                         let switch = v.debug_bounds("switch-project").expect("project");
-                        assert!(switch.right() <= drag.left() && badge.left() >= switch.left());
+                        assert!(
+                            physical(switch.right()) <= physical(drag.left())
+                                && badge.left() >= switch.left()
+                        );
                         assert_eq!(badge.size, size(px(20.), px(20.)));
                         assert!((switch.size.width - px(plan.project)).abs() <= px(1.));
                     }
@@ -1116,7 +1074,7 @@ mod tests {
 
     #[cfg(all(feature = "desktop", debug_assertions))]
     #[test]
-    fn build_slot_stops_and_restarts_without_reflow() {
+    fn build_controls_stop_and_restart_without_moving_export() {
         use super::super::tests::{WORKFLOW, project_window};
         use gpui::{px, size};
         let _lane = WORKFLOW.lock();
@@ -1135,16 +1093,30 @@ mod tests {
             })
         });
         v.run_until_parked();
-        let slot = v.debug_bounds("build-action").expect("stop");
-        assert_eq!(slot.size, size(px(26.), px(26.)));
+        let run = v.debug_bounds("build-action").expect("rebuild");
+        let stop = v.debug_bounds("build-stop").expect("stop");
+        let export = v.debug_bounds("title-export");
+        assert_eq!(stop.size, size(px(26.), px(26.)));
+        assert_eq!(run.size, stop.size);
+        assert_eq!(stop.left() - run.right(), px(4.));
         assert_eq!(
             v.debug_bounds("target-status").expect("busy").size,
             size(px(5.), px(5.))
         );
         for deferred in [true, false] {
-            v.simulate_click(slot.center(), Default::default());
+            let button = if deferred {
+                "build-stop"
+            } else {
+                "build-action"
+            };
+            let center = v.debug_bounds(button).expect(button).center();
+            v.simulate_click(center, Default::default());
             v.run_until_parked();
-            assert_eq!(v.debug_bounds("build-action"), Some(slot));
+            assert!(v.debug_bounds("build-action").is_some());
+            assert_eq!(v.debug_bounds("title-export"), export);
+            if deferred {
+                assert!(v.debug_bounds("build-stop").is_none());
+            }
             v.update(|_, cx| {
                 assert_eq!(
                     shell

@@ -441,6 +441,7 @@ mod layout_tests {
         } else {
             static HELP: std::sync::LazyLock<String> =
                 std::sync::LazyLock::new(|| format!("title-menu-{}", L::MenuHelp as usize));
+            click(&mut v, "main-menu");
             click(&mut v, &HELP);
             assert_eq!(bounds(&mut v, "menu-divider-2").size.height, px(1.));
             assert!(v.debug_bounds("menu-icon-2").is_some());

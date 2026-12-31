@@ -1,38 +1,55 @@
 //! Status items on the bottom edge of the frame.
 use super::*;
 
-use typeditor_theme::contracts::IconRole;
 const GROUP_GAP: f32 = 12.;
 
+fn diagnostic_icons(theme: Theme) -> [u32; 2] {
+    let palette = theme.mode().surfaces();
+    [palette.crimson, palette.amber]
+}
+
 pub(super) fn diagnostic_colors(theme: Theme, errors: usize, warnings: usize) -> [u32; 2] {
-    [(errors, IconRole::Crimson), (warnings, IconRole::Amber)].map(|(count, role)| {
+    let [error, warning] = diagnostic_icons(theme);
+    [(errors, error), (warnings, warning)].map(|(count, ink)| {
         if count == 0 {
             theme.ui().text_secondary
         } else {
-            theme.mode().surfaces().icon(role)
+            ink
         }
     })
 }
 
+fn diagnostic_count(count: usize, color: u32) -> Div {
+    div()
+        .text_color(rgb(color))
+        .when(count > 0, |d| d.font_weight(FontWeight::BOLD))
+        .child(count.to_string())
+}
+
 #[cfg(test)]
 #[::core::prelude::v1::test]
-fn diagnostics_only_light_up_nonzero_counts() {
+fn status_accents_keep_zero_counts_quiet_and_latency_readable() {
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         let theme = Theme::new(mode);
+        let p = mode.surfaces();
         let neutral = theme.ui().text_secondary;
+        assert_eq!(diagnostic_icons(theme), [p.crimson, p.amber]);
         assert_eq!(diagnostic_colors(theme, 0, 0), [neutral; 2]);
-        assert_eq!(
-            diagnostic_colors(theme, 1, 2),
-            [mode.surfaces().crimson, mode.surfaces().amber]
-        );
-        assert_eq!(
-            diagnostic_colors(theme, 1, 0),
-            [mode.surfaces().crimson, neutral]
-        );
-        assert_eq!(
-            diagnostic_colors(theme, 0, 2),
-            [neutral, mode.surfaces().amber]
-        );
+        assert_eq!(diagnostic_colors(theme, 1, 0), [p.crimson, neutral]);
+        assert_eq!(diagnostic_colors(theme, 0, 2), [neutral, p.amber]);
+        for (ms, color) in [
+            (0., p.emerald),
+            (49.99, p.emerald),
+            (50., p.amber),
+            (250., p.amber),
+            (250.01, p.crimson),
+        ] {
+            let state = CompileState::Success((BuildId::new(1, 1), 1), ms);
+            assert_eq!(state.caption_color(theme), color);
+            assert!(super::tests::contrast(color, theme.ui().bg_window) >= 4.5);
+        }
+        assert_eq!(CompileState::Failure.caption_color(theme), p.crimson);
+        assert_eq!(CompileState::Busy.caption_color(theme), neutral);
     }
 }
 
@@ -101,6 +118,16 @@ impl CompileState {
             None => Self::Waiting,
             Some(b) if b.outcome == CompileOutcome::Failure => Self::Failure,
             Some(b) => Self::Success((b.id, b.sequence), b.compile_ms),
+        }
+    }
+
+    fn caption_color(self, theme: Theme) -> u32 {
+        let palette = theme.mode().surfaces();
+        match self {
+            Self::Success(_, ms) if ms < 50. => palette.emerald,
+            Self::Success(_, ms) if ms <= 250. => palette.amber,
+            Self::Success(..) | Self::Failure => palette.crimson,
+            _ => theme.ui().text_secondary,
         }
     }
 
@@ -235,6 +262,7 @@ impl Workbench {
     fn build_status(&self, p: &Project, width: f32, cx: &mut Cx) -> Div {
         let mut group = row().gap_1().min_w_0().overflow_hidden();
         if let Some((errors, warnings)) = self.current_counts(p) {
+            let [error_icon, warning_icon] = diagnostic_icons(self.theme);
             let [error, warning] = diagnostic_colors(self.theme, errors, warnings);
             group = group.child(
                 self.status_button(K::DrawerProblems, String::new(), cx)
@@ -242,10 +270,10 @@ impl Workbench {
                     .icon_hint(self.t(K::DrawerProblems))
                     .aria_toggled(self.drawer_tab_active(K::DrawerProblems).into())
                     .gap_1()
-                    .child(chrome::icon("error", 14., error))
-                    .child(div().text_color(rgb(error)).child(errors.to_string()))
-                    .child(chrome::icon("warning", 14., warning))
-                    .child(div().text_color(rgb(warning)).child(warnings.to_string())),
+                    .child(chrome::icon("error", 14., error_icon))
+                    .child(diagnostic_count(errors, error))
+                    .child(chrome::icon("warning", 14., warning_icon))
+                    .child(diagnostic_count(warnings, warning)),
             );
         }
         if width > 1050. {
@@ -414,7 +442,7 @@ impl Workbench {
                 .debug_selector(|| "perf-compile".into())
                 .max_w(px(142.))
                 .truncate()
-                .text_color(rgb(ui.text_secondary))
+                .text_color(rgb(state.caption_color(self.theme)))
                 .child(caption),
         )
         .child(chrome::icon("memory", 16., ui.text_secondary).ml_1())

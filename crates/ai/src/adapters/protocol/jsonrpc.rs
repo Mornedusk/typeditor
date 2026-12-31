@@ -106,7 +106,7 @@ pub(super) fn run<C: Client>(
     let cwd = root
         .to_str()
         .ok_or(Fault::Local("助手要求有效的 UTF-8 项目路径。"))?;
-    with_process(cmd, |pipes| {
+    with_process(cmd, ui.pid.clone(), |pipes| {
         let mut r = Rpc {
             ui,
             cwd,

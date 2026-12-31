@@ -2,7 +2,9 @@ use super::{
     RowKind,
     index::{self, Node},
 };
+use gpui::private::serde::Deserialize;
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs,
     io::{self, Read},
@@ -68,6 +70,17 @@ impl PackageRow {
 #[derive(Default, Debug, Clone)]
 pub struct PackageCatalog(BTreeMap<String, BTreeMap<PackageVersion, bool>>);
 
+// Only the import coordinates are displayed. Borrow unescaped strings from
+// the response and let the deserializer skip all other registry metadata.
+#[derive(Deserialize)]
+#[serde(crate = "gpui::private::serde")]
+struct IndexEntry<'a> {
+    #[serde(borrow, default)]
+    name: Cow<'a, str>,
+    #[serde(borrow, default)]
+    version: Cow<'a, str>,
+}
+
 fn dirs(path: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(path)
         .into_iter()
@@ -119,12 +132,8 @@ impl PackageCatalog {
     }
 
     pub fn merge_index(&mut self, bytes: &[u8]) -> serde_json::Result<()> {
-        let items: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
-        for item in items {
-            let (Some(name), Some(version)) = (item["name"].as_str(), item["version"].as_str())
-            else {
-                continue;
-            };
+        let items: Vec<IndexEntry<'_>> = serde_json::from_slice(bytes)?;
+        for IndexEntry { name, version } in items {
             if let Ok(spec) = format!("@preview/{name}:{version}").parse() {
                 self.add(spec, false);
             }

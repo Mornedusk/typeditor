@@ -202,7 +202,7 @@ pub fn button(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Item {
-    Folder(String, usize),
+    Folder(Arc<str>, usize),
     File(usize),
     Hit(usize, usize),
 }
@@ -214,59 +214,97 @@ struct Row {
 }
 
 #[derive(Default)]
-struct Folder<'a> {
-    children: BTreeMap<&'a str, Folder<'a>>,
+struct Folder {
+    path: Arc<str>,
+    children: BTreeMap<String, Folder>,
     files: Vec<usize>,
 }
 
-impl Folder<'_> {
+fn insert_sorted(order: &mut Vec<usize>, files: &[File], id: usize) -> usize {
+    let index = order.partition_point(|&i| files[i].rel_path <= files[id].rel_path);
+    order.insert(index, id);
+    index
+}
+
+fn file_rows(
+    id: usize,
+    file: &File,
+    depth: usize,
+    closed: &HashSet<Arc<str>>,
+    rows: &mut Vec<Row>,
+) {
+    rows.push(Row {
+        depth,
+        item: Item::File(id),
+    });
+    if !closed.contains(file.rel_path.as_str()) {
+        rows.extend((0..file.matches.len()).map(|j| Row {
+            depth: depth + 1,
+            item: Item::Hit(id, j),
+        }));
+    }
+}
+
+impl Folder {
+    fn insert(&mut self, files: &[File], id: usize) {
+        let mut folder = self;
+        let path = &files[id].rel_path;
+        let mut start = 0;
+        for (end, _) in path.match_indices('/') {
+            let part = &path[start..end];
+            if !folder.children.contains_key(part) {
+                folder.children.insert(
+                    part.to_owned(),
+                    Folder {
+                        path: Arc::from(&path[..=end]),
+                        ..Default::default()
+                    },
+                );
+            }
+            folder = folder.children.get_mut(part).expect("inserted folder");
+            start = end + 1;
+        }
+        insert_sorted(&mut folder.files, files, id);
+    }
+
     fn flatten(
         &self,
-        prefix: &str,
         depth: usize,
         files: &[File],
-        closed: &HashSet<String>,
+        closed: &HashSet<Arc<str>>,
         rows: &mut Vec<Row>,
     ) {
-        for (name, child) in &self.children {
-            let mut path = format!("{prefix}{name}/");
+        for child in self.children.values() {
             let mut child = child;
             while child.files.is_empty() && child.children.len() == 1 {
-                let Some((name, next)) = child.children.first_key_value() else {
+                let Some((_, next)) = child.children.first_key_value() else {
                     break;
                 };
-                path.push_str(name);
-                path.push('/');
                 child = next;
             }
             rows.push(Row {
                 depth,
-                item: Item::Folder(path.clone(), prefix.len()),
+                item: Item::Folder(child.path.clone(), self.path.len()),
             });
-            if !closed.contains(&path) {
-                child.flatten(&path, depth + 1, files, closed, rows);
+            if !closed.contains(&child.path) {
+                child.flatten(depth + 1, files, closed, rows);
             }
         }
         for &i in &self.files {
-            rows.push(Row {
-                depth,
-                item: Item::File(i),
-            });
-            if !closed.contains(&files[i].rel_path) {
-                rows.extend((0..files[i].matches.len()).map(|j| Row {
-                    depth: depth + 1,
-                    item: Item::Hit(i, j),
-                }));
-            }
+            file_rows(i, &files[i], depth, closed, rows);
         }
     }
 }
 
 #[derive(Default)]
 struct Results {
+    // Arrival indices stay stable while streaming. Only the sorted indexes
+    // move, so keyboard selection and folder membership survive insertions.
     files: Vec<File>,
+    order: Vec<usize>,
+    folders: Option<Folder>,
     rows: Vec<Row>,
-    closed: HashSet<String>,
+    closed: HashSet<Arc<str>>,
     selected: Option<usize>,
     tree: bool,
     total: usize,
@@ -274,6 +312,17 @@ struct Results {
 }
 
 impl Results {
+    // Return the retired projection to drop on the background executor.
+    fn clear(&mut self) -> Self {
+        std::mem::replace(
+            self,
+            Self {
+                tree: self.tree,
+                ..Self::default()
+            },
+        )
+    }
+
     fn path<'a>(&'a self, item: &'a Item) -> &'a str {
         match item {
             Item::Folder(path, _) => path,
@@ -287,19 +336,20 @@ impl Results {
             .and_then(|i| self.rows.get(i))
             .map(|r| r.item.clone());
         self.rows.clear();
-        let mut root = Folder::default();
-        for (index, file) in self.files.iter().enumerate() {
-            let mut folder = &mut root;
-            if self.tree
-                && let Some((dir, _)) = file.rel_path.rsplit_once('/')
-            {
-                for part in dir.split('/') {
-                    folder = folder.children.entry(part).or_default();
+        if self.tree {
+            let root = self.folders.get_or_insert_with(|| {
+                let mut root = Folder::default();
+                for &id in &self.order {
+                    root.insert(&self.files, id);
                 }
+                root
+            });
+            root.flatten(0, &self.files, &self.closed, &mut self.rows);
+        } else {
+            for &id in &self.order {
+                file_rows(id, &self.files[id], 0, &self.closed, &mut self.rows);
             }
-            folder.files.push(index);
         }
-        root.flatten("", 0, &self.files, &self.closed, &mut self.rows);
         self.selected = selected
             .and_then(|id| self.rows.iter().position(|r| r.item == id))
             .or_else(|| {
@@ -310,39 +360,32 @@ impl Results {
 
     fn append(&mut self, files: impl Iterator<Item = FileSearchResult>) {
         let first = self.files.len();
-        self.files.extend(files.map(Arc::new));
+        let mut tail = !self.tree;
+        for file in files {
+            self.total += file.matches.len();
+            let id = self.files.len();
+            self.files.push(Arc::new(file));
+            tail &= insert_sorted(&mut self.order, &self.files, id) == id;
+            if let Some(root) = &mut self.folders {
+                root.insert(&self.files, id);
+            }
+        }
         if self.files.len() == first {
             return;
         }
-        self.total += self.files[first..]
-            .iter()
-            .map(|f| f.matches.len())
-            .sum::<usize>();
-        // Preserve the keyboard cursor as parallel workers finish out of order.
-        let cursor = self
-            .selected
-            .and_then(|i| self.rows.get(i))
-            .and_then(|r| match r.item {
-                Item::File(i) | Item::Hit(i, _) => Some(self.files[i].clone()),
-                _ => None,
-            });
-        self.files
-            .sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        if let (Some(file), Some(index)) = (cursor, self.selected)
-            && let Ok(new) = self
-                .files
-                .binary_search_by(|f| f.rel_path.cmp(&file.rel_path))
-            && let Item::File(i) | Item::Hit(i, _) = &mut self.rows[index].item
-        {
-            *i = new;
+        if tail {
+            for id in first..self.files.len() {
+                file_rows(id, &self.files[id], 0, &self.closed, &mut self.rows);
+            }
+        } else {
+            self.project();
         }
-        self.project();
     }
 
     fn toggle(&mut self, index: usize) {
         let key = match &self.rows[index].item {
             Item::Folder(k, _) => k.clone(),
-            Item::File(i) => self.files[*i].rel_path.clone(),
+            Item::File(i) => Arc::from(self.files[*i].rel_path.as_str()),
             Item::Hit(..) => return,
         };
         if !self.closed.remove(&key) {
@@ -354,7 +397,7 @@ impl Results {
     fn toggle_all(&mut self) {
         if self.closed.is_empty() {
             self.closed
-                .extend(self.files.iter().map(|f| f.rel_path.clone()));
+                .extend(self.files.iter().map(|f| Arc::from(f.rel_path.as_str())));
             self.closed
                 .extend(self.rows.iter().filter_map(|r| match &r.item {
                     Item::Folder(k, _) => Some(k.clone()),
@@ -385,14 +428,25 @@ impl Results {
                 i
             }
         };
-        self.total -= self.files.remove(i).matches.len();
+        let removed = self.files.swap_remove(i);
+        self.total -= removed.matches.len();
+        self.closed.remove(removed.rel_path.as_str());
+        self.order.retain(|&id| id != i);
+        if let Some(moved) = self.order.iter_mut().find(|id| **id == self.files.len()) {
+            *moved = i;
+        }
+        self.folders = None;
         self.rows.clear();
         self.project();
     }
 
     fn targets(&self, index: Option<usize>) -> Vec<File> {
         match index.map(|i| self.rows.get(i).map(|row| &row.item)) {
-            None => self.files.clone(),
+            None => self
+                .order
+                .iter()
+                .map(|&id| self.files[id].clone())
+                .collect(),
             Some(Some(Item::File(i))) => vec![self.files[*i].clone()],
             Some(Some(Item::Hit(i, j))) => {
                 let file = &self.files[*i];
@@ -544,12 +598,8 @@ impl SearchPanel {
         self.confirm = false;
         self.error = None;
         self.running = !self.query.pattern.is_empty();
-        let old = std::mem::take(&mut self.results.files);
+        let old = self.results.clear();
         cx.background_spawn(async move { drop(old) }).detach();
-        self.results.rows.clear();
-        self.results.selected = None;
-        self.results.total = 0;
-        self.results.truncated = false;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -1273,6 +1323,96 @@ mod tests {
     }
 
     #[test]
+    fn streamed_order_and_tree_projection_are_independent_of_batch_boundaries() {
+        let mut model = Results {
+            tree: true,
+            ..Default::default()
+        };
+        model.append([file("z.typ"), file("src/b/two.typ")].into_iter());
+        model.append([file("src/b/one.typ"), file("src/a/三.typ")].into_iter());
+        model.append([file("a.typ"), file("src/main.typ")].into_iter());
+        assert_eq!(model.total, 12);
+        let paths = |model: &Results| {
+            model
+                .rows
+                .iter()
+                .filter(|r| !matches!(r.item, Item::Hit(..)))
+                .map(|r| (r.depth, model.path(&r.item).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(&model),
+            [
+                (0, "src/"),
+                (1, "src/a/"),
+                (2, "src/a/三.typ"),
+                (1, "src/b/"),
+                (2, "src/b/one.typ"),
+                (2, "src/b/two.typ"),
+                (1, "src/main.typ"),
+                (0, "a.typ"),
+                (0, "z.typ"),
+            ]
+            .map(|(depth, path)| (depth, path.to_owned()))
+        );
+        model.toggle(0);
+        model.append([file("src/a/one.typ")].into_iter());
+        assert_eq!(model.rows.len(), 7);
+        model.tree = false;
+        model.project();
+        let sorted = [
+            "a.typ",
+            "src/a/one.typ",
+            "src/a/三.typ",
+            "src/b/one.typ",
+            "src/b/two.typ",
+            "src/main.typ",
+            "z.typ",
+        ];
+        assert_eq!(paths(&model), sorted.map(|p| (0, p.to_owned())));
+        assert_eq!(
+            model
+                .targets(None)
+                .iter()
+                .map(|f| f.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            sorted
+        );
+        model.dismiss(0);
+        model.tree = true;
+        model.project();
+        model.toggle(0);
+        assert_eq!(model.total, 12);
+        assert_eq!(model.path(&model.rows[2].item), "src/a/one.typ");
+    }
+
+    #[test]
+    fn clear_retires_files_rows_and_fold_state_but_keeps_layout() {
+        let mut model = Results {
+            tree: true,
+            ..Default::default()
+        };
+        model.append([file("src/a.typ")].into_iter());
+        model.toggle(0);
+        model.selected = Some(0);
+        model.truncated = true;
+        let weak = std::sync::Arc::downgrade(&model.files[0]);
+        drop(model.clear());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(model.files.capacity(), 0);
+        assert_eq!(model.rows.capacity(), 0);
+        assert_eq!(model.order.capacity(), 0);
+        assert_eq!(model.closed.capacity(), 0);
+        assert!(model.folders.is_none());
+        assert!(model.selected.is_none());
+        assert_eq!(model.total, 0);
+        assert!(!model.truncated);
+        assert!(model.tree);
+        model.append([file("src/b.typ")].into_iter());
+        assert_eq!(model.rows.len(), 4);
+    }
+
+    #[test]
     fn compact_chains_and_file_state_survive_view_changes_and_streaming() {
         let mut model = Results {
             tree: true,
@@ -1286,10 +1426,12 @@ mod tests {
         model.project();
         assert_eq!(model.rows.len(), 4);
         model.selected = Some(2);
+        let selected = model.rows[2].item.clone();
         model.append([file("a.typ")].into_iter());
         let row = &model.rows[model.selected.unwrap()];
         assert_eq!(model.path(&row.item), "src/ch/two.typ");
-        assert_eq!(row.item, Item::Hit(2, 0));
+        assert_eq!(row.item, selected);
+        assert!(matches!(row.item, Item::Hit(_, 0)));
         model.tree = true;
         model.project();
         assert!(model.closed.contains("src/ch/one.typ"));

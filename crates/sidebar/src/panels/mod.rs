@@ -19,7 +19,10 @@ pub use index::{FileKind, Row, RowKind};
 use outline::Chapters;
 pub use outline::source_outline;
 pub use packages::{ImportEdit, PackageCatalog, PackagePaths, PackageRow, plan_import};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 pub use view::{DraggedWorkspacePath, Sidebar, SidebarEvent, reveal, search_field};
 
 pub const TABS: [SidebarTab; 5] = [
@@ -94,7 +97,7 @@ pub struct SidebarModel {
     placement: Placement,
     wide_visibility: Option<bool>,
     available: f32,
-    lists: [List; TABS.len()],
+    lists: [LazyLock<List>; TABS.len()],
     root: Option<PathBuf>,
     main: Option<PathBuf>,
     mode: Option<InsertionMode>,
@@ -108,8 +111,6 @@ pub struct SidebarModel {
 
 impl Default for SidebarModel {
     fn default() -> Self {
-        let mut lists = std::array::from_fn(|_| List::default());
-        lists[SidebarTab::Symbols as usize].replace(index::symbols());
         Self {
             active: SidebarTab::Files,
             placement: Placement {
@@ -119,7 +120,17 @@ impl Default for SidebarModel {
             },
             wide_visibility: None,
             available: f32::INFINITY,
-            lists,
+            lists: TABS.map(|tab| {
+                let init: fn() -> List = match tab {
+                    SidebarTab::Symbols => || {
+                        let mut list = List::default();
+                        list.replace(index::symbols());
+                        list
+                    },
+                    _ => List::default,
+                };
+                LazyLock::new(init)
+            }),
             root: None,
             main: None,
             mode: None,
@@ -195,6 +206,7 @@ impl SidebarModel {
         }
     }
     pub fn show(&mut self, tab: SidebarTab) {
+        LazyLock::force(&self.lists[tab as usize]);
         self.active = tab;
         self.placement.visible = true;
     }
@@ -225,7 +237,8 @@ impl SidebarModel {
         if self.main != main
             && let (Some(root), Some(path)) = (&self.root, &main)
         {
-            self.lists[SidebarTab::Files as usize].reveal_main(root, path);
+            LazyLock::force_mut(&mut self.lists[SidebarTab::Files as usize])
+                .reveal_main(root, path);
         }
         self.main = main;
     }
@@ -256,7 +269,7 @@ impl SidebarModel {
         &self.lists[tab as usize]
     }
     fn list_mut(&mut self, tab: SidebarTab) -> &mut List {
-        &mut self.lists[tab as usize]
+        LazyLock::force_mut(&mut self.lists[tab as usize])
     }
     fn active_list(&self) -> &List {
         self.list(self.active)
@@ -265,7 +278,9 @@ impl SidebarModel {
         self.list_mut(self.active)
     }
     pub fn state(&self, tab: SidebarTab) -> &PanelState {
-        &self.list(tab).state
+        // Reading inactive tab metadata must not initialize a catalog.
+        static EMPTY: LazyLock<PanelState> = LazyLock::new(PanelState::default);
+        LazyLock::get(&self.lists[tab as usize]).map_or(&EMPTY, |list| &list.state)
     }
     pub fn len(&self) -> usize {
         self.active_list().len()
@@ -314,7 +329,7 @@ impl SidebarModel {
             }) = self.active_list().get(id)
         {
             let path = path.clone();
-            let list = &mut self.lists[SidebarTab::Files as usize];
+            let list = LazyLock::force_mut(&mut self.lists[SidebarTab::Files as usize]);
             let was_open = list.open(id);
             list.search(String::new());
             list.reveal_main(root, &path);

@@ -24,8 +24,10 @@ pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
                 quotes,
             } => {
                 let body = compose(prompt, prior_context, contexts, quotes);
-                ui.emit(Event::TurnStarted { turn_id: None })?;
-                match with_process(cmd, |pipes| turn(pipes, ui, body)) {
+                match with_process(cmd, ui.pid.clone(), |pipes| {
+                    ui.emit(Event::TurnStarted { turn_id: None })?;
+                    turn(pipes, ui, body)
+                }) {
                     Ok(()) => ui.emit(Event::TurnCancelled)?,
                     Err(Fault::Exit(status)) if status.success() => {
                         ui.emit(Event::TurnCompleted { session_id: None })?

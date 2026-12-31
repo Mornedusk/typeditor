@@ -424,6 +424,25 @@ fn repeated_layout_instances_page_and_source_targets_and_stale_gate() {
 }
 
 #[test]
+fn symbols_are_lazy_and_survive_an_empty_projection() {
+    let mut model = SidebarModel::default();
+    model.show(Outline);
+    assert!(model.state(Symbols).query.is_empty());
+    assert!(LazyLock::get(&model.lists[Symbols as usize]).is_none());
+    model.rail(Symbols);
+    assert!(LazyLock::get(&model.lists[Symbols as usize]).is_some());
+    let total = model.len();
+    assert!(total > 500);
+    model.search("no-such-symbol-name".into());
+    assert!(model.is_empty());
+    model.show(Files);
+    model.show(Symbols);
+    assert!(model.is_empty());
+    model.search(String::new());
+    assert_eq!(model.len(), total);
+}
+
+#[test]
 fn symbols_from_typst_include_variants_and_modes() {
     let mut m = SidebarModel::default();
     m.show(Symbols);
@@ -461,6 +480,32 @@ fn symbols_from_typst_include_variants_and_modes() {
             Some(Action::Intent(AppIntent::InsertText(value.into())))
         );
     }
+}
+
+#[test]
+fn preview_index_skips_metadata_and_rejects_partial_documents() -> serde_json::Result<()> {
+    let mut catalog = PackageCatalog::default();
+    catalog.merge_index(
+        br#"[
+        {"name":"cetz","version":"0.3.2","description":"Drawing",
+         "authors":["A"],"keywords":["draw"],"categories":["visualization"],
+         "template":{"path":"template","entrypoint":"main.typ"}},
+        {"name":"missing-version"},
+        {"name":"bad","version":"invalid"},
+        {"name":"f\u006fo","version":"1.0.0","license":"MIT"}
+    ]"#,
+    )?;
+    assert!(
+        catalog
+            .merge_index(br#"[{"name":"partial","version":"1.0.0"},"#)
+            .is_err()
+    );
+    let mut model = SidebarModel::default();
+    model.show(Packages);
+    model.set_packages(catalog);
+    model.show_registry(true);
+    assert_eq!(titles(&model), ["@preview/cetz", "@preview/foo"]);
+    Ok(())
 }
 
 #[test]

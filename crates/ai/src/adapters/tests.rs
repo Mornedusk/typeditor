@@ -491,12 +491,16 @@ fn peer(dir: &TempDir, mut profile: HarnessProfile, steps: &str) -> io::Result<L
     }
     Ok(session)
 }
-fn trace(dir: &TempDir) -> io::Result<Vec<Value>> {
-    let mut pid = None;
+fn trace(dir: &TempDir, session: &LiveSession) -> io::Result<Vec<Value>> {
+    let pid = session.pid().expect("live peer PID");
     let mut frames = vec![];
     for row in fs::read_to_string(dir.0.join("trace"))?.lines() {
         let (current, json) = row.split_once(' ').expect("recorded frame");
-        assert_eq!(*pid.get_or_insert(current), current, "process restarted");
+        assert_eq!(
+            pid,
+            current.parse::<u32>().expect("numeric peer PID"),
+            "process restarted"
+        );
         frames.push(serde_json::from_str(json)?)
     }
     Ok(frames)
@@ -1016,7 +1020,7 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
     assert_eq!(fs::read_to_string(dir.0.join("args"))?, "--profile acp");
-    let t = trace(&dir)?;
+    let t = trace(&dir, &s)?;
     assert!(t.iter().all(|f| f["jsonrpc"] == "2.0"));
     assert_eq!(t[2]["method"], "session/set_config_option");
     assert_prompt(&t[3]["params"]["prompt"][0]["text"]);
@@ -1239,7 +1243,7 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
         )?;
     }
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
-    let t = trace(&dir)?;
+    let t = trace(&dir, &s)?;
     assert_eq!(fs::read_to_string(dir.0.join("args"))?, "app-server");
     for (i, method) in [
         "initialize",
@@ -1348,7 +1352,7 @@ fn codex_skill_inputs_only_use_the_current_prompt() -> io::Result<()> {
         )?;
         assert!(matches!(next(&s)?, E::TurnStarted { .. }));
         assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
-        let frames = trace(&dir)?;
+        let frames = trace(&dir, &s)?;
         let frame = frames.last().expect("turn frame");
         assert_eq!(frame["method"], "turn/start");
         let mut expected = vec![];
@@ -1440,7 +1444,7 @@ fn diagnostics_never_echo_child_payloads() -> io::Result<()> {
 }
 
 #[test]
-fn agy_load_config_updates_and_explicit_shutdown() -> io::Result<()> {
+fn agy_load_config_updates_and_pid_until_explicit_shutdown() -> io::Result<()> {
     let dir = TempDir::new()?;
     let s = peer(
         &dir,
@@ -1485,12 +1489,13 @@ fn agy_load_config_updates_and_explicit_shutdown() -> io::Result<()> {
         assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
         assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
     }
-    let t = trace(&dir)?;
+    let t = trace(&dir, &s)?;
     assert_eq!(t[3]["method"], "session/load");
     assert_eq!(t[4]["method"], "session/new");
     assert_eq!(fs::read_to_string(dir.0.join("args"))?, "acp");
     send(&s, C::Shutdown)?;
     assert_eq!(next(&s)?, E::Disconnected(None));
+    assert_eq!(s.pid(), None);
     let lock = fs::File::options()
         .read(true)
         .write(true)
@@ -1510,10 +1515,12 @@ fn raw_cancel_with_backpressure_then_reuse() -> io::Result<()> {
     let p = script(&dir, code)?;
     let s = open(&p, &dir)?;
     assert!(matches!(next(&s)?, E::Connected { .. }));
+    assert_eq!(s.pid(), None);
     fs::write(dir.0.join("frames"), vec![b'x'; 2 * 1024 * 1024])?;
     send(&s, prompt("first"))?;
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
     assert!(matches!(next(&s)?, E::TextDelta(_)));
+    assert!(s.pid().is_some());
     std::thread::sleep(Duration::from_millis(150));
     s.cancel_turn();
     let mut count = 0;
@@ -1525,12 +1532,14 @@ fn raw_cancel_with_backpressure_then_reuse() -> io::Result<()> {
         }
     }
     assert!(count < 256);
+    assert_eq!(s.pid(), None);
     fs::write(dir.0.join("frames"), "reused")?;
     fs::write(dir.0.join("marker"), [])?;
     send(&s, prompt("second"))?;
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
     assert_eq!(next(&s)?, E::TextDelta("reused".into()));
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
+    assert_eq!(s.pid(), None);
     Ok(())
 }
 
@@ -1699,7 +1708,7 @@ fn codex_empty_catalog_typed_ids_and_unapplied_patch() -> io::Result<()> {
     );
     assert_eq!(next(&s)?, E::TextDelta("ok".into()));
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
-    let t = trace(&dir)?;
+    let t = trace(&dir, &s)?;
     assert_eq!(t[7], json!({"id":"7","result":{"decision":"decline"}}));
     assert_eq!(t[8], json!({"id":7,"result":{"decision":"accept"}}));
     verify_teardown(&dir, s)
@@ -1740,7 +1749,7 @@ fn codex_managed_policy_is_the_only_mode_source() -> io::Result<()> {
     assert!(matches!(next(&s)?,E::CommandError{option_id:Some(id),..} if id=="mode"));
     send(&s, prompt("rejected"))?;
     assert_eq!(next(&s)?, E::Error("Codex 未能启动本轮请求。".into()));
-    let t = trace(&dir)?;
+    let t = trace(&dir, &s)?;
     assert_eq!(t[6]["params"]["sandboxPolicy"]["type"], "readOnly");
     verify_teardown(&dir, s)
 }
@@ -1808,7 +1817,7 @@ fn acp_rejected_switches_preserve_session_despite_late_list_errors() -> io::Resu
             }
         );
     }
-    let frames = trace(&dir)?;
+    let frames = trace(&dir, &s)?;
     assert_eq!(frames[2]["method"], "session/new");
     assert_eq!(frames[5]["method"], "session/resume");
     assert_eq!(frames[5]["params"]["sessionId"], "missing");
@@ -1893,7 +1902,7 @@ fn codex_rejected_switches_preserve_thread_despite_late_list_errors() -> io::Res
             }
         );
     }
-    let frames = trace(&dir)?;
+    let frames = trace(&dir, &s)?;
     assert_eq!(frames[7]["method"], "thread/start");
     assert_eq!(frames[10]["method"], "thread/resume");
     assert_eq!(frames[10]["params"]["threadId"], "missing");
@@ -1939,7 +1948,7 @@ fn acp_cancel_before_first_update_preserves_pid_and_session() -> io::Result<()> 
             session_id: Some("quiet".into())
         }
     );
-    let frames = trace(&dir)?;
+    let frames = trace(&dir, &s)?;
     assert_eq!(frames[2]["method"], "session/prompt");
     assert_eq!(
         frames[3],

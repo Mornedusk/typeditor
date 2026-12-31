@@ -19,7 +19,7 @@ use std::{
     process::{Command, ExitStatus, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread,
@@ -77,10 +77,12 @@ pub(super) fn open(
     let (commands, incoming) = mpsc::sync_channel(32);
     let (events, receiver) = mpsc::sync_channel(128);
     let flag = Arc::new(AtomicBool::new(false));
+    let session = LiveSession::new(commands, receiver, flag.clone());
     let mut ui = Ui {
         incoming,
         events,
-        flag: flag.clone(),
+        flag,
+        pid: session.pid.clone(),
         queued: VecDeque::new(),
         batch: None,
         last: Instant::now(),
@@ -101,13 +103,14 @@ pub(super) fn open(
             let _ = ui.events.try_send(Event::Disconnected(None));
         })
         .map_err(|_| "无法启动助手会话线程。")?;
-    Ok(LiveSession::new(commands, receiver, flag))
+    Ok(session)
 }
 
 struct Ui {
     incoming: Receiver<Cmd>,
     events: SyncSender<Event>,
     flag: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
     queued: VecDeque<Cmd>,
     batch: Option<Event>,
     last: Instant,
@@ -281,8 +284,22 @@ struct Pipes {
     input: Option<SyncSender<Vec<u8>>>,
     output: Receiver<io::Result<Vec<u8>>>,
     process: process::Process,
+    pid: Arc<AtomicU32>,
+}
+impl Drop for Pipes {
+    fn drop(&mut self) {
+        // Cancellation and transport errors can bypass the normal EOF path.
+        self.pid.store(0, Ordering::Relaxed);
+    }
 }
 impl Pipes {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.process.child.try_wait()?;
+        if status.is_some() {
+            self.pid.store(0, Ordering::Relaxed);
+        }
+        Ok(status)
+    }
     fn write(&self, data: Vec<u8>) -> Result<()> {
         self.input
             .as_ref()
@@ -295,7 +312,7 @@ impl Pipes {
         // child that closed stdout but continued running.
         self.input.take();
         for _ in 0..20 {
-            if let Ok(Some(status)) = self.process.child.try_wait() {
+            if let Ok(Some(status)) = self.try_wait() {
                 return Fault::Exit(status);
             }
             thread::sleep(TICK);
@@ -306,7 +323,7 @@ impl Pipes {
         match self.output.recv_timeout(TICK) {
             Ok(bytes) => Ok(Some(bytes?)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(status) = self.process.child.try_wait()? {
+                if let Some(status) = self.try_wait()? {
                     // Reap inherited pipe holders; the reader still drains buffered data.
                     self.process.terminate_descendants();
                     if !status.success() {
@@ -316,7 +333,7 @@ impl Pipes {
                 Ok(None)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(status) = self.process.child.try_wait()? {
+                if let Some(status) = self.try_wait()? {
                     Err(Fault::Exit(status))
                 } else {
                     Err(Fault::Local("助手已关闭输出。"))
@@ -328,7 +345,11 @@ impl Pipes {
 
 // The scoped I/O workers never hold the process guard. Dropping Pipes closes
 // both queues and kills the complete tree before either worker is joined.
-fn with_process(cmd: &mut Command, run: impl FnOnce(Pipes) -> Result<()>) -> Result<()> {
+fn with_process(
+    cmd: &mut Command,
+    pid: Arc<AtomicU32>,
+    run: impl FnOnce(Pipes) -> Result<()>,
+) -> Result<()> {
     let mut process = process::spawn(cmd, Instant::now() + Duration::from_secs(15))
         .map_err(|_| Fault::Local("无法启动助手进程。"))?;
     let mut stdin = process.child.stdin.take().ok_or(INVALID)?;
@@ -340,7 +361,9 @@ fn with_process(cmd: &mut Command, run: impl FnOnce(Pipes) -> Result<()>) -> Res
             input: Some(input),
             output,
             process,
+            pid,
         };
+        pipes.pid.store(pipes.process.child.id(), Ordering::Relaxed);
         let errors = reads.clone();
         thread::Builder::new()
             .name("harness-writer".into())

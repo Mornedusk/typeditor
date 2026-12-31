@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
 
@@ -312,6 +312,7 @@ pub struct LiveSession {
     commands: SyncSender<SessionCommand>,
     pub events: Receiver<SessionEvent>,
     cancel_flag: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
 }
 
 impl LiveSession {
@@ -324,7 +325,14 @@ impl LiveSession {
             commands,
             events,
             cancel_flag,
+            pid: Arc::default(),
         }
+    }
+
+    /// Direct child of this session, if spawned and still running. Persistent
+    /// transports keep their PID across turns. Raw CLI runs one child per turn.
+    pub fn pid(&self) -> Option<u32> {
+        std::num::NonZeroU32::new(self.pid.load(Ordering::Relaxed)).map(Into::into)
     }
 
     /// Enqueue without blocking the UI or leaking command contents on failure.
@@ -360,6 +368,8 @@ pub trait HarnessAdapter: Send + Sync {
     fn detect(&self) -> Option<DetectedInstallation>;
     fn probe(&self, profile: &HarnessProfile) -> ProbeReport;
     /// Open a persistent bidirectional session for this profile and workspace.
+    /// The returned [LiveSession::pid] tracks this session's child independently
+    /// of any other sessions opened through the same adapter.
     /// Run on a worker thread to keep the UI responsive.
     fn open_session(
         &self,

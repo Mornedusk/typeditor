@@ -809,6 +809,53 @@ mod sheet {
     }
 
     #[test]
+    fn raster_workers_fits_the_localized_default_on_the_cache_budget_row() {
+        use super::Label;
+        use crate::shell::surface;
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        for (english, expected) in [(false, "系统默认"), (true, "System Default")] {
+            v.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.settings.english = english;
+                    s.settings.render_workers = None;
+                    s.apply_settings(w, cx);
+                    s.show(Modal::Settings, w, cx);
+                })
+            });
+            v.run_until_parked();
+            click(&mut v, "settings-tab-7");
+            for scale in [1., 1.25, 1.5] {
+                v.simulate_scale_factor_change(scale);
+                v.run_until_parked();
+                let budget = bounds(&mut v, "preview-budget");
+                let workers = bounds(&mut v, "raster-workers");
+                let sheet = bounds(&mut v, "property-sheet");
+                assert_eq!(workers.size.width, px(136.), "{expected} at {scale}x");
+                assert_eq!(budget.top(), workers.top(), "{expected} at {scale}x");
+                assert!(workers.right() <= sheet.right());
+                v.update(|w, cx| {
+                    let settings = &shell.read(cx).settings;
+                    let value = settings.label(Label::SystemDefault);
+                    assert_eq!(value, expected);
+                    // Select::small reserves two borders, 8/6 px padding,
+                    // a quarter-rem gap and a 0.875-rem trailing caret.
+                    let available = workers.size.width - px(2. + 8. + 6.) - w.rem_size() * 1.125;
+                    let needed = surface::selectable_advance(w, cx, &value, 12.);
+                    assert!(
+                        needed <= available,
+                        "{value} at {scale}x needs {needed:?}, available {available:?}"
+                    );
+                    let label = settings.label(Label::RasterThreads);
+                    assert!(workers.left() - budget.right() >= surface::advance(w, &label, 13.));
+                });
+            }
+            click(&mut v, "settings-done");
+        }
+        app.quit();
+    }
+
+    #[test]
     fn ten_pages_share_the_sheet_and_all_booleans_are_square() {
         use super::super::catalog::Field;
         let _lane = WORKFLOW.lock();

@@ -306,7 +306,8 @@ impl Workbench {
     ) -> Div {
         let view = cx.weak_entity();
         let width = match id {
-            "font-size" | "line-height" | "tab-width" | "minimap-width" | "raster-workers" => 76.,
+            "font-size" | "line-height" | "tab-width" | "minimap-width" => 76.,
+            "raster-workers" => 136.,
             _ => 216.,
         };
         let frame = col()

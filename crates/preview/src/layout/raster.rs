@@ -1,4 +1,6 @@
+mod backend;
 mod patch;
+pub(crate) use backend::{RasterBackend, RasterRequest, RasterTarget, TypstCpuBackend};
 mod thumbnail;
 use super::geometry::density;
 use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, TileRect};
@@ -6,7 +8,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-pub(super) use thumbnail::{THUMB_EDGE, ThumbnailPlan, downsample, render_thumbnail};
+#[cfg(test)]
+pub(super) use thumbnail::downsample;
+pub(super) use thumbnail::{THUMB_EDGE, ThumbnailPlan};
 use typst_layout::Page;
 use typst_library::{
     foundations::Smart,

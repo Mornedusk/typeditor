@@ -509,6 +509,9 @@ impl PreviewCanvas {
             let digest = anchor.and_then(|a| self.engine.digest(a.page_1based));
             self.nav.replace(book.layout.clone(), None, None);
             self.restore = anchor.zip(digest).map(|(a, d)| (self.nav.epoch, a, d));
+            self.images
+                .strip
+                .retain(|&page, _| page as usize <= book.snapshot.pages.len());
             self.engine.publish(Some(book.snapshot.clone()));
             if let Some(old) = self.book.replace(book) {
                 cx.background_spawn(async move { drop(old) }).detach();
@@ -678,7 +681,6 @@ impl PreviewController for PreviewCanvas {
         self.query_id = self.query_id.wrapping_add(1);
         self.nav.release();
         self.nav.velocity = 0.;
-        self.nav.zoom_until = 0;
         self.nav
             .replace(LayoutIndex::new(Default::default()), None, None);
         self.nav.target = None;
@@ -706,13 +708,16 @@ impl PreviewController for PreviewCanvas {
                 self.nav.resize(v.width, v.height, self.nav.scale);
             }
             PreviewCommand::SetPaper(paper) => {
-                self.paper = paper;
+                if self.paper != paper {
+                    self.images.strip.clear();
+                    self.paper = paper;
+                }
                 self.nav.invalidate();
             }
             PreviewCommand::SetSync(sync) => {
                 self.nav.set_sync(sync);
             }
-            PreviewCommand::Zoom(value) => self.nav.zoom(value, v.width / 2., v.height / 2., now),
+            PreviewCommand::Zoom(value) => self.nav.zoom(value, v.width / 2., v.height / 2.),
             PreviewCommand::Beacon(_)
                 if !self.builds.success.is_some_and(|id| {
                     self.builds.current(id) || self.active_build() == Some(id)

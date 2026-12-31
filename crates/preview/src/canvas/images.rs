@@ -65,6 +65,8 @@ impl Drawn {
 pub(super) struct Images {
     resident: FxHashMap<RasterKey, Arc<RenderImage>>,
     pub shown: FxHashMap<u32, Drawn>,
+    // Keys only. The strip never extends the lifetime of a retired image.
+    pub strip: FxHashMap<u32, RasterKey>,
     pub superseded: Vec<RasterKey>,
     pub retiring: Vec<RasterKey>,
     cold: FxHashSet<RasterKey>,
@@ -77,6 +79,7 @@ pub(super) struct Images {
 impl Images {
     pub fn clear_frame(&mut self) {
         self.shown.clear();
+        self.strip.clear();
         self.low = false;
         self.deferred = false;
     }
@@ -127,7 +130,9 @@ impl Images {
         // still waiting for their own replacements. Resolve ownership only
         // after all pages have finished painting.
         for key in self.superseded.drain(..) {
-            if !self.shown.values().any(|page| page.keys.contains(&key)) {
+            if !self.shown.values().any(|page| page.keys.contains(&key))
+                && !self.strip.values().any(|&k| k == key)
+            {
                 engine.retire_superseded(key);
             }
         }
@@ -152,6 +157,7 @@ impl Images {
                 break;
             };
             self.cold.remove(&key);
+            self.strip.retain(|_, old| *old != key);
             if let Some(img) = self.resident.remove(&key) {
                 release(img);
             }

@@ -271,7 +271,7 @@ impl PreviewCanvas {
         } else if event.modifiers.secondary(cx) || event.modifiers.control {
             let (x, y) = self.local(event.position);
             let zoom = self.nav.view.zoom * (dy / 320.).exp();
-            self.nav.zoom(zoom, x, y, now);
+            self.nav.zoom(zoom, x, y);
         } else {
             self.pause();
             if event.shift && dx == 0. {
@@ -350,16 +350,12 @@ impl PreviewCanvas {
             self.area = area;
             self.last_demand = None;
         }
-        let old_density = self.nav.view.scale() * self.nav.scale;
         let resized = self.nav.resize(
             f64::from(area.paper.size.width),
             f64::from(area.paper.size.height),
             f64::from(scale),
         );
         if resized {
-            if self.book.is_some() && old_density != self.nav.view.scale() * self.nav.scale {
-                self.nav.hold_zoom(self.now());
-            }
             self.apply_pending();
         }
         changed || resized
@@ -372,13 +368,8 @@ impl PreviewCanvas {
         )
     }
 
-    fn issue_demand(&mut self, id: BuildId, bucket: i16, now: u64) {
-        if self.nav.zoom_until != 0 && now >= self.nav.zoom_until {
-            self.nav.zoom_until = 0;
-            self.engine.zoom_settled();
-        }
-        // Pinch expiry changes admission without changing the view epoch.
-        let interactive = self.nav.scrubbing() || now < self.nav.zoom_until;
+    fn issue_demand(&mut self, id: BuildId, bucket: i16) {
+        let interactive = self.nav.scrubbing();
         let demand = (self.nav.epoch, interactive);
         if self.last_demand == Some(demand) {
             return;
@@ -388,15 +379,13 @@ impl PreviewCanvas {
             self.nav
                 .layout
                 .visible_in_window(self.nav.view, self.nav.scale, self.window_origin());
-        let mut thumbnails = SmallVec::<[u32; 48]>::new();
-        if self.strip.open && !interactive {
-            thumbnails.extend(
-                self.strip
-                    .rows(self.total_pages(), self.area.strip_height(), true)
-                    .map(|i| i + 1),
-            );
-        }
-        self.engine.submit(
+        let thumbnails = self.strip.demand(
+            self.total_pages(),
+            self.area.strip_height(),
+            self.current_page(),
+            interactive,
+        );
+        self.engine.submit_viewport(
             RenderDemand {
                 build_id: id,
                 view_epoch: self.nav.epoch,
@@ -406,7 +395,7 @@ impl PreviewCanvas {
                 velocity: self.nav.velocity,
                 paper: self.paper,
             },
-            &thumbnails,
+            thumbnails,
             density,
             interactive,
         );
@@ -473,7 +462,15 @@ impl PreviewCanvas {
                     self.area.strip_height(),
                 );
             }
-            self.issue_demand(id, bucket, now);
+            for i in self
+                .strip
+                .rows(self.total_pages(), self.area.strip_height(), false)
+            {
+                if let Some(&key) = self.images.strip.get(&(i + 1)) {
+                    self.engine.pin(key);
+                }
+            }
+            self.issue_demand(id, bucket);
             self.engine.pump();
             self.images.promote(&mut self.engine, id, self.nav.epoch);
             window.with_content_mask(
@@ -529,8 +526,7 @@ impl PreviewCanvas {
                 ));
             });
             self.paint_strip(bucket, strip_hovered, window, cx);
-            if now >= self.nav.zoom_until
-                && !self.nav.scrubbing()
+            if !self.nav.scrubbing()
                 && !self.engine.pending()
                 && self.engine.unresolved_native_pages().next().is_some()
             {
@@ -551,13 +547,9 @@ impl PreviewCanvas {
         self.after_frame(window, cx);
         self.engine
             .evict_if_idle(typeditor_core::compiler::request_comemo_evict);
-        // A fling can end without another input sample. Resize may also
-        // change the zoom deadline during prepaint after schedule_overlays.
+        // A fling can end without another input sample.
         if let Some(delay) = self.engine.cooldown() {
             self.schedule_wake(now, now + (delay.as_millis() as u64).max(1), cx);
-        }
-        if self.nav.zoom_until > now {
-            self.schedule_wake(now, self.nav.zoom_until, cx);
         }
         // Worker completion and indexing have their own event-driven wake.
         if std::mem::take(&mut self.redraw)
@@ -587,7 +579,11 @@ impl PreviewCanvas {
         }
         for key in requested {
             if !self.images.warm(key) || !self.engine.pin(key) {
-                missing.push(key.tile_rect);
+                missing.push(
+                    self.engine
+                        .whole_extent(page)
+                        .map_or(key.tile_rect, |_| region),
+                );
             }
         }
         if !missing.is_empty()
@@ -679,8 +675,13 @@ impl PreviewCanvas {
         self.paint_backing(window, page, bounds, region, previous, &mut drawn);
         let mut backing_count = drawn.keys.len();
         let mut complete = true;
+        let whole = self.engine.whole_extent(page);
         for key in self.engine.visible_tiles(page) {
-            let target = tile_bounds(bounds, key.tile_rect, scale);
+            let target = if whole.is_some() {
+                bounds
+            } else {
+                tile_bounds(bounds, key.tile_rect, scale)
+            };
             if self.engine.pin(key) && self.images.paint(key, target, &mut self.engine, window) {
                 drawn.keys.push(key);
             } else {
@@ -693,6 +694,11 @@ impl PreviewCanvas {
                 .superseded
                 .extend(drawn.keys.drain(..backing_count));
             drawn.scaled.clear();
+            if let Some(source) = whole
+                && source != full
+            {
+                drawn.scaled.push((drawn.keys[0], source));
+            }
         } else {
             // A cold upload can succeed after we drew its predecessor.
             // Keep only tiles that still contribute to the final picture.
@@ -887,12 +893,8 @@ impl Render for PreviewCanvas {
                     return;
                 }
                 let (x, y) = this.local(event.position);
-                this.nav.zoom(
-                    this.nav.view.zoom * (1. + f64::from(event.delta)),
-                    x,
-                    y,
-                    this.now(),
-                );
+                this.nav
+                    .zoom(this.nav.view.zoom * (1. + f64::from(event.delta)), x, y);
                 cx.stop_propagation();
                 cx.notify();
             }))

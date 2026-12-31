@@ -42,7 +42,7 @@ use digest::visual_digest;
 pub use engine::{CacheHit, PreviewAdmissionPolicy, RenderEngine};
 pub use geometry::{Anchor, LayoutIndex, PaperRect, Viewport, dpi_bucket};
 #[cfg(feature = "canvas")]
-pub(crate) use {cache::Pixels as PixelSource, raster::UPLOAD_LIMIT};
+pub(crate) use {cache::Pixels as PixelSource, engine::ThumbnailDemand, raster::UPLOAD_LIMIT};
 
 #[cfg(test)]
 mod tests;

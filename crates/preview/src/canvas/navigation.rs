@@ -120,7 +120,6 @@ pub(super) struct Navigation {
     pub reduced: bool,
     pub scale: f64,
     pub velocity: f64,
-    pub zoom_until: u64,
     pub zoom_mode: ZoomMode,
     pub focus: Option<u32>,
     scrolled: Option<u64>,
@@ -148,7 +147,6 @@ impl Default for Navigation {
             reduced: false,
             scale: 1.,
             velocity: 0.,
-            zoom_until: 0,
             zoom_mode: ZoomMode::FitWidth,
             focus: None,
             scrolled: None,
@@ -284,7 +282,7 @@ impl Navigation {
                 let page = self.current().unwrap_or(1);
                 let v = self.view;
                 let zoom = self.layout.fit_zoom(v, page, whole_page);
-                self.zoom(zoom, v.width / 2., v.height / 2., now);
+                self.zoom(zoom, v.width / 2., v.height / 2.);
                 self.zoom_mode = ZoomMode::fit(whole_page);
                 self.view.scroll_x = (self.layout.extent(self.view).0 - v.width).max(0.) / 2.;
                 if whole_page {
@@ -347,6 +345,7 @@ impl Navigation {
             return false;
         }
         self.motion = None;
+        self.velocity = 0.;
         self.scale = scale;
         if self.zoom_mode != ZoomMode::Fixed {
             let whole = self.zoom_mode == ZoomMode::FitPage;
@@ -417,7 +416,6 @@ impl Navigation {
         if self.scrub.take().is_some() {
             self.target = self.current();
             self.velocity = 0.;
-            self.zoom_until = 0;
             self.invalidate();
         }
     }
@@ -446,12 +444,7 @@ impl Navigation {
         self.invalidate();
     }
 
-    pub fn hold_zoom(&mut self, now: u64) {
-        self.velocity = 0.;
-        self.zoom_until = now.saturating_add(130);
-    }
-
-    pub fn zoom(&mut self, value: f64, x: f64, y: f64, now: u64) {
+    pub fn zoom(&mut self, value: f64, x: f64, y: f64) {
         if self.scrubbing() || !value.is_finite() || value <= 0. {
             return;
         }
@@ -461,7 +454,7 @@ impl Navigation {
         self.view = self
             .layout
             .clamp(self.layout.zoom_at(self.view, value.clamp(0.01, 64.), x, y));
-        self.hold_zoom(now);
+        self.velocity = 0.;
         self.invalidate();
     }
 
@@ -491,7 +484,6 @@ impl Navigation {
         self.automatic = automatic;
         self.motion = None;
         self.velocity = 0.;
-        self.zoom_until = 0;
         self.invalidate();
         if automatic
             && (0.25 * v.height..=0.75 * v.height).contains(&y)
@@ -609,7 +601,7 @@ impl Navigation {
             .beacon
             .filter(|_| self.beacon_started && self.reduced)
             .map(|mark| mark.started_at_ms.saturating_add(BEACON_MS));
-        [Some(self.zoom_until), velocity, pulse]
+        [velocity, pulse]
             .into_iter()
             .flatten()
             .filter(|&t| t > now)

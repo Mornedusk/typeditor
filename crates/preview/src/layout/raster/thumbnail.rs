@@ -10,7 +10,7 @@ pub(in crate::layout) const THUMB_EDGE: u32 = 320;
 // Hayro widens thin strokes to a device pixel. At low densities
 // the uncovered space between grid lines is lost before averaging.
 #[derive(Clone, Copy)]
-pub(in crate::layout) struct ThumbnailPlan {
+pub(crate) struct ThumbnailPlan {
     pub(super) has_pdf: bool,
 }
 

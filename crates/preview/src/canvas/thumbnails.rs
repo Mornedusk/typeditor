@@ -1,6 +1,7 @@
 //! The rail shares the canvas node, atlas map and upload budget. Only a
 //! small range of page numbers (no views or document leases) reaches P2.
 use super::*;
+use crate::{contracts::RasterKey, layout::ThumbnailDemand};
 use gpui::{ContentMask, Hsla, SharedString, TextAlign, fill, point, px, quad, rgb, size};
 use rustc_hash::FxHashMap;
 use std::ops::Range;
@@ -17,6 +18,7 @@ pub(super) struct Strip {
     pub open: bool,
     pub transition: motion::Transition,
     offset: f64,
+    backward: bool,
     scrub: Option<navigation::Scrub>,
     focused: Option<u32>,
     labels: FxHashMap<(u32, bool), gpui::ShapedLine>,
@@ -67,7 +69,7 @@ impl Strip {
     fn update_scrub(&mut self, total: u32, height: f64) {
         if let Some(scrub) = &self.scrub {
             let offset = scrub.offset(height, self.offset, ROW * f64::from(total));
-            self.offset = offset.unwrap_or(0.);
+            self.set_offset(offset.unwrap_or(0.));
             if offset.is_none() {
                 self.scrub = None;
             }
@@ -75,7 +77,14 @@ impl Strip {
     }
 
     pub fn scroll(&mut self, delta: f64, total: u32, height: f64) {
-        self.offset = (self.offset + delta).clamp(0., (ROW * f64::from(total) - height).max(0.));
+        self.set_offset((self.offset + delta).clamp(0., (ROW * f64::from(total) - height).max(0.)));
+    }
+
+    fn set_offset(&mut self, next: f64) {
+        if next != self.offset {
+            self.backward = next < self.offset;
+            self.offset = next;
+        }
     }
 
     pub fn track(&mut self, page: Option<u32>, total: u32, height: f64) {
@@ -93,7 +102,9 @@ impl Strip {
             self.focused = Some(page);
             let y = f64::from(page - 1) * ROW;
             if y < self.offset || y + ROW > self.offset + height {
-                self.offset = y + (ROW - height) / 2.;
+                self.set_offset(
+                    (y + (ROW - height) / 2.).clamp(0., (ROW * f64::from(total) - height).max(0.)),
+                );
             }
         }
         self.scroll(0., total, height);
@@ -107,6 +118,43 @@ impl Strip {
         let start = ((self.offset - margin) / ROW).floor() as u32;
         let end = ((self.offset + height + margin) / ROW).ceil() as u32;
         start.min(total)..end.min(total)
+    }
+
+    pub fn demand(
+        &self,
+        total: u32,
+        height: f64,
+        current: Option<u32>,
+        scrubbing: bool,
+    ) -> ThumbnailDemand {
+        let mut demand = ThumbnailDemand::default();
+        let rows = self.rows(total, height, false);
+        let center = (self.offset + height / 2.) / ROW;
+        demand.visible.extend(rows.clone().map(|i| i + 1));
+        demand.visible.sort_unstable_by(|a, b| {
+            let distance = |p: u32| (f64::from(p) - 0.5 - center).abs();
+            distance(*a).total_cmp(&distance(*b))
+        });
+        if scrubbing {
+            return demand;
+        }
+        if total <= 128 {
+            let focus = current.unwrap_or(1);
+            demand
+                .warm
+                .extend((0..total).filter(|i| !rows.contains(i)).map(|i| i + 1));
+            demand.warm.sort_unstable_by_key(|p| p.abs_diff(focus));
+        } else if self.open && !rows.is_empty() {
+            let (before, after) = if self.backward { (24, 8) } else { (8, 24) };
+            let above = (rows.start.saturating_sub(before)..rows.start).rev();
+            let below = rows.end..rows.end.saturating_add(after).min(total);
+            if self.backward {
+                demand.warm.extend(above.chain(below).map(|i| i + 1));
+            } else {
+                demand.warm.extend(below.chain(above).map(|i| i + 1));
+            }
+        }
+        demand
     }
 
     pub fn hit(&self, y: f64, total: u32) -> Option<u32> {
@@ -130,6 +178,27 @@ impl PreviewCanvas {
 
     pub fn thumbnails(&self) -> bool {
         self.strip.open
+    }
+
+    fn paint_current_thumbnail(
+        &mut self,
+        page: u32,
+        bucket: i16,
+        rect: Bounds<Pixels>,
+        window: &mut Window,
+    ) -> Option<RasterKey> {
+        let hit = self.engine.lookup(page, bucket, true)?;
+        if self.images.paint(hit.key, rect, &mut self.engine, window) {
+            return Some(hit.key);
+        }
+        if hit.is_fallback {
+            return None;
+        }
+        // A cold thumbnail can miss the upload cutoff while the page is warm.
+        let key = self.engine.strip_backing(page)?;
+        self.images
+            .paint(key, rect, &mut self.engine, window)
+            .then_some(key)
     }
 
     pub(super) fn paint_strip(
@@ -209,8 +278,24 @@ impl PreviewCanvas {
                     self.ui.bg_paper
                 };
                 window.paint_quad(fill(rect, rgb(bg)));
-                if let Some(hit) = self.engine.lookup(i + 1, bucket, true) {
-                    self.images.paint(hit.key, rect, &mut self.engine, window);
+                let number = i + 1;
+                let previous = self.images.strip.remove(&number);
+                let painted = self
+                    .paint_current_thumbnail(number, bucket, rect, window)
+                    .or_else(|| {
+                        previous.filter(|&key| {
+                            self.engine.pin(key)
+                                && self.images.paint(key, rect, &mut self.engine, window)
+                        })
+                    });
+                if let Some(key) = painted {
+                    self.images.strip.insert(number, key);
+                    if let Some(old) = previous
+                        && old != key
+                        && self.engine.is_thumbnail(old)
+                    {
+                        self.images.superseded.push(old);
+                    }
                 }
                 if active {
                     window.paint_quad(quad(

@@ -409,7 +409,7 @@ fn demand(doc: &PreviewSnapshot, epoch: u64, pages: impl IntoIterator<Item = u32
 
 fn invariant(s: RenderStats) {
     assert!(
-        s.used() <= s.budget && s.thumbnails <= s.budget / 10,
+        s.used() <= s.budget && s.thumbnails <= cache::thumbnail_budget(s.budget),
         "{s:?}"
     );
     assert!(s.ready_items <= 8 && s.queued <= 64 && s.active_workers <= s.total_workers);
@@ -692,7 +692,10 @@ fn thumbnails_have_a_hard_cap_and_cancellation_returns_credit() {
         cache.dequeue(c, true);
         invariant(cache.stats);
     }
-    assert!(cache.stats.thumbnails > 25 << 20);
+    assert!(cache.stats.thumbnails > 63 << 20);
+    for (mib, expected) in [(192, 64), (256, 64), (1000, 150), (2048, 256)] {
+        assert_eq!(cache::thumbnail_budget(mib << 20), expected << 20);
+    }
     assert!(!cache.reserve(charge(300, 320, true)));
     cache.begin_frame();
     cache.retire_all();
@@ -713,7 +716,7 @@ fn thumbnails_have_a_hard_cap_and_cancellation_returns_credit() {
 }
 
 #[test]
-fn fast_scroll_suspends_neighbors_then_resumes_and_allows_thumbnails() {
+fn fast_scroll_admits_visible_strip_before_resuming_neighbors() {
     let mut engine = RenderEngine::new(256).unwrap();
     let doc = snapshot(
         1,
@@ -729,11 +732,16 @@ fn fast_scroll_suspends_neighbors_then_resumes_and_allows_thumbnails() {
     engine.demand_native(d.clone(), &[12], 1.);
     engine.pump();
     let stats = engine.stats();
-    assert_eq!(stats.active_workers + stats.queued, 0);
+    assert_eq!(stats.active_workers, 1);
     // No final velocity sample: the quiet-time wake must resume work.
     let results = settle(&mut engine);
     assert_eq!(results.len(), 13);
-    assert_eq!(results[0].page_1based, 6);
+    assert!(stats.thumbnails > 0);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.page_1based == 12 && r.buffer.height() == 320)
+    );
     assert!(start.elapsed() >= Duration::from_millis(90));
     assert!(engine.stats().thumbnails > 0);
     assert!(engine.lookup(12, 0, true).is_some());
@@ -1833,7 +1841,7 @@ fn parallel_index_matches_serial_pages_and_cancels_before_publication() {
             .collect(),
     );
     let index = digest::Digests::default();
-    index.prioritize(&demand(&doc, 1, [2999, 3000]));
+    index.prioritize(&demand(&doc, 1, [2999, 3000]), &[]);
     pool.install(|| index.index(&doc, None));
     assert_eq!(index.progress(), 3000);
     assert!(index.done());
@@ -2196,7 +2204,7 @@ fn visible_raster_completes_with_index_and_speculation_parked_at_every_limit() {
         engine.demand_native(demand(&old, 1, [7]), &[20], 1.);
         engine.pump();
         if limit <= 2 {
-            assert_eq!(engine.stats().active_workers, 1);
+            assert_eq!(engine.stats().active_workers, limit);
         }
         until(&mut engine, |e| {
             while e.take_ready(raster::UPLOAD_LIMIT).is_some() {}
@@ -2401,6 +2409,7 @@ fn dense_pdf_mesh_preserves_white_space_on_cold_and_resident_paths() {
         engine.demand_native(demand(&doc, 2, (edge > 0).then_some(1)), &[1], p);
         let thumb = settle(&mut engine);
         assert_eq!(thumb.len(), 1);
+        assert_eq!(engine.strip_backing(1).is_some(), edge >= 1920);
         assert_eq!(
             engine.stats().raster_count,
             if matches!(edge, 640 | 800) { 2 } else { 1 }
@@ -2479,6 +2488,7 @@ fn thumbnails_reuse_completed_and_resident_pages_without_another_raster() {
             &output[0].buffer.pixels()[..4]
         );
         assert_eq!(engine.lookup(1, 0, true).unwrap().key, output[1].key);
+        assert_eq!(engine.strip_backing(1), Some(output[0].key));
     }
 }
 
@@ -2516,9 +2526,8 @@ fn settled_zoom_requests_one_background_trim_after_the_final_upload() {
     let mut engine = RenderEngine::try_default().unwrap();
     let doc = snapshot(1, vec![page(100., 100., Color::WHITE)]);
     engine.publish(Some(doc.clone()));
-    engine.zoom_settled();
-    engine.zoom_settled();
-    engine.demand_native(demand(&doc, 1, [1]), &[], 4. / 3.);
+    engine.submit_viewport(demand(&doc, 1, [1]), Default::default(), 1., false);
+    engine.submit_viewport(demand(&doc, 2, [1]), Default::default(), 4. / 3., false);
     until(&mut engine, |engine| engine.has_ready());
     engine.evict_if_idle(|_| panic!("upload still pending"));
     assert_eq!(settle(&mut engine).len(), 1);
@@ -2532,33 +2541,143 @@ fn settled_zoom_requests_one_background_trim_after_the_final_upload() {
     assert_eq!(requests, [1]);
 }
 
+#[cfg(feature = "canvas")]
 #[test]
-fn backed_continuous_zoom_coalesces_and_prunes_only_after_settled_coverage() {
-    let mut engine = RenderEngine::try_default().unwrap();
+fn widening_reuses_a_single_tier_until_proactive_upgrade_and_prunes_after_paint() {
+    let mut engine = RenderEngine::new(192).unwrap();
     let doc = snapshot(1, vec![page(595., 842., Color::WHITE)]);
     engine.publish(Some(doc.clone()));
-    engine.demand_native(demand(&doc, 1, [1]), &[1], 4. / 3.);
-    let first = settle(&mut engine);
-    let main = first[0].key;
-    let thumb = first[1].key;
-    for (epoch, zoom) in [(2, 1.15), (3, 1.30)] {
+    let submit = |engine: &mut RenderEngine, epoch, display: f32| {
         let mut d = demand(&doc, epoch, [1]);
-        d.bucket = dpi_bucket(zoom, 1.);
-        d.velocity = 9.;
-        engine.submit(d, &[], (zoom * 4. / 3.) as f32, true);
-        engine.pump();
-        assert_eq!(engine.page_backing(1), Some(main));
+        d.bucket = dpi_bucket(f64::from(display) * 0.75, 1.);
+        engine.submit_viewport(d, Default::default(), display, false);
+    };
+    submit(&mut engine, 1, (750. - 60.) / 595.);
+    let old = settle(&mut engine)[0].key;
+    assert_eq!(old.tile_rect.width, 1190);
+    for width in [850, 950, 1050] {
+        submit(&mut engine, width, (width as f32 - 60.) / 595.);
+        assert_eq!(engine.lookup(1, 0, false).unwrap().key, old);
+        assert!(settle(&mut engine).is_empty());
         assert_eq!(engine.stats().raster_count, 1);
-        assert_eq!(engine.stats().active_workers + engine.stats().queued, 0);
     }
-    engine.demand_native(demand(&doc, 4, [1]), &[], 1.30 * 4. / 3.);
-    assert_eq!(engine.page_backing(1), Some(main));
-    let settled = settle(&mut engine);
-    assert_eq!(settled.len(), 1);
-    assert_eq!(engine.stats().raster_count, 2);
-    assert!(!engine.pin(main));
-    assert!(engine.pin(thumb));
-    assert!(engine.pin(settled[0].key));
+    submit(&mut engine, 1051, 1.76);
+    engine.pump();
+    assert_eq!(engine.stats().active_workers, 1);
+    assert_eq!(engine.page_backing(1), Some(old));
+    let new = engine.visible_tiles(1).next().unwrap();
+    assert_eq!(new.tile_rect.width, (595. * 8f32.sqrt()).round() as u32);
+    until(&mut engine, |e| e.has_ready());
+    assert_eq!(engine.promote(usize::MAX, true).unwrap().key, new);
+    assert!(engine.pin(old));
+    engine.confirm_page(1);
+    assert!(!engine.pin(old));
+    assert!(engine.pin(new));
+    assert_eq!(engine.take_retired(), Some(old));
+    engine.ack_retired(old);
+    for display in [1.759, 1.76, 0.55 * 8f32.sqrt()] {
+        submit(&mut engine, 1052, display);
+        assert!(settle(&mut engine).is_empty());
+        assert_eq!(engine.lookup(1, 0, false).unwrap().key, new);
+    }
+    submit(&mut engine, 1053, 0.55 * 8f32.sqrt() - 0.001);
+    assert_eq!(engine.page_backing(1), Some(new));
+    assert_eq!(settle(&mut engine)[0].key, old);
+    assert!(!engine.pin(new));
+}
+
+#[cfg(feature = "canvas")]
+#[test]
+fn supersampling_caps_whole_pages_and_preserves_exact_tile_coordinates() {
+    let doc = snapshot(
+        1,
+        vec![
+            page(595., 842., Color::WHITE),
+            page(760., 1300., Color::WHITE),
+            page(760., 1700., Color::WHITE),
+            page(2700., 2700., Color::WHITE),
+        ],
+    );
+    let mut engine = RenderEngine::new(192).unwrap();
+    engine.publish(Some(doc.clone()));
+    until(&mut engine, |e| e.indexed());
+    let mut d = demand(&doc, 1, 1..=4);
+    Arc::make_mut(&mut d.visible)[3].region.x = 2345;
+    engine.submit_viewport(d, Default::default(), 2.4, false);
+    for (page, density) in [(1, 4.), (2, 8f32.sqrt()), (3, 2.4)] {
+        let sheet = &doc.doc.pages()[page as usize - 1];
+        assert_eq!(
+            engine.whole_extent(page),
+            raster::dimensions_at(sheet.frame.size(), density)
+        );
+    }
+    assert!(engine.is_tiled(4));
+    let tile = engine.visible_tiles(4).next().unwrap().tile_rect;
+    assert_eq!((tile.x, tile.width), (2048, 1024));
+}
+
+#[cfg(feature = "canvas")]
+#[test]
+fn rail_drag_promotes_running_and_ready_thumbnails_and_discards_only_departures() {
+    use super::engine::ThumbnailDemand;
+    let doc = snapshot(
+        1,
+        (1..=30)
+            .map(|n| page(f64::from(n), 400., Color::BLUE))
+            .collect(),
+    );
+    let mut e = RenderEngine::new(192).unwrap();
+    e.set_worker_count(4);
+    e.publish(Some(doc.clone()));
+    until(&mut e, |e| e.indexed());
+    let strip = |visible: &[u32], warm: &[u32]| ThumbnailDemand {
+        visible: smallvec::SmallVec::from_slice(visible),
+        warm: smallvec::SmallVec::from_slice(warm),
+    };
+    let parked = e.park_rasters();
+    e.submit_viewport(demand(&doc, 1, []), strip(&[], &[10, 11]), 1., false);
+    e.pump();
+    assert_eq!(e.stats().active_workers, 2);
+    e.submit_viewport(demand(&doc, 1, []), strip(&[11], &[10]), 1., false);
+    drop(parked);
+    until(&mut e, |e| e.stats().ready_items == 2);
+    assert_eq!(e.stats().stale_drops, 0);
+    assert_eq!(e.stats().raster_count, 2);
+    e.submit_viewport(demand(&doc, 2, []), strip(&[10], &[11]), 1., false);
+    e.pump();
+    assert_eq!(e.take_ready(usize::MAX).unwrap().page_1based, 10);
+    e.submit_viewport(demand(&doc, 3, []), strip(&[12], &[]), 1., true);
+    assert_eq!(e.stats().stale_drops, 1);
+    let ready = settle(&mut e);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].page_1based, 12);
+    assert_eq!(e.stats().raster_count, 3);
+}
+
+#[cfg(feature = "canvas")]
+#[test]
+fn visible_strip_uses_foreground_slots_before_neighbors() {
+    let doc = snapshot(
+        1,
+        (1..=12)
+            .map(|n| page(f64::from(n), 400., Color::BLUE))
+            .collect(),
+    );
+    let mut e = RenderEngine::new(192).unwrap();
+    e.set_worker_count(3);
+    e.publish(Some(doc.clone()));
+    until(&mut e, |e| e.indexed());
+    let (gate, arrivals, release) = Gate::new();
+    e.next_raster_gate = Some(gate);
+    e.demand_native(demand(&doc, 1, [1]), &[10, 9], 1.);
+    e.pump();
+    assert_eq!(e.stats().active_workers, 3);
+    until(&mut e, |e| !arrivals.is_empty() && e.has_ready());
+    let first = e.take_ready(usize::MAX).unwrap();
+    assert!(matches!(first.page_1based, 9 | 10));
+    assert_eq!(first.buffer.height(), 320);
+    drop(release);
+    settle(&mut e);
 }
 
 #[test]
@@ -2569,18 +2688,18 @@ fn backing_prefers_a_crisp_downscale_then_the_largest_upscale_and_preserves_the_
     thumb.digest = digest;
     enter(&mut cache, thumb);
     let mut keys = Vec::new();
-    for (i, bucket) in [5, -1, 2, 8].into_iter().enumerate() {
-        let mut c = charge(i as u32, 640, false);
-        c.key.dpi_bucket = bucket;
+    for (i, edge) in [650, 590, 620, 680].into_iter().enumerate() {
+        let mut c = charge(i as u32, edge, false);
+        c.key.dpi_bucket = 0;
         c.digest = digest;
         enter(&mut cache, c);
         keys.push(c.key);
     }
-    assert_eq!(cache.best_main_fallback(digest, 3), Some(keys[0]));
-    assert_eq!(cache.best_main_fallback(digest, 9), Some(keys[3]));
-    assert_eq!(cache.best_main_fallback(digest, 0), Some(keys[2]));
+    assert_eq!(cache.best_main_fallback(digest, 630, None), Some(keys[0]));
+    assert_eq!(cache.best_main_fallback(digest, 690, None), Some(keys[3]));
+    assert_eq!(cache.best_main_fallback(digest, 600, None), Some(keys[2]));
     cache.prune(digest, keys[2].page_digest);
     assert_eq!(cache.thumb(digest), Some(thumb.key));
-    assert_eq!(cache.best_main_fallback(digest, 10), Some(keys[2]));
+    assert_eq!(cache.best_main_fallback(digest, 700, None), Some(keys[2]));
     assert_eq!(cache.stats.evictions, 3);
 }

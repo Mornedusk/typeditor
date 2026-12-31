@@ -114,6 +114,13 @@ fn budget(mib: usize) -> usize {
     mib.clamp(192, MAX_CACHE_MIB as usize) << 20
 }
 
+pub(super) fn thumbnail_budget(bytes: usize) -> usize {
+    ((bytes as u64 * 15 / 100) as usize)
+        .max(64 << 20)
+        .min(bytes / 3)
+        .min(256 << 20)
+}
+
 impl Cache {
     pub fn new(mib: usize) -> Self {
         let target = budget(mib);
@@ -153,38 +160,36 @@ impl Cache {
         }
     }
 
-    pub fn best_main_fallback(&self, digest: Digest, target_bucket: i16) -> Option<RasterKey> {
-        self.best_whole(digest, target_bucket, 0)
+    pub fn best_main_fallback(
+        &self,
+        digest: Digest,
+        target: u32,
+        exclude: Option<RasterKey>,
+    ) -> Option<RasterKey> {
+        self.best_whole(digest, target, 0, exclude)
     }
 
+    // Compare actual extents, including exact requests sharing a DPI bucket.
+    // All variants of one visual digest have the same page aspect ratio.
     pub fn best_whole(
         &self,
         digest: Digest,
-        target_bucket: i16,
+        target: u32,
         min_edge: u32,
+        exclude: Option<RasterKey>,
     ) -> Option<RasterKey> {
         self.variants
             .get(&digest)?
             .whole
             .iter()
-            .filter(|k| k.tile_rect.width.max(k.tile_rect.height) >= min_edge)
-            .min_by_key(|k| {
-                (
-                    k.dpi_bucket < target_bucket,
-                    k.dpi_bucket.abs_diff(target_bucket),
-                )
+            .copied()
+            .filter(|&k| Some(k) != exclude)
+            .filter_map(|k| {
+                let edge = k.tile_rect.width.max(k.tile_rect.height);
+                (edge >= min_edge).then_some((k, edge))
             })
-            .copied()
-    }
-
-    pub fn previous_main(&self, digest: Digest, current: RasterKey) -> Option<RasterKey> {
-        self.variants
-            .get(&digest)?
-            .whole
-            .iter()
-            .rev()
-            .find(|&&k| k != current)
-            .copied()
+            .min_by_key(|&(_, edge)| (edge < target, edge.abs_diff(target)))
+            .map(|(k, _)| k)
     }
 
     pub fn thumb(&self, digest: Digest) -> Option<RasterKey> {
@@ -297,16 +302,18 @@ impl Cache {
 
     pub fn set_budget(&mut self, mib: usize) {
         self.target = budget(mib);
-        self.trim(0, 0, true);
+        self.trim(0, 0);
         self.apply_target();
     }
 
     fn apply_target(&mut self) {
-        if self.stats.used() <= self.target && self.stats.thumbnails <= self.target / 10 {
+        if self.stats.used() <= self.target
+            && self.stats.thumbnails <= thumbnail_budget(self.target)
+        {
             self.stats.budget = self.target;
         }
         debug_assert!(self.stats.used() <= self.stats.budget);
-        debug_assert!(self.stats.thumbnails <= self.stats.budget / 10);
+        debug_assert!(self.stats.thumbnails <= thumbnail_budget(self.stats.budget));
     }
 
     pub fn shrinking(&self) -> bool {
@@ -314,17 +321,17 @@ impl Cache {
     }
     pub fn maintain(&mut self) {
         if self.shrinking() {
-            self.trim(0, 0, true);
+            self.trim(0, 0);
             self.apply_target();
         }
     }
 
     // Limit retirement work per pump. Already-retiring bytes count against
     // admission, but should not cause an eviction cascade before the ack.
-    fn trim(&mut self, extra: usize, extra_thumb: usize, allow_main: bool) {
+    fn trim(&mut self, extra: usize, extra_thumb: usize) {
         for _ in 0..8 {
-            let over_thumb =
-                self.stats.thumbnails - self.retiring_thumbs + extra_thumb > self.target / 10;
+            let over_thumb = self.stats.thumbnails - self.retiring_thumbs + extra_thumb
+                > thumbnail_budget(self.target);
             let over = self.stats.used() - self.stats.retiring + extra > self.target;
             if !over_thumb && !over {
                 break;
@@ -336,13 +343,11 @@ impl Cache {
                     .filter(|(_, e)| e.frame != self.frame)
                     .map(|(&k, _)| k)
             };
-            let key = victim(&self.thumbs).or_else(|| {
-                if allow_main && !over_thumb {
-                    victim(&self.main)
-                } else {
-                    None
-                }
-            });
+            let key = if over_thumb {
+                victim(&self.thumbs)
+            } else {
+                victim(&self.main).or_else(|| victim(&self.thumbs))
+            };
             let Some(key) = key else { break };
             self.evict(key);
         }
@@ -354,13 +359,13 @@ impl Cache {
         }
         let extra = c.total();
         let thumb = if c.thumbnail { extra } else { 0 };
-        if extra > self.target || thumb > self.target / 10 {
+        if extra > self.target || thumb > thumbnail_budget(self.target) {
             return false;
         }
         if self.stats.used() + extra > self.target
-            || self.stats.thumbnails + thumb > self.target / 10
+            || self.stats.thumbnails + thumb > thumbnail_budget(self.target)
         {
-            self.trim(extra, thumb, !c.thumbnail);
+            self.trim(extra, thumb);
             return false;
         }
         self.stats.reserved += extra;

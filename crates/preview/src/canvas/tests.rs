@@ -269,7 +269,6 @@ pub(super) mod compile_status {
                     std::thread::yield_now();
                 }
                 assert_eq!(engine.stats().raster_count as usize, count);
-                view.nav.zoom_until = view.now() + 1000;
                 view.close(window, cx);
                 assert_eq!(view.stats().resident_cpu, 0);
                 assert!(view.stats().retiring > 0);
@@ -364,28 +363,39 @@ pub(super) mod compile_status {
             #[cfg(debug_assertions)]
             assert!(visual.debug_bounds("preview-last-success").is_none());
         }
-        let before_click = canvas.update(&mut app, |view, cx| {
+        // Click a quarter across the actual paper, independent of SSAA texture size.
+        let (before_click, point) = canvas.update(&mut app, |view, _| {
             view.ide = Arc::new(TestIde {
                 click: Some((recovery.id, recovery.sequence, location.clone())),
             });
-            let before = (view.nav.view, view.nav.epoch);
-            view.click(
-                PagePosition {
-                    page_1based: 1,
-                    x_pt: 12.,
-                    y_pt: 8.,
-                },
-                cx,
-            );
-            before
+            let drawn = &view.images.shown[&1];
+            assert!(drawn.keys[0].tile_rect.width > drawn.full.width);
+            let origin = view.area.paper.origin;
+            let page = view
+                .nav
+                .layout
+                .device_page(
+                    0,
+                    view.nav.view,
+                    view.nav.scale,
+                    (f64::from(origin.x), f64::from(origin.y)),
+                )
+                .unwrap();
+            let pos = origin
+                + gpui::point(
+                    px(((page.x + f64::from(page.full.width) / 4.) / view.nav.scale) as f32),
+                    px(((page.y + f64::from(page.full.height) / 2.) / view.nav.scale) as f32),
+                );
+            ((view.nav.view, view.nav.epoch), pos)
         });
+        visual.simulate_click(point, Default::default());
         visual.run_until_parked();
         app.read(|cx| {
             let view = canvas.read(cx);
             assert!(view.beacon_active());
             assert_eq!((view.nav.view, view.nav.epoch), before_click);
             let mark = view.nav.beacon.unwrap();
-            assert_eq!((mark.page_1based, mark.x_pt, mark.y_pt), (1, 12., 8.));
+            assert_eq!((mark.page_1based, mark.x_pt, mark.y_pt), (1, 10., 10.));
         });
         let CanvasEvent::Source {
             build_id,
@@ -405,7 +415,6 @@ pub(super) mod compile_status {
             view.nav.reduced = true;
             view.expect_build(BuildId::new(4, 2), true);
             view.command(PreviewCommand::Zoom(2.));
-            view.nav.zoom_until = view.now() + 60_000;
             cx.notify();
             hold
         });
@@ -530,6 +539,11 @@ pub(super) mod compile_status {
         let pages: Vec<_> = (0..7).map(|i| (595., 842. + f64::from(i))).collect();
         canvas.update(&mut app, |view, cx| {
             view.engine.set_worker_count(if warm { 4 } else { 1 });
+            view.engine
+                .set_admission_policy(crate::layout::PreviewAdmissionPolicy {
+                    allow_prefetch: true,
+                    allow_thumbnails: false,
+                });
             view.publish(Some(sized_snapshot(&pages)));
             cx.notify();
         });
@@ -597,10 +611,10 @@ pub(super) mod compile_status {
         // GPUI's test window uses 1x. Select the equivalent physical density
         // of 100% at 1.5x and 2x, and 150% at 2x.
         for scale in [1.5, 2., 3.] {
+            let previous = app.read(|cx| canvas.read(cx).images.shown[&1].keys[0]);
             let hold = canvas.update(&mut app, |v, cx| {
                 let hold = v.engine.park_rasters();
                 v.command(PreviewCommand::Zoom(scale / v.nav.scale));
-                v.nav.zoom_until = v.now() + 60_000;
                 cx.notify();
                 hold
             });
@@ -609,26 +623,30 @@ pub(super) mod compile_status {
                 let v = canvas.read(cx);
                 assert!(!v.engine.is_tiled(1));
                 assert_eq!(v.engine.visible_tiles(1).count(), 1);
-                assert!(
-                    v.images.shown[&1].inherited && v.images.shown_pixel(1).is_some(),
-                    "zoom bridges with the previous whole page"
-                );
+                assert_eq!(v.images.shown[&1].keys.as_slice(), &[previous]);
+                assert!(v.images.shown_pixel(1).is_some());
+                let changed = v.engine.visible_tiles(1).next() != Some(previous);
+                assert_eq!(v.images.shown[&1].inherited, changed);
+                if changed {
+                    assert!(v.stats().active_workers > 0);
+                }
             });
             drop(hold);
-            canvas.update(&mut app, |v, cx| {
-                v.nav.zoom_until = v.now();
-                cx.notify();
-            });
             wait_for(&mut visual, &canvas, |v| {
                 v.images.shown.get(&1).is_some_and(|d| !d.inherited)
             });
             canvas.update(&mut app, |v, cx| {
                 let key = v.images.shown[&1].keys[0];
                 let density = (scale * 4. / 3.) as f32;
-                assert_eq!(key.tile_rect.width, (595. * density).round() as u32);
-                assert_eq!(key.tile_rect.height, (842. * density).round() as u32);
+                let drawn = &v.images.shown[&1];
+                assert_eq!(drawn.full.width, (595. * density).round() as u32);
+                assert_eq!(drawn.full.height, (842. * density).round() as u32);
+                assert_eq!(drawn.source(key), key.tile_rect);
+                assert!(
+                    key.tile_rect.width >= drawn.full.width
+                        && key.tile_rect.height >= drawn.full.height
+                );
                 assert!(!v.images.deferred);
-                v.nav.zoom_until = 0;
                 cx.notify();
             });
             frame(&mut visual);
@@ -643,8 +661,8 @@ pub(super) mod compile_status {
     }
 
     #[test]
-    fn fit_width_strip_resize_scales_the_shown_page_until_the_deadline() {
-        let (mut app, mut visual, canvas) = pending();
+    fn fit_width_strip_resize_submits_immediately_and_reuses_the_shown_tier() {
+        let (mut app, mut visual, canvas) = pending_at(690.);
         canvas.update(&mut app, |view, cx| {
             view.publish(Some(sized_snapshot(&[(595., 842.)])));
             cx.notify();
@@ -668,8 +686,7 @@ pub(super) mod compile_status {
             app.read(|cx| {
                 let v = canvas.read(cx);
                 assert!(v.viewport().zoom < before);
-                assert!(v.nav.zoom_until > 0);
-                assert!(v.images.shown[&1].inherited);
+                assert_eq!(v.last_demand, Some((v.nav.epoch, false)));
                 assert!(!v.images.low);
                 assert_eq!(v.images.shown[&1].keys.as_slice(), &[key]);
                 assert_eq!(v.stats().raster_count, count);
@@ -696,7 +713,6 @@ pub(super) mod compile_status {
             // Straddle the 1024px cell boundary on both axes.
             v.nav.view.scroll_x = 800.;
             v.nav.view.scroll_y = 800.;
-            v.nav.zoom_until = 0;
             v.nav.invalidate();
             cx.notify();
             (whole, paused)
@@ -946,6 +962,132 @@ pub(super) mod compile_status {
                 canvas.read(cx).images.shown_pixel(1),
                 Some([225, 100, 71, 255])
             )
+        });
+    }
+
+    #[test]
+    fn closed_rail_prewarms_each_manuscript_page_then_sleeps() {
+        let (mut app, mut visual, canvas) = pending();
+        let pages: Vec<_> = (0..22).map(|i| (120. + f64::from(i), 600.)).collect();
+        canvas.update(&mut app, |v, cx| {
+            v.engine
+                .set_admission_policy(crate::layout::PreviewAdmissionPolicy {
+                    allow_prefetch: false,
+                    allow_thumbnails: true,
+                });
+            v.publish(Some(sized_snapshot(&pages)));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.shown.contains_key(&1) && !v.engine.pending()
+        });
+        canvas.update(&mut app, |v, _| {
+            assert!(!v.strip.open);
+            for page in 1..=22 {
+                let hit = v.engine.lookup(page, 0, true).unwrap();
+                assert!(!hit.is_fallback && v.images.resident(hit.key));
+            }
+            assert!(v.stats().thumbnails <= 64 << 20);
+        });
+        idle(&mut visual, &canvas);
+    }
+
+    #[test]
+    fn long_book_renders_only_the_rail_window_even_while_dragging() {
+        let (mut app, mut visual, canvas) = pending();
+        let pages: Vec<_> = (0..3000)
+            .map(|i| (60. + f64::from(i) / 100., 800.))
+            .collect();
+        canvas.update(&mut app, |v, cx| {
+            v.nav.reduced = true;
+            v.engine.set_budget(192);
+            v.engine
+                .set_admission_policy(crate::layout::PreviewAdmissionPolicy {
+                    allow_prefetch: false,
+                    allow_thumbnails: true,
+                });
+            v.publish(Some(sized_snapshot(&pages)));
+            v.command(PreviewCommand::Zoom(1.));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.shown.contains_key(&1) && !v.engine.pending()
+        });
+        canvas.update(&mut app, |v, cx| {
+            assert_eq!(v.stats().thumbnails, 0);
+            v.set_thumbnails(true);
+            cx.notify();
+        });
+        frame(&mut visual);
+        canvas.update(&mut app, |v, cx| {
+            let h = v.area.strip_height();
+            let thumb = v.strip.thumb(3000, h).unwrap();
+            v.strip
+                .begin_scrub(thumb, thumb.top + thumb.height / 2., 3000, h);
+            v.strip.drag(h as f32 / 2., 3000, h, false);
+            v.last_demand = None;
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            !v.engine.pending() && v.images.strip.keys().any(|&p| p > 1400)
+        });
+        canvas.update(&mut app, |v, _| {
+            assert!(v.strip.scrubbing());
+            let demand = v
+                .strip
+                .demand(3000, v.area.strip_height(), v.current_page(), false);
+            for &page in demand.visible.iter().chain(&demand.warm) {
+                assert!(!v.engine.lookup(page, 0, true).unwrap().is_fallback);
+            }
+            assert!(v.engine.lookup(2900, 0, true).is_none());
+            assert!(v.stats().raster_count < 80);
+            assert!(v.stats().thumbnails <= 64 << 20);
+        });
+    }
+
+    #[test]
+    fn strip_paints_the_previous_thumbnail_until_the_new_build_uploads() {
+        let (mut app, mut visual, canvas) = pending();
+        let pages = [(595., 842.), (596., 843.)];
+        canvas.update(&mut app, |v, cx| {
+            v.nav.reduced = true;
+            v.publish(Some(sized_snapshot(&pages)));
+            v.set_thumbnails(true);
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.strip.len() == 2 && !v.engine.pending()
+        });
+        let next = BuildId::new(4, 2);
+        let (old, hold) = canvas.update(&mut app, |v, cx| {
+            let hold = v.engine.park_rasters();
+            let old = v.images.strip[&2];
+            assert!(v.engine.is_thumbnail(old));
+            let mut doc = colored_snapshot(&pages, 2, 71);
+            Arc::get_mut(&mut doc).unwrap().id = next;
+            v.publish(Some(doc));
+            cx.notify();
+            (old, hold)
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.displayed_build() == Some(next) && v.stats().active_workers > 0
+        });
+        canvas.update(&mut app, |v, _| {
+            assert!(v.engine.lookup(2, 0, true).is_none());
+            assert_eq!(v.images.strip[&2], old);
+            assert_eq!(v.images.pixel(old), Some([225, 100, 25, 255]));
+        });
+        drop(hold);
+        wait_for(&mut visual, &canvas, |v| {
+            !v.engine.pending() && v.images.strip.get(&2).is_some_and(|&k| k != old)
+        });
+        app.read(|cx| {
+            let v = canvas.read(cx);
+            assert_eq!(
+                v.images.pixel(v.images.strip[&2]),
+                Some([225, 100, 71, 255])
+            );
+            assert!(!v.images.resident(old));
         });
     }
 
@@ -1277,7 +1419,7 @@ fn new_canvas_fits_width_before_or_after_measurement_until_explicit_zoom() {
             assert!((paper.x - 24.).abs() < 0.01 && (paper.width - width + 48.).abs() < 0.01);
         }
     }
-    a.zoom(1., 150., 200., 0);
+    a.zoom(1., 150., 200.);
     a.resize(440., 600., 1.);
     assert_eq!(a.view.zoom, 1.);
 }
@@ -1304,8 +1446,7 @@ fn same_point_survives_zoom_and_dpi_change_near_tail() {
     let mut nav = nav(3000);
     nav.jump(position(2999), None, 0);
     let before = nav.layout.hit_test(nav.view, 400., 270.).unwrap();
-    nav.zoom(4., 400., 270., 10);
-    assert_eq!(nav.zoom_until, 140);
+    nav.zoom(4., 400., 270.);
     nav.resize(920., 700., 2.);
     let after = nav.layout.hit_test(nav.view, 400., 270.).unwrap();
     assert_eq!(before.page_1based, after.page_1based);
@@ -1505,7 +1646,7 @@ fn focused_right_page_preserves_vertical_offset_from_gutter_across_modes() {
     for right_height in [842., 280.] {
         let mut nav = nav(10);
         // Absolute offsets are invariant at a fixed scale. Adaptive fit changes scale.
-        nav.zoom(1., 460., 350., 0);
+        nav.zoom(1., 460., 350.);
         let mut pages = vec![
             PageMeta {
                 width_pt: 595.,
@@ -1545,12 +1686,11 @@ fn static_holds_request_one_deadline_instead_of_continuous_frames() {
     nav.scroll(0., 50., 10);
     assert!(!nav.tick(11));
     assert_eq!(nav.next_wake(11), Some(110));
-    nav.zoom(2., 400., 300., 12);
+    nav.zoom(2., 400., 300.);
     assert!(!nav.tick(13));
-    assert_eq!(nav.next_wake(13), Some(142));
-    // A pinch supersedes the previous fling, so only pinch expiry wakes.
+    assert_eq!(nav.next_wake(13), None);
+    // A pinch supersedes the fling immediately.
     assert_eq!(nav.velocity, 0.);
-    assert_eq!(nav.next_wake(141), Some(142));
     assert!(!nav.tick(110));
     assert_eq!(nav.next_wake(142), None);
     nav.reduced = true;
@@ -1948,7 +2088,32 @@ fn latest_click_tracks_the_displayed_success_independently_of_pending_builds() {
 }
 
 #[test]
-fn thumbnail_rail_requests_at_most_one_screen_on_each_side() {
+fn thumbnail_warm_window_tracks_direction_and_stays_bounded_in_a_book() {
+    let mut strip = thumbnails::Strip::default();
+    let demand = strip.demand(128, 730., Some(99), false);
+    assert_eq!(demand.warm.len(), 128);
+    assert_eq!(demand.warm[0], 99);
+    assert!(strip.demand(129, 730., Some(99), false).warm.is_empty());
+    strip.open = true;
+    strip.track(Some(1428), 3000, 730.);
+    let down = strip.demand(3000, 730., Some(1428), false);
+    assert_eq!(down.visible[0], 1428);
+    assert_eq!(down.warm.len(), 32);
+    assert_eq!(down.warm.iter().min(), Some(&1418));
+    assert_eq!(down.warm.iter().max(), Some(&1454));
+    strip.scroll(-146., 3000, 730.);
+    let up = strip.demand(3000, 730., Some(1428), false);
+    assert_eq!(up.visible[0], 1427);
+    assert_eq!(up.warm.len(), 32);
+    assert_eq!(up.warm.iter().min(), Some(&1401));
+    assert_eq!(up.warm.iter().max(), Some(&1437));
+    let scrub = strip.demand(3000, 730., Some(1428), true);
+    assert!(scrub.warm.is_empty());
+    assert_eq!(scrub.visible, up.visible);
+}
+
+#[test]
+fn thumbnail_label_cache_keeps_one_screen_on_each_side() {
     let mut strip = thumbnails::Strip::default();
     assert!(strip.rows(3000, 730., true).is_empty());
     strip.open = true;

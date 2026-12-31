@@ -224,8 +224,8 @@ pub(super) struct Digests {
     #[cfg(test)]
     pub page_gate: Option<(u32, super::tests::Gate)>,
     progress: AtomicUsize,
-    sender: Sender<RenderDemand>,
-    priority: Receiver<RenderDemand>,
+    sender: Sender<(RenderDemand, Vec<u32>)>,
+    priority: Receiver<(RenderDemand, Vec<u32>)>,
     pages: OnceLock<Vec<OnceLock<Identity>>>,
     reverse: OnceLock<HashMap<Digest, Vec<u32>>>,
 }
@@ -252,9 +252,9 @@ impl Default for Digests {
 impl Digests {
     // One foreground producer. Reuse the channel slot when scrolling faster
     // than indexing, sharing the demand's existing visible-page allocation.
-    pub fn prioritize(&self, demand: &RenderDemand) {
+    pub fn prioritize(&self, demand: &RenderDemand, strip: &[u32]) {
         let _ = self.priority.try_recv();
-        let _ = self.sender.try_send(demand.clone());
+        let _ = self.sender.try_send((demand.clone(), strip.to_vec()));
     }
 
     pub fn progress(&self) -> usize {
@@ -396,8 +396,8 @@ impl Digests {
         // batch. The caller runs inside the dedicated index pool.
         let batch = lanes.len() * 4;
         for base in (0..n).step_by(batch) {
-            if let Ok(demand) = self.priority.try_recv() {
-                let urgent = super::demand_order(&demand);
+            if let Ok((demand, strip)) = self.priority.try_recv() {
+                let urgent = super::demand_order(&demand).chain(strip);
                 for page in urgent.take(64).filter(|&p| p > 0 && p as usize <= n) {
                     if verify(&mut lanes[0], (page - 1) as usize).is_none() {
                         return;

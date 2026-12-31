@@ -12,28 +12,29 @@ Tier 1 · 总架构院 (Chief Architect · Main Agent)
     (1) Align granularity with Owner (intent, constraints, trade-offs, acceptance bar)
     (2) Dispatch precision, complete, unambiguous directives strictly to Tier 2 Division Managers
  │
- ▼  Uniform Single-Path Dispatch (Zero "standard vs hard" ambiguity · Up to 16 concurrent agents)
-Tier 2 · 部门经理层 (Division Managers · High-Reasoning `GPT-6.3 xhigh` · One isolated worktree per division)
-  — Owns domain architecture, sub-task decomposition, and mandatory 8-Point Red-Team Code Review:
+ ▼  Uniform Single-Path Dispatch (Zero "standard vs hard" ambiguity · 6–16 concurrent agents)
+Tier 2 · 部门经理层 (Division Managers · `GPT-6.3 Astra xhigh` · One isolated worktree per slice)
+  — Reads real code, writes function/signature-level exact work orders for Tier 3, enforces mandatory 8-Point Red-Team Code Review:
     ├── 契约集成部 — Cargo.toml, Cargo.lock, crates/*/src/{lib.rs,contracts/**}, build.rs, assets/icons/*, multi-worktree integration
     ├── 编译内核部 — crates/core/src/{vfs,compiler,lsp,search,outline.rs}, crates/export/src/engine, crates/bench
     ├── 编辑预览部 — crates/editor/src/view, crates/preview/src/{layout,canvas}
     ├── 工作台界面部 — crates/theme/src/tokens, crates/sidebar/src/panels, crates/app/src/{shell,main.rs}
     ├── AI 接入部 — docs/design/04-ai-harnesses-and-review.md, crates/ai/src/adapters/**
     ├── 视觉设计院 — docs/design/05-design-system-tokens-and-motion.md, docs/design/06-workbench-shell-and-controls.md & live-screenshot veto
-    └── 架构审计院 — independent read-only architecture, memory/VRAM & adversarial probe veto
+    └── 架构审计院 — strictly read-only architecture, memory/VRAM & adversarial falsification probe veto
  │
  ▼  Delegated Implementation & Immediate Bounce-Back Loop (Author ≠ Reviewer)
-Tier 3 · 编码执行层 (Coding Workers · Fast/Mid-Tier Model, e.g. `6.2So`)
-  — Focused implementation & unit tests inside exact contracts assigned by its Tier 2 Division Manager.
+Tier 3 · 编码执行层 (Coding Workers · `GPT-6.2 Sol` low/medium; local `Qwen4 35B` strictly for pure data/i18n/tokens/docs/unit tests)
+  — Focused implementation & unit tests strictly inside frozen structs/fn signatures assigned by Tier 2.
   — Never self-approves; every diff MUST clear Tier 2's 8-Point Red-Team Review before escalation to Tier 1.
 ```
 
-### Swarm Self-Organization, Initiative & Tier-2 Review Rules (主动探测 · 主动实现 · AI 自组织)
-1. **Strict Uniform 3-Tier Chain of Command (层级绝对清晰)**:
-   - Accept the small handoff overhead between Tier 1 → Tier 2 → Tier 3 in exchange for zero ambiguity, strict accountability, and mandatory **Author ≠ Reviewer** separation on EVERY engineering task (no vague "simple vs hard" bypass rules).
+### Swarm Self-Organization, Anti-Serialization & Tier-2 Review Rules (主动探测 · 主动实现 · 高并发自组织)
+1. **Strict Uniform 3-Tier Chain of Command & Anti-Laziness Lock (层级清晰 · 防中层抢活)**:
+   - Accept the small handoff overhead between Tier 1 → Tier 2 → Tier 3 in exchange for zero ambiguity, strict accountability, and mandatory **Author ≠ Reviewer** separation on EVERY engineering task (zero vague "simple vs hard" bypasses).
    - **Tier 1 (总架构院)** ONLY aligns granularity with Owner, writes precision Specs for Tier 2, oversees cross-division integration, and performs final sign-off before reporting to Owner.
-   - **Tier 2 (部门经理 · `GPT-6.3 xhigh`)** absorbs Tier 1's Spec, verifies exact codebase invariants & upstream prior art, fans out implementation to Tier 3 Coding Workers, enforces the **8-Point Red-Team Review** (bouncing defects directly back to Tier 3 until clean), verifies all locked gates, and delivers clean commits + structured `Follow-up Defects` to Tier 1.
+   - **Tier 2 (部门经理 · `GPT-6.3 Astra xhigh`)** inspects real code & upstream prior art, locks exact file/struct/function signatures into unambiguous work orders for Tier 3, enforces the **8-Point Red-Team Review** (bouncing defects directly back to Tier 3), verifies all locked gates, and delivers clean commits + structured `Follow-up Defects` to Tier 1.
+   - **2-Round Bounce-Back Takeover Breaker + Anti-Laziness Audit Lock**: If Tier 3 fails compilation or the 8-Point Review **twice** on the same sub-unit, Tier 2 MUST stop thrashing and take over ONLY that single stuck sub-unit directly. **Audit lock**: Tier 2 is strictly FORBIDDEN from coding directly without logging 2 genuine Tier-3 dispatch + point-by-point bounce-back records.
 2. **Mandatory Tier-2 8-Point Red-Team Code Review Gate (部门经理八刀严审)**:
    Every Tier-3 diff MUST be stripped of AI bloat and verified against all 8 cuts before Tier 2 signs off:
    1. *Over-defensive / dead code*: redundant `if let`/checks on impossible states, silent error swallowing (`.ok()` / `let _ =`), needless `.clone()`, legacy shims.
@@ -44,11 +45,12 @@ Tier 3 · 编码执行层 (Coding Workers · Fast/Mid-Tier Model, e.g. `6.2So`)
    6. *Cross-platform traps*: hardcoded `/` or `\`, unnormalized macOS symlinks (`/private/var`) or Windows 8.3 short paths, `ctrl-` without macOS `cmd-`.
    7. *Toy or weakened tests*: happy-path-only or single-image fake stress tests, `sleep()` timing guesses, weakened assertions.
    8. *Scope & gate violations*: edits outside allowed paths, `#[allow(...)]` Clippy bypasses, unintended `Cargo.lock` changes, broken downstream contracts.
-3. **High-Concurrency Fan-Out & Speculative Pipelining (6–16 路并发流水线)**:
-   - Override conservative 2–4 worker defaults: fan out **6–10 concurrent agents** by default (up to **16** across disjoint child Git worktrees + Tier-2/Tier-3 nodes + read-only research/audit/benchmark streams).
-   - Overlap streams continuously: while coding divisions run in isolated worktrees, run upstream prior-art research, sibling memory/architecture audits, and stress-harness preparation in parallel so zero wall-clock time is spent waiting.
+3. **Anti-Serialization & High-Concurrency DAG Pipelining (打破串行卡点 · 6–16 路满载并行)**:
+   - Override conservative 2–4 worker defaults: saturate **6–10 concurrent agents** by default (up to **16** across disjoint module/crate worktrees + Tier-2/Tier-3 nodes + parallel read-only research/audit/benchmark streams).
+   - **Never serialize independent work at coarse stage barriers**: Slice work down to disjoint module boundaries (`core/vfs`, `core/compiler`, `core/lsp`, `preview/raster`, `preview/scheduler`, `editor/view`, `sidebar+ai`, `app/shell`) with minimal frozen contract hooks so all divisions run simultaneously! Whenever an upstream branch finishes early, immediately branch dependent downstream work directly off that commit instead of waiting for unrelated siblings.
+   - **Parallel Dual-Gate Audits**: **视觉设计院** and **架构审计院** ALWAYS launch simultaneously on the unified Release build — never wait for one institute before starting the other.
 4. **Event-Driven Autonomous Execution (事件驱动自动续波)**:
-   - Once Owner intent is aligned, advance waves autonomously on every `worker_done` / audit signal (spot-check → reject & bounce back immediately if flawed, or unlock downstream branches → integrate → build Release → run dual-gate audit).
+   - Once Owner intent is aligned, advance waves autonomously on every `worker_done` / audit signal (spot-check → reject & bounce back immediately if flawed, or unlock downstream branches → integrate → build Release → launch parallel dual-gate audits).
    - Interrupt the Owner ONLY for genuine architectural forks, unresolvable blockers, or external publish actions (push/tag/release).
 5. **Active Sensing & Bottom-Up Defect Spawning (主动探测 · 自底向上孵化)**:
    - Every division agent operates as an active sensor: while working strictly inside its write scope, it MUST scan adjacent boundaries for sibling memory/VRAM leaks, god-object rot, non-preemptible blocking, or contract mismatches and report structured **`Follow-up Defects`** (`file:line`, impact, root cause).
@@ -109,11 +111,19 @@ Tier 3 · 编码执行层 (Coding Workers · Fast/Mid-Tier Model, e.g. `6.2So`)
      - **Concentric Micro-Radius Hierarchy** (`R_outer = R_inner + padding`; NO `0px` harsh interactive edges, NO bubbly `14–24px`/`999px` pills): Paper `2px` · Checkbox `3px` · Buttons / inputs / dropdowns / rows / badges `4px` · Code blocks / cards / inner toolbar buttons `5–6px` · Island panels / segmented tracks / popovers / menus / floating toolbars `8px` · Modals `10px` max.
      - Shared `PANE_PADDING_X = 8px` rail (`<= 0.5px` error); figure-ground ladder `bg_window < bg_sidebar < bg_editor < bg_elevated < popup_bg`.
    - **Design Theory Laws**: Apple HIG Concentricity & Optical Alignment; 4pt/8pt Rhythm & Gestalt Laws (Proximity `4–6px` vs `10–16px` + hairline; **Law of Similarity** — strictly ONE uniform grammar per bar: ALL icon-only + hover `Tooltip` OR ALL icon+label, zero inline shortcuts; Common Region focus-ring clearance; Continuity); Modular Type Scale (`11.5px` pill / `12px` chrome / `13px` body / `14–16px` headings, tabular numerals); WCAG 2.1 AA (`>= 4.5:1` text & semantic icons, `>= 3.2:1` focus core, `>= 3.0:1` active grips/checkboxes/accents) in Dark & Light + true-color Dark Paper ([Design 05](docs/design/05-design-system-tokens-and-motion.md)); Dieter Rams restraint (`120–160ms` ease-out settling to `0%` idle CPU).
-   - **Dual-Axis Acceptance**: **Axis A — Art Direction** (JetBrains New UI craft on real Release Dark & Light screenshots of every affected & sibling surface) + **Axis B — Correctness** (overlaps, focus-ring clearance, clipping, scrollbar collisions, uniform grammar, Dark/Light parity). `PASS` ONLY when BOTH axes clear; otherwise `REJECT`.
+   - **Mandatory Live-Screenshot Dual-Axis Audit Protocol (严审铁律 · 绝不放水)**:
+     - **Read-Only & Binary Proof**: Verify exact Release executable SHA-256 + identical pre/post `git status` and tracked-file SHA-256 hashes. NEVER rubber-stamp UI changes by static code reading alone; require real Release multi-state Dark & Light screenshots covering EVERY affected AND sibling surface (main workspace, TitleBar, Activity Rail, StatusBar, Sidebar tabs, Drawer, Settings modal hover/press/focus states, AI Chat code/math/pills, floating toolbars, menus, mid-doc & true bottom-of-doc preview pages with page numbers visible).
+     - **Axis A — Art Direction ("先审美丑，丑则出稿重设计")**: Judge every screenshot strictly against **JetBrains New UI (CLion / PyCharm / IntelliJ IDEA)** desktop craft; reject ANY iOS/mobile touch bloat, stranded toggles, mixed action-bar grammars, dead whitespace, or cheap visuals, and output a concrete theory-backed redesign spec on rejection.
+     - **Axis B — Geometric, Contrast & State Correctness ("再审几何与像素")**: Verify exact WCAG 2.1 AA ratios (both sides of focus rings `>= 3.2:1`), `>= 4 px` focus-ring clearance, `<= 0.5 px` rail/pane alignment across DPIs (100% / 125% / 150%), zero overlaps/clipping/blank pages/scrollbar collisions, and Dark/Light parity.
+     - Issue **`PASS`** ONLY when BOTH axes clear; otherwise **`REJECT`** citing every screenshot and violated law.
 
-7. **架构审计院 (Strictly Read-Only)**
-   - **Principles**: First-principles tree-hierarchy & cohesion audit, Code Complete 2 gates, asymptotic complexity & CPU/GPU memory lifetime verification, adversarial falsification via executable counterexample probes.
-   - **Method & Acceptance**: Verify identical pre/post `git status` and tracked-file SHA-256 hashes; run independent probes + all 7 locked workspace gate groups; deliver decisive `PASS / REJECT` with exact `file:line`, probe logs, and zero workspace mutations or temp orphans.
+7. **架构审计院 (Strictly Read-Only · Adversarial Falsification Protocol)**
+   - **Principles**: First-principles tree-hierarchy & cohesion audit, Code Complete 2 gates, asymptotic complexity & CPU/GPU memory lifetime verification, adversarial falsification (actively trying to BREAK claimed invariants via executable counterexample probes — never happy-path rubber-stamping).
+   - **Mandatory Audit Protocol (严审铁律 · 绝不放水)**:
+     1. **Read-Only & Binary Integrity Lock**: Record pre- and post-audit `git status --short`, Release binary SHA-256, `Cargo.lock`/`LICENSE` diff, and SHA-256 hashes of all tracked files — ANY mutation or surviving child/temp orphan fails the audit.
+     2. **Adversarial Counterexample Probes**: Write and execute isolated probes targeting the hardest edge cases — concurrent race/TOCTOU interleavings (replayed across multiple orderings), realistic heavy multi-PDF & 3,000-page stress workloads, cancellation/supersession, CPU/GPU memory & child-process (`tinymist` / AI harness) leak checks. Clean up all temporary probe artifacts before reporting.
+     3. **All 7 Locked Workspace Gate Groups**: offline locked metadata, full locked workspace tests + isolated live tests, both strict Clippy runs (`--all-targets --all-features` + headless `--no-default-features`), `cargo fmt --all -- --check`, all four GPUI-free `cargo tree -e normal,build` checks, zero unused `TextKey`/`Label` & valid local doc links, and clean working tree.
+     4. Deliver decisive **`PASS / REJECT`** with exact `file:line`, reproduction counts, and probe logs — zero vague praise.
 
 ---
 

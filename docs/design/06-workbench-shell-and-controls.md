@@ -1,0 +1,124 @@
+**Scope**　工作台窗口结构、响应式布局、状态反馈、设置与通用控件。<br>
+**Authoritative Code**　`72fdb45` · `crates/app/src/shell/chrome.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`、`crates/theme/src/tokens/mod.rs`。<br>
+**Supersedes**　原设计文档 01、08、10、11、13、14、16、19 中的工作台与控件条款。
+
+# 06 · 工作台与控件
+
+以下未加前缀的 Rust 路径相对 `crates/app/src/shell/`。尺寸为逻辑 px。共享颜色、焦点与动效见 [05 · 设计系统与动效](05-design-system-tokens-and-motion.md)，会话交互见 [04 · AI 会话与审阅](04-ai-harnesses-and-review.md)。
+
+## 窗口树与布局约束
+
+`chrome.rs` 的 `window_frame`、`workspace`、`panes`、`overlays` 组合以下逻辑结构。`PaneGrid` 统一求解各槽位，`surface.rs` 提供面板外框与弹出层。
+
+```text
+WindowFrame
+├─ MainToolbar
+├─ WorkspacePaneGrid
+│  ├─ ActivityRail
+│  ├─ Sidebar
+│  ├─ Center
+│  │  ├─ Editor / Preview
+│  │  └─ Drawer
+│  └─ Assistant
+├─ StatusBar
+└─ Overlays · 拖柄、浮动工具栏、菜单、HUD、对话框
+```
+
+每个面板按 `IslandFrame → PaneHeader + PaneViewport` 组织。`crates/theme/src/contracts/mod.rs` 定义 `ISLAND_GAP = 6`、`PANE_PADDING_X = 8` 和 `WORKSPACE_MIN_HEIGHT = 160`。`crates/theme/src/tokens/chrome.rs` 定义 `PANE_TITLE_X = 12`。内容与标题分别沿对应基线对齐。
+
+### 四个调整边界
+
+`pane_grid.rs` 中 `Dock::preferred` 按完整窗口宽 W、高 H 计算自动值。`PaneGrid::solve` 约束可用空间，`Workbench::solve_grid` 将结果与当前动效槽位合并。窗口暂时缩小不会覆盖用户尺寸偏好。
+
+| 边界 | 自动值 | 约束与降级 |
+|---|---|---|
+| Sidebar | `clamp(0.165W, 240, 340)` | 仅 Split 可固定，最小宽 184。空间不足时脱离固定槽位，按浮动布局显示。 |
+| Assistant | `clamp(0.24W, 320, 480)` | 固定最小宽 260。扣除中央区后不足 `260 + 6` 时覆盖显示。 |
+| Drawer | `clamp(0.26H, 180, 320)` | `METRICS.drawer_height = 180` 为自动下限，拖动下限 120。扣除工作区保留高 160 和间隔 6 后不足 120 时覆盖底部。 |
+| 编辑器与预览 | `editor_fraction = 0.50` | 双栏要求中央槽宽 ≥ `400 + 320 + 3 × 6 = 738`。可分配宽 U 为中央槽宽减 18，编辑器宽 `clamp(U × fraction, 400, U − 320)`，预览取余量。 |
+
+- **横向**。Split 先扣除 40 宽活动栏，再保留两侧间隔。Review 只需预览最小宽 320，单编辑器需要 400，双栏需保留中间间隔。每个固定侧栏再占一个间隔。两侧同时超出预算时按高于各自最小宽的余量比例收缩，拖动时优先满足当前侧。
+- **中央区**。Split 开启预览但无法并排时转为 `Center::Switcher`，切换条高 36。Write 将编辑列宽限制在 `48 × 编辑器字号 + 110` 以内，临时预览无法并排时采用 `Center::Write(None)`，头部高 48。Review 显示 `Center::Preview`。
+- **纵向**。窗口高先减 40 标题栏、26 状态栏和可选的 28 项目缺失提示。项目写作模式隐藏状态栏并释放其高度。
+- **拖柄**。`Channel::between` 依据实际相邻边界的中点定位，按 `round(x × scale) / scale` 对齐设备像素。`resize.rs` 的 `ChannelGrip` 在 6 宽通道上覆盖 8 宽命中区，悬停或拖动时显示居中 2 厚 R1 色线，两端各缩进 8。抽屉沿纵向调整，其余沿横向。双击清除对应 `Dock` 的像素偏好并持久化，双击中央分隔线恢复 50:50。
+
+## 主工具栏
+
+`title.rs` 的 `MainToolbar` 高 40，按钮边长 26。左组为 `BrandMark(22.)`、☰ 主菜单和项目切换器（20×20 R5 全彩项目标识）。主菜单按文件、编辑、视图、导航、构建、帮助六类展开级联子菜单。中间保留窗口拖动区。右组依次为目标文件、构建、PDF 导出、分栏 / 写作 / 审阅、Search Everywhere、侧栏 / 抽屉 / 预览 / 助手四个面板按钮。
+
+| `CompileState` | 构建区 | 命令 |
+|---|---|---|
+| 非 `Busy` | Run，`play-outline`，Emerald 线框 | `Compile` |
+| `Busy` | Rebuild，深色 #2E7D4F、浅色 #2A824E。Stop，两主题 #C94F59。均用白色图标。 | `Compile` / `StopCompile` |
+
+`ToolbarPlan::fit` 即使空闲也为两个构建键预留空间。`NATIVE_RESERVE` 在 Windows/Linux 为 144，macOS 为 80。扣除原生区域与 `MINIMAL_WIDTH = 152` 后得到 A。按表从上至下选第一个可容纳完整控件组的方案。回归样本取自 `toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip`，样本宽度与切换阈值分列。
+
+| A 下限 | Windows/Linux 最小 W | macOS 最小 W | 测试样本 W（原生预留 144） | 项目 / 目标 / 布局宽 | 布局与面板 |
+|---|---|---|---|---|---|
+| 664 | 960 | 896 | 1320 | 164 / 140 / 152 | 三段文字，面板独立 |
+| 526 | 822 | 758 | 900 | 128 / 110 / 80 | 三段图标，面板独立 |
+| 394 | 690 | 626 | 760 | 80 / 80 / 26 | 当前布局图标打开菜单 |
+| 130 | 426 | 362 | 680、426 | 0 / 26 / 0 | 项目入口并入文件菜单，布局与面板收进更多，保留搜索 |
+| < 130 | < 426 | < 362 | 425 | 项目、目标、布局隐藏 | 只保留品牌、主菜单与构建区 |
+
+前三档要求 `A ≥ 项目宽 + 目标宽 + 布局宽 + 208`。目标按钮还按实际字体测量 `.typ`，文字空间不足时仅用图标。三段轨道高 28，内部按钮高 24。
+
+## 活动栏、侧栏、抽屉与状态栏
+
+| 入口 | 几何与行为 |
+|---|---|
+| `chrome.rs` · `rail` | 活动栏宽 40，按钮 28，间隔 6。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
+| `crates/sidebar/src/panels/view.rs`、`crates/sidebar/src/panels/search.rs` | Files / Outline 行高 24，Search 26，Symbols 28，Packages 34。过滤和搜索字段共用 `field_border`，静止 1 px Gunmetal，聚焦时保持边界尺寸。 |
+| `drawer.rs`、`build_log.rs` | Problems 与 Build Log 使用相同构建发布的诊断。结构化日志保留 `[ERROR]`、文件与行列、`↳ hint:`。AI 修复请求仅在源码版本匹配时附加对应摘录，可包含该版本未保存内容。 |
+| `drawer.rs`、`lsp_panel.rs` | Tinymist LSP 页展示实时服务日志，References 页展示引用结果。各页独立维护滚动位置。 |
+| `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。左侧诊断，右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
+
+四角信息由顶部项目与构建控件、底部诊断与性能入口承担。`CompileState::resolve` 依次判断暂停、延期、运行或排队、等待首个结果、失败或成功。成功耗时按原始毫秒值着色，`< 50` 为 Emerald，`50..=250` 为 Amber，`> 250` 或失败为 Crimson，其他状态文字用 `text_secondary`。成功勾号按构建 ID 与序号只强调 1200 ms，随后恢复中性色。重绘不会重启动效。
+
+## 欢迎页与对话框
+
+`welcome.rs` 用 `project_badge` 绘制 28×28 R6 的近期项目标识，按项目名稳定选择[五组配色](05-design-system-tokens-and-motion.md)。共用 `search_field` 按路径忽略大小写过滤。新建项目、打开文件夹、打开文件与模板使用同组 26 高按钮。测量全部标签后统一显示图标加文字，宽度不足时整组切换为图标并保留提示与可访问名称。
+
+`dialogs.rs` 为 Settings 与 About 统一使用 R10 外框、1 px 结构边线、40 高标题区。宽高分别受视口宽高减 32 限制。About 设计尺寸 620×540，`about.rs` 的 `CREDITS` 列出 14 项开源组件，提供名称、版本及许可信息。
+
+### 分层设置
+
+| 实现 | 约束与交互 |
+|---|---|
+| `settings/ui.rs` · `SheetLayout::new` | 设计尺寸 968×688。外宽 `D = min(W − 32, 968)`。当 D ≥ 680，导航宽 `clamp(round(0.24D), 220, 240)`，否则改为搜索框旁的分类菜单。 |
+| `settings/ui.rs` · 导航树 | 4 个可折叠分组，共 10 个页面（含独立快捷键页）。顶部搜索过滤条目，行高 24，子级增加 14 缩进。选中底色 #2E436E / #D4E2FF。编译器、来源及预览页尾部显示 12 px 齿轮。助手配置与快捷键显示实际条目计数，徽标字号 11，启用 `tnum`。 |
+| `settings/ui.rs`、`settings/controls.rs` · 属性表 | 内容宽 `max(0, D − 2 − 导航宽 − 50)`，标签宽 136，间隔 10，控件占余宽。可用表宽 < 352 时上下排列。主从列表在内容宽 < 560 时改为纵向。 |
+| `settings/controls.rs` · 字段 | 输入框、组合框和路径字段共用 26 高 R4 外框。文字输入取 `input_bg`，选择器取 `combo_bg`。浏览、来源和下拉后缀置于同一外框，内部不另加分隔边线。左置 14×14 R3 方形复选框，依赖项缩进 22。 |
+| `settings/toolchains.rs`、`settings/harnesses.rs` | 内置工具版本来自锁定依赖。Tinymist 提供路径、探测与重启，服务禁用、无状态或启动中时限制重启。助手配置按适配器能力提供协议、程序路径、工作目录与逐项参数。 |
+| `settings/ui.rs` · 页脚 | 左侧 26 高 R4 次级重置键恢复当前页，使用 `combo_bg` 与 `control_border`。右侧同高 Done 主按钮按静止、悬停、按下三态取色。 |
+
+## 菜单与浮动操作
+
+`menus.rs` 的 `ContextMenu` 使用 R8 弹出框，内容内缩 6（边框 1、内距 5），窗口安全边距 8。普通行高 26，含说明行高 42。分隔线高 1，上下各留 4。
+
+- **动态列**。每级菜单独立计算是否存在图标或勾选项。`Columns.icons` 对应 `has_icons` 条件，`Columns.checks` 对应 `has_checks` 条件。仅存在时保留对应列，图标列宽 20、图标 16、勾选标记 14。`harness-` 前缀经 `brand_icons::harness_icon` 选择提供方全彩图形。
+- **级联定位**。对父行实际边界加滚动偏移并进行像素对齐。边框和内距分别吸附，子卡补偿锚点取整余差。子菜单首行和父行顶部目标偏差 0 px，`flyout_first_row_aligns_with_each_category_at_fractional_dpi` 允许 ≤ 0.5 物理 px。空间不足时反向展开并限制在安全区。
+- **键盘**。上下键循环跳过禁用项并滚入可见范围。→ 或 Enter 展开子菜单，Enter 执行命令，← 或 Esc 返回父级，根层 Esc 关闭并恢复焦点。
+- **预览缩放**。`crates/preview/src/canvas/viewport.rs` 挂载工具栏。`crates/preview/src/canvas/toolbar.rs` 的 `ZoomList::reveal` 在 Tab 焦点改变时限制滚动偏移，保证整行与光晕可见。上下净空取 `max(FOCUS_CLEARANCE, ceil(blur + spread)) = 5`。
+
+`surface.rs` 的选区工具栏高 30、R8，内部按钮高 24、R5。遵循相似性原则，同一操作行统一使用图标加标签或纯图标。快捷键仅放入悬停提示或菜单右对齐列。
+
+| 可用宽度 B，操作数 n | 渲染决策（按顺序） |
+|---|---|
+| `B < 35`、高度不足 30 或无操作 | 不显示 |
+| `B < 5 + 30n` | 合并为单一“更多”入口 |
+| `B ≥ 5 + Σ(35 + 标签塑形宽度)` | 所有按钮均带标签，按 12 px 字号测量 |
+| 其余 | 全部为纯图标，保留 Tooltip、键盘焦点及 Enter / Space 激活 |
+
+## 性能概览 HUD
+
+`perf_hud.rs` 在状态栏上方锚定 R8 弹层，宽 `clamp(W − 20, 0, 436)`，右距 10。刷新间隔至少 250 ms。`HudSamples` 保留最近 240 个 UI 帧耗时，P99 取升序第 `ceil(0.99 × n)` 项，空样本显示未测量。240 Hz 目标下 UI P99 **> 3.5 ms** 才标记超预算。
+
+| 内存分段 | 度量 | 色源 |
+|---|---|---|
+| Typeditor | 主进程 RSS | Blue |
+| 预览非显存缓存 | 缓存用量减逻辑显存，缺值或下溢保留未测量状态 | Neutral |
+| GPU | 逻辑显存用量 | #8A919F / #707782 |
+| Tinymist LSP | 匹配服务 PID 的直接子进程 RSS | `text_primary` |
+
+分段按已知值的相对大小绘制，显式标注“指标相对大小 · 口径有重叠”，不得相加作为总驻留量。活跃进程表显示 Typeditor 及识别到的 Tinymist LSP、AI Harness 直接子进程，列出 PID 与 RSS。AI Harness 依据可执行文件路径匹配，不增加第五个内存分段。

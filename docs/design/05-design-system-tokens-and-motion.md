@@ -1,0 +1,138 @@
+**Scope**　工作台双主题、语义颜色、度量、图标与动效的共享契约。<br>
+**Authoritative Code**　`72fdb45` · `crates/theme/src/contracts/mod.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。<br>
+**Supersedes**　原设计文档 01、08、10、11、12、16、18、19 中的设计令牌与动效条款。
+
+# 05 · 设计系统与动效
+
+`ThemeProvider` 提供 `ui()`、`syntax()`、`metrics()`。`ThemeMode::surfaces()` 提供 `SurfaceTokens`，`crates/theme/src/tokens/chrome.rs` 根据宿主材质派生交互状态。下表使用不透明 sRGB `#RRGGBB`，仅 `_rgba` 后缀采用 `#RRGGBBAA`。几何量为逻辑 px。
+
+## 材质、文字与状态
+
+| 令牌或别名 | Obsidian Dark | Daylight Light |
+|---|---|---|
+| `bg_canvas` | #111215 | #E6E9EF |
+| `bg_window` | #141518 | #E4E7EC |
+| `bg_sidebar`、`dialog_bg()` | #191A1E | #EFF1F4 |
+| `bg_editor` | #1E1F22 | #F7F8FA |
+| `bg_elevated` | #24262C | #FBFCFD |
+| `popup_bg` | #292B32 | #FFFFFF |
+| `bg_paper` | #FFFFFF | #FFFFFF |
+| `dark_paper_bg` | #1A1C20 | #191A1C |
+| `input_bg` | #1E1F22 | #FFFFFF |
+| `combo_bg` | #2B2D30 | #FFFFFF |
+| `tree_selected_bg` | #2E436E | #D4E2FF |
+| `border_subtle` | #2B2E36 | #D1D6DF |
+| `control_border`、`border_strong` | #4E525B | #B8BEC8 |
+| `checkbox_border` | #686D78 | #7C8390 |
+| `active_wash` | #637B9A | #708EB8 |
+| `text_primary` | #DFE3EB | #222630 |
+| `text_secondary`、`neutral` | #B9C0CE | #404753 |
+| `text_muted`、`gutter_line_number` | #ADB7C7 | #495460 |
+| `gutter_border` | #26282C | #EBECF0 |
+| `current_line` | #24272E | #FBFCFD |
+| `selection_bg` / `selection_fg` | #2A4371 / #DFE1E5 | #E3EBFE / #000000 |
+| `inlay_bg` / `inlay_fg` | #252830 / #A2A5AA | #EDEDED / #696B71 |
+| `diff_inserted` / `diff_deleted` | #294436 / #45302B | #BEE6BE / #FFD5CC |
+| `jump_beacon`（双向跳转） | #FF5A36 | #E5481F |
+| `primary` / `primary_hover` / `primary_pressed` | #3062C6 / #2856AD / #224A97 | #3062C6 / #2856AD / #224A97 |
+| `primary_border` / `primary_button_fg` | #A2C3FF / #FFFFFF | `None` / #FFFFFF |
+| `focus` / `focus_halo_rgba` | #3574F0 / #3574F052 | #3574F0 / #3574F03D |
+| `modal_scrim_rgba` | #00000066 | #00000033 |
+
+- 相对亮度严格满足 `bg_window < bg_sidebar < bg_editor < bg_elevated < popup_bg`。画布与纸张单独取色。
+- `active_bg(base)` 在实际宿主上只混合一次。每通道整数计算 `(82 × base + 18 × active_wash + 50) / 100`，结果不透明。`accent_selected` 与选中标签页取 `bg_editor` 为底，结果为 #2A3038 / #DFE5EE。菜单 `selected_bg()` 取 `popup_bg` 为底，结果为 #333945 / #E5EBF2，前景为 `text_primary`。编辑器文本选区另用 `selection_bg` 与 `selection_fg`。
+- `hover_surface(host)` 在 `popup_bg` 或 `bg_elevated` 上返回 `bg_editor`，其他宿主返回 `bg_elevated`。
+
+## 语义色与用色范围
+
+`SurfaceTokens::icon` 解析中性角色与八种彩色角色。`SyntaxColorTokens::color` 取最内层 Markup、Math 或 Code 上下文的 `SyntaxRole`。
+
+| `IconRole` | Dark | Light | UI 别名或用途 | 同色语法角色 |
+|---|---|---|---|---|
+| Neutral | #B9C0CE | #404753 | 常规图标 | Punctuation |
+| Blue | #8DB9FF | #1D52A6 | `accent_brand`、链接、活动拖柄 | Heading、Reference |
+| Emerald | #68C995 | #0F653D | `diagnostic_success` | String |
+| Crimson | #FF9399 | #A02638 | `diagnostic_error` | Error |
+| Azure | #79B8FF | #11569A | `diagnostic_info` | MathOperator、Function、Link |
+| Violet | #BCA5FF | #603CAE | — | MathDelimiter、Keyword |
+| Amber | #E2B665 | #794D00 | `diagnostic_warning` | — |
+| Teal | #5DCCC7 | #005F65 | — | Label、MathSymbol、Number |
+| Sand | #CFB58A | #6A502F | — | Emphasis |
+
+Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`。
+
+结构界面中性色面积目标 **> 95%**，由视觉审查判定。彩色强调限定在四类位置，分别为四角的项目、构建、诊断与性能信息，活动栏 6 px 状态点，AI 提供方全彩图标及几何 `Te_` 标志。内容、选区、焦点与数据可视化按语义取色。
+
+| 局部色源（`crates/app/src/shell/`） | Dark | Light |
+|---|---|---|
+| `title.rs` · Rebuild 填充 | #2E7D4F | #2A824E |
+| `title.rs` · Stop 填充 | #C94F59 | #C94F59 |
+| `perf_hud.rs` · GPU 数据标记 | #8A919F | #707782 |
+
+`crates/app/src/shell/welcome.rs` 的 `avatar_colors` 对项目名 UTF-8 字节做 32 位 FNV-1a，结果模 5。`project_badge` 在两主题共用下表，白色粗体首字母按塑形宽度缩小以容纳全宽字形。对比度按内部填充计算。
+
+| 索引 | 外缘 rim | 填充 fill |
+|---|---|---|
+| 0 | #7C5CFC | #7A5AF7 |
+| 1 | #00A3A3 | #008484 |
+| 2 | #2970F5 | #286EF0 |
+| 3 | #2B9E68 | #258658 |
+| 4 | #DC5648 | #C84E42 |
+
+### WCAG 2.1 AA 对比度验收
+
+用线性化 sRGB 相对亮度计算 `(L亮 + 0.05) / (L暗 + 0.05)`。`crates/theme/src/tokens/tests.rs` 分别检查两主题、实际背景和派生交互背景。项目标识与 HUD 的测试分别位于 `crates/app/src/shell/welcome.rs` 和 `crates/app/src/shell/perf_hud.rs`。静止 Gunmetal 细线只区分结构，不能单独表达状态。
+
+| 被测组合 | 最低对比度 |
+|---|---|
+| 正文、次级文字、弱化文字、语法墨色、语义图标与各自测试背景，嵌入提示前景与底色，主按钮文字与三态填充，项目首字母与五种填充 | 4.5:1 |
+| 活动拖柄、品牌强调色、合成后的静态滚动条滑块、主按钮外缘与宿主（浅色用填充，深色另测边线与填充） | 3.0:1 |
+| 焦点实线与各宿主、输入框及组合框材质 | 3.20:1 |
+| HUD 图例和分段与 `popup_bg`（`perf_hud.rs`） | 3.0:1，GPU 另要求 4.4:1 |
+
+### 钴蓝色柔边焦点环与滚动条
+
+`crates/theme/src/tokens/gpui.rs` 中 `field_border` 和 `keyboard_focus` 在静止时已预留 1.0 px 边线。`focus_ring` 仅改内边颜色为 #3574F0，叠加 `focus_ring_shadow` 的 `BoxShadow`，偏移 (0, 0)，模糊半径 3.0 px，扩展 1.5 px，颜色取 `focus_halo_rgba`。距裁剪边界保留 `FOCUS_CLEARANCE = 4.0`。同步时设 `theme.focus_ring = false`，避免重复绘制，聚焦前后布局尺寸相同。
+
+`crates/theme/src/tokens/scrollbar.rs` 在 10 px 轨道内居中绘制 6 px 滑块，静止不透明度 0.85，活动时 1.0。内容高 C 超过有效视口高 V 时，滑块高 `min(V, max(28, V²/C))`。位置按滚动比例映射到剩余行程，反算时扣除初始抓取偏移。无溢出或宽度不足时不绘制。
+
+## 几何与排版
+
+同心嵌套采用 `R_outer = R_inner + padding`。纸张 R2，方形复选框 R3，按钮、输入框与列表行 R4，浮动工具栏内键 R5，卡片与标签页 R6，面板、分段轨道、弹出层与浮动工具栏 R8，模态对话框 R10。`PILL` 的槽高 40，横纵内距 8/6，间隔 4，分段轨道再加 2 内距。
+
+| `METRICS` 字段（按列出顺序） | 值 |
+|---|---|
+| `title_bar_height` / `toolbar_height` / `activity_rail_width` / `status_bar_height` | 40 / 40 / 40 / 26 |
+| `sidebar_width` / `sidebar_min_width` / `tree_row_height` / `tree_indent` | 240 / 184 / 24 / 18 |
+| `tab_height` / `breadcrumb_height` | 40 / 24 |
+| `editor_fraction` / `editor_min_width` / `preview_min_width` / `spread_min_width` | 0.50（比例） / 400 / 320 / 864 |
+| `page_margin` / `page_gap` / `drawer_height` / `drawer_min_height` | 24 / 16 / 180 / 120 |
+| `editor_font_size` / `editor_line_height` | 13 / 22 |
+| `ui_font_size` / `ui_line_height` | 13 / 18.2 |
+| `status_font_size` / `status_line_height` / `focus_ring_width` | 12 / 16.8 / 1 |
+
+计数徽标 11 px，启用 OpenType `tnum` 等宽数字（`crates/app/src/shell/settings/ui.rs`）。辅助信息 12 px，正文 13 px，标题 14–16 px，见 `crates/app/src/shell/welcome.rs` 与 `crates/app/src/shell/about.rs`。
+
+## 图形资源
+
+| 入口 | 资源与渲染约束 |
+|---|---|
+| `crates/app/src/shell/assets.rs` | `crates/app/assets/icons/mark-brand.svg` 保留 `Te_` 多边形轮廓与原色，按物理尺寸生成 `RenderImage`。 |
+| `crates/app/src/shell/brand_icons.rs` | `crates/app/assets/icons/` 下的 `brand-agy.svg`、`brand-codex.svg`、`brand-codex-light.svg`、`brand-dsh.svg` 按主题选取，按 `round(逻辑边长 × scale_factor)` 光栅化为 `RenderImage`，保留原始填色。 |
+| `assets.rs` · `optical_masks_are_addressable_and_unique` | 单色遮罩使用 16×16 viewBox、`fill="none"`、黑色描边、`stroke-width="1.5"`、圆端点与圆连接。仅 `play`、`stop`、`radio`、`dirty`、`more-horizontal`、`main-mark` 使用黑色实心填充且无描边。 |
+
+## 动效与空闲收敛
+
+`MotionTokens::standard()` 给出下表。`resolve` 按 `MotionKind`、`MotionPhase` 和减少动态效果设置取值。
+
+| 类型 | 进入 / 退出 ms | 偏移 px | 进入 / 退出曲线 |
+|---|---|---|---|
+| Micro | 90 / 90 | 0 | EaseOutCubic / EaseOutCubic |
+| Popover | 115 / 80 | 4 | EaseOutExpo / EaseOutExpo |
+| Modal | 140 / 95 | 8 | EaseOutExpo / EaseOutExpo |
+| Panel | 155 / 120 | 14 | EaseOutQuart / EaseOutExpo |
+
+1. `MotionTrack::retarget` 以当前值为起点。同一活动目标保持进度与期限，反向切换按剩余距离占两目标间距的比例缩短时长。瞬时规格或距离 ≤ `1e-4` 时直接到达目标。
+2. `advance_with_deadline` 每帧最多推进 32 ms。自上次目标改变起，未经截断的单调时间达到 `MAX_WALL_DEADLINE_MS = 180` 时在该帧收敛。完成帧仍返回真，是否续帧由 `is_active()` 判断。
+3. `CycleTrack` 以 `ambient_period_ms = 1350` 的共享相位驱动脉冲、交错点与扫光。减少动态效果时使用 `MotionSpec::INSTANT`，周期为 0。
+4. `crates/app/src/shell/motion.rs` 的 `sync_motion` 合并应用设置、系统 `reduce_motion()` 与窗口不可见状态。只保留一个待执行的下一帧回调。全部轨道停稳后清除计时和调度标志，动效空闲 CPU 目标为 0%，独立采样任务另计。

@@ -155,8 +155,10 @@ impl Workbench {
         glyph: &'static str,
         signal: Option<Signal>,
         active: bool,
-        offset: f32,
+        outer_inset: f32,
     ) -> Stateful<Div> {
+        // Absolute children start inside the button's reserved focus border.
+        let offset = px(outer_inset - METRICS.focus_ring_width);
         let host = self.ui().bg_window;
         let knockout = if active {
             self.theme.active_surface(host)
@@ -168,8 +170,8 @@ impl Workbench {
             d.group(glyph).child(
                 div()
                     .absolute()
-                    .right(px(offset))
-                    .top(px(offset))
+                    .right(offset)
+                    .top(offset)
                     .size(px(8.))
                     .rounded(px(4.))
                     .p(px(1.))
@@ -200,13 +202,7 @@ impl Workbench {
                 self.bilingual("正在生成", "Streaming")
             })
         });
-        self.badge(
-            button,
-            "assistant",
-            signal,
-            active,
-            if active { 1. } else { 2. },
-        )
+        self.badge(button, "assistant", signal, active, 2.)
     }
     fn rail_status(&self, key: K) -> (Option<Signal>, String) {
         let Some(p) = &self.session.project else {

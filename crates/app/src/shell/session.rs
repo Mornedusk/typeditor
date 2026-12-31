@@ -386,7 +386,7 @@ impl Workbench {
             Ok(build) => {
                 self.activity.replay.committed(build, rev);
                 if build != p.wanted {
-                    self.expect(build, BuildTrigger::Edit, w, cx)
+                    self.expect(build, BuildTrigger::Edit, w, cx);
                 }
                 self.schedule_auto_save(id, w, cx);
             }
@@ -400,18 +400,26 @@ impl Workbench {
         cx.notify()
     }
 
+    /// Returns true only when the compiler accepted a non-deferred request.
     pub(super) fn expect(
         &mut self,
         build: BuildId,
         trigger: BuildTrigger,
         w: &mut Window,
         cx: &mut Cx,
-    ) {
+    ) -> bool {
         let Some(p) = self.session.project.as_mut() else {
-            return;
+            return false;
         };
         if build < p.wanted {
-            return;
+            return false;
+        }
+        // A superseding edit can arrive before the previous compiler wake.
+        if let Some(manual) = p.manual_compile {
+            let status = p.compiler.status();
+            if build != manual || (status.running.is_none() && status.pending.is_none()) {
+                p.manual_compile = None;
+            }
         }
         p.wanted = build;
         let deferred = p.missing || !self.settings.should_compile(trigger);
@@ -429,7 +437,7 @@ impl Workbench {
         if !deferred && let Err(e) = p.compiler.request(build, trigger) {
             self.session.drawer.compiler_failure(build, &e);
             self.notify_error(K::CompileFailed, e, cx);
-            return;
+            return false;
         }
         let vfs = p.vfs.clone();
         for t in &self.session.tabs {
@@ -466,7 +474,8 @@ impl Workbench {
             })
             .detach();
         }
-        cx.notify()
+        cx.notify();
+        !deferred
     }
 
     fn listen_project(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -506,15 +515,20 @@ impl Workbench {
     }
 
     pub(super) fn refresh_project(&mut self, w: &mut Window, cx: &mut Cx) {
-        let Some(p) = self.session.project.as_ref() else {
+        let Some(p) = self.session.project.as_mut() else {
             return;
         };
+        let status = p.compiler.status();
+        if status.running.is_none() && status.pending.is_none() && p.manual_compile.take().is_some()
+        {
+            cx.notify();
+        }
         let build = p.vfs.build_id();
         if build != p.wanted {
             self.expect(build, BuildTrigger::ExternalChange, w, cx);
             return;
         }
-        if self.activity.replay.running.is_some() && p.compiler.status().running == Some(build) {
+        if self.activity.replay.running.is_some() && status.running == Some(build) {
             self.activity
                 .replay
                 .stage(FrameStage::CompileStarted, Some(build));
@@ -568,9 +582,9 @@ impl Workbench {
                         s.sync_files(cx)
                     }
                     if restored {
-                        s.expect(current, BuildTrigger::Refresh, w, cx)
+                        s.expect(current, BuildTrigger::Refresh, w, cx);
                     } else if changed {
-                        s.expect(current, BuildTrigger::ExternalChange, w, cx)
+                        s.expect(current, BuildTrigger::ExternalChange, w, cx);
                     }
                     if again {
                         s.refresh_files(w, cx)
@@ -595,6 +609,9 @@ impl Workbench {
                 .is_some_and(|old| old.sequence >= sequence)
         {
             return;
+        }
+        if p.manual_compile.is_some_and(|manual| build >= manual) {
+            p.manual_compile = None;
         }
         self.session.sidebar.update(cx, |s, cx| {
             s.update_model(cx, |m| m.expect_publication(build, sequence))

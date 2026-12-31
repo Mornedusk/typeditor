@@ -4099,21 +4099,26 @@ mod wave6 {
     fn title_build_stops_pending_work_and_restarts_immediately() {
         let _lane = WORKFLOW.lock();
         let (_dir, app, mut v, shell) = project_window("A");
+        let _hold = crate::shell::title::hold_compile_lane();
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.settings.english = true;
                 s.tr = s.settings.bundle();
-                s.session
-                    .project
-                    .as_ref()
-                    .unwrap()
-                    .compiler
-                    .set_debounce(Some(Duration::from_millis(400)));
                 s.editor()
                     .unwrap()
                     .update(cx, |e, cx| assert!(e.insert_text(Some(0..1), "B", w, cx)));
             })
         });
+        v.run_until_parked();
+        assert!(v.debug_bounds("build-stop").is_none());
+        v.simulate_keystrokes("shift-f5");
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let p = shell.read(cx).session.project.as_ref().expect("project");
+            assert!(p.deferred);
+            assert!(p.compiler.status().pending.is_none());
+        });
+        v.simulate_keystrokes("f5");
         v.run_until_parked();
         for expected in [true, false] {
             let id = if expected {
@@ -4130,6 +4135,7 @@ mod wave6 {
             v.update(|_, cx| {
                 let p = shell.read(cx).session.project.as_ref().unwrap();
                 assert_eq!(p.deferred, expected);
+                assert_eq!(p.manual_compile, (!expected).then_some(p.wanted));
                 if expected {
                     let status = p.compiler.status();
                     assert!(status.pending.is_none() && status.running.is_none())

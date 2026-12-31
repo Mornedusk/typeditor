@@ -113,7 +113,15 @@ impl AppSettings {
 impl Workbench {
     pub(in crate::shell) fn compile_now(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(p) = &self.session.project {
-            self.expect(p.vfs.build_id(), BuildTrigger::Refresh, w, cx)
+            self.expect(p.vfs.build_id(), BuildTrigger::Refresh, w, cx);
+        }
+    }
+    pub(in crate::shell) fn compile_manual(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(p) = &self.session.project
+            && self.expect(p.vfs.build_id(), BuildTrigger::Refresh, w, cx)
+            && let Some(p) = &mut self.session.project
+        {
+            p.manual_compile = Some(p.wanted);
         }
     }
     pub(in crate::shell) fn compile_after_save(&mut self, w: &mut Window, cx: &mut Cx) {

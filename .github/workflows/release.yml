@@ -1,0 +1,234 @@
+name: Portable release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Package label for a dry run (no release will be published)
+        required: false
+        type: string
+        default: v0.0.0
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'v0.0.0' }}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Validate package label
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "::error::Use letters, digits, dots, underscores, plus signs and hyphens in the tag."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libvulkan-dev pkg-config libssl-dev \
+            libgtk-3-dev xvfb xauth
+      - name: Find Windows SDK shader compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\fxc.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+          if ($fxc) { "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV }
+      - name: Build bundled Tinymist on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\scripts\build-tinymist.ps1 -OutDir .\target\release
+      - name: Build bundled Tinymist on Unix
+        if: runner.os != 'Windows'
+        run: sh scripts/build-tinymist.sh --out-dir target/release
+      - run: cargo build --release --locked -p typeditor-app --all-features
+
+      - name: Package Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "dist/typeditor-$env:RELEASE_TAG-windows-x86_64"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -LiteralPath target/release/typeditor.exe, target/release/tinymist.exe, target/release/tinymist.version, LICENSE, README.md, README.zh-CN.md -Destination $stage
+          Compress-Archive -LiteralPath $stage -DestinationPath "$stage.zip"
+
+      - name: Package macOS app and disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install librsvg
+          mkdir -p dist dmg
+          cd dmg
+          contents=Typeditor.app/Contents
+          mkdir -p "$contents/MacOS" "$contents/Resources"
+          cp ../target/release/{typeditor,tinymist,tinymist.version} "$contents/MacOS/"
+          chmod +x "$contents/MacOS/"{typeditor,tinymist}
+
+          version=${RELEASE_TAG#v}
+          # Bundle versions are numeric even for prereleases and dry runs.
+          if [[ "$version" =~ ^([0-9]+(\.[0-9]+){0,2}) ]]; then
+            version=${BASH_REMATCH[1]}
+          else
+            version=0.0.0
+          fi
+          cat > "$contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Typeditor</string>
+            <key>CFBundleDisplayName</key><string>Typeditor</string>
+            <key>CFBundleIdentifier</key><string>io.github.mornedusk.typeditor</string>
+            <key>CFBundleExecutable</key><string>typeditor</string>
+            <key>CFBundleIconFile</key><string>Typeditor</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key><string>Typst Document</string>
+                <key>CFBundleTypeRole</key><string>Editor</string>
+                <key>CFBundleTypeExtensions</key><array><string>typ</string></array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$contents/Info.plist"
+
+          icons="$RUNNER_TEMP/Typeditor.iconset"
+          mkdir -p "$icons"
+          for size in 16 32 128 256 512; do
+            for scale in 1 2; do
+              pixels=$((size * scale))
+              suffix=""
+              if [[ $scale == 2 ]]; then suffix="@2x"; fi
+              rsvg-convert -w "$pixels" -h "$pixels" ../crates/app/assets/icons/mark-brand.svg \
+                -o "$icons/icon_${size}x${size}${suffix}.png"
+            done
+          done
+          iconutil -c icns "$icons" -o "$contents/Resources/Typeditor.icns"
+
+          # Signing the sidecar changes its digest. Seal the updated manifest in the bundle.
+          codesign --force --sign - "$contents/MacOS/tinymist"
+          digest=$(shasum -a 256 "$contents/MacOS/tinymist" | cut -d ' ' -f 1)
+          sed -i '' "s/^sha256=.*/sha256=$digest/" "$contents/MacOS/tinymist.version"
+          codesign --force --deep --sign - Typeditor.app
+          codesign --verify --deep --strict Typeditor.app
+          ln -s /Applications Applications
+          cp ../{LICENSE,README.md,README.zh-CN.md} .
+          cd ..
+          hdiutil create -volname "Typeditor" -srcfolder dmg -ov -format UDZO \
+            "dist/Typeditor-${RELEASE_TAG}-macos-aarch64.dmg"
+
+      - name: Package Linux tarball
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          package="typeditor-${RELEASE_TAG}-linux-x86_64"
+          stage="dist/$package"
+          mkdir -p "$stage"
+          cp target/release/{typeditor,tinymist,tinymist.version} LICENSE README.md README.zh-CN.md "$stage/"
+          cp crates/app/assets/icons/mark-brand.svg "$stage/typeditor.svg"
+          cat > "$stage/typeditor.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Typeditor
+          Comment=Edit and preview Typst documents
+          Exec=typeditor %f
+          Icon=typeditor
+          Terminal=false
+          Categories=Office;Development;TextEditor;
+          MimeType=text/x-typst;
+          EOF
+          cat > "$stage/install-user.sh" <<'EOF'
+          #!/bin/sh
+          set -eu
+          apps="$HOME/.local/share/applications"
+          icons="$HOME/.local/share/icons/hicolor/scalable/apps"
+          case "${1-}" in
+            --uninstall)
+              rm -f "$apps/typeditor.desktop" "$icons/typeditor.svg"
+              ;;
+            '')
+              dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+              # Escape percent field codes, desktop-string escapes and Exec quoting.
+              exe=$(printf '%s' "$dir/typeditor" | sed 's/%/%%/g; s/\\/\\\\\\\\/g; s/["$`]/\\\\&/g')
+              mkdir -p "$apps" "$icons"
+              cp "$dir/typeditor.svg" "$icons/typeditor.svg"
+              {
+                sed '/^Exec=/d' "$dir/typeditor.desktop"
+                printf 'Exec="%s" %%f\n' "$exe"
+              } > "$apps/typeditor.desktop"
+              ;;
+            *) echo "Usage: $0 [--uninstall]" >&2; exit 2 ;;
+          esac
+          if command -v update-desktop-database >/dev/null; then
+            update-desktop-database "$apps"
+          fi
+          EOF
+          chmod +x "$stage/"{typeditor,tinymist,install-user.sh}
+          tar -czf "dist/$package.tar.gz" -C dist "$package"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.dmg
+            dist/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: portable-*
+          path: release-assets/
+          merge-multiple: true
+      - name: Checksum portable archives
+        working-directory: release-assets
+        run: sha256sum typeditor-*.zip typeditor-*.tar.gz Typeditor-*.dmg > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: SHA256SUMS
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          draft: false
+          body: |
+            On Windows and Linux, extract the portable archive and run Typeditor beside the bundled Tinymist. Linux users can run `./install-user.sh` for a desktop entry and `./install-user.sh --uninstall` to remove it.
+
+            On Apple Silicon, drag Typeditor into Applications. The app is ad-hoc signed. If Gatekeeper blocks it, verify the download against `SHA256SUMS.txt` and, if you trust it, run `xattr -dr com.apple.quarantine /Applications/Typeditor.app`.

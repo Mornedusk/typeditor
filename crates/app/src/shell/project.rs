@@ -107,6 +107,8 @@ pub(super) struct Project {
     pub compiler: Arc<Compiler>,
     pub tree: explorer::Explorer,
     pub wanted: BuildId,
+    /// Only the explicit Compile command owns the title bar's active controls.
+    pub manual_compile: Option<BuildId>,
     pub latest: Option<Arc<BuildPublication>>,
     /// Display-only fallback. Commands and jumps still require the current build.
     pub last_search_index: Option<Arc<SearchIndex>>,
@@ -245,6 +247,7 @@ impl Project {
                 rescan: false,
                 tree,
                 wanted,
+                manual_compile: None,
                 latest: None,
                 last_search_index: None,
                 dependencies: Arc::default(),

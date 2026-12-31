@@ -451,6 +451,13 @@ impl Workbench {
             status.running.is_some() || status.pending.is_some()
         })
     }
+    fn manual_compiling(&self) -> bool {
+        self.session
+            .project
+            .as_ref()
+            .is_some_and(|p| p.manual_compile.is_some())
+            && self.compiling()
+    }
     pub(super) fn stop_compile(&mut self, cx: &mut Cx) {
         if !self.compiling() {
             return;
@@ -463,6 +470,7 @@ impl Workbench {
             self.notify_error(K::CompileFailed, e, cx);
             return;
         }
+        p.manual_compile = None;
         p.deferred = true;
         #[cfg(feature = "desktop")]
         if let Some(canvas) = &self.session.canvas {
@@ -840,7 +848,7 @@ impl Workbench {
             );
         }
         let (_, state) = self.compile_badge(project);
-        let running = matches!(state, status_bar::CompileState::Busy);
+        let running = self.manual_compiling();
         let mut right = row().flex_shrink_0().gap(px(4.));
         if !plan.minimal {
             right = right.child(self.target_button(project, plan, state, w, cx));
@@ -972,6 +980,40 @@ impl ToolbarPlan {
             minimal: available < 2. * (BUTTON + 4.) + 12. + 2. * BUTTON + 6.,
         }
     }
+}
+
+/// Hold the single-flight scheduler between requests so even tiny documents
+/// stay pending for a full GPUI frame. Dropping the sender releases the lane.
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+pub(super) fn hold_compile_lane() -> crossbeam_channel::Sender<()> {
+    struct Barrier {
+        started: crossbeam_channel::Sender<()>,
+        resume: crossbeam_channel::Receiver<()>,
+    }
+    impl WorldProvider for Barrier {
+        fn freeze(&self, _: BuildId) -> Result<Arc<dyn FrozenWorld>, ServiceError> {
+            self.started.send(()).expect("scheduler started");
+            let _ = self.resume.recv();
+            Err(ServiceError::Stale)
+        }
+        fn validate_read_set(
+            &self,
+            _: &dyn FrozenWorld,
+            _: CompileOutcome,
+        ) -> Result<ReadSetStatus, ServiceError> {
+            unreachable!("no frozen world")
+        }
+    }
+    let (started, ready) = crossbeam_channel::bounded(1);
+    let (release, resume) = crossbeam_channel::bounded(0);
+    let compiler = Compiler::new(Arc::new(Barrier { started, resume })).expect("compiler");
+    compiler
+        .request(BuildId::default(), BuildTrigger::Refresh)
+        .expect("request");
+    ready
+        .recv_timeout(Duration::from_secs(30))
+        .expect("scheduler");
+    release
 }
 
 #[cfg(test)]
@@ -1127,62 +1169,67 @@ mod tests {
 
     #[cfg(all(feature = "desktop", debug_assertions))]
     #[test]
-    fn build_controls_stop_and_restart_without_moving_export() {
-        use super::super::tests::{WORKFLOW, project_window};
+    fn watch_keeps_the_run_button_and_target_still_until_manual_compile() {
+        use super::super::tests::{WORKFLOW, project_window, wait};
+        use super::{K, Run};
         use gpui::{px, size};
         let _lane = WORKFLOW.lock();
         let (_dir, app, mut v, shell) = project_window("A");
+        let hold = super::hold_compile_lane();
+        let target = v.debug_bounds("title-target").expect("target");
+        let run = v.debug_bounds("build-action").expect("run");
+        let export = v.debug_bounds("title-export").expect("export");
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                s.session
-                    .project
-                    .as_ref()
-                    .expect("project")
-                    .compiler
-                    .set_debounce(Some(std::time::Duration::from_secs(2)));
                 s.editor()
                     .expect("editor")
-                    .update(cx, |e, cx| assert!(e.insert_text(Some(0..1), "B", w, cx)));
+                    .update(cx, |e, cx| assert!(e.insert_text(Some(0..1), "BC", w, cx)));
             })
         });
         v.run_until_parked();
-        let run = v.debug_bounds("build-action").expect("rebuild");
-        let stop = v.debug_bounds("build-stop").expect("stop");
-        let export = v.debug_bounds("title-export");
-        assert_eq!(stop.size, size(px(26.), px(26.)));
-        assert_eq!(run.size, stop.size);
-        assert_eq!(stop.left() - run.right(), px(4.));
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let p = s.session.project.as_ref().expect("project");
+            assert_eq!(p.compiler.status().pending, Some(p.wanted));
+            assert_eq!(p.manual_compile, None);
+            assert!(!s.manual_compiling());
+            assert!(s.available(Run(K::StopCompile)));
+        });
+        assert_eq!(v.debug_bounds("title-target"), Some(target));
+        assert_eq!(v.debug_bounds("build-action"), Some(run));
+        assert!(v.debug_bounds("build-stop").is_none());
         assert_eq!(
             v.debug_bounds("target-status").expect("busy").size,
             size(px(5.), px(5.))
         );
-        for deferred in [true, false] {
-            let button = if deferred {
-                "build-stop"
-            } else {
-                "build-action"
-            };
-            let center = v.debug_bounds(button).expect(button).center();
-            v.simulate_click(center, Default::default());
-            v.run_until_parked();
-            assert!(v.debug_bounds("build-action").is_some());
-            assert_eq!(v.debug_bounds("title-export"), export);
-            if deferred {
-                assert!(v.debug_bounds("build-stop").is_none());
-            }
-            v.update(|_, cx| {
+
+        v.simulate_click(run.center(), Default::default());
+        v.run_until_parked();
+        let rebuild = v.debug_bounds("build-action").expect("rebuild");
+        let stop = v.debug_bounds("build-stop").expect("stop");
+        assert_eq!(stop.size, size(px(26.), px(26.)));
+        assert_eq!(rebuild.size, stop.size);
+        assert_eq!(stop.left() - rebuild.right(), px(4.));
+        assert_eq!(v.debug_bounds("title-export"), Some(export));
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let p = s.session.project.as_ref().expect("project");
+                assert_eq!(p.manual_compile, Some(p.wanted));
+                assert!(s.manual_compiling());
+                drop(hold);
+                wait(p, p.wanted);
+                // Even before GPUI handles the wake, an idle compiler paints Run.
+                assert!(!s.manual_compiling());
+                s.refresh_project(w, cx);
                 assert_eq!(
-                    shell
-                        .read(cx)
-                        .session
-                        .project
-                        .as_ref()
-                        .expect("project")
-                        .deferred,
-                    deferred
-                )
-            });
-        }
+                    s.session.project.as_ref().expect("project").manual_compile,
+                    None
+                );
+            })
+        });
+        v.run_until_parked();
+        assert_eq!(v.debug_bounds("title-target"), Some(target));
+        assert!(v.debug_bounds("build-stop").is_none());
         app.quit();
     }
 

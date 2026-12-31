@@ -458,7 +458,7 @@ impl Workbench {
                     self.close_selected(id, w, cx)
                 }
             }
-            K::Compile => self.compile_now(w, cx),
+            K::Compile => self.compile_manual(w, cx),
             K::StopCompile => self.stop_compile(cx),
             K::FormatDocument | K::Save => {
                 if self.session.closing.is_some() {

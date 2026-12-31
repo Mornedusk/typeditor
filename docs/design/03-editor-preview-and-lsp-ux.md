@@ -1,0 +1,105 @@
+**Scope**　编辑投影、公式与语义替换、预览画布、双向同步及语言服务浮层。\
+**Authoritative Code**　`72fdb45` · `crates/editor/src/view/`、`crates/preview/src/layout/`、`crates/preview/src/canvas/`、`crates/app/src/shell/navigation.rs`。\
+**Supersedes**　原设计文档 02、05 §3–4、09、17 §1–6。
+
+# 03 · 编辑、预览与语言服务交互
+
+## 文本与投影
+
+已提交的 Rope 是编辑坐标基准。语法样式、折叠、替换原子、提示和输入法预编辑只改变投影。命中测试必须能回到源文件的 UTF-8 字节位置。例如，自动配对后的行内公式为 `$|$`，竖线表示插入点。
+
+| 机制 | 不变量与实现 |
+| --- | --- |
+| 行索引 | `crates/editor/src/view/projection/tree.rs` 的 `RowTree` 是以逻辑行为隐式键、SplitMix64 生成优先级的 treap。节点聚合行数、字节数、视觉行数、`f64` 高度和最大宽度。未测量区间只占一个节点，已测量节点不持有字形或图像。`RowTree::edit` 通过分裂、拼接和合并更新受影响区间，树操作期望 `O(log N)`，重排成本另计 |
+| 行号与换行 | `crates/editor/src/view/projection/shape.rs` 以总行数十进制位数 `digits.max(4)` 和实测数字宽度计算行号栏。`crates/editor/src/view/projection.rs` 在宽度变化时保留旧行高估计和首个可见锚点，重测视口。正常输入与行号位数变化不调用 `tree.reset()`。整体失效、树与文本计数失配、字体或设备缩放变化可重建 |
+| 编辑提交 | `crates/editor/src/view/buffer.rs` 的 `EditShift` 根据删除区间、插入字节数、未变间隙和撤销方向原位移动语法跨度、折叠、配对、诊断及查找命中。`crates/editor/src/view/analysis.rs` 同步移动提示和原子，剔除失效项。替换 Rope、推进修订后发出 `EditorEvent::Committed` |
+| 配对 | `crates/editor/src/view/autopair.rs` 按 Typst 语法模式、转义及注释、字符串、原始文本上下文处理 `$$`、`()`、`[]`、`{}`、`""`。输入开符可包围选区。解析滞后时最多回看 4,096 B，非对称闭符需有匹配开符才能跳过 |
+| 输入法 | `crates/editor/src/view/input.rs` 与 `crates/editor/src/view/buffer.rs` 在 GPUI UTF-16 范围与 UTF-8 字节间转换。每次预编辑从已提交文本构造临时投影，跟随标记范围更新光标和候选窗定位。合成中抑制补全和提示请求，取消恢复原投影，提交才进入历史 |
+| 回归条件 | `crates/editor/src/view/projection/typing.rs` 在文档中部的多段自动换行中文上检查输入和合成，要求滚动偏移变化绝对值 < 0.5 px 且树重置次数不增加 |
+
+### 本地与工作区历史
+
+`crates/editor/src/view/buffer.rs` 的 `History` 新建记录时清空重做栈，撤销队列从最早记录起裁剪至 512 项和 8 MiB，保留最后一项。`Entry::Local` 记录文本差异和前后选区。`Entry::Workspace(u64)` 为跨文件事务屏障，编辑器不能独自越过该项。
+
+1. 遇到屏障发出 `WorkspaceHistoryRequest`，`crates/app/src/shell/lsp_panel.rs` 核对工作区栈顶事务、目标文件与基线摘要，选择正向或逆向编辑。工作区历史独立限制为 32 项、64 MiB，同样保留最后一项。
+2. `EditorView::apply_workspace_edits` 先检查重复视图、合成状态、版本上限及 UTF-8 边界，准备所有新 Rope。全部成功后才在同一轮提交并移动匹配的历史屏障。打开缓冲区成组提交。未打开文件预先暂存新内容及备份，逐文件复核路径和内容后改名发布。事务失败时，`DiskEdit` 仅在磁盘仍等于本次写入内容时尝试恢复备份。
+
+## 三层公式与语义替换
+
+`crates/editor/src/view/analysis.rs` 的 `analysis_range` 将可见字节区间按 4,096 B 块向外对齐并各扩一块，再与可见行上下各 10 行的范围相交，修正为 UTF-8 边界。增量语法分析与公式微编译各自只允许一个在途任务，后台优先处理靠近视口的候选。
+
+| 层 | 输入、验证与降级 |
+| --- | --- |
+| 公式微编译 | `crates/editor/src/view/math.rs` 拒绝空公式和超过 8,192 B 的公式。`crates/editor/src/view/math/prelude.rs` 由公式反查词法作用域内的声明，按源顺序重放，预算 16 KiB、256 条声明、深度 48。行内公式两侧各置一个 1 pt × 1 pt 基线探针。微编译完成后复核环境身份和依赖读集，失败则不发布新图 |
+| 语义标签 | `crates/editor/src/view/semantic.rs` 的 `SemanticLabelTable` 按成功快照的 `(BuildId, sequence)` 单调更新引用、引文和脚注。相同源码对应不同标签时标为歧义，禁止仅凭拼写恢复。表不持有整份文档 |
+| 已验证原子 | `crates/editor/src/view/analysis.rs` 的 `AtomStore` 删除与编辑重叠的原子并平移后续区间。`merge_verified` 仅保留仍在窗口、与新结果不重叠且源码内容哈希一致的旧原子。语法完整时还须匹配候选。解析暂时不完整时允许复用经验证的原子，失去最后一个显示引用的图像经 `cx.drop_image` 释放 |
+
+### 公式绘制与缓存
+
+| 环节 | 约束 |
+| --- | --- |
+| 测量与输出 | `crates/editor/src/view/vector.rs` 先生成命中几何和绘制列表。边界向外对齐物理像素，留出抗锯齿边缘。去除行内探针后，以 `K = 96/72`、`p = K × scale` 调用 `typst-render`。宽高各 ≤ 4,096 px 且面积 ≤ 4,194,304 px² 时使用透明光栅图，超限保留含 `Drawing::Path` 的 GPU 矢量绘制列表 |
+| 字重与上传 | 像素转换为直通 Alpha 的 BGRA。无嵌入图像时用 256 级覆盖率表增强笔画，深色前景 γ = 0.84，浅色前景 γ = 0.76。图像原点吸附到物理像素。每帧新上传受 16 MiB 和 2.5 ms 双重准入限制 |
+| LRU | `crates/editor/src/view/math/cache.rs` 的 BLAKE3 键包含环境身份、前置声明、公式、量化字号、前景色、行间模式与 `scale.to_bits()`。命中须再次验证依赖。最多 256 项、7.5 MiB，已借出的项固定，无法容纳时只返回结果 |
+| 独立片段 | `crates/editor/src/view/math_service.rs` 的 `MathSnippetCompiler` 独立处理 Typst 与 LaTeX。去除外层定界符后，Typst 表达式拒绝内嵌 `$` 或 `#`。LaTeX 在 MiTeX 转换前限制花括号及环境嵌套深度各 ≤ 48，转换后检查长度、数学 AST 和每处代码插值。`safe_call` 仅允许指定文本样式调用与受限 `math.equation` 参数形式 |
+
+`crates/editor/src/view/minimap.rs` 以 64 行为块，缓存 256 块（最多 16,384 行）。编辑后用 `stale` 标记受影响块，可绘制旧块保留至替换就绪，淘汰时调用 `cx.drop_image`。窗格宽度 < 520 px 时隐藏缩略图栏。
+
+## 预览几何与像素身份
+
+`crates/core/src/contracts/pages.rs` 的 `PageIndex` 累加各页点高得到 `f64` 前缀和。`crates/preview/src/layout/geometry.rs` 的 `LayoutIndex` 另建双页前缀和，相邻两页以较高页为行高。索引构建 `O(N)`，二分定位首行后枚举相交页，查询 `O(log N + visible)`。`crates/theme/src/tokens/mod.rs` 的 `spread_min_width = 864 px` 对应 `crates/preview/src/canvas/navigation.rs` 的模式选择，宽度不足时使用连续单页，达到阈值才采用用户选择的模式。
+
+| 环节 | 规则与代码 |
+| --- | --- |
+| 内容身份 | `crates/preview/src/layout/digest.rs` 以 BLAKE3 对页面绘制内容及纸张模式建立页面摘要（PageDigest，代码别名 `Digest = [u8; 32]`）。`crates/preview/src/contracts/mod.rs` 的 `RasterKey` 仅含 `page_digest`、`dpi_bucket`、`tile_rect`。滚动、拖动、构建和视口版本不参与像素身份 |
+| 原生密度 | `crates/preview/src/canvas/viewport.rs` 以 `s = zoom × 96/72`、`p = (s × window_scale) as f32` 请求原生图。`crates/preview/src/layout/raster.rs` 的 `OutputPlan::native` 仅在整页且密度与桶值完全相等时直接复用摘要。其余情况将 `"typeditor/native/v1"`、页面摘要和 `p.to_bits()` 的小端字节一起散列 |
+| 整页与分块 | 整页像素 ≤ 32 MiB 且单边 ≤ 4,096 px 时优先一次绘制。超限，或长边 > 1,024 px 且最大嵌入图像的 `largest × p² × 12` 超过单线程暂存限额时，按纸面原点对齐的 1,024 px 网格分块。`crates/preview/src/layout/raster/patch.rs` 以纯 Rust 裁切图像和矢量绘制窗口。预检仍超限时细分并逐次减半，`MIN_EDGE = 128 px` |
+| 并发与优先级 | `crates/preview/src/layout/engine.rs` 的光栅池上限 6，默认准入数 `clamp(ceil(逻辑核数/2), 2, 6)`。`BinaryHeap` 最多排队 64 项，在途和就绪任务合计上限 8。可见任务优先，单线程暂存 ≤ 64 MiB，总暂存 ≤ 256 MiB，后台任务留出一份可见任务的暂存额度 |
+
+### 缓存、提升与退役
+
+`crates/preview/src/layout/cache.rs` 的加权 LRU 采用[全局预算](01-architecture-and-baselines.md)中的 192–2,048 MiB 范围，默认 1,024 MiB。CPU 费用含像素与固定元数据，GPU 逻辑费用按对齐后的行跨度计算。缩容期间暂停新准入，待回收完成再降低生效预算。
+
+```text
+reserved + ready + resident_cpu + gpu_logical + retiring ≤ budget
+thumbnails ≤ budget / 10
+```
+
+1. 工作线程执行前预留费用，完成后进入 `ready`。`crates/preview/src/canvas/images.rs` 的 `Images::promote` 检查 `BuildId`、`ViewEpoch` 和尺寸，每帧新图限 32 MiB。首张接纳后，累计耗时达 2.5 ms 时停止继续提升。已驻留图不受此门限影响。
+2. `crates/preview/src/canvas/viewport.rs` 固定可见图。跨构建保留兼容的密度、纸张模式与整页尺寸对应的旧覆盖，先补未替换区域再画新块。仅在没有可绘制覆盖时尝试低分辨率占位，完全未缓存时才画静态纸面占位。
+3. 所有页面绘制结束后核对共享引用。`RETIRE_BATCH = 32`，分批调用 `cx.drop_image`，下一帧经 `ack_retired` 确认后才从 `retiring` 扣费。
+
+### 静默预览
+
+`crates/preview/src/canvas/mod.rs`、`crates/preview/src/canvas/toolbar.rs`、`crates/preview/src/canvas/viewport.rs` 按已有页数与编译状态独立决定纸面和提示。
+
+| 状态 | 呈现 |
+| --- | --- |
+| `total > 0`，正在构建或最新构建失败 | 保留有效页，亮度 100%，允许滚动与缩放。失败不叠加错误横幅或遮罩，诊断留在编辑器与工作台 |
+| 持续等待构建 | 等待 800 ms 后显示进度条。暂停或延迟编译时不显示该进度 |
+| `total == 0` 且失败 | 显示失败卡片、错误数及可用的诊断信息 |
+| 暂停或尚未启动 | 内存暂停使用独立提示，已有页面继续交互。延迟编译且无页面、无失败时显示启动提示 |
+
+## 双向同步
+
+| 意图 | 接纳条件与反馈 |
+| --- | --- |
+| 光标稳定 | `crates/editor/src/view/buffer.rs` 等待 120 ms，并在光标序列有效且未合成时发出 `CursorSettled`。`crates/app/src/shell/session.rs` 按 `from_click` 区分点击与自动跟随。程序触发的选区变动不回发跟随请求 |
+| 输入与方向键 | `crates/app/src/shell/navigation.rs` 在后台查询当前成功快照。回到前台复核导航序号、构建及发布序号、文件、修订、光标与合成状态。`ClickOnly` 拒绝自动跟随。`Following` 通过 `Destination::Follow` 静默移动，不触发高亮 |
+| 编辑区点击、F4、大纲 | 显式跳转使用 `PreviewCommand::Beacon`。`crates/app/src/shell/dialogs.rs` 绑定 F4。`crates/core/src/compiler/index.rs` 的 `outline_positions` 以实例 ID 保存编译坐标，`crates/sidebar/src/panels/outline.rs` 优先使用该坐标，只有页码可用时才以 `(0, 0)` 定位页首 |
+| 预览反馈 | `crates/preview/src/canvas/beacon.rs` 在后台仅遍历目标页，按字形基线、变换与分栏范围解析行边界，复核目标及快照序号。`crates/preview/src/canvas/navigation.rs` 在首次显示匹配页时启动朱红色 `jump_beacon`，持续 950 ms |
+| 预览点击 | `crates/preview/src/canvas/mod.rs` 仅接纳当前成功构建的反向查询，核对实际显示构建、发布序号、查询 ID 与视口代次。命中已核对路径的源文件时，预览标记点击位置。源位置被接纳后，`crates/editor/src/view/paint.rs` 绘制 900 ms 脉冲，减少动态效果时保持静态至到期 |
+
+重复实例按可见页距离、焦点页距离和文档顺序选择。显式定位可在源码上下文可验证时映射到保留的成功快照，自动跟随要求当前版本。底层跳转与 LSP 的职责见[核心服务](02-core-vfs-compiler-and-export.md)。
+
+## IntelliJ 风格语言服务浮层
+
+`crates/editor/src/view/ide/layout.rs` 共用窗口坐标碰撞算法。安全区从窗口四边内缩 8 px，距锚点 4 px，默认向下，空间不足且上方更宽裕时翻转。水平限制在安全区，列表高度按完整行取整。锚点不可用时关闭浮层并释放按键。颜色、边框与焦点环统一遵循[设计令牌与动效](05-design-system-tokens-and-motion.md)。
+
+| 表面 | 触发与约束 | 实现 |
+| --- | --- | --- |
+| Lookup | Ctrl+Space。按前 `n = min(候选数, 10)` 项实测，期望宽度 `clamp(测量值, 280, 560)` px，期望高度 `24n + 30` px。仅可见列表在非合成状态接管 Tab | `crates/editor/src/view/ide/lookup.rs` |
+| QuickDoc | Ctrl+Q。列表高度 ≥ 74 px，侧边可用宽度 `A ≥ 281 px` 时优先右停靠，其次左侧，间隔 1 px、内容宽度 ≤ 340 px。显式请求且无法停靠时使用独立卡片 | `crates/editor/src/view/ide/layout.rs`、`crates/editor/src/view/ide/quickdoc.rs` |
+| Parameter Info | Ctrl+Shift+Space 立即查询，自动触发等待 85 ms。避让已占用浮层，突出活动参数，宽度不足时优先保留该参数 | `crates/editor/src/view/ide/param_info.rs` |
+| Inlay Hints | 按修订、视口范围与配置去重，防抖 110 ms。忙碌或取消时倍增等待，最多尝试 4 次。过滤非法偏移和多行标签，语法不完整时只保留受影响区间内已平移且未被替换的提示，最多 1,024 项 | `crates/editor/src/view/inlay.rs` |
+| 导航与重构 | F12 转到定义，Shift+F12 查找引用，F2 重命名，Alt+Enter 打开代码操作。工作区修改遵守基线摘要和事务屏障。Esc 依次关闭附属文档、主卡片、参数提示 | `crates/editor/src/view/ide/mod.rs`、`crates/editor/src/view/ide/refactor.rs` |

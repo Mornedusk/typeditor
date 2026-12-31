@@ -522,15 +522,20 @@ fn failure_retains_only_same_epoch_and_wakes_coalesce() {
 
 #[test]
 fn docs_sample_renders_and_jumps_to_calculated_value() {
-    let docs = include_str!("../../../../docs/design/02-editor-and-preview-ux.md");
-    let sample = docs
-        .split("```typst")
-        .last()
-        .unwrap()
-        .split("```")
-        .next()
-        .unwrap()
-        .trim();
+    let sample = r##"#import calc: sqrt as root, round
+#set text(lang: "zh", font: ("Libertinus Serif", "SimSun"))
+#set math.equation(numbering: "(1)")
+#show heading: set text(fill: rgb("#146F69"))
+
+// 半轴上的高斯积分
+#let area(a) = root(calc.pi / a) / 2
+
+= 高斯积分
+当 $a > 0$ 时，*高斯核* 关于原点对称。只需计算 _正半轴_ 上的面积。
+
+$ integral_0^infinity e^(-a x^2) dif x = 1/2 sqrt(pi / a) $ <gauss>
+
+由 @gauss 可知，当 $a = 1$ 时，面积约为 #round(area(1), digits: 4)。"##;
     let (_, c, rx) = Provider::setup(sample, "");
     let p = publish(&c, &rx, build(1));
     assert_eq!(p.outcome, CompileOutcome::Success, "{:?}", p.diagnostics);

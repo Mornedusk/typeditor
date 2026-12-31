@@ -420,8 +420,7 @@ class Windows:
         self.frame = bind(ct.WinDLL("dwmapi"), "DwmGetWindowAttribute", ct.c_long,
                           w.HWND, w.DWORD, ct.c_void_p, w.DWORD)
         self.at = bind(user, "WindowFromPoint", w.HWND, w.POINT)
-        self.keyboard = bind(user, "keybd_event", None, w.BYTE, w.BYTE, w.DWORD, ct.c_size_t)
-        self.mouse = bind(user, "mouse_event", None, w.DWORD, w.DWORD, w.DWORD, w.DWORD, ct.c_size_t)
+        self.post = bind(user, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
         aware = bind(user, "SetProcessDpiAwarenessContext", w.BOOL, w.HANDLE)
         if not aware(-4):  # per-monitor v2, including hosts that already set process awareness
             checked(bind(user, "SetThreadDpiAwarenessContext", w.HANDLE, w.HANDLE)(-4))
@@ -455,14 +454,13 @@ class Windows:
         top = (outer.top + outer.bottom - height_px) // 2
         checked(self.move(self.window, left, top, width_px, height_px, True))
         self.expected = round(width * self.scale), round(height * self.scale)
-        self.focus(self.window)
-        wait_for(lambda: self.foreground() == self.window, "cannot foreground Typeditor")
+        self.logical_height = height
 
     def check(self):
         owner = self.w.DWORD()
         checked(self.owner(self.window, ct.byref(owner)))
-        if self.foreground() != self.window or self.pid != owner.value:
-            raise RuntimeError("Typeditor lost focus")
+        if self.pid != owner.value or not self.visible(self.window):
+            raise RuntimeError("Typeditor window closed or changed owner")
         if self.dpi(self.window) != self.scale * 96:
             raise RuntimeError("window DPI changed during capture")
         client = self.w.RECT()
@@ -472,22 +470,39 @@ class Windows:
 
     def click(self, x, y):
         self.check()
-        point = self.w.POINT(round(x * self.scale), round(y * self.scale))
-        checked(self.screen(self.window, ct.byref(point)))
-        if self.at(point) != self.window:
-            raise RuntimeError("preview control is obscured or off screen")
-        checked(self.user.SetCursorPos(point.x, point.y))
-        self.mouse(2, 0, 0, 0, 0)
-        self.mouse(4, 0, 0, 0, 0)
+        cx = round(x * self.scale)
+        cy = round(y * self.scale)
+        lparam = (cy << 16) | (cx & 0xffff)
+        checked(self.post(self.window, 0x0200, 0, lparam))  # WM_MOUSEMOVE
+        time.sleep(0.03)
+        checked(self.post(self.window, 0x0201, 1, lparam))  # WM_LBUTTONDOWN
+        time.sleep(0.03)
+        checked(self.post(self.window, 0x0202, 0, lparam))  # WM_LBUTTONUP
 
     def key(self, key):
         self.check()
-        codes = {"settings": [0x11, 0xbc], "jump": [0x11, 0x47], "Return": [13], "End": [0x23]}
-        keys = codes[key] if key in codes else [ord(key)]
-        for code in keys:
-            self.keyboard(code, 0, int(key == "End"), 0)
-        for code in reversed(keys):
-            self.keyboard(code, 0, 2 | int(key == "End"), 0)
+        if key == "settings":
+            # Click the bottom-left Activity Rail Settings gear directly in background.
+            self.click(21, self.logical_height - 26 - 24)
+            return
+        if key == "jump":
+            checked(self.post(self.window, 0x0100, 0x11, 0))  # WM_KEYDOWN VK_CONTROL
+            checked(self.post(self.window, 0x0100, 0x47, 0))  # WM_KEYDOWN 'G'
+            checked(self.post(self.window, 0x0101, 0x47, 0))  # WM_KEYUP 'G'
+            checked(self.post(self.window, 0x0101, 0x11, 0))  # WM_KEYUP VK_CONTROL
+            return
+        if key == "Return":
+            checked(self.post(self.window, 0x0100, 0x0d, 0))
+            checked(self.post(self.window, 0x0101, 0x0d, 0))
+            return
+        if key == "End":
+            checked(self.post(self.window, 0x0100, 0x23, 0x01000000))
+            checked(self.post(self.window, 0x0101, 0x23, 0xc1000000))
+            return
+        code = ord(key)
+        checked(self.post(self.window, 0x0100, code, 0))
+        checked(self.post(self.window, 0x0102, code, 0))  # WM_CHAR
+        checked(self.post(self.window, 0x0101, code, 0))
 
     def capture(self, path):
         self.check()

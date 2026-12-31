@@ -40,41 +40,53 @@ impl Pending {
     }
 }
 
+#[derive(Clone)]
 struct Parsed {
     source: Source,
     #[cfg(test)]
     reparsed: Vec<Range<usize>>,
 }
 
+#[derive(Clone)]
+enum Content {
+    Raw(FileResult<Bytes>),
+    Asset(blake3::Hash),
+    Overlay(Pending),
+    Parsed(Parsed),
+}
+
 pub(super) struct FileVersion {
     pub id: FileId,
     pub rev: FileRev,
     pub path: PathBuf,
-    raw: Option<FileResult<Bytes>>,
-    view: OnceLock<FileResult<Bytes>>,
+    content: Mutex<Content>,
     rope: OnceLock<Rope>,
-    pending: Pending,
-    parsed: OnceLock<FileResult<Parsed>>,
+    // Only workers take this lock. Foreground edits can copy the replay
+    // plan under the short content lock even during a large parse.
+    parsing: Mutex<()>,
 }
 
 impl FileVersion {
-    pub fn disk(id: FileId, rev: FileRev, path: PathBuf, raw: FileResult<Bytes>) -> Self {
+    pub fn disk(id: FileId, rev: FileRev, read: &DiskRead) -> Self {
         // A missing project file still reads as missing until the first edit.
         // Use an empty baseline for explicit creation from the editor.
-        let rope = if matches!(raw, Err(FileError::NotFound(_))) && package(id).is_none() {
+        let rope = if matches!(read.digest, Err(FileError::NotFound(_))) && package(id).is_none() {
             OnceLock::from(Rope::new())
         } else {
             OnceLock::new()
         };
+        let content = match (&read.digest, &read.data) {
+            (Err(err), _) => Content::Raw(Err(err.clone())),
+            (Ok(_), Some(bytes)) => Content::Raw(Ok(bytes.clone())),
+            (Ok(hash), None) => Content::Asset(*hash),
+        };
         Self {
             id,
             rev,
-            path,
-            raw: Some(raw),
-            view: OnceLock::new(),
+            path: read.probe.path.clone(),
+            content: Mutex::new(content),
             rope,
-            pending: Pending::default(),
-            parsed: OnceLock::new(),
+            parsing: Mutex::new(()),
         }
     }
 
@@ -83,11 +95,9 @@ impl FileVersion {
             id,
             rev,
             path,
-            raw: None,
-            view: OnceLock::new(),
+            content: Mutex::new(Content::Overlay(pending)),
             rope: OnceLock::from(rope),
-            pending,
-            parsed: OnceLock::new(),
+            parsing: Mutex::new(()),
         }
     }
 
@@ -97,28 +107,40 @@ impl FileVersion {
         Ok(Self::overlay(id, rev, path, rope, Pending::default()))
     }
 
-    /// A disk payload with no editor or parsed source attached.
+    /// An asset with no editor or parsed source attached.
     pub(super) fn raw_asset(&self) -> bool {
-        matches!(self.raw, Some(Ok(_)))
-            && self.rope.get().is_none()
-            && self.id.vpath().extension() != Some("typ")
+        self.rope.get().is_none() && matches!(*self.content.lock(), Content::Asset(_))
     }
 
-    pub fn bytes(&self) -> FileResult<Bytes> {
-        if let Some(raw) = &self.raw {
-            return raw.clone();
+    pub fn bytes(&self, load: impl FnOnce(blake3::Hash) -> FileResult<Bytes>) -> FileResult<Bytes> {
+        let asset = match &*self.content.lock() {
+            Content::Raw(raw) => return raw.clone(),
+            Content::Asset(hash) => Some(*hash),
+            Content::Overlay(_) => None,
+            Content::Parsed(p) => return Ok(Bytes::from_string(p.source.clone())),
+        };
+        match asset {
+            Some(hash) => load(hash),
+            None => self.source(load).map(Bytes::from_string),
         }
-        self.view
-            .get_or_init(|| self.source().map(Bytes::from_string))
-            .clone()
     }
 
-    pub fn source(&self) -> FileResult<Source> {
-        self.parsed
-            .get_or_init(|| self.parse())
-            .as_ref()
-            .map(|p| p.source.clone())
-            .map_err(Clone::clone)
+    pub fn source(
+        &self,
+        load: impl FnOnce(blake3::Hash) -> FileResult<Bytes>,
+    ) -> FileResult<Source> {
+        let _worker = self.parsing.lock();
+        let input = self.content.lock().clone();
+        let parsed = match input {
+            Content::Overlay(pending) => self.parse_overlay(pending)?,
+            Content::Raw(raw) => self.parse_disk(raw?)?,
+            Content::Asset(hash) => self.parse_disk(load(hash)?)?,
+            Content::Parsed(p) => return Ok(p.source),
+        };
+        let source = parsed.source.clone();
+        let old = std::mem::replace(&mut *self.content.lock(), Content::Parsed(parsed));
+        drop(old);
+        Ok(source)
     }
 
     pub(super) fn valid_offset(&self, byte: usize) -> bool {
@@ -129,24 +151,28 @@ impl FileVersion {
 
     #[cfg(test)]
     pub fn reparsed(&self) -> Option<Vec<Range<usize>>> {
-        Some(self.parsed.get()?.as_ref().ok()?.reparsed.clone())
+        match &*self.content.lock() {
+            Content::Parsed(p) => Some(p.reparsed.clone()),
+            _ => None,
+        }
     }
 
-    fn parse(&self) -> FileResult<Parsed> {
-        if let Some(raw) = &self.raw {
-            let text = raw.as_ref().map_err(Clone::clone)?.as_str()?;
-            self.rope.get_or_init(|| Rope::from_str(text));
-            return Ok(Parsed {
-                source: Source::new(self.id, text.to_owned()),
-                #[cfg(test)]
-                reparsed: Vec::new(),
-            });
-        }
+    fn parse_disk(&self, raw: Bytes) -> FileResult<Parsed> {
+        let text = raw.as_str()?;
+        self.rope.get_or_init(|| Rope::from_str(text));
+        Ok(Parsed {
+            source: Source::new(self.id, text.to_owned()),
+            #[cfg(test)]
+            reparsed: Vec::new(),
+        })
+    }
+
+    fn parse_overlay(&self, pending: Pending) -> FileResult<Parsed> {
         let rope = self.rope.get().ok_or(FileError::NotSource)?;
         #[cfg(test)]
         let mut reparsed = Vec::new();
-        let source = if let Some(mut base) = self.pending.base.clone() {
-            if let Some(ops) = &self.pending.operations {
+        let source = if let Some(mut base) = pending.base {
+            if let Some(ops) = &pending.operations {
                 for op in ops {
                     if base.text().get(op.range.clone()).is_none() {
                         #[cfg(test)]
@@ -183,13 +209,14 @@ impl FileVersion {
         if head.new_rev <= self.rev || head.new_rev <= head.base_rev {
             return Err(EditError::NonIncreasing.into());
         }
-        let mut pending = match self.parsed.get() {
-            Some(Ok(parsed)) => Pending {
+        let mut pending = match &*self.content.lock() {
+            Content::Parsed(parsed) => Pending {
                 base: Some(parsed.source.clone()),
                 operations: Some(Vec::new()),
                 bytes: 0,
             },
-            _ => self.pending.clone(),
+            Content::Overlay(pending) => pending.clone(),
+            _ => Pending::default(),
         };
         let snapshot = edits.iter().find_map(|e| e.rope_snapshot.as_ref());
         let rope = if head.base_rev != self.rev {
@@ -239,7 +266,15 @@ impl FileVersion {
 
     #[cfg(test)]
     pub fn pending_count(&self) -> Option<usize> {
-        self.pending.operations.as_ref().map(Vec::len)
+        match &*self.content.lock() {
+            Content::Overlay(pending) => pending.operations.as_ref().map(Vec::len),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn parsed_only(&self) -> bool {
+        matches!(*self.content.lock(), Content::Parsed(_))
     }
 }
 

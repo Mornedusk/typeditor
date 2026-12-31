@@ -67,6 +67,7 @@ image = { version = "0.25", default-features = false }
 lru = "0.19"
 markdown = "1.0"
 memchr = "2"
+memmap2 = "0.9"
 mitex = "0.2.4"
 notify = "=8.2.2"
 parking_lot = "0.12"

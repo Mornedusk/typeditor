@@ -201,12 +201,32 @@ fn binary_detection_reads_one_bounded_prefix_even_for_large_assets() -> Result<(
 
 pub(super) struct DiskRead {
     pub probe: Probe,
-    pub data: FileResult<Bytes>,
+    pub data: Option<Bytes>,
     pub digest: FileResult<blake3::Hash>,
     pub stable: bool,
 }
 
 impl DiskRead {
+    /// Detach binary payloads before batching watcher updates or promoting
+    /// discoveries. The discovering caller can consume even an oversized
+    /// file directly without a second read or a persistent snapshot pin.
+    pub fn for_version(
+        inner: &Inner,
+        id: FileId,
+        root: &FileResult<PathBuf>,
+    ) -> (Self, Option<Bytes>) {
+        let mut read = Self::read(inner, id, root);
+        let mut fresh = None;
+        if id.vpath().extension() != Some("typ")
+            && let Ok(hash) = read.digest
+            && let Some(data) = read.data.take()
+        {
+            inner.assets.lock().insert(hash, &data);
+            fresh = Some(data);
+        }
+        (read, fresh)
+    }
+
     pub fn read(inner: &Inner, id: FileId, root: &FileResult<PathBuf>) -> Self {
         Self::read_with(inner, id, root, Probe::load)
     }
@@ -231,7 +251,7 @@ impl DiskRead {
                     .map_err(Clone::clone);
                 return Self {
                     probe,
-                    data,
+                    data: data.ok(),
                     digest,
                     stable: true,
                 };
@@ -241,7 +261,7 @@ impl DiskRead {
         let err = FileError::Other(Some("file changed during read".into()));
         Self {
             probe,
-            data: Err(err.clone()),
+            data: None,
             digest: Err(err),
             stable: false,
         }

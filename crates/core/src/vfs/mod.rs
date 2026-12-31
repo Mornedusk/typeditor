@@ -16,6 +16,7 @@
 //!   directly. Freeze on the compile worker and validate each attempt,
 //!   including errors, before publishing. Retry a conflict at the returned ID.
 
+mod assets;
 mod dir;
 mod disk;
 mod edit_log;
@@ -102,6 +103,7 @@ struct Inner {
     // Serialize I/O writers, never held by the foreground. Lock order is
     // io -> state. Parsing and disk/network access do not hold state.
     io: Mutex<()>,
+    assets: Mutex<assets::Assets>,
     state: Mutex<State>,
 }
 
@@ -318,6 +320,7 @@ impl Vfs {
             saves,
             events: Events::default(),
             io: Mutex::new(()),
+            assets: Mutex::default(),
             state: Mutex::new(state),
         });
         inner.packages.start(Arc::downgrade(&inner), rx)?;
@@ -347,6 +350,12 @@ impl Vfs {
     /// outside the compile read set. Recheck revisions and conflict flags.
     pub fn subscribe_file_state(&self) -> Receiver<()> {
         self.0.state.lock().file_signals.subscribe()
+    }
+
+    /// Shed least-recently-used disk payloads on a maintenance worker.
+    /// Passing zero empties the cache without invalidating dependencies.
+    pub fn evict_binary_assets(&self, max_bytes: usize) {
+        self.0.assets.lock().trim(max_bytes);
     }
 
     /// On an I/O worker after closing a tab, release clean, unpinned data.
@@ -381,7 +390,7 @@ impl Vfs {
         let (id, _) = disk::project_id(&self.0.config.root, path.as_ref())?;
         let version = self.0.current(id);
         if id.vpath().extension() == Some("typ") {
-            let _ = version.source();
+            let _ = version.source(|hash| self.0.asset(id, hash));
         }
         Ok(id)
     }
@@ -389,7 +398,7 @@ impl Vfs {
     /// Worker-only. Pins both outputs to the same immutable file version.
     pub fn source(&self, id: FileId) -> FileResult<(FileRev, Source)> {
         let version = self.0.current(id);
-        Ok((version.rev, version.source()?))
+        Ok((version.rev, version.source(|hash| self.0.asset(id, hash))?))
     }
 
     pub fn revision(&self, id: FileId) -> Option<FileRev> {
@@ -532,9 +541,9 @@ impl Inner {
         }
     }
 
-    fn lookup(&self, snapshot: &Snapshot, id: FileId) -> Arc<FileVersion> {
+    fn lookup(&self, snapshot: &Snapshot, id: FileId) -> (Arc<FileVersion>, Option<Bytes>) {
         if let Some(version) = snapshot.files.get(&id) {
-            return version.clone();
+            return (version.clone(), None);
         }
         let slot = snapshot
             .discoveries
@@ -543,7 +552,8 @@ impl Inner {
             .entry(id)
             .or_default()
             .clone();
-        slot.get_or_init(|| {
+        let mut fresh = None;
+        let version = slot.get_or_init(|| {
             let _serial = self.io.lock();
             let root = if let Some(spec) = package(id) {
                 snapshot.roots.get(spec).cloned().unwrap_or_else(|| {
@@ -558,7 +568,8 @@ impl Inner {
             } else {
                 self.root(id)
             };
-            let read = DiskRead::read(self, id, &root);
+            let (read, payload) = DiskRead::for_version(self, id, &root);
+            fresh = payload;
             let path = read.probe.path.clone();
             let missing = read.probe.missing_package();
             let overlay = package(id)
@@ -575,7 +586,7 @@ impl Inner {
             let version = Arc::new(
                 overlay
                     .and_then(|v| v.alias(id, v.rev.max(rev), path.clone()).ok())
-                    .unwrap_or_else(|| FileVersion::disk(id, rev, path, read.data.clone())),
+                    .unwrap_or_else(|| FileVersion::disk(id, rev, &read)),
             );
             let mut state = self.state.lock();
             // Unrelated edits can rotate the discovery table during I/O.
@@ -624,7 +635,7 @@ impl Inner {
                 self.packages.request(spec);
             }
             version
-        })
-        .clone()
+        });
+        (version.clone(), fresh)
     }
 }

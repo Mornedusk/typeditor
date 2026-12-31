@@ -247,6 +247,55 @@ fn embedded(family: &str) -> typst::text::Font {
 }
 
 #[test]
+fn font_storage_respects_origin_and_generation() -> Result<(), Box<dyn std::error::Error>> {
+    use resources::FontData;
+
+    let (dir, _) = custom_fonts()?;
+    let path = dir.path().join("fonts/face.otf");
+    let face = embedded("Libertinus Serif");
+    let bytes = face.data().as_slice();
+    fs::write(&path, bytes)?;
+    let digest = blake3::hash(bytes);
+    let Some(FontData::Owned(copy)) = FontData::load(&path, Some(digest)) else {
+        return Err("project font must have an owned snapshot".into());
+    };
+    assert!(matches!(
+        FontData::load(&path, None),
+        Some(FontData::Owned(_))
+    ));
+    fs::write(&path, b"replacement")?;
+    assert_eq!(copy, bytes);
+    assert!(FontData::load(&path, Some(digest)).is_none());
+
+    // Minimal installations may only have embedded fonts.
+    if let Some(real) = typst_kit::fonts::system()
+        .filter_map(|(font, _)| font.path.canonicalize().ok())
+        .find(|path| resources::os_font(path))
+    {
+        let expected = fs::read(&real)?;
+        match FontData::load(&real, None).ok_or("system font missing")? {
+            FontData::Mapped(map) => {
+                eprintln!(
+                    "Mapped {} bytes from {}",
+                    map.as_ref().len(),
+                    real.display()
+                );
+                assert_eq!(map.as_ref(), expected);
+            }
+            FontData::Owned(data) => {
+                assert!(resources::MappedFont::open(&real).is_err());
+                assert_eq!(data, expected);
+            }
+        }
+        assert!(matches!(
+            FontData::load(&real, Some(blake3::hash(&expected))),
+            Some(FontData::Owned(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn replacing_custom_font_separates_overlapping_books_and_bytes()
 -> Result<(), Box<dyn std::error::Error>> {
     let (dir, mut config) = custom_fonts()?;
@@ -456,6 +505,115 @@ fn edit_limit_and_gap_use_utf8_safe_full_rope() {
     vfs.apply_edit(edit).unwrap();
     assert_eq!(vfs.0.current(id).pending_count(), None);
     assert_eq!(vfs.source(id).unwrap().1.text(), format!("{paste}🙂"));
+}
+
+#[test]
+fn parsed_versions_replace_disk_bytes_and_edit_plans() -> Result<(), Box<dyn std::error::Error>> {
+    let (dir, vfs) = project("");
+    let original = "α\r\n正文🙂";
+    fs::write(dir.path().join("chapter.typ"), original)?;
+    let id = virtual_id(VirtualRoot::Project, "chapter.typ");
+    let disk = freeze(&vfs);
+    let version = vfs.0.current(id);
+    assert!(!version.parsed_only());
+    assert_eq!(disk.file(id)?.as_slice(), original.as_bytes());
+    let check = |world: &dyn FrozenWorld, text: &str| -> FileResult<()> {
+        let source = world.source(id)?;
+        assert_eq!(source.text(), text);
+        let data = world.file(id)?;
+        assert_eq!(data.as_slice(), text.as_bytes());
+        assert_eq!(data.as_slice().as_ptr(), source.text().as_ptr());
+        Ok(())
+    };
+    check(disk.as_ref(), original)?;
+    assert!(version.parsed_only());
+    vfs.apply_edit(txn(id, 0, 0.."α".len(), "new"))?;
+    let edited = vfs.0.current(id);
+    assert_eq!(edited.pending_count(), Some(1));
+    let next = freeze(&vfs);
+    check(next.as_ref(), "new\r\n正文🙂")?;
+    assert!(edited.parsed_only());
+    assert_eq!(edited.pending_count(), None);
+    check(disk.as_ref(), original)?;
+    Ok(())
+}
+
+#[test]
+fn active_binary_dependencies_are_bounded_and_reload_by_digest()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, vfs) = project("");
+    let world = freeze(&vfs);
+    let mut ids = Vec::new();
+    let mut payload = vec![0xff; 2 << 20];
+    for i in 0..36 {
+        let name = format!("{i}.pdf");
+        let id = virtual_id(VirtualRoot::Project, &name);
+        payload[1] = i;
+        fs::write(dir.path().join(name), &payload)?;
+        assert_eq!(world.file(id)?.as_slice(), payload);
+        assert!(vfs.0.current(id).raw_asset());
+        assert!(vfs.0.assets.lock().bytes <= assets::BUDGET);
+        ids.push(id);
+    }
+    assert_eq!(vfs.validate_read_set(world.as_ref(), Success)?, Valid);
+    assert!(ids.iter().all(|&id| vfs.is_dependency(id)));
+    assert_eq!(vfs.0.assets.lock().bytes, assets::BUDGET);
+    payload[1] = 0;
+    assert!(vfs.0.assets.lock().get(blake3::hash(&payload)).is_none());
+    assert_eq!(world.file(ids[0])?.as_slice(), payload);
+    // Touch an older resident, then trim to a single file. Its bytes must
+    // survive in preference to the file we just reloaded.
+    payload[1] = 10;
+    assert_eq!(world.file(ids[10])?.as_slice(), payload);
+    vfs.evict_binary_assets(payload.len());
+    assert_eq!(vfs.0.assets.lock().bytes, payload.len());
+    assert!(vfs.0.assets.lock().get(blake3::hash(&payload)).is_some());
+    vfs.evict_binary_assets(0);
+    assert_eq!(vfs.0.assets.lock().bytes, 0);
+    for (i, &id) in ids.iter().enumerate() {
+        payload[1] = i as u8;
+        assert_eq!(world.file(id)?.as_slice(), payload);
+    }
+    assert_eq!(vfs.validate_read_set(world.as_ref(), Success)?, Valid);
+    fs::write(dir.path().join("0.pdf"), b"replaced")?;
+    assert!(world.file(ids[0]).is_err());
+    assert_eq!(
+        vfs.validate_read_set(world.as_ref(), Failure)?,
+        Conflict(vfs.build_id())
+    );
+    let current = freeze(&vfs);
+    assert_eq!(current.file(ids[0])?.as_slice(), b"replaced");
+    fs::write(dir.path().join("0.pdf"), b"changed after cache hit")?;
+    assert_eq!(
+        vfs.validate_read_set(current.as_ref(), Success)?,
+        Conflict(vfs.build_id())
+    );
+    Ok(())
+}
+
+#[test]
+fn oversized_asset_bypasses_cache_and_reverted_miss_conflicts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, vfs) = project("");
+    let path = dir.path().join("large.bin");
+    let data = vec![0xff; assets::FILE_LIMIT + 1];
+    fs::write(&path, &data)?;
+    let id = virtual_id(VirtualRoot::Project, "large.bin");
+    let world = freeze(&vfs);
+    assert_eq!(world.file(id)?.as_slice(), data);
+    assert_eq!(world.file(id)?.as_slice(), data);
+    assert_eq!(vfs.0.assets.lock().bytes, 0);
+    assert_eq!(vfs.validate_read_set(world.as_ref(), Success)?, Valid);
+    fs::write(&path, b"changed")?;
+    assert!(world.file(id).is_err());
+    fs::write(&path, &data)?;
+    assert_eq!(
+        vfs.validate_read_set(world.as_ref(), Failure)?,
+        Conflict(vfs.build_id())
+    );
+    assert_eq!(freeze(&vfs).file(id)?.as_slice(), data);
+    assert_eq!(vfs.0.assets.lock().bytes, 0);
+    Ok(())
 }
 
 #[test]

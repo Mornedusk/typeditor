@@ -8026,6 +8026,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "memchr",
+ "memmap2",
  "notify 8.2.2",
  "parking_lot",
  "rayon",

@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 use std::sync::{LazyLock, Weak};
 use std::time::{Duration, Instant};
 use typst::{
@@ -10,6 +11,69 @@ use typst_kit::{
     fonts::{self, FontPath, FontSource},
     packages::{FsPackages, SystemPackages, UniversePackages},
 };
+
+pub(super) struct MappedFont(memmap2::Mmap);
+
+impl MappedFont {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let real = path.canonicalize()?;
+        if !os_font(&real) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let file = fs::File::open(real)?;
+        // SAFETY: Only immutable OS-managed font files are mapped. We
+        // rely on OS updates replacing files rather than truncating or
+        // rewriting the mapped inode. Project fonts use owned bytes even
+        // when their search paths overlap system discovery.
+        unsafe { memmap2::MmapOptions::new().map(&file) }.map(Self)
+    }
+}
+
+impl AsRef<[u8]> for MappedFont {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+// System discovery also finds user-installed and Adobe fonts. Resolve links
+// before deciding whether a file belongs to an OS-managed directory.
+pub(super) fn os_font(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::env::var_os("SystemRoot").is_some_and(|root| {
+            disk::key(path).starts_with(disk::key(&PathBuf::from(root).join("Fonts")))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with("/usr/share/fonts") || path.starts_with("/System/Library/Fonts")
+    }
+}
+
+pub(super) enum FontData {
+    Mapped(MappedFont),
+    Owned(Vec<u8>),
+}
+
+impl FontData {
+    pub(super) fn load(path: &Path, fingerprint: Option<blake3::Hash>) -> Option<Self> {
+        if let Some(expected) = fingerprint {
+            let data = fs::read(path).ok()?;
+            return (blake3::hash(&data) == expected).then_some(Self::Owned(data));
+        }
+        if let Ok(map) = MappedFont::open(path) {
+            return Some(Self::Mapped(map));
+        }
+        fs::read(path).ok().map(Self::Owned)
+    }
+
+    fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Mapped(data) => Bytes::new(data),
+            Self::Owned(data) => Bytes::new(data),
+        }
+    }
+}
 
 struct FontFile {
     path: PathBuf,
@@ -25,14 +89,8 @@ impl FontFile {
         if let Some(data) = &*bytes {
             return Some(data.clone());
         }
-        let data = std::fs::read(&self.path).ok()?;
-        if self
-            .fingerprint
-            .is_some_and(|hash| hash != blake3::hash(&data))
-        {
-            return None;
-        }
-        Some(bytes.insert(Bytes::new(data)).clone())
+        let data = FontData::load(&self.path, self.fingerprint)?;
+        Some(bytes.insert(data.into_bytes()).clone())
     }
 }
 

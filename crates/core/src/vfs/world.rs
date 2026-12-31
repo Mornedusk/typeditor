@@ -17,16 +17,29 @@ struct Frozen {
     fonts: Arc<FontStore>,
     date: OffsetDateTime,
     reads: Mutex<HashMap<FileId, Arc<FileVersion>>>,
+    changed_assets: Mutex<HashSet<FileId>>,
     navigation: Arc<()>,
 }
 
 impl Frozen {
-    fn access(&self, id: FileId) -> Arc<FileVersion> {
+    fn access(&self, id: FileId) -> (Arc<FileVersion>, Option<Bytes>) {
         if let Some(version) = self.reads.lock().get(&id) {
-            return version.clone();
+            return (version.clone(), None);
         }
-        let version = self.inner.lookup(&self.snapshot, id);
-        self.reads.lock().entry(id).or_insert(version).clone()
+        let (version, fresh) = self.inner.lookup(&self.snapshot, id);
+        (
+            self.reads.lock().entry(id).or_insert(version).clone(),
+            fresh,
+        )
+    }
+
+    fn asset(&self, id: FileId, hash: blake3::Hash, fresh: Option<Bytes>) -> FileResult<Bytes> {
+        if let Some(data) = fresh {
+            return Ok(data);
+        }
+        self.inner.asset(id, hash).inspect_err(|_| {
+            self.changed_assets.lock().insert(id);
+        })
     }
 }
 
@@ -41,10 +54,12 @@ impl World for Frozen {
         self.inner.main
     }
     fn source(&self, id: FileId) -> FileResult<Source> {
-        self.access(id).source()
+        let (version, fresh) = self.access(id);
+        version.source(|hash| self.asset(id, hash, fresh))
     }
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        self.access(id).bytes()
+        let (version, fresh) = self.access(id);
+        version.bytes(|hash| self.asset(id, hash, fresh))
     }
     fn font(&self, index: usize) -> Option<Font> {
         resources::font(&self.fonts, index)
@@ -83,7 +98,7 @@ impl FrozenWorld for Frozen {
         self.id
     }
     fn path_for(&self, id: FileId) -> Option<PathBuf> {
-        let version = self.access(id);
+        let (version, _) = self.access(id);
         (!version.path.as_os_str().is_empty()).then(|| version.path.clone())
     }
     fn source_map(&self) -> Arc<SourceMap> {
@@ -120,6 +135,7 @@ impl WorldProvider for Vfs {
             fonts: state.fonts.clone(),
             date,
             reads: Mutex::default(),
+            changed_assets: Mutex::default(),
             navigation: Arc::new(()),
         }))
     }
@@ -140,6 +156,19 @@ impl WorldProvider for Vfs {
         let current = self.build_id();
         if current != world.id {
             return Ok(ReadSetStatus::Conflict(current));
+        }
+
+        // An evicted payload failed to match this snapshot. Force a digest
+        // check even if timestamps were preserved. A temporary replacement
+        // that has since been reverted must still invalidate this attempt.
+        let changed = world.changed_assets.lock();
+        if !changed.is_empty() {
+            self.0.refresh(changed.iter().copied(), Refresh::Force);
+            let mut state = self.0.state.lock();
+            if state.build == world.id {
+                state.commit(true);
+            }
+            return Ok(ReadSetStatus::Conflict(state.build));
         }
 
         // Check metadata and pending events outside the state lock. A new

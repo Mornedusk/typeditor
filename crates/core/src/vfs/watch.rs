@@ -228,13 +228,12 @@ impl Discard {
     fn apply(self, inner: &Inner) -> Result<BuildId, VfsError> {
         let mut replacements = Vec::with_capacity(self.versions.len());
         for old in &self.versions {
-            let read = DiskRead::read(inner, old.id, &inner.root(old.id));
+            let (read, _) = DiskRead::for_version(inner, old.id, &inner.root(old.id));
             if !read.stable {
                 return Err(VfsError::Conflict);
             }
             let rev = FileRev(old.rev.0.checked_add(1).ok_or(EditError::NonIncreasing)?);
-            let version =
-                FileVersion::disk(old.id, rev, read.probe.path.clone(), read.data.clone());
+            let version = FileVersion::disk(old.id, rev, &read);
             replacements.push((Arc::new(version), read));
         }
         let mut state = inner.state.lock();
@@ -523,7 +522,7 @@ impl Inner {
                 continue;
             }
             drop(state);
-            let read = DiskRead::read(self, id, &root);
+            let (read, _) = DiskRead::for_version(self, id, &root);
             updates.push((id, root, read));
         }
         self.apply_updates(updates)
@@ -560,12 +559,7 @@ impl Inner {
                 record.probe = read.probe;
                 continue;
             }
-            let next = FileVersion::disk(
-                id,
-                FileRev(old.rev.0.saturating_add(1)),
-                read.probe.path.clone(),
-                read.data.clone(),
-            );
+            let next = FileVersion::disk(id, FileRev(old.rev.0.saturating_add(1)), &read);
             state.snapshot.files.insert_mut(id, Arc::new(next));
             if let Some(spec) = package(id) {
                 state.snapshot.roots.insert_mut(spec.clone(), root);
@@ -593,7 +587,7 @@ impl Inner {
                 return Err(EditError::RevisionGap.into());
             }
         }
-        let bytes = version.bytes()?;
+        let bytes = version.bytes(|hash| self.asset(id, hash))?;
         let root = self.root(id);
         let before = DiskRead::read(self, id, &root);
         let path = before.probe.real.clone();
@@ -765,7 +759,7 @@ mod tests {
         let batch = std::mem::take(&mut *inner.events.pending.lock());
         assert_eq!(inner.refresh_batch(&batch), build);
         assert!(verified);
-        assert_eq!(inner.current(other).source()?.text(), "changed");
+        assert_eq!(vfs.source(other)?.1.text(), "changed");
         assert!(files.try_recv().is_ok());
 
         // A genuinely overlapping main event is inconclusive, not a
@@ -786,7 +780,7 @@ mod tests {
         fs::write(&path, "real change")?;
         assert_eq!(inner.refresh_batch(&batch).r#gen, build.r#gen + 1);
         assert_eq!(inner.refresh_batch(&batch).r#gen, build.r#gen + 1);
-        assert_eq!(inner.current(main).source()?.text(), "real change");
+        assert_eq!(vfs.source(main)?.1.text(), "real change");
         Ok(())
     }
 

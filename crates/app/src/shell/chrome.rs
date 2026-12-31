@@ -115,6 +115,24 @@ impl Signal {
     }
 }
 impl Workbench {
+    fn more_trigger(&self, id: &'static str, edge: f32) -> gpui_component::button::Button {
+        use gpui_component::{
+            FocusableExt,
+            button::{Button, ButtonVariants},
+        };
+        let label = self.bilingual("更多", "More");
+        Button::new(id)
+            .debug_selector(|| id.into())
+            .ghost()
+            .focus_ring(false)
+            .map(|button| keyboard_focus(button, self.theme.mode()))
+            .compact()
+            .size(px(edge))
+            .accessibility_label(label)
+            .tooltip(label)
+            .child(icon("more-horizontal", 16., self.ui().text_secondary))
+    }
+
     pub(super) fn more_tools<T: Copy + 'static>(
         &self,
         id: &'static str,
@@ -123,19 +141,9 @@ impl Workbench {
         cx: &Cx,
         run: fn(&mut Self, T, &mut Window, &mut Cx),
     ) -> AnyElement {
-        use gpui_component::{
-            button::{Button, ButtonVariants},
-            menu::{DropdownMenu, PopupMenuItem},
-        };
+        use gpui_component::menu::{DropdownMenu, PopupMenuItem};
         let weak = cx.weak_entity();
-        let label = self.bilingual("更多", "More");
-        Button::new(id)
-            .ghost()
-            .compact()
-            .size(px(edge))
-            .accessibility_label(label)
-            .tooltip(label)
-            .child(icon("more-horizontal", 16., self.ui().text_secondary))
+        self.more_trigger(id, edge)
             .dropdown_menu(move |mut menu, _, _| {
                 for (label, value) in &items {
                     let view = weak.clone();
@@ -1389,6 +1397,35 @@ impl Render for Workbench {
         }
         self.overlays(root, w, cx)
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[path = "../../../theme/tests/support/menu_focus.rs"]
+mod menu_focus;
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn overflow_triggers_paint_keyboard_focus() {
+    let _lane = tests::WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = tests::project_window("= Heading");
+    v.simulate_resize(size(px(480.), px(350.)));
+    v.update(|w, cx| shell.update(cx, |s, cx| s.show_drawer(K::DrawerProblems, w, cx)));
+    for (key, mode) in [
+        (K::ThemeDark, ThemeMode::Dark),
+        (K::ThemeLight, ThemeMode::Light),
+    ] {
+        v.update(|w, cx| shell.update(cx, |s, cx| s.command(key, w, cx)));
+        for scale in [1., 1.25] {
+            v.simulate_scale_factor_change(scale);
+            v.run_until_parked();
+            for (id, edge) in [("rail-more", RAIL_BUTTON_SIZE), ("drawer-more", 24.)] {
+                menu_focus::assert_trigger(&mut v, id, mode, |cx| {
+                    shell.read(cx).more_trigger(id, edge)
+                });
+            }
+        }
+    }
+    app.quit();
 }
 
 #[cfg(test)]

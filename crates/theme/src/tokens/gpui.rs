@@ -31,7 +31,7 @@ pub fn field_border<T: Styled>(frame: T, mode: ThemeMode, focused: bool) -> T {
 
 /// Reserve the stroke on unframed buttons so keyboard navigation never reflows content.
 #[cfg(feature = "gpui")]
-pub fn keyboard_focus(button: Stateful<Div>, mode: ThemeMode) -> Stateful<Div> {
+pub fn keyboard_focus<T: Styled + InteractiveElement>(button: T, mode: ThemeMode) -> T {
     button
         .border(px(super::METRICS.focus_ring_width))
         .border_color(transparent_black())

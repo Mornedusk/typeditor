@@ -5,7 +5,7 @@ use gpui::{
     px, rgb,
 };
 use gpui_component::{
-    Sizable,
+    FocusableExt, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
@@ -528,29 +528,35 @@ impl PreviewCanvas {
             .into_any_element()
     }
 
-    fn zoom_menu(&self, cx: &Context<Self>) -> Popover {
+    fn zoom_trigger(&self) -> Button {
         let ui = self.ui;
         let open = self.bar.zoom_open;
         let label = SharedString::new(self.tr.text(K::Zoom));
-        Popover::new("preview-zoom-presets")
-            .trigger(
-                Button::new("preview-zoom-trigger")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .w(px(24.))
-                    .h(px(28.))
-                    .rounded(px(ROW_RADIUS))
-                    .text_color(rgb(ui.text_secondary))
-                    .icon(
-                        gpui_component::Icon::default()
-                            .path("icons/chevron-down.svg")
-                            .size(px(16.)),
-                    )
-                    .aria_expanded(open)
-                    .accessibility_label(label.clone())
-                    .tooltip(label),
+        Button::new("preview-zoom-trigger")
+            .debug_selector(|| "preview-zoom-trigger".into())
+            .ghost()
+            .focus_ring(false)
+            .map(|button| keyboard_focus(button, self.mode))
+            .small()
+            .compact()
+            .w(px(24.))
+            .h(px(28.))
+            .rounded(px(ROW_RADIUS))
+            .text_color(rgb(ui.text_secondary))
+            .icon(
+                gpui_component::Icon::default()
+                    .path("icons/chevron-down.svg")
+                    .size(px(16.)),
             )
+            .aria_expanded(open)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+    }
+
+    fn zoom_menu(&self, cx: &Context<Self>) -> Popover {
+        let open = self.bar.zoom_open;
+        Popover::new("preview-zoom-presets")
+            .trigger(self.zoom_trigger())
             .open(open)
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.bar.zoom_open = *open;
@@ -600,6 +606,7 @@ impl PreviewCanvas {
                     .h(px(25.))
                     .px(px(8.))
                     .rounded(px(ROW_RADIUS))
+                    .map(|row| keyboard_focus(row, self.mode))
                     .when(i == 3, |d| d.mt(px(4.)))
                     .when(selected, |d| {
                         d.bg(rgb(self.surfaces.active_bg(self.surfaces.popup_bg)))
@@ -608,6 +615,7 @@ impl PreviewCanvas {
                     })
                     .when(open, |d| {
                         d.role(Role::Button)
+                            .tab_index(0)
                             .aria_label(label.clone())
                             .cursor_pointer()
                             .aria_selected(selected)
@@ -935,10 +943,37 @@ impl PreviewCanvas {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+#[path = "../../../theme/tests/support/menu_focus.rs"]
+mod menu_focus;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use typeditor_theme::contracts::Locale;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn zoom_trigger_paints_keyboard_focus() {
+        use crate::canvas::tests::compile_status::pending;
+        use typeditor_theme::contracts::ThemeMode;
+        let (_app, mut v, canvas) = pending();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            v.update(|_, cx| {
+                canvas.update(cx, |view, cx| {
+                    view.set_appearance(&Theme::new(mode), Arc::new(I18nBundle::default()), true);
+                    cx.notify();
+                })
+            });
+            for scale in [1., 1.25] {
+                v.simulate_scale_factor_change(scale);
+                v.run_until_parked();
+                menu_focus::assert_trigger(&mut v, "preview-zoom-trigger", mode, |cx| {
+                    canvas.read(cx).zoom_trigger()
+                });
+            }
+        }
+    }
 
     #[test]
     fn motion_zoom_and_page_hint_keep_inert_exit_content_and_go_idle() {

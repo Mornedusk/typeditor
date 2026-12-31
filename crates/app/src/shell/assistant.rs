@@ -952,7 +952,13 @@ impl Workbench {
             .map_or(("", "assistant"), |p| {
                 (p.adapter_id.as_str(), p.icon_id.as_str())
             });
-        brand_icons::harness_icon(adapter, glyph, size, tint)
+        brand_icons::harness_icon(
+            adapter,
+            glyph,
+            size,
+            tint,
+            self.theme.mode() == ThemeMode::Light,
+        )
     }
 
     fn assistant_header(&self, width: f32, cx: &mut Cx) -> Div {

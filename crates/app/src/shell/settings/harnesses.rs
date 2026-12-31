@@ -555,6 +555,7 @@ impl Workbench {
                         &p.icon_id,
                         14.,
                         self.ui().text_secondary,
+                        self.theme.mode() == ThemeMode::Light,
                     )),
                 )
                 .when(!p.enabled, |d| d.text_color(rgb(self.ui().text_muted)))

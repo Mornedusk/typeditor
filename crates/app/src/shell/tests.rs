@@ -1038,34 +1038,36 @@ fn project_signals_wake_on_publication_and_untracked_file_creation() {
 fn directly_opened_paper_includes_parent_template_in_root() {
     let _lane = WORKFLOW.lock();
     let t = Temp::new();
-    let folder = t.0.join("paper");
-    fs::create_dir(&folder).unwrap();
-    fs::write(t.0.join("ctexart.typ"), "#let title = [Chapter]").unwrap();
-    let entry = folder.join("paper.typ");
-    fs::write(
-        &entry,
-        r#"// #include "../../wrong.typ"
+    for root in [t.0.clone(), t.0.join("d/".repeat(14))] {
+        let folder = root.join("paper");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(root.join("ctexart.typ"), "#let title = [Chapter]").unwrap();
+        let entry = folder.join("paper.typ");
+        let resolve = |source: &str| {
+            fs::write(&entry, source).unwrap();
+            let Start::Project(plan) =
+                project::resolve(entry.clone(), &Default::default()).unwrap()
+            else {
+                panic!("expected a paper project")
+            };
+            plan
+        };
+        let plan = resolve(
+            r#"// #include "../../wrong.typ"
 #import "../ctexart.typ": *
 #title"#,
-    )
-    .unwrap();
-    let Start::Project(config) = project::resolve(entry.clone(), &Default::default()).unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(config.config.root, t.0);
-    assert_eq!(config.config.main, PathBuf::from("paper/paper.typ"));
-    let (p, _) = Project::open(config, vec![], Settings::default()).unwrap();
-    assert!(wait(&p, p.wanted).last_success.is_some());
-    fs::write(
-        &entry,
-        r#"#include "../../../../../../../../../../escape.typ""#,
-    )
-    .unwrap();
-    let Start::Project(config) = project::resolve(entry, &Default::default()).unwrap() else {
-        panic!()
-    };
-    assert_eq!(config.config.root, folder);
+        );
+        assert_eq!(plan.config.root, root);
+        assert_eq!(plan.config.main, PathBuf::from("paper/paper.typ"));
+        let (p, _) = Project::open(plan, vec![], Settings::default()).unwrap();
+        assert!(wait(&p, p.wanted).last_success.is_some());
+        drop(p);
+
+        let missing = r#"#include "../../../../../../../../../../nonexistent.typ""#;
+        assert_eq!(resolve(missing).config.root, folder);
+        let mixed = format!("{missing}\n#import \"../ctexart.typ\": *");
+        assert_eq!(resolve(&mixed).config.root, root);
+    }
 }
 
 #[test]

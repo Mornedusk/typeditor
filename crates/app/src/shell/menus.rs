@@ -37,6 +37,8 @@ struct Columns {
 // Keep the measured and rendered menu columns in logical pixels.
 const ROW_PADDING: f32 = 8.;
 const MENU_INSET: f32 = 6.;
+const MENU_BORDER: f32 = 1.; // supplied by popup_frame
+const MENU_PADDING: f32 = MENU_INSET - MENU_BORDER;
 const MENU_MARGIN: f32 = 8.;
 const ROW_HEIGHT: f32 = 26.;
 const ICON_COLUMN: f32 = 20.;
@@ -63,9 +65,9 @@ fn menu_origin(at: Pixels, extent: Pixels, limit: Pixels, prefer_before: bool) -
     origin.clamp(start, (end - extent).max(start))
 }
 
-fn menu_icon(glyph: &'static str, ink: u32) -> Div {
+fn menu_icon(glyph: &'static str, ink: u32, theme: Theme) -> Div {
     if glyph.starts_with("harness-") {
-        brand_icons::harness_icon("", glyph, ICON_SIZE, ink)
+        brand_icons::harness_icon("", glyph, ICON_SIZE, ink, theme.mode() == ThemeMode::Light)
     } else if glyph == "lightbulb" {
         const BULB: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M6 11c0-2-2.5-2.5-2.5-5.5a4.5 4.5 0 0 1 9 0C12.5 8.5 10 9 10 11zM6.5 13h3M7.5 15h1"/></svg>"#;
         div()
@@ -296,7 +298,7 @@ impl MenuRow {
                         .flex_shrink_0()
                         .when_some(self.glyph, |d, g| {
                             d.debug_selector(move || format!("menu-icon-{i}"))
-                                .child(menu_icon(g, ink))
+                                .child(menu_icon(g, ink, theme))
                         }),
                 )
             })
@@ -419,16 +421,22 @@ impl ContextMenu {
         w: &Window,
         cx: &mut Cx,
     ) -> Deferred {
-        let root = self.card(focus, motion, theme, None, w, cx);
+        // Give both anchors a window-relative origin. Otherwise GPUI rounds
+        // a negative translation from the end of the workbench flex column.
+        let root = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .child(self.card(focus, motion, theme, None, w, cx));
         let Some((flyout, index)) = self.flyout.as_deref().zip(self.selected) else {
             return deferred(root).with_priority(3);
         };
         // Attach to the actual, scrolled row. GPUI flips the flyout to the
         // opposite edge of this rectangle if there is more room on the left.
         let mut target = self.scroll.bounds_for_item(index).unwrap_or_default();
-        target.origin += self.scroll.offset();
+        target.origin = w.pixel_snap_point(target.origin + self.scroll.offset());
         let child = flyout.card(focus, motion, theme, Some(target), w, cx);
-        deferred(div().child(root).child(child)).with_priority(3)
+        deferred(root.child(child)).with_priority(3)
     }
 
     fn card(
@@ -576,7 +584,7 @@ impl ContextMenu {
             BoxShadow::new(px(0.), px(8.), black().opacity(ambient)).blur_radius(px(24.)),
             BoxShadow::new(px(0.), px(2.), black().opacity(contact)).blur_radius(px(6.)),
         ])
-        .p(px(MENU_INSET - 1.)) // popup_frame already contributes a 1 px border.
+        .p(px(MENU_PADDING))
         .when(focus.is_some() && parent.is_none(), |d| {
             // Both cards share a focus handle and one outside-click policy.
             d.on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, w, cx| {
@@ -598,12 +606,19 @@ impl ContextMenu {
             }))
         })
         .child(body);
-        let placement = if let Some(target) = parent {
-            anchored()
+        let (placement, card) = if let Some(target) = parent {
+            // Layout snaps padding and border separately. Anchored then rounds
+            // its translation to whole logical pixels before device snapping.
+            // Keep the remaining device pixels on the card itself. The parent
+            // row already includes the popover's vertical motion.
+            let inset = w.pixel_snap(px(MENU_BORDER)) + w.pixel_snap(px(MENU_PADDING));
+            let top = target.top() - inset;
+            let placement = anchored()
                 .attach(target, Anchor::TopRight)
-                .offset(point(px(MENU_INSET), px(-MENU_INSET)))
+                .offset(point(px(MENU_INSET), -inset));
+            (placement, card.top(top - w.pixel_snap(top.round())))
         } else {
-            anchored().position(position)
+            (anchored().position(position), card)
         };
         placement
             .snap_to_window_with_margin(px(MENU_MARGIN))
@@ -1128,6 +1143,40 @@ mod tests {
         });
         click(&mut v, "menu-row-2");
         assert!(v.debug_bounds("about-dialog").is_some());
+        app.quit();
+    }
+
+    #[test]
+    fn flyout_first_row_aligns_with_each_category_at_fractional_dpi() {
+        use settings::Label::*;
+        static CATEGORIES: std::sync::LazyLock<[String; 6]> = std::sync::LazyLock::new(|| {
+            [MenuFile, MenuEdit, MenuView, MenuGo, MenuBuild, MenuHelp]
+                .map(|label| format!("title-menu-{}", label as usize))
+        });
+        let _lane = WORKFLOW.lock();
+        let mut settings = Settings::default();
+        settings.reduce = true;
+        let (app, mut v, _) =
+            super::super::tests::welcome_window(settings, size(px(1024.), px(680.)));
+        for scale in [1., 1.25, 1.5] {
+            v.simulate_scale_factor_change(scale);
+            v.run_until_parked();
+            click(&mut v, "main-menu");
+            for id in CATEGORIES.iter() {
+                let parent = v.debug_bounds(id).expect("category");
+                v.simulate_mouse_move(parent.center(), None, Default::default());
+                v.run_until_parked();
+                let top = v.debug_bounds(id).expect("active category").top();
+                let first = v.debug_bounds("menu-row-0").expect("first command").top();
+                let drift = f32::from((top - first).abs()) * scale;
+                assert!(
+                    drift <= 0.5,
+                    "{id} at {scale}x: {top:?} vs {first:?} ({drift} physical px)"
+                );
+            }
+            v.simulate_keystrokes("escape escape");
+            v.run_until_parked();
+        }
         app.quit();
     }
 

@@ -105,7 +105,7 @@ fn choose<'a>(files: impl Iterator<Item = &'a PathBuf>) -> Option<&'a Path> {
 
 #[derive(Default)]
 struct Sources {
-    depth: usize,
+    parents: Vec<(usize, PathBuf)>,
     absolute: Vec<PathBuf>,
 }
 impl Sources {
@@ -124,16 +124,20 @@ impl Sources {
                 self.absolute.push(target.to_owned());
             }
         } else if module && !path.starts_with('@') {
-            let (mut up, mut inside) = (0, 0);
-            for part in path.split('/') {
+            let mut up = 0;
+            let mut target = PathBuf::new();
+            for part in Path::new(path.as_str()).components() {
                 match part {
-                    "" | "." => {}
-                    ".." if inside > 0 => inside -= 1,
-                    ".." => up += 1,
-                    _ => inside += 1,
+                    Component::CurDir => {}
+                    Component::ParentDir if target.pop() => {}
+                    Component::ParentDir => up += 1,
+                    Component::Normal(name) => target.push(name),
+                    Component::Prefix(_) | Component::RootDir => return,
                 }
             }
-            self.depth = self.depth.max(up);
+            if up > 0 && !target.as_os_str().is_empty() {
+                self.parents.push((up, target));
+            }
         }
     }
     fn parse(source: &str) -> Self {
@@ -156,22 +160,29 @@ impl Sources {
                 refs.record(path, false);
             }
         }
+        refs.parents.sort_unstable();
+        refs.parents.dedup();
         refs.absolute.sort();
         refs.absolute.dedup();
         refs
     }
     fn root<'a>(&self, dir: &'a Path) -> &'a Path {
-        let base = dir
-            .ancestors()
-            .nth(self.depth)
-            .filter(|p| p.parent().is_some())
-            .unwrap_or(dir);
+        // A missing module must not widen the workspace or hide a nearer real import.
+        let (depth, base) = self
+            .parents
+            .iter()
+            .rev()
+            .find_map(|(depth, target)| {
+                let base = dir.ancestors().nth(*depth)?;
+                (base.parent().is_some() && base.join(target).is_file()).then_some((*depth, base))
+            })
+            .unwrap_or((0, dir));
         if self.absolute.is_empty() {
             return base;
         }
         dir.ancestors()
             .take(5)
-            .skip(self.depth)
+            .skip(depth)
             .take_while(|d| d.parent().is_some())
             .find(|d| self.absolute.iter().all(|p| d.join(p).is_file()))
             .unwrap_or(base)

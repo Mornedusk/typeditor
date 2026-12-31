@@ -235,6 +235,17 @@ fn resources(p: &PerfSnapshot, children: &[Process]) -> [Option<u64>; 4] {
         children.iter().find(|p| p.name == SERVICE).map(|p| p.rss),
     ]
 }
+fn resource_colors(theme: Theme) -> [u32; 4] {
+    let palette = theme.mode().surfaces();
+    let gpu_slate = theme.pair(0x8A919F, 0x707782);
+    [
+        palette.blue,
+        palette.neutral,
+        gpu_slate,
+        theme.ui().text_primary,
+    ]
+}
+
 fn segments(data: [Option<u64>; 4], width: u32) -> Vec<(usize, u32)> {
     let weights = data.map(|v| u128::from(v.unwrap_or_default()));
     let total: u128 = weights.iter().sum();
@@ -484,13 +495,7 @@ impl Workbench {
             )
     }
     fn memory_card(&self, width: f32, hud: &HudSamples) -> Div {
-        let palette = self.theme.mode().surfaces();
-        let colors = [
-            palette.blue,
-            palette.neutral,
-            palette.control_border,
-            self.ui().text_primary,
-        ];
+        let colors = resource_colors(self.theme);
         let labels = [
             "Typeditor · RSS",
             self.bilingual("预览缓存 · 非显存", "Preview cache · non-GPU"),
@@ -728,7 +733,21 @@ impl Workbench {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Duration, HISTORY, HudSamples, Instant, REFRESH};
+    use super::{
+        Duration, HISTORY, HudSamples, Instant, REFRESH, Theme, ThemeMode, resource_colors,
+    };
+
+    #[test]
+    fn resource_legend_and_segments_contrast_with_popup() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::new(mode);
+            for (i, ink) in resource_colors(theme).into_iter().enumerate() {
+                let ratio = crate::shell::tests::contrast(ink, theme.popup_bg());
+                let minimum = if i == 2 { 4.4 } else { 3.0 };
+                assert!(ratio >= minimum, "{mode:?} series {i} #{ink:06X}: {ratio}");
+            }
+        }
+    }
 
     #[test]
     fn ui_budget_is_strict_and_sampled_with_the_value() {

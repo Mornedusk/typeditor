@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 enum Mark {
     Antigravity,
     Codex,
+    CodexLight,
     Dsh,
 }
 
@@ -25,19 +26,31 @@ impl Mark {
         }
     }
 
+    fn for_theme(self, is_light: bool) -> Self {
+        match self {
+            Self::Codex if is_light => Self::CodexLight,
+            _ => self,
+        }
+    }
+
     fn artwork(self) -> (&'static [u8], &'static OnceLock<Result<ParsedSvg, String>>) {
         static AGY: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
         static CODEX: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
+        static CODEX_LIGHT: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
         static DSH: OnceLock<Result<ParsedSvg, String>> = OnceLock::new();
         match self {
             Self::Antigravity => (include_bytes!("../../assets/icons/brand-agy.svg"), &AGY),
             Self::Codex => (include_bytes!("../../assets/icons/brand-codex.svg"), &CODEX),
+            Self::CodexLight => (
+                include_bytes!("../../assets/icons/brand-codex-light.svg"),
+                &CODEX_LIGHT,
+            ),
             Self::Dsh => (include_bytes!("../../assets/icons/brand-dsh.svg"), &DSH),
         }
     }
 }
 
-/// GPUI caches each physical size separately and shares it across themes.
+/// GPUI caches by artwork and physical size, sharing unchanged marks across themes.
 impl Asset for Mark {
     type Source = (Self, DevicePixels);
     type Output = Result<Arc<RenderImage>, String>;
@@ -79,7 +92,7 @@ impl RenderOnce for HarnessMark {
 pub(super) fn harness_glyph(adapter_id: &str, icon_id: &str) -> &'static str {
     match Mark::lookup(adapter_id, icon_id) {
         Some(Mark::Antigravity) => "harness-agy",
-        Some(Mark::Codex) => "harness-codex",
+        Some(Mark::Codex | Mark::CodexLight) => "harness-codex",
         Some(Mark::Dsh) => "harness-dsh",
         None => "harness-custom",
     }
@@ -90,12 +103,13 @@ pub(super) fn harness_icon(
     icon_id: &str,
     size_px: f32,
     fallback_color: u32,
+    is_light: bool,
 ) -> Div {
     match Mark::lookup(adapter_id, icon_id) {
         Some(mark) => div()
             .size(px(size_px))
             .flex_shrink_0()
-            .child(HarnessMark(mark, size_px)),
+            .child(HarnessMark(mark.for_theme(is_light), size_px)),
         None => chrome::command_icon("assistant", size_px, fallback_color),
     }
 }
@@ -143,7 +157,11 @@ mod tests {
                 // Only a successfully rasterized, unmasked image has this selector.
                 for id in [
                     "harness-image-Antigravity",
-                    "harness-image-Codex",
+                    if key == K::ThemeLight {
+                        "harness-image-CodexLight"
+                    } else {
+                        "harness-image-Codex"
+                    },
                     "harness-image-Dsh",
                 ] {
                     let image = visual.debug_bounds(id).expect(id);
@@ -184,6 +202,50 @@ mod tests {
                 assert!(mark.top() >= bounds.top() && mark.bottom() <= bounds.bottom());
                 // The header's bottom hairline occupies one logical pixel.
                 assert!((mark.center().y - bounds.center().y).abs() <= px(0.5));
+            }
+        }
+        app.quit();
+    }
+
+    #[test]
+    fn codex_ink_contrasts_with_hosts_and_selected_rows() {
+        use crate::shell::{Theme, ThemeMode, ThemeProvider, tests::contrast};
+        let app = gpui::TestAppContext::single();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let light = mode == ThemeMode::Light;
+            let theme = Theme::new(mode);
+            let ui = theme.ui();
+            let well = if light { ui.bg_window } else { ui.bg_sidebar };
+            let mark = Mark::Codex.for_theme(light);
+            for n in [14, 16, 18, 20, 21, 24, 28, 32] {
+                let fetch =
+                    |cx: &mut App| cx.fetch_asset::<AssetLogger<Mark>>(&(mark, DevicePixels(n)));
+                app.update(fetch);
+                app.run_until_parked();
+                let image = app
+                    .update(fetch)
+                    .expect("loaded")
+                    .expect("valid Codex artwork");
+                let pixels = image.as_bytes(0).expect("BGRA frame").as_chunks::<4>().0;
+                // Only fully covered pixels measure the ink itself, excluding AA edges.
+                let ink = pixels.iter().filter_map(|&[b, g, r, a]| {
+                    (a == 255).then_some(u32::from_be_bytes([0, r, g, b]))
+                });
+                for (bg, minimum) in [
+                    (ui.bg_editor, if light { 4.5 } else { 3. }),
+                    (ui.bg_elevated, if light { 4.5 } else { 3. }),
+                    (well, 3.),
+                    (theme.active_surface(well), if light { 3.6 } else { 3. }),
+                    (theme.popup_bg(), 3.),
+                    (theme.selected_bg(), 3.),
+                ] {
+                    let ratio = ink
+                        .clone()
+                        .map(|color| contrast(color, bg))
+                        .reduce(f64::min)
+                        .expect("solid ink");
+                    assert!(ratio >= minimum, "{mark:?} at {n}px on #{bg:06X}: {ratio}");
+                }
             }
         }
         app.quit();

@@ -52,7 +52,7 @@ MiB、GiB 按二进制计。帧目标用于验收，上传时限是新任务的�
 | 编译防抖 | 初始与刷新 0 ms，编辑与外部变更默认 250 ms，自适应 250–450 ms，合并窗口 ≤ 1,000 ms | `crates/core/src/compiler/mod.rs` · `Timing`、`State::reschedule` |
 | RSS 水位 | `soft = clamp(RAM/12, 320 MiB, 768 MiB)`，`warning = clamp(RAM/6, 1280 MiB, 3072 MiB)`，`critical = clamp(RAM/4, 1792 MiB, 4608 MiB)`，`recover = critical × 5/6`，`normal = warning × 17/20` | `crates/core/src/compiler/memory.rs` · `Policy` |
 | 预览驻留 | 单份逻辑像素预算 192–2,048 MiB，应用按 RAM 默认 256 / 384 / 512 / 1,024 MiB，按可用 RAM 与压力动态收缩。[缩略图预算](03-editor-preview-and-lsp-ux.md#缓存提升与退役)独立受限 | `crates/preview/src/layout/cache.rs`、`crates/app/src/shell/settings/mod.rs` |
-| 预览暂存与上传 | 暂存每工作线程 ≤ 64 MiB，共 ≤ 256 MiB。新图每帧 32 MiB，冷上传准入 2.0 ms | `crates/preview/src/layout/raster.rs`、`crates/preview/src/layout/engine.rs`、`crates/preview/src/canvas/images.rs` |
+| 预览暂存与上传 | 暂存每工作线程 ≤ 64 MiB，共 ≤ 256 MiB。每帧提升预算 8 MiB，首张可单独超出。冷上传准入 1,200 µs | `crates/preview/src/layout/raster.rs`、`crates/preview/src/layout/engine.rs`、`crates/preview/src/canvas/images.rs` |
 | 编辑器公式 | 缓存 ≤ 256 项且 ≤ 7.5 MiB。上传每帧 16 MiB、2.5 ms | `crates/editor/src/view/math/cache.rs`、`crates/editor/src/view/vector.rs` |
 | 撤销历史 | 512 项、8 MiB。至少保留最近单项，即使该项单独超出字节预算 | `crates/editor/src/view/buffer.rs` · `History` |
 | LSP | 命令队列 128，查询超时 10 s。入站头 ≤ 8 KiB，正文 ≤ 32 MiB | `crates/core/src/lsp/mod.rs`、`crates/core/src/lsp/transport.rs` |

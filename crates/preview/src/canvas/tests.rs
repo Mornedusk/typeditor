@@ -1120,7 +1120,7 @@ pub(super) mod compile_status {
 
     #[test]
     fn first_failure_without_a_book_is_immediate_even_for_an_edit() {
-        let (mut app, mut visual, canvas) = pending();
+        let (mut app, visual, canvas) = pending();
         canvas.update(&mut app, |v, cx| {
             let id = BuildId::new(4, 2);
             v.expect_build(id, true);
@@ -1140,6 +1140,7 @@ pub(super) mod compile_status {
         app.read(|cx| assert!(canvas.read(cx).builds.failure.is_some()));
         #[cfg(debug_assertions)]
         {
+            let mut visual = visual;
             assert!(visual.debug_bounds("preview-failure").is_some());
             let mut events = app.events::<CanvasEvent, _>(&canvas);
             let button = visual.debug_bounds("preview-problems").unwrap();

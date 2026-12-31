@@ -44,7 +44,7 @@
 | LRU | `crates/editor/src/view/math/cache.rs` 的 BLAKE3 键包含环境身份、前置声明、公式、量化字号、前景色、行间模式与 `scale.to_bits()`。命中须再次验证依赖。最多 256 项、7.5 MiB，已借出的项固定，无法容纳时只返回结果 |
 | 独立片段 | `crates/editor/src/view/math_service.rs` 的 `MathSnippetCompiler` 独立处理 Typst 与 LaTeX。去除外层定界符后，Typst 表达式拒绝内嵌 `$` 或 `#`。LaTeX 在 MiTeX 转换前限制花括号及环境嵌套深度各 ≤ 48，转换后检查长度、数学 AST 和每处代码插值。`safe_call` 仅允许指定文本样式调用与受限 `math.equation` 参数形式 |
 
-`crates/editor/src/view/minimap.rs` 以 64 行为块，按可见范围加 4 块余量申请，最多 24 块。窗格宽度 < 520 px 时隐藏。活动页可保留旧块直到新图就绪。离开文本标签时 `EditorView::set_active(false, cx)` 重置缓存、释放图集条目并拒绝迟到的结果，返回时按当前视口重建。各标签共享字形缓存，缩略图栏和公式使用 `shared_font_store()`。
+`crates/editor/src/view/minimap.rs` 以 64 行为块，按可见范围加 4 块余量申请，最多 24 块。窗格宽度 < 520 px 时隐藏。布局键未变时复用行布局，每帧最多冷上传 2 块。活动页可保留旧块直到新图就绪。离开文本标签时 `EditorView::set_active(false, cx)` 重置缓存、释放图集条目并拒绝迟到的结果，返回时按当前视口重建。各标签共享字形缓存，缩略图栏和公式使用 `shared_font_store()`。
 
 ## 预览几何与像素身份
 
@@ -76,7 +76,7 @@ reserved + ready + resident_effective + retiring ≤ budget
 thumbnails ≤ min(max(64 MiB, 15% × budget), budget / 3, 256 MiB)
 ```
 
-1. 工作线程执行前预留费用，完成后进入 `ready`。`crates/preview/src/canvas/images.rs` 的 `Images::promote` 检查 `BuildId`、`ViewEpoch` 和尺寸，每帧新图限 32 MiB。`Images::paint` 计量首次绘制时的实际冷上传时间，每帧达到 2.0 ms 就推迟后续冷上传。单次平台调用不可中断，已热图像仍可绘制。
+1. 工作线程执行前预留费用，完成后进入 `ready`。`crates/preview/src/canvas/images.rs` 的 `Images::promote` 检查 `BuildId`、`ViewEpoch` 和尺寸。每帧提升预算 8 MiB，首张图可单独占用最多 32 MiB。超过 2 MiB 的图像按带上传，每带最多 512 行且不超过 2 MiB，从可见带开始。`Images::paint_bands` 在带间检查本帧累计冷上传耗时，达到 1,200 µs 后推迟其余冷上传，继续绘制已热图像。
 2. `crates/preview/src/canvas/viewport.rs` 固定可见图。跨构建保留兼容的密度、纸张模式与整页尺寸对应的旧覆盖，先补未替换区域再画新块。无可用覆盖时保留标准或深色纸张底色。
 3. 所有页面绘制结束后核对共享引用。`RETIRE_BATCH = 4`，在 GPUI 线程分批调用 `cx.drop_image`，后台释放 `RenderImage` 像素缓冲。下一帧经 `ack_retired` 确认后才从 `retiring` 扣费。缩放结束且工作排空后，通过编译器维护线程回收纹理缓存。
 

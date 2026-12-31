@@ -21,8 +21,9 @@
 //! or project.
 //!
 //! Target 240 Hz (4.16 ms per frame, foreground P99 at most 3.5 ms).
-//! Promote at most 32 MiB of new raster buffers per frame, checking the
-//! 2 ms cutoff between cold texture paints. Draw resident pages without throttling.
+//! Budget 8 MiB per frame for promotion, allowing one larger raster first.
+//! Upload large images in visible-first bands of at most 512 rows and 2 MiB.
+//! Check the 1,200 µs cutoff between cold uploads. Keep warm backings drawable.
 //! GPUI does not expose physical texture residency or presentation timing.
 
 mod beacon;

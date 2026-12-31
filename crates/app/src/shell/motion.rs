@@ -331,7 +331,7 @@ impl WorkbenchMotion {
         self.ai_ambient.is_active() || self.tracks().any(|track| track.is_active())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "desktop", debug_assertions))]
     pub fn idle(&self) -> bool {
         self.last_tick.is_none() && !self.frame_scheduled
     }

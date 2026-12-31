@@ -244,22 +244,43 @@ fn uncovered(rect: TileRect, clip: TileRect, out: &mut SmallVec<[TileRect; 4]>) 
     }
 }
 
+fn scaled_edge(v: u32, to: u32, from: u32) -> u32 {
+    ((u64::from(v) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
+}
+
 fn scaled_rect(rect: TileRect, source: TileRect, full: TileRect) -> TileRect {
     if source == full {
         return rect;
     }
     // Round common edges once, including at fractional device scales.
-    let edge = |v, to, from| {
-        ((u64::from(v) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
-    };
-    let x = edge(rect.x, full.width, source.width);
-    let y = edge(rect.y, full.height, source.height);
+    let x = scaled_edge(rect.x, full.width, source.width);
+    let y = scaled_edge(rect.y, full.height, source.height);
     TileRect {
         x,
         y,
-        width: edge(rect.x + rect.width, full.width, source.width) - x,
-        height: edge(rect.y + rect.height, full.height, source.height) - y,
+        width: scaled_edge(rect.x + rect.width, full.width, source.width) - x,
+        height: scaled_edge(rect.y + rect.height, full.height, source.height) - y,
     }
+}
+
+pub(super) fn band_bounds(
+    paper: Bounds<Pixels>,
+    scale: f32,
+    height: u32,
+    rows: std::ops::Range<u32>,
+) -> Bounds<Pixels> {
+    let extent = (f32::from(paper.size.height) * scale).round() as u32;
+    let y = scaled_edge(rows.start, extent, height);
+    tile_bounds(
+        paper,
+        TileRect {
+            x: 0,
+            y,
+            width: (f32::from(paper.size.width) * scale).round() as u32,
+            height: scaled_edge(rows.end, extent, height) - y,
+        },
+        scale,
+    )
 }
 
 fn tile_bounds(paper: Bounds<Pixels>, rect: TileRect, scale: f32) -> Bounds<Pixels> {
@@ -617,8 +638,11 @@ impl PreviewCanvas {
         if requested.peek().is_none() {
             missing.push(region);
         }
+        let mut cold_native = false;
         for key in requested {
-            if !self.images.warm(key) || !self.engine.pin(key) {
+            let resident = self.images.resident(key) && self.engine.pin(key);
+            if !resident || !self.images.warm(key) {
+                cold_native |= resident;
                 missing.push(
                     self.engine
                         .whole_extent(page)
@@ -629,11 +653,14 @@ impl PreviewCanvas {
         if missing.is_empty() {
             return;
         }
-        // Rank by the source page extent, never by the width of a cropped
-        // tile. New publication pixels win over retained old-build coverage.
+        // Keep the cold budget for native pixels if they have arrived.
+        // Prefer already painted layers, then rank by source page extent.
         let visual = self.engine.digest(page);
         let mut layers = SmallVec::<[(_, _, _, _); 8]>::new();
         let mut add = |key, source, identity| {
+            if cold_native && !self.images.warm(key) {
+                return;
+            }
             if let Some(cost) = crate::layout::stand_in_cost(source, drawn.full) {
                 layers.push((key, source, identity, cost));
             }
@@ -657,8 +684,8 @@ impl PreviewCanvas {
             }
         }
         layers.sort_by(|a, b| {
-            (Some(a.2) != visual)
-                .cmp(&(Some(b.2) != visual))
+            (!self.images.warm(a.0), Some(a.2) != visual)
+                .cmp(&(!self.images.warm(b.0), Some(b.2) != visual))
                 .then_with(|| a.3.total_cmp(&b.3))
         });
         for (key, source, identity, _) in layers {
@@ -758,31 +785,56 @@ impl PreviewCanvas {
         let previous = self.images.shown.remove(&page);
         self.paint_backing(window, page, bounds, region, previous, &mut drawn);
         let mut backing_count = drawn.keys.len();
+        let backing_regions = drawn.coverage.len();
         let mut complete = true;
         let whole = self.engine.whole_extent(page);
+        let visual = self.engine.digest(page);
         for key in self.engine.visible_tiles(page) {
             let target = if whole.is_some() {
                 bounds
             } else {
                 tile_bounds(bounds, key.tile_rect, scale)
             };
-            if let Some(visual) = self.engine.digest(page)
-                && self.engine.pin(key)
-                && self.images.paint(key, target, &mut self.engine, window)
-            {
-                drawn.keys.push(key);
-                drawn.coverage.push(Coverage {
-                    rect: if whole.is_some() {
-                        region
-                    } else {
-                        key.tile_rect
-                    },
-                    raster: key.page_digest,
-                    visual,
-                });
-            } else {
+            let Some(visual) = visual else {
+                break;
+            };
+            if !self.engine.pin(key) {
                 complete = false;
+                continue;
             }
+            let rect = if whole.is_some() {
+                region
+            } else {
+                key.tile_rect
+            };
+            // GPUI resolves the atlas before clipping. Stage replacement
+            // bands invisibly so clicks and pixels switch builds together.
+            if backing_regions > 0
+                && !self.images.warm(key)
+                && drawn.coverage[..backing_regions]
+                    .iter()
+                    .any(|c| overlaps(c.rect, rect))
+            {
+                let mask = ContentMask {
+                    bounds: Bounds::default(),
+                };
+                if !window.with_content_mask(Some(mask), |window| {
+                    self.images.paint(key, target, &mut self.engine, window)
+                }) {
+                    complete = false;
+                    continue;
+                }
+            }
+            if !self.images.paint(key, target, &mut self.engine, window) {
+                complete = false;
+                continue;
+            }
+            drawn.keys.push(key);
+            drawn.coverage.push(Coverage {
+                rect,
+                raster: key.page_digest,
+                visual,
+            });
         }
         if complete && drawn.keys.len() > backing_count {
             self.engine.confirm_page(page);

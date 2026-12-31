@@ -642,6 +642,26 @@ pub(super) mod compile_status {
         if !warm {
             wait_for(&mut visual, &canvas, |v| !v.engine.pending());
         }
+        // CPU prefetch can finish before this page has ever been on the GPU.
+        // Its first scrub frame must already contain native pixels, and
+        // every deferred frame must add a band without losing earlier ones.
+        let mut uploaded = 0;
+        while visual.update(|window, cx| {
+            let v = canvas.read(cx);
+            let key = v.engine.visible_tiles(7).next().unwrap();
+            let textures = v.images.textures(key);
+            assert!(textures.len() > uploaded);
+            assert!(textures.iter().all(|img| window.has_image_atlas_entry(img)));
+            assert_eq!(v.images.pixel(key), Some([225, 100, 25, 255]));
+            assert_eq!(v.images.deferred, !v.images.warm(key));
+            if warm {
+                assert_eq!(v.last_upload_bytes(), 0);
+            }
+            uploaded = textures.len();
+            v.images.deferred
+        }) {
+            assert!(frame(&mut visual) > 0);
+        }
         app.read(|cx| {
             let v = canvas.read(cx);
             assert!(v.nav.scrubbing());
@@ -677,6 +697,43 @@ pub(super) mod compile_status {
     #[test]
     fn scrubbing_renders_cold_page_while_thumb_held() {
         scrub_last(false);
+    }
+
+    #[test]
+    fn evicting_a_banded_page_drops_every_gpui_atlas_entry() {
+        let (mut app, mut visual, canvas) = pending_at(1500.);
+        canvas.update(&mut app, |v, cx| {
+            v.publish(Some(sized_snapshot(&[(595., 842.)])));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.shown.get(&1).is_some_and(|d| !d.inherited) && !v.engine.pending()
+        });
+        // Keep strong handles so automatic dead-image reaping cannot hide
+        // an omitted drop_image call, even for bands outside the viewport.
+        let textures = visual.update(|window, cx| {
+            canvas.update(cx, |v, cx| {
+                let key = v.images.shown[&1].keys[0];
+                let textures = v.images.textures(key);
+                assert!(textures.len() > 1);
+                assert!(textures.iter().all(|img| window.has_image_atlas_entry(img)));
+                assert!(v.engine.evict(key));
+                v.images.retire(&mut v.engine, Some(window), cx, 1);
+                assert!(!v.images.resident(key));
+                assert_eq!(v.images.retiring, [key]);
+                v.publish(None);
+                cx.notify();
+                textures
+            })
+        });
+        frame(&mut visual);
+        visual.update(|window, _| {
+            assert!(
+                textures
+                    .iter()
+                    .all(|img| !window.has_image_atlas_entry(img))
+            );
+        });
     }
 
     #[test]
@@ -823,7 +880,10 @@ pub(super) mod compile_status {
         });
         drop(paused);
         wait_for(&mut visual, &canvas, |v| {
-            v.engine.is_tiled(1) && !v.engine.pending() && v.images.shown[&1].keys.len() == 4
+            v.engine.is_tiled(1)
+                && !v.engine.pending()
+                && !v.images.deferred
+                && v.images.shown[&1].keys.len() == 4
         });
         let (old, hold) = canvas.update(&mut app, |v, cx| {
             let old = v.images.shown[&1].keys.clone();
@@ -885,7 +945,15 @@ pub(super) mod compile_status {
             std::thread::yield_now();
         }
         let hold = app.read(|cx| canvas.read(cx).engine.park_rasters());
-        for _ in 0..3 {
+        // A 1024-square tile has two bands. If the first uses the entire
+        // budget, the masked replacement must leave all four old tiles live.
+        frame(&mut visual);
+        if app.read(|cx| canvas.read(cx).images.deferred) {
+            app.read(|cx| verify(canvas.read(cx), 0));
+            assert!(frame(&mut visual) > 0);
+        }
+        app.read(|cx| verify(canvas.read(cx), 1));
+        for _ in 1..3 {
             frame(&mut visual);
             app.read(|cx| verify(canvas.read(cx), 1));
         }
@@ -2027,6 +2095,131 @@ fn colored_snapshot(sizes: &[(f64, f64)], sequence: u64, red: u8) -> Arc<Preview
 }
 
 #[test]
+fn large_page_uploads_visible_bands_first_and_preserves_source_and_shared_edges() {
+    use gpui::{point, px, size};
+    use typst_library::{
+        layout::{FrameItem, Point},
+        visualize::Geometry,
+    };
+    let mut snapshot = sized_snapshot(&[(1684., 2381.)]);
+    let mut page = snapshot.doc.pages()[0].clone();
+    // Asymmetric content distinguishes row offsets and the short last band.
+    page.frame.push(
+        Point::new(Abs::zero(), Abs::pt(1111.)),
+        FrameItem::Shape(
+            Geometry::Rect(Size::new(Abs::pt(1684.), Abs::pt(1270.))).filled(Color::BLACK),
+            typst::syntax::Span::detached(),
+        ),
+    );
+    Arc::get_mut(&mut snapshot).unwrap().doc =
+        Arc::new(PagedDocument::new(vec![page].into(), Default::default()));
+    let view = Viewport {
+        zoom: 0.75,
+        width: 1800.,
+        height: 2500.,
+        ..Default::default()
+    };
+    let epoch = ViewEpoch(1);
+    let mut engine = RenderEngine::try_default().unwrap();
+    engine.publish(Some(snapshot.clone()));
+    engine.demand_native(
+        RenderDemand {
+            build_id: snapshot.id,
+            view_epoch: epoch,
+            visible: LayoutIndex::new(snapshot.pages.clone()).visible_pages_at(view, 1.),
+            target_page: Some(1),
+            bucket: 0,
+            velocity: 0.,
+            paper: PaperColorMode::Standard,
+        },
+        &[],
+        1.,
+    );
+    let start = Instant::now();
+    while !engine.has_ready() {
+        engine.pump();
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::yield_now();
+    }
+    let mut images = Images::default();
+    images.begin();
+    images.promote(&mut engine, snapshot.id, epoch);
+    let key = engine.lookup(1, 0, false).unwrap().key;
+    let source = images.source(key).clone();
+    let stride = 1684 * 4;
+    assert_eq!(source.bytes().len(), 2381 * stride);
+    assert_eq!(&source.bytes()[..4], &[225, 100, 25, 255]);
+    assert_eq!(&source.bytes()[2380 * stride..][..4], &[0, 0, 0, 255]);
+    assert!(images.textures(key).is_empty());
+    assert_eq!(images::UPLOAD_CUTOFF, Duration::from_micros(1200));
+    let scale = 1.25;
+    let paper = Bounds::new(point(px(8.), px(-1200.)), size(px(961.6), px(1360.)));
+    let clip = Bounds::new(point(px(8.), px(0.)), size(px(960.), px(160.)));
+    let mut count = 0;
+    loop {
+        images.begin();
+        let mut time = start;
+        let mut painted = Vec::new();
+        let complete = images.paint_bands(
+            key,
+            paper,
+            scale,
+            clip,
+            || {
+                time += images::UPLOAD_CUTOFF;
+                time
+            },
+            |bounds, image| {
+                painted.push((bounds, image));
+                true
+            },
+        );
+        count += 1;
+        assert_eq!(time - start, 2 * images::UPLOAD_CUTOFF);
+        assert_eq!(painted.len(), count);
+        assert!(!painted[0].0.intersect(&clip).is_empty());
+        assert_eq!(images.warm(key), complete);
+        assert_eq!(images.deferred, !complete);
+        if complete {
+            assert!(count >= 2381_usize.div_ceil(512));
+            painted.sort_by_key(|(b, _)| b.top());
+            let mut y = 0;
+            let device = |p: Pixels| (f32::from(p) * scale).round() as i32;
+            let mut edge = device(paper.top());
+            for (bounds, image) in painted {
+                assert_eq!(device(bounds.top()), edge);
+                let bytes = image.as_bytes(0).unwrap();
+                let rows = bytes.len() / stride;
+                assert!((1..=512).contains(&rows));
+                assert!(bytes.len() <= 2 << 20);
+                assert_eq!(bytes, &source.bytes()[y * stride..(y + rows) * stride]);
+                y += rows;
+                edge = device(bounds.bottom());
+                assert_eq!(
+                    edge,
+                    device(paper.top()) + (y as f64 * 1700. / 2381.).round() as i32
+                );
+            }
+            assert_eq!(y, 2381);
+            assert_eq!(edge, device(paper.bottom()));
+            break;
+        }
+        assert!(count < 2381);
+    }
+    assert!(Arc::ptr_eq(&source, images.source(key)));
+    images.begin();
+    assert!(images.paint_bands(
+        key,
+        paper,
+        scale,
+        clip,
+        || panic!("warm draw timed"),
+        |_, _| true
+    ));
+    assert!(!images.deferred);
+}
+
+#[test]
 fn full_budget_page_promotes_atomically_and_the_next_waits_one_frame() {
     let snapshot = sized_snapshot(&[(4096., 2048.), (40., 40.)]);
     let view = Viewport {
@@ -2074,7 +2267,7 @@ fn full_budget_page_promotes_atomically_and_the_next_waits_one_frame() {
 #[test]
 fn extreme_pages_promote_native_tiles_within_each_frame_budget() {
     // Each page exceeds 32 MiB and is taller than the device edge limit.
-    assert_eq!(images::UPLOAD_LIMIT, 32 << 20);
+    assert_eq!(crate::layout::UPLOAD_LIMIT, 32 << 20);
     let s = sized_snapshot(&[(768., 1216.), (769., 1216.)]);
     let layout = LayoutIndex::new(s.pages.clone());
     let view = Viewport {
@@ -2111,7 +2304,7 @@ fn extreme_pages_promote_native_tiles_within_each_frame_budget() {
         let mut missing = false;
         for page in 1..=2 {
             for key in engine.visible_tiles(page) {
-                assert!(key.tile_rect.byte_len().unwrap() <= images::UPLOAD_LIMIT);
+                assert!(key.tile_rect.byte_len().unwrap() <= crate::layout::UPLOAD_LIMIT);
                 if uploaded.contains(&key) {
                     continue;
                 }
@@ -2122,7 +2315,7 @@ fn extreme_pages_promote_native_tiles_within_each_frame_budget() {
                 uploaded.insert(key);
             }
         }
-        assert!(images.uploaded <= images::UPLOAD_LIMIT);
+        assert!(images.uploaded <= 8 << 20);
         assert!(engine.stats().used() <= 256 << 20);
         if !engine.pending() && !missing {
             break;
@@ -2207,12 +2400,13 @@ fn real_layout_release_defers_accounting_until_after_last_draw() {
     assert!(used > 0);
     engine.publish(None);
     assert_eq!(engine.stats().retiring, used);
-    let mut releases = 0;
-    images.drain(&mut engine, 32, |img| {
-        assert_eq!(img.as_bytes(0).unwrap()[..4], [225, 100, 25, 255]);
-        releases += 1;
-    });
-    assert_eq!(releases, 1);
+    let released = images.drain(&mut engine, 32);
+    assert_eq!(released.textures.len(), 1);
+    assert_eq!(
+        released.textures[0].as_bytes(0).unwrap()[..4],
+        [225, 100, 25, 255]
+    );
+    drop(released);
     assert_eq!(images.retiring, vec![key]);
     assert_eq!(engine.stats().used(), used);
     engine.ack_retired(key);

@@ -226,7 +226,7 @@ impl Workbench {
         } else if let Some(tab) = self.session.tabs.last() {
             self.activate(tab.id, w, cx)
         } else {
-            self.session.active = None;
+            self.set_active_tab(None, cx);
             self.sync_search_target(w, cx);
             self.nav.nav_serial += 1;
             self.selection(cx);

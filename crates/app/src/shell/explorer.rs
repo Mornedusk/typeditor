@@ -172,15 +172,16 @@ impl Workbench {
         self.nav.nav_serial += 1;
         self.close_canvas(w, cx);
         self.layout.tab_strip.invalidate();
+        self.set_active_tab(None, cx);
         self.session.tabs.clear();
         self.clear_media(w, cx);
-        self.session.active = None;
         self.rotate_assistant(&tree.root, w, cx);
         self.session.closing = None;
         self.session.close_queue.clear();
         self.dismiss_menu(w, cx);
         self.session.drawer = Drawer::default();
         self.nav.history = title::History::default();
+        typeditor_core::compiler::register_child_pid(None);
         retire(self.session.project.take(), cx);
         self.session.sidebar.update(cx, |v, cx| {
             v.update_model(cx, |m| m.show(SidebarTab::Files))

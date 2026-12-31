@@ -4,8 +4,12 @@ use settings::Label as L;
 
 #[cfg(feature = "desktop")]
 fn preview_budget(memory: MemoryStatus, budget_mib: usize) -> (usize, PreviewAdmissionPolicy) {
+    let adaptive = typeditor_core::compiler::adaptive_preview_budget_mib(
+        budget_mib as u32,
+        memory.available_bytes,
+    );
     (
-        (memory.preview_budget((budget_mib as u64) << 20) >> 20) as usize,
+        (memory.preview_budget(u64::from(adaptive) << 20) >> 20) as usize,
         PreviewAdmissionPolicy {
             allow_prefetch: memory.allow_prefetch(),
             allow_thumbnails: memory.allow_thumbnails(),
@@ -13,6 +17,10 @@ fn preview_budget(memory: MemoryStatus, budget_mib: usize) -> (usize, PreviewAdm
     )
 }
 impl Workbench {
+    #[cfg(feature = "desktop")]
+    pub(super) fn preview_budget_mib(&self) -> usize {
+        preview_budget(self.activity.memory, self.settings.budget).0
+    }
     #[cfg(feature = "desktop")]
     pub(super) fn apply_preview_budget(
         &self,
@@ -30,6 +38,11 @@ impl Workbench {
         let previous = std::mem::replace(&mut self.activity.memory, memory);
         let changed = previous.pressure != memory.pressure
             || previous.compile_paused != memory.compile_paused;
+        #[cfg(feature = "desktop")]
+        let budget_changed =
+            preview_budget(previous, self.settings.budget).0 != self.preview_budget_mib();
+        #[cfg(feature = "desktop")]
+        let changed = changed || budget_changed;
         if !changed && (!memory.compile_paused || previous.rss_bytes == memory.rss_bytes) {
             return;
         }
@@ -37,7 +50,7 @@ impl Workbench {
         if let Some(canvas) = &self.session.canvas {
             canvas.update(cx, |v, cx| {
                 v.set_compile_paused(memory.compile_paused, memory.rss_bytes, cx);
-                if previous.pressure != memory.pressure {
+                if previous.pressure != memory.pressure || budget_changed {
                     self.apply_preview_budget(v, cx);
                     cx.notify()
                 }
@@ -109,7 +122,7 @@ const SHELL: f32 = 2. * (PADDING + 1.);
 #[derive(Default)]
 pub(super) struct HudDetails {
     inflight: bool,
-    sampler: ProcessSampler,
+    sampler: Option<sysinfo::System>,
     processes: Vec<Process>,
     refreshed: Option<Instant>,
     over_budget: bool,
@@ -204,18 +217,10 @@ struct Process {
     rss: u64,
 }
 
-#[derive(Default)]
-struct ProcessSampler {
-    system: Option<sysinfo::System>,
-    query: Option<ProcessQuery>,
-    executable: Option<PathBuf>,
-    children: Vec<sysinfo::Pid>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct ProcessQuery {
     service: Option<u32>,
-    harness: Option<(String, Option<PathBuf>)>,
+    harness: Option<u32>,
     generation: u64,
 }
 
@@ -227,126 +232,63 @@ impl ProcessQuery {
                 .project
                 .as_ref()
                 .and_then(|p| p.lsp.as_ref())
-                .and_then(|l| l.process_id()),
-            harness: s
-                .settings
-                .current_profile()
-                .filter(|_| s.live.connected())
-                .map(|p| (p.adapter_id.clone(), p.executable_path.clone())),
+                .and_then(typeditor_core::lsp::LspClient::pid),
+            harness: s.live.pid(),
             generation: s.live.generation,
         })
     }
 
-    // Discovery, filesystem access and all sysinfo work stay in the background task.
-    fn sample(&self, cache: &mut ProcessSampler) -> Vec<Process> {
-        use sysinfo::{
-            Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
-        };
-        use typeditor_ai::HarnessRegistry;
+    fn sample(&self, cache: &mut Option<sysinfo::System>) -> Vec<Process> {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
-        let app = Pid::from_u32(std::process::id());
-        let service = self.service.map(Pid::from_u32);
-        let discover = cache.query.as_ref() != Some(self);
-        if cache.query.as_ref().and_then(|q| q.harness.as_ref()) != self.harness.as_ref() {
-            cache.executable = self.harness.as_ref().and_then(|(adapter, path)| {
-                path.clone()
-                    .or_else(|| {
-                        HarnessRegistry::with_builtins()
-                            .get(adapter)?
-                            .detect()
-                            .map(|d| d.executable_path)
-                    })?
-                    .canonicalize()
-                    .ok()
-            });
+        let app = std::process::id();
+        let mut pids = vec![Pid::from_u32(app)];
+        for pid in [self.service, self.harness]
+            .into_iter()
+            .flatten()
+            .map(Pid::from_u32)
+        {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
         }
-        let executable = &cache.executable;
-        if cache.system.is_none() {
-            cache.system = System::new().ok();
+        // A partial refresh does not discard handles outside the requested set.
+        if cache
+            .as_ref()
+            .is_none_or(|s| s.processes().keys().any(|pid| !pids.contains(pid)))
+        {
+            *cache = System::new().ok();
         }
-        let Some(system) = cache.system.as_mut() else {
+        let Some(system) = cache.as_mut() else {
             return Vec::new();
         };
-        let mut pids = vec![app];
-        pids.extend(service);
-        let mut kind = ProcessRefreshKind::nothing().without_tasks();
-        if !discover {
-            pids.extend_from_slice(&cache.children);
-        } else if executable.is_some() {
-            // LiveSession exposes no PID. Discover the parent graph without reading
-            // arguments or opening executables of unrelated processes.
-            system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-            let mut descendants = HashMap::<Pid, Vec<Pid>>::new();
-            for (&pid, process) in system.processes() {
-                if pid != app
-                    && Some(pid) != service
-                    && let Some(parent) = process.parent()
-                {
-                    descendants.entry(parent).or_default().push(pid);
-                }
-            }
-            let mut pending = vec![app];
-            while let Some(parent) = pending.pop() {
-                if let Some(children) = descendants.remove(&parent) {
-                    pids.extend_from_slice(&children);
-                    pending.extend(children);
-                }
-            }
-            kind = kind
-                .with_exe(UpdateKind::Always)
-                .with_cmd(UpdateKind::Always);
-        }
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&pids),
             true,
-            kind.with_memory(),
+            ProcessRefreshKind::nothing().without_tasks().with_memory(),
         );
-        if discover {
-            cache.query = Some(self.clone());
-        }
-        let mut processes = Vec::new();
-        cache.children.clear();
-        let mut assistant = std::collections::HashSet::new();
-        // Parents precede their children. Each PID contributes to at most one group.
-        for pid in pids {
-            let Some(p) = system.process(pid) else {
-                continue;
-            };
-            if matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie) {
-                continue;
-            }
-            let kind = if pid == app {
-                ProcessKind::App
-            } else if p.parent() == Some(app) && service == Some(pid) {
-                ProcessKind::Tinymist
-            } else if p.parent().is_some_and(|parent| assistant.contains(&parent))
-                || (p.parent() == Some(app)
-                    && executable.as_ref().is_some_and(|path| is_harness(p, path)))
-            {
-                assistant.insert(pid);
-                cache.children.push(pid);
-                ProcessKind::Assistant
-            } else {
-                continue;
-            };
-            processes.push(Process {
-                kind,
-                pid: pid.as_u32(),
-                rss: p.memory(),
-            });
-        }
-        processes.sort_unstable_by_key(|p| (p.kind, p.pid));
-        processes
+        pids.into_iter()
+            .filter_map(|pid| {
+                let p = system.process(pid)?;
+                if matches!(p.status(), ProcessStatus::Dead | ProcessStatus::Zombie) {
+                    return None;
+                }
+                let pid = pid.as_u32();
+                let kind = if pid == app {
+                    ProcessKind::App
+                } else if Some(pid) == self.service {
+                    ProcessKind::Tinymist
+                } else {
+                    ProcessKind::Assistant
+                };
+                Some(Process {
+                    kind,
+                    pid,
+                    rss: p.memory(),
+                })
+            })
+            .collect()
     }
-}
-
-fn is_harness(process: &sysinfo::Process, executable: &Path) -> bool {
-    // A script (including a Windows .cmd launcher) runs under its interpreter.
-    process.exe().and_then(|p| p.canonicalize().ok()).as_deref() == Some(executable)
-        || process.cmd().iter().take(6).any(|arg| {
-            let path = Path::new(arg);
-            path.is_absolute() && path.canonicalize().ok().as_deref() == Some(executable)
-        })
 }
 
 fn resources(processes: &[Process]) -> [Option<u64>; 3] {
@@ -907,6 +849,7 @@ fn pressure_policy_distinguishes_thumbnail_and_prefetch_admission() {
         let (budget, p) = preview_budget(
             MemoryStatus {
                 pressure,
+                available_bytes: 2 << 30,
                 ..Default::default()
             },
             384,
@@ -915,6 +858,13 @@ fn pressure_policy_distinguishes_thumbnail_and_prefetch_admission() {
             (budget, p.allow_prefetch, p.allow_thumbnails),
             (mb, prefetch, thumbs)
         );
+    }
+    for (available_mib, expected) in [(0, 192), (512, 256), (1024, 384)] {
+        let memory = MemoryStatus {
+            available_bytes: available_mib << 20,
+            ..Default::default()
+        };
+        assert_eq!(preview_budget(memory, 384).0, expected);
     }
 }
 
@@ -964,10 +914,10 @@ fn process_sampling_requires_a_running_child() -> std::io::Result<()> {
         .spawn()?;
     let mut query = ProcessQuery {
         service: None,
-        harness: Some(("custom".into(), Some(executable))),
+        harness: Some(child.id()),
         generation: 0,
     };
-    let mut cache = ProcessSampler::default();
+    let mut cache = None;
     let live = query.sample(&mut cache);
     let repeated = query.sample(&mut cache);
     query.service = Some(child.id());

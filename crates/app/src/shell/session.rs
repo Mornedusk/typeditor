@@ -228,7 +228,7 @@ impl Workbench {
         self.nav.settled = None;
         self.activity.perf = PerfSnapshot::default();
         self.activity.hud = None;
-        self.activity.memory = MemoryStatus::default();
+        self.activity.memory = p.compiler.memory_status();
         self.session.drawer = Drawer::default();
         self.session.export = Export::default();
         self.layout.tab_strip.invalidate();
@@ -236,9 +236,9 @@ impl Workbench {
         p.start_lsp(self.settings.lsp_config(), cx);
         if !retain {
             self.nav.history = title::History::default();
+            self.set_active_tab(None, cx);
             self.session.tabs.clear();
             self.clear_media(w, cx);
-            self.session.active = None;
         }
         for t in &mut self.session.tabs {
             t.view.update(cx, |v, cx| {
@@ -285,6 +285,7 @@ impl Workbench {
         };
         let view = cx.new(|cx| EditorView::new(doc.doc, &self.settings.editor_theme(), w, cx));
         view.update(cx, |v, cx| {
+            v.set_active(false, cx);
             v.set_build(p.wanted, cx);
             v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
             self.style_editor(v, w, cx);
@@ -854,10 +855,14 @@ impl Workbench {
             p.tab_task(cx, move |vfs| vfs.release_clean(id)).detach();
         }
         self.nav.history.remove(TabId::Text(id));
+        let closing_active = self.session.active == Some(TabId::Text(id));
+        if closing_active {
+            self.set_active_tab(None, cx);
+        }
         self.layout.tab_strip.invalidate();
         self.session.tabs.retain(|t| t.id != id);
         self.search_changed(cx);
-        if self.session.active == Some(TabId::Text(id)) {
+        if closing_active {
             self.select_remaining(w, cx);
         }
         cx.notify()

@@ -104,6 +104,14 @@ struct Chunk {
     stale: bool,
 }
 
+#[cfg(debug_assertions)]
+impl EditorView {
+    /// Inspect actual image leases in cross-crate GPUI atlas regressions.
+    pub fn debug_minimap_images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
+        self.chrome.map.chunks.values().map(|chunk| &chunk.image)
+    }
+}
+
 struct Job {
     key: Key,
     cached: bool,

@@ -377,6 +377,10 @@ impl Workbench {
     fn new(settings: Settings, tr: I18nBundle, w: &mut Window, cx: &mut Cx) -> Self {
         let theme = settings.theme();
         cx.on_release(|s, cx| {
+            if s.session.project.is_some() {
+                typeditor_core::compiler::register_child_pid(None);
+            }
+            s.set_active_tab(None, cx);
             s.assistant.chat.math.retire(None, cx);
             for tab in s.session.media.drain(..) {
                 tab.retire_image(None, cx);

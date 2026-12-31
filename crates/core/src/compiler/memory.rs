@@ -68,6 +68,8 @@ pub enum Pressure {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MemoryStatus {
     pub rss_bytes: Option<u64>,
+    /// Host RAM available at the last maintenance sample.
+    pub available_bytes: u64,
     pub pressure: Pressure,
     pub compile_paused: bool,
     pub last_eviction: Option<(usize, Duration)>,
@@ -278,10 +280,12 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
         if projects == 0 {
             next = None;
         } else if sample {
-            let rss = sys
-                .as_mut()
-                .ok()
-                .and_then(|sys| sample_rss(sys, CHILD_PID.load(Ordering::Relaxed)));
+            let rss = sys.as_mut().ok().and_then(|sys| {
+                let rss = sample_rss(sys, CHILD_PID.load(Ordering::Relaxed));
+                sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+                policy.status.available_bytes = sys.available_memory();
+                rss
+            });
             let transition = policy.sample(now, rss, idle);
             next = policy.next_check(now);
             age = age.into_iter().chain(transition).min();

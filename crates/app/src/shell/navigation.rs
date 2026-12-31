@@ -569,6 +569,18 @@ impl Workbench {
     pub(super) fn activate(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
         self.select_tab(TabId::Text(id), w, cx);
     }
+    pub(super) fn set_active_tab(&mut self, next: Option<TabId>, cx: &mut App) {
+        if self.session.active == next {
+            return;
+        }
+        if let Some(view) = self.editor() {
+            view.update(cx, |v, cx| v.set_active(false, cx));
+        }
+        self.session.active = next;
+        if let Some(view) = self.editor() {
+            view.update(cx, |v, cx| v.set_active(true, cx));
+        }
+    }
     pub(super) fn select_tab(&mut self, id: TabId, w: &mut Window, cx: &mut Cx) {
         if let Some(TabId::Text(old)) = self.session.active
             && TabId::Text(old) != id
@@ -578,7 +590,7 @@ impl Workbench {
         self.nav.history.visit(id);
         self.nav.nav_serial += 1;
         self.stop_follow(cx);
-        self.session.active = Some(id);
+        self.set_active_tab(Some(id), cx);
         self.sync_search_target(w, cx);
         self.layout.temporary = false;
         if self.layout.preset == LayoutPreset::Review
@@ -1001,7 +1013,7 @@ impl Workbench {
                 return;
             };
             let compiler = p.compiler.clone();
-            let engine = match RenderEngine::new(self.settings.budget) {
+            let engine = match RenderEngine::new(self.preview_budget_mib()) {
                 Ok(e) => e,
                 Err(e) => {
                     self.notify_error(K::PreviewUnavailable, e, cx);
@@ -1016,6 +1028,8 @@ impl Workbench {
                 v.command(PreviewCommand::SetSync(self.settings.sync()));
                 self.settings.configure_canvas(v);
                 self.apply_preview_budget(v, cx);
+                let memory = self.activity.memory;
+                v.set_compile_paused(memory.compile_paused, memory.rss_bytes, cx);
                 if self.settings.spread || self.layout.preset == LayoutPreset::Review {
                     v.command(PreviewCommand::SetMode(PreviewViewMode::TwoPageSpread))
                 }

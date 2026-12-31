@@ -174,6 +174,9 @@ impl Connection {
     pub fn connected(&self) -> bool {
         self.port.is_some() && !self.connecting
     }
+    pub fn pid(&self) -> Option<u32> {
+        self.port.as_ref().and_then(LiveSession::pid)
+    }
     pub fn send(&mut self, cmd: Cmd) -> bool {
         match self
             .port

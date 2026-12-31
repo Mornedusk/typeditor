@@ -113,6 +113,7 @@ impl Project {
     pub(super) fn start_lsp(&mut self, config: LspConfig, cx: &mut Cx) {
         let client = LspClient::start(self.root(), config);
         let events = client.subscribe_events();
+        typeditor_core::compiler::register_child_pid(client.pid());
         let _ = client.set_main_file(Some(self.root().join(self.main())));
         self.lsp = Some(client.clone());
         let epoch = self.wanted.project_epoch;
@@ -155,13 +156,19 @@ impl Project {
             while let Ok((telemetry, entries)) = updates.recv().await {
                 if !view
                     .update(cx, |s, cx| {
-                        if s.session
+                        let Some(project) = s
+                            .session
                             .project
                             .as_ref()
-                            .is_none_or(|p| p.wanted.project_epoch != epoch)
-                        {
+                            .filter(|p| p.wanted.project_epoch == epoch)
+                        else {
                             return false;
-                        }
+                        };
+                        // Re-read the live PID after the epoch fence. Queued journal
+                        // entries can outlive the process that emitted them.
+                        typeditor_core::compiler::register_child_pid(
+                            project.lsp.as_ref().and_then(LspClient::pid),
+                        );
                         let drawer = &mut s.session.drawer;
                         drawer.service.update(
                             telemetry,

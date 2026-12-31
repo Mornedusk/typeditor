@@ -26,6 +26,8 @@ WindowFrame
 
 每个面板按 `IslandFrame → PaneHeader + PaneViewport` 组织。`crates/theme/src/contracts/mod.rs` 定义 `ISLAND_GAP = 6`、`PANE_PADDING_X = 8` 和 `WORKSPACE_MIN_HEIGHT = 160`。`crates/theme/src/tokens/chrome.rs` 定义 `PANE_TITLE_X = 12`。内容与标题分别沿对应基线对齐。
 
+`navigation.rs` 统一切换活动标签。切换至媒体、移除文本标签或关闭工程时，先停用原编辑器，释放其缩略图栏纹理。`project.rs` 用 `DiskStamp` 保存上次确认的磁盘长度和 BLAKE3 摘要。重新绑定工程时校验基线，仅传递本地修改，避免为磁盘版本再保留一份 Rope。
+
 ### 四个调整边界
 
 `pane_grid.rs` 中 `Dock::preferred` 按完整窗口宽 W、高 H 计算自动值。`PaneGrid::solve` 约束可用空间，`Workbench::solve_grid` 将结果与当前动效槽位合并。窗口暂时缩小不会覆盖用户尺寸偏好。
@@ -76,6 +78,10 @@ WindowFrame
 | `drawer.rs`、`lsp_panel.rs` | Tinymist LSP 页展示实时服务日志，References 页展示引用结果。各页独立维护滚动位置。 |
 | `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。按钮点击区域高 24，焦点框高 18，垂直居中，四边至少留 4 px 光晕净空。仅文字层截断溢出内容。左侧仅保留诊断和导出期间的进度入口，主入口切换位于标题栏和菜单。右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
 
+`workspace_search.rs` 仅在搜索面板可见时启动查询，隐藏后取消在途任务。隐藏期间的修改只标记结果过期，重开时刷新。仅未保存标签提供缓冲区快照，“仅打开的文件”模式另传干净标签的路径。
+
+`chat/live.rs` 用 LRU 最多保留 8 个非活动会话。切换时保存消息、草稿内容、引用和审阅数据，释放输入控件、订阅和渲染缓存。
+
 状态栏左侧和活动栏的 Problems 入口共用当前项目最近一次发布并完成去重的诊断计数。编辑、等待编译、编译中及新诊断后台整理期间均保留上次计数，包括零值。新计数就绪后两个入口一起更新。
 
 右端性能按钮始终优先显示最近的 UI 帧耗时和预览缓存占用。帧耗时小于 10 ms 时保留一位小数，其余取整。颜色按舍入前的值判断，≤ 3.5 ms 用 Emerald，> 3.5 且 ≤ 8.3 ms 用 Amber，> 8.3 ms 用 Crimson。首个有效帧样本到达前，以中性色显示上次编译的整数毫秒值，两项均缺失时显示未测量。
@@ -90,6 +96,8 @@ WindowFrame
 
 ### 分层设置
 
+`settings/ui.rs` 的 `SettingsModalView` 是独立的 GPUI 实体。搜索输入、事件订阅与字体枚举任务随弹窗释放，退场动画只保留绘制所需的过滤和滚动状态。
+
 | 实现 | 约束与交互 |
 |---|---|
 | `settings/ui.rs` · `SheetLayout::new` | 设计尺寸 968×688。外宽 `D = min(W − 32, 968)`。当 D ≥ 680，导航宽 `clamp(round(0.24D), 220, 240)`，否则改为搜索框旁的分类菜单。 |
@@ -100,6 +108,8 @@ WindowFrame
 | `settings/ui.rs` · 页脚 | 左侧 26 高 R4 次级重置键恢复当前页，使用 `combo_bg` 与 `control_border`。右侧同高 Done 主按钮按静止、悬停、按下三态取色。 |
 
 `settings/mod.rs` 按物理 RAM 选择新配置的 `preview_cache_mib`。未知或 ≤ 6 GiB 取 256 MiB，超过 6 至 10 GiB 取 384 MiB，超过 10 至 20 GiB 取 512 MiB，超过 20 GiB 取 1,024 MiB。`render_workers: Option<usize>` 默认 Auto（JSON `null`），按可用逻辑核数的一半向上取整并限制到 2–6，手动选择为 1–6。
+
+运行时 `perf_hud.rs` 按[内存反馈](02-core-vfs-compiler-and-export.md#内存反馈与后台回收)收缩和恢复画布预算。设置值仅决定上限，压力变化不改写用户配置。
 
 `layout_schema` 从 0 或 1 迁入 2 时，仅在 RAM > 10 GiB 时升级旧的 256 MiB 默认值，仅在可用逻辑核数 ≥ 4 时把旧值 2 改为 Auto。版本 2 保留之后明确选择的数值。
 
@@ -130,7 +140,7 @@ WindowFrame
 | 进程 RSS 分段 | 采样范围 | 色源 |
 |---|---|---|
 | Typeditor | 主进程 | Blue |
-| Tinymist LSP | 匹配服务 PID 的直接子进程 | Teal |
-| 助手 | 匹配已连接适配器程序或脚本路径的直接子进程及其后代 | Violet |
+| Tinymist LSP | 当前工程 `LspClient::pid()` 指向的进程 | Teal |
+| 助手 | `LiveSession::pid()` 指向的直接子进程 | Violet |
 
-开启详细信息时，后台采样活动进程。每个 PID 仅归入一组，进程表列出 PID 和 RSS。主进程可测时显示已知 RSS 之和，分段按各组占比分配，缺少主进程样本时总量显示未测量。该指标可能包含跨进程共享页。预览缓存与逻辑显存都不计入 RSS 分段。
+开启详细信息时，后台复用 `sysinfo::System`，仅刷新当前已知 PID。进程退出或切换后丢弃旧句柄和过期采样。每个 PID 仅归入一组，进程表列出 PID 和 RSS。主进程可测时显示已知 RSS 之和，分段按各组占比分配，缺少主进程样本时总量显示未测量。该指标可能包含跨进程共享页。预览缓存与逻辑显存都不计入 RSS 分段。

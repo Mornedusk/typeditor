@@ -747,6 +747,45 @@ fn aliased_workspace_paths_reuse_text_and_media_tabs_and_preserve_jumps() -> gpu
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn switching_tabs_retires_outgoing_minimap_images_and_rebuilds_on_return() {
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(&"first\n".repeat(300));
+    v.simulate_resize(gpui::size(gpui::px(2400.), gpui::px(900.)));
+    v.run_until_parked();
+    let images = |v: &mut gpui::VisualTestContext| {
+        v.update(|w, cx| {
+            let editor = shell.read(cx).editor().unwrap();
+            let images = editor
+                .read(cx)
+                .debug_minimap_images()
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(images.iter().any(|image| w.has_image_atlas_entry(image)));
+            (editor, images)
+        })
+    };
+    let (first, old) = images(&mut v);
+    let chapter = dir.0.join("src/chapter.typ");
+    v.update(|w, cx| shell.update(cx, |s, cx| s.navigate(chapter, None, w, cx)));
+    v.run_until_parked();
+    let (second, other) = images(&mut v);
+    assert_ne!(first, second);
+    v.update(|w, cx| {
+        assert_eq!(first.read(cx).debug_minimap_images().count(), 0);
+        assert!(old.iter().all(|image| !w.has_image_atlas_entry(image)));
+        shell.update(cx, |s, cx| s.activate(s.session.tabs[0].id, w, cx));
+    });
+    v.run_until_parked();
+    assert_eq!(images(&mut v).0, first);
+    v.update(|w, cx| {
+        assert_eq!(second.read(cx).debug_minimap_images().count(), 0);
+        assert!(other.iter().all(|image| !w.has_image_atlas_entry(image)));
+    });
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn tab_history_works_without_title_bar_arrows() {
     use super::settings::Label;
     let _lane = WORKFLOW.lock();

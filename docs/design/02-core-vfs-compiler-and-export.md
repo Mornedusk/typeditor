@@ -1,5 +1,5 @@
 - **Scope**: 工程输入、构建发布、内存、工作区搜索、导出与 Tinymist 生命周期。
-- **Authoritative Code**: `8213347` · `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/export/src/engine/`。
+- **Authoritative Code**: `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/export/src/engine/`。
 - **Supersedes**: 原设计文档 04 §3–4、05 §1–2、17 核心语言服务生命周期。
 
 # 02 · 工程快照、编译与输出
@@ -8,7 +8,9 @@
 
 `crates/core/src/vfs/mod.rs` 的 `Vfs` 为每个入口和配置维护持久根。`Files = rpds::HashTrieMapSync<FileId, Arc<FileVersion>>`，冻结时共享未变节点。写入在 `state` 锁内串行提交。磁盘操作需要双锁时，顺序固定为 `io → state`，磁盘读取在 `state` 锁外完成。`Vfs::apply_edit` 只更新内存，解析延迟到读取 `Source` 时。
 
-`crates/core/src/vfs/resources.rs` 按需发现系统字体元数据。`shared_font_store()` 首次访问会初始化系统和嵌入字体库。自定义路径优先，系统字型通过索引复用。`FontCache` 以 `(规范化路径, BLAKE3 指纹)` 作为文件代次（`Generation`）弱引用 `FontFile` 与 `FontStore`；同一代次下多个字型共享 `Mutex<Option<Bytes>>` 延迟读取的文件字节，读取时校验内容指纹，瞬态失败或文件被替换时不污染缓存并允许重试。关闭系统字体发现时只使用配置路径与嵌入字体。
+`vfs/resources.rs` 通过 `shared_font_store()` 共享系统与嵌入字体。系统发现的字体只有在解析真实路径、确认属于操作系统管理的字体目录后才尝试只读映射。映射失败或来源不受信任时读取自有字节。自定义字体优先，按规范路径和 BLAKE3 指纹区分代次，延迟加载时复核指纹。
+
+`vfs/assets.rs` 按内容摘要复用二进制资源，单工程 LRU 上限 64 MiB，超过 8 MiB 的单文件绕过缓存。冻结版本保留摘要，未命中时重新验证路径、磁盘稳定性和内容。解析 `.typ` 后释放多余的原始字节。
 
 | 操作 | 前置条件与状态变化 |
 | --- | --- |
@@ -40,21 +42,21 @@
 
 ## 内存反馈与后台回收
 
-[全局预算](01-architecture-and-baselines.md)给出基于物理 RAM 的软阈值及四个压力水位公式。`crates/core/src/compiler/memory.rs` 对有活动工程的进程每 1 s 采样 RSS。无法获取 RAM 总量时使用公式下限。
+[全局预算](01-architecture-and-baselines.md)列出物理 RAM 对应的水位。`compiler/memory.rs` 在工程打开、编译结束、语言服务 PID 变化或收到回收请求时，采样主进程与已注册 Tinymist 的 RSS 及主机可用内存。仅在确认压力或等待恢复时定时复核。预览预算为 `min(配置值, max(192 MiB, 可用内存 / 2))`，按整 MiB 向下取整。
 
 | 压力 | 进入与恢复 | `MemoryStatus` 准入策略及 `typst::comemo::evict` |
 | --- | --- | --- |
-| `Normal` | 初始状态。RSS 连续 10 s 低于 `normal` 可直接恢复 | 使用配置预算，编译尝试结束后 `evict(2)`。RSS ≥ `soft` 时改为 `evict(1)`，空闲向上越过软阈值时也执行一次 |
-| `Warning` | 连续两次采样 ≥ `warning`，或从临界状态连续 10 s 低于 `recover` 且尚未恢复正常 | 预览预算取配置与 192 MiB 的较小值，禁用缩略图。编译结束后 `evict(1)`，空闲进入时也执行 |
-| `Critical` | 单次采样 ≥ `critical` 即进入，再次处于临界水位暂停普通构建，`Refresh` 可强制执行 | 延续警告限制并禁止预取与导出。进入时 `evict(0)`，临界期间不逐次驱逐 |
+| `Normal` | 初始状态。RSS 连续 10 s 低于 `normal` 可直接恢复 | 编译结束后 `evict(10)`，RSS ≥ `soft` 时改为 `evict(2)`，空闲向上越过软阈值时也执行一次 |
+| `Warning` | 连续两次采样 ≥ `warning`，或从临界状态连续 10 s 低于 `recover` 且尚未恢复正常 | 预览上限 192 MiB，禁用缩略图，VFS 二进制缓存裁至 16 MiB。编译结束后 `evict(1)`，空闲进入时也执行 |
+| `Critical` | 单次采样 ≥ `critical` 即进入，再次处于临界水位暂停普通构建，`Refresh` 可强制执行 | 延续警告限制，禁止预取与导出，清空 VFS 二进制缓存。进入时和编译结束后 `evict(0)` |
 
-缩放或改变有效密度的调整结束后，预览在工作队列排空时调用 `compiler::request_comemo_evict(1)`。`process.rs` 以原子最小值合并待处理年龄，向现有维护线程投递事件，在后台回收 `typst-render` 的 `build_texture` 等记忆化结果。调用方不创建编译器，也不等待驱逐。
+预览缩放或改变有效密度后等待队列排空，PNG 与 SVG 导出等待编码线程全部退出，再请求 `request_comemo_evict(1)`。编辑器每 32 次实际公式微编译请求 `request_comemo_evict(2)`，含失败与重试。`compiler/process.rs` 按最小年龄合并请求，交由维护线程执行。
 
-`crates/core/src/compiler/retire.rs` 与维护线程持有已替换发布、文档、索引及冻结世界的引用。仍有待回收对象时至多等待 100 ms 再检查，外部租约释放后在后台析构。最后一个工程关闭且 Typst 引用排空时 `evict(0)`。`crates/editor/src/view/math.rs` 独立累计实际微编译次数，含失败和重试，每 32 次 `evict(5)`，缓存命中不计。
+`crates/core/src/compiler/retire.rs` 与维护线程持有已替换发布、文档、索引及冻结世界的引用。仍有待回收对象时至多等待 100 ms 再检查，外部租约释放后在后台析构。最后一个工程关闭且 Typst 引用排空时 `evict(0)`。
 
 ## 工作区搜索与替换
 
-1. `crates/core/src/search/mod.rs`、`crates/core/src/search/files.rs` 先按路径归并所有打开缓冲区（含未修改标签），再用 `ignore::WalkParallel` 遍历未覆盖的磁盘文件。两类输入遵守同一组路径过滤。`crates/core/src/search/pattern.rs` 以 `grep-searcher` 扫描，结果保存 UTF-8 范围和完整内容的 BLAKE3 摘要。
+1. `crates/core/src/search/mod.rs`、`crates/core/src/search/files.rs` 按路径归并工作台传入的未保存缓冲区，再用 `ignore::WalkParallel` 遍历未覆盖的磁盘文件。两类输入遵守同一组路径过滤。`crates/core/src/search/pattern.rs` 以 `grep-searcher` 扫描，结果保存 UTF-8 范围和完整内容的 BLAKE3 摘要。
 2. `crates/core/src/search/replace.rs` 对用户选定范围重新匹配。正则替换支持编号、命名与带括号的捕获引用及 `$$` 转义。展开后按 Preserve Case 迁移全大写、全小写或首字母大写，混合及无大小写文本保持展开结果。
 3. 校验根目录、重复路径、内容摘要和选中范围。打开文件通过 `updated_overlays` 返回，未打开文件先暂存，逐个改名前再校验路径及摘要后 `persist`。原子性限于单个文件，后续失败不会撤销已经提交的文件。
 
@@ -76,11 +78,12 @@
 | --- | --- |
 | 打包 | `scripts/build-tinymist.ps1`、`scripts/build-tinymist.sh` 固定 v0.15.14、提交 `6675f020fad3fd9405a172041dbc7b03ee7797e2`。生成的 `tinymist.version` 记录版本、提交与二进制 SHA-256 |
 | 解析 | `crates/core/src/lsp/locate.rs` 要求非空 `override_path` 为已有文件的绝对路径，失败即 `Unavailable`。未指定时依次检查应用同目录和相邻 `bin/`。调试与测试可检查 `target/sidecar/`，测试还可指定 `TYPEDITOR_TINYMIST_PATH`。不搜索 `PATH` |
-| 启动 | `crates/core/src/lsp/session.rs`、`crates/core/src/lsp/session/rpc.rs` 执行 `Starting → initialize → initialized`，握手限 15 s。核对服务名 `tinymist`，随附版本严格匹配，显式路径允许 0.15.x。协商 UTF-8 或默认 UTF-16，先打开依赖再打开主文件，固定入口后进入 `Ready` |
+| 启动 | `crates/core/src/lsp/session.rs`、`crates/core/src/lsp/session/rpc.rs` 执行 `Starting → initialize → initialized`，握手限 15 s。核对服务名 `tinymist`，随附版本严格匹配，显式路径允许 0.15.x。优先协商 UTF-8，默认 UTF-16，先打开依赖再打开主文件，固定入口后进入 `Ready` |
 | 运行 | `crates/core/src/lsp/mod.rs` 的命令队列容量 128，满时立即返回 `LspError::Busy`。查询从创建起限 10 s。`crates/core/src/lsp/request.rs` 的未完成请求析构时取消。`crates/core/src/lsp/session/queries.rs` 在同文件同逻辑方法请求替换、取消或超时时对已发出的未决 ID 发送 `$/cancelRequest` |
+| 文本同步 | `session/sync.rs` 遵循服务端 `textDocumentSync`。增量模式以先前发送的 Rope 为基准，按字符边界剔除公共前后缀，只发送变化区间。全文模式发送完整快照，禁用模式跳过变更通知 |
 | 功能配置 | `session/rpc.rs` 发送 `semanticTokens: "disable"` 与 `lint: {"enabled":false}`。语法着色由编辑器承担 |
 | 行内提示 | `inlay_hints` 只请求 `textDocument/inlayHint`。`inferred_type_hints` 独立解析请求范围开头最多 64 KiB，最多为 24 个 `let` 绑定查询 hover 签名。类型查询使用独立取消键，避免打断光标悬停和其他文件 |
 | 写入 | `crates/core/src/lsp/decode/workspace.rs` 校验服务端文档版本，将范围转换为半开 UTF-8 字节区间，并计算 `LspFileTextEdit.base_digest`。`crates/app/src/shell/lsp_panel.rs` 重新计算目标内容的 BLAKE3，摘要不符时拒绝应用 |
 | 退出与恢复 | 禁用、`Failed` 或 `Unavailable` 时保留文档快照，配置更新或显式重启后重放。`shutdown` 与 `exit` 共用 900 ms 期限。`crates/core/src/lsp/process.rs`、`crates/core/src/lsp/process/windows.rs` 用 Unix 进程组或 Windows Job Object 清理进程树并等待子进程退出 |
 
-语言补全、签名、悬停和重构经 Tinymist。`typst-ide` 的查询范围限于内存 `PagedDocument` 的双向定位与标签分析。`crates/core/src/compiler/ide.rs` 在成功租约上执行 `jump_from_click`、`jump_from_cursor`，按字形簇细化原生 span 命中并枚举重复实例，返回前复核租约。`crates/core/src/compiler/index.rs` 调用 `analyze_labels`。交互接纳条件见[编辑、预览与语言服务](03-editor-preview-and-lsp-ux.md)。
+语言补全、签名、悬停和重构经 Tinymist。`compiler/ide.rs` 在成功租约上优先调用 `typst-ide`，按字形簇细化命中。正向定位无原生命中时才通过 `OnceLock` 构建并复用 `SyncMap`，反向回退只查点击页。返回前复核租约。交互接纳条件见[编辑、预览与语言服务](03-editor-preview-and-lsp-ux.md)。

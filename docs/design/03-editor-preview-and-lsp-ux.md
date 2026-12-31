@@ -1,5 +1,5 @@
 - **Scope**: 编辑投影、公式与语义替换、预览画布、双向同步及语言服务浮层。
-- **Authoritative Code**: `8213347` · `crates/editor/src/view/`、`crates/preview/src/layout/`、`crates/preview/src/canvas/`、`crates/app/src/shell/navigation.rs`。
+- **Authoritative Code**: `crates/editor/src/view/`、`crates/preview/src/layout/`、`crates/preview/src/canvas/`、`crates/app/src/shell/navigation.rs`。
 - **Supersedes**: 原设计文档 02、05 §3–4、09、17 §1–6。
 
 # 03 · 编辑、预览与语言服务交互
@@ -22,7 +22,7 @@
 
 `crates/editor/src/view/buffer.rs` 的 `History` 新建记录时清空重做栈，撤销队列从最早记录起裁剪至 512 项和 8 MiB，保留最后一项。`Entry::Local` 记录文本差异和前后选区。`Entry::Workspace(u64)` 为跨文件事务屏障，编辑器不能独自越过该项。
 
-1. 遇到屏障发出 `WorkspaceHistoryRequest`，`crates/app/src/shell/lsp_panel.rs` 核对工作区栈顶事务、目标文件与基线摘要，选择正向或逆向编辑。工作区历史独立限制为 32 项、64 MiB，同样保留最后一项。
+1. 遇到屏障发出 `WorkspaceHistoryRequest`，`crates/app/src/shell/lsp_panel.rs` 核对工作区栈顶事务、目标文件与基线摘要，选择正向或逆向编辑。工作区历史保存各文件前后摘要及 UTF-8 差量，剔除未改动的前后缀。撤销与重做移动同一记录，最多保留 32 项、8 MiB。
 2. `EditorView::apply_workspace_edits` 先检查重复视图、合成状态、版本上限及 UTF-8 边界，准备所有新 Rope。全部成功后才在同一轮提交并移动匹配的历史屏障。打开缓冲区成组提交。未打开文件预先暂存新内容及备份，逐文件复核路径和内容后改名发布。事务失败时，`DiskEdit` 仅在磁盘仍等于本次写入内容时尝试恢复备份。
 
 ## 三层公式与语义替换
@@ -44,7 +44,7 @@
 | LRU | `crates/editor/src/view/math/cache.rs` 的 BLAKE3 键包含环境身份、前置声明、公式、量化字号、前景色、行间模式与 `scale.to_bits()`。命中须再次验证依赖。最多 256 项、7.5 MiB，已借出的项固定，无法容纳时只返回结果 |
 | 独立片段 | `crates/editor/src/view/math_service.rs` 的 `MathSnippetCompiler` 独立处理 Typst 与 LaTeX。去除外层定界符后，Typst 表达式拒绝内嵌 `$` 或 `#`。LaTeX 在 MiTeX 转换前限制花括号及环境嵌套深度各 ≤ 48，转换后检查长度、数学 AST 和每处代码插值。`safe_call` 仅允许指定文本样式调用与受限 `math.equation` 参数形式 |
 
-`crates/editor/src/view/minimap.rs` 以 64 行为块，缓存 256 块（最多 16,384 行）。编辑后用 `stale` 标记受影响块，可绘制旧块保留至替换就绪，淘汰时调用 `cx.drop_image`。窗格宽度 < 520 px 时隐藏缩略图栏。`minimap/glyphs.rs` 与编辑器公式共用 `EMBEDDED_FONTS`，窄字符取嵌入轮廓，双宽 CJK 单元复用两种比例条掩码。启动和编辑均不扫描系统字体，图像缓冲在后台释放。
+`crates/editor/src/view/minimap.rs` 以 64 行为块，按可见范围加 4 块余量申请，最多 24 块。窗格宽度 < 520 px 时隐藏。活动页可保留旧块直到新图就绪。离开文本标签时 `EditorView::set_active(false, cx)` 重置缓存、释放图集条目并拒绝迟到的结果，返回时按当前视口重建。各标签共享字形缓存，缩略图栏和公式使用 `shared_font_store()`。
 
 ## 预览几何与像素身份
 
@@ -54,16 +54,16 @@
 | --- | --- |
 | 内容身份 | `crates/preview/src/layout/digest.rs` 以 BLAKE3 对页面绘制内容及纸张模式建立页面摘要（PageDigest，代码别名 `Digest = [u8; 32]`）。`crates/preview/src/contracts/mod.rs` 的 `RasterKey` 仅含 `page_digest`、`dpi_bucket`、`tile_rect`。滚动、拖动、构建和视口版本不参与像素身份 |
 | 显示与采样 | 纸面与反向点击共用精确布局及设备像素对齐边界，显示密度为 `p = (zoom × 96/72 × window_scale) as f32`。整页纹理按实际采样密度生成桶号与摘要，再缩至纸面。分块与 `demand_native` 使用精确设备密度。摘要包含 `typeditor/native/v1`、纸张模式对应的内容摘要及采样密度的 IEEE 位模式 |
-| 光栅后端 | `layout/raster/backend.rs` 定义内部 `RasterBackend`。调度器持有 `Arc<dyn RasterBackend>`，默认由 `TypstCpuBackend` 在工作线程执行整页、局部分块与缩略图绘制，返回预留尺寸的直通 BGRA |
+| 光栅后端 | `layout/raster/frame.rs` 遍历 Typst 帧，按绘制范围裁切并检查取消。`TypstCpuBackend` 输出直通 BGRA。`glyph_cache.rs` 为每轴使用 4 档亚像素位置，缓存预算 16 MiB。`pdf_assets.rs` 按内容、页号和所需长边复用 PDF 渲染结果，表面预算 128 MiB |
 | 整页与分块 | 整页像素 ≤ 32 MiB 且单边 ≤ 4,096 px 时优先一次绘制。超限，或长边 > 1,024 px 且最大嵌入图像的 `largest × p² × 12` 超过单线程暂存限额时，按纸面原点对齐的 1,024 px 网格分块。`crates/preview/src/layout/raster/patch.rs` 以纯 Rust 裁切图像和矢量绘制窗口。预检仍超限时细分并逐次减半，`MIN_EDGE = 128 px` |
-| 并发与优先级 | `layout/scheduler.rs` 以独立线程池隔离快道（文字、公式、驻留整页缩图）和慢道（冷绘含 PDF 的页面）。两道合计默认准入 `clamp(ceil(逻辑核数/2), 2, 6)`，慢道最多 3 项，给快道留出 64 MiB 暂存，总暂存 ≤ 256 MiB。可见需求按 LIFO 入栈，最多 64 项，跳过已满的通道。在途和就绪任务合计上限 8 |
+| 并发与优先级 | `layout/scheduler.rs` 以独立线程池隔离快道（文字、公式、驻留整页缩图、所需密度的 PDF 图像全部命中缓存的页面）和慢道（冷绘含 PDF 的页面）。两道合计默认准入 `clamp(ceil(逻辑核数/2), 2, 6)`，慢道最多 3 项，给快道留出 64 MiB 暂存，总暂存 ≤ 256 MiB。可见需求按 LIFO 入栈，最多 64 项，跳过已满的通道。在途和就绪任务合计上限 8 |
 
 ### 缩放、缩略图与唤醒
 
 - 窗格调整与缩放立即提交。首次选取满足 `D ≥ 1.25p` 的最小档 `D = 2^(k/2)`，相邻档相差 √2，通常留出 1.25–1.77 倍采样密度。达到 `0.88D` 即请求高一档，低于 `0.55D` 才降档。超出整页或暂存上限时逐档回退至不低于显示密度的可用档，必要时使用精确密度。正文底图只取驻留正文整页与覆盖缺口的较粗分块，禁止拉伸缩略图。令 `s = min(位图宽/显示宽, 位图高/显示高)`，分块按其完整页面尺寸计算。优先绘制代价最小者，缩小时代价为 `ln(s)`，放大时为 `-2 ln(s)`。即使跨多档放大也保留可用正文图。相邻块共享取整后的设备像素边界，按缺口裁切旧图，新覆盖绘制成功后才释放旧档。
 - 正文滚动条拖动或快速滚动时，立即取消过期任务并暂停预热。快道即时响应，含 PDF 的冷正文页在停止移动 50 ms 或松开鼠标后调度。拖动中冷页先按 `p` 绘制，松开后保留已绘制图像，待高采样档就绪再切换。
 - 正文可见页优先，随后从栏中心向外调度 `ThumbnailVisible`。前台空闲后以可见区为锚点，顺滚动方向优先、两侧交替，逐页串行预热正文，最多预测 64 页。每次完成后重查视口和预算，锚点变化即终止旧链，含新图的总费用不得超过目标预算的 70%。超大分块页只预测相邻区域。最后才调度 `ThumbnailWarm`，优先从驻留整页缩图。≤ 128 页时即使栏关闭也从当前页向外预热全部缩略图。更长文档仅在开栏时沿滚动方向多取 24 页，反向多取 8 页。换版时先取新缩略图或可复用整页，未就绪时沿用同页已绘制的驻留图。
-- `layout/raster/thumbnail.rs` 将缩略图长边固定为 `THUMB_EDGE = 320 px`。工作线程按两轴像素覆盖面积加权平均。普通页面冷绘长边为 960 px（3 倍）。页面帧树中含 PDF 图像时，冷绘长边为 2,560 px（8 倍），暂存预检超限则降至 1,920 px 或更小的可用尺寸。仅当驻留整页长边 ≥ 1,920 px 时才可将其用于含 PDF 页面的缩略图或临时底图，避免 Hayro 将密集细线扩成 1 px 后连成黑块。`canvas/thumbnails.rs` 按页号和选中态复用页码塑形结果。预览缩略图栏宽 120 px，行距 146 px。内容溢出时在右侧留出 10 px 的共享滚动条轨道，支持悬停、点击与拖动，独立于正文滚动。缩略图与页码在剩余区域居中；内容不溢出时隐藏滚动条。
+- `layout/raster/thumbnail.rs` 以 320 px 为目标长边，优先从长边 ≥ 640 px 的驻留整页按面积缩图。冷绘使用 960 px 中间图，PDF 页预检不通过时依次尝试 640 和 320 px。嵌入 PDF 按独立资源档位保留细线覆盖率。`canvas/thumbnails.rs` 按页号和选中态复用页码塑形结果。预览缩略图栏宽 120 px，行距 146 px。内容溢出时在右侧留出 10 px 的共享滚动条轨道，支持悬停、点击与拖动，独立于正文滚动。缩略图与页码在剩余区域居中。内容不溢出时隐藏滚动条。
 - 直通 BGRA 转换在 `alpha == 255` 时仅交换红蓝通道，每 4,096 个像素检查取消。索引进展与光栅完成通过事件唤醒，快速滚动冷却期按时唤醒，空闲时停止逐帧轮询。
 
 ### 缓存、提升与退役

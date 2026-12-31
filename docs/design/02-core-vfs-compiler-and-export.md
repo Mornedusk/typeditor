@@ -1,5 +1,5 @@
 - **Scope**: 工程输入、构建发布、内存、工作区搜索、导出与 Tinymist 生命周期。
-- **Authoritative Code**: `72fdb45` · `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/export/src/engine/`。
+- **Authoritative Code**: `8213347` · `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/export/src/engine/`。
 - **Supersedes**: 原设计文档 04 §3–4、05 §1–2、17 核心语言服务生命周期。
 
 # 02 · 工程快照、编译与输出
@@ -7,6 +7,8 @@
 ## VFS 与编辑事务
 
 `crates/core/src/vfs/mod.rs` 的 `Vfs` 为每个入口和配置维护持久根。`Files = rpds::HashTrieMapSync<FileId, Arc<FileVersion>>`，冻结时共享未变节点。写入在 `state` 锁内串行提交。磁盘操作需要双锁时，顺序固定为 `io → state`，磁盘读取在 `state` 锁外完成。`Vfs::apply_edit` 只更新内存，解析延迟到读取 `Source` 时。
+
+`crates/core/src/vfs/resources.rs` 按需发现系统字体元数据。`shared_font_store()` 首次访问会初始化系统和嵌入字体库。自定义路径优先，系统字型通过索引复用。`FontCache` 以规范化路径弱引用 `FontFile`，同一路径下多个字型共享 `OnceLock` 延迟读取的文件字节。关闭系统字体发现时只使用配置路径与嵌入字体。
 
 | 操作 | 前置条件与状态变化 |
 | --- | --- |
@@ -30,19 +32,23 @@
 | 发布 | `sequence` 递增，`ArcSwapOption<Published>` 一次替换发布、导航租约、搜索索引和图。成功创建 `PreviewSnapshot`，失败发布当前诊断并仅继承同 epoch 的 `last_success`。订阅者重读 `latest()` 并校验目标和序号 |
 | 取消与关闭 | 取消清空待执行目标并标记占用中的槽位，`newest` 维持单调。同步排版可继续运行，旧结果不得提交。关闭后停止接纳并异步回收 |
 
+`crates/core/src/compiler/index.rs` 对少于 16 页的文档串行提取尺寸与结构哈希。达到 16 页时在共享 Rayon 池中使用 `par_iter`，按物理页序收集 `PageMeta`，再由 `PageIndex::new` 串行构建前缀和。
+
 **调度公式**　`BuildTrigger::Initial` 与 `Refresh` 延迟 0 ms，手动刷新使用 `Refresh`。`Edit` 与 `ExternalChange` 的默认延迟为 250 ms。首个有效耗时初始化 `EWMA`，其后 `EWMA ← 0.75 × EWMA + 0.25 × compile_ms`。最近成功页数 ≥ 1,000 或 `EWMA ≥ 200 ms` 时取 `clamp(0.35 × EWMA, 250, 450) ms`。`Compiler::set_debounce(Some(delay))` 覆盖此策略，`None` 恢复自适应。重算待执行期限时保留首个请求时间，`due = min(last + delay, first + MAX_WINDOW)`，`MAX_WINDOW = 1,000 ms`。期限只约束合并等待。
 
-**读集提交点**　`crates/core/src/vfs/world.rs` 的 `validate_read_set` 在成功与失败路径均检查冻结世界归属、当前代次、文件版本指针及读取期间的新事件。确认稳定后，成功用主文件与本次读集替换依赖，失败将本次读集合入旧集合，保留修复错误所需的监听。
+**读集提交点**　`crates/core/src/vfs/world.rs` 的 `validate_read_set` 在成功与失败路径均检查冻结世界归属、当前代次、文件版本指针及读取期间的新事件。确认稳定后，成功用主文件与本次读集替换依赖，失败将本次读集合入旧集合，保留修复错误所需的监听。只有成功时才清理不再依赖、未修改、未转为 Rope 的非 `.typ` 原始资源，同时重置发现缓存。冻结世界持有旧快照，移除的资源在锁外释放。
 
 ## 内存反馈与后台回收
 
-[全局预算](01-architecture-and-baselines.md)给出基于物理 RAM 的四个水位公式。`crates/core/src/compiler/memory.rs` 对有活动工程的进程每 1 s 采样 RSS。无法获取 RAM 总量时使用公式下限。
+[全局预算](01-architecture-and-baselines.md)给出基于物理 RAM 的软阈值及四个压力水位公式。`crates/core/src/compiler/memory.rs` 对有活动工程的进程每 1 s 采样 RSS。无法获取 RAM 总量时使用公式下限。
 
 | 压力 | 进入与恢复 | `MemoryStatus` 准入策略及 `typst::comemo::evict` |
 | --- | --- | --- |
-| `Normal` | 初始状态。RSS 连续 10 s 低于 `normal` 可直接恢复 | 使用配置预算，编译尝试结束后 `evict(5)` |
-| `Warning` | 连续两次采样 ≥ `warning`，或从临界状态连续 10 s 低于 `recover` 且尚未恢复正常 | 预览预算取配置与 192 MiB 的较小值，禁用缩略图。编译结束后 `evict(2)`，空闲进入时也执行 |
+| `Normal` | 初始状态。RSS 连续 10 s 低于 `normal` 可直接恢复 | 使用配置预算，编译尝试结束后 `evict(2)`。RSS ≥ `soft` 时改为 `evict(1)`，空闲向上越过软阈值时也执行一次 |
+| `Warning` | 连续两次采样 ≥ `warning`，或从临界状态连续 10 s 低于 `recover` 且尚未恢复正常 | 预览预算取配置与 192 MiB 的较小值，禁用缩略图。编译结束后 `evict(1)`，空闲进入时也执行 |
 | `Critical` | 单次采样 ≥ `critical` 即进入，再次处于临界水位暂停普通构建，`Refresh` 可强制执行 | 延续警告限制并禁止预取与导出。进入时 `evict(0)`，临界期间不逐次驱逐 |
+
+缩放或改变有效密度的调整结束后，预览在工作队列排空时调用 `compiler::request_comemo_evict(1)`。`process.rs` 以原子最小值合并待处理年龄，向现有维护线程投递事件，在后台回收 `typst-render` 的 `build_texture` 等记忆化结果。调用方不创建编译器，也不等待驱逐。
 
 `crates/core/src/compiler/retire.rs` 与维护线程持有已替换发布、文档、索引及冻结世界的引用。仍有待回收对象时至多等待 100 ms 再检查，外部租约释放后在后台析构。最后一个工程关闭且 Typst 引用排空时 `evict(0)`。`crates/editor/src/view/math.rs` 独立累计实际微编译次数，含失败和重试，每 32 次 `evict(5)`，缓存命中不计。
 
@@ -71,7 +77,9 @@
 | 打包 | `scripts/build-tinymist.ps1`、`scripts/build-tinymist.sh` 固定 v0.15.14、提交 `6675f020fad3fd9405a172041dbc7b03ee7797e2`。生成的 `tinymist.version` 记录版本、提交与二进制 SHA-256 |
 | 解析 | `crates/core/src/lsp/locate.rs` 要求非空 `override_path` 为已有文件的绝对路径，失败即 `Unavailable`。未指定时依次检查应用同目录和相邻 `bin/`。调试与测试可检查 `target/sidecar/`，测试还可指定 `TYPEDITOR_TINYMIST_PATH`。不搜索 `PATH` |
 | 启动 | `crates/core/src/lsp/session.rs`、`crates/core/src/lsp/session/rpc.rs` 执行 `Starting → initialize → initialized`，握手限 15 s。核对服务名 `tinymist`，随附版本严格匹配，显式路径允许 0.15.x。协商 UTF-8 或默认 UTF-16，先打开依赖再打开主文件，固定入口后进入 `Ready` |
-| 运行 | `crates/core/src/lsp/mod.rs` 的命令队列容量 128，满时立即返回 `LspError::Busy`。查询从创建起限 10 s。`crates/core/src/lsp/request.rs` 的未完成请求析构时取消。`crates/core/src/lsp/session/queries.rs` 在同方法请求替换、取消或超时时对已发出的未决 ID 发送 `$/cancelRequest` |
+| 运行 | `crates/core/src/lsp/mod.rs` 的命令队列容量 128，满时立即返回 `LspError::Busy`。查询从创建起限 10 s。`crates/core/src/lsp/request.rs` 的未完成请求析构时取消。`crates/core/src/lsp/session/queries.rs` 在同文件同逻辑方法请求替换、取消或超时时对已发出的未决 ID 发送 `$/cancelRequest` |
+| 功能配置 | `session/rpc.rs` 发送 `semanticTokens: "disable"` 与 `lint: {"enabled":false}`。语法着色由编辑器承担 |
+| 行内提示 | `inlay_hints` 只请求 `textDocument/inlayHint`。`inferred_type_hints` 独立解析请求范围开头最多 64 KiB，最多为 24 个 `let` 绑定查询 hover 签名。类型查询使用独立取消键，避免打断光标悬停和其他文件 |
 | 写入 | `crates/core/src/lsp/decode/workspace.rs` 校验服务端文档版本，将范围转换为半开 UTF-8 字节区间，并计算 `LspFileTextEdit.base_digest`。`crates/app/src/shell/lsp_panel.rs` 重新计算目标内容的 BLAKE3，摘要不符时拒绝应用 |
 | 退出与恢复 | 禁用、`Failed` 或 `Unavailable` 时保留文档快照，配置更新或显式重启后重放。`shutdown` 与 `exit` 共用 900 ms 期限。`crates/core/src/lsp/process.rs`、`crates/core/src/lsp/process/windows.rs` 用 Unix 进程组或 Windows Job Object 清理进程树并等待子进程退出 |
 

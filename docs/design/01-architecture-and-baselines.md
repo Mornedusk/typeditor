@@ -1,5 +1,5 @@
 - **Scope**: 跨平台桌面 IDE 的依赖方向、并发边界、版本与全局预算。
-- **Authoritative Code**: `72fdb45` · `Cargo.toml`、`Cargo.lock`、`crates/core/src/contracts/document.rs`、`crates/bench/src/harness/cadence.rs` 及下表所列实现。
+- **Authoritative Code**: `8213347` · `Cargo.toml`、`Cargo.lock`、`crates/core/src/contracts/document.rs`、`crates/bench/src/harness/cadence.rs` 及下表所列实现。
 - **Supersedes**: 原设计文档 00、03、04 总览。
 
 # 01 · 系统架构与性能基线
@@ -13,7 +13,7 @@
 | 0 | `core` → ∅ | 文档契约、VFS、编译、搜索、定位与 LSP |
 | 0 | `theme` → ∅ | 主题契约、令牌与本地化。`gpui` 显式启用界面适配 |
 | 1 | `editor` → `core`, `theme` | `view` 管理编辑、投影和语义交互 |
-| 1 | `preview` → `core`, 可选 `theme` | `layout` 负责几何与光栅化，`canvas` 负责呈现 |
+| 1 | `preview` → `core`, 可选 `theme` | `layout` 负责几何与光栅化，`canvas` 负责呈现并启用 `core/compiler` 的后台回收 |
 | 1 | `sidebar` → `core`, `theme` | `panels` 提供工作区面板 |
 | 1 | `export` → `core` | `engine` 从成功快照编码并发布文件 |
 | 1 | `ai` → ∅ | 独立协议适配器与子进程管理 |
@@ -38,6 +38,10 @@ cargo tree --locked -p typeditor-theme --no-default-features
 | 预览与编辑后台 | 预览索引和光栅队列分离，`MAX_WORKERS = 6`。编辑器在 GPUI 后台执行器上串行复用视口公式编译器 | `crates/preview/src/layout/engine.rs`、`crates/editor/src/view/analysis.rs` |
 | 语言与助手进程 | 随附 Tinymist v0.15.14 提供 LSP。ACP、Codex App-Server 使用持久双向 JSON-RPC。Windows 用 Job Object，Unix 用进程组管理子树 | `crates/core/src/lsp/process.rs`、`crates/ai/src/adapters/process/`、`crates/ai/src/adapters/protocol/` |
 
+`vfs/resources.rs` 按路径共享字体文件，`FontStore` 按需加载字型。成功提交读集后，VFS 移除失去依赖的原始资源。`PageIndex` 从 16 页起在编译池并行计算结构哈希，再按页序累加高度。维护线程按内存水位执行 `comemo::evict(2)` 或 `evict(1)`，预览缩放或调整大小后经 `request_comemo_evict(1)` 合并回收请求。详见[核心服务](02-core-vfs-compiler-and-export.md)。
+
+Tinymist 关闭语义令牌和 lint（`semanticTokens = "disable"`，`lint.enabled = false`）。原生 `inlay_hints` 先显示，启用类型提示后再由 `inferred_type_hints` 补齐推断结果。
+
 ## 全局基线与预算
 
 MiB、GiB 按二进制计。帧目标用于验收，上传时限是新任务的准入条件。各缓存、暂存区与进程 RSS 分别计量。
@@ -46,9 +50,9 @@ MiB、GiB 按二进制计。帧目标用于验收，上传时限是新任务的�
 | --- | --- | --- |
 | 交互与负载 | 3,000 页，240 Hz，帧周期 `1000/240` ms（截至 4.16 ms），主线程工作 P99 ≤ 3.5 ms | `crates/bench/src/harness/fixture.rs`、`crates/bench/src/harness/cadence.rs`、`AGENTS.md` |
 | 编译防抖 | 初始与刷新 0 ms，编辑与外部变更默认 250 ms，自适应 250–450 ms，合并窗口 ≤ 1,000 ms | `crates/core/src/compiler/mod.rs` · `Timing`、`State::reschedule` |
-| RSS 水位 | `warning = clamp(RAM/8, 2 GiB, 4 GiB)`，`critical = clamp(RAM/6, 3 GiB, 6 GiB)`，`recover = critical × 5/6`，`normal = warning × 17/20` | `crates/core/src/compiler/memory.rs` · `Policy` |
-| 预览驻留 | 加权缓存 192–2,048 MiB，应用默认 1,024 MiB，缩略图 ≤ 预算的 1/10 | `crates/preview/src/layout/cache.rs`、`crates/app/src/shell/settings/mod.rs` |
-| 预览暂存与上传 | 暂存每工作线程 ≤ 64 MiB，共 ≤ 256 MiB。新图每帧 32 MiB、2.5 ms | `crates/preview/src/layout/raster.rs`、`crates/preview/src/layout/engine.rs`、`crates/preview/src/canvas/images.rs` |
+| RSS 水位 | `soft = clamp(RAM/12, 384 MiB, 768 MiB)`，`warning = clamp(RAM/8, 2 GiB, 4 GiB)`，`critical = clamp(RAM/6, 3 GiB, 6 GiB)`，`recover = critical × 5/6`，`normal = warning × 17/20` | `crates/core/src/compiler/memory.rs` · `Policy` |
+| 预览驻留 | 单份逻辑像素预算 192–2,048 MiB，应用按 RAM 默认 256 / 384 / 512 / 1,024 MiB，缩略图 ≤ 预算的 1/10 | `crates/preview/src/layout/cache.rs`、`crates/app/src/shell/settings/mod.rs` |
+| 预览暂存与上传 | 暂存每工作线程 ≤ 64 MiB，共 ≤ 256 MiB。新图每帧 32 MiB，冷上传准入 2.0 ms | `crates/preview/src/layout/raster.rs`、`crates/preview/src/layout/engine.rs`、`crates/preview/src/canvas/images.rs` |
 | 编辑器公式 | 缓存 ≤ 256 项且 ≤ 7.5 MiB。上传每帧 16 MiB、2.5 ms | `crates/editor/src/view/math/cache.rs`、`crates/editor/src/view/vector.rs` |
 | 撤销历史 | 512 项、8 MiB。至少保留最近单项，即使该项单独超出字节预算 | `crates/editor/src/view/buffer.rs` · `History` |
 | LSP | 命令队列 128，查询超时 10 s。入站头 ≤ 8 KiB，正文 ≤ 32 MiB | `crates/core/src/lsp/mod.rs`、`crates/core/src/lsp/transport.rs` |

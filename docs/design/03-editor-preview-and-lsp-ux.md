@@ -1,5 +1,5 @@
 - **Scope**: 编辑投影、公式与语义替换、预览画布、双向同步及语言服务浮层。
-- **Authoritative Code**: `72fdb45` · `crates/editor/src/view/`、`crates/preview/src/layout/`、`crates/preview/src/canvas/`、`crates/app/src/shell/navigation.rs`。
+- **Authoritative Code**: `8213347` · `crates/editor/src/view/`、`crates/preview/src/layout/`、`crates/preview/src/canvas/`、`crates/app/src/shell/navigation.rs`。
 - **Supersedes**: 原设计文档 02、05 §3–4、09、17 §1–6。
 
 # 03 · 编辑、预览与语言服务交互
@@ -12,6 +12,7 @@
 | --- | --- |
 | 行索引 | `crates/editor/src/view/projection/tree.rs` 的 `RowTree` 是以逻辑行为隐式键、SplitMix64 生成优先级的 treap。节点聚合行数、字节数、视觉行数、`f64` 高度和最大宽度。未测量区间只占一个节点，已测量节点不持有字形或图像。`RowTree::edit` 通过分裂、拼接和合并更新受影响区间，树操作期望 `O(log N)`，重排成本另计 |
 | 行号与换行 | `crates/editor/src/view/projection/shape.rs` 以总行数十进制位数 `digits.max(4)` 和实测数字宽度计算行号栏。`crates/editor/src/view/projection.rs` 在宽度变化时保留旧行高估计和首个可见锚点，重测视口。正常输入与行号位数变化不调用 `tree.reset()`。整体失效、树与文本计数失配、字体或设备缩放变化可重建 |
+| 塑形复用 | `Shaper` 复用按字体、字号与设备缩放解析的 `FontMetrics`。`replacements_epoch` 仅在替换内容变化时触发投影重建。行内提示按字节有序，`HintCursor` 用二分定位后顺序切片，可见范围成本 `O(log H + K_visible)` |
 | 编辑提交 | `crates/editor/src/view/buffer.rs` 的 `EditShift` 根据删除区间、插入字节数、未变间隙和撤销方向原位移动语法跨度、折叠、配对、诊断及查找命中。`crates/editor/src/view/analysis.rs` 同步移动提示和原子，剔除失效项。替换 Rope、推进修订后发出 `EditorEvent::Committed` |
 | 配对 | `crates/editor/src/view/autopair.rs` 按 Typst 语法模式、转义及注释、字符串、原始文本上下文处理 `$$`、`()`、`[]`、`{}`、`""`。输入开符可包围选区。解析滞后时最多回看 4,096 B，非对称闭符需有匹配开符才能跳过 |
 | 输入法 | `crates/editor/src/view/input.rs` 与 `crates/editor/src/view/buffer.rs` 在 GPUI UTF-16 范围与 UTF-8 字节间转换。每次预编辑从已提交文本构造临时投影，跟随标记范围更新光标和候选窗定位。合成中抑制补全和提示请求，取消恢复原投影，提交才进入历史 |
@@ -43,7 +44,7 @@
 | LRU | `crates/editor/src/view/math/cache.rs` 的 BLAKE3 键包含环境身份、前置声明、公式、量化字号、前景色、行间模式与 `scale.to_bits()`。命中须再次验证依赖。最多 256 项、7.5 MiB，已借出的项固定，无法容纳时只返回结果 |
 | 独立片段 | `crates/editor/src/view/math_service.rs` 的 `MathSnippetCompiler` 独立处理 Typst 与 LaTeX。去除外层定界符后，Typst 表达式拒绝内嵌 `$` 或 `#`。LaTeX 在 MiTeX 转换前限制花括号及环境嵌套深度各 ≤ 48，转换后检查长度、数学 AST 和每处代码插值。`safe_call` 仅允许指定文本样式调用与受限 `math.equation` 参数形式 |
 
-`crates/editor/src/view/minimap.rs` 以 64 行为块，缓存 256 块（最多 16,384 行）。编辑后用 `stale` 标记受影响块，可绘制旧块保留至替换就绪，淘汰时调用 `cx.drop_image`。窗格宽度 < 520 px 时隐藏缩略图栏。
+`crates/editor/src/view/minimap.rs` 以 64 行为块，缓存 256 块（最多 16,384 行）。编辑后用 `stale` 标记受影响块，可绘制旧块保留至替换就绪，淘汰时调用 `cx.drop_image`。窗格宽度 < 520 px 时隐藏缩略图栏。`minimap/glyphs.rs` 与编辑器公式共用 `EMBEDDED_FONTS`，窄字符取嵌入轮廓，双宽 CJK 单元复用两种比例条掩码。启动和编辑均不扫描系统字体，图像缓冲在后台释放。
 
 ## 预览几何与像素身份
 
@@ -56,18 +57,24 @@
 | 整页与分块 | 整页像素 ≤ 32 MiB 且单边 ≤ 4,096 px 时优先一次绘制。超限，或长边 > 1,024 px 且最大嵌入图像的 `largest × p² × 12` 超过单线程暂存限额时，按纸面原点对齐的 1,024 px 网格分块。`crates/preview/src/layout/raster/patch.rs` 以纯 Rust 裁切图像和矢量绘制窗口。预检仍超限时细分并逐次减半，`MIN_EDGE = 128 px` |
 | 并发与优先级 | `crates/preview/src/layout/engine.rs` 的光栅池上限 6，默认准入数 `clamp(ceil(逻辑核数/2), 2, 6)`。`BinaryHeap` 最多排队 64 项，在途和就绪任务合计上限 8。可见任务优先，单线程暂存 ≤ 64 MiB，总暂存 ≤ 256 MiB，后台任务留出一份可见任务的暂存额度 |
 
+### 缩放、缩略图与唤醒
+
+- 连续缩放与改变有效密度的窗格调整共用 130 ms 静止期限。`page_backing` 让 GPU 缩放已有整页以覆盖未就绪区域，优先选可缩小的相近密度，再选可放大的最大整页，最后才取缩略图。已有精细分块可叠加在底图上。精确覆盖确认后清理旧密度整页和分块，保留缩略图。
+- `layout/raster/thumbnail.rs` 将缩略图长边固定为 `THUMB_EDGE = 320 px`。优先借用驻留整页像素，否则在工作线程先绘制较大图像，再按两个方向的像素覆盖面积加权平均。这样可避免 Hayro 在目标尺寸直接绘制时将密集 PDF 细线扩成 1 px、图形连成黑块。`canvas/thumbnails.rs` 按页号和选中态复用页码塑形结果。
+- 直通 BGRA 转换在 `alpha == 255` 时仅交换红蓝通道，每 4,096 个像素检查取消。后台整页预热限可见区前后各 6 页，超大分块页只预测相邻区域。索引进展与光栅完成通过事件唤醒，缩放期限和冷却期按时唤醒，空闲时停止逐帧轮询。
+
 ### 缓存、提升与退役
 
-`crates/preview/src/layout/cache.rs` 的加权 LRU 采用[全局预算](01-architecture-and-baselines.md)中的 192–2,048 MiB 范围，默认 1,024 MiB。CPU 费用含像素与固定元数据，GPU 逻辑费用按对齐后的行跨度计算。缩容期间暂停新准入，待回收完成再降低生效预算。
+`crates/preview/src/layout/cache.rs` 的加权 LRU 采用[全局预算](01-architecture-and-baselines.md)中的 192–2,048 MiB 范围，默认值见[工作台设置](06-workbench-shell-and-controls.md#分层设置)。每张图只计一次，费用取 CPU 像素加 1,024 B 元数据与 GPU 按 256 B 对齐行跨度所需字节两者的较大值。缩容期间暂停新准入，待回收完成再降低生效预算。
 
 ```text
-reserved + ready + resident_cpu + gpu_logical + retiring ≤ budget
+reserved + ready + resident_effective + retiring ≤ budget
 thumbnails ≤ budget / 10
 ```
 
-1. 工作线程执行前预留费用，完成后进入 `ready`。`crates/preview/src/canvas/images.rs` 的 `Images::promote` 检查 `BuildId`、`ViewEpoch` 和尺寸，每帧新图限 32 MiB。首张接纳后，累计耗时达 2.5 ms 时停止继续提升。已驻留图不受此门限影响。
+1. 工作线程执行前预留费用，完成后进入 `ready`。`crates/preview/src/canvas/images.rs` 的 `Images::promote` 检查 `BuildId`、`ViewEpoch` 和尺寸，每帧新图限 32 MiB。`Images::paint` 计量首次绘制时的实际冷上传时间，每帧达到 2.0 ms 就推迟后续冷上传。单次平台调用不可中断，已热图像仍可绘制。
 2. `crates/preview/src/canvas/viewport.rs` 固定可见图。跨构建保留兼容的密度、纸张模式与整页尺寸对应的旧覆盖，先补未替换区域再画新块。仅在没有可绘制覆盖时尝试低分辨率占位，完全未缓存时才画静态纸面占位。
-3. 所有页面绘制结束后核对共享引用。`RETIRE_BATCH = 32`，分批调用 `cx.drop_image`，下一帧经 `ack_retired` 确认后才从 `retiring` 扣费。
+3. 所有页面绘制结束后核对共享引用。`RETIRE_BATCH = 4`，在 GPUI 线程分批调用 `cx.drop_image`，后台释放 `RenderImage` 像素缓冲。下一帧经 `ack_retired` 确认后才从 `retiring` 扣费。缩放结束且工作排空后，通过编译器维护线程回收纹理缓存。
 
 ### 静默预览
 
@@ -101,5 +108,11 @@ thumbnails ≤ budget / 10
 | Lookup | Ctrl+Space。按前 `n = min(候选数, 10)` 项实测，期望宽度 `clamp(测量值, 280, 560)` px，期望高度 `24n + 30` px。仅可见列表在非合成状态接管 Tab | `crates/editor/src/view/ide/lookup.rs` |
 | QuickDoc | Ctrl+Q。列表高度 ≥ 74 px，侧边可用宽度 `A ≥ 281 px` 时优先右停靠，其次左侧，间隔 1 px、内容宽度 ≤ 340 px。显式请求且无法停靠时使用独立卡片 | `crates/editor/src/view/ide/layout.rs`、`crates/editor/src/view/ide/quickdoc.rs` |
 | Parameter Info | Ctrl+Shift+Space 立即查询，自动触发等待 85 ms。避让已占用浮层，突出活动参数，宽度不足时优先保留该参数 | `crates/editor/src/view/ide/param_info.rs` |
-| Inlay Hints | 按修订、视口范围与配置去重，防抖 110 ms。忙碌或取消时倍增等待，最多尝试 4 次。过滤非法偏移和多行标签，语法不完整时只保留受影响区间内已平移且未被替换的提示，最多 1,024 项 | `crates/editor/src/view/inlay.rs` |
+| Inlay Hints | 按修订、请求范围与配置校验，编辑防抖 180 ms。忙碌或取消时从 110 ms 倍增等待，每种请求最多尝试 4 次。过滤非法偏移与多行标签，语法不完整时保留受影响区间内已平移且未被替换的提示。缓存上限 4,096 项 | `crates/editor/src/view/inlay.rs` |
 | 导航与重构 | F12 转到定义，Shift+F12 查找引用，F2 重命名，Alt+Enter 打开代码操作。工作区修改遵守基线摘要和事务屏障。Esc 依次关闭附属文档、主卡片、参数提示 | `crates/editor/src/view/ide/mod.rs`、`crates/editor/src/view/ide/refactor.rs` |
+
+### 行内提示请求与合并
+
+启用提示时，行数 ≤ 4,000 且大小 ≤ 256 KiB 的文档在绑定时立即请求全文，同一修订内滚动不发请求。较大文档以视口向上下各扩展 400 行，按 200 行块向外对齐。可见区及上下各 150 行仍在已请求或已覆盖范围内时复用结果。
+
+`LspClient::inlay_hints` 返回后立即显示原生提示。启用类型提示时再异步请求 `inferred_type_hints`。两类结果按来源分别更新当前范围，等待推断期间保留已平移的旧类型。相同位置的同类提示优先使用原生结果，推断超时不撤销已显示的参数。相邻窗口保留已接纳的提示，跨修订、过期范围或旧配置的回复丢弃。推断上限见[Tinymist 进程与语言服务边界](02-core-vfs-compiler-and-export.md#tinymist-进程与语言服务边界)。

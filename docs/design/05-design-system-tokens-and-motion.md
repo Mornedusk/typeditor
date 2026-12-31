@@ -1,5 +1,5 @@
 - **Scope**: 工作台双主题、语义颜色、度量、图标与动效的共享契约。
-- **Authoritative Code**: `72fdb45` · `crates/theme/src/contracts/mod.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。
+- **Authoritative Code**: `8213347` · `crates/theme/src/contracts/mod.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。
 - **Supersedes**: 原设计文档 01、08、10、11、12、16、18、19 中的设计令牌与动效条款。
 
 # 05 · 设计系统与动效
@@ -61,13 +61,12 @@
 
 Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`。
 
-结构界面中性色面积目标 **> 95%**，作为视觉审查的色彩约束基线。彩色强调限定在四类位置，分别为四角的项目、构建、诊断与性能信息，活动栏 6 px 状态点，AI 提供方全彩图标及几何 `Te_` 标志。内容、选区、焦点与数据可视化按语义取色。
+结构界面中性色面积目标 **> 95%**，作为视觉审查的色彩约束基线。彩色强调限定在四类位置，分别为四角的项目、构建、诊断与性能信息，活动栏 6 px 状态点，AI 提供方全彩图标及几何 `Te_` 标志。文件类型、内容、选区、焦点与数据可视化按语义取色。
 
 | 局部色源（`crates/app/src/shell/`） | Dark | Light |
 |---|---|---|
 | `title.rs` · `BuildControl::Rebuild` 填充 | #2E7D4F | #2A824E |
 | `title.rs` · `BuildControl::Stop` 填充 | #C94F59 | #C94F59 |
-| `perf_hud.rs` · `gpu_slate`（GPU 数据标记） | #8A919F | #707782 |
 
 `crates/app/src/shell/welcome.rs` 的 `avatar_colors` 对项目名 UTF-8 字节做 32 位 FNV-1a，结果模 5。`project_badge` 在两主题共用下表，白色粗体首字母按塑形宽度缩小以容纳全宽字形。对比度按内部填充计算。
 
@@ -88,7 +87,7 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 | 正文、次级文字、弱化文字、语法墨色、语义图标与各自测试背景，嵌入提示前景与底色，主按钮文字与三态填充，项目首字母与五种填充 | 4.5:1 |
 | 活动拖柄、品牌强调色、合成后的静态滚动条滑块、主按钮外缘与宿主（浅色用填充，深色另测边线与填充） | 3.0:1 |
 | 焦点实线与各宿主、输入框及组合框材质 | 3.20:1 |
-| HUD 图例和分段与 `popup_bg`（`perf_hud.rs`） | 3.0:1，GPU 另要求 4.4:1 |
+| HUD 图例和分段与 `popup_bg`（`perf_hud.rs`） | 4.5:1 |
 
 ### 钴蓝色柔边焦点环与滚动条
 
@@ -120,6 +119,10 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 | `crates/app/src/shell/assets.rs` | `crates/app/assets/icons/mark-brand.svg` 保留 `Te_` 多边形轮廓与原色，按物理尺寸生成 `RenderImage`。 |
 | `crates/app/src/shell/brand_icons.rs` | `crates/app/assets/icons/` 下的 `brand-agy.svg`、`brand-codex.svg`、`brand-codex-light.svg`、`brand-dsh.svg` 按主题选取，按 `round(逻辑边长 × scale_factor)` 光栅化为 `RenderImage`，保留原始填色。 |
 | `assets.rs` · `optical_masks_are_addressable_and_unique` | 单色遮罩使用 16×16 viewBox、`fill="none"`、黑色描边、`stroke-width="1.5"`、圆端点与圆连接。仅 `play`、`stop`、`radio`、`dirty`、`more-horizontal`、`main-mark` 使用黑色实心填充且无描边。 |
+
+DeepSeek 的 `brand-dsh.svg` 使用同一鲸鱼轮廓，Light 采用 `cobalt` 渐变，Dark 采用更亮的 `night` 渐变。文件树、标签和面包屑共用 JetBrains ExpUI 风格的 `FileKind` 图标。Typst 使用 Teal，主入口有专用标记。图像、PDF、BibTeX、Markdown 和配置文件分别使用 Emerald、Crimson、Amber、Azure 和 Violet，文件夹与通用附件使用 Neutral。
+
+性能 HUD 的 RSS 分段按进程互斥归类。Typeditor、Tinymist 和助手分别使用 Blue、Teal、Violet。进程边界与 RAM 自适应缓存、自动渲染线程设置见[工作台](06-workbench-shell-and-controls.md)。
 
 ## 动效与空闲收敛
 

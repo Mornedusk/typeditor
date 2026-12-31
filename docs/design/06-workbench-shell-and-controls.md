@@ -1,5 +1,5 @@
 - **Scope**: 工作台窗口结构、响应式布局、状态反馈、设置与通用控件。
-- **Authoritative Code**: `72fdb45` · `crates/app/src/shell/chrome.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`、`crates/theme/src/tokens/mod.rs`。
+- **Authoritative Code**: `8213347` · `crates/app/src/shell/chrome.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`、`crates/theme/src/tokens/mod.rs`。
 - **Supersedes**: 原设计文档 01、08、10、11、13、14、16、19 中的工作台与控件条款。
 
 # 06 · 工作台与控件
@@ -61,7 +61,7 @@ WindowFrame
 | 130 | 426 | 362 | 680、426 | 0 / 26 / 0 | 项目入口并入文件菜单，布局与面板收进更多，保留搜索 |
 | < 130 | < 426 | < 362 | 425 | 项目、目标、布局隐藏 | 只保留品牌、主菜单与构建区 |
 
-前三档要求 `A ≥ 项目宽 + 目标宽 + 布局宽 + 208`。目标按钮还按实际字体测量 `.typ`，文字空间不足时仅用图标。三段轨道高 28，内部按钮高 24。
+前三档要求 `A ≥ 项目宽 + 目标宽 + 布局宽 + 208`。目标按钮还按实际字体测量 `.typ`，文字空间不足时仅用图标。每个窗口独立缓存扩展名与项目缩写宽度，按文本、字体、设备缩放位值和字号位值复用。三段轨道高 28，内部按钮高 24。
 
 ## 活动栏、侧栏、抽屉与状态栏
 
@@ -69,6 +69,7 @@ WindowFrame
 |---|---|
 | `chrome.rs` · `rail` | 活动栏宽 40，按钮 28，间隔 6。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
 | `crates/sidebar/src/panels/view.rs`、`crates/sidebar/src/panels/search.rs` | Files / Outline 行高 24，Search 26，Symbols 28，Packages 34。过滤和搜索字段共用 `field_border`，静止 1 px Gunmetal，聚焦时保持边界尺寸。 |
+| `crates/sidebar/src/panels/view/rows.rs`、`tabs.rs` | JetBrains ExpUI 风格的 `FileKind::document_icon` 与文件树共用类型、主入口标记及[语义色](05-design-system-tokens-and-motion.md#图形资源)。 |
 | `drawer.rs`、`build_log.rs` | Problems 与 Build Log 使用相同构建发布的诊断。结构化日志保留 `[ERROR]`、文件与行列、`↳ hint:`。AI 修复请求仅在源码版本匹配时附加对应摘录，可包含该版本未保存内容。 |
 | `drawer.rs`、`lsp_panel.rs` | Tinymist LSP 页展示实时服务日志，References 页展示引用结果。各页独立维护滚动位置。 |
 | `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。左侧诊断，右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
@@ -92,11 +93,15 @@ WindowFrame
 | `settings/toolchains.rs`、`settings/harnesses.rs` | 内置工具版本来自锁定依赖。Tinymist 提供路径、探测与重启，服务禁用、无状态或启动中时限制重启。助手配置按适配器能力提供协议、程序路径、工作目录与逐项参数。 |
 | `settings/ui.rs` · 页脚 | 左侧 26 高 R4 次级重置键恢复当前页，使用 `combo_bg` 与 `control_border`。右侧同高 Done 主按钮按静止、悬停、按下三态取色。 |
 
+`settings/mod.rs` 按物理 RAM 选择新配置的 `preview_cache_mib`。未知或 ≤ 6 GiB 取 256 MiB，超过 6 至 10 GiB 取 384 MiB，超过 10 至 20 GiB 取 512 MiB，超过 20 GiB 取 1,024 MiB。`render_workers: Option<usize>` 默认 Auto（JSON `null`），按可用逻辑核数的一半向上取整并限制到 2–6，手动选择为 1–6。
+
+`layout_schema` 从 0 或 1 迁入 2 时，仅在 RAM > 10 GiB 时升级旧的 256 MiB 默认值，仅在可用逻辑核数 ≥ 4 时把旧值 2 改为 Auto。版本 2 保留之后明确选择的数值。
+
 ## 菜单与浮动操作
 
 `menus.rs` 的 `ContextMenu` 使用 R8 弹出框，内容内缩 6（边框 1、内距 5），窗口安全边距 8。普通行高 26，含说明行高 42。分隔线高 1，上下各留 4。
 
-- **动态列**。每级菜单独立计算是否存在图标或勾选项。`Columns.icons` 对应 `has_icons` 条件，`Columns.checks` 对应 `has_checks` 条件。仅存在时保留对应列，图标列宽 20、图标 16、勾选标记 14。`harness-` 前缀经 `brand_icons::harness_icon` 选择提供方全彩图形。
+- **动态列**。每级菜单独立计算是否存在图标或勾选项。`Columns.icons` 对应 `has_icons` 条件，`Columns.checks` 对应 `has_checks` 条件。仅存在时保留对应列，图标列宽 20、图标 16、勾选标记 14。`harness-` 前缀经 `brand_icons::harness_icon` 选择提供方全彩图形。DeepSeek 在两种主题下共用 `brand-dsh.svg` 钴蓝鲸鱼，随主题切换渐变。
 - **级联定位**。对父行实际边界加滚动偏移并进行像素对齐。边框和内距分别吸附，子卡补偿锚点取整余差。子菜单首行和父行顶部目标偏差 0 px，`flyout_first_row_aligns_with_each_category_at_fractional_dpi` 允许 ≤ 0.5 物理 px。空间不足时反向展开并限制在安全区。
 - **键盘**。上下键循环跳过禁用项并滚入可见范围。→ 或 Enter 展开子菜单，Enter 执行命令，← 或 Esc 返回父级，根层 Esc 关闭并恢复焦点。
 - **预览缩放**。`crates/preview/src/canvas/viewport.rs` 挂载工具栏。`crates/preview/src/canvas/toolbar.rs` 的 `ZoomList::reveal` 在 Tab 焦点改变时限制滚动偏移，保证整行与光晕可见。上下净空取 `max(FOCUS_CLEARANCE, ceil(blur + spread)) = 5`。
@@ -114,11 +119,10 @@ WindowFrame
 
 `perf_hud.rs` 在状态栏上方锚定 R8 弹层，宽 `clamp(W − 20, 0, 436)`，右距 10。刷新间隔至少 250 ms。`HudSamples` 保留最近 240 个 UI 帧耗时，P99 取升序第 `ceil(0.99 × n)` 项，空样本显示未测量。240 Hz 目标下 UI P99 **> 3.5 ms** 才标记超预算。
 
-| 内存分段 | 度量 | 色源 |
+| 进程 RSS 分段 | 采样范围 | 色源 |
 |---|---|---|
-| Typeditor | 主进程 RSS | Blue |
-| 预览非显存缓存 | 缓存用量减逻辑显存，缺值或下溢保留未测量状态 | Neutral |
-| GPU | 逻辑显存用量 | [`gpu_slate`](05-design-system-tokens-and-motion.md#语义色与用色范围) |
-| Tinymist LSP | 匹配服务 PID 的直接子进程 RSS | `text_primary` |
+| Typeditor | 主进程 | Blue |
+| Tinymist LSP | 匹配服务 PID 的直接子进程 | Teal |
+| 助手 | 匹配已连接适配器程序或脚本路径的直接子进程及其后代 | Violet |
 
-分段按已知值的相对大小绘制，显式标注“指标相对大小 · 口径有重叠”，不得相加作为总驻留量。活跃进程表显示 Typeditor 及识别到的 Tinymist LSP、AI Harness 直接子进程，列出 PID 与 RSS。AI Harness 依据可执行文件路径匹配，不增加第五个内存分段。
+开启详细信息时，后台采样活动进程。每个 PID 仅归入一组，进程表列出 PID 和 RSS。主进程可测时显示已知 RSS 之和，分段按各组占比分配，缺少主进程样本时总量显示未测量。该指标可能包含跨进程共享页。预览缓存与逻辑显存都不计入 RSS 分段。

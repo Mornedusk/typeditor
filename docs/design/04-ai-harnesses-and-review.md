@@ -1,5 +1,5 @@
 - **Scope**: AI 本地适配器、双向会话、信任边界、聊天工作台与行内审阅。
-- **Authoritative Code**: `72fdb45` · `crates/ai/src/lib.rs`、`crates/ai/src/adapters/mod.rs`、`crates/app/src/shell/assistant.rs`、`crates/app/src/shell/chat.rs`。
+- **Authoritative Code**: `8213347` · `crates/ai/src/lib.rs`、`crates/ai/src/adapters/mod.rs`、`crates/app/src/shell/assistant.rs`、`crates/app/src/shell/chat.rs`。
 - **Supersedes**: 原设计文档 06、07、15。
 
 # 04 · AI 会话与审阅
@@ -20,7 +20,7 @@
 
 ## 注册、配置及启动
 
-`crates/app/src/shell/settings/mod.rs` 与 `crates/app/src/shell/settings/harnesses.rs` 从 `typeditor/settings.json` 管理 `HarnessProfile`。`id` 标识配置，`adapter_id` 选择适配器，`display_name`、`icon_id` 供展示。`protocol`、`executable_path`、`working_dir`、`extra_args` 定义启动参数。`default_model`、`effort`、`fast_mode` 存偏好，`enabled`、`builtin` 控制启用和内建身份。`HarnessRegistry::with_builtins` 注册下列四种适配器。`HarnessRegistry::reconcile_profiles` 按 ID 去重，恢复内建图标与协议，补齐缺失的内建配置。
+`crates/app/src/shell/settings/mod.rs` 与 `crates/app/src/shell/settings/harnesses.rs` 从 `typeditor/settings.json` 管理 `HarnessProfile`。`id` 标识配置，`adapter_id` 选择适配器，`display_name`、`icon_id` 供展示。`protocol`、`executable_path`、`working_dir`、`extra_args` 定义启动参数。`default_model`、`effort`、`fast_mode` 存偏好，`enabled`、`builtin` 控制启用和内建身份。`HarnessRegistry::with_builtins` 注册下列四种适配器。`HarnessRegistry::reconcile_profiles` 按 ID 去重，恢复内建图标与协议，补齐缺失的内建配置。提供方标识的双主题用色见[图形资源](05-design-system-tokens-and-motion.md#图形资源)。
 
 | 适配器（`crates/ai/src/adapters/`） | 启动命令 | `ProtocolKind` 与传输 |
 |---|---|---|

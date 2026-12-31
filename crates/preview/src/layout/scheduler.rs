@@ -178,18 +178,6 @@ pub(super) struct Admission<'a> {
     pub(super) next_raster_gate: &'a mut Option<super::tests::Gate>,
 }
 
-impl Admission<'_> {
-    fn is_heavy_job(&self, page: u32, _density: Option<f32>, has_resident_source: bool) -> bool {
-        // Only PDF plans impose a minimum fallback edge. Use the indexed
-        // flag without walking Typst's frame tree on the foreground thread.
-        !has_resident_source
-            && self
-                .digests
-                .thumbnail(page)
-                .is_some_and(|plan| plan.min_fallback() != 0)
-    }
-}
-
 pub(super) struct Scheduler {
     backend: Arc<dyn RasterBackend>,
     fast_pool: ThreadPool,
@@ -328,6 +316,18 @@ impl Scheduler {
             })
     }
 
+    fn is_heavy_job(&self, ctx: &Admission<'_>, job: Job) -> bool {
+        // Skip the frame walk for text and non-PDF images.
+        let Some(plan) = ctx.digests.thumbnail(job.page).filter(|p| p.has_pdf) else {
+            return false;
+        };
+        let page = &ctx.doc.doc.pages()[job.page as usize - 1];
+        let density = job
+            .native
+            .unwrap_or_else(|| raster::ThumbnailPlan::density(page, plan.cold_edge()));
+        self.backend.has_cold_pdf(page, density)
+    }
+
     pub(super) fn admit(&mut self, cache: &mut Cache, ctx: Admission<'_>) {
         let digests = ctx.digests;
         let mut index = self.stack.len();
@@ -350,7 +350,7 @@ impl Scheduler {
                     cache.source(job.charge.digest, plan.min_source())
                 })
                 .flatten();
-            let slow = ctx.is_heavy_job(job.page, job.native, source.is_some());
+            let slow = source.is_none() && self.is_heavy_job(&ctx, job);
             if slow && job.tier == Tier::Visible && ctx.settling {
                 continue;
             }

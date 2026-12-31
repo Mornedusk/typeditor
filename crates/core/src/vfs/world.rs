@@ -122,6 +122,10 @@ impl FrozenWorld for Frozen {
 }
 
 impl WorldProvider for Vfs {
+    fn evict_binary_assets(&self, max_bytes: usize) {
+        Vfs::evict_binary_assets(self, max_bytes);
+    }
+
     fn freeze(&self, id: BuildId) -> Result<Arc<dyn FrozenWorld>, ServiceError> {
         let date = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
         let state = self.0.state.lock();

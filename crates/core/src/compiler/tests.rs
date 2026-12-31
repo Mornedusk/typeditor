@@ -149,6 +149,7 @@ impl FrozenWorld for TestWorld {
 }
 #[derive(Default)]
 struct Provider {
+    asset_trims: Mutex<Vec<usize>>,
     released: Mutex<Option<Sender<(BuildId, String)>>>,
     provider_drop: Mutex<Option<Sender<String>>>,
     text: Mutex<(String, String)>,
@@ -175,6 +176,10 @@ impl Provider {
     }
 }
 impl WorldProvider for Provider {
+    fn evict_binary_assets(&self, max_bytes: usize) {
+        self.asset_trims.lock().push(max_bytes);
+    }
+
     fn freeze(&self, id: BuildId) -> Result<Arc<dyn FrozenWorld>, ServiceError> {
         self.requests.lock().push(id);
         let text = self.text.lock();
@@ -248,6 +253,9 @@ fn pressure_wakes_all_entries_defers_initial_allows_refresh_and_resumes() {
     assert_eq!(slow.len(), 1);
     // Critical and pause may have landed on either side of the first receive.
     flush(&first.entry.runtime);
+    for provider in [&a, &b] {
+        assert_eq!(*provider.asset_trims.lock(), [16 << 20, 0]);
+    }
     let _ = first_rx.try_recv();
     let _ = second_rx.try_recv();
     first.request(build(1), BuildTrigger::Initial).unwrap();

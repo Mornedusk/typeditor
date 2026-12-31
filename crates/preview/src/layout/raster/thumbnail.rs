@@ -10,7 +10,7 @@ pub(in crate::layout) const THUMB_EDGE: u32 = 320;
 // PDF stroke quality is determined by the independent asset tier.
 #[derive(Clone, Copy)]
 pub(crate) struct ThumbnailPlan {
-    pub(super) has_pdf: bool,
+    pub(in crate::layout) has_pdf: bool,
 }
 
 impl ThumbnailPlan {
@@ -25,6 +25,11 @@ impl ThumbnailPlan {
     pub fn cold_edge(self) -> u32 {
         3 * THUMB_EDGE
     }
+
+    pub fn density(page: &Page, edge: u32) -> f32 {
+        let size = page.frame.size();
+        edge as f32 / size.x.to_pt().max(size.y.to_pt()) as f32
+    }
 }
 
 pub(in crate::layout) fn render_thumbnail(
@@ -35,7 +40,6 @@ pub(in crate::layout) fn render_thumbnail(
     cancel: &AtomicBool,
 ) -> Option<(RasterKey, BgraBuffer)> {
     let size = page.frame.size();
-    let long = size.x.to_pt().max(size.y.to_pt()) as f32;
     // Charge the temporary target as well as renderer scratch. On a
     // preflight miss, try the remaining smaller integer ratios.
     let fallback = (1..=plan.min_fallback() / THUMB_EDGE)
@@ -47,7 +51,7 @@ pub(in crate::layout) fn render_thumbnail(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let p = edge as f32 / long;
+            let p = ThumbnailPlan::density(page, edge);
             let rect = dimensions_at(size, p)?;
             let (_, source) = render_region(
                 page,

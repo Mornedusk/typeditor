@@ -246,6 +246,8 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
         let now = Instant::now();
         let idle = !runtime.busy();
         let mut age = None;
+        let previous_pressure = policy.status.pressure;
+        let opened = matches!(event, Some(Event::Open));
         let finished = matches!(event, Some(Event::Finished));
         let sample = matches!(
             event,
@@ -290,6 +292,16 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
         }
         // Admission and UI state must be visible before potentially costly drops.
         runtime.update_memory(policy.status);
+        // A new project or a completed compile can replenish the cache
+        // even when the pressure level has not changed.
+        if opened || finished || previous_pressure != policy.status.pressure {
+            match policy.status.pressure {
+                Pressure::Normal => {}
+                // Keep room for two maximum-size (8 MiB) assets per project.
+                Pressure::Warning => runtime.trim_binary_assets(16 << 20),
+                Pressure::Critical => runtime.trim_binary_assets(0),
+            }
+        }
         retired.sweep();
         if closing && retired.typst_drained() {
             closing = false;

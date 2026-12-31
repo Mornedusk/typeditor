@@ -25,9 +25,7 @@ pub(crate) struct RasterRequest<'a> {
 /// Worker boundary. Admission, cancellation ownership and GPU leases stay
 /// with the scheduler. Return straight BGRA at the reserved extent.
 pub(crate) trait RasterBackend: Send + Sync {
-    fn has_cold_pdf(&self, _page: &Page, _density: f32) -> bool {
-        false
-    }
+    fn has_cold_pdf(&self, page: &Page, density: f32) -> bool;
 
     fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)>;
 }

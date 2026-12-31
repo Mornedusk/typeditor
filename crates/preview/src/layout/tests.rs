@@ -2041,7 +2041,7 @@ fn cold_jump_never_uses_a_thumbnail_even_under_partial_tiles() {
 
 #[test]
 fn explicit_settle_schedules_visible_tiles_without_cooldown() {
-    let doc = snapshot(1, vec![grid_pdf(&[18], 0.4)]);
+    let doc = snapshot(1, vec![grid_pdf(&[17], 0.4)]);
     let mut engine = RenderEngine::new(192).unwrap();
     engine.publish(Some(doc.clone()));
     until(&mut engine, |e| e.indexed());
@@ -2828,6 +2828,35 @@ fn closed_strip_waits_for_the_main_chain_then_reuses_its_pixels() {
     assert_eq!(engine.stats().raster_count, 22);
 }
 
+#[test]
+fn warm_pdf_moves_from_slow_to_fast_lane_at_a_compatible_density() {
+    use raster::{RasterBackend, RasterRequest, TypstCpuBackend};
+    struct Recording(crossbeam_channel::Sender<String>);
+    impl RasterBackend for Recording {
+        fn has_cold_pdf(&self, page: &Page, density: f32) -> bool {
+            TypstCpuBackend.has_cold_pdf(page, density)
+        }
+
+        fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)> {
+            self.0
+                .send(std::thread::current().name()?.to_owned())
+                .unwrap();
+            TypstCpuBackend.render(request)
+        }
+    }
+
+    let doc = snapshot(1, vec![grid_pdf(&[31], 0.25)]);
+    let (tx, lanes) = crossbeam_channel::unbounded();
+    let mut engine = RenderEngine::with_backend(192, Arc::new(Recording(tx))).unwrap();
+    engine.publish(Some(doc.clone()));
+    for (epoch, density, lane) in [(1, 0.5, "-slow-"), (2, 0.75, "-fast-")] {
+        engine.demand_native(demand(&doc, epoch, [1]), &[], density);
+        assert_eq!(settle(&mut engine).len(), 1);
+        assert!(lanes.try_recv().unwrap().contains(lane));
+    }
+    assert!(lanes.is_empty());
+}
+
 #[cfg(feature = "canvas")]
 #[test]
 fn scrub_isolates_text_from_saturated_pdf_workers_and_skips_intermediate_figures() {
@@ -2837,6 +2866,10 @@ fn scrub_isolates_text_from_saturated_pdf_workers_and_skips_intermediate_figures
         lanes: crossbeam_channel::Sender<(u64, String)>,
     }
     impl RasterBackend for Gated {
+        fn has_cold_pdf(&self, page: &Page, _: f32) -> bool {
+            (2..=12).contains(&page.number)
+        }
+
         fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)> {
             let number = request.page.number;
             let lane = std::thread::current().name()?.to_owned();
@@ -2932,7 +2965,7 @@ fn scrub_isolates_text_from_saturated_pdf_workers_and_skips_intermediate_figures
 #[cfg(feature = "canvas")]
 #[test]
 fn held_pdf_waits_for_quiet_and_release_upgrades_without_losing_coverage() {
-    let doc = snapshot(1, vec![grid_pdf(&[18], 0.4)]);
+    let doc = snapshot(1, vec![grid_pdf(&[19], 0.4)]);
     let mut e = RenderEngine::new(512).unwrap();
     e.publish(Some(doc.clone()));
     until(&mut e, |e| e.indexed());

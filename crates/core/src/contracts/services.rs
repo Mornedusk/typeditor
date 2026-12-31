@@ -31,6 +31,10 @@ pub enum ServiceError {
 /// dependency index, so validation and committing the read set are atomic.
 /// A conflict returns the replacement build id and commits no dependencies.
 pub trait WorldProvider: Send + Sync {
+    /// Called on the maintenance thread under memory pressure. Providers
+    /// without a binary cache have nothing to release.
+    fn evict_binary_assets(&self, _max_bytes: usize) {}
+
     fn freeze(&self, id: BuildId) -> Result<Arc<dyn FrozenWorld>, ServiceError>;
     fn validate_read_set(
         &self,

@@ -2,7 +2,7 @@ use super::{
     RowKind,
     index::{self, Node},
 };
-use gpui::private::serde::Deserialize;
+use serde::Deserialize;
 use std::{
     borrow::Cow,
     collections::BTreeMap,

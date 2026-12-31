@@ -113,8 +113,18 @@ impl Runtime {
         Ok(runtime)
     }
     pub(super) fn register(&self, entry: &Arc<Entry>) {
-        self.send(Event::Open);
         self.entries.lock().push(Arc::downgrade(entry));
+        self.send(Event::Open);
+    }
+    pub(super) fn trim_binary_assets(&self, max_bytes: usize) {
+        // Never call into a provider under the scheduler or entry lock.
+        let entries = self.entries.lock().clone();
+        for entry in entries.iter().filter_map(Weak::upgrade) {
+            let project = entry.state.lock().project.clone();
+            if let Some(project) = project {
+                project.provider.evict_binary_assets(max_bytes);
+            }
+        }
     }
     pub(super) fn busy(&self) -> bool {
         self.running.load(Ordering::Acquire)

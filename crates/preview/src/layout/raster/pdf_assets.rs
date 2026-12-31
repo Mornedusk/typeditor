@@ -140,20 +140,25 @@ impl PdfAssetCache {
 
     // Weak identity avoids rehashing a multi-megabyte immutable PDF for
     // every tile. Only content hashes identify the rendered surfaces.
-    fn key(&self, pdf: &PdfImage, edge: u32) -> Key {
+    fn cached_key(&self, pdf: &PdfImage, edge: u32) -> Option<Key> {
         let document = pdf.document().pdf();
         let id = Arc::as_ptr(document) as usize;
-        let weak = Arc::downgrade(document);
-        if let Some(hit) = self.documents.lock().get(&id)
-            && Weak::ptr_eq(&hit.document, &weak)
-        {
-            return Key::new(pdf, edge, hit.digest);
+        let mut cache = self.documents.lock();
+        let hit = cache.get(&id)?;
+        Weak::ptr_eq(&hit.document, &Arc::downgrade(document))
+            .then(|| Key::new(pdf, edge, hit.digest))
+    }
+
+    fn key(&self, pdf: &PdfImage, edge: u32) -> Key {
+        if let Some(key) = self.cached_key(pdf, edge) {
+            return key;
         }
+        let document = pdf.document().pdf();
         let digest = *blake3::hash(document.data().as_ref()).as_bytes();
         self.documents.lock().put(
-            id,
+            Arc::as_ptr(document) as usize,
             DocumentHash {
-                document: weak,
+                document: Arc::downgrade(document),
                 digest,
             },
         );
@@ -161,7 +166,11 @@ impl PdfAssetCache {
     }
 
     pub(super) fn has_warm_pdf(&self, pdf: &PdfImage, target_edge: u32) -> bool {
-        let key = self.key(pdf, target_edge);
+        // Admission runs on the foreground thread. Leave unknown document
+        // hashes to the raster worker, even if another PDF shares its bytes.
+        let Some(key) = self.cached_key(pdf, target_edge) else {
+            return false;
+        };
         let state = self.surfaces.lock();
         key.usable().any(|candidate| state.lru.contains(&candidate))
     }

@@ -64,6 +64,7 @@ impl Element for EditorElement {
             }
             view.scale = window.scale_factor();
             if bounds.size.height <= px(0.) || bounds.size.width <= px(0.) {
+                view.chrome.map.reset(cx);
                 return;
             }
             let mut projection = std::mem::take(&mut view.projection);

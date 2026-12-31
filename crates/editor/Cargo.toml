@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 default = []
 view = [
+    "typeditor-core/vfs",
+    "typeditor-core/compiler",
     "typeditor-theme/gpui",
     "dep:gpui",
     "dep:gpui-component",

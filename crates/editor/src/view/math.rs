@@ -40,6 +40,20 @@ impl Compiler {
         &mut self,
         request: FormulaRequest<'_>,
     ) -> Option<Arc<VectorMathDisplayList>> {
+        let result = self.compile_formula(request);
+        // Include failed attempts and wildcard retries, but never request
+        // maintenance between Typst layout and native rasterization.
+        if self.fresh_compiles >= MAINTENANCE_INTERVAL {
+            self.fresh_compiles -= MAINTENANCE_INTERVAL;
+            typeditor_core::compiler::request_comemo_evict(2);
+        }
+        result
+    }
+
+    fn compile_formula(
+        &mut self,
+        request: FormulaRequest<'_>,
+    ) -> Option<Arc<VectorMathDisplayList>> {
         let FormulaRequest {
             source,
             range,
@@ -101,13 +115,7 @@ impl Compiler {
 
             let world = MicroWorld::new(Source::new(source.id(), text), &env);
             let output = typst::compile::<PagedDocument>(&world).output;
-            // Typst tracks a world even on error. Age its process-wide cache
-            // on this worker, including failed wildcard attempts and retries.
             self.fresh_compiles += 1;
-            if self.fresh_compiles == MAINTENANCE_INTERVAL {
-                typst::comemo::evict(5);
-                self.fresh_compiles = 0;
-            }
             let doc = match output {
                 Ok(doc) => doc,
                 Err(_) if !bare && prelude.wildcard => continue,

@@ -59,16 +59,7 @@ use typeditor_theme::contracts::{
     I18nBundle, LayoutMetrics, SyntaxColorTokens, SyntaxRole, TextKey, ThemeProvider, Translator,
     UiColorTokens,
 };
-use typst_kit::fonts::{self, FontStore};
 use typst_syntax::Source;
-
-// Both background consumers use the same immutable, binary-backed faces.
-// Project and system font discovery belongs to the compiler's world.
-static EMBEDDED_FONTS: std::sync::LazyLock<FontStore> = std::sync::LazyLock::new(|| {
-    let mut fonts = FontStore::new();
-    fonts.extend(fonts::embedded());
-    fonts
-});
 
 pub use crate::{InlayHintsConfig, LspEditorEvent};
 pub use buffer::{WorkspaceBufferEdit, WorkspaceHistoryAction, WorkspaceHistoryRequest};
@@ -368,18 +359,16 @@ impl EditorView {
                 this.chrome.dismiss();
                 this.cancel_preedit(window, cx);
                 if !this.ide.renaming() {
-                    this.ide.dismiss();
+                    this.ide.dismiss(cx);
                 }
                 this.follow = None;
                 cx.notify();
             }),
-            cx.on_release_in(window, |this, window, cx| {
-                this.chrome.map.retire(Some(window), cx);
-                this.analysis.retire(window, cx);
-                this.ide.retire(Some(window), cx);
-            }),
+            // A tab can close inside its own window update. App::drop_image
+            // queues drops for borrowed windows, even when release_in cannot run.
             cx.on_release(|this, cx| {
                 this.chrome.map.retire(None, cx);
+                this.analysis.retire(None, cx);
                 this.ide.retire(None, cx);
                 let state = std::mem::take(&mut this.analysis);
                 state.cancel();
@@ -495,7 +484,7 @@ impl EditorView {
         self.folded.clear();
         self.chrome.reset_document(cx);
         self.find = Default::default();
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         self.ide.reset_document();
         self.reset_hints(cx);
         self.analysis.incomplete = Vec::new();
@@ -576,7 +565,8 @@ impl EditorView {
     pub fn set_build(&mut self, build: BuildId, cx: &mut Context<Self>) {
         if self.build != build {
             if self.build.project_epoch != build.project_epoch {
-                self.ide.dismiss();
+                self.set_preview_snapshot(None, cx);
+                self.ide.dismiss(cx);
                 self.ide.reset_document();
                 self.analysis.reset(cx);
                 self.projection.replacements_changed();

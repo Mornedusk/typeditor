@@ -1,9 +1,9 @@
 //! A fresh read tracker for each formula. This never commits dependencies to
 //! the provider, which would replace the project compiler's reverse index.
-use crate::view::EMBEDDED_FONTS;
 use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock};
 use typeditor_core::contracts::{BuildId, FrozenWorld, WorldProvider};
+use typeditor_core::vfs::shared_font_store;
 use typst::{
     Library, LibraryExt, World,
     diag::{FileError, FileResult},
@@ -64,13 +64,14 @@ impl Environment {
     fn book(&self) -> &LazyHash<FontBook> {
         self.0
             .as_ref()
-            .map_or_else(|| EMBEDDED_FONTS.book(), |world| world.book())
+            .map_or_else(|| shared_font_store().book(), |world| world.book())
     }
 
     fn font(&self, index: usize) -> Option<Font> {
-        self.0
-            .as_ref()
-            .map_or_else(|| EMBEDDED_FONTS.font(index), |world| world.font(index))
+        self.0.as_ref().map_or_else(
+            || shared_font_store().font(index),
+            |world| world.font(index),
+        )
     }
 
     pub(super) fn identity(&self, id: FileId) -> u128 {

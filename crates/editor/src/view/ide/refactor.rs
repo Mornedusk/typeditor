@@ -203,7 +203,7 @@ impl EditorView {
 
     pub fn start_rename(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let at = self.selection.head_utf8;
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         self.request(
             0,
             w,
@@ -249,7 +249,7 @@ impl EditorView {
         });
         let blur = cx.on_blur(&input.focus_handle(cx), w, move |v, _, cx| {
             if v.ide.serial == serial && v.ide.renaming() {
-                v.ide.dismiss();
+                v.ide.dismiss(cx);
                 cx.notify();
             }
         });
@@ -320,7 +320,7 @@ impl EditorView {
             cx.notify();
             return;
         }
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         self.focus(w, cx);
         if key == "enter" {
             let at = self.selection.head_utf8;
@@ -478,7 +478,7 @@ impl EditorView {
 
     pub fn trigger_code_actions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let range = self.selected_range();
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         self.request(
             0,
             w,

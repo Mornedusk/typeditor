@@ -1,6 +1,6 @@
 //! Project the visible strip and estimate only uncached nearby tiles. The editor
 //! owns the row tree, including estimates for unmeasured source intervals.
-use super::{CHUNK, COLUMN_WIDTH, PITCH, Rope, RopeExt, outline::Cell, projection};
+use super::{CHUNK, COLUMN_WIDTH, MAX_CHUNKS, PITCH, Rope, RopeExt, outline::Cell, projection};
 use gpui::{Pixels, Point};
 use std::ops::Range;
 use typeditor_theme::tokens::scrollbar::ScrollbarThumb;
@@ -32,6 +32,17 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    // Reserve one slot for a partial leading strip. On unusually tall
+    // displays group whole 64-row strips so all visible rows still fit.
+    pub fn stride(&self) -> usize {
+        let rows = (self.window.end - self.window.start).round() as usize;
+        rows.div_ceil(MAX_CHUNKS - 1).max(1).next_multiple_of(CHUNK)
+    }
+
+    pub fn visible(&self) -> Range<usize> {
+        self.first..self.first + self.rows.len()
+    }
+
     pub fn update(&mut self, p: &projection::SourceProjection, text: &Rope, height: f32) {
         let total = p.minimap_rows();
         let n = total.min((height / PITCH as f32).floor() as usize);
@@ -62,10 +73,9 @@ impl Layout {
         let start =
             (self.viewport.start - progress * (n as f64 - span)).clamp(0., (total - n) as f64);
         self.window = start..start + n as f64;
-        let first_tile = start as usize / CHUNK;
-        let last_tile = (self.window.end.ceil() as usize).div_ceil(CHUNK);
-        self.first = first_tile * CHUNK;
-        let end = total.min(last_tile * CHUNK);
+        let stride = self.stride();
+        self.first = start as usize / stride * stride;
+        let end = total.min((self.window.end.ceil() as usize).next_multiple_of(stride));
         let mut measured = p.rows();
         for index in self.first..end {
             let row = if (first..first + count).contains(&index) {

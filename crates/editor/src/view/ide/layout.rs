@@ -142,7 +142,7 @@ impl EditorView {
         let new = self.card_anchor(card);
         if new.is_none() {
             let rename = self.ide.renaming();
-            self.ide.close_card();
+            self.ide.close_card(cx);
             if rename {
                 self.focus(w, cx);
             }
@@ -216,14 +216,16 @@ impl EditorView {
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                         });
                     result.push(self.layer(rect, frame));
-                } else if open && self.ide.popup.anchor.is_some() {
+                }
+                self.ide.popup.card = Some(card);
+                if occupied.is_none() && open && self.ide.popup.anchor.is_some() {
                     // An invisible list must never consume Enter or Tab.
-                    self.ide.close_card();
-                    if matches!(card, Card::Rename(_)) {
+                    let rename = self.ide.renaming();
+                    self.ide.close_card(cx);
+                    if rename {
                         self.focus(w, cx);
                     }
                 }
-                self.ide.popup.card = Some(card);
             }
         }
         if let Some(caret) = caret

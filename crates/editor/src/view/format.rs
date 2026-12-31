@@ -192,7 +192,7 @@ impl EditorView {
         });
     }
     fn start_format(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         self.format.save |= save;
         self.format.status = FormatStatus::Running;
         self.format.serial += 1;

@@ -26,7 +26,7 @@ pub struct MathSnippetKey {
 }
 
 /// Keep one per background worker. The editor compiler owns the weighted
-/// 256-entry LRU and ages comemo every 32 fresh Typst calls.
+/// 256-entry LRU and requests core maintenance every 32 fresh Typst calls.
 #[derive(Default)]
 pub struct MathSnippetCompiler {
     compiler: math::Compiler,
@@ -287,6 +287,29 @@ impl MathSnippetCompiler {
     }
 }
 
+/// The root element ID and this private state type identify one budget per
+/// GPUI window. GPUI drops the state when snippets leave the render tree.
+#[derive(Default)]
+struct SnippetFrame {
+    uploads: vector::Uploads,
+    started: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl SnippetFrame {
+    fn with<R>(window: &mut Window, f: impl FnOnce(&mut vector::Uploads, &mut Window) -> R) -> R {
+        static ROOT: LazyLock<gpui::GlobalElementId> = LazyLock::new(Default::default);
+        window.with_element_state(&ROOT, |state: Option<Self>, window| {
+            let mut frame = state.unwrap_or_default();
+            if !frame.started.replace(true) {
+                frame.uploads.begin();
+                let started = frame.started.clone();
+                window.on_next_frame(move |_, _| started.set(false));
+            }
+            (f(&mut frame.uploads, window), frame)
+        })
+    }
+}
+
 impl RenderedMathSnippet {
     pub fn width(&self) -> f32 {
         self.list.advance
@@ -301,11 +324,10 @@ impl RenderedMathSnippet {
 
     /// Paint at the top-left of a reserved inline or display box.
     pub fn paint(&self, origin: Point<Pixels>, window: &mut Window) {
-        self.list.paint(
-            origin + point(px(0.), px(self.baseline())),
-            window,
-            &mut vector::Uploads::default(),
-        );
+        SnippetFrame::with(window, |uploads, window| {
+            self.list
+                .paint(origin + point(px(0.), px(self.baseline())), window, uploads);
+        });
     }
 
     /// Release any embedded image textures when the last visible owner retires.
@@ -529,6 +551,51 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(*window, &app);
         visual.run_until_parked();
         visual.update(|window, cx| snippet.retire(Some(window), cx));
+    }
+
+    #[test]
+    fn snippet_paint_defers_cold_uploads_until_the_next_frame() {
+        struct Formula(RenderedMathSnippet, std::rc::Rc<std::cell::Cell<bool>>);
+        impl gpui::Render for Formula {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let snippet = self.0.clone();
+                let full = self.1.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if full.get() {
+                            SnippetFrame::with(window, |budget, _| {
+                                budget.admit(16 << 20);
+                            });
+                        }
+                        snippet.paint(bounds.origin, window);
+                    },
+                )
+                .w(px(200.))
+                .h(px(100.))
+            }
+        }
+        let snippet = MathSnippetCompiler::new()
+            .compile_snippet(&key(MathDialect::Typst, "x"))
+            .unwrap();
+        let image = snippet.list.images().next().unwrap().clone();
+        let full = std::rc::Rc::new(std::cell::Cell::new(true));
+        let mut app = gpui::TestAppContext::single();
+        let window = app.open_window(gpui::size(px(256.), px(128.)), |_, _| {
+            Formula(snippet.clone(), full.clone())
+        });
+        let mut visual = gpui::VisualTestContext::from_window(*window, &app);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(!window.has_image_atlas_entry(&image));
+            full.set(false);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(window.has_image_atlas_entry(&image));
+            snippet.retire(Some(window), cx);
+        });
     }
 
     #[test]

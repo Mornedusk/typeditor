@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     io::Cursor,
     ops::Range,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 use typeditor_core::contracts::{BuildId, FileId, PagedDocument, PreviewSnapshot, WorldProvider};
 use typeditor_theme::contracts::Translator;
@@ -109,18 +109,44 @@ impl SemanticLabelTable {
     }
 }
 
+/// Tabs on the same publication share one lazily built index. Only the
+/// views and in-flight readers own it, never the process-wide lookup.
+pub(super) struct Publication {
+    pub snapshot: Arc<PreviewSnapshot>,
+    index: OnceLock<Index>,
+}
+
+impl Publication {
+    pub fn shared(snapshot: Arc<PreviewSnapshot>) -> Arc<Self> {
+        static RECENT: Mutex<Weak<Publication>> = Mutex::new(Weak::new());
+        let mut recent = RECENT.lock();
+        if let Some(hit) = recent.upgrade()
+            && Arc::ptr_eq(&hit.snapshot, &snapshot)
+        {
+            return hit;
+        }
+        let publication = Arc::new(Self {
+            snapshot,
+            index: OnceLock::new(),
+        });
+        *recent = Arc::downgrade(&publication);
+        publication
+    }
+}
+
 pub(super) fn resolve(
     source: &Source,
     ranges: &[Range<usize>],
-    snapshot: Option<&PreviewSnapshot>,
+    publication: Option<&Publication>,
     provider: Option<&dyn WorldProvider>,
     build: BuildId,
     config: ConcealmentConfig,
     strings: &dyn Translator,
 ) -> Vec<ConcealmentAtom> {
-    let (Some(snapshot), Some(provider)) = (snapshot, provider) else {
+    let (Some(publication), Some(provider)) = (publication, provider) else {
         return vec![];
     };
+    let snapshot = &publication.snapshot;
     if ranges.is_empty() || snapshot.id != build || !(config.refs_and_citations || config.footnotes)
     {
         return vec![];
@@ -144,7 +170,7 @@ pub(super) fn resolve(
     // Identical text can have different node numbering after incremental
     // reparses. Match the candidate bytes against the compiler's syntax tree.
     let doc = &snapshot.doc;
-    let index = Index::get(doc);
+    let index = publication.index.get_or_init(|| Index::new(doc));
     let mut pages = FxHashSet::default();
     let mut selected = FxHashMap::default();
     let mut order = Vec::new();
@@ -182,26 +208,15 @@ pub(super) fn resolve(
         .collect()
 }
 
-// Only a weak document identity and compact data may survive the worker
-// request. A second occurrence of a span (e.g. #include twice) is ambiguous.
+// A second occurrence of a span (e.g. #include twice) is ambiguous.
 struct Index {
-    document: Weak<PagedDocument>,
     locations: FxHashMap<Span, Option<Location>>,
     groups: FxHashMap<Span, Option<Location>>,
     titles: FxHashMap<Label, Option<SharedString>>,
 }
 
 impl Index {
-    fn get(doc: &Arc<PagedDocument>) -> Arc<Self> {
-        static LAST: Mutex<Option<Arc<Index>>> = Mutex::new(None);
-        let document = Arc::downgrade(doc);
-        if let Some(hit) = LAST
-            .lock()
-            .as_ref()
-            .filter(|i| i.document.ptr_eq(&document))
-        {
-            return hit.clone();
-        }
+    fn new(doc: &PagedDocument) -> Self {
         let mut locations = FxHashMap::default();
         let mut groups = FxHashMap::default();
         let mut refs = FxHashSet::default();
@@ -229,7 +244,7 @@ impl Index {
         if !refs.is_empty() {
             // Same bibliography parser and figure caption extraction as
             // Typst IDE. Duplicate keys cannot identify a unique hover card.
-            let (labels, _) = typst_ide::analyze_labels(doc.as_ref());
+            let (labels, _) = typst_ide::analyze_labels(doc);
             for (label, title) in labels {
                 if !refs.contains(&label) {
                     continue;
@@ -240,14 +255,11 @@ impl Index {
                     .or_insert_with(|| title.and_then(|s| hover(&s)));
             }
         }
-        let index = Arc::new(Self {
-            document,
+        Self {
             locations,
             groups,
             titles,
-        });
-        *LAST.lock() = Some(index.clone());
-        index
+        }
     }
 
     fn candidate(

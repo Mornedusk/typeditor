@@ -106,16 +106,11 @@ pub(super) fn tile(
     grid: Grid,
     text: &Rope,
     parser: &syntax::Parser,
-    glyphs: &mut Glyphs,
+    atlas: &Mutex<Glyphs>,
 ) -> Arc<RenderImage> {
     let top = grid.y(key.first as f64);
     let height = grid.y((key.first + key.rows.len()) as f64) - top;
-    let mut canvas = Canvas {
-        image: RgbaImage::new(grid.width(key.style.columns) as u32, height as u32),
-        grid,
-        top,
-        glyphs,
-    };
+    let image = RgbaImage::new(grid.width(key.style.columns) as u32, height as u32);
     let mut spans = Vec::new();
     // Batch contiguous lines only. A fold may skip thousands of hidden lines.
     let mut at = 0;
@@ -129,6 +124,15 @@ pub(super) fn tile(
         spans.extend(parser.mini_spans(text, start..end, key.style.columns));
     }
     let source = parser.source();
+    // Keep allocation and syntax traversal independent across parser workers.
+    let mut glyphs = atlas.lock();
+    glyphs.select(&key.style.families);
+    let mut canvas = Canvas {
+        image,
+        grid,
+        top,
+        glyphs: &mut glyphs,
+    };
     let mut span = 0;
     for (i, row) in key.rows.iter().enumerate() {
         let base = text.line_start_offset(row.line);

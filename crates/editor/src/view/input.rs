@@ -306,7 +306,7 @@ impl EditorView {
                     .delta
                     .pixel_delta(px(this.palette.metrics.editor_line_height));
                 this.projection.scroll(-f32::from(d.x), -f32::from(d.y));
-                this.ide.dismiss();
+                this.ide.dismiss(cx);
                 cx.stop_propagation();
                 cx.notify();
             }))

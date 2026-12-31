@@ -25,6 +25,7 @@ fn show(cache: &mut Cache, lines: Range<usize>) {
     if cache.columns == 0 {
         cache.columns = 56;
     }
+    let lines_end = lines.end;
     cache.layout.first = lines.start;
     cache.layout.window = lines.start as f64..lines.end as f64;
     cache.layout.rows = lines
@@ -34,6 +35,7 @@ fn show(cache: &mut Cache, lines: Range<usize>) {
             end: usize::MAX,
         })
         .collect();
+    cache.neighborhood = cache.neighborhood(lines_end);
 }
 
 #[test]
@@ -355,17 +357,18 @@ fn tiles_survive_unrelated_edits_and_reject_obsolete_dpi_fonts_and_projection() 
         cache.install(req.render(&text, &parser), cx);
         for base in [256, 512, 768] {
             show(&mut cache, base..base + 256);
+            cache.neighborhood = cache.neighborhood(text.lines_len());
+            cache.trim(cx);
             let next = cache.request(2., colors, 2).unwrap().render(&text, &parser);
             cache.install(next, cx);
-            assert!(cache.chunks.len() <= CACHE_LEN);
+            assert!(cache.chunks.len() <= 4 + OVERSCAN);
             assert!(cache.request(2., colors, 2).is_none());
         }
         show(&mut cache, 0..640);
-        assert_eq!(cache.chunks.len(), 16);
-        // Row 65 had a deliberately different wrap descriptor above.
+        cache.neighborhood = cache.neighborhood(text.lines_len());
+        cache.trim(cx);
         let update = cache.request(2., colors, 2).unwrap().render(&text, &parser);
-        assert_eq!(update.0.len(), 1);
-        assert_eq!(update.0[0].key.first, CHUNK);
+        assert!(update.0.iter().any(|chunk| chunk.key.first == CHUNK));
         cache.install(update, cx);
         assert!(cache.request(2., colors, 2).is_none());
         cache.reset(cx);
@@ -411,7 +414,25 @@ fn edited_strip_remains_paintable_until_replacement_and_releases_the_old_image()
 }
 
 #[test]
-fn completed_offscreen_tiles_survive_scroll_and_keep_document_phase() {
+fn reopening_with_identical_style_rejects_the_previous_worker_result() {
+    let app = gpui::TestAppContext::single();
+    let (text, parser, colors) = setup(&"abc\n".repeat(256));
+    app.update(|cx| {
+        let mut cache = Cache::default();
+        show(&mut cache, 0..128);
+        let late = cache.request(1., colors, 2).unwrap().render(&text, &parser);
+        cache.reset(cx);
+        show(&mut cache, 0..128);
+        let current = cache.request(1., colors, 2).unwrap();
+        cache.install(late, cx);
+        assert!(cache.chunks.is_empty());
+        cache.install(current.render(&text, &parser), cx);
+        assert!(cache.covered());
+    });
+}
+
+#[test]
+fn late_offscreen_tiles_are_rejected_but_keep_document_phase() {
     let app = gpui::TestAppContext::single();
     let (text, parser, colors) = setup(&"abc\n".repeat(1024));
     let mut cache = Cache::default();
@@ -432,39 +453,70 @@ fn completed_offscreen_tiles_survive_scroll_and_keep_document_phase() {
     app.update(|cx| {
         cache.install(first, cx);
         cache.install(later, cx);
-        assert_eq!(cache.chunks.len(), 4);
+        assert_eq!(cache.chunks.len(), 2);
+        assert!(
+            cache
+                .chunks
+                .values()
+                .all(|chunk| chunk.image.id != original)
+        );
         show(&mut cache, 0..128);
-        assert!(cache.request(1.375, colors, 2).is_none());
-        assert_eq!(cache.chunks[&0].image.id, original);
+        assert!(cache.request(1.375, colors, 2).is_some());
     });
 }
 
 #[test]
-fn ordinary_paper_warms_every_strip_before_top_to_bottom_scrubbing() {
-    let source = "Scientific paper text\n".repeat(1000);
-    let (app, mut visual, editor) = crate::view::tests::mounted(&source);
-    let ids = app.read(|cx| {
-        let view = editor.read(cx);
-        let cache = &view.chrome.map;
-        assert_eq!(cache.chunks.len(), 1001usize.div_ceil(CHUNK));
-        (0..1001)
-            .step_by(CHUNK)
-            .map(|first| {
-                let chunk = &cache.chunks[&first];
-                assert!(!chunk.stale);
-                assert!(
-                    chunk
-                        .image
-                        .as_bytes(0)
-                        .unwrap()
-                        .iter()
-                        .any(|value| *value != 0)
-                );
-                chunk.image.id
-            })
-            .collect::<Vec<_>>()
+fn large_jump_keeps_the_outgoing_strip_until_replacement_and_resize_trims_hits() {
+    let app = gpui::TestAppContext::single();
+    let (text, parser, colors) = setup(&"abc\n".repeat(2000));
+    app.update(|cx| {
+        let mut cache = Cache::default();
+        show(&mut cache, 0..640);
+        let first = cache.request(1., colors, 2).unwrap().render(&text, &parser);
+        cache.install(first, cx);
+        show(&mut cache, 0..128);
+        cache.neighborhood = cache.neighborhood(text.lines_len());
+        cache.trim(cx);
+        assert!(cache.request(1., colors, 2).is_none());
+        assert_eq!(cache.chunks.len(), 2 + OVERSCAN);
+        cache.retain_backing();
+        show(&mut cache, 1024..1152);
+        cache.trim(cx);
+        let next = cache.request(1., colors, 2).unwrap();
+        let old = cache.backing.as_ref().unwrap();
+        assert!(
+            old.rows
+                .clone()
+                .step_by(old.stride)
+                .all(|row| cache.chunks.contains_key(&row))
+        );
+        cache.install(next.render(&text, &parser), cx);
+        assert!(cache.backing.is_none());
+        assert!(cache.covered());
+        assert!(!cache.chunks.contains_key(&0));
     });
-    for line in [990, 25, 550, 970, 0] {
+}
+
+#[test]
+fn tall_viewports_group_strips_instead_of_clipping_visible_rows() {
+    let mut cache = Cache::default();
+    for n in [1472, 1473, 1536, 4096, 8192] {
+        show(&mut cache, 0..n);
+        let visible = cache.required().count();
+        assert!(visible <= MAX_CHUNKS);
+        assert_eq!(
+            cache.required().map(|(_, rows)| rows.len()).sum::<usize>(),
+            n
+        );
+        assert!(cache.neighborhood(20_000).len() / cache.layout.stride() <= MAX_CHUNKS);
+    }
+}
+
+#[test]
+fn twenty_thousand_lines_keep_only_the_visible_strip_and_four_neighbors() {
+    let source = "Scientific paper text\n".repeat(20_000);
+    let (app, mut visual, editor) = crate::view::tests::mounted(&source);
+    for line in [0, 64, 10_000, 19_990, 25, 550, 970, 0] {
         visual.update(|_, cx| {
             editor.update(cx, |view, cx| {
                 view.projection
@@ -475,14 +527,93 @@ fn ordinary_paper_warms_every_strip_before_top_to_bottom_scrubbing() {
         visual.run_until_parked();
         app.read(|cx| {
             let cache = &editor.read(cx).chrome.map;
-            let style = cache.style.as_ref().unwrap();
+            let visible = cache.required().count();
             assert!(cache.layout.window.contains(&(line as f64)));
-            for (at, _) in cache.required() {
-                assert_eq!(
-                    cache.paintable(at, style).unwrap().image.id,
-                    ids[at / CHUNK]
+            assert_eq!(cache.chunks.len(), visible + OVERSCAN);
+            assert!(cache.chunks.len() <= MAX_CHUNKS);
+            assert!(
+                cache
+                    .chunks
+                    .keys()
+                    .all(|at| cache.neighborhood.contains(at))
+            );
+            let style = cache.style.as_ref().unwrap();
+            for (first, rows) in cache.required() {
+                let chunk = cache
+                    .cached(first, rows, style)
+                    .expect("fresh visible strip");
+                assert!(
+                    chunk
+                        .image
+                        .as_bytes(0)
+                        .unwrap()
+                        .iter()
+                        .any(|value| *value != 0)
                 );
             }
         });
     }
+}
+
+#[test]
+fn tabs_share_glyphs_and_hidden_tab_rejects_late_tiles_until_reactivated() {
+    let source = "text\n".repeat(500);
+    let (app, mut visual, editor) = crate::view::tests::mounted(&source);
+    let (_, parser, _) = setup(&source);
+    let images = visual.update(|window, cx| {
+        let doc = EditorDocument::from_source(
+            "second.typ",
+            FileRev(1),
+            BuildId::default(),
+            Source::detached(source.as_str()),
+        );
+        let other = cx
+            .new(|cx| EditorView::new(doc, &typeditor_theme::tokens::Theme::default(), window, cx));
+        let atlas = other.update(cx, |v, _| {
+            show(&mut v.chrome.map, 0..64);
+            v.chrome
+                .map
+                .request(1., v.palette.syntax, 2)
+                .unwrap()
+                .glyphs
+        });
+        editor.update(cx, |view, cx| {
+            let map = &mut view.chrome.map;
+            let images = map
+                .chunks
+                .values()
+                .map(|chunk| chunk.image.clone())
+                .collect::<Vec<_>>();
+            assert!(images.iter().any(|img| window.has_image_atlas_entry(img)));
+            map.invalidate(&(0..100));
+            let pending = map.request(view.scale, view.palette.syntax, 2).unwrap();
+            assert!(Arc::ptr_eq(&atlas, &pending.glyphs));
+            view.set_active(false, cx);
+            assert!(view.chrome.map.chunks.is_empty());
+            view.chrome
+                .map
+                .install(pending.render(&view.committed, &parser), cx);
+            assert!(view.chrome.map.chunks.is_empty());
+            images
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(images.iter().all(|img| !window.has_image_atlas_entry(img)));
+        editor.update(cx, |view, cx| {
+            assert!(view.chrome.map.chunks.is_empty());
+            view.set_active(true, cx);
+        });
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        let cache = &editor.read(cx).chrome.map;
+        assert!(!cache.chunks.is_empty());
+        for (first, rows) in cache.required() {
+            let fresh = cache
+                .cached(first, rows, cache.style.as_ref().unwrap())
+                .unwrap();
+            assert!(images.iter().all(|img| img.id != fresh.image.id));
+        }
+    });
 }

@@ -315,7 +315,7 @@ impl EditorView {
                 let item = &items[menu.selected];
                 if let Some(edit) = item.edit.clone() {
                     let title = item.title.clone();
-                    self.ide.dismiss();
+                    self.ide.dismiss(cx);
                     self.ide.actions = Default::default();
                     cx.emit(LspEditorEvent::ApplyWorkspaceEdit { title, edit });
                 }
@@ -327,7 +327,7 @@ impl EditorView {
                     self.selected_range()
                 };
                 let edit = edits::insertion(&self.committed, &items[menu.selected], fallback, mode);
-                self.ide.dismiss();
+                self.ide.dismiss(cx);
                 if let Some(edit) = edit {
                     self.ide.inserting = true;
                     self.apply_replacement(

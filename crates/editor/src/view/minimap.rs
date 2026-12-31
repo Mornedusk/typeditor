@@ -54,8 +54,10 @@ pub(super) fn width(columns: usize) -> f32 {
 }
 
 const CHUNK: usize = 64;
-const CACHE_LEN: usize = 256;
-const WARM_BATCH: usize = 16;
+const OVERSCAN: usize = 4;
+const MAX_CHUNKS: usize = 24;
+
+static GLYPHS: std::sync::LazyLock<Arc<Mutex<Glyphs>>> = std::sync::LazyLock::new(Arc::default);
 
 #[derive(PartialEq, Eq)]
 struct Style {
@@ -123,14 +125,12 @@ impl Request {
     }
 
     pub fn render(self, text: &Rope, parser: &syntax::Parser) -> ResultStrip {
-        let mut glyphs = self.glyphs.lock();
         let mut chunks = Vec::new();
         for Job { key, cached } in self.jobs {
             if cached {
                 continue;
             }
-            glyphs.select(&key.style.families);
-            let image = render::tile(&key, self.grid, text, parser, &mut glyphs);
+            let image = render::tile(&key, self.grid, text, parser, &self.glyphs);
             chunks.push(Chunk {
                 key,
                 image,
@@ -155,9 +155,17 @@ fn retire_chunks(chunks: Vec<Chunk>, mut window: Option<&mut Window>, cx: &mut A
     cx.defer(move |cx| cx.background_spawn(async move { drop(chunks) }).detach());
 }
 
+// A distant jump can miss every tile. Keep the last complete strip in the
+// same slots until the worker can supply a full replacement.
+struct Backing {
+    rows: Range<usize>,
+    stride: usize,
+    grid: Grid,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
-    glyphs: Arc<Mutex<Glyphs>>,
+    backing: Option<Backing>,
     style: Option<Arc<Style>>,
     chunks: rustc_hash::FxHashMap<usize, Chunk>,
     warm: Vec<(usize, Arc<[Row]>)>,
@@ -172,11 +180,13 @@ pub(super) struct Cache {
 impl Cache {
     pub fn reset(&mut self, cx: &mut App) {
         self.retire(None, cx);
-        self.style = None;
         self.layout = Layout::default();
     }
 
     pub fn retire(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.backing = None;
+        self.style = None;
+        self.neighborhood = 0..0;
         self.warm.clear();
         retire_chunks(self.chunks.drain().map(|(_, c)| c).collect(), window, cx);
     }
@@ -212,65 +222,98 @@ impl Cache {
         }
     }
 
+    fn neighborhood(&self, total: usize) -> Range<usize> {
+        let stride = self.layout.stride();
+        let visible = self.layout.rows.len().div_ceil(stride);
+        if visible == 0 {
+            return 0..0;
+        }
+        let tiles = total.div_ceil(stride);
+        let count = (visible + OVERSCAN).min(MAX_CHUNKS).min(tiles);
+        let first = self.layout.first / stride;
+        let start = first
+            .saturating_sub(count.saturating_sub(visible) / 2)
+            .min(tiles - count);
+        start * stride..(start + count) * stride
+    }
+
+    fn covered(&self) -> bool {
+        self.style.as_deref().is_some_and(|style| {
+            !self.layout.rows.is_empty()
+                && self
+                    .required()
+                    .all(|(at, _)| self.paintable(at, style).is_some())
+        })
+    }
+
+    fn retain_backing(&mut self) {
+        if self.covered() {
+            self.backing = Some(Backing {
+                rows: self.layout.visible(),
+                stride: self.layout.stride(),
+                grid: self.grid,
+            });
+        }
+    }
+
+    pub fn trim(&mut self, cx: &mut App) {
+        let stride = self.layout.stride();
+        let limit = self.neighborhood.len() / stride;
+        if limit == 0 || self.covered() {
+            self.backing = None;
+        }
+        // A viewport shrink can produce only hits, with no install callback.
+        let (keep, step) = if let Some(old) = &mut self.backing {
+            old.rows.end = old.rows.end.min(old.rows.start + limit * old.stride);
+            (&old.rows, old.stride)
+        } else {
+            (&self.neighborhood, stride)
+        };
+        let retired = self
+            .chunks
+            .extract_if(|at, _| !keep.contains(at) || !at.is_multiple_of(step))
+            .map(|(_, chunk)| chunk)
+            .collect();
+        retire_chunks(retired, None, cx);
+    }
+
     pub fn project(&mut self, p: &projection::SourceProjection, text: &Rope, height: f32) {
         if let Some(font) = p.minimap_font() {
             self.families.primary = font.family.clone();
             self.families.fallback = font.fallbacks.clone();
         }
+        self.retain_backing();
         self.layout.update(p, text, height);
         self.warm.clear();
         let total = p.minimap_rows();
-        let tiles = total.div_ceil(CHUNK);
-        let first = self.layout.first / CHUNK;
-        let visible = self.layout.rows.len().div_ceil(CHUNK);
-        let start = first
-            .saturating_sub(CACHE_LEN.saturating_sub(visible) / 2)
-            .min(tiles.saturating_sub(CACHE_LEN));
-        let end = tiles.min(start + CACHE_LEN);
-        self.neighborhood = start * CHUNK..end * CHUNK;
+        self.neighborhood = self.neighborhood(total);
         let Some(style) = self.style.as_deref() else {
             return;
         };
-        // Publish the visible strip first. Once it has backing, fill outward
-        // in bounded batches without rebuilding offscreen hits every draw.
-        if visible == 0
-            || style.columns != self.columns
-            || self
-                .required()
-                .any(|(at, _)| self.paintable(at, style).is_none())
-        {
+        // Fill at most four neighbors after the visible strip has backing.
+        if style.columns != self.columns || !self.covered() {
             return;
         }
-        for distance in 0..CACHE_LEN {
-            let ahead = first + visible + distance;
-            let behind = first.checked_sub(distance + 1);
-            if ahead >= end && behind.is_none_or(|i| i < start) {
-                break;
+        let visible = self.layout.visible();
+        let stride = self.layout.stride();
+        for at in self.neighborhood.clone().step_by(stride) {
+            if visible.contains(&at) || self.paintable(at, style).is_some_and(|c| !c.stale) {
+                continue;
             }
-            for tile in [Some(ahead), behind].into_iter().flatten() {
-                let at = tile * CHUNK;
-                if !self.neighborhood.contains(&at)
-                    || self.paintable(at, style).is_some_and(|c| !c.stale)
-                {
-                    continue;
-                }
-                let rows = (at..total.min(at + CHUNK))
-                    .map(|index| Layout::estimate(p, text, index))
-                    .collect();
-                self.warm.push((at, rows));
-                if self.warm.len() == WARM_BATCH {
-                    return;
-                }
-            }
+            let rows = (at..total.min(at + stride))
+                .map(|index| Layout::estimate(p, text, index))
+                .collect();
+            self.warm.push((at, rows));
         }
     }
 
     fn required(&self) -> impl Iterator<Item = (usize, &[Row])> {
+        let stride = self.layout.stride();
         self.layout
             .rows
-            .chunks(CHUNK)
+            .chunks(stride)
             .enumerate()
-            .map(|(i, rows)| (self.layout.first + i * CHUNK, rows))
+            .map(move |(i, rows)| (self.layout.first + i * stride, rows))
     }
 
     /// One slot per document strip. The outgoing texture remains valid for
@@ -349,7 +392,7 @@ impl Cache {
         Some(Request {
             jobs,
             grid: self.grid,
-            glyphs: self.glyphs.clone(),
+            glyphs: GLYPHS.clone(),
         })
     }
 
@@ -357,7 +400,11 @@ impl Cache {
         let mut retired = Vec::new();
         let mut stale = Vec::new();
         for chunk in result.0 {
-            if self.style.as_ref() != Some(&chunk.key.style) {
+            if !self.neighborhood.contains(&chunk.key.first)
+                // Reset discards this lease even if a reactivated tab
+                // immediately requests identical colors and dimensions.
+                || self.style.as_ref().is_none_or(|style| !Arc::ptr_eq(style, &chunk.key.style))
+            {
                 stale.push(chunk);
                 continue;
             }
@@ -368,22 +415,8 @@ impl Cache {
         if !stale.is_empty() {
             cx.background_spawn(async move { drop(stale) }).detach();
         }
-        if self.chunks.len() > CACHE_LEN {
-            let center = self.layout.first + self.layout.rows.len() / 2;
-            let mut order: Vec<_> = self.chunks.keys().copied().collect();
-            order.sort_unstable_by_key(|&at| {
-                (
-                    self.neighborhood.contains(&at),
-                    std::cmp::Reverse((at + CHUNK / 2).abs_diff(center)),
-                )
-            });
-            for at in order.into_iter().take(self.chunks.len() - CACHE_LEN) {
-                if let Some(old) = self.chunks.remove(&at) {
-                    retired.push(old);
-                }
-            }
-        }
         retire_chunks(retired, None, cx);
+        self.trim(cx);
     }
 
     pub fn slider(&self) -> ScrollbarThumb {
@@ -403,7 +436,10 @@ impl Cache {
         let Some(style) = &self.style else {
             return;
         };
-        let grid = self.grid;
+        let (rows, stride, grid) = match &self.backing {
+            Some(old) => (old.rows.clone(), old.stride, old.grid),
+            None => (self.layout.visible(), self.layout.stride(), self.grid),
+        };
         if grid.scale != window.scale_factor() {
             return;
         }
@@ -412,7 +448,7 @@ impl Cache {
         clip.size.height = clip.size.height.min(px(((self.layout.window.end
             - self.layout.window.start)
             * PITCH as f64) as f32));
-        for (first, _) in self.required() {
+        for first in rows.step_by(stride) {
             let Some(chunk) = self.paintable(first, style) else {
                 continue;
             };

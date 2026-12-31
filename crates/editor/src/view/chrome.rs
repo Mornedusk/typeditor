@@ -22,6 +22,7 @@ pub(super) struct Chrome {
     hover: Option<Rail>,
     drag: Option<(Rail, f32)>,
     height: f32,
+    inactive: bool,
     pub map: minimap::Cache,
 }
 
@@ -29,6 +30,7 @@ impl Chrome {
     pub fn reset_document(&mut self, cx: &mut App) {
         self.map.retire(None, cx);
         *self = Self {
+            inactive: self.inactive,
             disabled: self.disabled,
             max_width: self.max_width,
             ..Default::default()
@@ -40,7 +42,7 @@ impl Chrome {
         self.hover = None;
     }
     pub fn set_projection(&mut self, projection: &projection::SourceProjection, text: &Rope) {
-        if self.map.width() > 0. {
+        if !self.inactive && self.map.width() > 0. {
             self.map.project(projection, text, self.height);
         }
     }
@@ -51,8 +53,14 @@ impl Chrome {
         scale: f32,
         colors: SyntaxColorTokens,
         tab: usize,
+        cx: &mut App,
     ) -> Option<minimap::Request> {
-        if self.map.width() == 0. || viewport.is_empty() || viewport.start >= total {
+        if self.inactive || self.map.width() == 0. {
+            self.map.reset(cx);
+            return None;
+        }
+        self.map.trim(cx);
+        if viewport.is_empty() || viewport.start >= total {
             return None;
         }
         self.map.request(scale, colors, tab)
@@ -135,6 +143,21 @@ impl EditorView {
             emit(y, true);
         }
     }
+    /// Mount or suspend a tab independently of keyboard focus. Suspending
+    /// discards the minimap and fences results still on the parser worker.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.chrome.inactive != active {
+            return;
+        }
+        self.chrome.inactive = !active;
+        if !active {
+            self.chrome.map.reset(cx);
+            self.chrome.dismiss();
+            self.ide.leave(cx);
+        }
+        cx.notify();
+    }
+
     /// Limit the overview in logical pixels. Narrow panes still use the
     /// proportional cap and only whole character cells are reserved.
     pub fn set_minimap_max_width(&mut self, max_width_px: f32, cx: &mut Context<Self>) {
@@ -269,7 +292,7 @@ impl EditorView {
         }
         self.chrome.hover = Some(rail);
         let y = f32::from(p.y - b.top());
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         if (slider.top..slider.top + slider.height).contains(&y) {
             self.chrome.drag = Some((rail, y - slider.top));
         } else if rail == Rail::Minimap {
@@ -338,7 +361,7 @@ impl EditorView {
             self.select(at, at, false, w, cx);
         }
         self.follow = None;
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         let can_paste = cx
             .read_from_clipboard()
             .and_then(|item| item.text())

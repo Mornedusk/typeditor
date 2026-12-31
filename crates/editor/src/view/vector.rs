@@ -41,7 +41,7 @@ impl Uploads {
         self.previous.clear();
         self.drawn.clear();
     }
-    fn admit(&mut self, bytes: usize) -> bool {
+    pub(super) fn admit(&mut self, bytes: usize) -> bool {
         if bytes > (16 << 20) - self.bytes || self.elapsed >= Duration::from_micros(2500) {
             return false;
         }
@@ -237,24 +237,31 @@ pub(super) fn convert(
     let [page] = doc.pages() else {
         return None;
     };
-    let (mut list, probes) = geometry(&page.frame, world, formula, display, scale)?;
-    let extent = page_point(page.frame.size().to_point());
-    let bounds = list
-        .ops
-        .iter()
-        .fold(Rect::from_corners(P::default(), extent), |r, op| {
-            r.union(&op.ink)
-        });
+    let Measured {
+        mut list,
+        probes,
+        min,
+        max,
+        has_image,
+    } = geometry(
+        &page.frame,
+        world,
+        formula.clone(),
+        display,
+        scale,
+        Output::Raster,
+    )?;
     // Snap outwards, allowing one transparent texel for the antialias fringe.
     let axis = |lo: Pixels, hi: Pixels| {
         let start = (f32::from(lo) * scale).floor() - 1.;
         (start, ((f32::from(hi) * scale).ceil() + 1. - start) as u32)
     };
-    let (x, w) = axis(bounds.left(), bounds.right());
-    let (y, h) = axis(bounds.top(), bounds.bottom());
+    let (x, w) = axis(min.x, max.x);
+    let (y, h) = axis(min.y, max.y);
     let p = K as f32 * scale;
     if !p.is_finite() || w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 4_194_304 {
-        return Some(list);
+        // Only oversized equations need an actual GPUI path display list.
+        return Some(geometry(&page.frame, world, formula, display, scale, Output::Paths)?.list);
     }
     let mut transparent = page.clone();
     transparent.fill = Smart::Custom(None);
@@ -272,7 +279,7 @@ pub(super) fn convert(
     let pixmap = typst_render::render(&transparent, &options);
     let mut pixels = pixmap.take();
     // Preserve embedded raster transparency. Optical weight is for glyph ink.
-    let coverage = list.images().next().is_none().then(|| coverage_table(fg));
+    let coverage = (!has_image).then(|| coverage_table(fg));
     straight_bgra(&mut pixels, coverage);
     let raw = image::RgbaImage::from_raw(w, h, pixels)?;
     let image = Arc::new(RenderImage::new([image::Frame::new(raw)]));
@@ -288,13 +295,28 @@ pub(super) fn convert(
     Some(list)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Raster,
+    Paths,
+}
+
+struct Measured {
+    list: VectorMathDisplayList,
+    probes: [Option<Span>; 2],
+    min: P,
+    max: P,
+    has_image: bool,
+}
+
 fn geometry(
     frame: &Frame,
     world: &dyn World,
     formula: Range<usize>,
     display: bool,
     scale: f32,
-) -> Option<(VectorMathDisplayList, [Option<Span>; 2])> {
+    output: Output,
+) -> Option<Measured> {
     let source = world.source(world.main()).ok()?;
     let text = source.text().get(formula.clone())?;
     let body = text.strip_prefix('$')?.strip_suffix('$')?;
@@ -313,6 +335,9 @@ fn geometry(
         scale,
         boundaries: &boundaries,
         text,
+        output,
+        ink: None,
+        has_image: false,
         ops: Vec::new(),
         hits: Vec::new(),
         probes: [None, None],
@@ -334,23 +359,23 @@ fn geometry(
         }
         (left, right.x - left.x)
     };
-    if state.ops.is_empty() || !(0.0..=65536.).contains(&f32::from(advance)) || advance == px(0.) {
+    if !(0.0..=65536.).contains(&f32::from(advance)) || advance == px(0.) {
         return None;
     }
-    let mut top = px(0.);
-    let mut bottom = extent.y;
-    for op in &state.ops {
-        top = top.min(op.ink.top());
-        bottom = bottom.max(op.ink.bottom());
-    }
-    let ascent = f32::from(baseline.y - top);
-    let descent = f32::from(bottom - baseline.y);
+    // Keep both edges explicit. Reconstructing the bottom as top + height
+    // loses a fraction of a pixel for tall equations with negative top ink.
+    let (min, max) = state.ink?;
+    let min = min.min(&P::default());
+    let max = max.max(&extent);
+    let ascent = f32::from(baseline.y - min.y);
+    let descent = f32::from(max.y - baseline.y);
     if ![ascent, descent].iter().all(|n| (0.0..=65536.).contains(n)) {
         return None;
     }
     let probes = state.probes.map(|p| p.map(|(_, span)| span));
-    Some((
-        VectorMathDisplayList {
+    Some(Measured {
+        has_image: state.has_image,
+        list: VectorMathDisplayList {
             advance: advance.into(),
             ascent,
             descent,
@@ -361,7 +386,9 @@ fn geometry(
             boundaries: boundaries.into_boxed_slice(),
         },
         probes,
-    ))
+        min,
+        max,
+    })
 }
 
 struct Converter<'a> {
@@ -371,6 +398,9 @@ struct Converter<'a> {
     boundaries: &'a [usize],
     display: bool,
     scale: f32,
+    output: Output,
+    ink: Option<(P, P)>,
+    has_image: bool,
     ops: Vec<Op>,
     hits: Vec<Hit>,
     probes: [Option<(P, Span)>; 2],
@@ -412,15 +442,17 @@ impl Converter<'_> {
                     if !self.display && self.probe(shape, *span, ts, clip)? {
                         continue;
                     }
-                    let path = Outline::shape(ts, &shape.geometry)?.finish(
-                        shape.fill.as_ref(),
-                        shape.fill_rule,
-                        shape.stroke.as_ref(),
-                        &mut self.remaining_verbs,
-                    )?;
                     let bounds = shape.bbox(true);
                     let ink = mapped(bounds.min, bounds.max, ts);
-                    self.push(Drawing::Path(path), ink, clip)?;
+                    self.push(ink, clip, |remaining| {
+                        let path = Outline::shape(ts, &shape.geometry)?.finish(
+                            shape.fill.as_ref(),
+                            shape.fill_rule,
+                            shape.stroke.as_ref(),
+                            remaining,
+                        )?;
+                        Some(Drawing::Path(path))
+                    })?;
                 }
                 FrameItem::Image(image, size, _) => {
                     let ImageKind::Raster(raster) = image.kind() else {
@@ -444,12 +476,11 @@ impl Converter<'_> {
                     if u64::from(src.width()) * u64::from(src.height()) > 16_777_216 {
                         return None;
                     }
-                    let img = src.resize_exact(w, h, FilterType::Triangle);
-                    self.push(
-                        Drawing::Image(bounds, render_image(img.into_rgba8())),
-                        bounds,
-                        clip,
-                    )?;
+                    self.has_image = true;
+                    self.push(bounds, clip, |_| {
+                        let img = src.resize_exact(w, h, FilterType::Triangle);
+                        Some(Drawing::Image(bounds, render_image(img.into_rgba8())))
+                    })?;
                 }
                 FrameItem::Tag(_) | FrameItem::Link(..) => {}
             }
@@ -457,13 +488,24 @@ impl Converter<'_> {
         Some(())
     }
 
-    fn push(&mut self, drawing: Drawing, ink: Rect, clip: Option<Rect>) -> Option<()> {
+    fn push(
+        &mut self,
+        ink: Rect,
+        clip: Option<Rect>,
+        draw: impl FnOnce(&mut usize) -> Option<Drawing>,
+    ) -> Option<()> {
         if !self.display && (self.probes[0].is_none() || self.probes[1].is_some()) {
             return None;
         }
         let ink = clip.map_or(ink, |mask| ink.intersect(&mask));
         if !ink.is_empty() {
-            self.ops.push(Op { drawing, clip, ink })
+            let (min, max) = self.ink.get_or_insert((ink.origin, ink.bottom_right()));
+            *min = min.min(&ink.origin);
+            *max = max.max(&ink.bottom_right());
+            if self.output == Output::Paths {
+                let drawing = draw(&mut self.remaining_verbs)?;
+                self.ops.push(Op { drawing, clip, ink });
+            }
         }
         Some(())
     }
@@ -522,12 +564,9 @@ impl Converter<'_> {
             pen.x += glyph.x_advance.at(run.size);
             pen.y -= glyph.y_advance.at(run.size);
             let label = run.text.get(glyph.range())?;
-            let mut builder = Outline::glyph(transform, em);
-            let Some(bbox) = run
-                .font
-                .ttf()
-                .outline_glyph(ttf_parser::GlyphId(glyph.id), &mut builder)
-            else {
+            let face = run.font.ttf();
+            let id = ttf_parser::GlyphId(glyph.id);
+            let Some(bbox) = face.glyph_bounding_box(id) else {
                 if label
                     .chars()
                     .all(|c| c.is_whitespace() || is_default_ignorable(c))
@@ -536,12 +575,6 @@ impl Converter<'_> {
                 }
                 return None;
             };
-            let path = builder.finish(
-                Some(&run.fill),
-                FillRule::NonZero,
-                run.stroke.as_ref(),
-                &mut self.remaining_verbs,
-            )?;
             let pad = run
                 .stroke
                 .as_ref()
@@ -555,7 +588,16 @@ impl Converter<'_> {
                 Abs::pt(-(bbox.y_min as f64) * em) + pad,
             );
             let ink = mapped(a, b, transform);
-            self.push(Drawing::Path(path), ink, clip)?;
+            self.push(ink, clip, |remaining| {
+                let mut builder = Outline::glyph(transform, em);
+                face.outline_glyph(id, &mut builder)?;
+                Some(Drawing::Path(builder.finish(
+                    Some(&run.fill),
+                    FillRule::NonZero,
+                    run.stroke.as_ref(),
+                    remaining,
+                )?))
+            })?;
             let bounds = clip.map_or(ink, |mask| ink.intersect(&mask));
             if !bounds.is_empty() {
                 self.hits.push(Hit {

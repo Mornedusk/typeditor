@@ -46,7 +46,7 @@ fn atoms(
     resolve(
         source,
         &ranges,
-        Some(snap),
+        Some(&Publication::shared(Arc::new(snap.clone()))),
         Some(&project.vfs),
         project.vfs.build_id(),
         ConcealmentConfig::default(),
@@ -278,6 +278,12 @@ fn publication_and_unclosed_equation_preserve_live_math_and_citation_leases() {
         assert_eq!((lists.len(), citations), (2, 1));
         lists
     };
+    let publication = app.read(|cx| {
+        let v = editor.read(cx);
+        let lease = v.analysis.snapshot_for(v.build, v.id, v.rev).unwrap();
+        assert!(lease.index.get().is_some());
+        Arc::downgrade(lease)
+    });
     let original = app.read(|cx| check(editor.read(cx)));
     let (_, mut snap) = snapshot(&project);
     snap.sequence += 1;
@@ -288,6 +294,11 @@ fn publication_and_unclosed_equation_preserve_live_math_and_citation_leases() {
         })
     });
     visual.run_until_parked();
+    assert!(publication.upgrade().is_none());
+    let current = app.read(|cx| {
+        let v = editor.read(cx);
+        Arc::downgrade(v.analysis.snapshot_for(v.build, v.id, v.rev).unwrap())
+    });
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
             assert_eq!(check(v), original);
@@ -298,6 +309,7 @@ fn publication_and_unclosed_equation_preserve_live_math_and_citation_leases() {
         })
     });
     visual.run_until_parked();
+    assert!(current.upgrade().is_none());
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
             assert_eq!(check(v), original);

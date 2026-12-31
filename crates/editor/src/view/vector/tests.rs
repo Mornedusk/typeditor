@@ -97,7 +97,7 @@ fn fraction_is_rasterized_with_separate_numerator_and_denominator_hits() {
         }
         missing.push(*p, item.clone());
     }
-    assert!(geometry(&missing, world.upcast(), formula, false, 1.).is_none());
+    assert!(geometry(&missing, world.upcast(), formula, false, 1., Output::Raster).is_none());
 }
 
 #[test]
@@ -120,7 +120,8 @@ fn nested_transforms_and_rectangular_masks_constrain_actual_ink() {
         let mut frame = Frame::soft(Size::splat(Abs::pt(30.)));
         frame.push(Point::splat(Abs::pt(2.)), FrameItem::Group(group));
         frame.clip(Curve::rect(Size::splat(Abs::pt(9.))));
-        geometry(&frame, world.upcast(), 0..5, true, 1.).map(|(list, _)| list)
+        geometry(&frame, world.upcast(), 0..5, true, 1., Output::Paths)
+            .map(|measured| measured.list)
     };
     let list = make(group.clone()).expect("transformed rect with dash");
     let op = &list.ops[0];
@@ -174,7 +175,30 @@ fn transparent_ink_is_snapped_at_each_physical_scale_without_clipping_or_probes(
     let start = SETUP.len() + LEFT.len();
     let formula = start..start + math.len();
     let frame = &doc.pages()[0].frame;
-    let (outline, _) = geometry(frame, world.upcast(), formula.clone(), false, 1.).unwrap();
+    let outline = geometry(
+        frame,
+        world.upcast(),
+        formula.clone(),
+        false,
+        1.,
+        Output::Paths,
+    )
+    .unwrap()
+    .list;
+    assert!(!outline.ops.is_empty());
+    let measured = geometry(
+        frame,
+        world.upcast(),
+        formula.clone(),
+        false,
+        1.,
+        Output::Raster,
+    )
+    .unwrap();
+    assert!(measured.list.ops.is_empty());
+    let oversized = convert(&doc, world.upcast(), formula.clone(), false, 256., 0).unwrap();
+    assert_eq!(oversized.ops.len(), outline.ops.len());
+    assert_eq!(oversized.images().count(), 0);
     for scale in [1., 1.25, 1.5, 2.] {
         let list = convert(&doc, world.upcast(), formula.clone(), false, scale, 0).unwrap();
         assert_eq!(

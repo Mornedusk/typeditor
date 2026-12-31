@@ -242,7 +242,7 @@ impl EditorView {
                 };
             }
         } else if matches!(self.ide.current(), Some(Card::Documentation(..))) {
-            self.ide.close_card();
+            self.ide.close_card(cx);
         } else {
             self.trigger_hover(w, cx);
         }
@@ -337,11 +337,11 @@ impl EditorView {
             if self.ide.binding.is_some() {
                 self.hover_at(byte, false, w, cx);
             } else {
-                self.ide.leave();
+                self.ide.leave(cx);
             }
             return;
         }
-        self.ide.close_card();
+        self.ide.close_card(cx);
         self.ide.hover = Some(byte);
         let query = self.query(self.ide.serial, byte);
         self.ide.task = Some(cx.spawn(async move |view, cx| {
@@ -379,7 +379,7 @@ impl EditorView {
             return;
         }
         if !self.ide.popup.open {
-            self.ide.leave();
+            self.ide.leave(cx);
             return;
         }
         self.ide.hover_exit = Some(cx.spawn(async move |view, cx| {
@@ -387,7 +387,7 @@ impl EditorView {
                 .timer(Duration::from_millis(150))
                 .await;
             let _ = view.update(cx, |v, cx| {
-                v.ide.leave();
+                v.ide.leave(cx);
                 cx.notify();
             });
         }));

@@ -56,6 +56,15 @@ impl Default for Cache {
     }
 }
 
+impl super::Compiler {
+    pub(in crate::view) fn images(&self) -> impl Iterator<Item = &Arc<gpui::RenderImage>> {
+        self.cache
+            .entries
+            .iter()
+            .flat_map(|entry| entry.list.images())
+    }
+}
+
 impl Cache {
     pub(super) fn get(
         &mut self,

@@ -122,21 +122,26 @@ impl Queries {
     pub fn renaming(&self) -> bool {
         self.popup.open && matches!(self.popup.card, Some(Card::Rename(_)))
     }
-    fn close_card(&mut self) {
+    fn close_card(&mut self, cx: &mut App) {
         self.serial = self.serial.wrapping_add(1);
         self.task = None;
         self.popup.open = false;
+        // Hidden views may never paint an exit frame. Text cards can fade,
+        // but a thumbnail must relinquish its atlas entry immediately.
+        if matches!(self.popup.card, Some(Card::Thumbnail(..))) {
+            self.popup.retire(None, cx);
+        }
         self.hover = None;
         self.hover_exit = None;
     }
-    pub fn dismiss(&mut self) {
-        self.close_card();
+    pub fn dismiss(&mut self, cx: &mut App) {
+        self.close_card(cx);
         self.signature = None;
         self.signature_task = None;
     }
-    pub fn leave(&mut self) {
+    pub fn leave(&mut self, cx: &mut App) {
         if self.hover.is_some() {
-            self.close_card();
+            self.close_card(cx);
         }
     }
     fn current(&self) -> Option<&Card> {
@@ -153,7 +158,7 @@ impl EditorView {
         path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         self.ide.retire(None, cx);
         self.ide.reset_document();
         self.ide.binding = client.zip(path);
@@ -191,7 +196,7 @@ impl EditorView {
         if self.composing {
             return;
         }
-        self.ide.close_card();
+        self.ide.close_card(cx);
         cx.notify();
         let Some((client, path)) = self.ide.binding.clone() else {
             if delay == 0 {
@@ -285,7 +290,7 @@ impl EditorView {
                 else {
                     return false;
                 };
-                self.ide.dismiss();
+                self.ide.dismiss(cx);
                 self.ide
                     .popup
                     .show(Card::Documentation(head, Document::plain(text)), cx);
@@ -297,9 +302,9 @@ impl EditorView {
                 {
                     menu.documentation = lookup::Documentation::Off;
                 } else if self.ide.popup.open || self.ide.task.is_some() {
-                    self.ide.close_card();
+                    self.ide.close_card(cx);
                 } else if self.ide.signature.is_some() || self.ide.signature_task.is_some() {
-                    self.ide.dismiss();
+                    self.ide.dismiss(cx);
                 } else {
                     return false;
                 }

@@ -77,7 +77,7 @@ fn merge_verified(
 #[derive(Default)]
 pub(super) struct State {
     provider: Option<Arc<dyn WorldProvider>>,
-    snapshot: Option<Arc<PreviewSnapshot>>,
+    snapshot: Option<Arc<semantic::Publication>>,
     config: ConcealmentConfig,
     // A decoration-only request during IME leaves cursor metadata pending.
     parsed: Option<(FileRev, Range<usize>, Option<usize>)>,
@@ -100,18 +100,32 @@ impl State {
         build: BuildId,
         id: FileId,
         rev: FileRev,
-    ) -> Option<&Arc<PreviewSnapshot>> {
-        self.snapshot
-            .as_ref()
-            .filter(|s| s.id == build && s.source_map.get(&id).is_some_and(|info| info.rev == rev))
+    ) -> Option<&Arc<semantic::Publication>> {
+        self.snapshot.as_ref().filter(|s| {
+            s.snapshot.id == build
+                && s.snapshot
+                    .source_map
+                    .get(&id)
+                    .is_some_and(|info| info.rev == rev)
+        })
     }
     pub fn cancel(&self) {
         if let Some(active) = &self.active {
             active.store(true, Ordering::Release);
         }
     }
-    pub fn retire(&mut self, w: &mut Window, cx: &mut App) {
-        retire_images(&self.atoms.0, [], Some(w), cx);
+    pub fn retire(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        // A compiler on loan to the worker cannot upload. Its visible leases
+        // remain in the atom store until the next successful publication.
+        let cached = self.compiler.iter().flat_map(math::Compiler::images);
+        let mut seen = rustc_hash::FxHashSet::default();
+        for image in math_images(&self.atoms.0).chain(cached) {
+            if seen.insert(image.id) {
+                cx.drop_image(image.clone(), window.as_deref_mut());
+            }
+        }
+        self.atoms.0.clear();
+        self.uploads.clear();
     }
     pub fn refresh(&mut self) {
         self.cancel();
@@ -157,6 +171,18 @@ impl State {
         self.atoms.0.clear();
     }
 }
+fn math_images<'a>(
+    atoms: impl IntoIterator<Item = &'a ConcealmentAtom>,
+) -> impl Iterator<Item = &'a Arc<gpui::RenderImage>> {
+    atoms
+        .into_iter()
+        .filter_map(|atom| match &atom.visual {
+            AtomVisual::Math(list) => Some(list),
+            _ => None,
+        })
+        .flat_map(|list| list.images())
+}
+
 /// Multiple formulas can reference one cached display list. Release a GPU
 /// image exactly once, and only when the final visible lease disappears.
 fn retire_images<'a>(
@@ -165,23 +191,14 @@ fn retire_images<'a>(
     mut window: Option<&mut Window>,
     cx: &mut App,
 ) {
-    let mut images = rustc_hash::FxHashMap::default();
-    for atom in removed {
-        if let AtomVisual::Math(list) = &atom.visual {
-            for image in list.images() {
-                images.insert(image.id, image);
-            }
-        }
-    }
+    let mut images: rustc_hash::FxHashMap<_, _> = math_images(removed)
+        .map(|image| (image.id, image))
+        .collect();
     if images.is_empty() {
         return;
     }
-    for atom in retained {
-        if let AtomVisual::Math(list) = &atom.visual {
-            for image in list.images() {
-                images.remove(&image.id);
-            }
-        }
+    for image in math_images(retained) {
+        images.remove(&image.id);
     }
     for image in images.into_values() {
         cx.drop_image(image.clone(), window.as_deref_mut());
@@ -452,10 +469,13 @@ impl EditorView {
         if same(&self.analysis.provider, &provider) {
             return;
         }
+        if provider.is_none() {
+            self.set_preview_snapshot(None, cx);
+        }
         let old = std::mem::replace(&mut self.analysis.provider, provider);
         self.analysis.reset(cx);
         self.projection.replacements_changed();
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         let cache = self.analysis.compiler.take();
         cx.background_spawn(async move { drop((old, cache)) })
             .detach();
@@ -466,18 +486,19 @@ impl EditorView {
         snapshot: Option<Arc<PreviewSnapshot>>,
         cx: &mut Context<Self>,
     ) {
+        let snapshot = snapshot.map(semantic::Publication::shared);
         if same(&self.analysis.snapshot, &snapshot) {
             return;
         }
         if let (Some(old), Some(new)) = (&self.analysis.snapshot, &snapshot)
-            && (new.id, new.sequence) <= (old.id, old.sequence)
+            && (new.snapshot.id, new.snapshot.sequence) <= (old.snapshot.id, old.snapshot.sequence)
         {
             return;
         }
         let old = std::mem::replace(&mut self.analysis.snapshot, snapshot);
         cx.background_spawn(async move { drop(old) }).detach();
         self.analysis.refresh();
-        self.ide.leave();
+        self.ide.leave(cx);
         cx.notify();
     }
     pub fn set_concealment_config(&mut self, config: ConcealmentConfig, cx: &mut Context<Self>) {
@@ -487,7 +508,7 @@ impl EditorView {
         self.analysis.config = config;
         self.analysis.reset(cx);
         self.projection.replacements_changed();
-        self.ide.leave();
+        self.ide.leave(cx);
         cx.notify();
     }
     pub fn concealment_config(&self) -> ConcealmentConfig {
@@ -526,6 +547,7 @@ impl EditorView {
                 self.scale,
                 self.palette.syntax,
                 self.typography.as_ref().map_or(2, |t| t.tab_width),
+                cx,
             )
         };
         let state = &mut self.analysis;
@@ -703,7 +725,7 @@ impl EditorView {
             if let Some(snap) = snapshot.as_deref()
                 && !atoms.is_empty()
             {
-                labels.lock().update(source.text(), snap, &atoms);
+                labels.lock().update(source.text(), &snap.snapshot, &atoms);
             }
             jobs.math.sort_by_key(|(r, _)| {
                 r.start.saturating_sub(viewport.end) + viewport.start.saturating_sub(r.end)
@@ -778,6 +800,48 @@ fn same<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_inside_window_update_retires_cached_and_mounted_math_images() {
+        let (_app, mut visual, editor) =
+            crate::view::tests::mounted("Text $x$ and $frac(a,b)$ and $x$.");
+        let weak = editor.downgrade();
+        let images = visual.update(|window, cx| {
+            let state = &editor.read(cx).analysis;
+            // Keep CPU leases alive so weak image cleanup cannot mask a missed GPU drop.
+            let images = state
+                .compiler
+                .as_ref()
+                .unwrap()
+                .images()
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(images.len(), 2);
+            assert_eq!(math_images(&state.atoms.0).count(), 3);
+            assert!(
+                images
+                    .iter()
+                    .all(|image| window.has_image_atlas_entry(image))
+            );
+            // Leave the fraction only in the compiler cache. The other two
+            // mounted atoms share an image and must be retired together.
+            editor.update(cx, |view, _| {
+                view.analysis.atoms.0.remove(1);
+            });
+            window.replace_root(cx, |_, _| gpui::Empty);
+            drop(editor);
+            images
+        });
+        visual.run_until_parked();
+        visual.update(|window, _| {
+            assert!(weak.upgrade().is_none());
+            assert!(
+                images
+                    .iter()
+                    .all(|image| !window.has_image_atlas_entry(image))
+            );
+        });
+    }
+
     #[test]
     fn long_paragraph_analysis_has_stable_utf8_bounded_overscan() {
         let text = Rope::from("前言\n");

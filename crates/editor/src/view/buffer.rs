@@ -607,7 +607,7 @@ impl EditorView {
         self.selection.head_utf8 = h;
         self.selection.rev = self.rev;
         self.cursor_serial = self.cursor_serial.wrapping_add(1);
-        self.ide.dismiss();
+        self.ide.dismiss(cx);
         self.follow = None;
         self.projection.reveal(h, false);
         if let Some(window) = window {

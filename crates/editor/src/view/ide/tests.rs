@@ -392,7 +392,7 @@ fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
         }
         visual.update(|w, cx| {
             editor.update(cx, |v, cx| {
-                v.ide.dismiss();
+                v.ide.dismiss(cx);
                 v.open_rename(4..6, w, cx);
             })
         });
@@ -505,7 +505,7 @@ fn motion_dismissal_drops_input_immediately_and_stops_scheduling() {
                     .popup
                     .show(Card::Documentation(0, Document::plain("text".into())), cx);
             } else {
-                v.ide.dismiss();
+                v.ide.dismiss(cx);
             }
             assert_eq!(v.ide.current().is_some(), open);
             cx.notify();
@@ -523,4 +523,29 @@ fn motion_dismissal_drops_input_immediately_and_stops_scheduling() {
         app.read(|cx| assert_eq!(editor.read(cx).ide.popup.card.is_some(), open));
         assert_eq!(frame(&mut visual, 0), 0);
     }
+}
+
+#[test]
+fn closing_a_thumbnail_retires_the_atlas_entry_without_an_exit_animation() {
+    let (_app, mut visual, editor) = mounted("example");
+    let image = vector::render_image(image::RgbaImage::new(32, 32));
+    visual.update(|_, cx| {
+        editor.update(cx, |view, cx| {
+            view.reduced = true;
+            view.ide.popup.show(Card::Thumbnail(0, image.clone()), cx);
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(window.has_image_atlas_entry(&image));
+        editor.update(cx, |view, cx| {
+            view.reduced = false;
+            view.ide.dismiss(cx);
+            assert!(view.ide.popup.card.is_none());
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, _| assert!(!window.has_image_atlas_entry(&image)));
 }

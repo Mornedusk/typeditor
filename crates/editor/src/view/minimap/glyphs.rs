@@ -1,12 +1,12 @@
-//! Embedded outlines for narrow glyphs and proportional bars for wide cells.
-//! Neither path opens files or depends on platform font discovery.
+//! Shared font outlines for narrow glyphs and proportional bars for wide cells.
+//! Discovery and lazy face loading run only on the parser worker.
 use super::{
     FontFallbacks, SharedString,
     outline::{self, Cell},
 };
-use crate::view::EMBEDDED_FONTS;
 use rustc_hash::FxHashMap;
 use ttf_parser::GlyphId;
+use typeditor_core::vfs::shared_font_store;
 use typst::{layout::Abs, text::FontInstance};
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -27,7 +27,7 @@ impl Families {
             .chain(["DejaVu Sans Mono"]);
         let mut faces = Vec::new();
         for name in preferred {
-            if let Some(index) = EMBEDDED_FONTS
+            if let Some(index) = shared_font_store()
                 .book()
                 .select(&name.trim().to_lowercase(), Default::default())
                 && !faces.contains(&index)
@@ -46,7 +46,7 @@ struct Glyph {
 }
 
 fn lookup(faces: &[usize], loaded: &mut FxHashMap<usize, FontInstance>, ch: char) -> Option<Glyph> {
-    let book = EMBEDDED_FONTS.book();
+    let book = shared_font_store().book();
     let mut find = |index| {
         if !book.info(index)?.coverage.contains(ch as u32) {
             return None;
@@ -54,7 +54,7 @@ fn lookup(faces: &[usize], loaded: &mut FxHashMap<usize, FontInstance>, ch: char
         let font = match loaded.entry(index) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(EMBEDDED_FONTS.font(index)?.instantiate(
+                entry.insert(shared_font_store().font(index)?.instantiate(
                     Default::default(),
                     Abs::pt(f64::from(super::EM) * 72. / 96.),
                     &Default::default(),

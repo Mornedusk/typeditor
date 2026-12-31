@@ -509,7 +509,9 @@ impl Workbench {
             .map(|v| v.read(cx).stats().used() as u64);
         #[cfg(not(feature = "desktop"))]
         let cache = self.activity.perf.cache_used_bytes;
-        let value = cache.map_or_else(|| self.t(K::Unmeasured), format_mib);
+        let value: SharedString = cache
+            .map_or_else(|| self.t(K::Unmeasured), format_mib)
+            .into();
         let live = self.activity.frames.read(cx).live_frame_ms();
         let last_build = self
             .session
@@ -517,21 +519,6 @@ impl Workbench {
             .as_ref()
             .and_then(|p| p.latest.as_ref())
             .map(|b| b.compile_ms);
-        let duration =
-            |ms: Option<f64>| ms.map_or_else(|| self.t(K::Unmeasured), |ms| format!("{ms:.2} ms"));
-        let mut hint = self.t(K::TooltipPerformance);
-        if !matches!(state, CompileState::Success(..)) {
-            hint.push_str(" · ");
-            hint.push_str(&caption);
-        }
-        let hint = format!(
-            "{hint} · {} {} · {} {} · {} {value}",
-            self.t(K::UiFrameTime),
-            duration(live),
-            self.t(K::LastCompile),
-            duration(last_build),
-            self.t(K::PreviewCache)
-        );
         let (latency, ink) = latency_readout(self.theme, live, last_build)
             .unwrap_or_else(|| (self.t(K::Unmeasured), ui.text_secondary));
         let face = row()
@@ -552,13 +539,40 @@ impl Workbench {
                     .debug_selector(|| "perf-memory".into())
                     .min_w_0()
                     .truncate()
-                    .child(value),
+                    .child(value.clone()),
             );
-        self.status_control(K::Performance, hint.clone(), face, w, cx)
+        let tr = self.tr.clone();
+        let hint = move || {
+            let duration = |ms: Option<f64>| {
+                ms.map_or_else(
+                    || tr.text(K::Unmeasured).to_owned(),
+                    |ms| format!("{ms:.2} ms"),
+                )
+            };
+            let mut hint = tr.text(K::TooltipPerformance).to_owned();
+            if !matches!(state, CompileState::Success(..)) {
+                hint.push_str(" · ");
+                hint.push_str(&caption);
+            }
+            format!(
+                "{hint} · {} {} · {} {} · {} {value}",
+                tr.text(K::UiFrameTime),
+                duration(live),
+                tr.text(K::LastCompile),
+                duration(last_build),
+                tr.text(K::PreviewCache)
+            )
+        };
+        let label = if w.is_a11y_active() {
+            hint()
+        } else {
+            String::new()
+        };
+        self.status_control(K::Performance, label, face, w, cx)
             .debug_selector(|| "perf-trigger".into())
             .flex_shrink_0()
             .aria_toggled(self.overlay.hud.into())
-            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .tooltip(move |w, cx| Tooltip::new(hint()).build(w, cx))
     }
 
     pub(super) fn status(&mut self, width: f32, w: &mut Window, cx: &mut Cx) -> Option<Div> {

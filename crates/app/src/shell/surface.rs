@@ -357,12 +357,15 @@ pub(super) fn modal_shell(theme: Theme, track: motion::Track, dialog: Stateful<D
 }
 
 pub(super) struct IslandFrame {
+    site: &'static std::panic::Location<'static>,
     theme: Theme,
     child: AnyElement,
 }
 
+#[track_caller]
 pub(super) fn island(theme: Theme, child: impl IntoElement) -> IslandFrame {
     IslandFrame {
+        site: std::panic::Location::caller(),
         theme,
         child: col()
             .size_full()
@@ -411,12 +414,51 @@ fn spandrels(bounds: Bounds<Pixels>, radius: Pixels) -> impl Iterator<Item = gpu
     })
 }
 
+// A Path clone shares the curves but paint_path bins them again. Isolate the
+// overlay so GPUI can replay the already binned scene even as the child changes.
+struct IslandTrim {
+    bounds: Bounds<Pixels>,
+    scale: f32,
+    theme: Theme,
+    radius: Pixels,
+    paths: Vec<gpui::Path>,
+}
+
+impl Render for IslandTrim {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let trim = cx.entity();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, cx| {
+                let trim = trim.read(cx);
+                let ui = trim.theme.ui();
+                // The child's rectangular mask cannot clip opaque images to the
+                // rounded frame. Keep this layer above those images on replay.
+                window.paint_layer(|window| {
+                    window.paint_quad(quad(
+                        trim.bounds,
+                        trim.radius,
+                        transparent_black(),
+                        px(1.),
+                        rgb(ui.border_strong),
+                        BorderStyle::default(),
+                    ));
+                    for path in &trim.paths {
+                        window.paint_path(path.clone(), rgb(ui.bg_window));
+                    }
+                });
+            },
+        )
+        .size_full()
+    }
+}
+
 impl Element for IslandFrame {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Option<AnyElement>;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(ElementId::CodeLocation(*self.site))
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -435,14 +477,46 @@ impl Element for IslandFrame {
 
     fn prepaint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Self::PrepaintState {
         self.child.prepaint(window, cx);
+        let scale = window.scale_factor();
+        let bounds = snapped(bounds, scale);
+        let radius = px(ISLAND_RADIUS).min(bounds.size.width.min(bounds.size.height) / 2.);
+        if radius <= px(0.) {
+            return None;
+        }
+        // One entry per mounted island. Absolute coordinates matter when a
+        // neighboring pane moves, even if this island's size is unchanged.
+        let trim = window.with_element_state(id?, |previous: Option<Entity<IslandTrim>>, _| {
+            let trim = previous
+                .filter(|v| {
+                    let old = v.read(cx);
+                    old.bounds == bounds
+                        && old.scale == scale
+                        && old.theme.mode() == self.theme.mode()
+                })
+                .unwrap_or_else(|| {
+                    cx.new(|_| IslandTrim {
+                        bounds,
+                        scale,
+                        theme: self.theme,
+                        radius,
+                        paths: spandrels(bounds, radius).collect(),
+                    })
+                });
+            (trim.clone(), trim)
+        });
+        let mut overlay = trim
+            .cached(StyleRefinement::default().size_full())
+            .into_any_element();
+        overlay.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+        Some(overlay)
     }
 
     fn paint(
@@ -451,7 +525,7 @@ impl Element for IslandFrame {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        _: &mut (),
+        overlay: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -460,23 +534,8 @@ impl Element for IslandFrame {
         let radius = px(ISLAND_RADIUS).min(bounds.size.width.min(bounds.size.height) / 2.);
         window.paint_quad(fill(bounds, rgb(ui.bg_editor)).corner_radii(radius));
         self.child.paint(window, cx);
-        // The child's rectangular content mask cannot clip its opaque
-        // canvas to the rounded quad. A separate layer also keeps GPUI
-        // from batching these paths below an opaque child image.
-        if radius > px(0.) {
-            window.paint_layer(|window| {
-                window.paint_quad(quad(
-                    bounds,
-                    radius,
-                    transparent_black(),
-                    px(1.),
-                    rgb(ui.border_strong),
-                    BorderStyle::default(),
-                ));
-                for path in spandrels(bounds, radius) {
-                    window.paint_path(path, rgb(ui.bg_window));
-                }
-            });
+        if let Some(overlay) = overlay {
+            overlay.paint(window, cx);
         }
     }
 }
@@ -546,6 +605,50 @@ mod tests {
             assert!(quads[index + 1..].iter().any(|q| q.bounds == child.bounds
                 && q.border_color == rgb(theme.ui().border_strong).into()));
             assert_spandrels(bounds, scale);
+        });
+        app.quit();
+    }
+
+    #[test]
+    fn island_trim_survives_redraw_but_tracks_resize_and_theme() {
+        let mut app = TestAppContext::single();
+        let builds = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = builds.clone();
+        let _watch = app.update(|cx| {
+            cx.observe_new::<IslandTrim>(move |trim, _, _| {
+                assert_eq!(trim.paths.len(), 4);
+                count.set(count.get() + 1);
+            })
+        });
+        let window = app.open_window(size(px(323.), px(197.)), |_, _| {
+            FullBleed(Theme::new(ThemeMode::Dark))
+        });
+        let mut visual = VisualTestContext::from_window(*window, &app);
+        visual.run_until_parked();
+        assert_eq!(builds.get(), 1);
+        window.update(&mut app, |_, _, cx| cx.notify()).unwrap();
+        visual.run_until_parked();
+        assert_eq!(builds.get(), 1);
+        visual.simulate_resize(size(px(431.), px(209.)));
+        visual.run_until_parked();
+        assert_eq!(builds.get(), 2);
+        let light = Theme::new(ThemeMode::Light);
+        window
+            .update(&mut app, |view, _, cx| {
+                view.0 = light;
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(builds.get(), 3);
+        visual.update(|w, _| {
+            let bounds = Bounds::new(point(px(7.), px(7.)), size(px(417.), px(195.)));
+            assert!(
+                w.painted_quads()
+                    .iter()
+                    .any(|q| q.bounds == bounds.scale(w.scale_factor())
+                        && q.border_color == rgb(light.ui().border_strong).into())
+            );
         });
         app.quit();
     }

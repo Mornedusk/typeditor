@@ -32,6 +32,11 @@ pub(super) fn breadcrumb_segments(path: &str) -> impl DoubleEndedIterator<Item =
     path.split(['/', '\\']).filter(|s| !s.is_empty())
 }
 
+pub(super) struct Breadcrumb {
+    key: (BuildId, Option<u64>, FileId, usize),
+    heading: Option<SharedString>,
+}
+
 /// Icon-only actions expose the same localized name to screen readers and hover.
 pub(super) trait IconHint {
     fn icon_hint(self, label: impl Into<SharedString>) -> Self;
@@ -724,6 +729,39 @@ impl Workbench {
             .size_full()
             .child(surface::island(self.theme, self.source_content(cx)))
     }
+    pub(super) fn breadcrumb_heading(
+        &self,
+        p: &Project,
+        tab: &Tab,
+        cx: &App,
+    ) -> Option<SharedString> {
+        let offset = tab.view.read(cx).selection().head_utf8;
+        // A pending edit may publish later, or refresh under the same BuildId.
+        let key = (
+            p.wanted,
+            p.latest.as_ref().map(|b| b.sequence),
+            tab.id,
+            offset,
+        );
+        let mut cached = self.nav.breadcrumb.borrow_mut();
+        if let Some(hit) = cached.as_ref().filter(|entry| entry.key == key) {
+            return hit.heading.clone();
+        }
+        // A failed publication may only have read a subset of the project.
+        let heading = p
+            .compiler
+            .search_index(p.wanted)
+            .iter()
+            .chain(&p.last_search_index)
+            .find_map(|index| index.heading_at_source(tab.id, offset))
+            .map(|h| SharedString::from(h.title.clone()));
+        *cached = Some(Breadcrumb {
+            key,
+            heading: heading.clone(),
+        });
+        heading
+    }
+
     fn breadcrumb(&self, p: &Project, tab: &Tab, cx: &mut Cx) -> Div {
         let path = tab.path.strip_prefix(p.root()).unwrap_or(&tab.path);
         let separator = || icon("chevron-right", 12., self.ui().text_muted).flex_shrink_0();
@@ -783,20 +821,13 @@ impl Workbench {
                         )
                     }),
             );
-        let offset = tab.view.read(cx).selection().head_utf8;
-        // Even a published error can have an index with only a partial read set.
-        let current = p.compiler.search_index(p.wanted).ok();
-        if let Some(h) = current
-            .iter()
-            .chain(&p.last_search_index)
-            .find_map(|index| index.heading_at_source(tab.id, offset))
-        {
+        if let Some(heading) = self.breadcrumb_heading(p, tab, cx) {
             trail = trail.child(separator()).child(
                 div()
                     .debug_selector(|| "breadcrumb-heading".into())
                     .min_w_0()
                     .truncate()
-                    .child(h.title.clone()),
+                    .child(heading),
             );
         }
         row()
@@ -867,7 +898,7 @@ impl Workbench {
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(editor)
+                    .child(editor.cached(StyleRefinement::default().size_full()))
                     .children(self.find_widget(cx)),
             )
         } else {
@@ -896,7 +927,7 @@ impl Workbench {
             .bg(rgb(self.ui().bg_editor));
         #[cfg(feature = "desktop")]
         if let Some(view) = &self.session.canvas {
-            return pane.child(view.clone());
+            return pane.child(view.clone().cached(StyleRefinement::default().size_full()));
         }
         pane.items_center()
             .justify_center()
@@ -1041,7 +1072,11 @@ impl Workbench {
                                     .flex_shrink_0()
                                     .w(px(side_width))
                                     .py(px(layout.inset))
-                                    .child(sidebar.clone()),
+                                    .child(
+                                        sidebar
+                                            .clone()
+                                            .cached(StyleRefinement::default().size_full()),
+                                    ),
                                 self.motion.sidebar_dock.effectively_open(),
                             ))
                         }),
@@ -1358,14 +1393,6 @@ impl Render for Workbench {
             assistant_width,
             ..
         } = self.layout.grid;
-        if !self.overlay.hud || self.session.project.is_none() {
-            if !self.motion.hud.mounted() || self.session.project.is_none() {
-                self.activity.hud = None;
-            }
-        } else if self.activity.hud.is_none() {
-            self.activity.hud = Some(cx.new(|_| perf_hud::HudDetails::default()));
-            self.poll_hud(cx);
-        }
         let mounted = self.motion.assistant_dock.mounted();
         let mut root = self.window_frame(width, cx);
         if let Some(p) = &self.session.project {
@@ -1406,10 +1433,26 @@ impl Render for Workbench {
             );
         }
         if self.motion.hud.mounted() && self.session.project.is_some() {
-            root = root.child(surface::interactive(
-                self.performance(w, cx),
-                self.motion.hud.effectively_open(),
-            ));
+            let owner = cx.weak_entity();
+            let hud = self
+                .activity
+                .hud
+                .get_or_insert_with(|| cx.new(|cx| perf_hud::PerfHudView::new(owner, cx)));
+            // The animated popup is content-sized. Once settled, cache its
+            // viewport-sized host until the sampler or an interaction wakes it.
+            root = if self.motion.hud.is_active() {
+                root.child(surface::interactive(
+                    hud.clone(),
+                    self.motion.hud.effectively_open(),
+                ))
+            } else {
+                root.child(
+                    hud.clone()
+                        .cached(StyleRefinement::default().absolute().inset_0()),
+                )
+            };
+        } else {
+            self.activity.hud = None;
         }
         if self.assistant.open {
             root = root.children(self.review_overlays(w, cx));

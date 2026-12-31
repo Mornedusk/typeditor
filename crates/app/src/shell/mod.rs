@@ -221,6 +221,7 @@ struct LayoutState {
 
 #[derive(Default)]
 struct NavSync {
+    breadcrumb: std::cell::RefCell<Option<chrome::Breadcrumb>>,
     history: title::History,
     nav_serial: u64,
     follow_serial: u64,
@@ -264,7 +265,7 @@ struct WelcomeState {
 
 struct ActivityState {
     frames: Entity<perf_hud::HudSamples>,
-    hud: Option<Entity<perf_hud::HudDetails>>,
+    hud: Option<Entity<perf_hud::PerfHudView>>,
     started: Instant,
     pending: bool,
     perf: PerfSnapshot,
@@ -533,7 +534,7 @@ impl Workbench {
         self.activity.started.elapsed().as_millis() as u64
     }
     // Compiler, VFS and replay inputs wake the window themselves. A timer
-    // exists only for visible metrics, export progress or a replay in flight.
+    // exists here only for export progress or a replay in flight.
     fn schedule_activity(&mut self, w: &Window, cx: &mut Cx) {
         if self.activity.pending {
             return;
@@ -542,8 +543,6 @@ impl Workbench {
             12
         } else if self.session.export.busy() {
             60
-        } else if self.overlay.hud {
-            250
         } else {
             return;
         };
@@ -562,7 +561,6 @@ impl Workbench {
                     s.poll_export(w, cx);
                 }
                 s.sample(cx);
-                s.poll_hud(cx);
                 s.schedule_activity(w, cx);
             });
         })

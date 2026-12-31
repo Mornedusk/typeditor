@@ -67,7 +67,27 @@ impl Workbench {
         let Some(p) = &self.session.project else {
             return;
         };
+        let perf = self.snapshot(p, memory, cx);
         let old_page = self.activity.perf.current_page;
+        if perf.current_page != old_page
+            && let Some(page) = perf.current_page
+            && let Ok(search) = p.compiler.search_index(p.wanted)
+        {
+            let id = search.heading_at_page(page, 0.).map(|h| h.id);
+            self.session
+                .sidebar
+                .update(cx, |s, cx| s.update_model(cx, |m| m.follow_heading(id)))
+        }
+        let changed = old_page != perf.current_page
+            || self.activity.perf.cache_used_bytes != perf.cache_used_bytes;
+        self.activity.perf = perf;
+        self.activity.replay.update_perf(&self.activity.perf);
+        if changed {
+            cx.notify()
+        }
+    }
+
+    fn snapshot(&self, p: &Project, memory: MemoryStatus, cx: &App) -> PerfSnapshot {
         let perf = PerfSnapshot {
             compile_ms: p.latest.as_ref().map(|b| b.compile_ms),
             comemo_active: Some(true),
@@ -88,22 +108,7 @@ impl Workbench {
             perf.total_workers = Some(stats.total_workers as u32);
             perf.raster_ms = stats.raster_ms;
         }
-        if perf.current_page != old_page
-            && let Some(page) = perf.current_page
-            && let Ok(search) = p.compiler.search_index(p.wanted)
-        {
-            let id = search.heading_at_page(page, 0.).map(|h| h.id);
-            self.session
-                .sidebar
-                .update(cx, |s, cx| s.update_model(cx, |m| m.follow_heading(id)))
-        }
-        let changed = old_page != perf.current_page
-            || self.activity.perf.cache_used_bytes != perf.cache_used_bytes;
-        self.activity.perf = perf;
-        self.activity.replay.update_perf(&self.activity.perf);
-        if changed {
-            cx.notify()
-        }
+        perf
     }
 }
 
@@ -120,9 +125,7 @@ const SHELL: f32 = 2. * (PADDING + 1.);
 
 /// Only the popup owns process data, background requests and table refreshes.
 #[derive(Default)]
-pub(super) struct HudDetails {
-    inflight: bool,
-    sampler: Option<sysinfo::System>,
+struct HudDetails {
     processes: Vec<Process>,
     refreshed: Option<Instant>,
     over_budget: bool,
@@ -334,54 +337,86 @@ fn bytes(n: u64) -> String {
     }
 }
 
-impl Workbench {
-    pub(super) fn poll_hud(&mut self, cx: &mut Cx) {
-        let Some(samples) = self.activity.hud.clone().filter(|h| {
-            let hud = h.read(cx);
-            self.overlay.hud
-                && !hud.inflight
-                && hud.refreshed.is_none_or(|last| last.elapsed() >= REFRESH)
-        }) else {
+pub(super) struct PerfHudView {
+    owner: WeakEntity<Workbench>,
+    details: HudDetails,
+    _poll: Task<()>,
+}
+
+impl PerfHudView {
+    pub(super) fn new(owner: WeakEntity<Workbench>, cx: &mut Context<Self>) -> Self {
+        // The task only holds weak handles across awaits. Dropping the popup
+        // cancels its timer and prevents an old query updating a reopened HUD.
+        let shell = owner.clone();
+        let poll = cx.spawn(async move |view, cx| {
+            let mut sampler = None;
+            while let Ok(request) = shell.read_with(cx, |s, _| ProcessQuery::capture(s)) {
+                let (request, processes, cache) = cx
+                    .background_spawn(async move {
+                        let processes = request
+                            .as_ref()
+                            .map_or_else(Vec::new, |query| query.sample(&mut sampler));
+                        (request, processes, sampler)
+                    })
+                    .await;
+                sampler = cache;
+                if view
+                    .update(cx, |hud, cx| hud.refresh(request, processes, cx))
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(REFRESH).await;
+            }
+        });
+        Self {
+            owner,
+            details: HudDetails::default(),
+            _poll: poll,
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        request: Option<ProcessQuery>,
+        processes: Vec<Process>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.owner.upgrade() else {
             return;
         };
-        let request = ProcessQuery::capture(self);
-        let mut sampler = samples.update(cx, |h, _| {
-            h.inflight = true;
-            std::mem::take(&mut h.sampler)
-        });
-        let task = cx.background_spawn(async move {
-            let processes = request
-                .as_ref()
-                .map_or_else(Vec::new, |query| query.sample(&mut sampler));
-            (request, processes, sampler)
-        });
-        cx.spawn(async move |view, cx| {
-            let (request, processes, sampler) = task.await;
-            let _ = view.update(cx, |s, cx| {
-                if s.activity.hud.as_ref() != Some(&samples) {
-                    return;
-                }
-                let redraw = samples.update(cx, |hud, cx| {
-                    hud.inflight = false;
-                    hud.sampler = sampler;
-                    if !s.overlay.hud || ProcessQuery::capture(s) != request {
-                        return false;
-                    }
-                    let changed = hud.refresh(Instant::now(), s.activity.frames.read(cx), |p99| {
-                        s.measurements(p99, cx)
-                    }) || hud.processes != processes;
-                    hud.processes = processes;
-                    changed
-                });
-                if redraw {
-                    cx.notify()
-                }
-            });
-        })
-        .detach();
+        let s = owner.read(cx);
+        if !s.overlay.hud || ProcessQuery::capture(s) != request {
+            return;
+        }
+        let changed = self
+            .details
+            .refresh(Instant::now(), s.activity.frames.read(cx), |p99| {
+                s.measurements(p99, cx)
+            })
+            || self.details.processes != processes;
+        self.details.processes = processes;
+        if changed {
+            cx.notify();
+        }
     }
+}
+
+impl Render for PerfHudView {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let popup = self
+            .owner
+            .update(cx, |s, cx| s.performance(w, cx, &mut self.details));
+        div().absolute().inset_0().size_full().children(popup)
+    }
+}
+
+impl Workbench {
     fn measurements(&self, p99: Option<f64>, cx: &App) -> Vec<(SharedString, SharedString)> {
-        let p = &self.activity.perf;
+        let project = self.session.project.as_ref();
+        let memory = project.map_or(self.activity.memory, |p| p.compiler.memory_status());
+        let snapshot = project.map(|p| self.snapshot(p, memory, cx));
+        let p = snapshot.as_ref().unwrap_or(&self.activity.perf);
         let missing = || self.t(K::Unmeasured);
         let ms = |v: Option<f64>| v.map_or_else(missing, |n| format!("{n:.2} ms"));
         let mut rows = Vec::with_capacity(10);
@@ -412,7 +447,6 @@ impl Workbench {
             self.settings.label(L::GpuUpload),
             upload.map_or_else(missing, bytes),
         );
-        let project = self.session.project.as_ref();
         add(
             self.t(K::MainEntry),
             project.map_or_else(missing, |p| p.main().display().to_string()),
@@ -452,28 +486,22 @@ impl Workbench {
         );
         add(
             self.t(K::LastEviction),
-            self.activity
-                .memory
+            memory
                 .last_eviction
                 .map_or_else(|| "—".into(), |(_, d)| ms(Some(d.as_secs_f64() * 1000.))),
         );
         rows
     }
-    pub(super) fn performance(&self, w: &mut Window, cx: &mut Cx) -> Div {
+    fn performance(&self, w: &mut Window, cx: &mut Cx, hud: &mut HudDetails) -> Div {
         let size = w.viewport_size();
         let width = (f32::from(size.width) - 2. * EDGE).clamp(0., 436.);
         let height = (f32::from(size.height) - BOTTOM - EDGE).max(0.);
-        let Some(samples) = self.activity.hud.clone() else {
-            return div();
-        };
-        if samples.read(cx).rows.is_empty() {
-            samples.update(cx, |h, cx| {
-                let p99 = self.activity.frames.read(cx).p99();
-                h.over_budget = p99.is_some_and(|ms| ms > UI_BUDGET_MS);
-                h.rows = self.measurements(p99, cx);
-            });
+        if hud.rows.is_empty() {
+            let p99 = self.activity.frames.read(cx).p99();
+            hud.over_budget = p99.is_some_and(|ms| ms > UI_BUDGET_MS);
+            hud.rows = self.measurements(p99, cx);
         }
-        let table = self.metrics_table(width, height, samples.read(cx));
+        let table = self.metrics_table(width, height, hud);
         let close = self
             .action("close-hud", "", false, cx, |s, _, cx| {
                 s.overlay.hud = false;
@@ -962,6 +990,74 @@ fn closed_hud_samples_rendered_frames_without_scheduling_idle_activity() {
     assert!(painted > before);
     v.executor().advance_clock(Duration::from_secs(2));
     assert_eq!(count(&mut v), painted);
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn hud_poll_notifies_only_the_popup_and_close_releases_it() {
+    use std::{cell::Cell, rc::Rc};
+
+    let _guard = super::tests::WORKFLOW.lock();
+    let (_temp, app, mut v, shell) = super::tests::project_window("= Heading");
+    assert_eq!(UI_BUDGET_MS, 3.5);
+    v.executor().advance_clock(Duration::from_secs(2));
+    v.run_until_parked();
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.activity.hud.is_none());
+            s.overlay.hud = true;
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    let notifications = Rc::new(Cell::new(0));
+    let (weak, _observers) = v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(!s.activity.pending);
+        let hud = s.activity.hud.clone().expect("open HUD");
+        let sidebar = s.session.sidebar.clone();
+        let editor = s.editor().unwrap();
+        let preview = s.session.canvas.clone().unwrap();
+        // Force a change independent of real RSS fluctuations.
+        hud.update(cx, |view, _| {
+            assert!(!view.details.processes.is_empty());
+            view.details.processes.clear();
+        });
+        let count = notifications.clone();
+        (
+            hud.downgrade(),
+            [
+                cx.observe(&hud, move |_, _| count.set(count.get() + 1)),
+                cx.observe(&shell, |_, _| panic!("HUD notified Workbench")),
+                cx.observe(&sidebar, |_, _| panic!("HUD notified sidebar")),
+                cx.observe(&editor, |_, _| panic!("HUD notified editor")),
+                cx.observe(&preview, |_, _| panic!("HUD notified preview")),
+            ],
+        )
+    });
+    v.executor().advance_clock(REFRESH);
+    v.run_until_parked();
+    assert_eq!(notifications.get(), 1);
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(!s.activity.pending);
+        assert!(
+            !weak
+                .upgrade()
+                .unwrap()
+                .read(cx)
+                .details
+                .processes
+                .is_empty()
+        );
+    });
+    drop(_observers);
+    let close = v.debug_bounds("close-hud").unwrap();
+    v.simulate_click(close.center(), Default::default());
+    v.run_until_parked();
+    assert!(weak.upgrade().is_none());
+    v.update(|_, cx| assert!(shell.read(cx).activity.hud.is_none()));
     app.quit();
 }
 

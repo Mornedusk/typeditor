@@ -2189,6 +2189,52 @@ fn compile_pause_and_deferred_preview_offer_a_real_retry() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn breadcrumb_reuses_the_heading_until_cursor_or_publication_changes() {
+    let _lane = WORKFLOW.lock();
+    // Use a heap-backed heading so clones of the cached SharedString share
+    // storage. Short headings are stored inline and copied by value.
+    let title = "A heading long enough to require shared storage";
+    let initial_text = format!("= {title}\nBody\n= Other\nText");
+    let (_dir, app, mut v, shell) = project_window(&initial_text);
+    let heading = |v: &mut gpui::VisualTestContext| {
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let p = s.session.project.as_ref().unwrap();
+            (
+                p.wanted,
+                s.breadcrumb_heading(p, s.active().unwrap(), cx).unwrap(),
+            )
+        })
+    };
+    let (initial, first) = heading(&mut v);
+    assert_eq!(first.as_ref(), title);
+    v.update(|_, cx| shell.update(cx, |_, cx| cx.notify()));
+    v.run_until_parked();
+    assert_eq!(first.as_ptr(), heading(&mut v).1.as_ptr());
+    let end = initial_text.len();
+    v.update(|w, cx| shell.update(cx, |s, cx| assert!(s.jump(end, s.now(), w, cx))));
+    assert_eq!(heading(&mut v).1.as_ref(), "Other");
+    v.update(|w, cx| {
+        shell.read(cx).editor().unwrap().update(cx, |e, cx| {
+            assert!(e.insert_text(Some(0..end), &initial_text.replace("Other", "Final"), w, cx));
+        });
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let p = s.session.project.as_ref().unwrap();
+            assert_ne!(initial, p.wanted);
+            wait(p, p.wanted);
+            s.refresh_project(w, cx);
+            assert_eq!(s.editor().unwrap().read(cx).selection().head_utf8, end);
+        })
+    });
+    assert_eq!(heading(&mut v).1.as_ref(), "Final");
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn pending_edits_and_failed_builds_preserve_breadcrumb_and_dependency_tree() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("= 引言\nBody\n#include \"src/chapter.typ\"");

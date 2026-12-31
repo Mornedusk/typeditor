@@ -1984,7 +1984,8 @@ mod tests {
             v.simulate_click(perf.center(), Default::default());
             v.run_until_parked();
             assert!(v.debug_bounds("process-1").is_some());
-            assert!(v.debug_bounds("resource-segment-3").is_some());
+            // The HUD groups RSS by process. Tinymist follows the app.
+            assert!(v.debug_bounds("resource-segment-1").is_some());
             let close = v.debug_bounds("close-hud").expect("close HUD");
             v.simulate_click(close.center(), Default::default());
             v.run_until_parked();

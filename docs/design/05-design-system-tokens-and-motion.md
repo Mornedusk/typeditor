@@ -93,7 +93,7 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 
 ### 钴蓝色柔边焦点环与滚动条
 
-面板分隔线、菜单分组线和装饰性细线使用 `border_subtle` 或 `border_strong`。输入框、选择器、助手编辑框、已激活的面板开关和浮层外框使用 `control_border`，可交互边框悬停时使用 `control_border_hover`。两种状态的边线对内侧填充和外侧背景均须达到 3.0:1 对比度，选中态按实际宿主叠色后验算。
+面板分隔线、菜单分组线和装饰性细线使用 `border_subtle` 或 `border_strong`。嵌入式可交互控件（输入框、选择器、助手编辑框、已激活的面板开关）使用 `control_border`，悬停时使用 `control_border_hover`；两态边线对其内侧填充与静态主题宿主（及选中态实际叠色背景）均须达到 3.0:1 对比度。浮层与模态框外框使用 `control_border`（相对内侧 `popup_bg` / 对话框底面达到 3.0:1），并配合层级投影与模态遮罩与任意文档或遮罩外侧背景分离。
 
 `crates/theme/src/tokens/gpui.rs` 中 `field_border` 和 `keyboard_focus` 在静止时已预留 1.0 px 边线。`focus_ring` 仅改内边颜色为 #3574F0，叠加 `focus_ring_shadow` 的 `BoxShadow`，偏移 (0, 0)，模糊半径 3.0 px，扩展 1.5 px，颜色取 `focus_halo_rgba`。距裁剪边界保留 `FOCUS_CLEARANCE = 4.0`。同步时设 `theme.focus_ring = false`，避免重复绘制，聚焦前后布局尺寸相同。
 

@@ -8,7 +8,7 @@
 
 `crates/core/src/vfs/mod.rs` 的 `Vfs` 为每个入口和配置维护持久根。`Files = rpds::HashTrieMapSync<FileId, Arc<FileVersion>>`，冻结时共享未变节点。写入在 `state` 锁内串行提交。磁盘操作需要双锁时，顺序固定为 `io → state`，磁盘读取在 `state` 锁外完成。`Vfs::apply_edit` 只更新内存，解析延迟到读取 `Source` 时。
 
-`crates/core/src/vfs/resources.rs` 按需发现系统字体元数据。`shared_font_store()` 首次访问会初始化系统和嵌入字体库。自定义路径优先，系统字型通过索引复用。`FontCache` 以规范化路径弱引用 `FontFile`，同一路径下多个字型共享 `OnceLock` 延迟读取的文件字节。关闭系统字体发现时只使用配置路径与嵌入字体。
+`crates/core/src/vfs/resources.rs` 按需发现系统字体元数据。`shared_font_store()` 首次访问会初始化系统和嵌入字体库。自定义路径优先，系统字型通过索引复用。`FontCache` 以 `(规范化路径, BLAKE3 指纹)` 作为文件代次（`Generation`）弱引用 `FontFile` 与 `FontStore`；同一代次下多个字型共享 `Mutex<Option<Bytes>>` 延迟读取的文件字节，读取时校验内容指纹，瞬态失败或文件被替换时不污染缓存并允许重试。关闭系统字体发现时只使用配置路径与嵌入字体。
 
 | 操作 | 前置条件与状态变化 |
 | --- | --- |

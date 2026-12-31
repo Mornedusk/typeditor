@@ -1,4 +1,4 @@
-use super::{Compiler, index, sync_map::SyncMap};
+use super::{Compiler, NavigationLease, index, sync_map::SyncMap};
 use crate::contracts::*;
 use std::ops::RangeInclusive;
 use typst::{
@@ -32,6 +32,23 @@ pub fn nearest_visible(
 }
 
 impl Compiler {
+    fn click_lease(&self, q: &ClickQuery) -> Result<NavigationLease, ServiceError> {
+        let navigation = self.displayed_lease(q.build_id)?;
+        if navigation.ide.snapshot.sequence != q.sequence {
+            return Err(ServiceError::Stale);
+        }
+        Ok(navigation)
+    }
+
+    /// Resolve a source-only reverse query, even over a generated hyperlink.
+    /// Ordinary preview clicks use `jump_from_click` to activate links first.
+    pub fn resolve_position(&self, q: ClickQuery) -> Result<Option<SourceLocation>, ServiceError> {
+        let navigation = self.click_lease(&q)?;
+        let target = navigation.source_at(q.position);
+        self.check_lease(&navigation.ide)?;
+        Ok(target)
+    }
+
     fn check_lease(&self, lease: &IdeLease) -> Result<(), ServiceError> {
         self.ide_lease(lease.snapshot.id, lease.snapshot.sequence)
             .map(|_| ())
@@ -51,13 +68,9 @@ fn source_version(lease: &IdeLease, id: FileId) -> Result<(Source, FileRev), Ser
 
 impl IdeService for Compiler {
     fn jump_from_click(&self, q: ClickQuery) -> Result<JumpTarget, ServiceError> {
-        let navigation = self.displayed_lease(q.build_id)?;
-        let lease = navigation.ide;
-        if lease.snapshot.sequence != q.sequence {
-            return Err(ServiceError::Stale);
-        }
-        let target = click(&lease, &navigation.map, q.position)?;
-        self.check_lease(&lease)?;
+        let navigation = self.click_lease(&q)?;
+        let target = navigation.click(q.position)?;
+        self.check_lease(&navigation.ide)?;
         Ok(target)
     }
     fn jump_from_cursor(&self, q: CursorQuery) -> Result<Vec<PagePosition>, ServiceError> {
@@ -73,25 +86,31 @@ impl IdeService for Compiler {
     }
 }
 
-fn click(lease: &IdeLease, map: &SyncMap, pos: PagePosition) -> Result<JumpTarget, ServiceError> {
-    let Ok(p) = PagedPosition::try_from(pos) else {
-        return Ok(JumpTarget::None);
-    };
-    Ok(
-        match typst_ide::jump_from_click(&*lease.world, &*lease.snapshot.doc, &p) {
-            Some(Jump::File(id, byte)) => index::location(&*lease.world, id, byte)
-                .ok_or(ServiceError::Stale)?
-                .into(),
-            Some(Jump::Position(p)) => PagePosition::try_from(p)
-                .map_err(|_| ServiceError::Stale)?
-                .into(),
-            Some(Jump::Url(url)) => JumpTarget::Url(url.into_inner().to_string()),
-            None => map
-                .reverse(&*lease.world, &lease.snapshot.doc, pos)
-                .and_then(|(id, byte)| index::location(&*lease.world, id, byte))
-                .map_or(JumpTarget::None, Into::into),
-        },
-    )
+impl NavigationLease {
+    fn source_at(&self, pos: PagePosition) -> Option<SourceLocation> {
+        let world = &*self.ide.world;
+        let (id, byte) = self.map.reverse(world, &self.ide.snapshot.doc, pos)?;
+        index::location(world, id, byte)
+    }
+
+    fn click(&self, pos: PagePosition) -> Result<JumpTarget, ServiceError> {
+        let lease = &self.ide;
+        let Ok(p) = PagedPosition::try_from(pos) else {
+            return Ok(JumpTarget::None);
+        };
+        Ok(
+            match typst_ide::jump_from_click(&*lease.world, &*lease.snapshot.doc, &p) {
+                Some(Jump::File(id, byte)) => index::location(&*lease.world, id, byte)
+                    .ok_or(ServiceError::Stale)?
+                    .into(),
+                Some(Jump::Position(p)) => PagePosition::try_from(p)
+                    .map_err(|_| ServiceError::Stale)?
+                    .into(),
+                Some(Jump::Url(url)) => JumpTarget::Url(url.into_inner().to_string()),
+                None => self.source_at(pos).map_or(JumpTarget::None, Into::into),
+            },
+        )
+    }
 }
 
 fn cursor_matches(

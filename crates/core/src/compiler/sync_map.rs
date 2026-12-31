@@ -6,8 +6,9 @@ use rayon::prelude::*;
 use std::{collections::HashMap, ops::Range};
 use typst::{
     WorldExt,
-    introspection::PagedPosition,
+    introspection::{CounterDisplayElem, Location, PagedPosition, Tag},
     layout::{Abs, Frame, FrameItem, Point, Rect, Transform},
+    model::{CiteElem, FootnoteElem, RefElem},
 };
 use typst_syntax::{Span, SyntaxKind, SyntaxNode};
 
@@ -21,8 +22,18 @@ fn source_spans(node: &SyntaxNode, mut start: usize, spans: &mut Spans) {
         let literal = matches!(node.kind(), SyntaxKind::Text | SyntaxKind::MathText);
         spans.insert(node.span(), (start..start + node.len(), literal));
     }
+    let mut hash = false;
     for child in node.children() {
         source_spans(child, start, spans);
+        // Typst's call span excludes the markup introducer. It belongs to
+        // the call for navigation, even immediately after a page break.
+        if hash
+            && child.kind() == SyntaxKind::FuncCall
+            && let Some((range, _)) = spans.get_mut(&child.span())
+        {
+            range.start -= 1;
+        }
+        hash = child.kind() == SyntaxKind::Hash;
         start += child.len();
     }
 }
@@ -35,6 +46,7 @@ struct SyncAnchor {
     y: f64,
     width: f64,
     height: f64,
+    generated: bool,
 }
 
 impl SyncAnchor {
@@ -89,6 +101,7 @@ impl SyncMap {
                     page: (i + 1) as u32,
                     anchors: Vec::new(),
                     spans: &spans,
+                    tags: Vec::new(),
                 };
                 builder.visit(&page.frame, Transform::identity());
                 builder
@@ -185,17 +198,21 @@ impl SyncMap {
         pos: PagePosition,
     ) -> Option<(FileId, usize)> {
         const LIMIT: f64 = 72.;
-        let page = self.by_page.get(pos.page_1based.checked_sub(1)? as usize)?;
+        let position = PagedPosition::try_from(pos).ok()?;
+        let page = self.by_page.get(position.page.get() - 1)?;
         let end = page.partition_point(|a| a.y <= pos.y_pt + LIMIT / 4.);
         let (a, _) = page[..end]
             .iter()
             .map(|a| (a, a.distance(pos)))
             .filter(|(_, d)| *d <= LIMIT)
             .min_by(|(_, d), (_, other)| d.total_cmp(other))?;
+        if a.generated {
+            return Some((a.file, a.bytes.start));
+        }
         // The compact index keeps runs rather than individual glyphs. Recover
         // the cluster at the projected point, never following a nearby link.
         let projected = PagedPosition {
-            page: usize::try_from(pos.page_1based).ok()?.try_into().ok()?,
+            page: position.page,
             point: Point::new(
                 Abs::pt(pos.x_pt.clamp(a.x, a.x + a.width)),
                 Abs::pt(a.y + a.height / 2.),
@@ -217,12 +234,42 @@ struct PageBuilder<'a> {
     page: u32,
     anchors: Vec<SyncAnchor>,
     spans: &'a Spans,
+    tags: Vec<ActiveTag>,
+}
+
+struct ActiveTag {
+    location: Location,
+    file: FileId,
+    bytes: Range<usize>,
+    generates: bool,
 }
 
 impl PageBuilder<'_> {
     fn visit(&mut self, frame: &Frame, ts: Transform) {
         for &(mut pos, ref item) in frame.items() {
             match item {
+                FrameItem::Tag(tag @ Tag::Start(elem, ..)) => {
+                    if let Some((file, bytes, _)) = self.resolve(elem.span())
+                        && matches!(file.root(), typst_syntax::VirtualRoot::Project)
+                    {
+                        self.tags.push(ActiveTag {
+                            location: tag.location(),
+                            file,
+                            bytes,
+                            generates: elem.is::<RefElem>()
+                                || elem.is::<CiteElem>()
+                                || elem.is::<FootnoteElem>()
+                                || elem.is::<CounterDisplayElem>(),
+                        });
+                    }
+                }
+                FrameItem::Tag(Tag::End(location, ..)) => {
+                    // Unspanned tags and tags crossing page boundaries need
+                    // not have a corresponding start on this page.
+                    if let Some(i) = self.tags.iter().rposition(|t| t.location == *location) {
+                        self.tags.remove(i);
+                    }
+                }
                 // In Typst 0.15 groups are unspanned containers.
                 FrameItem::Group(group) => self.visit(
                     &group.frame,
@@ -251,6 +298,9 @@ impl PageBuilder<'_> {
                 FrameItem::Image(_, size, span) => {
                     self.push(*span, None, ts, Rect::from_pos_size(pos, *size));
                 }
+                FrameItem::Link(_, size) => {
+                    self.push(Span::detached(), None, ts, Rect::from_pos_size(pos, *size));
+                }
                 FrameItem::Shape(shape, span) => {
                     let bounds = shape.bbox(true);
                     self.push(
@@ -260,22 +310,39 @@ impl PageBuilder<'_> {
                         Rect::new(pos + bounds.min, pos + bounds.max),
                     );
                 }
-                _ => {}
             }
         }
     }
 
-    fn push(&mut self, span: Span, cluster: Option<Range<usize>>, ts: Transform, rect: Rect) {
-        let Some(file) = span.id() else { return };
+    fn resolve(&self, span: Span) -> Option<(FileId, Range<usize>, bool)> {
+        let file = span.id()?;
         let (range, literal) = match self.spans.get(&span) {
             Some((range, literal)) => (range.clone(), *literal),
             None => {
                 // Raw ranges and non-Typst source files are not in the tree.
-                let Some(range) = self.world.range(span) else {
-                    return;
-                };
-                (range, false)
+                (self.world.range(span)?, false)
             }
+        };
+        Some((file, range, literal))
+    }
+
+    fn push(&mut self, span: Span, cluster: Option<Range<usize>>, ts: Transform, rect: Rect) {
+        let direct = self.resolve(span);
+        // Generated labels may carry the destination's span. Preserve
+        // authored children (such as footnote bodies) inside the call.
+        let generator = self.tags.iter().rev().find(|t| t.generates);
+        let owner = match &direct {
+            None => generator.or_else(|| self.tags.last()),
+            Some((file, range, _)) => generator.filter(|t| {
+                t.file != *file || range.start < t.bytes.start || range.end > t.bytes.end
+            }),
+        };
+        let (file, range, literal) = if let Some(tag) = owner {
+            (tag.file, tag.bytes.clone(), false)
+        } else if let Some(direct) = direct {
+            direct
+        } else {
+            return;
         };
         let bytes = match cluster {
             Some(run) if literal && run.start < range.len() => {
@@ -295,6 +362,7 @@ impl PageBuilder<'_> {
             max = max.max(point);
         }
         self.anchors.push(SyncAnchor {
+            generated: owner.is_some(),
             file,
             bytes,
             page: self.page,

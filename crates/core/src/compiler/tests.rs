@@ -607,6 +607,61 @@ fn sync_map_coalesces_glyphs_across_three_thousand_pages() {
 }
 
 #[test]
+fn generated_reference_tracks_its_rendered_page_and_source() {
+    let text = "#set heading(numbering: \"1.\")\n= Intro <tag>\n#pagebreak()\n#ref(<tag>)\n#pagebreak()\nTail";
+    let (_, c, rx) = Provider::setup(text, "");
+    let publication = publish(&c, &rx, build(1));
+    assert_eq!(publication.outcome, CompileOutcome::Success);
+    let doc = &publication.last_success.as_ref().unwrap().doc;
+    assert_eq!(doc.pages().len(), 3);
+    // Read the actual glyph baseline independently of the navigation index.
+    fn baseline(frame: &Frame) -> Option<[typst::layout::Point; 2]> {
+        frame.items().find_map(|(pos, item)| match item {
+            FrameItem::Text(run) if run.text.as_str() == "Section\u{a0}1" => {
+                Some([*pos, *pos + typst::layout::Point::with_x(run.width())])
+            }
+            FrameItem::Group(g) => {
+                baseline(&g.frame).map(|ends| ends.map(|p| *pos + p.transform(g.transform)))
+            }
+            _ => None,
+        })
+    }
+    let [point, end] = baseline(&doc.pages()[1].frame).unwrap();
+    let start = text.find("#ref").unwrap();
+    let reference = start..start + "#ref(<tag>)".len();
+    for byte in reference.clone() {
+        let hits = c.jump_from_cursor(query(MAIN, byte)).unwrap();
+        assert!(
+            !hits.is_empty() && hits.iter().all(|p| p.page_1based == 2),
+            "{byte}: {hits:?}"
+        );
+    }
+    for (dx, dy) in [(0., 0.), (0.15, -1.)] {
+        let q = click(PagePosition {
+            page_1based: 2,
+            x_pt: point.x.to_pt() + dx,
+            y_pt: point.y.to_pt() + dy,
+        });
+        let location = c.resolve_position(q).unwrap().unwrap();
+        assert_eq!(location.file_id, file(MAIN));
+        assert_eq!(location.byte_offset, start);
+        assert!(matches!(
+            c.jump_from_click(q).unwrap(),
+            JumpTarget::Page { page_1based: 1, .. }
+        ));
+    }
+    // Just beyond the hyperlink, an ordinary click also resolves to source.
+    let beside = click(PagePosition {
+        page_1based: 2,
+        x_pt: end.x.to_pt() + 0.15,
+        y_pt: end.y.to_pt() - 1.,
+    });
+    assert!(matches!(c.jump_from_click(beside).unwrap(),
+        JumpTarget::File { file_id, byte_offset, .. }
+            if file_id == file(MAIN) && reference.contains(&byte_offset)));
+}
+
+#[test]
 fn sync_map_covers_nonprinting_syntax_and_repeated_includes() {
     let text = "#set heading(numbering: \"1.\")\n= Section <sec>\n\n#ref(<sec>)\n\n// gap\n\n#figure(rect(width: 30pt, height: 20pt, fill: red), caption: [Caption])\n\n#include \"chapters/six.typ\"\n#pagebreak()\n#include \"chapters/six.typ\"";
     let chapter = "$ E times B $";

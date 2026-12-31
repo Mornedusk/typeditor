@@ -161,6 +161,7 @@ jobs:
           cp target/release/{typeditor,tinymist,tinymist.version} LICENSE README.md README.zh-CN.md "$stage/"
           cp crates/app/assets/icons/mark-brand.svg "$stage/typeditor.svg"
           cat > "$stage/typeditor.desktop" <<'EOF'
+          # Managed-By: typeditor-portable-install
           [Desktop Entry]
           Type=Application
           Name=Typeditor
@@ -176,24 +177,64 @@ jobs:
           set -eu
           apps="$HOME/.local/share/applications"
           icons="$HOME/.local/share/icons/hicolor/scalable/apps"
+          state="$HOME/.local/share/typeditor"
+          manifest="$state/portable-install.manifest"
+          desktop="$apps/typeditor.desktop"
+          icon="$icons/typeditor.svg"
+
+          record() {
+            digest=$(sha256sum < "$1") || return 1
+            printf '%s  %s\n' "${digest%% *}" "${1##*/}"
+          }
+
+          owned() {
+            [ -f "$manifest" ] && [ ! -L "$manifest" ] || return 1
+            [ -f "$1" ] && [ ! -L "$1" ] || return 1
+            if [ "$1" = "$desktop" ]; then
+              grep -Fxq '# Managed-By: typeditor-portable-install' "$1" || return 1
+            fi
+            entry=$(record "$1") || return 1
+            grep -Fxq "$entry" "$manifest"
+          }
+
+          usage() { echo "Usage: $0 [--force | --uninstall]" >&2; exit 2; }
+          [ "$#" -le 1 ] || usage
           case "${1-}" in
             --uninstall)
-              rm -f "$apps/typeditor.desktop" "$icons/typeditor.svg"
+              [ -f "$manifest" ] && [ ! -L "$manifest" ] || exit 0
+              for file in "$desktop" "$icon"; do
+                if owned "$file"; then rm -f -- "$file"; fi
+              done
+              rm -f -- "$manifest"
+              rmdir -- "$state" 2>/dev/null || :
               ;;
-            '')
+            ''|--force)
+              for file in "$desktop" "$icon"; do
+                if [ "${1-}" != --force ] && { [ -e "$file" ] || [ -L "$file" ]; } && ! owned "$file"; then
+                  echo "Refusing to overwrite unmanaged or modified $file. Use --force to replace it." >&2
+                  exit 1
+                fi
+              done
               dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
               # Escape percent field codes, desktop-string escapes and Exec quoting.
               exe=$(printf '%s' "$dir/typeditor" | sed 's/%/%%/g; s/\\/\\\\\\\\/g; s/["$`]/\\\\&/g')
-              mkdir -p "$apps" "$icons"
-              cp "$dir/typeditor.svg" "$icons/typeditor.svg"
+              mkdir -p "$apps" "$icons" "$state"
+              tmp=$(mktemp -d "$state/.install.XXXXXX")
+              trap 'rm -f -- "$tmp/typeditor.svg" "$tmp/typeditor.desktop" "$tmp/manifest"; rmdir -- "$tmp"' EXIT
+              cp "$dir/typeditor.svg" "$tmp/typeditor.svg"
               {
                 sed '/^Exec=/d' "$dir/typeditor.desktop"
                 printf 'Exec="%s" %%f\n' "$exe"
-              } > "$apps/typeditor.desktop"
+              } > "$tmp/typeditor.desktop"
+              record "$tmp/typeditor.desktop" > "$tmp/manifest"
+              record "$tmp/typeditor.svg" >> "$tmp/manifest"
+              mv -fT -- "$tmp/typeditor.desktop" "$desktop"
+              mv -fT -- "$tmp/typeditor.svg" "$icon"
+              mv -fT -- "$tmp/manifest" "$manifest"
               ;;
-            *) echo "Usage: $0 [--uninstall]" >&2; exit 2 ;;
+            *) usage ;;
           esac
-          if command -v update-desktop-database >/dev/null; then
+          if [ -d "$apps" ] && command -v update-desktop-database >/dev/null; then
             update-desktop-database "$apps"
           fi
           EOF

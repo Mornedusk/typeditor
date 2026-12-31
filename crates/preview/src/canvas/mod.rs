@@ -548,23 +548,37 @@ impl PreviewCanvas {
         self.notice = Some((TextKey::WaitingForLayout, self.now() + 1500));
     }
 
-    /// A scaled backing is navigable before the native raster is ready.
-    /// A skeleton or a page from a different publication is not.
-    fn shown_page(&self, page: u32) -> Option<(BuildId, u64)> {
+    /// Invert hit_device's page-space conversion against the painted extent.
+    /// Only the topmost successful draw under the pointer can authorize a jump.
+    fn shown_point(&self, position: PagePosition) -> Option<(BuildId, u64)> {
+        let page = position.page_1based;
         let id = self.active_build()?;
         let sequence = self.builds.success_sequence?;
-        let shown = self.images.matches(page, id, Some(sequence))
-            || self.images.shown.get(&page).is_some_and(|drawn| {
-                drawn.inherited && (drawn.id, drawn.sequence) == (id, sequence)
-            });
-        (self.builds.success == Some(id) && shown).then_some((id, sequence))
+        let drawn = self.images.shown.get(&page)?;
+        if self.builds.success != Some(id)
+            || (drawn.id, drawn.sequence) != (id, sequence)
+            || drawn.paper != self.paper
+        {
+            return None;
+        }
+        let meta = self
+            .book
+            .as_ref()?
+            .snapshot
+            .pages
+            .page(page.checked_sub(1)? as usize)?;
+        let visual = drawn.visual_at(
+            position.x_pt * f64::from(drawn.full.width) / meta.width_pt,
+            position.y_pt * f64::from(drawn.full.height) / meta.height_pt,
+        )?;
+        (visual == self.engine.digest(page)?).then_some((id, sequence))
     }
 
     fn click(&mut self, position: PagePosition, cx: &mut Context<Self>) {
         self.nav.focus = Some(position.page_1based);
         self.query_id = self.query_id.wrapping_add(1);
         self.nav.cancel_follow();
-        let Some((build_id, sequence)) = self.shown_page(position.page_1based) else {
+        let Some((build_id, sequence)) = self.shown_point(position) else {
             self.waiting();
             return;
         };

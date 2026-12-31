@@ -282,12 +282,7 @@ pub(super) mod compile_status {
         assert_eq!(frame(&mut visual), 0);
     }
 
-    #[test]
-    fn same_generation_refresh_replaces_pixels_and_retains_them_through_failure() {
-        let (mut app, mut visual, canvas) = pending();
-        let first = snapshot();
-        let second = colored_snapshot(&[(40., 20.)], 2, 71);
-        let mut recovery = colored_snapshot(&[(40., 20.)], 4, 153);
+    fn with_source(snapshot: &mut Arc<PreviewSnapshot>) -> SourceLocation {
         let location = SourceLocation {
             file_id: typst::syntax::Source::detached("test").id(),
             path: "example.typ".into(),
@@ -295,7 +290,7 @@ pub(super) mod compile_status {
             line: 0,
             col: 1,
         };
-        Arc::get_mut(&mut recovery).unwrap().source_map = Arc::new(
+        Arc::get_mut(snapshot).unwrap().source_map = Arc::new(
             [(
                 location.file_id,
                 typeditor_core::contracts::SourceVersion {
@@ -306,6 +301,81 @@ pub(super) mod compile_status {
             .into_iter()
             .collect(),
         );
+        location
+    }
+
+    #[test]
+    fn reverse_click_waits_for_replacement_pixels_on_a_changed_page() {
+        let (mut app, mut visual, canvas) = pending();
+        let mut events = app.events::<CanvasEvent, _>(&canvas);
+        canvas.update(&mut app, |v, cx| {
+            v.publish(Some(snapshot()));
+            cx.notify();
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            !v.engine.pending() && v.images.shown_pixel(1) == Some([225, 100, 25, 255])
+        });
+        let next = BuildId::new(4, 2);
+        let hold = canvas.update(&mut app, |v, cx| {
+            let hold = v.engine.park_rasters();
+            let mut second = colored_snapshot(&[(40., 20.)], 2, 71);
+            Arc::get_mut(&mut second).unwrap().id = next;
+            v.ide = Arc::new(TestIde {
+                click: Some((next, 2, with_source(&mut second))),
+            });
+            v.publish(Some(second));
+            cx.notify();
+            hold
+        });
+        wait_for(&mut visual, &canvas, |v| {
+            v.displayed_build() == Some(next) && v.stats().active_workers > 0
+        });
+        let point = app.read(|cx| {
+            let v = canvas.read(cx);
+            assert!(v.images.shown[&1].inherited);
+            assert_eq!(v.images.shown_pixel(1), Some([225, 100, 25, 255]));
+            let origin = v.area.paper.origin;
+            let page = v
+                .nav
+                .layout
+                .device_page(
+                    0,
+                    v.nav.view,
+                    v.nav.scale,
+                    (f64::from(origin.x), f64::from(origin.y)),
+                )
+                .unwrap();
+            origin
+                + gpui::point(
+                    px(((page.x + f64::from(page.full.width) / 2.) / v.nav.scale) as f32),
+                    px(((page.y + f64::from(page.full.height) / 2.) / v.nav.scale) as f32),
+                )
+        });
+        visual.simulate_click(point, Default::default());
+        visual.run_until_parked();
+        assert!(
+            events.try_recv().is_err(),
+            "old pixels must not navigate build 2"
+        );
+        drop(hold);
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.shown_pixel(1) == Some([225, 100, 71, 255])
+        });
+        visual.simulate_click(point, Default::default());
+        visual.run_until_parked();
+        assert!(matches!(events.try_recv(), Ok(CanvasEvent::Source {
+            build_id, sequence: 2, ..
+        }) if build_id == next));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn same_generation_refresh_replaces_pixels_and_retains_them_through_failure() {
+        let (mut app, mut visual, canvas) = pending();
+        let first = snapshot();
+        let second = colored_snapshot(&[(40., 20.)], 2, 71);
+        let mut recovery = colored_snapshot(&[(40., 20.)], 4, 153);
+        let location = with_source(&mut recovery);
         let mut events = app.events::<CanvasEvent, _>(&canvas);
         for (sequence, snap, red) in [
             (1, &first, 25),
@@ -773,6 +843,22 @@ pub(super) mod compile_status {
                     .unwrap();
                 let red = if key == original { 25 } else { 71 };
                 assert_eq!(v.images.pixel(*key), Some([225, 100, red, 255]));
+                // Probe just inside each tile at the shared, visible corner.
+                let tile = key.tile_rect;
+                let x = old.iter().map(|k| k.tile_rect.x).max().unwrap();
+                let y = old.iter().map(|k| k.tile_rect.y).max().unwrap();
+                let sample =
+                    |start: u32, edge: u32| f64::from(edge) + if start == edge { 1. } else { -1. };
+                let point = PagePosition {
+                    page_1based: 1,
+                    x_pt: sample(tile.x, x) * page[0].0 / f64::from(drawn.full.width),
+                    y_pt: sample(tile.y, y) * page[0].1 / f64::from(drawn.full.height),
+                };
+                assert_eq!(
+                    v.shown_point(point),
+                    (key != original).then_some((next, 2)),
+                    "{tile:?}"
+                );
             }
         };
         for _ in 0..3 {
@@ -2062,6 +2148,7 @@ fn latest_click_tracks_the_displayed_success_independently_of_pending_builds() {
             id: old,
             sequence: 1,
             keys: smallvec::smallvec![key],
+            coverage: Default::default(),
             inherited: false,
             density: 1.,
             scaled: Default::default(),

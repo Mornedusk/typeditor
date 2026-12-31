@@ -97,7 +97,7 @@ thumbnails ≤ min(max(64 MiB, 15% × budget), budget / 3, 256 MiB)
 | 输入与方向键 | `crates/app/src/shell/navigation.rs` 在后台查询当前成功快照。回到前台复核导航序号、构建及发布序号、文件、修订、光标与合成状态。`ClickOnly` 拒绝自动跟随。`Following` 通过 `Destination::Follow` 静默移动，不触发高亮 |
 | 编辑区点击、F4、大纲 | 显式跳转使用 `PreviewCommand::Beacon`。`crates/app/src/shell/dialogs.rs` 绑定 F4。`crates/core/src/compiler/index.rs` 的 `outline_positions` 以实例 ID 保存编译坐标，`crates/sidebar/src/panels/outline.rs` 优先使用该坐标，只有页码可用时才以 `(0, 0)` 定位页首 |
 | 预览反馈 | `crates/preview/src/canvas/beacon.rs` 在后台仅遍历目标页，按字形基线、变换与分栏范围解析行边界，复核目标及快照序号。`crates/preview/src/canvas/navigation.rs` 在首次显示匹配页时启动朱红色 `jump_beacon`，持续 950 ms |
-| 预览点击 | `crates/preview/src/canvas/mod.rs` 仅接纳当前成功构建的反向查询，核对实际显示构建、发布序号、查询 ID 与视口代次。命中已核对路径的源文件时，预览标记点击位置。源位置被接纳后，`crates/editor/src/view/paint.rs` 绘制 900 ms 脉冲，减少动态效果时保持静态至到期 |
+| 预览点击 | `crates/preview/src/canvas/mod.rs` 将点击转换为稳定的页码与页内坐标，核对指针下最上层已绘制图块的视觉摘要。当前成功发布的原生或缩放像素、摘要相同的保留像素可立即反查，旧内容尚未替换时提示等待。返回时复核构建、发布序号与查询 ID，同一发布内的视口动画不使查询失效。命中已核对路径的源文件时，预览标记点击位置。源位置被接纳后，`crates/editor/src/view/paint.rs` 绘制 900 ms 脉冲，减少动态效果时保持静态至到期 |
 
 重复实例按可见页距离、焦点页距离和文档顺序选择。显式定位可在源码上下文可验证时映射到保留的成功快照，自动跟随要求当前版本。底层跳转与 LSP 的职责见[核心服务](02-core-vfs-compiler-and-export.md)。
 

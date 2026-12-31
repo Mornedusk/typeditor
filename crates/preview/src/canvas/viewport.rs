@@ -9,7 +9,7 @@ use gpui::{
     PinchEvent, Point, ScrollEvent, Style, WeakEntity, div, fill, outline, point, prelude::*, px,
     quad, relative, rgb, size,
 };
-use images::Drawn;
+use images::{Coverage, Drawn};
 use smallvec::SmallVec;
 use std::time::Duration;
 
@@ -588,10 +588,16 @@ impl PreviewCanvas {
         }
         if !missing.is_empty()
             && let Some(key) = self.engine.page_backing(page)
+            && let Some(visual) = self.engine.digest(page)
             && self.images.paint(key, bounds, &mut self.engine, window)
         {
             drawn.keys.push(key);
             drawn.scaled.push((key, key.tile_rect));
+            drawn.coverage.push(Coverage {
+                rect: region,
+                raster: key.page_digest,
+                visual,
+            });
         }
         let Some(previous) = previous else { return };
         let main_backing = drawn
@@ -611,15 +617,36 @@ impl PreviewCanvas {
             }
             let tile = scaled_rect(key.tile_rect, source, drawn.full);
             let target = tile_bounds(bounds, tile, scale);
+            let Some(layer) = previous
+                .coverage
+                .iter()
+                .find(|c| c.raster == key.page_digest)
+            else {
+                continue;
+            };
             let mut used = false;
             for &rect in &missing {
                 if overlaps(tile, rect) {
                     let mask = ContentMask {
                         bounds: tile_bounds(bounds, rect, scale),
                     };
-                    used |= window.with_content_mask(Some(mask), |window| {
+                    if window.with_content_mask(Some(mask), |window| {
                         self.images.paint(key, target, &mut self.engine, window)
-                    });
+                    }) {
+                        let x = tile.x.max(rect.x);
+                        let y = tile.y.max(rect.y);
+                        drawn.coverage.push(Coverage {
+                            rect: TileRect {
+                                x,
+                                y,
+                                width: (tile.x + tile.width).min(rect.x + rect.width) - x,
+                                height: (tile.y + tile.height).min(rect.y + rect.height) - y,
+                            },
+                            raster: key.page_digest,
+                            visual: layer.visual,
+                        });
+                        used = true;
+                    }
                 }
             }
             if used {
@@ -669,6 +696,7 @@ impl PreviewCanvas {
             paper: self.paper,
             full,
             keys: SmallVec::new(),
+            coverage: SmallVec::new(),
             inherited: false,
         };
         let previous = self.images.shown.remove(&page);
@@ -682,8 +710,20 @@ impl PreviewCanvas {
             } else {
                 tile_bounds(bounds, key.tile_rect, scale)
             };
-            if self.engine.pin(key) && self.images.paint(key, target, &mut self.engine, window) {
+            if let Some(visual) = self.engine.digest(page)
+                && self.engine.pin(key)
+                && self.images.paint(key, target, &mut self.engine, window)
+            {
                 drawn.keys.push(key);
+                drawn.coverage.push(Coverage {
+                    rect: if whole.is_some() {
+                        region
+                    } else {
+                        key.tile_rect
+                    },
+                    raster: key.page_digest,
+                    visual,
+                });
             } else {
                 complete = false;
             }
@@ -808,7 +848,14 @@ impl PreviewCanvas {
         let (Some(b), Some(limits)) = (self.nav.beacon, &self.nav.probe.limits) else {
             return;
         };
-        if self.shown_page(b.page_1based).is_none() {
+        if self
+            .shown_point(PagePosition {
+                page_1based: b.page_1based,
+                x_pt: b.x_pt,
+                y_pt: b.y_pt,
+            })
+            .is_none()
+        {
             return;
         }
         let Some(band) = beacon_bounds(

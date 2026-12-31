@@ -24,7 +24,16 @@ impl crate::layout::PixelSource for RenderImage {
     }
 }
 
+/// A successful draw in device pixels, after applying any missing-tile mask.
+/// Native raster keys include density. The underlying visual digest does not.
+pub(super) struct Coverage {
+    pub rect: TileRect,
+    pub raster: [u8; 32],
+    pub visual: [u8; 32],
+}
+
 pub(super) struct Drawn {
+    // Publication that requested the frame. Retained pixels may predate it.
     pub id: BuildId,
     pub sequence: u64,
     pub density: f32,
@@ -35,10 +44,20 @@ pub(super) struct Drawn {
     // coordinate space so repeated resize samples never accumulate rounding.
     pub scaled: SmallVec<[(RasterKey, TileRect); 2]>,
     pub keys: SmallVec<[RasterKey; 4]>,
+    pub coverage: SmallVec<[Coverage; 4]>,
     pub inherited: bool,
 }
 
 impl Drawn {
+    pub fn visual_at(&self, x: f64, y: f64) -> Option<[u8; 32]> {
+        self.coverage.iter().rev().find_map(|layer| {
+            let r = layer.rect;
+            ((f64::from(r.x)..f64::from(r.x + r.width)).contains(&x)
+                && (f64::from(r.y)..f64::from(r.y + r.height)).contains(&y))
+            .then_some(layer.visual)
+        })
+    }
+
     pub fn compatible(&self, density: f32, paper: PaperColorMode, full: TileRect) -> bool {
         if self.paper != paper || density == self.density {
             return self.paper == paper && self.full == full;
@@ -54,10 +73,6 @@ impl Drawn {
             .iter()
             .find_map(|&(k, full)| (k == key).then_some(full))
             .unwrap_or(self.full)
-    }
-
-    pub fn current(&self, id: BuildId, sequence: u64) -> bool {
-        !self.inherited && self.id == id && self.sequence == sequence
     }
 }
 
@@ -84,10 +99,11 @@ impl Images {
         self.deferred = false;
     }
 
+    #[cfg(test)]
     pub fn matches(&self, page: u32, id: BuildId, sequence: Option<u64>) -> bool {
-        self.shown
-            .get(&page)
-            .is_some_and(|drawn| sequence.is_some_and(|sequence| drawn.current(id, sequence)))
+        self.shown.get(&page).is_some_and(|drawn| {
+            !drawn.inherited && drawn.id == id && Some(drawn.sequence) == sequence
+        })
     }
 
     pub fn begin(&mut self) {

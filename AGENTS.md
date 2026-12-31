@@ -12,7 +12,7 @@ Tier 1 · 总架构院 (Chief Architect · Main Agent)
     (1) Align granularity with Owner (intent, constraints, trade-offs, acceptance bar)
     (2) Dispatch precision, complete, unambiguous directives strictly to Tier 2 Division Managers
  │
- ▼  Uniform Single-Path Dispatch (Zero "standard vs hard" ambiguity · 6–16 concurrent agents)
+ ▼  Uniform Single-Path Dispatch (Zero "standard vs hard" ambiguity · Up to 32 concurrent agents)
 Tier 2 · 部门经理层 (Division Managers · `GPT-6.3 Astra xhigh` · One isolated worktree per slice)
   — Reads real code, writes function/signature-level exact work orders for Tier 3, enforces mandatory 8-Point Red-Team Code Review:
     ├── 契约集成部 — Cargo.toml, Cargo.lock, crates/*/src/{lib.rs,contracts/**}, build.rs, assets/icons/*, multi-worktree integration
@@ -33,7 +33,7 @@ Tier 3 · 编码执行层 (Coding Workers · `GPT-6.2 Sol` low/medium; local `Qw
 Whenever a fresh session receives a new feature, refactor, or complex bug request, execute this exact loop autonomously:
 1. **Align Granularity (Tier 1 ↔ Owner)**: Confirm intent, constraints, trade-offs, and acceptance bar concisely (skip extra round-trips if Owner's request is already unambiguous).
 2. **Parallel Reconnaissance & Upstream Prior Art**: Before writing specs or setting non-trivial parameters, spawn 2–4 read-only research agents simultaneously to inspect real codebase ownership boundaries + upstream open-source production precedents (**Zed / VS Code / IntelliJ Platform / SumatraPDF / Tinymist**).
-3. **Disjoint Slicing & Parallel Child-Worktree Fan-Out (`6–16` 并发，覆盖保守 4 路默认)**:
+3. **Disjoint Slicing & Parallel Child-Worktree Fan-Out (`8–32` 并发，覆盖保守 4 路默认)**:
    - Slice the task down to disjoint module/crate boundaries (`core/vfs`, `core/compiler`, `core/lsp`, `preview/raster`, `preview/scheduler`, `editor/view`, `sidebar+ai`, `app/shell`) with minimal frozen contract hooks so ZERO two branches edit the same files.
    - Write self-contained `--spec-file` work orders (exact allowed/forbidden paths, invariants, upstream proof, realistic stress tests, locked gates) and launch ALL independent Tier-2 Division Managers simultaneously in **ONE parallel batch command** (each in its own isolated `--worktree new-child`, NEVER serial 1-by-1 starts!).
 4. **Tier-2 (`GPT-6.3 Astra xhigh`) → Tier-3 (`GPT-6.2 Sol`) Delegation & 8-Point Review**:
@@ -61,8 +61,8 @@ Whenever a fresh session receives a new feature, refactor, or complex bug reques
    6. *Cross-platform traps*: hardcoded `/` or `\`, unnormalized macOS symlinks (`/private/var`) or Windows 8.3 short paths, `ctrl-` without macOS `cmd-`.
    7. *Toy or weakened tests*: happy-path-only or single-image fake stress tests, `sleep()` timing guesses, weakened assertions.
    8. *Scope & gate violations*: edits outside allowed paths, `#[allow(...)]` Clippy bypasses, unintended `Cargo.lock` changes, broken downstream contracts.
-3. **Anti-Serialization & High-Concurrency DAG Pipelining (打破串行卡点 · 6–16 路满载并行)**:
-   - Override conservative 2–4 worker defaults: saturate **6–10 concurrent agents** by default (up to **16** across disjoint module/crate worktrees + Tier-2/Tier-3 nodes + parallel read-only research/audit/benchmark streams).
+3. **Anti-Serialization & High-Concurrency DAG Pipelining (打破串行卡点 · 8–32 路满载并行)**:
+   - Override conservative 2–4 worker defaults: saturate **8–16 concurrent agents** by default (up to **32** across the 7 divisions — averaging ~4 concurrent Tier-2/Tier-3/research/audit nodes per division). When > 6 Rust worktrees compile/test simultaneously on one host, pass bounded `RUST_TEST_THREADS=4` / staggered `cargo` gates so CPU/RAM contention never causes spurious test timeouts while coding, research, and review stay 100% parallel.
    - **Never serialize independent work at coarse stage barriers**: Slice work down to disjoint module boundaries (`core/vfs`, `core/compiler`, `core/lsp`, `preview/raster`, `preview/scheduler`, `editor/view`, `sidebar+ai`, `app/shell`) with minimal frozen contract hooks so all divisions run simultaneously! Whenever an upstream branch finishes early, immediately branch dependent downstream work directly off that commit instead of waiting for unrelated siblings.
    - **Parallel Dual-Gate Audits**: **视觉设计院** and **架构审计院** ALWAYS launch simultaneously on the unified Release build — never wait for one institute before starting the other.
 4. **Event-Driven Autonomous Execution (事件驱动自动续波)**:

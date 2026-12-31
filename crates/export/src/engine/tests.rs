@@ -109,6 +109,62 @@ fn failed(request: ExportJobRequest) -> String {
 }
 
 #[test]
+fn image_jobs_trim_the_compiler_cache_after_completion_or_cancellation() {
+    use typeditor_core::{
+        compiler::{Compiler, request_comemo_evict},
+        contracts::{CompileOutcome, FrozenWorld, ReadSetStatus, ServiceError, WorldProvider},
+    };
+    // Start the real maintenance lane without compiling anything. Export
+    // works exclusively from the supplied snapshot, even on cancellation.
+    struct SnapshotOnly;
+    impl WorldProvider for SnapshotOnly {
+        fn freeze(&self, _: BuildId) -> Result<Arc<dyn FrozenWorld>, ServiceError> {
+            panic!("export attempted to compile")
+        }
+        fn validate_read_set(
+            &self,
+            _: &dyn FrozenWorld,
+            _: CompileOutcome,
+        ) -> Result<ReadSetStatus, ServiceError> {
+            panic!("export attempted to validate a build")
+        }
+    }
+    let _guard = ENGINE.lock();
+    let compiler = Compiler::new(Arc::new(SnapshotOnly)).unwrap();
+    let wait_for = |age| {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while compiler.memory_status().last_eviction.map(|(n, _)| n) != Some(age) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing eviction at age {age}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for format in [ExportFormat::Png { dpi: 144 }, ExportFormat::Svg] {
+        for cancel in [false, true] {
+            // Distinguish this job's eviction from the preceding job's.
+            request_comemo_evict(0);
+            wait_for(0);
+            let dir = tempdir().unwrap();
+            let request = job(dir.path(), format);
+            if cancel {
+                let mut worker = Worker::new(&request);
+                worker.cancelled.store(true, Ordering::Release);
+                let outcome = worker.execute(&request, selection(&request).unwrap());
+                assert!(matches!(
+                    outcome,
+                    ExportOutcome::Cancelled { completed_files: 0 }
+                ));
+            } else {
+                assert_eq!(completed(request).len(), 3);
+            }
+            wait_for(1);
+        }
+    }
+}
+
+#[test]
 fn pdf_has_requested_physical_page_count_and_archival_metadata() {
     let _guard = ENGINE.lock();
     for (range, standard, count) in [

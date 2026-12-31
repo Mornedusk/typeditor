@@ -18,7 +18,13 @@ use std::{
 
 static INSTANCE: OnceLock<Result<Arc<Runtime>, ServiceError>> = OnceLock::new();
 
-/// After a preview burst settles, ask the existing compiler maintenance
+pub(super) fn request_memory_sample() {
+    if let Some(Ok(runtime)) = INSTANCE.get() {
+        runtime.send(Event::Sample);
+    }
+}
+
+/// After preview or export rendering, ask the existing compiler maintenance
 /// thread to trim Typst caches. Coalesce pending requests to the lowest age.
 /// This never initializes a compiler or runs eviction on the caller.
 pub fn request_comemo_evict(max_age: usize) {
@@ -42,6 +48,7 @@ fn preview_trim_coalesces_without_waiting_for_maintenance() {
 }
 
 pub(super) struct Runtime {
+    pub(super) pool: ThreadPool,
     entries: Mutex<Vec<Weak<Entry>>>,
     signal: Sender<()>,
     events: Sender<Event>,
@@ -80,6 +87,7 @@ impl Runtime {
             evict_age: AtomicUsize::new(usize::MAX),
             memory: Mutex::default(),
             threads: pool.current_num_threads(),
+            pool,
             priority: AtomicU64::new(0),
         });
         // Start workers with weak refs so partial initialization cannot leak a lane.
@@ -99,7 +107,7 @@ impl Runtime {
         thread::Builder::new()
             .name("typst-scheduler".into())
             .stack_size(8 << 20)
-            .spawn(move || handle.schedule(pool, rx))
+            .spawn(move || handle.schedule(rx))
             .map_err(error)?;
         go.send(()).map_err(error)?;
         Ok(runtime)
@@ -144,7 +152,7 @@ impl Runtime {
         let _ = self.events.send(event);
     }
 
-    fn schedule(&self, pool: ThreadPool, rx: Receiver<()>) {
+    fn schedule(&self, rx: Receiver<()>) {
         loop {
             let paused = self.memory.lock().compile_paused;
             let now = Instant::now();
@@ -197,7 +205,7 @@ impl Runtime {
             self.running.store(true, Ordering::Release);
             let mut attempted = false;
             let result = catch_unwind(AssertUnwindSafe(|| {
-                entry.run(&project, id, &pool, &mut attempted)
+                entry.run(&project, id, &self.pool, &mut attempted)
             }));
             self.running.store(false, Ordering::Release);
             let mut state = entry.state.lock();

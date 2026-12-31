@@ -60,7 +60,7 @@ mod tests;
 pub use dag::{DependencyEdge, DependencyGraph, DependencyKind, DependencyNode};
 pub use ide::nearest_visible;
 pub use index::{SearchHit, SearchIndex};
-pub use memory::{MemoryStatus, Pressure};
+pub use memory::{MemoryStatus, Pressure, adaptive_preview_budget_mib, register_child_pid};
 pub use process::request_comemo_evict;
 
 use crate::contracts::*;
@@ -71,7 +71,7 @@ use parking_lot::Mutex;
 use process::Runtime;
 use rayon::ThreadPool;
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -97,15 +97,15 @@ struct Project {
 /// Its own frozen world is retired as soon as compilation finishes.
 struct Published {
     publication: Arc<BuildPublication>,
-    lease: Option<NavigationLease>,
+    lease: Option<Arc<NavigationLease>>,
     search: Arc<SearchIndex>,
     graph: Arc<DependencyGraph>,
 }
 
-#[derive(Clone)]
 struct NavigationLease {
     ide: IdeLease,
-    map: Arc<sync_map::SyncMap>,
+    // Shared across readers and failed refreshes of this exact success.
+    map: OnceLock<sync_map::SyncMap>,
 }
 
 // Until publication, early returns (including validation errors) and unwinds
@@ -286,14 +286,14 @@ impl Compiler {
     }
     /// Lease only the displayed success, including after a failed refresh.
     pub fn ide_lease(&self, id: BuildId, sequence: u64) -> Result<IdeLease, ServiceError> {
-        let lease = self.displayed_lease(id)?.ide;
-        if lease.snapshot.sequence != sequence {
+        let lease = self.displayed_lease(id)?;
+        if lease.ide.snapshot.sequence != sequence {
             return Err(ServiceError::Stale);
         }
-        Ok(lease)
+        Ok(lease.ide.clone())
     }
 
-    fn displayed_lease(&self, id: BuildId) -> Result<NavigationLease, ServiceError> {
+    fn displayed_lease(&self, id: BuildId) -> Result<Arc<NavigationLease>, ServiceError> {
         let p = self
             .entry
             .latest
@@ -399,6 +399,9 @@ impl CompilerService for Compiler {
 
 impl Entry {
     fn request(&self, id: BuildId, trigger: BuildTrigger) -> Result<u64, ServiceError> {
+        if self.runtime.memory.lock().compile_paused {
+            self.runtime.send(Event::Sample);
+        }
         let mut s = self.state.lock();
         if s.stopped {
             return Err(ServiceError::Stopped);
@@ -471,21 +474,16 @@ impl Entry {
             return Err(ServiceError::Stale);
         }
         let mut messages = Vec::new();
-        let indexed = transient.document.as_ref().and_then(|doc| {
-            let (pages, map) = pool.install(|| {
-                rayon::join(
-                    || index::pages(doc, pool),
-                    || sync_map::SyncMap::build(world.as_ref(), doc),
-                )
-            });
-            match pages {
-                Ok(pages) => Some((pages, Arc::new(map))),
+        let indexed = transient
+            .document
+            .as_ref()
+            .and_then(|doc| match index::pages(doc, pool) {
+                Ok(pages) => Some(pages),
                 Err(error) => {
                     messages.push(index::project_error(error.to_string()));
                     None
                 }
-            }
-        });
+            });
         messages.extend(
             errors
                 .iter()
@@ -541,7 +539,7 @@ impl Entry {
         let sequence = s.sequence + 1;
         let incremental = s.timing.ewma.is_some();
         s.timing.sample(ms);
-        let lease = if let Some((pages, map)) = indexed
+        let lease = if let Some(pages) = indexed
             && let Some(doc) = transient.document.take()
         {
             let snapshot = Arc::new(PreviewSnapshot {
@@ -560,13 +558,13 @@ impl Entry {
                 is_incremental: incremental,
             });
             s.timing.pages = snapshot.pages.len();
-            Some(NavigationLease {
-                map,
+            Some(Arc::new(NavigationLease {
+                map: OnceLock::new(),
                 ide: IdeLease {
                     snapshot,
                     world: transient.world.take().expect("compiled world"),
                 },
-            })
+            }))
         } else {
             self.previous()
         };
@@ -592,7 +590,7 @@ impl Entry {
         Ok(())
     }
 
-    fn previous(&self) -> Option<NavigationLease> {
+    fn previous(&self) -> Option<Arc<NavigationLease>> {
         self.latest.load().as_ref().and_then(|p| p.lease.clone())
     }
 

@@ -1,6 +1,5 @@
-//! Immutable page-space anchors shared by forward and reverse navigation.
-//! One record per rendered span and line. The source index references the
-//! page records rather than duplicating their geometry.
+//! Source navigation when Typst has no exact answer. Only forward queries
+//! cache an index. Reverse queries inspect the clicked frame at full precision.
 use crate::contracts::{FileId, FrozenWorld, PagePosition, PagedDocument};
 use rayon::prelude::*;
 use std::{collections::HashMap, ops::Range};
@@ -41,7 +40,6 @@ fn source_spans(node: &SyntaxNode, mut start: usize, spans: &mut Spans) {
 struct SyncAnchor {
     file: FileId,
     bytes: Range<usize>,
-    page: u32,
     x: f64,
     y: f64,
     width: f64,
@@ -50,34 +48,43 @@ struct SyncAnchor {
 }
 
 impl SyncAnchor {
-    fn position(&self) -> PagePosition {
-        PagePosition {
-            page_1based: self.page,
-            x_pt: self.x,
-            y_pt: self.y + self.height,
-        }
-    }
-
     fn distance(&self, pos: PagePosition) -> f64 {
-        let dx = (self.x - pos.x_pt)
-            .max(pos.x_pt - self.x - self.width)
-            .max(0.);
-        let dy = (self.y - pos.y_pt)
-            .max(pos.y_pt - self.y - self.height)
-            .max(0.);
-        4. * dy + dx
+        distance(
+            self.x,
+            self.y,
+            self.x + self.width,
+            self.y + self.height,
+            pos,
+        )
     }
 }
 
+fn distance(x: f64, y: f64, right: f64, bottom: f64, pos: PagePosition) -> f64 {
+    let dx = (x - pos.x_pt).max(pos.x_pt - right).max(0.);
+    let dy = (y - pos.y_pt).max(pos.y_pt - bottom).max(0.);
+    4. * dy + dx
+}
+
 struct Entry {
+    bytes: Range<usize>,
     page: u32,
-    slot: u32,
+    x: f32,
+    baseline: f32,
     // Monotone even for nested ranges (e.g. an enclosing figure and its caption).
     max_end: usize,
 }
 
+impl Entry {
+    fn position(&self) -> PagePosition {
+        PagePosition {
+            page_1based: self.page,
+            x_pt: self.x.into(),
+            y_pt: self.baseline.into(),
+        }
+    }
+}
+
 pub(super) struct SyncMap {
-    by_page: Vec<Vec<SyncAnchor>>,
     by_file: HashMap<FileId, Vec<Entry>>,
 }
 
@@ -91,79 +98,69 @@ impl SyncMap {
                 source_spans(source.root(), 0, &mut spans);
             }
         }
-        let by_page: Vec<_> = doc
+        let pages: Vec<_> = doc
             .pages()
             .par_iter()
             .enumerate()
             .map(|(i, page)| {
-                let mut builder = PageBuilder {
-                    world,
-                    page: (i + 1) as u32,
-                    anchors: Vec::new(),
-                    spans: &spans,
-                    tags: Vec::new(),
-                };
-                builder.visit(&page.frame, Transform::identity());
-                builder
-                    .anchors
-                    .sort_unstable_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-                builder.anchors.shrink_to_fit();
-                builder.anchors
+                let mut anchors = PageBuilder::collect(world, &page.frame, Query::Forward(&spans));
+                anchors.sort_unstable_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+                anchors
+                    .into_iter()
+                    .map(|a| {
+                        (
+                            a.file,
+                            Entry {
+                                page: (i + 1) as u32,
+                                x: a.x as f32,
+                                baseline: (a.y + a.height) as f32,
+                                bytes: a.bytes,
+                                max_end: 0,
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect();
+        drop(spans);
         let mut by_file = HashMap::<_, Vec<Entry>>::new();
-        for page in &by_page {
-            for (slot, anchor) in page.iter().enumerate() {
-                by_file.entry(anchor.file).or_default().push(Entry {
-                    page: anchor.page,
-                    slot: slot as u32,
-                    max_end: anchor.bytes.end,
-                });
-            }
+        for (file, entry) in pages.into_iter().flatten() {
+            by_file.entry(file).or_default().push(entry);
         }
         for entries in by_file.values_mut() {
-            entries.sort_unstable_by_key(|e| {
-                let a = &by_page[e.page as usize - 1][e.slot as usize];
-                (a.bytes.start, a.bytes.end, e.page, e.slot)
-            });
+            // Preserve physical page and reading order among repeated instances.
+            entries.sort_by_key(|e| (e.bytes.start, e.bytes.end));
             let mut end = 0;
             for e in &mut *entries {
-                end = end.max(e.max_end);
+                end = end.max(e.bytes.end);
                 e.max_end = end;
             }
             entries.shrink_to_fit();
         }
-        Self { by_page, by_file }
+        Self { by_file }
     }
 
     #[cfg(test)]
     pub fn storage(&self) -> (usize, usize) {
-        let count: usize = self.by_page.iter().map(Vec::len).sum();
-        let page_bytes: usize = self
-            .by_page
-            .iter()
-            .map(|v| v.capacity() * size_of::<SyncAnchor>())
-            .sum();
+        let count = self.by_file.values().map(Vec::len).sum();
         let file_bytes: usize = self
             .by_file
             .values()
             .map(|v| v.capacity() * size_of::<Entry>())
             .sum();
-        (count, page_bytes + file_bytes)
+        (count, file_bytes)
     }
 
     pub fn forward(&self, file: FileId, byte: usize) -> Vec<PagePosition> {
         let Some(entries) = self.by_file.get(&file) else {
             return Vec::new();
         };
-        let anchor = |e: &Entry| &self.by_page[e.page as usize - 1][e.slot as usize];
-        let right = entries.partition_point(|e| anchor(e).bytes.start <= byte);
+        let right = entries.partition_point(|e| e.bytes.start <= byte);
         let left = entries[..right].partition_point(|e| e.max_end <= byte);
         let hits: Vec<_> = entries[left..right]
             .iter()
-            .map(anchor)
             .filter(|a| a.bytes.contains(&byte))
-            .map(SyncAnchor::position)
+            .map(Entry::position)
             .collect();
         if !hits.is_empty() {
             return hits;
@@ -171,8 +168,8 @@ impl SyncMap {
 
         // In a gap, interpolate only within a physical page. Across a page
         // break (or outside the rendered range), use the closest endpoint.
-        let before = entries[..right].last().map(anchor);
-        let after = entries.get(right).map(anchor);
+        let before = entries[..right].last();
+        let after = entries.get(right);
         match (before, after) {
             (Some(a), Some(b)) if a.page == b.page => {
                 let t = (byte - a.bytes.end) as f64 / (b.bytes.start - a.bytes.end) as f64;
@@ -190,72 +187,83 @@ impl SyncMap {
             _ => Vec::new(),
         }
     }
+}
 
-    pub fn reverse(
-        &self,
-        world: &dyn FrozenWorld,
-        doc: &PagedDocument,
-        pos: PagePosition,
-    ) -> Option<(FileId, usize)> {
-        const LIMIT: f64 = 72.;
-        let position = PagedPosition::try_from(pos).ok()?;
-        let page = self.by_page.get(position.page.get() - 1)?;
-        let end = page.partition_point(|a| a.y <= pos.y_pt + LIMIT / 4.);
-        let (a, _) = page[..end]
-            .iter()
-            .map(|a| (a, a.distance(pos)))
-            .filter(|(_, d)| *d <= LIMIT)
-            .min_by(|(_, d), (_, other)| d.total_cmp(other))?;
-        if a.generated {
-            return Some((a.file, a.bytes.start));
-        }
-        // The compact index keeps runs rather than individual glyphs. Recover
-        // the cluster at the projected point, never following a nearby link.
-        let projected = PagedPosition {
-            page: position.page,
-            point: Point::new(
-                Abs::pt(pos.x_pt.clamp(a.x, a.x + a.width)),
-                Abs::pt(a.y + a.height / 2.),
-            ),
-        };
-        if let Some(typst_ide::Jump::File(file, byte)) =
-            typst_ide::jump_from_click(world, doc, &projected)
-            && file == a.file
-            && (a.bytes.start..=a.bytes.end).contains(&byte)
-        {
-            return Some((file, byte));
-        }
-        Some((a.file, a.bytes.start))
+pub(super) fn reverse(
+    world: &dyn FrozenWorld,
+    doc: &PagedDocument,
+    pos: PagePosition,
+) -> Option<(FileId, usize)> {
+    let position = PagedPosition::try_from(pos).ok()?;
+    let page = doc.pages().get(position.page.get() - 1)?;
+    let anchors = PageBuilder::collect(world, &page.frame, Query::Reverse(pos));
+    let a = anchors.iter().min_by(|a, b| {
+        a.distance(pos)
+            .total_cmp(&b.distance(pos))
+            .then(a.y.total_cmp(&b.y))
+            .then(a.x.total_cmp(&b.x))
+    })?;
+    if a.generated {
+        return Some((a.file, a.bytes.start));
     }
+    // Recover the cluster within the nearest run, never following a nearby link.
+    let projected = PagedPosition {
+        page: position.page,
+        point: Point::new(
+            Abs::pt(pos.x_pt.clamp(a.x, a.x + a.width)),
+            Abs::pt(a.y + a.height / 2.),
+        ),
+    };
+    if let Some(typst_ide::Jump::File(file, byte)) =
+        typst_ide::jump_from_click(world, doc, &projected)
+        && file == a.file
+        && (a.bytes.start..=a.bytes.end).contains(&byte)
+    {
+        return Some((file, byte));
+    }
+    Some((a.file, a.bytes.start))
+}
+
+enum Query<'a> {
+    Forward(&'a Spans),
+    Reverse(PagePosition),
 }
 
 struct PageBuilder<'a> {
     world: &'a dyn FrozenWorld,
-    page: u32,
+    query: Query<'a>,
     anchors: Vec<SyncAnchor>,
-    spans: &'a Spans,
     tags: Vec<ActiveTag>,
 }
 
 struct ActiveTag {
     location: Location,
-    file: FileId,
-    bytes: Range<usize>,
+    span: Span,
     generates: bool,
 }
 
-impl PageBuilder<'_> {
+impl<'a> PageBuilder<'a> {
+    fn collect(world: &'a dyn FrozenWorld, frame: &Frame, query: Query<'a>) -> Vec<SyncAnchor> {
+        let mut builder = Self {
+            world,
+            query,
+            anchors: Vec::new(),
+            tags: Vec::new(),
+        };
+        builder.visit(frame, Transform::identity());
+        builder.anchors
+    }
+
     fn visit(&mut self, frame: &Frame, ts: Transform) {
         for &(mut pos, ref item) in frame.items() {
             match item {
                 FrameItem::Tag(tag @ Tag::Start(elem, ..)) => {
-                    if let Some((file, bytes, _)) = self.resolve(elem.span())
+                    if let Some(file) = elem.span().id()
                         && matches!(file.root(), typst_syntax::VirtualRoot::Project)
                     {
                         self.tags.push(ActiveTag {
                             location: tag.location(),
-                            file,
-                            bytes,
+                            span: elem.span(),
                             generates: elem.is::<RefElem>()
                                 || elem.is::<CiteElem>()
                                 || elem.is::<FootnoteElem>()
@@ -316,40 +324,33 @@ impl PageBuilder<'_> {
 
     fn resolve(&self, span: Span) -> Option<(FileId, Range<usize>, bool)> {
         let file = span.id()?;
-        let (range, literal) = match self.spans.get(&span) {
-            Some((range, literal)) => (range.clone(), *literal),
-            None => {
-                // Raw ranges and non-Typst source files are not in the tree.
-                (self.world.range(span)?, false)
+        match self.query {
+            Query::Forward(spans) => {
+                if let Some((range, literal)) = spans.get(&span) {
+                    return Some((file, range.clone(), *literal));
+                }
             }
-        };
-        Some((file, range, literal))
+            Query::Reverse(_) => {
+                if let Ok(source) = self.world.source(file)
+                    && let Some(node) = source.find(span)
+                {
+                    let mut range = node.range();
+                    if node.kind() == SyntaxKind::FuncCall
+                        && node
+                            .prev_sibling_with_trivia()
+                            .is_some_and(|n| n.kind() == SyntaxKind::Hash)
+                    {
+                        range.start -= 1;
+                    }
+                    let literal = matches!(node.kind(), SyntaxKind::Text | SyntaxKind::MathText);
+                    return Some((file, range, literal));
+                }
+            }
+        }
+        Some((file, self.world.range(span)?, false))
     }
 
     fn push(&mut self, span: Span, cluster: Option<Range<usize>>, ts: Transform, rect: Rect) {
-        let direct = self.resolve(span);
-        // Generated labels may carry the destination's span. Preserve
-        // authored children (such as footnote bodies) inside the call.
-        let generator = self.tags.iter().rev().find(|t| t.generates);
-        let owner = match &direct {
-            None => generator.or_else(|| self.tags.last()),
-            Some((file, range, _)) => generator.filter(|t| {
-                t.file != *file || range.start < t.bytes.start || range.end > t.bytes.end
-            }),
-        };
-        let (file, range, literal) = if let Some(tag) = owner {
-            (tag.file, tag.bytes.clone(), false)
-        } else if let Some(direct) = direct {
-            direct
-        } else {
-            return;
-        };
-        let bytes = match cluster {
-            Some(run) if literal && run.start < range.len() => {
-                range.start + run.start..range.start + run.end.min(range.len())
-            }
-            _ => range,
-        };
         let mut min = rect.min.transform(ts);
         let mut max = min;
         for p in [
@@ -361,11 +362,47 @@ impl PageBuilder<'_> {
             min = min.min(point);
             max = max.max(point);
         }
+        // Reject distant runs before looking up syntax. Resolving every span
+        // on a late page would repeatedly walk all its preceding siblings.
+        if let Query::Reverse(pos) = self.query
+            && distance(
+                min.x.to_pt(),
+                min.y.to_pt(),
+                max.x.to_pt(),
+                max.y.to_pt(),
+                pos,
+            ) > 72.
+        {
+            return;
+        }
+        let direct = self.resolve(span);
+        // Generated labels may carry the destination's span. Preserve
+        // authored children (such as footnote bodies) inside the call.
+        let tag = |t: &ActiveTag| self.resolve(t.span);
+        let generator = self.tags.iter().rev().filter(|t| t.generates).find_map(tag);
+        let owner = match &direct {
+            None => generator.or_else(|| self.tags.iter().rev().find_map(tag)),
+            Some((file, range, _)) => generator.filter(|(id, bytes, _)| {
+                id != file || range.start < bytes.start || range.end > bytes.end
+            }),
+        };
+        let generated = owner.is_some();
+        let Some((file, range, literal)) = owner
+            .map(|(file, range, _)| (file, range, false))
+            .or(direct)
+        else {
+            return;
+        };
+        let bytes = match cluster {
+            Some(run) if literal && run.start < range.len() => {
+                range.start + run.start..range.start + run.end.min(range.len())
+            }
+            _ => range,
+        };
         self.anchors.push(SyncAnchor {
-            generated: owner.is_some(),
+            generated,
             file,
             bytes,
-            page: self.page,
             x: min.x.to_pt(),
             y: min.y.to_pt(),
             width: (max.x - min.x).to_pt(),

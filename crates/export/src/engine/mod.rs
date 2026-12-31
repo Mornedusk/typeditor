@@ -321,6 +321,11 @@ impl Worker {
             let preview = output::inspect(request, pages.clone(), &self.cancelled)?;
             self.write_files(request, pages, preview)
         }));
+        // All encoder threads have joined, including on cancellation or unwind.
+        // Trim once per job so parallel pages can share their render cache.
+        if matches!(request.format, ExportFormat::Png { .. } | ExportFormat::Svg) {
+            typeditor_core::compiler::request_comemo_evict(1);
+        }
         let completed_files = self.event.completed_files;
         match run {
             Ok(Ok(files)) => ExportOutcome::Completed { files },

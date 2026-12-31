@@ -3,12 +3,57 @@ use super::{Project, Published, process::Runtime, retire::Retired};
 use crate::contracts::FrozenWorld;
 use crossbeam_channel::Receiver;
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-const GIB: u64 = 1 << 30;
+const RECOVERY: Duration = Duration::from_secs(10);
+static CHILD_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Register the live language server, or clear its PID when it exits.
+/// Registration is valid even before the compiler runtime starts.
+pub fn register_child_pid(pid: Option<u32>) {
+    let pid = pid.filter(|&p| p != std::process::id()).unwrap_or(0);
+    if CHILD_PID.swap(pid, Ordering::Relaxed) != pid {
+        super::process::request_memory_sample();
+    }
+}
+
+/// Limit the preview cache to half of available RAM with a 192 MiB floor,
+/// always honoring smaller user budgets.
+pub fn adaptive_preview_budget_mib(configured_mib: u32, available_bytes: u64) -> u32 {
+    u64::from(configured_mib).min((available_bytes >> 21).max(192)) as u32
+}
+
+fn sample_rss(sys: &mut System, child: u32) -> Option<u64> {
+    let own = std::process::id();
+    let pids = [Pid::from_u32(own), Pid::from_u32(child)];
+    let targets = if child == 0 || child == own {
+        &pids[..1]
+    } else {
+        &pids[..]
+    };
+    // sysinfo retains handles for PIDs outside the refreshed set. Discard
+    // obsolete handles on server replacement, never on ordinary samples.
+    if sys.processes().keys().any(|pid| !targets.contains(pid)) {
+        *sys = System::new().ok()?;
+    }
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(targets),
+        true,
+        ProcessRefreshKind::nothing().without_tasks().with_memory(),
+    );
+    let own = sys.process(targets[0])?.memory();
+    let child = targets
+        .get(1)
+        .and_then(|&pid| sys.process(pid))
+        .map_or(0, |p| p.memory());
+    Some(own.saturating_add(child))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Pressure {
@@ -62,10 +107,10 @@ struct Policy {
 impl Policy {
     // Unavailable RAM information falls back to the small-machine limits.
     fn for_ram(total: u64) -> Self {
-        let warning_bytes = (total / 8).clamp(2 * GIB, 4 * GIB);
-        let critical_bytes = (total / 6).clamp(3 * GIB, 6 * GIB);
+        let warning_bytes = (total / 6).clamp(1280 << 20, 3072 << 20);
+        let critical_bytes = (total / 4).clamp(1792 << 20, 4608 << 20);
         Self {
-            soft: (total / 12).clamp(384 << 20, 768 << 20),
+            soft: (total / 12).clamp(320 << 20, 768 << 20),
             warning: warning_bytes,
             critical: critical_bytes,
             recover: critical_bytes * 5 / 6,
@@ -78,13 +123,32 @@ impl Policy {
         }
     }
 
-    fn finish(&self) -> Option<usize> {
+    fn finish(&self) -> usize {
         match self.status.pressure {
-            Pressure::Normal if self.status.rss_bytes.is_some_and(|n| n >= self.soft) => Some(1),
-            Pressure::Normal => Some(2),
-            Pressure::Warning => Some(1),
-            Pressure::Critical => None,
+            Pressure::Normal if self.status.rss_bytes.is_some_and(|n| n >= self.soft) => 2,
+            Pressure::Normal => 10,
+            Pressure::Warning => 1,
+            Pressure::Critical => 0,
         }
+    }
+
+    // Confirm a first high sample or a pending hysteresis transition once.
+    // Stable pressure levels do not need an RSS clock.
+    fn next_check(&self, now: Instant) -> Option<Instant> {
+        match self.status.pressure {
+            Pressure::Normal if self.above => Some(now + Duration::from_secs(1)),
+            Pressure::Normal => None,
+            Pressure::Warning => self.below_warning.map(|since| since + RECOVERY),
+            Pressure::Critical if !self.status.compile_paused && self.critical() => {
+                Some(now + Duration::from_secs(1))
+            }
+            Pressure::Critical => self.below_critical.map(|since| since + RECOVERY),
+        }
+    }
+
+    fn critical(&self) -> bool {
+        self.alert == Pressure::Critical
+            || self.status.rss_bytes.is_some_and(|n| n >= self.critical)
     }
 
     fn sample(&mut self, now: Instant, rss: Option<u64>, idle: bool) -> Option<usize> {
@@ -95,7 +159,8 @@ impl Policy {
         let warning = self.alert == Pressure::Warning || (high && self.above);
         self.above = high;
         self.update(now, warning, idle).or_else(|| {
-            (idle && crossed_soft && self.status.pressure == Pressure::Normal).then_some(1)
+            (idle && crossed_soft && self.status.pressure == Pressure::Normal)
+                .then_some(self.finish())
         })
     }
 
@@ -111,11 +176,10 @@ impl Policy {
                 *since = None;
                 return false;
             }
-            now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(10)
+            now.duration_since(*since.get_or_insert(now)) >= RECOVERY
         }
+        let critical = self.critical();
         let state = &mut self.status;
-        let critical =
-            self.alert == Pressure::Critical || state.rss_bytes.is_some_and(|n| n >= self.critical);
         let recover = sustained(
             &mut self.below_critical,
             self.alert != Pressure::Critical && state.rss_bytes.is_some_and(|n| n < self.recover),
@@ -150,6 +214,7 @@ pub(super) enum Event {
     Open,
     Close,
     Finished,
+    Sample,
     Evict,
     #[cfg(test)]
     Alert(Pressure),
@@ -160,7 +225,6 @@ pub(super) enum Event {
 }
 
 pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
-    let pid = Pid::from_u32(std::process::id());
     let mut sys = System::new();
     let total = sys.as_mut().map_or(0, |sys| {
         sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
@@ -170,28 +234,23 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
     let mut retired = Retired::default();
     let mut projects = 0usize;
     let mut closing = false;
-    let mut next = Instant::now();
+    let mut next = None;
     loop {
-        // Arc drops do not wake us. Continue reaping late leases even after
-        // the last Compiler is gone, independently of the RSS sample clock.
-        let event = if !retired.is_empty() {
-            let sweep = Instant::now() + Duration::from_millis(100);
-            events
-                .recv_deadline(if projects == 0 {
-                    sweep
-                } else {
-                    next.min(sweep)
-                })
-                .ok()
-        } else if projects == 0 {
-            events.recv().ok()
-        } else {
-            events.recv_deadline(next).ok()
+        // Only outstanding Arc leases need a retirement sweep. Sweeping
+        // alone never triggers RSS sampling or comemo eviction.
+        let sweep = (!retired.is_empty()).then(|| Instant::now() + Duration::from_millis(100));
+        let event = match next.into_iter().chain(sweep).min() {
+            Some(deadline) => events.recv_deadline(deadline).ok(),
+            None => events.recv().ok(),
         };
         let now = Instant::now();
         let idle = !runtime.busy();
         let mut age = None;
         let finished = matches!(event, Some(Event::Finished));
+        let sample = matches!(
+            event,
+            Some(Event::Open | Event::Finished | Event::Sample | Event::Evict)
+        ) || next.is_some_and(|deadline| now >= deadline);
         match event {
             Some(Event::Open) => {
                 projects += 1;
@@ -202,30 +261,32 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
                 closing = projects == 0;
             }
             Some(Event::Evict) => age = Some(runtime.take_evict_age()),
-            Some(Event::Finished) => {}
+            Some(Event::Finished | Event::Sample) => {}
             #[cfg(test)]
-            Some(Event::Alert(alert)) => age = policy.alert(now, alert, idle),
+            Some(Event::Alert(alert)) => {
+                age = policy.alert(now, alert, idle);
+                next = policy.next_check(now);
+            }
             Some(Event::Retire(p)) => retired.publication(&p),
             Some(Event::World(world)) => retired.world(&world),
             Some(Event::Project(project)) => retired.project(&project),
             Some(Event::Release(data)) => drop(data),
             None => {}
         }
-        if now >= next && projects > 0 {
-            next = now + Duration::from_secs(1);
-            let rss = sys.as_mut().ok().and_then(|sys| {
-                let count = sys.refresh_processes_specifics(
-                    ProcessesToUpdate::Some(&[pid]),
-                    true,
-                    ProcessRefreshKind::nothing().with_memory(),
-                );
-                sys.process(pid).filter(|_| count > 0).map(|p| p.memory())
-            });
+        if projects == 0 {
+            next = None;
+        } else if sample {
+            let rss = sys
+                .as_mut()
+                .ok()
+                .and_then(|sys| sample_rss(sys, CHILD_PID.load(Ordering::Relaxed)));
             let transition = policy.sample(now, rss, idle);
+            next = policy.next_check(now);
             age = age.into_iter().chain(transition).min();
         }
-        if finished {
-            age = age.into_iter().chain(policy.finish()).min();
+        if finished || age.is_some() {
+            let limit = policy.finish();
+            age = Some(age.unwrap_or(limit).min(limit));
         }
         // Admission and UI state must be visible before potentially costly drops.
         runtime.update_memory(policy.status);
@@ -247,34 +308,126 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn adaptive_budget_caps_half_available_ram_without_raising_user_limits() {
+        for (configured, available, expected) in [
+            (2048, 0, 192),
+            (128, 256 << 20, 128),
+            (2048, (1025 << 20) - 1, 512),
+            (2048, 8 * GIB, 2048),
+            (0, 32 * GIB, 0),
+            (2048, u64::MAX, 2048),
+        ] {
+            assert_eq!(adaptive_preview_budget_mib(configured, available), expected);
+        }
+    }
+
+    #[test]
+    fn rss_tracks_only_the_registered_child_and_self() {
+        use std::{
+            io::{Read, Write},
+            process::{Command, Stdio},
+        };
+        const CHILD: &str = "TYPEDITOR_RSS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::io::stderr().write_all(b"1").unwrap();
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+            return;
+        }
+        let mut sys = System::new().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Wait for the child to fault in its executable before measuring RSS.
+        let mut ready = [0];
+        child
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"1");
+        let own = Pid::from_u32(std::process::id());
+        let server = Pid::from_u32(child.id());
+        let measure =
+            |sys: &mut System| sample_rss(sys, CHILD_PID.load(Ordering::Relaxed)).unwrap();
+        register_child_pid(Some(child.id()));
+        let combined = measure(&mut sys);
+        let server_bytes = sys.process(server).unwrap().memory();
+        assert!(server_bytes > 0);
+        assert_eq!(combined, sys.process(own).unwrap().memory() + server_bytes);
+        assert_eq!(sys.processes().len(), 2);
+        register_child_pid(None);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(measure(&mut sys), sys.process(own).unwrap().memory());
+        assert_eq!(sys.processes().len(), 1);
+        register_child_pid(Some(std::process::id()));
+        assert_eq!(measure(&mut sys), sys.process(own).unwrap().memory());
+    }
+
+    #[test]
+    fn stable_pressure_needs_no_periodic_samples() {
+        let mut p = Policy::for_ram(8 * GIB);
+        let t = Instant::now();
+        p.sample(t, Some(p.soft), true);
+        assert_eq!(p.next_check(t), None);
+        p.sample(t, Some(p.warning), true);
+        assert!(p.next_check(t).is_some());
+        p.sample(t, Some(p.warning), true);
+        assert_eq!(p.next_check(t), None);
+        p.sample(t, Some(p.critical), true);
+        assert!(p.next_check(t).is_some());
+        p.sample(t, Some(p.critical), true);
+        assert_eq!(p.next_check(t), None);
+        p.sample(t, Some(p.normal - 1), true);
+        assert_eq!(p.next_check(t), Some(t + RECOVERY));
+        p.sample(t + RECOVERY, Some(p.normal - 1), true);
+        assert_eq!(p.next_check(t + RECOVERY), None);
+    }
+
     #[test]
     fn soft_watermark_only_trims_caches() {
-        for (ram, soft) in [(0, 384 << 20), (8, 8 * GIB / 12), (64, 768 << 20)] {
+        for (ram, soft) in [
+            (0, 320 << 20),
+            (8, 8 * GIB / 12),
+            (16, 768 << 20),
+            (32, 768 << 20),
+        ] {
             let mut policy = Policy::for_ram(ram * GIB);
             let t = Instant::now();
             assert_eq!(policy.sample(t, Some(soft - 1), true), None);
-            assert_eq!(policy.finish(), Some(2));
-            assert_eq!(policy.sample(t, Some(soft), true), Some(1));
+            assert_eq!(policy.finish(), 10);
+            assert_eq!(policy.sample(t, Some(soft), true), Some(2));
             assert_eq!(policy.sample(t, Some(soft), true), None);
-            assert_eq!(policy.finish(), Some(1));
+            assert_eq!(policy.finish(), 2);
             assert_eq!(policy.status.pressure, Pressure::Normal);
             assert!(policy.status.allow_thumbnails());
             assert!(!policy.status.compile_paused);
             assert_eq!(policy.status.preview_budget(GIB), GIB);
             policy.sample(t, Some(soft - 1), true);
-            assert_eq!(policy.finish(), Some(2));
+            assert_eq!(policy.finish(), 10);
         }
     }
     #[test]
     fn ram_thresholds_scale_between_floor_and_cap() {
         for (ram, warning, critical) in [
-            (0, 2 * GIB, 3 * GIB),
-            (8, 2 * GIB, 3 * GIB),
-            (16, 2 * GIB, 3 * GIB),
-            (24, 3 * GIB, 4 * GIB),
-            (32, 4 * GIB, 32 * GIB / 6),
-            (64, 4 * GIB, 6 * GIB),
-            (256, 4 * GIB, 6 * GIB),
+            (0, 1280 << 20, 1792 << 20),
+            (8, 8 * GIB / 6, 2 * GIB),
+            (16, 16 * GIB / 6, 4 * GIB),
+            (32, 3 * GIB, 4608 << 20),
+            (64, 3 * GIB, 4608 << 20),
+            (256, 3 * GIB, 4608 << 20),
         ] {
             let p = Policy::for_ram(ram * GIB);
             assert_eq!((p.warning, p.critical), (warning, critical));
@@ -287,8 +440,8 @@ mod tests {
         let mut p = Policy::for_ram(64 * GIB);
         let t = Instant::now();
         let at = |s| t + Duration::from_secs(s);
-        p.sample(t, Some(3 * GIB), true);
-        p.sample(at(1), Some(3 * GIB), true);
+        p.sample(t, Some(2 * GIB), true);
+        p.sample(at(1), Some(2 * GIB), true);
         assert_eq!(p.status.pressure, Pressure::Normal);
         assert_eq!(p.sample(at(2), Some(4 * GIB), true), None);
         assert_eq!(p.sample(at(3), Some(4 * GIB), true), Some(1));
@@ -313,30 +466,30 @@ mod tests {
         let mut p = Policy::for_ram(8 * GIB);
         let t = Instant::now();
         let at = |s| t + Duration::from_secs(s);
-        assert_eq!(p.finish(), Some(2));
-        assert_eq!(p.sample(t, Some(2 * GIB), true), Some(1));
-        assert_eq!(p.sample(at(1), Some(2 * GIB), true), Some(1));
-        assert_eq!(p.finish(), Some(1));
+        assert_eq!(p.finish(), 10);
+        assert_eq!(p.sample(t, Some(p.warning), true), Some(2));
+        assert_eq!(p.sample(at(1), Some(p.warning), true), Some(1));
+        assert_eq!(p.finish(), 1);
         assert_eq!(p.status.preview_budget(256 << 20), 192 << 20);
         assert_eq!(p.sample(at(2), Some(3 * GIB), false), Some(0));
         assert!(!p.status.compile_paused);
         assert_eq!(p.sample(at(3), Some(3 * GIB), true), None);
         assert!(p.status.compile_paused);
         assert!(!p.status.allow_export());
-        assert_eq!(p.finish(), None);
-        p.sample(at(4), Some(2 * GIB), true);
-        p.sample(at(13), Some(2 * GIB), true);
+        assert_eq!(p.finish(), 0);
+        p.sample(at(4), Some(p.warning), true);
+        p.sample(at(13), Some(p.warning), true);
         assert!(p.status.compile_paused);
-        assert_eq!(p.sample(at(14), Some(2 * GIB), true), Some(1));
+        assert_eq!(p.sample(at(14), Some(p.warning), true), Some(1));
         assert!(!p.status.compile_paused);
         p.sample(at(15), Some(GIB), true);
         p.alert(at(22), Pressure::Warning, true);
         p.alert(at(23), Pressure::Normal, true);
         p.sample(at(32), Some(GIB), true);
-        assert_eq!(p.finish(), Some(1));
+        assert_eq!(p.finish(), 1);
         p.sample(at(33), Some(GIB), true);
         assert_eq!(p.status.pressure, Pressure::Normal);
-        assert_eq!(p.finish(), Some(1));
+        assert_eq!(p.finish(), 2);
         assert_eq!(p.alert(at(34), Pressure::Critical, true), Some(0));
     }
 }

@@ -1,6 +1,6 @@
 use super::{Compiler, NavigationLease, index, sync_map::SyncMap};
 use crate::contracts::*;
-use std::ops::RangeInclusive;
+use std::{ops::RangeInclusive, sync::Arc};
 use typst::{
     introspection::PagedPosition,
     layout::{Frame, FrameItem, Transform},
@@ -32,7 +32,7 @@ pub fn nearest_visible(
 }
 
 impl Compiler {
-    fn click_lease(&self, q: &ClickQuery) -> Result<NavigationLease, ServiceError> {
+    fn click_lease(&self, q: &ClickQuery) -> Result<Arc<NavigationLease>, ServiceError> {
         let navigation = self.displayed_lease(q.build_id)?;
         if navigation.ide.snapshot.sequence != q.sequence {
             return Err(ServiceError::Stale);
@@ -75,13 +75,17 @@ impl IdeService for Compiler {
     }
     fn jump_from_cursor(&self, q: CursorQuery) -> Result<Vec<PagePosition>, ServiceError> {
         let navigation = self.displayed_lease(q.build_id)?;
-        let lease = navigation.ide;
-        let (source, rev) = source_version(&lease, q.file_id)?;
+        let (source, rev) = source_version(&navigation.ide, q.file_id)?;
         if rev != q.rev {
             return Err(ServiceError::Stale);
         }
-        let positions = cursor_matches(&lease, &navigation.map, &source, q.byte_offset)?;
-        self.check_lease(&lease)?;
+        let positions = cursor_matches(
+            &navigation,
+            &source,
+            q.byte_offset,
+            &self.entry.runtime.pool,
+        )?;
+        self.check_lease(&navigation.ide)?;
         Ok(positions)
     }
 }
@@ -89,7 +93,18 @@ impl IdeService for Compiler {
 impl NavigationLease {
     fn source_at(&self, pos: PagePosition) -> Option<SourceLocation> {
         let world = &*self.ide.world;
-        let (id, byte) = self.map.reverse(world, &self.ide.snapshot.doc, pos)?;
+        let p = PagedPosition::try_from(pos).ok()?;
+        if let Some(Jump::File(id, byte)) =
+            typst_ide::jump_from_click(world, &*self.ide.snapshot.doc, &p)
+        {
+            return index::location(world, id, byte);
+        }
+        self.nearby_source(pos)
+    }
+
+    fn nearby_source(&self, pos: PagePosition) -> Option<SourceLocation> {
+        let world = &*self.ide.world;
+        let (id, byte) = super::sync_map::reverse(world, &self.ide.snapshot.doc, pos)?;
         index::location(world, id, byte)
     }
 
@@ -107,26 +122,26 @@ impl NavigationLease {
                     .map_err(|_| ServiceError::Stale)?
                     .into(),
                 Some(Jump::Url(url)) => JumpTarget::Url(url.into_inner().to_string()),
-                None => self.source_at(pos).map_or(JumpTarget::None, Into::into),
+                None => self.nearby_source(pos).map_or(JumpTarget::None, Into::into),
             },
         )
     }
 }
 
 fn cursor_matches(
-    lease: &IdeLease,
-    map: &SyncMap,
+    navigation: &NavigationLease,
     src: &Source,
     byte: usize,
+    pool: &rayon::ThreadPool,
 ) -> Result<Vec<PagePosition>, ServiceError> {
     if !src.text().is_char_boundary(byte) {
         return Err(ServiceError::Stale);
     }
-    let doc = &*lease.snapshot.doc;
-    let root = LinkedNode::new(src.root());
+    let doc = &*navigation.ide.snapshot.doc;
     let native = typst_ide::jump_from_cursor(doc, src, byte);
     let mut found = vec![];
     if !native.is_empty() {
+        let root = LinkedNode::new(src.root());
         if let Some(node) = [Side::Before, Side::After]
             .into_iter()
             .filter_map(|s| root.leaf_at(byte, s))
@@ -161,6 +176,9 @@ fn cursor_matches(
             );
         }
     } else {
+        let map = navigation
+            .map
+            .get_or_init(|| pool.install(|| SyncMap::build(&*navigation.ide.world, doc)));
         return Ok(map.forward(src.id(), byte));
     }
     Ok(found)

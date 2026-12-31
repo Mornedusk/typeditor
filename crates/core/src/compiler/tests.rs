@@ -660,6 +660,51 @@ fn sync_map_coalesces_glyphs_across_three_thousand_pages() {
 }
 
 #[test]
+fn only_a_forward_miss_initializes_the_successful_build_sync_index() {
+    let text = "#set heading(numbering: \"1.\")\n= Intro <tag>\n#pagebreak()\n#ref(<tag>)\n#pagebreak()\nFinal page";
+    let (_, c, rx) = Provider::setup(text, "");
+    let p = publish(&c, &rx, build(1));
+    let nav = c.displayed_lease(p.id).unwrap();
+    assert_eq!(nav.ide.snapshot.doc.pages().len(), 3);
+    assert!(nav.map.get().is_none());
+
+    let byte = text.find("Final").unwrap() + 2;
+    let mut pos = c.jump_from_cursor(query(MAIN, byte)).unwrap()[0];
+    assert_eq!(pos.page_1based, 3);
+    pos.x_pt += 0.1;
+    pos.y_pt += 4.;
+    assert!(
+        typst_ide::jump_from_click(
+            &*nav.ide.world,
+            &*nav.ide.snapshot.doc,
+            &pos.try_into().unwrap()
+        )
+        .is_none()
+    );
+    assert_eq!(
+        c.resolve_position(click(pos)).unwrap().unwrap().byte_offset,
+        byte
+    );
+    assert!(nav.map.get().is_none());
+
+    let reference = text.find("#ref").unwrap();
+    let hits = c.jump_from_cursor(query(MAIN, reference)).unwrap();
+    assert_eq!(hits[0].page_1based, 2);
+    assert!(nav.map.get().is_some());
+    assert_eq!(
+        c.resolve_position(click(hits[0]))
+            .unwrap()
+            .unwrap()
+            .byte_offset,
+        reference
+    );
+
+    let refreshed = publish(&c, &rx, build(1));
+    assert!(refreshed.sequence > p.sequence);
+    assert!(c.displayed_lease(p.id).unwrap().map.get().is_none());
+}
+
+#[test]
 fn generated_reference_tracks_its_rendered_page_and_source() {
     let text = "#set heading(numbering: \"1.\")\n= Intro <tag>\n#pagebreak()\n#ref(<tag>)\n#pagebreak()\nTail";
     let (_, c, rx) = Provider::setup(text, "");

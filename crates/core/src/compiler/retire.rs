@@ -39,7 +39,7 @@ pub(super) struct Retired {
     projects: Pins<Project>,
     publications: Pins<BuildPublication>,
     search: Pins<SearchIndex>,
-    sync: Pins<super::sync_map::SyncMap>,
+    navigation: Pins<super::NavigationLease>,
     graphs: Pins<DependencyGraph>,
     nodes: Pins<[DependencyNode]>,
     edges: Pins<[DependencyEdge]>,
@@ -75,7 +75,7 @@ impl Retired {
         pin(&mut self.sources, &p.publication.source_map);
         pin(&mut self.diagnostics, &p.publication.diagnostics);
         if let Some(navigation) = &p.lease {
-            pin(&mut self.sync, &navigation.map);
+            pin(&mut self.navigation, navigation);
             let lease = &navigation.ide;
             self.world(&lease.world);
             let snapshot = &lease.snapshot;
@@ -94,7 +94,7 @@ impl Retired {
         sweep(&mut self.projects);
         sweep(&mut self.publications);
         sweep(&mut self.search);
-        sweep(&mut self.sync);
+        sweep(&mut self.navigation);
         sweep(&mut self.graphs);
         sweep_unsized(&mut self.nodes);
         sweep_unsized(&mut self.edges);
@@ -115,7 +115,7 @@ impl Retired {
         self.typst_drained()
             && self.publications.is_empty()
             && self.search.is_empty()
-            && self.sync.is_empty()
+            && self.navigation.is_empty()
             && self.graphs.is_empty()
             && self.nodes.is_empty()
             && self.edges.is_empty()

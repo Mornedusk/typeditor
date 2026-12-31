@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
-engine = []
+engine = ["typeditor-core/compiler"]
 
 [dependencies]
 typeditor-core.workspace = true

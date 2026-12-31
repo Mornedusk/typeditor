@@ -46,10 +46,12 @@ WindowFrame
 
 `title.rs` 的 `MainToolbar` 高 40，按钮边长 26。左组为 `BrandMark(24.)`、☰ 主菜单和项目切换器（20×20 R5 全彩项目标识）。主菜单按文件、编辑、视图、导航、构建、帮助六类展开级联子菜单。中间保留窗口拖动区。右组依次为目标文件、构建、PDF 导出、分栏 / 写作 / 审阅、Search Everywhere、侧栏 / 抽屉 / 预览 / 助手四个面板按钮。
 
-| `CompileState` | 构建区 | 命令 |
+| 构建状态 | 构建区 | 命令 |
 |---|---|---|
-| 非 `Busy` | Run，`play-outline`，Emerald 线框 | `Compile` |
-| `Busy` | [构建按钮填充色](05-design-system-tokens-and-motion.md#语义色与用色范围)分别取自 `BuildControl::Rebuild` 和 `BuildControl::Stop`，图标均用 `primary_button_fg`。 | `Compile` / `StopCompile` |
+| 空闲或 Watch 等后台构建 | 保持单个 Emerald 空心编译按钮（`play-outline`），布局不变。 | `Compile` |
+| 仅手动编译（`K::Compile`）进行中 | 显示[实心按钮](05-design-system-tokens-and-motion.md#语义色与用色范围) `BuildControl::Rebuild` 和 `BuildControl::Stop`，图标均用 `primary_button_fg`。 | `Compile` / `StopCompile` |
+
+`Shift+F5` 或「构建」菜单中的 `StopCompile` 可取消任何正在运行或排队的构建。
 
 `ToolbarPlan::fit` 即使空闲也为两个构建键预留空间。`NATIVE_RESERVE` 在 Windows/Linux 为 144，macOS 为 80。扣除原生区域与 `MINIMAL_WIDTH = 154` 后得到 A。按表从上至下选第一个可容纳完整控件组的方案。回归样本取自 `toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip`，样本宽度与切换阈值分列。
 

@@ -166,6 +166,20 @@ impl<T: Clone> Overlay<T> {
     }
 }
 
+// Scalar inputs that can change while the workbench has no live overlay
+// payloads. A settled frame can reuse its endpoints until one of them moves.
+#[derive(Clone, Copy, PartialEq)]
+struct DockTargets {
+    sidebar: f32,
+    floating: bool,
+    assistant: f32,
+    drawer: f32,
+    hud: bool,
+    loading: bool,
+    notice: Option<K>,
+    category: f32,
+}
+
 pub(super) struct WorkbenchMotion {
     pub preview_dock: Track,
     pub files: Overlay<assistant::Completion>,
@@ -203,6 +217,9 @@ pub(super) struct WorkbenchMotion {
     pub review_count: usize,
     pub ai_trace: Track,
     pub ai_ambient: CycleTrack,
+    settled: Option<DockTargets>,
+    #[cfg(test)]
+    pub pumps: usize,
     last_tick: Option<Instant>,
     frame_scheduled: bool,
     // GPUI can't cancel a queued callback. If motion stops and restarts in
@@ -265,6 +282,9 @@ impl WorkbenchMotion {
             review_count: 0,
             ai_trace: HIDDEN,
             ai_ambient: CycleTrack::default(),
+            settled: None,
+            #[cfg(test)]
+            pumps: 0,
             last_tick: None,
             frame_scheduled: false,
             queued: false,
@@ -274,6 +294,7 @@ impl WorkbenchMotion {
     }
 
     pub fn reset_assistant(&mut self) {
+        self.settled = None;
         self.files = Overlay::new();
         self.slash = Overlay::new();
         self.selection = Overlay::new();
@@ -337,6 +358,10 @@ impl WorkbenchMotion {
     }
 
     pub fn pump(&mut self, window: &mut Window, cx: &mut Cx, reduced: bool) {
+        #[cfg(test)]
+        {
+            self.pumps += 1;
+        }
         let now = cx.background_executor().now();
         let delta = self.last_tick.map_or(0., |then| {
             now.saturating_duration_since(then).as_secs_f32() * 1000.
@@ -415,57 +440,84 @@ impl Workbench {
         };
         use resize::Dock;
         let grid = self.layout.grid;
-        if self.motion.dismissed_selection != self.selection_key(cx) {
+        if self.motion.dismissed_selection.is_some()
+            && self.motion.dismissed_selection != self.selection_key(cx)
+        {
             self.motion.dismissed_selection = None;
         }
         let anchor = self.selection_anchor(w, cx);
         let busy = self.chat_busy();
+        let targets = DockTargets {
+            sidebar: if sidebar && placement.pinned {
+                grid.slot(Dock::Sidebar)
+            } else {
+                0.
+            },
+            floating: sidebar && !placement.pinned,
+            assistant: if self.assistant.open {
+                grid.slot(Dock::Assistant)
+            } else {
+                0.
+            },
+            drawer: if drawer { grid.slot(Dock::Drawer) } else { 0. },
+            hud: project && self.overlay.hud,
+            loading: self.session.loading,
+            notice: self.overlay.notice,
+            category: self.settings.category_index(),
+        };
+        let live = self.assistant.draft.read(cx).tokens();
+        let review = &self.assistant.review;
         let m = &mut self.motion;
+        // The grid may have started a preview transition before this call.
+        // Resize also writes dock tracks directly. Never skip either path,
+        // or a change to a snapshot whose contents can vary while mounted.
+        let reusable = self.layout.resize.is_none()
+            && !m.preview_dock.is_active()
+            && anchor.is_none()
+            && self.overlay.modal.is_none()
+            && self.overlay.menu.is_none()
+            && m.exiting_modal.is_none()
+            && m.exiting_menu.is_none()
+            && !self.assistant.open
+            && self.assistant.slash.is_none()
+            && self.assistant.completion.is_none()
+            && !self.live.history_open
+            && review.selection.is_none()
+            && review.editor.is_none()
+            && review.comments.is_empty()
+            && !review.expanded
+            && live.is_empty()
+            && m.cards.is_empty()
+            && m.tools.is_empty()
+            && m.summaries.is_empty();
+        if reusable && m.settled == Some(targets) {
+            return;
+        }
         target(&mut m.selection_pill, anchor.is_some(), Popover, reduced);
         if anchor.is_some() {
             m.selection_anchor = anchor;
         }
         target(&mut m.modal, self.overlay.modal.is_some(), Dialog, reduced);
-        target(&mut m.hud, project && self.overlay.hud, Popover, reduced);
-        target(&mut m.loading, self.session.loading, Popover, reduced);
-        target(
-            &mut m.notice,
-            self.overlay.notice.is_some(),
-            Popover,
-            reduced,
-        );
-        m.notice_key = self.overlay.notice.or(m.notice_key);
+        target(&mut m.hud, targets.hud, Popover, reduced);
+        target(&mut m.loading, targets.loading, Popover, reduced);
+        target(&mut m.notice, targets.notice.is_some(), Popover, reduced);
+        m.notice_key = targets.notice.or(m.notice_key);
         target(&mut m.menu, self.overlay.menu.is_some(), Popover, reduced);
         // Keep one painted sidebar during a pin change. When unpinning,
         // its new layer starts at the visible extent of the old dock.
-        if sidebar && !placement.pinned && m.sidebar_dock.target() > 0. {
+        if targets.floating && m.sidebar_dock.target() > 0. {
             m.sidebar_float.snap(
                 m.sidebar_float
                     .value()
                     .max((m.sidebar_dock.value() / (grid.slot(Dock::Sidebar))).min(1.)),
             );
         }
-        m.sidebar_dock.dock(
-            if sidebar && placement.pinned {
-                grid.slot(Dock::Sidebar)
-            } else {
-                0.
-            },
-            reduced,
-        );
+        m.sidebar_dock.dock(targets.sidebar, reduced);
         let floating = sidebar && (!placement.pinned || m.sidebar_float.value() > 0.);
         target(&mut m.sidebar_float, floating, Panel, reduced);
-        m.assistant_dock.dock(
-            if self.assistant.open {
-                grid.slot(Dock::Assistant)
-            } else {
-                0.
-            },
-            reduced,
-        );
-        m.drawer_dock
-            .dock(if drawer { grid.slot(Dock::Drawer) } else { 0. }, reduced);
-        let index = self.settings.category_index();
+        m.assistant_dock.dock(targets.assistant, reduced);
+        m.drawer_dock.dock(targets.drawer, reduced);
+        let index = targets.category;
         if matches!(self.overlay.modal, Some(Modal::Settings)) && m.modal.value() > 0. {
             m.settings_indicator
                 .retarget(index, TOKENS.resolve(Micro, Enter, reduced));
@@ -473,20 +525,27 @@ impl Workbench {
             m.settings_indicator.snap(index);
         }
         let spec = TOKENS.resolve(Popover, Enter, reduced);
-        let live = self.assistant.draft.read(cx).tokens();
-        let mut ids = std::collections::HashSet::with_capacity(live.len());
-        for span in live {
-            let token = span.token();
-            ids.insert(token.id());
-            m.tokens
-                .entry(token.id().clone())
-                .or_insert_with(|| assistant::TokenPaint::new(&self.assistant, token))
-                .track
-                .retarget(1., spec);
-        }
-        for (id, state) in &mut m.tokens {
-            if !ids.contains(id) {
-                state.track.retarget(0., spec);
+        if live.len() != m.tokens.len()
+            || live.iter().any(|span| {
+                !m.tokens
+                    .get(span.token().id())
+                    .is_some_and(|state| state.track.effectively_open())
+            })
+        {
+            let mut ids = std::collections::HashSet::with_capacity(live.len());
+            for span in live {
+                let token = span.token();
+                ids.insert(token.id());
+                m.tokens
+                    .entry(token.id().clone())
+                    .or_insert_with(|| assistant::TokenPaint::new(&self.assistant, token))
+                    .track
+                    .retarget(1., spec);
+            }
+            for (id, state) in &mut m.tokens {
+                if !ids.contains(id) {
+                    state.track.retarget(0., spec);
+                }
             }
         }
         target(
@@ -518,7 +577,6 @@ impl Workbench {
         m.comment
             .sync(self.assistant.review.editor.as_ref(), reduced);
         target(&mut m.history, self.live.history_open, Popover, reduced);
-        let review = &self.assistant.review;
         m.review_mount.expand(!review.comments.is_empty(), reduced);
         m.review.expand(review.expanded, reduced);
         if !review.comments.is_empty() || !m.review_mount.mounted() {
@@ -531,6 +589,7 @@ impl Workbench {
             m.ai_ambient.stop()
         }
         m.pump(w, cx, reduced);
+        m.settled = (reusable && m.last_tick.is_none()).then_some(targets);
         if !m.selection_pill.mounted() {
             m.selection_anchor = None;
         }

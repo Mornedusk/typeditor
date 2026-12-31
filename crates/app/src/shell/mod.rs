@@ -215,6 +215,7 @@ struct LayoutState {
     temporary: bool,
     tab_strip: tabs::TabStrip,
     title_widths: title::Widths,
+    title_hint: Option<(ElementId, AnyTooltip)>,
     grid: pane_grid::PaneGrid,
     scale_factor: f32,
 }
@@ -342,6 +343,7 @@ impl LayoutState {
             temporary: false,
             tab_strip: Default::default(),
             title_widths: Default::default(),
+            title_hint: None,
             grid: Default::default(),
             scale_factor: w.scale_factor(),
         }

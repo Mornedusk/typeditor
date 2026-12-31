@@ -1,5 +1,6 @@
 //! Sampling and the transient performance popover.
 use super::*;
+use gpui_component::ActiveTheme;
 use settings::Label as L;
 
 #[cfg(feature = "desktop")]
@@ -122,6 +123,35 @@ const GAP: f32 = 12.;
 const HEADER: f32 = 28.;
 const ROW: f32 = 24.;
 const SHELL: f32 = 2. * (PADDING + 1.);
+
+// GPUI's click recognizer refreshes the entire window on both mouse edges.
+// Neither HUD control paints a pressed state. Consume only left presses here
+// and keep the button's normal on_click for keyboard and accessibility.
+pub(super) fn hud_pointer(button: Stateful<Div>, w: &mut Window, cx: &mut Cx) -> Stateful<Div> {
+    let pressed = w.use_keyed_state("hud-pointer", cx, |_, _| false);
+    let down = pressed.clone();
+    let outside = pressed.clone();
+    button
+        .capture_any_mouse_down(move |event, w, cx| {
+            if event.button == MouseButton::Left {
+                w.prevent_default();
+                cx.stop_propagation();
+                down.update(cx, |state, _| *state = true);
+            }
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+            outside.update(cx, |state, _| *state = false);
+        })
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |s, _, w, cx| {
+                if pressed.update(cx, |state, _| std::mem::take(state)) {
+                    cx.stop_propagation();
+                    s.command(K::Performance, w, cx);
+                }
+            }),
+        )
+}
 
 /// Only the popup owns process data, background requests and table refreshes.
 #[derive(Default)]
@@ -501,12 +531,13 @@ impl Workbench {
             hud.over_budget = p99.is_some_and(|ms| ms > UI_BUDGET_MS);
             hud.rows = self.measurements(p99, cx);
         }
-        let table = self.metrics_table(width, height, hud);
+        let table = self.metrics_table(width, height, hud, &cx.theme().mono_font_family);
         let close = self
             .action("close-hud", "", false, cx, |s, _, cx| {
                 s.overlay.hud = false;
                 cx.notify();
             })
+            .map(|button| hud_pointer(button, w, cx))
             .debug_selector(|| "close-hud".into())
             .size(px(24.))
             .px_0()
@@ -564,7 +595,7 @@ impl Workbench {
         ]
     }
 
-    fn memory_card(&self, width: f32, hud: &HudDetails) -> Div {
+    fn memory_card(&self, width: f32, hud: &HudDetails, mono: &SharedString) -> Div {
         let colors = resource_colors(self.theme);
         let labels = self.process_labels();
         let rss = resources(&hud.processes);
@@ -585,7 +616,7 @@ impl Workbench {
                     .text_size(px(13.))
                     .child(div().min_w_0().truncate().child(self.t(K::ResidentMemory)))
                     .child(spacer())
-                    .child(div().flex_shrink_0().font_family("monospace").child(total)),
+                    .child(div().flex_shrink_0().font_family(mono.clone()).child(total)),
             )
             .child(
                 row()
@@ -641,7 +672,7 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(mono.clone())
                             .flex_shrink_0()
                             .child(format_mib(n)),
                     )
@@ -649,7 +680,13 @@ impl Workbench {
         }
         card
     }
-    fn metrics_table(&self, width: f32, height: f32, hud: &HudDetails) -> Stateful<Div> {
+    fn metrics_table(
+        &self,
+        width: f32,
+        height: f32,
+        hud: &HudDetails,
+        mono: &SharedString,
+    ) -> Stateful<Div> {
         let width = (width - SHELL - 10.).max(0.);
         let compact = width < 360.;
         let label_width = 142_f32.min((width - GAP) * 0.48);
@@ -664,7 +701,7 @@ impl Workbench {
             .text_size(px(12.))
             .line_height(px(18.))
             .when(self.settings.hud_details, |v| {
-                v.child(self.memory_card(width, hud))
+                v.child(self.memory_card(width, hud, mono))
             });
         for (title, range) in [
             (
@@ -722,7 +759,7 @@ impl Workbench {
                                         .text_right()
                                         .truncate()
                                         .when(i == 4, |d| d.text_ellipsis_middle())
-                                        .font_family("monospace")
+                                        .font_family(mono.clone())
                                         .child(value.clone()),
                                 )
                                 .when(truncated, |d| {
@@ -754,7 +791,8 @@ impl Workbench {
                     c.flex_shrink_0().w(px([0., 80., 64., 88.][i]))
                 })
                 .when(i >= 2, |c| {
-                    c.text_right().when(!header, |c| c.font_family("monospace"))
+                    c.text_right()
+                        .when(!header, |c| c.font_family(mono.clone()))
                 })
                 .when(header, |c| c.text_color(rgb(self.ui().text_secondary)))
                 .child(text)
@@ -966,6 +1004,190 @@ fn process_sampling_requires_a_running_child() -> std::io::Result<()> {
     assert_eq!(exited[0].pid, std::process::id());
     assert!(exited[0].rss > 0);
     Ok(())
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[::core::prelude::v1::test]
+fn warm_title_hover_and_hud_reopen_preserve_the_split_workspace() {
+    use super::tests;
+    use std::fs;
+    use typeditor_sidebar::panels::FileScope;
+
+    let _guard = tests::WORKFLOW.lock();
+    let dir = tests::Temp::new();
+    for i in 1..50 {
+        fs::write(dir.0.join(format!("section-{i}.typ")), "= Section").unwrap();
+    }
+    let pages = (1..=22)
+        .map(|i| format!("= Chapter {i}\n#lorem(120)\n"))
+        .collect::<Vec<_>>()
+        .join("#pagebreak()\n");
+    fs::write(dir.0.join("main.typ"), pages).unwrap();
+    let mut settings = Settings::load_from(dir.0.join(".cache/settings.json"));
+    settings.reduce = true;
+    let (project, doc) = Project::open(
+        ProjectConfig::new(&dir.0, "main.typ"),
+        vec![],
+        settings.clone(),
+    )
+    .unwrap();
+    tests::wait(&project, project.wanted);
+    let viewport = size(px(1440.), px(900.));
+    let (app, mut v, shell) = tests::welcome_window(settings, viewport);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.install(project, doc, false, w, cx);
+            s.change_scope(FileScope::ProjectFiles, cx);
+            assert_eq!(s.explorer().unwrap().files().count(), 50);
+            assert_eq!(s.total(), Some(22));
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.intent(
+                AppIntent::JumpToPage(PagePosition {
+                    page_1based: 13,
+                    x_pt: 0.,
+                    y_pt: 0.,
+                }),
+                w,
+                cx,
+            );
+        })
+    });
+    v.executor().advance_clock(Duration::from_secs(2));
+    // Release GPUI omits debug selectors. Locate two real title actions by
+    // entering them, including the platform-specific window control inset.
+    let mut buttons = Vec::new();
+    for x in (0..1440).step_by(8) {
+        let at = point(px(x as f32), px(METRICS.title_bar_height / 2.));
+        v.simulate_mouse_move(at, None, Default::default());
+        if let Some(id) = v.update(|_, cx| {
+            shell
+                .read(cx)
+                .layout
+                .title_hint
+                .as_ref()
+                .map(|h| h.0.clone())
+        }) && buttons.last().is_none_or(|(last, _)| *last != id)
+        {
+            buttons.push((id, at));
+            if buttons.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(buttons.len(), 2);
+    let trigger = point(
+        viewport.width - px(24.),
+        viewport.height - px(METRICS.status_bar_height / 2.),
+    );
+    v.simulate_mouse_down(trigger, MouseButton::Left, Default::default());
+    v.simulate_mouse_up(buttons[0].1, MouseButton::Left, Default::default());
+    v.update(|_, cx| {
+        shell.update(cx, |s, _| {
+            assert!(
+                !s.overlay.hud,
+                "dragging off the trigger must cancel the press"
+            );
+            s.settings.reduce = false;
+        })
+    });
+    let toggle = |v: &mut VisualTestContext, open| {
+        v.simulate_mouse_move(trigger, None, Default::default());
+        v.simulate_click(trigger, Default::default());
+        for _ in 0..HISTORY {
+            if !v.update(|_, cx| shell.read(cx).motion.hud.is_active()) {
+                break;
+            }
+            v.executor()
+                .advance_clock(Duration::from_secs_f64(1. / 240.));
+            v.update(|w, cx| w.simulate_next_frame(cx));
+            v.run_until_parked();
+        }
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(!s.motion.hud.is_active());
+            assert!(s.layout.title_hint.is_none());
+            assert_eq!(s.overlay.hud, open);
+            assert_eq!(s.activity.hud.is_some(), open);
+            assert_ne!(cx.theme().mono_font_family.as_ref(), "monospace");
+        });
+    };
+    toggle(&mut v, true);
+    // The page jump beacon expires on the real session clock. Raster workers
+    // also run outside GPUI's simulated executor. Wait for both to settle
+    // and drain pending paints before observing the next HUD animation.
+    let canvas = v.update(|_, cx| shell.read(cx).session.canvas.clone().unwrap());
+    let start = Instant::now();
+    loop {
+        v.executor()
+            .advance_clock(Duration::from_secs_f64(1. / 240.));
+        v.run_until_parked();
+        let (stats, beacon, callbacks) = v.update(|w, cx| {
+            let preview = canvas.read(cx);
+            (
+                preview.stats(),
+                preview.beacon_active(),
+                w.simulate_next_frame(cx),
+            )
+        });
+        if !beacon
+            && callbacks == 0
+            && stats.raster_count >= 22
+            && stats.thumbnails > 0
+            && stats.gpu_logical > 0
+            && stats.reserved + stats.ready + stats.retiring == 0
+            && stats.active_workers + stats.queued + stats.ready_items == 0
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "preview did not settle: {stats:?}"
+        );
+        std::thread::yield_now();
+    }
+
+    let (pumps, _observers) = v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.page(cx), Some(13));
+        assert!(s.layout.grid.dock > 0. && s.layout.grid.preview_slot > 0.);
+        let editor = s.editor().unwrap();
+        let sidebar = s.session.sidebar.clone();
+        (
+            s.motion.pumps,
+            [
+                cx.observe(&editor, |_, _| panic!("hover invalidated editor")),
+                cx.observe(&canvas, |canvas, cx| {
+                    panic!("hover invalidated preview: {:?}", canvas.read(cx).stats())
+                }),
+                cx.observe(&sidebar, |_, _| panic!("hover invalidated sidebar")),
+            ],
+        )
+    });
+    for i in 0..340 {
+        let (id, at) = &buttons[i % 2];
+        v.simulate_mouse_move(*at, None, Default::default());
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(&s.layout.title_hint.as_ref().unwrap().0, id);
+            assert_eq!(s.motion.pumps, pumps);
+        });
+    }
+    toggle(&mut v, false);
+    toggle(&mut v, true);
+    v.update(|_, cx| {
+        let samples = shell.read(cx).activity.frames.read(cx);
+        assert_eq!(samples.frames.len(), HISTORY);
+        let p99 = samples.p99().unwrap();
+        eprintln!("Warm title hover and HUD reopen P99 {p99:.3} ms");
+        if !cfg!(debug_assertions) {
+            assert!(p99 <= UI_BUDGET_MS, "warm P99 {p99:.3} ms");
+        }
+    });
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

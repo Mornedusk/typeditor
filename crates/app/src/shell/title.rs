@@ -1,6 +1,7 @@
 //! Shared menu commands for the native macOS menu and inline desktop menus.
 use super::*;
 use chrome::icon;
+use gpui_base::ElementExt;
 use menus::{Command, ContextMenu, MenuRow};
 use settings::Label as L;
 
@@ -529,6 +530,52 @@ impl Workbench {
         label
     }
 
+    // GPUI's delayed tooltip path calls Window::refresh even at zero delay,
+    // bypassing every cached pane. Publish the instant hint from the hovered
+    // button's prepaint instead. Only enter/leave changes the workbench.
+    fn title_hint(&self, button: Stateful<Div>, label: String, cx: &mut Cx) -> Stateful<Div> {
+        let id = Element::id(&button).expect("stateful toolbar button");
+        let label = SharedString::from(label);
+        let mut button = button.role(Role::Button).aria_label(label.clone());
+        if let Some((active, hint)) = &self.layout.title_hint
+            && *active == id
+        {
+            let hint = hint.clone();
+            button = button
+                .capture_any_mouse_down(cx.listener(|s, _, _, cx| {
+                    s.layout.title_hint = None;
+                    cx.notify();
+                }))
+                .on_prepaint(move |bounds, w, _| {
+                    if bounds.contains(&hint.mouse_position) {
+                        w.set_tooltip(hint);
+                    }
+                });
+        }
+        button.on_hover(cx.listener(move |s, hovered: &bool, w, cx| {
+            if *hovered {
+                s.layout.title_hint = Some((
+                    id.clone(),
+                    AnyTooltip {
+                        view: Tooltip::new(label.clone()).build(w, cx),
+                        mouse_position: w.mouse_position(),
+                        check_visible_and_update: std::rc::Rc::new(|_, _, _| true),
+                    },
+                ));
+            } else if s
+                .layout
+                .title_hint
+                .as_ref()
+                .is_some_and(|(active, _)| *active == id)
+            {
+                s.layout.title_hint = None;
+            } else {
+                return;
+            }
+            cx.notify();
+        }))
+    }
+
     fn toolbar_button(
         &self,
         id: &'static str,
@@ -538,7 +585,7 @@ impl Workbench {
     ) -> Stateful<Div> {
         self.action(id, "", false, cx, run)
             .debug_selector(move || id.into())
-            .icon_hint(tip)
+            .map(|button| self.title_hint(button, tip, cx))
             .tab_index(0)
             .size(px(BUTTON))
             .rounded(px(TAB_RADIUS))
@@ -714,7 +761,7 @@ impl Workbench {
                     move |s, w, cx| s.command(key, w, cx),
                 )
                 .debug_selector(move || format!("title-{key:?}"))
-                .icon_hint(self.toolbar_tip(op))
+                .map(|button| self.title_hint(button, self.toolbar_tip(op), cx))
                 .tab_index(0)
                 .h(px(24.))
                 .w(px(if text { 48. } else { 24. }))
@@ -786,7 +833,7 @@ impl Workbench {
                 }),
             )
             .debug_selector(move || format!("title-toggle-{glyph}"))
-            .icon_hint(self.toolbar_tip(op))
+            .map(|button| self.title_hint(button, self.toolbar_tip(op), cx))
             .size(px(BUTTON))
             .p_0()
             .rounded(px(TAB_RADIUS))

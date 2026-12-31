@@ -307,7 +307,7 @@ pub(super) fn project_window(
     (temp, app, visual, shell)
 }
 
-#[cfg(all(feature = "desktop", debug_assertions))]
+#[cfg(feature = "desktop")]
 pub(super) fn welcome_window(
     settings: Settings,
     viewport: gpui::Size<gpui::Pixels>,

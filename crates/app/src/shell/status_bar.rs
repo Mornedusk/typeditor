@@ -569,6 +569,7 @@ impl Workbench {
             String::new()
         };
         self.status_control(K::Performance, label, face, w, cx)
+            .map(|button| perf_hud::hud_pointer(button, w, cx))
             .debug_selector(|| "perf-trigger".into())
             .flex_shrink_0()
             .aria_toggled(self.overlay.hud.into())

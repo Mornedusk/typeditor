@@ -53,7 +53,7 @@ Whenever a fresh session receives a new feature, refactor, or complex bug reques
    - **2-Round Bounce-Back Takeover Breaker + Anti-Laziness Audit Lock**: If Tier 3 fails compilation or the 8-Point Review **twice** on the same sub-unit, Tier 2 MUST stop thrashing and take over ONLY that single stuck sub-unit directly. **Audit lock**: Tier 2 is strictly FORBIDDEN from coding directly without logging 2 genuine Tier-3 dispatch + point-by-point bounce-back records.
 2. **Mandatory Tier-2 8-Point Red-Team Code Review Gate (部门经理八刀严审)**:
    Every Tier-3 diff MUST be stripped of AI bloat and verified against all 8 cuts before Tier 2 signs off:
-   1. *Over-defensive / dead code*: redundant `if let`/checks on impossible states, silent error swallowing (`.ok()` / `let _ =`), needless `.clone()`, legacy shims.
+   1. *Over-defensive, hoarded & dead code (Delete-First gate)*: reject any refactor that leaves old code paths, legacy fallbacks, or unused helpers behind "just in case"; strip redundant `if let`/checks on impossible states, silent error swallowing (`.ok()` / `let _ =`), needless `.clone()`, and compatibility shims.
    2. *Pseudo-abstractions & duplication*: single-caller empty wrappers, unnecessary indirection layers, or copy-pasted logic that belongs in a shared primitive.
    3. *Arbitrary magic constants*: cache sizes, timeouts, retry counts, or layout dimensions lacking upstream precedent or mathematical derivation.
    4. *CPU/GPU memory lifetime leaks*: unbounded `Vec`/`HashMap`, missing `cx.drop_image` in `on_release`, allocations/I/O/async spawns inside `render()`, full-file `Rope::to_string()`.
@@ -71,8 +71,8 @@ Whenever a fresh session receives a new feature, refactor, or complex bug reques
 5. **Active Sensing & Bottom-Up Defect Spawning (主动探测 · 自底向上孵化)**:
    - Every division agent operates as an active sensor: while working strictly inside its write scope, it MUST scan adjacent boundaries for sibling memory/VRAM leaks, god-object rot, non-preemptible blocking, or contract mismatches and report structured **`Follow-up Defects`** (`file:line`, impact, root cause).
    - Whenever any systemic defect class surfaces in one crate, the Swarm immediately spawns parallel read-only audit + sibling refactor nodes to sweep the entire repository before the Owner ever encounters a symptom.
-6. **2-Strike Architectural Rewrite Breaker (二振出局熔断)**:
-   - If the same subsystem regresses or requires patching twice, **local patching is strictly forbidden**. Halt immediately → spawn parallel upstream prior-art research agents + realistic heavy-workload profiling → execute a clean-room architectural rewrite.
+6. **2-Strike Architectural Rewrite Breaker & Delete-Before-Rewrite (二振熔断 · 先删后写)**:
+   - If the same subsystem regresses or requires patching twice, **local patching is strictly forbidden**. Halt immediately → spawn parallel upstream prior-art research agents + realistic heavy-workload profiling → **delete the obsolete mechanism, flags, and dead branches FIRST**, then write the clean-room replacement from scratch so LOC shrinks instead of accreting into spaghetti.
 7. **Upstream Prior-Art & First-Principles Grounding Gate (禁止拍脑袋定魔数)**:
    - Before setting any non-trivial cache size, scheduler policy, sync strategy, or UI lifecycle boundary, spawn read-only research agents to verify real open-source production precedents (**Zed / VS Code / IntelliJ Platform / SumatraPDF / Tinymist**) and derive thresholds from mathematical invariants.
    - **Clean-Room IP Hygiene**: Absorb only public algorithms and architectural principles; remove temporary upstream reference notes before coding; write 100% original Rust (zero GPL/C++ code translation).
@@ -83,7 +83,7 @@ Whenever a fresh session receives a new feature, refactor, or complex bug reques
 
 - **First-Principles Concept → Architecture → Code**: Every subsystem MUST maintain an explicit, cohesive tree hierarchy (`WindowFrame → ChromeStrips + WorkspacePaneGrid → Pane(IslandFrame + PaneHeader + PaneViewport)`, independent GPUI `Entity` panels with scoped `cx.notify()` and RAII `on_release`, constraint-based layout solver, single-source `SurfaceTokens`/`MotionTokens`, thin AI JSON-RPC passthrough).
 - **Dual-Gate Release Authority**: No UI or engine release ships without BOTH **(1) 架构审计院 `PASS`** AND **(2) 视觉设计院 multi-state Release live-screenshot `PASS`** across every affected and sibling interactive surface (Dark & Light).
-- **Delete First · Refactor Ruthlessly**: Band-aid patches, magic constants, and legacy compatibility shims are forbidden. Reject incomplete or toy deliverables immediately.
+- **Delete First · Then Rewrite (先删后写 · 拒绝叠补丁)**: When replacing or refactoring a subsystem, ALWAYS delete the obsolete implementation, dead knobs, and compatibility shims FIRST before writing the new design. Never keep old paths "just in case"; reject hoarded or bloated diffs immediately.
 - **Strict Ownership & Locked Verification**: Never edit outside owned directories; shared manifest/contract merges belong to **契约集成部** (feature worktrees may update locked offline dependency edges only when explicitly scoped, with zero added/changed crate versions). Every deliverable MUST pass `cargo test --locked`, `cargo clippy --locked -- -D warnings`, and `cargo fmt --all -- --check` with real evidence (zero `#[allow]`, zero `todo!()`, zero production mocks, zero `unwrap()` on user/file input).
 - **Human-Readable Conventional Commits**: Use concise Conventional Commits (`fix(editor,preview): ...`, `refactor(preview): ...`, `perf(core): ...`). Never put internal sprint/wave labels in commits or public docs.
 

@@ -49,16 +49,27 @@ pub struct DiffStats {
 /// structure. Risky changes appear as inert source excerpts at a document
 /// boundary, outside transformations that inspect current document content.
 pub fn redline(baseline: &str, current: &str) -> RedlineDiff {
-    // Match similar 2.7.0's inline fallback (src/text/mod.rs), with one shared
-    // budget across block alignment and all inline token alignments.
-    redline_until(
-        baseline,
-        current,
-        Instant::now() + Duration::from_millis(500),
-    )
+    redline_until(baseline, current, diff_deadline(), true)
 }
 
-fn redline_until(baseline: &str, current: &str, deadline: Instant) -> RedlineDiff {
+/// Compare using only inert source excerpts. Use this when document code
+/// inspects the exact content elements that inline decorations would change.
+pub fn redline_excerpt_fallback(baseline: &str, current: &str) -> RedlineDiff {
+    redline_until(baseline, current, diff_deadline(), false)
+}
+
+fn diff_deadline() -> Instant {
+    // Match similar 2.7.0's inline fallback (src/text/mod.rs), with one shared
+    // budget across block alignment and all inline token alignments.
+    Instant::now() + Duration::from_millis(500)
+}
+
+fn redline_until(
+    baseline: &str,
+    current: &str,
+    deadline: Instant,
+    allow_inline: bool,
+) -> RedlineDiff {
     let mut result = RedlineDiff {
         typst_source: current.to_owned(),
         stats: DiffStats::default(),
@@ -87,7 +98,7 @@ fn redline_until(baseline: &str, current: &str, deadline: Instant) -> RedlineDif
 
     let markers = Markers::new(baseline, current);
     let comparison_first = observes_content(&new_tree);
-    let inline = !comparison_first && !old_tree.diagnosis().errors && !new_tree.diagnosis().errors;
+    let inline = allow_inline && !old_tree.diagnosis().errors && !new_tree.diagnosis().errors;
     let mut edits = Edits::new(&markers, deadline);
     edits.compare(current, &old, &new, &ops, inline);
     if edits.assemble(current, &new_tree, comparison_first, &mut result) || !inline {
@@ -98,7 +109,7 @@ fn redline_until(baseline: &str, current: &str, deadline: Instant) -> RedlineDif
     // of a heading, adds a shorthand, or captures adjacent markup as code.
     let mut literals = Edits::new(&markers, deadline);
     literals.compare(current, &old, &new, &ops, false);
-    literals.assemble(current, &new_tree, false, &mut result);
+    literals.assemble(current, &new_tree, comparison_first, &mut result);
     result
 }
 
@@ -195,17 +206,11 @@ impl<'a> Edits<'a> {
                 if inline
                     && after.is_none()
                     && let Some(block) = before.filter(|block| block.is_plain())
+                    && let units = inline::count(block.source)
+                    && units > 0
                 {
-                    self.stats.deleted_units += inline::count(block.source);
-                    if let Some(offset) = deletion_offset(current, following) {
-                        let mut marked = String::new();
-                        self.markers.deleted(&mut marked, block.source);
-                        marked.push_str("\n\n");
-                        self.replacements.push((offset..offset, marked));
-                    } else {
-                        self.markers.deleted(&mut self.appendix, block.source);
-                        self.appendix.push_str("\n\n");
-                    }
+                    self.stats.deleted_units += units;
+                    self.delete_prose(current, following, block.source);
                     continue;
                 }
                 self.fallback_blocks += 1;
@@ -218,6 +223,18 @@ impl<'a> Edits<'a> {
                     self.excerpt(block.source, Markers::added);
                 }
             }
+        }
+    }
+
+    fn delete_prose(&mut self, current: &str, following: Option<&Block<'_>>, source: &str) {
+        if let Some(offset) = deletion_offset(current, following) {
+            let mut marked = String::new();
+            inline::render_deleted(&mut marked, self.markers, source);
+            marked.push_str("\n\n");
+            self.replacements.push((offset..offset, marked));
+        } else {
+            inline::render_deleted(&mut self.appendix, self.markers, source);
+            self.appendix.push_str("\n\n");
         }
     }
 
@@ -317,8 +334,7 @@ impl<'a> Edits<'a> {
         let helper_start = output.len();
         self.markers.define(&mut output);
         if comparison_first {
-            // The comparison must be outside user show transformations and
-            // leave every current body available to contextual queries intact.
+            // Keep inert excerpts outside the scope of user show transformations.
             output.push_str(&self.appendix);
         }
         let helper_end = output.len();
@@ -410,21 +426,31 @@ fn protected<'a>(
         if node.offset() >= appendix || helpers.contains(&node.offset()) {
             continue;
         }
+        let parent_kind = node.parent().map(|parent| parent.kind());
         if kind == SyntaxKind::Hash
+            && parent_kind == Some(SyntaxKind::Markup)
             && !marker_stem.is_empty()
             && children.peek().is_some_and(|next| {
-                next.kind() == SyntaxKind::FuncCall && source[next.range()].starts_with(marker_stem)
+                next.kind() == SyntaxKind::FuncCall
+                    && source[next.range()]
+                        .strip_prefix(marker_stem)
+                        .is_some_and(|tail| tail.starts_with("-add(") || tail.starts_with("-del("))
             })
         {
             children.next();
             children.next_if(|next| next.kind() == SyntaxKind::Semicolon);
-        } else if kind == SyntaxKind::Markup || blocks::is_body_container(kind) {
+        } else if blocks::opens_body(&node) {
             tokens.push((kind, ""));
             stack.push(node.children().peekable());
-        } else if !matches!(
-            kind,
-            SyntaxKind::Text | SyntaxKind::Space | SyntaxKind::Parbreak
-        ) {
+        } else if !(matches!(kind, SyntaxKind::Text | SyntaxKind::Space)
+            && parent_kind.is_some_and(|parent| {
+                parent == SyntaxKind::Markup || blocks::is_body_container(parent)
+            })
+            || kind == SyntaxKind::Parbreak
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.parent().is_none()))
+        {
             tokens.push((kind, &source[node.range()]));
         }
     }

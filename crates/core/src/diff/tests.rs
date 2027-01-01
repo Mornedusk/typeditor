@@ -3,7 +3,7 @@ use std::time::Instant;
 use typst::foundations::Repr;
 use typst_syntax::{SyntaxKind, parse};
 
-use super::{DiffStats, Markers, redline, redline_until};
+use super::{DiffStats, Markers, redline, redline_excerpt_fallback, redline_until};
 
 #[test]
 fn words_graphemes_and_cjk_have_precise_counts() {
@@ -103,6 +103,29 @@ fn empty_sources_and_paragraph_deletion() {
 }
 
 #[test]
+fn deleted_paragraph_with_forced_break_marks_only_visible_words() {
+    let diff = redline(r"Old\ title", "");
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    assert_eq!(
+        diff.stats,
+        DiffStats {
+            added_units: 0,
+            deleted_units: 2,
+            changed_blocks: 1,
+        },
+    );
+    let (_, deletion) = diff
+        .typst_source
+        .split_once("-del(\"")
+        .expect("marked deletion");
+    assert!(
+        deletion.contains("Old") && deletion.contains("title"),
+        "{diff:?}"
+    );
+    assert!(!deletion.contains('\\'), "{diff:?}");
+}
+
+#[test]
 fn protected_inline_markup_and_list_scaffolding_are_retained() {
     let old = "= Draft\n\n- One *hot* dog $x$.\n- Reference @tag.";
     let new = "= Final\n\n- One *hot* cat $x$.\n- Reference @tag.";
@@ -183,7 +206,7 @@ fn malformed_baseline_cannot_break_valid_current_or_swallow_fallback() {
 }
 
 #[test]
-fn content_introspection_keeps_current_bodies_and_show_scopes_intact() {
+fn explicit_excerpts_keep_current_bodies_and_show_scopes_intact() {
     for (prefix, old, new, suffix) in [
         ("#show heading: it => it.body.text\n", "= old", "= new", ""),
         ("#show: it => it.text\n", "old", "new", ""),
@@ -207,7 +230,7 @@ fn content_introspection_keeps_current_bodies_and_show_scopes_intact() {
         ),
     ] {
         let current = format!("{prefix}{new}{suffix}");
-        let diff = redline(&format!("{prefix}{old}{suffix}"), &current);
+        let diff = redline_excerpt_fallback(&format!("{prefix}{old}{suffix}"), &current);
         let comparison = diff
             .typst_source
             .strip_suffix(&current)
@@ -223,7 +246,10 @@ fn content_introspection_keeps_current_bodies_and_show_scopes_intact() {
         assert_eq!(diff.fallback_blocks, 1);
         assert!(!parse(&diff.typst_source).diagnosis().errors);
     }
+}
 
+#[test]
+fn a_heading_style_rule_allows_inline_redlines() {
     let style = "#show heading: set text(size: 18pt)\n";
     let diff = redline(&format!("{style}= old"), &format!("{style}= new"));
     assert_eq!(diff.fallback_blocks, 0);
@@ -231,6 +257,116 @@ fn content_introspection_keeps_current_bodies_and_show_scopes_intact() {
         diff.typst_source.contains(&format!("{style}= #")),
         "{diff:?}"
     );
+}
+
+#[test]
+fn protected_declarations_labels_and_equations_survive_inline_prose_edits() {
+    let declarations =
+        "#set text(size: 10pt)\n#let name = [Fixed binding]\n#import \"names.typ\": name\n";
+    let baseline = format!("{declarations}\n= Draft <subject>\n\nOld prose $E -> H$ at @subject.");
+    let current = format!("{declarations}\n= Final <subject>\n\nNew prose $E -> H$ at @subject.");
+    let diff = redline(&baseline, &current);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    assert_eq!(
+        diff.stats,
+        DiffStats {
+            added_units: 2,
+            deleted_units: 2,
+            changed_blocks: 2,
+        },
+    );
+    assert!(diff.typst_source.contains(declarations), "{diff:?}");
+    assert!(diff.typst_source.contains(" <subject>\n\n#"), "{diff:?}");
+    assert!(
+        diff.typst_source.ends_with(" prose $E -> H$ at @subject."),
+        "{diff:?}"
+    );
+    assert!(!parse(&diff.typst_source).diagnosis().errors);
+}
+
+#[test]
+fn structural_edits_and_labels_that_could_move_are_excerpted() {
+    for (baseline, current) in [
+        (
+            "#figure(rect(width: 10pt), caption: [Draft caption])",
+            "#figure(rect(width: 20pt), caption: [Final caption])",
+        ),
+        (
+            "#figure(rect(width: 10pt), caption: [Draft caption]) <fig:old>",
+            "#figure(rect(width: 10pt), caption: [Final caption]) <fig:new>",
+        ),
+        ("Draft prose <subject>", "Final prose <subject>"),
+    ] {
+        let diff = redline(baseline, current);
+        assert_eq!(diff.fallback_blocks, 1, "{diff:?}");
+        assert_eq!(
+            diff.stats,
+            DiffStats {
+                added_units: 1,
+                deleted_units: 1,
+                changed_blocks: 1,
+            },
+        );
+        assert!(diff.typst_source.contains(current), "{diff:?}");
+        assert!(
+            diff.typst_source
+                .contains(&format!("-del({});", baseline.repr())),
+            "{diff:?}"
+        );
+        assert!(
+            diff.typst_source
+                .contains(&format!("-add({});", current.repr())),
+            "{diff:?}"
+        );
+        assert!(!parse(&diff.typst_source).diagnosis().errors);
+    }
+}
+
+#[test]
+fn empty_content_can_gain_or_lose_prose_with_a_forced_line_break() {
+    let empty = "#align(center, [])";
+    let filled = r"#align(center, [First line\ Second line])";
+    for (baseline, current, action, other_action) in [
+        (empty, filled, "-add(", "-del("),
+        (filled, empty, "-del(", "-add("),
+    ] {
+        let diff = redline(baseline, current);
+        assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+        assert_eq!(
+            diff.stats,
+            DiffStats {
+                added_units: if baseline == empty { 4 } else { 0 },
+                deleted_units: if current == empty { 4 } else { 0 },
+                changed_blocks: 1,
+            },
+        );
+        let (_, content) = diff
+            .typst_source
+            .split_once("#align(center, [")
+            .expect("preserved call");
+        let content = content
+            .strip_suffix("])")
+            .expect("preserved content delimiters");
+        assert!(content.contains(action), "{diff:?}");
+        assert!(!content.contains(other_action), "{diff:?}");
+        assert!(
+            content.contains("First line") && content.contains("Second line"),
+            "{diff:?}"
+        );
+        assert_eq!(content.contains(r"\ "), current == filled, "{diff:?}");
+        assert!(!parse(&diff.typst_source).diagnosis().errors);
+    }
+}
+
+#[test]
+fn malformed_current_source_is_left_available_for_diagnostics() {
+    let current = "#figure([Missing closing arguments";
+    for compare in [redline, redline_excerpt_fallback] {
+        let diff = compare("#figure([Valid art])", current);
+        assert_eq!(diff.typst_source, current);
+        assert!(diff.fallback_blocks > 0, "{diff:?}");
+        assert!(parse(&diff.typst_source).diagnosis().errors);
+    }
 }
 
 #[test]
@@ -296,7 +432,7 @@ fn a_list_tightness_change_is_a_visible_structural_edit() {
 
 #[test]
 fn an_expired_deadline_keeps_coarse_changes_visible() {
-    let diff = redline_until("甲乙丙\n\n旧结果", "丁戊己\n\n新版本", Instant::now());
+    let diff = redline_until("甲乙丙\n\n旧结果", "丁戊己\n\n新版本", Instant::now(), true);
     assert_eq!(
         diff.stats,
         DiffStats {

@@ -7,12 +7,13 @@ use typst_syntax::is_newline;
 
 use super::{DiffStats, Markers, blocks::normalize_lines};
 
-// Words are grouped outside East Asian scripts. The intervening runs are
-// segmented into graphemes using Typst's own Unicode segmentation.
-static WORD_OR_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+// Prose ranges come from Text, Space and Linebreak nodes. Keep a forced
+// break with its following whitespace so a splice cannot turn it into an escape.
+// Group words outside East Asian scripts and segment the rest with Typst.
+static PROSE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"[\p{Alphabetic}\p{Number}&&[^\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]]",
-        r"[\p{Alphabetic}\p{Number}\p{Mark}&&[^\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]]*|\s+",
+        r"[\p{Alphabetic}\p{Number}\p{Mark}&&[^\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]]*|\\\s*|\s+",
     ))
     .expect("valid redline token pattern")
 });
@@ -20,7 +21,7 @@ static WORD_OR_SPACE: LazyLock<Regex> = LazyLock::new(|| {
 fn units(source: &str) -> Vec<&str> {
     let mut units = Vec::new();
     let mut offset = 0;
-    for word in WORD_OR_SPACE.find_iter(source) {
+    for word in PROSE_TOKEN.find_iter(source) {
         push_graphemes(&mut units, &source[offset..word.start()]);
         units.push(word.as_str());
         offset = word.end();
@@ -44,7 +45,10 @@ fn push_graphemes<'a>(units: &mut Vec<&'a str>, source: &'a str) {
 }
 
 fn counted(units: &[&str]) -> usize {
-    units.iter().filter(|unit| !unit.trim().is_empty()).count()
+    units
+        .iter()
+        .filter(|unit| !unit.starts_with('\\') && !unit.trim().is_empty())
+        .count()
 }
 
 pub(super) fn count(source: &str) -> usize {
@@ -59,6 +63,10 @@ pub(super) fn render(
     stats: &mut DiffStats,
     deadline: Instant,
 ) {
+    if old == new || normalize_lines(old) == normalize_lines(new) {
+        output.push_str(new);
+        return;
+    }
     let old_units = units(old);
     let new_units = units(new);
     let old_keys: Vec<_> = old_units.iter().map(|unit| normalize_lines(unit)).collect();
@@ -87,7 +95,7 @@ pub(super) fn render(
                 {
                     output.push(' ');
                 }
-                markers.deleted(output, body);
+                render_deleted(output, markers, body);
                 let current_tail = &new[new_offset..];
                 let latin_replacement = body.ends_with(|c: char| c.is_ascii_alphanumeric())
                     && added.starts_with(|c: char| c.is_ascii_alphanumeric());
@@ -109,6 +117,24 @@ pub(super) fn render(
     }
 }
 
+pub(super) fn render_deleted(output: &mut String, markers: &Markers, source: &str) {
+    if !source.contains('\\') {
+        markers.deleted(output, source);
+        return;
+    }
+    let mut parts = source
+        .split('\\')
+        .map(str::trim)
+        .filter(|part| !part.is_empty());
+    if let Some(first) = parts.next() {
+        markers.deleted(output, first);
+        for part in parts {
+            output.push(' ');
+            markers.deleted(output, part);
+        }
+    }
+}
+
 fn edges(source: &str) -> (&str, &str, &str) {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -119,7 +145,18 @@ fn edges(source: &str) -> (&str, &str, &str) {
     (&source[..start], trimmed, &source[end..])
 }
 
-fn render_added(output: &mut String, markers: &Markers, source: &str) {
+fn render_added(output: &mut String, markers: &Markers, mut source: &str) {
+    while let Some((before, after)) = source.split_once('\\') {
+        render_added_text(output, markers, before);
+        let rest = after.trim_start();
+        output.push('\\');
+        output.push_str(&after[..after.len() - rest.len()]);
+        source = rest;
+    }
+    render_added_text(output, markers, source);
+}
+
+fn render_added_text(output: &mut String, markers: &Markers, source: &str) {
     // Keep current physical newlines and continuation indentation in markup.
     // In particular, removing a newline from a list changes the item's extent.
     for part in source.split_inclusive(is_newline) {

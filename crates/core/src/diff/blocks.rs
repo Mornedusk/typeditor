@@ -1,16 +1,21 @@
 use std::{borrow::Cow, ops::Range};
 
-use typst_syntax::{LinkedNode, SyntaxKind, SyntaxNode, is_newline};
+use typst_syntax::{LinkedNode, SyntaxKind, SyntaxNode, ast, ast::AstNode, is_newline};
 
 use SyntaxKind::{
-    EnumItem, FuncCall, Hash, Heading, Label, ListItem, Markup, Parbreak, Shebang, Space, TermItem,
-    Text,
+    Args, ContentBlock, EnumItem, FuncCall, Hash, Heading, Label, Linebreak, ListItem, Markup,
+    Named, Parbreak, Shebang, ShowRule, Space, TermItem, Text,
 };
 
 pub(super) struct Block<'a> {
     pub source: &'a str,
     pub offset: usize,
     pub bodies: Option<Vec<Range<usize>>>,
+}
+
+struct Prose {
+    range: Range<usize>,
+    at_root: bool,
 }
 
 pub(super) fn normalize_lines(source: &str) -> Cow<'_, str> {
@@ -44,17 +49,14 @@ pub(super) fn split<'a>(source: &'a str, root: &SyntaxNode) -> Vec<Block<'a>> {
             statement = false;
             has_label = false;
             if structured {
-                let offset = node.offset();
+                let range = node.range();
                 let bodies = is_body_container(kind).then(|| {
-                    node.children()
-                        .filter(|child| child.kind() == Markup)
-                        .flat_map(|body| prose_ranges(&body))
-                        .map(|range| range.start - offset..range.end - offset)
-                        .collect()
+                    collect_prose(&mut prose, &node, true);
+                    relative_bodies(&mut prose, &range, false)
                 });
                 blocks.push(Block {
-                    source: &source[node.range()],
-                    offset,
+                    source: &source[range.clone()],
+                    offset: range.start,
                     bodies,
                 });
                 preceding_list = matches!(kind, ListItem | EnumItem | TermItem).then_some(kind);
@@ -76,11 +78,10 @@ pub(super) fn split<'a>(source: &'a str, root: &SyntaxNode) -> Vec<Block<'a>> {
                 range.end = node.range().end;
             }
             if paragraph.is_some() {
-                push_prose(&mut prose, &node);
+                collect_prose(&mut prose, &node, true);
             }
             statement |= statement_start;
-            has_label |=
-                kind == Label || (kind == FuncCall && source[node.range()].starts_with("label("));
+            has_label |= is_label(&node);
         }
     }
     if let Some(range) = paragraph {
@@ -92,45 +93,90 @@ pub(super) fn split<'a>(source: &'a str, root: &SyntaxNode) -> Vec<Block<'a>> {
 fn paragraph_block<'a>(
     source: &'a str,
     range: Range<usize>,
-    prose: &mut Vec<Range<usize>>,
+    prose: &mut Vec<Prose>,
     has_label: bool,
 ) -> Block<'a> {
-    let offset = range.start;
-    let bodies = (!has_label).then(|| {
-        prose
-            .iter()
-            .filter(|body| body.start < range.end)
-            .map(|body| body.start - offset..body.end.min(range.end) - offset)
-            .collect()
-    });
-    prose.clear();
     Block {
-        source: &source[range],
-        offset,
-        bodies,
+        source: &source[range.clone()],
+        offset: range.start,
+        bodies: Some(relative_bodies(prose, &range, has_label)),
     }
 }
 
-fn prose_ranges(body: &LinkedNode<'_>) -> Vec<Range<usize>> {
-    let mut prose = Vec::new();
-    for child in body.children() {
-        if child.kind() == Label {
-            return Vec::new();
-        }
-        push_prose(&mut prose, &child);
-    }
+fn relative_bodies(
+    prose: &mut Vec<Prose>,
+    block: &Range<usize>,
+    has_label: bool,
+) -> Vec<Range<usize>> {
     prose
+        .drain(..)
+        // An outer label must keep its target. Nested arguments stay editable.
+        .filter(|body| !(has_label && body.at_root) && body.range.start < block.end)
+        .map(|body| body.range.start - block.start..body.range.end.min(block.end) - block.start)
+        .collect()
 }
 
-fn push_prose(prose: &mut Vec<Range<usize>>, node: &LinkedNode<'_>) {
-    if !matches!(node.kind(), Text | Space) {
-        return;
+fn collect_prose(prose: &mut Vec<Prose>, node: &LinkedNode<'_>, allow_direct: bool) {
+    let parent = node.parent();
+    if allow_direct
+        && parent.is_some_and(|parent| parent.kind() == Markup)
+        && matches!(node.kind(), Text | Space | Linebreak)
+    {
+        let range = node.range();
+        let at_root = parent.is_some_and(|parent| parent.parent().is_none());
+        if let Some(body) = prose
+            .last_mut()
+            .filter(|body| body.range.end == range.start && body.at_root == at_root)
+        {
+            body.range.end = range.end;
+        } else {
+            prose.push(Prose { range, at_root });
+        }
+    } else if opens_body(node) {
+        if node.kind() == Markup
+            && node.is_empty()
+            && parent.is_some_and(|parent| parent.kind() == ContentBlock)
+        {
+            // Keep a slot between the brackets so [] can match [prose].
+            prose.push(Prose {
+                range: node.range(),
+                at_root: false,
+            });
+        }
+        let allow_direct = node.kind() != Markup || !node.children().any(|child| is_label(&child));
+        for child in node.children() {
+            collect_prose(prose, &child, allow_direct);
+        }
     }
-    let range = node.range();
-    if let Some(body) = prose.last_mut().filter(|body| body.end == range.start) {
-        body.end = range.end;
-    } else {
-        prose.push(range);
+}
+
+fn is_label(node: &LinkedNode<'_>) -> bool {
+    node.kind() == Label
+        || node.cast::<ast::FuncCall>().is_some_and(
+            |call| matches!(call.callee(), ast::Expr::Ident(name) if name.as_str() == "label"),
+        )
+}
+
+/// An allowlist of AST edges shared by extraction and splice verification.
+/// Callees, selectors, and other code expressions retain their entire source.
+pub(super) fn opens_body(node: &LinkedNode<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match (parent.kind(), node.kind()) {
+        (Markup, kind) => {
+            is_body_container(kind) || kind == ShowRule || (kind == FuncCall && !is_label(node))
+        }
+        (kind, Markup) => is_body_container(kind) || kind == ContentBlock,
+        (ShowRule, FuncCall) => {
+            !is_label(node)
+                && parent
+                    .cast::<ast::ShowRule>()
+                    .is_some_and(|show| std::ptr::eq(show.transform().to_untyped(), node.get()))
+        }
+        (FuncCall, Args) | (Args, Named | ContentBlock) | (Named, ContentBlock) => true,
+        (Args | Named, FuncCall) => !is_label(node),
+        _ => false,
     }
 }
 

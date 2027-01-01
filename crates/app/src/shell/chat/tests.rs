@@ -1772,6 +1772,448 @@ fn ai_redline_text(snapshot: &typeditor_core::contracts::PreviewSnapshot) -> Str
     text
 }
 
+fn begin_review(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
+    let completed = std::rc::Rc::new(std::cell::Cell::new(false));
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.auto_save = false;
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(420.);
+            let completed = completed.clone();
+            s.ai_checkpoint(0, w, cx, move |_, accepted, _, _| {
+                assert!(accepted, "AI checkpoint rejected");
+                completed.set(true);
+            });
+            s.notify_assistant(cx);
+            cx.notify();
+        });
+    });
+    wait_for_chat_peer(v, shell, "AI checkpoint", |_| completed.get());
+}
+
+fn rescan_review(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.session.project.as_ref().unwrap().vfs.rescan();
+            s.refresh_file_state(w, cx);
+        });
+    });
+    wait_for_chat_peer(v, shell, "AI rescan", |s| !s.ai_review_pending());
+}
+
+fn insert_review_text(v: &mut VisualTestContext, editor: &Editor, text: &str) {
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| assert!(e.insert_text(Some(0..0), text, w, cx)));
+    });
+    v.run_until_parked();
+}
+
+fn review_snapshot(
+    v: &mut VisualTestContext,
+    shell: &Entity<Workbench>,
+) -> Arc<typeditor_core::contracts::PreviewSnapshot> {
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.session.diff.active());
+        s.session
+            .canvas
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .overlay_snapshot()
+            .expect("compiled AI Redline")
+    })
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_discarded_chapter_edit_does_not_reach_redline_or_export() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("#include \"src/chapter.typ\"");
+    let chapter = project::canonical_or_clean(&dir.0)
+        .expect("resolve chapter fixture root")
+        .join("src")
+        .join("chapter.typ");
+    v.update(|w, cx| shell.update(cx, |s, cx| s.navigate(chapter.clone(), None, w, cx)));
+    wait_for_chat_peer(&mut v, &shell, "included chapter open", |s| {
+        s.active().is_some_and(|tab| tab.path == chapter)
+    });
+    begin_review(&mut v, &shell);
+    fs::write(&chapter, "= Changed").expect("write AI chapter edit");
+    rescan_review(&mut v, &shell);
+    let (id, editor) = v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        assert_eq!(tab.view.read(cx).snapshot(), "= Changed");
+        assert_eq!(
+            s.session.ai_changes.files[&chapter].baseline.as_deref(),
+            Some("= Nested")
+        );
+        (tab.id, tab.view.clone())
+    });
+    insert_review_text(&mut v, &editor, "DiscardMe\n\n");
+    wait_for_chat_peer(&mut v, &shell, "local insertion projected", |s| {
+        !s.ai_review_pending()
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.active().unwrap().dirty(cx));
+        let row = &s.session.ai_changes.files[&chapter];
+        assert_eq!(row.baseline.as_deref(), Some("DiscardMe\n\n= Nested"));
+        assert_eq!(row.current.as_ref(), "DiscardMe\n\n= Changed");
+    });
+    click_chat(&mut v, "ai-preview-redline");
+    let dirty = review_snapshot(&mut v, &shell);
+    assert_eq!(dirty.source_map[&id].path, chapter);
+    assert!(ai_redline_text(&dirty).contains("DiscardMe"));
+
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.close_selected(TabId::Text(id), w, cx);
+            assert!(matches!(s.overlay.modal, Some(Modal::Unsaved(Some(target))) if target == id));
+            // Invoke the same close path as the Discard button in the unsaved dialog.
+            s.dismiss(w, cx);
+            s.close_tab(id, true, w, cx);
+        });
+    });
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "discarded tab closed and review reset",
+        |s| s.session.tabs.iter().all(|tab| tab.id != id) && !s.ai_review_pending(),
+    );
+    let check_corrected = |v: &mut VisualTestContext| {
+        let snapshot = review_snapshot(v, &shell);
+        assert!(!Arc::ptr_eq(&dirty, &snapshot));
+        assert_eq!(snapshot.source_map[&id].path, chapter);
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let row = &s.session.ai_changes.files[&chapter];
+            let baseline = row.baseline.as_deref().expect("restored chapter baseline");
+            assert_eq!(baseline, "= Nested");
+            assert_eq!(row.current.as_ref(), "= Changed");
+            let source = typeditor_core::diff::redline(baseline, &row.current).typst_source;
+            assert!(!source.contains("DiscardMe"), "{source:?}");
+            let vfs = &s.session.project.as_ref().unwrap().vfs;
+            assert!(!vfs.is_dirty(id));
+            let (rev, source) = vfs.source(id).expect("clean chapter VFS source");
+            assert_eq!(snapshot.source_map[&id].rev, rev);
+            assert_eq!(source.text(), "= Changed");
+        });
+        let text = ai_redline_text(&snapshot);
+        assert!(
+            text.contains("Nested") && text.contains("Changed"),
+            "{text:?}"
+        );
+        assert!(!text.contains("DiscardMe"), "{text:?}");
+        snapshot
+    };
+    check_corrected(&mut v);
+    rescan_review(&mut v, &shell);
+    let corrected = check_corrected(&mut v);
+
+    let leases = Arc::weak_count(&corrected);
+    click_chat(&mut v, "preview-overlay-export");
+    assert_eq!(Arc::weak_count(&corrected), leases + 1);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(matches!(s.overlay.modal, Some(Modal::Export)));
+            s.submit_export(w, cx);
+        });
+    });
+    let output = dir.0.join("main-diff.pdf");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        v.run_until_parked();
+        let complete = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.poll_export(w, cx);
+                s.export_caption().as_deref() == Some(s.t(K::ExportComplete).as_str())
+            })
+        });
+        if complete {
+            break;
+        }
+        assert!(Instant::now() < deadline, "marked-up PDF export timed out");
+        std::thread::yield_now();
+    }
+    assert!(
+        fs::read(output)
+            .expect("read marked-up PDF")
+            .starts_with(b"%PDF-")
+    );
+    v.update(|w, cx| shell.update(cx, |s, cx| s.dismiss(w, cx)));
+    click_chat(&mut v, "ai-revert-all");
+    wait_for_chat_peer(&mut v, &shell, "true chapter baseline restored", |s| {
+        s.session.ai_changes.files.is_empty()
+    });
+    assert_eq!(
+        fs::read_to_string(chapter).expect("read reverted chapter"),
+        "= Nested"
+    );
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit() {
+    use std::fs;
+
+    const INITIAL: &str = "= First AI!";
+    const CHANGED: &str = "= Changed!!";
+    const INSERTION: &str = "LocalKeep\n";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("= Nested");
+    let main = project::canonical_or_clean(&dir.0)
+        .expect("resolve reload fixture root")
+        .join("main.typ");
+    begin_review(&mut v, &shell);
+    fs::write(&main, INITIAL).expect("write initial AI edit");
+    rescan_review(&mut v, &shell);
+    let (editor, id) = v.update(|_, cx| {
+        let tab = shell.read(cx).active().unwrap();
+        assert_eq!(tab.view.read(cx).snapshot(), INITIAL);
+        (tab.view.clone(), tab.id)
+    });
+    insert_review_text(&mut v, &editor, "Abandoned\n");
+    wait_for_chat_peer(&mut v, &shell, "old dirty text projected", |s| {
+        !s.ai_review_pending()
+    });
+    v.update(|_, cx| {
+        let row = &shell.read(cx).session.ai_changes.files[&main];
+        assert_eq!(row.current.as_ref(), "Abandoned\n= First AI!");
+    });
+    click_chat(&mut v, "ai-preview-redline");
+    let dirty = review_snapshot(&mut v, &shell);
+    assert!(ai_redline_text(&dirty).contains("Abandoned"));
+
+    fs::write(&main, CHANGED).expect("write conflicting disk edit");
+    rescan_review(&mut v, &shell);
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        assert!(tab.dirty(cx) && tab.conflict);
+        assert!(s.session.project.as_ref().unwrap().vfs.has_conflict(id));
+        assert_eq!(editor.read(cx).snapshot(), "Abandoned\n= First AI!");
+    });
+    let conflicted = review_snapshot(&mut v, &shell);
+    click_chat(&mut v, "reload-disk");
+    wait_for_chat_peer(&mut v, &shell, "explicit disk reload", |s| {
+        !s.ai_review_pending() && s.active().is_some_and(|tab| !tab.conflict)
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        assert_eq!((&tab.view, tab.id), (&editor, id));
+        assert!(!tab.dirty(cx));
+        assert_eq!(editor.read(cx).snapshot(), CHANGED);
+    });
+    let reloaded = review_snapshot(&mut v, &shell);
+    assert!(!Arc::ptr_eq(&conflicted, &reloaded));
+    let text = ai_redline_text(&reloaded);
+    assert!(
+        text.contains("Nested") && text.contains("Changed"),
+        "{text:?}"
+    );
+    assert!(!text.contains("Abandoned"), "{text:?}");
+
+    insert_review_text(&mut v, &editor, INSERTION);
+    wait_for_chat_peer(&mut v, &shell, "new insertion projected", |s| {
+        !s.ai_review_pending()
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let row = &s.session.ai_changes.files[&main];
+        assert_eq!(row.current.as_ref(), "LocalKeep\n= Changed!!");
+        assert_eq!(row.baseline.as_deref(), Some("LocalKeep\n= Nested"));
+        assert_eq!(row.hunks.len(), 1);
+        assert_eq!(row.hunks[0].current_utf8, 10..21);
+        assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
+    });
+    assert!(Arc::ptr_eq(&reloaded, &review_snapshot(&mut v, &shell)));
+    v.executor().advance_clock(Duration::from_millis(300));
+    v.run_until_parked();
+    let typed = review_snapshot(&mut v, &shell);
+    assert!(!Arc::ptr_eq(&reloaded, &typed));
+    let text = ai_redline_text(&typed);
+    assert!(
+        text.contains("LocalKeep") && text.contains("Nested") && text.contains("Changed"),
+        "{text:?}"
+    );
+    assert!(!text.contains("Abandoned"), "{text:?}");
+    click_chat(&mut v, "ai-strip-revert-all");
+    wait_for_chat_peer(&mut v, &shell, "file reverted with local edit", |s| {
+        s.session.ai_changes.files.is_empty()
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        assert_eq!(tab.view, editor);
+        assert!(tab.dirty(cx) && !tab.conflict);
+        assert_eq!(editor.read(cx).snapshot(), "LocalKeep\n= Nested");
+        assert!(editor.read(cx).applied_diff_hunks().is_empty());
+        assert_ne!(s.overlay.notice, Some(K::FileChanged));
+    });
+    assert_eq!(
+        fs::read_to_string(main).expect("read main file after revert"),
+        CHANGED
+    );
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_empty_created_files_have_actions_without_navigable_hunks() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Main");
+    let root = project::canonical_or_clean(&dir.0).expect("resolve empty-file fixture root");
+    let keep = root.join("keep.typ");
+    let revert = root.join("revert.typ");
+    begin_review(&mut v, &shell);
+    fs::write(&keep, "").expect("create empty file to keep");
+    fs::write(&revert, "").expect("create empty file to revert");
+    rescan_review(&mut v, &shell);
+    assert!(v.debug_bounds("ai-file-1").is_some());
+
+    for (path, control) in [
+        (&keep, "ai-strip-keep-all"),
+        (&revert, "ai-strip-revert-all"),
+    ] {
+        click_chat(&mut v, "ai-file-0");
+        wait_for_chat_peer(&mut v, &shell, "empty file opened from review", |s| {
+            s.active().is_some_and(|tab| &tab.path == path)
+        });
+        assert!(v.debug_bounds("ai-review-strip").is_some());
+        v.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.session.ai_changes.pending_jump.is_none());
+            let row = &s.session.ai_changes.files[path];
+            assert!(row.baseline.is_none() && !row.deleted);
+            assert_eq!(row.current.as_ref(), "");
+            assert_eq!((row.hunks.len(), row.added, row.removed), (0, 0, 0));
+            let editor = s.editor().unwrap();
+            editor.update(cx, |e, cx| {
+                assert_eq!(e.snapshot(), "");
+                assert!(e.applied_diff_hunks().is_empty());
+                assert!(!e.jump_to_next_review_hunk(true, w, cx));
+                assert!(!e.jump_to_next_review_hunk(false, w, cx));
+            });
+        });
+        click_chat(&mut v, control);
+        wait_for_chat_peer(&mut v, &shell, "file action completed", |s| {
+            !s.session.ai_changes.files.contains_key(path)
+        });
+        assert_eq!(fs::read(&keep).expect("read kept empty file"), b"");
+    }
+    assert!(!revert.exists());
+    assert!(v.debug_bounds("ai-changes-panel").is_none());
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.session.tabs.iter().all(|tab| tab.path != revert));
+        assert_ne!(s.overlay.notice, Some(K::FileChanged));
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_redline_decisions_are_immediate_while_typing_is_debounced() {
+    use std::fs;
+    use typeditor_editor::view::ReviewHunkAction;
+
+    const ORIGINAL: &str = "OldKeep\n\nDivider\n\nOldRevert\n\n#include \"src/chapter.typ\"";
+    const CHANGED: &str = "NewKeep\n\nDivider\n\nNewRevert\n\n#include \"src/chapter.typ\"";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(ORIGINAL);
+    let root = project::canonical_or_clean(&dir.0).expect("resolve Redline timing fixture root");
+    let main = root.join("main.typ");
+    let chapter = root.join("src").join("chapter.typ");
+    begin_review(&mut v, &shell);
+    fs::write(&main, CHANGED).expect("write two main file review hunks");
+    fs::write(&chapter, "= Changed").expect("write pending chapter review hunk");
+    rescan_review(&mut v, &shell);
+    let editor = v.update(|_, cx| {
+        let editor = shell.read(cx).editor().unwrap();
+        editor.update(cx, |e, cx| {
+            assert_eq!(e.snapshot(), CHANGED);
+            assert_eq!(e.applied_diff_hunks().len(), 2);
+            e.set_format_on_save(false, cx);
+        });
+        editor
+    });
+    click_chat(&mut v, "ai-preview-redline");
+    let initial = review_snapshot(&mut v, &shell);
+    let text = ai_redline_text(&initial);
+    for expected in [
+        "OldKeep",
+        "NewKeep",
+        "OldRevert",
+        "NewRevert",
+        "Nested",
+        "Changed",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text:?}");
+    }
+
+    let decide = |v: &mut VisualTestContext, action: fn(u64) -> ReviewHunkAction| {
+        v.update(|w, cx| {
+            editor.update(cx, |e, cx| {
+                let id = e.applied_diff_hunks()[0].id;
+                assert!(e.review_hunk_action(action(id), w, cx));
+            });
+        });
+        v.run_until_parked();
+    };
+    decide(&mut v, ReviewHunkAction::Keep);
+    let kept = review_snapshot(&mut v, &shell);
+    assert!(!Arc::ptr_eq(&initial, &kept));
+    let text = ai_redline_text(&kept);
+    assert!(
+        text.contains("NewKeep") && !text.contains("OldKeep"),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("OldRevert") && text.contains("NewRevert"),
+        "{text:?}"
+    );
+
+    decide(&mut v, ReviewHunkAction::Revert);
+    let reverted = review_snapshot(&mut v, &shell);
+    assert!(!Arc::ptr_eq(&kept, &reverted));
+    let text = ai_redline_text(&reverted);
+    assert!(
+        text.contains("OldRevert") && !text.contains("NewRevert"),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("Nested") && text.contains("Changed"),
+        "{text:?}"
+    );
+    v.update(|_, cx| {
+        let files = &shell.read(cx).session.ai_changes.files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[&chapter].hunks.len(), 1);
+    });
+
+    insert_review_text(&mut v, &editor, "FirstTyping\n\n");
+    v.executor().advance_clock(Duration::from_millis(200));
+    v.run_until_parked();
+    assert!(Arc::ptr_eq(&reverted, &review_snapshot(&mut v, &shell)));
+    insert_review_text(&mut v, &editor, "SecondTyping\n\n");
+    v.executor().advance_clock(Duration::from_millis(299));
+    v.run_until_parked();
+    assert!(Arc::ptr_eq(&reverted, &review_snapshot(&mut v, &shell)));
+    v.executor().advance_clock(Duration::from_millis(1));
+    v.run_until_parked();
+    let typed = review_snapshot(&mut v, &shell);
+    assert!(!Arc::ptr_eq(&reverted, &typed));
+    let text = ai_redline_text(&typed);
+    for expected in ["SecondTyping", "FirstTyping", "Nested", "Changed"] {
+        assert!(text.contains(expected), "{expected}: {text:?}");
+    }
+    app.quit();
+}
+
 #[::core::prelude::v1::test]
 fn disk_agent_changes_are_live_and_reviewable_across_the_workspace() {
     use typeditor_editor::view::ReviewHunkAction;

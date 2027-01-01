@@ -31,8 +31,7 @@ impl ChangedFile {
         let deleted = current.is_none();
         let current = current.unwrap_or_default();
         let mut hunks = applied_hunks(baseline.as_deref().unwrap_or_default(), &current);
-        // File existence itself is actionable, even for an empty file.
-        if hunks.is_empty() {
+        if deleted && hunks.is_empty() {
             hunks.push(typeditor_core::diff::AppliedDiffHunk {
                 current_utf8: 0..0,
                 baseline_removed: String::new(),
@@ -179,6 +178,8 @@ impl<'a> Shift<'a> {
 pub(super) struct Model {
     disk: Arc<Snapshot>,
     local: BTreeMap<PathBuf, Rope>,
+    // The disk-coordinate row stays available while local edits shift or hide hunks.
+    before_local: Rows,
     saved: BTreeMap<PathBuf, Rope>,
     files: Rows,
 }
@@ -220,36 +221,49 @@ impl Model {
         if matches!(next, Some(DiskText::Excluded))
             || matches!(self.disk.get(path), Some(DiskText::Excluded))
         {
+            self.before_local.remove(path);
             self.files.remove(path);
             return;
         }
-        let current = text(next);
-        let saved = self.saved.get(path);
-        if saved.is_some_and(|saved| {
-            current
-                .as_deref()
-                .is_some_and(|text| rope_matches(saved, text))
-        }) {
-            if self.local.get(path).is_some_and(|local| {
-                current
-                    .as_deref()
-                    .is_some_and(|text| rope_matches(local, text))
-            }) {
-                self.local.remove(path);
-            }
-            return;
-        }
         let previous = self.files.get(path);
-        let baseline = previous.map_or_else(
-            || {
-                saved
-                    .map(|rope| Arc::from(rope.chunks().collect::<String>()))
-                    .or_else(|| text(self.disk.get(path)))
-            },
-            |file| file.baseline.clone(),
-        );
-        let change = ChangedFile::between(baseline, current, previous.map(Arc::as_ref));
-        self.set(path, change);
+        let current = text(next);
+        let before_local = self.before_local.remove(path);
+        let disk_row = before_local.as_ref().or(previous);
+        if let Some(saved) = self.saved.get(path) {
+            let matched = current.as_ref().filter(|text| rope_matches(saved, text));
+            let saved_text = matched
+                .cloned()
+                .unwrap_or_else(|| Arc::from(saved.chunks().collect::<String>()));
+            let saved_row = if let Some(previous) =
+                previous.filter(|row| !row.deleted && row.current == saved_text)
+            {
+                Some(previous.clone())
+            } else {
+                disk_row
+                    .filter(|row| !row.deleted)
+                    .and_then(|row| row.after_local(saved_text.clone()))
+                    .map(Arc::new)
+            };
+            if matched.is_some() {
+                self.set_row(path, saved_row);
+                if let Some(local) = self.local.remove(path)
+                    && !rope_matches(&local, &saved_text)
+                {
+                    self.local(path, local);
+                }
+            } else {
+                let baseline = saved_row
+                    .as_ref()
+                    .map_or(Some(saved_text), |row| row.baseline.clone());
+                let change = ChangedFile::between(baseline, current, saved_row.as_deref());
+                self.set(path, change);
+            }
+        } else {
+            let baseline =
+                disk_row.map_or_else(|| text(self.disk.get(path)), |row| row.baseline.clone());
+            let change = ChangedFile::between(baseline, current, disk_row.map(Arc::as_ref));
+            self.set(path, change);
+        }
     }
 
     pub(super) fn disk(&self) -> &Snapshot {
@@ -270,6 +284,12 @@ impl Model {
                     .is_some_and(|text| rope_matches(value, text))
             })
             .collect();
+        // A new checkpoint can omit a tab or capture it after it became clean.
+        // Restore its disk row before an equal snapshot can skip the path.
+        self.files.extend(
+            self.before_local
+                .extract_if(.., |path, _| !self.local.contains_key(path)),
+        );
     }
 
     pub(super) fn local(&mut self, path: &Path, current: Rope) {
@@ -282,7 +302,17 @@ impl Model {
             && !rope_matches(&current, &file.current)
         {
             let change = file.after_local(Arc::from(current.chunks().collect::<String>()));
+            if !self.before_local.contains_key(path) {
+                self.before_local.insert(path.to_owned(), file.clone());
+            }
             self.set(path, change);
+        }
+    }
+
+    pub(super) fn reset(&mut self, path: &Path) {
+        self.local.remove(path);
+        if let Some(row) = self.before_local.remove(path) {
+            self.set_row(path, Some(row));
         }
     }
 
@@ -290,22 +320,42 @@ impl Model {
         self.saved.insert(path, current);
     }
 
-    pub(super) fn keep(&mut self, path: &Path, expected: &Arc<str>, hunk: Option<u64>) {
+    pub(super) fn keep(&mut self, path: &Path, expected: &Arc<str>, hunk: Option<u64>) -> bool {
         let Some(file) = self.files.get(path).filter(|file| {
             hunk.map_or_else(
                 || Arc::ptr_eq(&file.current, expected),
                 |id| file.hunks.iter().any(|hunk| hunk.id == id),
             )
         }) else {
-            return;
+            return false;
         };
         let change = hunk.and_then(|id| file.after_keep(id));
         self.set(path, change);
+        if let Some(row) = self.before_local.get(path) {
+            match hunk {
+                Some(id) if row.hunks.iter().any(|hunk| hunk.id == id) => {
+                    if let Some(row) = row.after_keep(id) {
+                        self.before_local.insert(path.to_owned(), Arc::new(row));
+                    } else {
+                        self.before_local.remove(path);
+                    }
+                }
+                None => {
+                    self.before_local.remove(path);
+                }
+                Some(_) => {}
+            }
+        }
+        true
     }
 
     fn set(&mut self, path: &Path, file: Option<ChangedFile>) {
+        self.set_row(path, file.map(Arc::new));
+    }
+
+    fn set_row(&mut self, path: &Path, file: Option<Arc<ChangedFile>>) {
         if let Some(file) = file {
-            self.files.insert(path.to_owned(), Arc::new(file));
+            self.files.insert(path.to_owned(), file);
         } else {
             self.files.remove(path);
         }
@@ -363,9 +413,9 @@ mod tests {
         assert_eq!(model.files.len(), 2);
         assert!(created.baseline.is_none() && !created.deleted);
         assert!(gone.deleted && gone.baseline.as_deref() == Some(""));
-        assert_eq!(created.hunks[0].current_utf8, 0..0);
+        assert!(created.hunks.is_empty());
+        assert_eq!((created.added, created.removed), (0, 0));
         assert_eq!(gone.hunks[0].current_utf8, 0..0);
-        assert_ne!(created.hunks[0].id, gone.hunks[0].id);
 
         let observed = model.disk().clone();
         let current = created.current.clone();
@@ -482,5 +532,145 @@ mod tests {
         model.observe(disk(&[("main.typ", "typed A")]));
         assert_eq!(model.files[path].baseline.as_deref(), Some("initial"));
         assert_eq!(model.files[path].current.as_ref(), "typed A");
+    }
+
+    #[::core::prelude::v1::test]
+    fn reset_restores_disk_coordinates_on_equal_disk_and_preserves_other_overlays() {
+        let main = Path::new("main.typ");
+        let other = Path::new("other.typ");
+        let mut model = Model::default();
+        model.start(
+            disk(&[("main.typ", "intro\nold\n"), ("other.typ", "before\n")]),
+            BTreeMap::new(),
+        );
+        let edited = disk(&[("main.typ", "intro\nnew\n"), ("other.typ", "after\n")]);
+        model.observe(edited.clone());
+        let disk_row = model.files[main].clone();
+        model.local(main, Rope::from("discard me\nintro\nnew\n"));
+        model.local(other, Rope::from("after\nkeep typing\n"));
+        let other_row = model.files[other].clone();
+        let published = model.row_refs();
+        assert!(
+            published[main]
+                .baseline
+                .as_deref()
+                .is_some_and(|baseline| { baseline.contains("discard me") })
+        );
+
+        model.reset(main);
+        model.observe(edited);
+        assert!(Arc::ptr_eq(&model.files[main], &disk_row));
+        assert!(Arc::ptr_eq(&model.files[other], &other_row));
+        assert!(!model.local.contains_key(main));
+        let delta = model.rows_since(&published);
+        assert_eq!(delta.len(), 1);
+        let row = delta[main].as_ref().expect("restored main row");
+        assert_eq!(row.baseline.as_deref(), Some("intro\nold\n"));
+        assert_eq!(row.current.as_ref(), "intro\nnew\n");
+    }
+
+    #[::core::prelude::v1::test]
+    fn checkpoint_clears_orphaned_rows_and_preserves_genuine_dirty_overlays() {
+        let omitted = Path::new("omitted.typ");
+        let clean = Path::new("clean.typ");
+        let dirty = Path::new("dirty.typ");
+        let mut model = Model::default();
+        model.start(
+            disk(&[
+                ("omitted.typ", "old\n"),
+                ("clean.typ", "old\n"),
+                ("dirty.typ", "old\n"),
+            ]),
+            BTreeMap::new(),
+        );
+        let next = disk(&[
+            ("omitted.typ", "new\n"),
+            ("clean.typ", "new\n"),
+            ("dirty.typ", "new\n"),
+        ]);
+        model.observe(next.clone());
+        let original = model.row_refs();
+        for path in [omitted, clean, dirty] {
+            model.local(path, Rope::from("local\nnew\n"));
+        }
+        let dirty_row = model.files[dirty].clone();
+        assert_eq!(model.before_local.len(), 3);
+
+        model.set_open(BTreeMap::from([
+            (clean.to_owned(), Rope::from("new\n")),
+            (dirty.to_owned(), Rope::from("local\nnew\n")),
+        ]));
+        model.observe(next);
+
+        assert!(Arc::ptr_eq(&model.files[omitted], &original[omitted]));
+        assert!(Arc::ptr_eq(&model.files[clean], &original[clean]));
+        assert!(Arc::ptr_eq(&model.files[dirty], &dirty_row));
+        assert_eq!(model.before_local.len(), 1);
+        assert!(model.before_local.contains_key(dirty));
+    }
+
+    #[::core::prelude::v1::test]
+    fn reload_rebases_new_typing_after_an_external_conflict() {
+        let path = Path::new("main.typ");
+        let mut model = Model::default();
+        model.start(disk(&[("main.typ", "intro\nold\n")]), BTreeMap::new());
+        model.observe(disk(&[("main.typ", "intro\nfirst AI\n")]));
+        model.local(path, Rope::from("discard me\nintro\nfirst AI\n"));
+        // File-state wake can observe the conflict before the explicit reload.
+        let conflict = disk(&[("main.typ", "intro\nsecond AI\n")]);
+        model.observe(conflict.clone());
+        assert_eq!(model.files[path].baseline.as_deref(), Some("intro\nold\n"));
+
+        model.reset(path);
+        model.observe(conflict);
+        model.local(path, Rope::from("new typing\nintro\nsecond AI\n"));
+        assert_eq!(
+            model.files[path].baseline.as_deref(),
+            Some("new typing\nintro\nold\n")
+        );
+        assert_eq!(
+            model.files[path].current.as_ref(),
+            "new typing\nintro\nsecond AI\n"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn reset_preserves_kept_hunks_and_an_acknowledged_save() {
+        let path = Path::new("main.typ");
+        let mut model = Model::default();
+        model.start(
+            disk(&[("main.typ", "intro\nold A\nspacer\nold B\n")]),
+            BTreeMap::new(),
+        );
+        model.observe(disk(&[("main.typ", "intro\nnew A\nspacer\nnew B\n")]));
+        let saved = "saved header\nintro\nnew A\nspacer\nnew B\n";
+        model.local(path, Rope::from(saved));
+        let row = &model.files[path];
+        let kept = row.hunks[0].id;
+        let pending = row.hunks[1].id;
+        let current = row.current.clone();
+        assert!(model.keep(path, &current, Some(kept)));
+        model.local(path, Rope::from(format!("discard me\n{saved}")));
+        model.saved(path.to_owned(), Rope::from(saved));
+        model.observe(disk(&[("main.typ", saved)]));
+        model.reset(path);
+        model.observe(disk(&[("main.typ", saved)]));
+        let row = &model.files[path];
+        assert_eq!(row.current.as_ref(), saved);
+        assert_eq!(
+            row.baseline.as_deref(),
+            Some("saved header\nintro\nnew A\nspacer\nold B\n")
+        );
+        assert_eq!(
+            row.hunks.iter().map(|hunk| hunk.id).collect::<Vec<_>>(),
+            [pending]
+        );
+
+        model.local(path, Rope::from(format!("discard this too\n{saved}")));
+        let current = model.files[path].current.clone();
+        assert!(model.keep(path, &current, None));
+        model.reset(path);
+        model.observe(disk(&[("main.typ", saved)]));
+        assert!(model.files.is_empty());
     }
 }

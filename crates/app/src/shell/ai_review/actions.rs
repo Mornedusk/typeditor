@@ -24,32 +24,26 @@ impl Workbench {
                     tab.disk == file.stamp
                 }
         });
-        let jump = if self.session.active == Some(TabId::Text(id))
+        let jump_ready = self.session.active == Some(TabId::Text(id))
             && self.session.ai_changes.pending_jump.as_ref() == Some(&tab.path)
             && !editor.is_composing(cx)
             && self
                 .session
                 .project
                 .as_ref()
-                .is_some_and(|project| project.vfs.revision(id) == Some(editor.revision()))
-        {
-            file.and_then(|file| file.hunks.first().map(|hunk| hunk.current_utf8.start))
-        } else {
-            None
-        };
+                .is_some_and(|project| project.vfs.revision(id) == Some(editor.revision()));
         if let Some(file) = file {
             if editor.applied_diff_hunks() != file.hunks {
                 view.update(cx, |editor, cx| {
                     editor.set_applied_diff(file.hunks.clone(), w, cx)
                 });
             }
+            let target = file.hunks.first().map(|hunk| hunk.current_utf8.start);
+            if jump_ready && target.is_none_or(|byte| self.jump(byte, self.now(), w, cx)) {
+                self.session.ai_changes.pending_jump = None;
+            }
         } else if !editor.applied_diff_hunks().is_empty() {
             view.update(cx, |editor, cx| editor.set_applied_diff(Vec::new(), w, cx));
-        }
-        if let Some(byte) = jump
-            && self.jump(byte, self.now(), w, cx)
-        {
-            self.session.ai_changes.pending_jump = None;
         }
     }
 
@@ -70,9 +64,18 @@ impl Workbench {
                 let editor = view.read(cx);
                 let rev = editor.revision();
                 let was_clean = tab.saved.0.checked_add(1) == Some(rev.0);
+                // The editor emits Revert only after applying the replacement.
+                // Its Committed event may already have queued the review scan.
+                let changes = &mut self.session.ai_changes;
+                if self.session.project.is_some()
+                    && (changes.tracking || changes.request.is_some())
+                    && changes.files.contains_key(&path)
+                {
+                    changes.immediate = true;
+                }
                 if was_clean
                     && editor.snapshot().len() == 0
-                    && let Some(file) = self.session.ai_changes.files.get(&path)
+                    && let Some(file) = changes.files.get(&path)
                     && file.baseline.is_none()
                     && file.hunks.iter().any(|lease| lease.id == hunk)
                 {
@@ -332,12 +335,13 @@ impl Workbench {
                 if publish.is_empty() {
                     return;
                 }
+                let publish_lease = lease.clone();
                 let task = project.tab_task(cx, move |vfs| {
                     let mut changed = false;
                     let results = publish
                         .into_iter()
                         .map(|(edit, staged, revision)| {
-                            if lease.strong_count() == 0 {
+                            if publish_lease.strong_count() == 0 {
                                 return Err(io::ErrorKind::Interrupted.into());
                             }
                             if revision.is_some_and(|(id, rev, _)| vfs.revision(id) != Some(rev)) {
@@ -357,9 +361,9 @@ impl Workbench {
                     if changed {
                         vfs.rescan();
                     }
-                    results
+                    (changed, results)
                 });
-                deliver(w, cx, task, move |s, results, w, cx| {
+                deliver(w, cx, task, move |s, (changed, results), w, cx| {
                     if !s
                         .session
                         .project
@@ -376,6 +380,13 @@ impl Workbench {
                         {
                             s.remove_tab(open.id, w, cx);
                         }
+                    }
+                    let changes = &mut s.session.ai_changes;
+                    if changed
+                        && lease_matches(&lease, &changes.lease)
+                        && (changes.tracking || changes.request.is_some())
+                    {
+                        changes.immediate = true;
                     }
                     s.refresh_file_state(w, cx);
                 });

@@ -736,7 +736,7 @@ impl Workbench {
         if build != p.wanted {
             self.expect(build, BuildTrigger::ExternalChange, w, cx);
             #[cfg(feature = "desktop")]
-            self.diff_changed(w, cx);
+            self.diff_external_changed(w, cx);
             return;
         }
         if self.activity.replay.running.is_some() && status.running == Some(build) {
@@ -1154,7 +1154,16 @@ impl Workbench {
                 bib.update(cx, |view, cx| view.reloaded(cx));
             }
             s.selection(cx);
-            s.tab_text_changed(id, w, cx);
+            if explicit {
+                s.ai_tab_reset(id, w, cx);
+            } else {
+                s.ai_tab_changed(id, w, cx);
+            }
+            #[cfg(feature = "desktop")]
+            s.diff_external_changed(w, cx);
+            s.search_changed(cx);
+            s.refresh_citations(false, cx);
+            cx.notify();
         });
     }
 
@@ -1187,6 +1196,7 @@ impl Workbench {
                     if view.read(cx).revision() == edit_rev
                         && s.session.tabs.iter().any(|t| t.view == view)
                     {
+                        s.ai_tab_reset(id, w, cx);
                         s.remove_tab(id, w, cx);
                         s.close_next(w, cx);
                     }

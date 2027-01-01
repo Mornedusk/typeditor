@@ -258,17 +258,40 @@ impl Workbench {
         let _ = (w, cx);
     }
 
-    pub(super) fn ai_diff_changed(&mut self, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn ai_diff_changed(&mut self, immediate: bool, w: &mut Window, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
         if self.session.diff.ai_active() {
-            if self.has_ai_diff_sources() {
-                self.diff_changed(w, cx);
-            } else {
+            if !self.has_ai_diff_sources() {
                 self.clear_diff(cx);
+            } else if immediate || self.session.diff.debounce.is_none() {
+                // A non-explicit refresh can use the timer armed by the edit.
+                self.invalidate_diff();
+                self.session.diff.debounce = None;
+                self.update_diff_banner(true, cx);
+                self.run_diff(w, cx);
             }
         }
         #[cfg(not(feature = "desktop"))]
-        let _ = (w, cx);
+        let _ = (immediate, w, cx);
+    }
+
+    pub(super) fn ai_diff_reset(&mut self, cx: &mut Cx) {
+        #[cfg(feature = "desktop")]
+        if let Some(Comparison {
+            kind: ComparisonKind::Ai,
+            stats,
+        }) = &mut self.session.diff.comparison
+        {
+            *stats = None;
+            self.invalidate_diff();
+            self.session.diff.debounce = None;
+            // The old overlay is also the marked-up PDF export source.
+            if let Some(canvas) = &self.session.canvas {
+                canvas.update(cx, |v, cx| v.exit_overlay(cx));
+            }
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = cx;
     }
 
     pub(super) fn resume_ai_diff(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -362,27 +385,24 @@ impl Workbench {
         {
             self.exit_diff(cx);
         } else {
+            self.diff_external_changed(w, cx);
+        }
+    }
+
+    pub(super) fn diff_external_changed(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.session.diff.ai_active() {
+            self.ai_diff_changed(false, w, cx);
+        } else {
             self.diff_changed(w, cx);
         }
     }
 
     pub(super) fn diff_changed(&mut self, w: &mut Window, cx: &mut Cx) {
-        let diff = &mut self.session.diff;
-        let Some(active) = &diff.comparison else {
+        if !self.session.diff.active() {
             return;
-        };
-        if !matches!(
-            active.kind,
-            ComparisonKind::Manual {
-                baseline: Baseline::Disk(_),
-                ..
-            }
-        ) && let Some(job) = &diff.running
-        {
-            job.store(true, Ordering::Relaxed);
         }
-        diff.generation += 1;
-        let generation = diff.generation;
+        self.invalidate_diff();
+        let generation = self.session.diff.generation;
         self.update_diff_banner(true, cx);
         self.session.diff.debounce = Some(cx.spawn_in(w, async move |this, cx| {
             cx.background_executor()
@@ -397,6 +417,24 @@ impl Workbench {
                 tracing::debug!(%error, "Comparison debounce outlived its window");
             }
         }));
+    }
+
+    fn invalidate_diff(&mut self) {
+        let diff = &mut self.session.diff;
+        if !matches!(
+            diff.comparison,
+            Some(Comparison {
+                kind: ComparisonKind::Manual {
+                    baseline: Baseline::Disk(_),
+                    ..
+                },
+                ..
+            })
+        ) && let Some(job) = &diff.running
+        {
+            job.store(true, Ordering::Relaxed);
+        }
+        diff.generation += 1;
     }
 
     fn run_diff(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -539,7 +577,7 @@ impl Workbench {
                         .is_none_or(|p| p.vfs.build_id() != build)
                 {
                     retire(result, cx);
-                    s.diff_changed(w, cx);
+                    s.diff_external_changed(w, cx);
                     return;
                 }
                 let (Some(canvas), Some(active)) =
@@ -840,7 +878,8 @@ mod tests {
                 s.session.diff.running = Some(job.clone());
                 s.start_diff(dir.0.join("main.typ"), w, cx);
                 let generation = s.session.diff.generation;
-                s.ai_diff_changed(w, cx);
+                s.ai_diff_changed(true, w, cx);
+                s.ai_diff_reset(cx);
                 assert_eq!(s.session.diff.generation, generation);
                 assert!(s.session.diff.active() && !s.session.diff.ai_active());
 
@@ -851,7 +890,7 @@ mod tests {
                     kind: ComparisonKind::Ai,
                     stats: Some(DiffStats::default()),
                 });
-                s.ai_diff_changed(w, cx);
+                s.ai_diff_changed(false, w, cx);
                 assert!(!s.session.diff.active());
                 assert_eq!(s.session.diff.session_token, token);
                 assert_eq!(

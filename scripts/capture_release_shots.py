@@ -6,7 +6,7 @@ output outside the project. Give heavy builds enough --settle-ms, then check
 the visible page numbers and surfaces before accepting the manifest.
 
 Windows uses Win32. macOS needs Accessibility and Screen Recording permission.
-Linux needs X11 (or Xvfb), xdotool and ImageMagick import or scrot with -w.
+Linux needs X11 (or Xvfb with Openbox), xdotool and ImageMagick import or scrot with -w.
 Window size is in logical pixels. Set GPUI_X11_SCALE_FACTOR for scaled X11 runs.
 Run the portable unit tests with python -m doctest scripts/capture_release_shots.py.
 """
@@ -97,10 +97,19 @@ def profile(root, system, inherited):
     >>> mac, cfg = profile(home, "Darwin", parent)
     >>> cfg == Path(mac["HOME"]) / "Library/Application Support/typeditor/settings.json"
     True
+    >>> keep = {"DISPLAY": ":99", "XAUTHORITY": "auth", "XDG_RUNTIME_DIR": "runtime",
+    ...         "VK_ICD_FILENAMES": "lvp.json", "VK_DRIVER_FILES": "driver.json",
+    ...         "MESA_LOADER_DRIVER_OVERRIDE": "llvmpipe", "LIBGL_ALWAYS_SOFTWARE": "1"}
+    >>> stores = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+    >>> parent.update(keep, WAYLAND_SOCKET="3", **dict.fromkeys(stores, "host"))
     >>> x, cfg = profile(home, "Linux", parent)
-    >>> cfg == Path(x["XDG_CONFIG_HOME"]) / "typeditor/settings.json" and "WAYLAND_DISPLAY" not in x
+    >>> cfg == home / ".config/typeditor/settings.json" and keep.items() <= x.items()
     True
-    >>> Path(x["XDG_DATA_HOME"]).is_relative_to(home) and parent["APPDATA"] == "real"
+    >>> all(Path(x[k]).is_relative_to(home) and parent[k] == "host" for k in stores)
+    True
+    >>> parent.keys() - x.keys() == {"WAYLAND_DISPLAY", "WAYLAND_SOCKET"}
+    True
+    >>> profile(home, "Linux", {"HOME": "host"})[0]["XAUTHORITY"] == str(Path("host/.Xauthority"))
     True
     >>> [executable("tinymist", system) for system in ("Linux", "Darwin", "Windows")]
     ['tinymist', 'tinymist', 'tinymist.exe']
@@ -148,6 +157,11 @@ def wait_for(probe, description, timeout=TIMEOUT):
     return value
 
 
+def png_chunk(kind, payload):
+    return (struct.pack(">I", len(payload)) + kind + payload
+            + struct.pack(">I", zlib.crc32(payload, zlib.crc32(kind))))
+
+
 def encode_png(width, height, bgra):
     r"""Top-down Win32 DIB. Ignore the undefined alpha byte and emit RGB.
 
@@ -166,10 +180,6 @@ def encode_png(width, height, bgra):
     if width <= 0 or height <= 0 or len(bgra) != 4 * width * height:
         raise ValueError("invalid DIB dimensions")
 
-    def chunk(kind, payload):
-        return (struct.pack(">I", len(payload)) + kind + payload
-                + struct.pack(">I", zlib.crc32(payload, zlib.crc32(kind))))
-
     stride = 1 + 3 * width
     rows = bytearray(height * stride)
     for y in range(height):
@@ -177,7 +187,139 @@ def encode_png(width, height, bgra):
         for channel in range(3):
             rows[y * stride + 1 + channel:(y + 1) * stride:3] = row[2 - channel::4]
     header = struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0)
-    return PNG + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    return (PNG + png_chunk(b"IHDR", header) + png_chunk(b"IDAT", zlib.compress(rows))
+            + png_chunk(b"IEND", b""))
+
+
+def verify_x11_png(data, expected):
+    r"""Check ImageMagick PNG24 or scrot RGB(A)8 output before publishing it.
+
+    >>> data = encode_png(2, 1, bytes.fromhex("0000ff00 ff0000ff"))
+    >>> verify_x11_png(data, (2, 1))
+    >>> verify_x11_png(encode_png(2, 1, bytes(8)), (2, 1))
+    Traceback (most recent call last):
+    ...
+    ValueError: blank X11 capture
+    >>> border = bytes.fromhex("ffffffff") * 8
+    >>> verify_x11_png(encode_png(32, 1, border + bytes(64) + border), (32, 1))
+    Traceback (most recent call last):
+    ...
+    ValueError: blank X11 capture
+    >>> verify_x11_png(data, (3, 1))
+    Traceback (most recent call last):
+    ...
+    ValueError: unexpected X11 capture size 2x1
+    >>> verify_x11_png(data[:41] + bytes([data[41] ^ 1]) + data[42:], (2, 1))
+    Traceback (most recent call last):
+    ...
+    ValueError: corrupt PNG chunk
+    >>> verify_x11_png(data[:-1], (2, 1))
+    Traceback (most recent call last):
+    ...
+    ValueError: truncated PNG
+
+    Five rows of opaque red RGBA under Sub, Up, Average, Paeth and None.
+    Only the second pixel of the Paeth row changes in the colorful case.
+
+    >>> def rgba(stream):
+    ...     header = struct.pack(">2I5B", 2, 5, 8, 6, 0, 0, 0)
+    ...     return (PNG + png_chunk(b"IHDR", header) + png_chunk(b"IDAT", stream)
+    ...             + png_chunk(b"IEND", b""))
+    >>> prefix = bytes.fromhex("01 ff0000ff 00000000  02 00000000 00000000 "
+    ...                        "03 80000080 00000000  04 00000000")
+    >>> last = bytes.fromhex("00 ff0000ff ff0000ff")
+    >>> verify_x11_png(rgba(zlib.compress(prefix + bytes(4) + last)), (2, 5))
+    Traceback (most recent call last):
+    ...
+    ValueError: blank X11 capture
+    >>> stream = zlib.compress(prefix + bytes.fromhex("0100ff00") + last)
+    >>> verify_x11_png(rgba(stream), (2, 5))
+    >>> verify_x11_png(rgba(stream[:-1]), (2, 5))
+    Traceback (most recent call last):
+    ...
+    ValueError: invalid PNG scanlines
+    """
+    if not data.startswith(PNG):
+        raise ValueError("invalid PNG signature")
+    offset = len(PNG)
+    compressed = bytearray()
+    previous = None
+    while True:
+        if offset + 12 > len(data):
+            raise ValueError("truncated PNG")
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 8 + length
+        if (end + 4 > len(data)
+                or zlib.crc32(data[offset + 4:end]) != struct.unpack_from(">I", data, end)[0]):
+            raise ValueError("corrupt PNG chunk")
+        if previous is None:
+            if kind != b"IHDR" or length != 13:
+                raise ValueError("invalid PNG header")
+            width, height, depth, color, method, filtering, interlace = struct.unpack_from(
+                ">2I5B", data, offset + 8)
+            if not width or not height or (width, height) != expected:
+                raise ValueError(f"unexpected X11 capture size {width}x{height}")
+            if depth != 8 or color not in (2, 6) or method or filtering or interlace:
+                raise ValueError("expected non-interlaced RGB8 or RGBA8 PNG")
+            channels = 3 if color == 2 else 4
+        elif kind == b"IDAT":
+            if compressed and previous != b"IDAT":
+                raise ValueError("nonconsecutive PNG data")
+            compressed.extend(data[offset + 8:end])
+        elif kind == b"IEND":
+            if length or end + 4 != len(data):
+                raise ValueError("invalid PNG end")
+            break
+        elif not kind.isalpha() or kind[:1].isupper() or kind == b"tRNS":
+            raise ValueError(f"unsupported PNG chunk {kind!r}")
+        previous = kind
+        offset = end + 4
+
+    stride = 1 + width * channels
+    decoder = zlib.decompressobj()
+    try:
+        rows = decoder.decompress(compressed, height * stride + 1)
+    except zlib.error as error:
+        raise ValueError("corrupt PNG stream") from error
+    if (not decoder.eof or decoder.unused_data
+            or len(rows) != height * stride or max(rows[::stride]) > 4):
+        raise ValueError("invalid PNG scanlines")
+
+    # Undo PNG filters only until we find visible contrast. Ignore the same
+    # eight-pixel border as on Windows, plus the title and status bar regions.
+    edge = min(8, width // 4)
+    above = bytes(stride - 1)
+    first = None
+    for y in range(height - height // 4):
+        start = y * stride
+        mode = rows[start]
+        row = bytearray(rows[start + 1:start + stride])
+        if mode:
+            for i, value in enumerate(row):
+                left = row[i - channels] if i >= channels else 0
+                up = above[i]
+                if mode == 1:
+                    predictor = left
+                elif mode == 2:
+                    predictor = up
+                elif mode == 3:
+                    predictor = (left + up) // 2
+                else:  # Paeth chooses the neighbor nearest left + up - diagonal.
+                    diagonal = above[i - channels] if i >= channels else 0
+                    estimate = left + up - diagonal
+                    a, b, c = abs(estimate - left), abs(estimate - up), abs(estimate - diagonal)
+                    predictor = left if a <= b and a <= c else up if b <= c else diagonal
+                row[i] = (value + predictor) & 255
+        above = row
+        if y >= height // 4:
+            for i in range(edge * channels, (width - edge) * channels, channels):
+                if channels == 4 and not row[i + 3]:
+                    continue
+                if first is None:
+                    first = row[i:i + 3]
+                elif row[i:i + 3] != first:
+                    return
+    raise ValueError("blank X11 capture")
 
 
 def session_groups(sid):
@@ -229,47 +371,72 @@ class X11:
         if not math.isfinite(self.scale) or self.scale <= 0:
             raise ValueError("GPUI_X11_SCALE_FACTOR must be numeric and positive")
 
+    @staticmethod
+    def _size(window):
+        lines = run("xdotool", "getwindowgeometry", "--shell", window).splitlines()
+        geometry = dict(line.split("=", 1) for line in lines)
+        return int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+
     def attach(self, pid, width, height):
-        def find():
-            result = sp.run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
-                            capture_output=True, text=True, timeout=TIMEOUT)
-            if result.returncode and result.stderr:
-                raise RuntimeError(result.stderr)
-            return result.stdout.splitlines()
-
-        self.window = wait_for(find, f"no X11 window for PID {pid}")[0]
         self.pid = str(pid)
-        w, h = str(round(width * self.scale)), str(round(height * self.scale))
-        run("xdotool", "windowsize", self.window, w, h, "windowmove", self.window, "0", "0",
-            "windowraise", self.window, "windowfocus", self.window)
+        self.expected = w, h = round(width * self.scale), round(height * self.scale)
 
-        def resized():
-            lines = run("xdotool", "getwindowgeometry", "--shell", self.window).splitlines()
-            return f"WIDTH={w}" in lines and f"HEIGHT={h}" in lines
+        def find():
+            result = sp.run(["xdotool", "search", "--onlyvisible", "--pid", self.pid],
+                            capture_output=True, text=True, timeout=TIMEOUT)
+            if result.returncode == 1 and not result.stderr:  # no mapped window yet
+                return None
+            result.check_returncode()
+            # shell/mod.rs sets a 510x400 workbench minimum. Ignore smaller helpers.
+            sizes = {}
+            for window in result.stdout.splitlines():
+                try:
+                    client_w, client_h = self._size(window)
+                except sp.CalledProcessError:
+                    return None  # a transient window disappeared, repeat the search
+                if client_w >= round(510 * self.scale) and client_h >= round(400 * self.scale):
+                    sizes[window] = client_w * client_h
+            return max(sizes, key=sizes.get, default=None)
 
-        wait_for(resized, f"window manager did not apply {w}x{h}")
+        self.window = wait_for(find, f"no mapped X11 workbench for PID {pid}")
+        run("xdotool", "windowsize", self.window, str(w), str(h),
+            "windowmove", self.window, "0", "0", "windowraise", self.window)
+        # Ask the EWMH window manager first. Bare Xvfb needs XSetInputFocus.
+        if sp.run(["xdotool", "windowactivate", self.window], timeout=TIMEOUT).returncode:
+            run("xdotool", "windowfocus", self.window)
+        wait_for(self._ready, f"X11 workbench did not receive focus at {w}x{h}")
+
+    def _ready(self):
+        # GPUI handles XTEST input on its client window, even under a reparenting WM.
+        return (run("xdotool", "getwindowfocus", "-f") == self.window
+                and run("xdotool", "getwindowpid", self.window) == self.pid
+                and self._size(self.window) == self.expected)
 
     def check(self):
-        if (run("xdotool", "getwindowfocus", "-f") != self.window
-                or run("xdotool", "getwindowpid", self.window) != self.pid):
-            raise RuntimeError("Typeditor lost X11 focus")
+        if not self._ready():
+            raise RuntimeError("Typeditor lost X11 focus, changed owner or resized")
 
     def click(self, x, y):
         self.check()
         run("xdotool", "mousemove", "--window", self.window, str(round(x * self.scale)),
             str(round(y * self.scale)))
+        # xdotool resolves the WM frame to its WM_STATE client.
         if f"WINDOW={self.window}" not in run("xdotool", "getmouselocation", "--shell").splitlines():
             raise RuntimeError("preview control is obscured or off screen")
         run("xdotool", "click", "1")
 
     def key(self, key):
         self.check()
-        run("xdotool", "key", {"settings": "ctrl+comma", "jump": "ctrl+g"}.get(key, key))
+        run("xdotool", "key", "--clearmodifiers", "ctrl+comma" if key == "settings" else key)
 
     def capture(self, path):
         self.check()
-        option = "-window" if Path(self.tool).name == "import" else "-w"
-        run(self.tool, option, self.window, str(path))
+        if Path(self.tool).name == "import":
+            run(self.tool, "-window", self.window, "-depth", "8", "-interlace", "none",
+                "png24:" + str(path))
+        else:
+            run(self.tool, "-w", self.window, str(path))
+        verify_x11_png(path.read_bytes(), self.expected)
 
 
 class Mac:
@@ -318,7 +485,6 @@ class Mac:
 
     def key(self, key):
         self.events({"settings": 'keystroke "," using command down',
-                     "jump": 'keystroke "g" using command down',
                      "End": "key code 119", "Return": "key code 36"}.get(key, f'keystroke "{key}"'))
 
     def capture(self, path):
@@ -486,12 +652,6 @@ class Windows:
             # Click the bottom-left Activity Rail Settings gear directly in background.
             self.click(21, self.logical_height - 26 - 24)
             return
-        if key == "jump":
-            checked(self.post(self.window, 0x0100, 0x11, 0))  # WM_KEYDOWN VK_CONTROL
-            checked(self.post(self.window, 0x0100, 0x47, 0))  # WM_KEYDOWN 'G'
-            checked(self.post(self.window, 0x0101, 0x47, 0))  # WM_KEYUP 'G'
-            checked(self.post(self.window, 0x0101, 0x11, 0))  # WM_KEYUP VK_CONTROL
-            return
         if key == "Return":
             checked(self.post(self.window, 0x0100, 0x0d, 0))
             checked(self.post(self.window, 0x0101, 0x0d, 0))
@@ -500,10 +660,9 @@ class Windows:
             checked(self.post(self.window, 0x0100, 0x23, 0x01000000))
             checked(self.post(self.window, 0x0101, 0x23, 0xc1000000))
             return
-        code = ord(key)
-        checked(self.post(self.window, 0x0100, code, 0))
-        checked(self.post(self.window, 0x0102, code, 0))  # WM_CHAR
-        checked(self.post(self.window, 0x0101, code, 0))
+        # GPUI's handle_char_msg replaces the selection directly. Posting a
+        # digit keydown too can generate a second WM_CHAR via TranslateMessage.
+        checked(self.post(self.window, 0x0102, ord(key), 1))  # WM_CHAR
 
     def capture(self, path):
         self.check()
@@ -568,38 +727,83 @@ class Windows:
             path.write_bytes(encode_png(fw, fh, data))
 
 
-def preview_toggle(width):
-    """Logical center of the first preview toolbar icon in the default split.
+def preview_toolbar(width, scale):
+    """First control's left edge, center line and full preview width in logical pixels."""
+    def snap(value):
+        return math.floor(value * scale + 0.5) / scale  # PaneGrid::snap_edges
 
-    >>> preview_toggle(1440)
-    (887.0, 63)
-    """
+    width = round(width * scale) / scale  # actual client width after attach()
     # shell/pane_grid.rs: 42 rail, pinned sidebar if it fits and three 6px gaps.
     available = width - 42 - 3 * 6
     room = available - 400 - 320 - 6
     if room >= 184:
         available -= min(room, max(240, min(340, width * 0.165))) + 6
     editor = max(400, available / 2)
-    preview = available - editor
-    # shell/title.rs and canvas/toolbar.rs: 40px bars, 3px inset, 8px padding, 24px icon.
-    return width - 6 - preview + 8 + 12, 40 + 3 + 20
+    # chrome.rs: the snapped preview slot includes one gap. The inner pane
+    # retains its minimum width even when fractional DPI clips its right edge.
+    slot = snap(available - editor + 6)
+    return width - slot + 8, 40 + snap(3) + 20, max(320, slot - snap(6))
+
+
+def preview_toggle(width, scale=1):
+    """Logical center of the first preview toolbar icon in the default split.
+
+    >>> preview_toggle(1440)
+    (887.0, 63.0)
+    """
+    x, y, _ = preview_toolbar(width, scale)
+    return x + 12, y
+
+
+def page_field(width, scale=1):
+    """Hit the page number for any u32 page count, even as navigation folds.
+
+    At 1440 and 1600 the pinned sidebar takes 240 and 264 px respectively.
+    Both preceding icons fit. The 780 px minimum has no dock and only one icon.
+
+    >>> page_field(1440), page_field(1600), page_field(780)
+    ((939.0, 63.0), (1031.0, 63.0), (500.0, 63.0))
+    >>> page_field(969), page_field(970)  # the 184 px sidebar starts to fit
+    ((580.0, 63.0), (690.0, 63.0))
+
+    At preview widths 354 and 370, navigation appears for one and two
+    digits respectively. At 125% DPI the 1060 px split snaps to 353.6 px.
+
+    >>> [page_field(w)[0] for w in (813, 814, 829, 830)]
+    [500.0, 517.0, 517.0, 521.0]
+    >>> page_field(1060), page_field(1060, 1.25)
+    ((763.0, 63.0), (746.0, 63.2))
+    """
+    x, y, preview = preview_toolbar(width, scale)
+    # canvas/toolbar.rs Captions::plan reserves zoom, four icons, six gaps,
+    # both insets and the page field plus its equally wide total label.
+    step = 24 + 2
+    left, right = 0, preview
+    for digits in range(1, 11):
+        field = 16 + 8 * digits
+        spare = preview - (52 + 4 * 24 + 6 * 2 + 2 * 8 + 2 * field)
+        # Thumbnails and Previous precede Page. Navigation needs four
+        # extra slots. Intersect the hit intervals for every possible total.
+        start = step * ((spare >= step) + (spare >= 5 * step))
+        left, right = max(left, start), min(right, start + field)
+    return x + (left + right) / 2, y
 
 
 def transition(desktop, args, state):
-    # viewport.rs: paper is inset one more gap inside the preview island.
-    track = args.width - 2 * 6 - 10 / 2
     if state == "page":
-        desktop.click(track, args.height / 2)  # focus preview before Ctrl/Cmd+G
-        desktop.key("jump")
+        # PreviewCanvas::edit focuses the new InputState and selects all digits.
+        desktop.click(*page_field(args.width, desktop.scale or 1))
         time.sleep(0.16)  # one full UI transition before typing into the new input
         for digit in str(args.target_page):
             desktop.key(digit)
         desktop.key("Return")
     elif state == "thumbs_bottom":
-        desktop.click(*preview_toggle(args.width))
+        desktop.click(*preview_toggle(args.width, desktop.scale or 1))
         time.sleep(0.16)
         desktop.key("End")  # top of the last page, not necessarily bottom
         time.sleep(0.16)
+        # viewport.rs: paper is inset one more gap inside the preview island.
+        track = args.width - 2 * 6 - 10 / 2
         # Just inside the track bottom, within half the minimum 28px thumb.
         desktop.click(track, args.height - 26 - 3 - 6 - 4)
     elif state == "settings":

@@ -6,6 +6,9 @@ use crate::{AiError, ChoiceLabel, ConfigChoice, ConfigOption, ContextUsage, Sess
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+pub(super) const MAX_PENDING_REQUESTS: usize = 128;
+pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 pub(super) trait Client {
     type Pending;
     const ACP: bool;
@@ -45,7 +48,7 @@ impl<T> Rpc<'_, T> {
         self.pipes.write(bytes)
     }
     pub fn call(&mut self, method: &str, params: Value, state: T) -> Result<()> {
-        if self.pending.len() >= 128 {
+        if self.pending.len() >= MAX_PENDING_REQUESTS {
             return Err(Fault::Local(AiError::TooManyRequests));
         }
         self.next += 1;
@@ -139,7 +142,7 @@ pub(super) fn run<C: Client>(
                 Dispatch::Timer => continue,
             };
             for part in bytes.split_inclusive(|&x| x == b'\n') {
-                if line.len() + part.len() > 16 * 1024 * 1024 {
+                if line.len() + part.len() > MAX_FRAME_BYTES {
                     return Err(Fault::Local(AiError::FrameTooLarge));
                 }
                 line.extend_from_slice(part);
@@ -147,6 +150,11 @@ pub(super) fn run<C: Client>(
                     if !line.iter().all(u8::is_ascii_whitespace) {
                         let frame = serde_json::from_slice(&line).map_err(|_| INVALID)?;
                         r.route(&mut client, &frame)?;
+                        while let Some(cmd) =
+                            r.ui.deliver(Some(&mut r.pipes), client.turn_active())?
+                        {
+                            client.command(&mut r, cmd)?;
+                        }
                     }
                     line.clear();
                 }

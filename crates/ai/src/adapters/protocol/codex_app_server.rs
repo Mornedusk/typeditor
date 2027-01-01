@@ -13,6 +13,64 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 type Wire<'a> = Rpc<'a, Pending>;
+
+// Match the JSON-RPC pending request limit. Budget one textual UUID per
+// entry on average while treating IDs as opaque strings.
+const RETIRED_TURN_BYTES: usize = MAX_PENDING_REQUESTS * 36;
+
+#[derive(Default)]
+struct EarlyNotifications {
+    frames: Vec<Box<[u8]>>,
+    bytes: usize,
+}
+
+impl EarlyNotifications {
+    fn push(&mut self, method: &str, params: &Value) -> Result<()> {
+        let overflow = Fault::Local(AiError::TooManyEarlyUpdates);
+        if self.frames.len() == MAX_PENDING_REQUESTS {
+            return Err(overflow);
+        }
+        // The wire already bounds each incoming frame. Charge its exact
+        // encoded size before adding it to the retained notifications.
+        let frame = serde_json::to_vec(&(method, params)).map_err(|_| INVALID)?;
+        if frame.len() > MAX_FRAME_BYTES - self.bytes {
+            return Err(overflow);
+        }
+        self.bytes += frame.len();
+        self.frames.push(frame.into_boxed_slice());
+        Ok(())
+    }
+
+    fn into_notifications(self) -> impl Iterator<Item = Result<(String, Value)>> {
+        self.frames
+            .into_iter()
+            .map(|frame| serde_json::from_slice(&frame).map_err(|_| INVALID))
+    }
+}
+
+#[derive(Default)]
+struct RetiredTurns {
+    ids: HashSet<Box<str>>,
+    bytes: usize,
+    needs_start_response: bool,
+}
+
+impl RetiredTurns {
+    fn retire(&mut self, id: &str) {
+        if self.needs_start_response || self.ids.contains(id) {
+            return;
+        }
+        if self.ids.len() == MAX_PENDING_REQUESTS || id.len() > RETIRED_TURN_BYTES - self.bytes {
+            // Once an ID is omitted, only the current RPC reply can identify
+            // a new turn. An unknown notification might belong to that ID.
+            self.needs_start_response = true;
+            return;
+        }
+        self.bytes += id.len();
+        self.ids.insert(id.into());
+    }
+}
+
 pub(super) enum Pending {
     Init,
     Models,
@@ -88,7 +146,8 @@ pub(super) struct Codex {
     turn: CodexTurn,
     // A notification can finish a turn before its start or interrupt RPC replies.
     turn_generation: u64,
-    last_turn_id: Option<String>,
+    retired_turns: RetiredTurns,
+    early_notifications: EarlyNotifications,
     models: Vec<Value>,
     options: Vec<ConfigOption>,
     model: String,
@@ -357,13 +416,16 @@ impl Codex {
         Ok(())
     }
     fn reset_turn(&mut self, reported_id: Option<&str>) {
-        match std::mem::take(&mut self.turn) {
-            CodexTurn::Active { id, .. } => self.last_turn_id = Some(id),
-            CodexTurn::Starting { .. } if reported_id.is_some() => {
-                self.last_turn_id = reported_id.map(str::to_owned);
-            }
-            _ => {}
+        let turn = std::mem::take(&mut self.turn);
+        let id = match &turn {
+            CodexTurn::Active { id, .. } => Some(id.as_str()),
+            CodexTurn::Starting { .. } => reported_id,
+            CodexTurn::Idle => None,
+        };
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            self.retired_turns.retire(id);
         }
+        self.early_notifications = EarlyNotifications::default();
         self.approvals.clear();
         self.questions.clear();
         self.tools = ToolCalls::default();
@@ -383,7 +445,10 @@ impl Codex {
     fn accepts_turn_id(&self, id: Option<&str>) -> bool {
         match &self.turn {
             CodexTurn::Idle => false,
-            CodexTurn::Starting { .. } => id.is_none() || id != self.last_turn_id.as_deref(),
+            CodexTurn::Starting { .. } => {
+                !self.retired_turns.needs_start_response
+                    && id.is_none_or(|id| !self.retired_turns.ids.contains(id))
+            }
             CodexTurn::Active { id: active, .. } => id.is_none_or(|id| id == active),
         }
     }
@@ -642,7 +707,8 @@ impl Client for Codex {
                     return self.open_failed(r, previous);
                 };
                 if sid != previous {
-                    self.last_turn_id = None;
+                    self.retired_turns = RetiredTurns::default();
+                    self.early_notifications = EarlyNotifications::default();
                 }
                 self.sid = sid;
                 self.mode = match v["sandbox"]["type"].as_str() {
@@ -672,7 +738,16 @@ impl Client for Codex {
                 self.publish_commands(r)
             }
             Pending::Start(generation) if self.starting_request(generation) => {
-                self.started(r, required(&v["turn"], "id")?)
+                self.started(r, required(&v["turn"], "id")?)?;
+                let early = std::mem::take(&mut self.early_notifications);
+                for notification in early.into_notifications() {
+                    let (method, params) = notification?;
+                    self.incoming(r, &method, &params, None)?;
+                    if !self.turn_active() {
+                        break;
+                    }
+                }
+                Ok(())
             }
             Pending::List => {
                 r.ui.emit(Event::SessionsListed(sessions(&v["data"], "id", "name")))
@@ -688,12 +763,15 @@ impl Client for Codex {
         id: Option<&RpcId>,
     ) -> Result<()> {
         let thread_id = p["threadId"].as_str();
-        let turn_id = p["turnId"].as_str();
+        let top_id = p["turnId"].as_str();
+        let nested_id = p["turn"]["id"].as_str();
+        let turn_id = top_id.or(nested_id);
         let foreign = thread_id.is_some_and(|id| id != self.sid)
-            || (self.turn_active() && !self.accepts_turn_id(turn_id));
+            || matches!((top_id, nested_id), (Some(top), Some(nested)) if top != nested);
+        let accepts_turn = self.accepts_turn_id(turn_id);
         let streaming = self.turn.is_streaming();
         if let Some(id) = id {
-            if foreign || !streaming {
+            if foreign || !accepts_turn || !streaming {
                 return r.reject(id);
             }
             return match method {
@@ -715,23 +793,31 @@ impl Client for Codex {
             return Ok(());
         }
         match method {
-            "skills/changed" => self.skills(r, true),
-            "turn/started" if matches!(self.turn, CodexTurn::Starting { .. }) => {
-                if let Some(id) = p["turn"]["id"].as_str().filter(|id| !id.is_empty())
-                    && self.accepts_turn_id(Some(id))
+            "skills/changed" if turn_id.is_none() || accepts_turn || !self.turn_active() => {
+                self.skills(r, true)
+            }
+            _ if self.turn_active() && !accepts_turn => {
+                if self.retired_turns.needs_start_response
+                    && matches!(self.turn, CodexTurn::Starting { .. })
+                    && method != "turn/started"
+                    && let Some(id) = turn_id.filter(|id| !id.is_empty())
+                    && !self.retired_turns.ids.contains(id)
                 {
+                    self.early_notifications.push(method, p)?;
+                }
+                Ok(())
+            }
+            "turn/started" if matches!(self.turn, CodexTurn::Starting { .. }) => {
+                if let Some(id) = nested_id.filter(|id| !id.is_empty()) {
                     self.started(r, id.to_owned())?;
                 }
                 Ok(())
             }
-            "turn/completed" => {
+            "turn/completed" if self.turn_active() => {
                 let t = &p["turn"];
-                let Some(id) = t["id"].as_str().filter(|id| !id.is_empty()) else {
+                let Some(id) = nested_id.filter(|id| !id.is_empty()) else {
                     return Ok(());
                 };
-                if !self.accepts_turn_id(Some(id)) {
-                    return Ok(());
-                }
                 self.reset_turn(Some(id));
                 match t["status"].as_str() {
                     Some("completed") => r.ui.emit(Event::TurnCompleted {
@@ -822,6 +908,13 @@ impl Client for Codex {
                 Ok(())
             }
             "error" if p["willRetry"] != true && self.turn_active() => {
+                if matches!(self.turn, CodexTurn::Starting { .. })
+                    && turn_id.is_none_or(str::is_empty)
+                {
+                    // This turn ended without an ID to retire. Subsequent
+                    // starts must wait for their correlated reply as well.
+                    self.retired_turns.needs_start_response = true;
+                }
                 self.reset_turn(turn_id);
                 r.error(AiError::PeerError)
             }
@@ -979,9 +1072,113 @@ mod tests {
         assert!(codex.accepts_turn_id(Some("second")));
         codex.reset_turn(None);
         assert!(!codex.reject_interrupt(2));
-        assert_eq!(codex.last_turn_id.as_deref(), Some("second"));
         assert_eq!(codex.turn.confirm("second".into()), None);
         assert!(!codex.turn.cancel());
+
+        codex.turn = CodexTurn::Starting { cancelling: false };
+        assert!(!codex.accepts_turn_id(Some("first")));
+        assert!(!codex.accepts_turn_id(Some("second")));
+        assert!(codex.accepts_turn_id(Some("third")));
+    }
+
+    #[test]
+    fn retirement_overflow_requires_a_correlated_start_for_subsequent_turns() {
+        let mut codex = Codex::default();
+        for i in 0..=MAX_PENDING_REQUESTS {
+            let id = i.to_string();
+            codex.turn = CodexTurn::Starting { cancelling: false };
+            assert!(codex.accepts_turn_id(Some(&id)));
+            codex.reset_turn(Some(&id));
+        }
+        assert_eq!(codex.retired_turns.ids.len(), MAX_PENDING_REQUESTS);
+        assert!(codex.retired_turns.ids.contains("0"));
+        let omitted = MAX_PENDING_REQUESTS.to_string();
+        assert!(!codex.retired_turns.ids.contains(omitted.as_str()));
+
+        codex.turn_generation = 3;
+        codex.turn = CodexTurn::Starting { cancelling: true };
+        assert!(!codex.accepts_turn_id(Some("0")));
+        assert!(!codex.accepts_turn_id(Some(&omitted)));
+        assert!(!codex.accepts_turn_id(Some("current")));
+        assert!(!codex.accepts_turn_id(None));
+        assert!(!codex.starting_request(2));
+        assert!(codex.starting_request(3));
+        assert_eq!(codex.turn.confirm("current".into()), Some(true));
+        assert!(codex.accepts_turn_id(Some("current")));
+        assert!(codex.accepts_turn_id(None));
+        codex.reset_turn(None);
+        assert_eq!(codex.retired_turns.ids.len(), MAX_PENDING_REQUESTS);
+        codex.turn = CodexTurn::Starting { cancelling: false };
+        assert!(!codex.accepts_turn_id(Some("current")));
+    }
+
+    #[test]
+    fn retirement_bounds_total_bytes_of_opaque_ids() {
+        let mut codex = Codex {
+            turn: CodexTurn::Starting { cancelling: false },
+            ..Default::default()
+        };
+        let large = "x".repeat(RETIRED_TURN_BYTES);
+        codex.reset_turn(Some(&large));
+        codex.turn = CodexTurn::Starting { cancelling: false };
+        assert!(!codex.accepts_turn_id(Some(&large)));
+        assert!(codex.accepts_turn_id(Some("next")));
+        codex.reset_turn(Some("next"));
+        assert_eq!(codex.retired_turns.ids.len(), 1);
+        assert_eq!(codex.retired_turns.bytes, RETIRED_TURN_BYTES);
+        codex.turn = CodexTurn::Starting { cancelling: false };
+        assert!(!codex.accepts_turn_id(Some("next")));
+    }
+
+    #[test]
+    fn early_notifications_decode_in_wire_order_for_active_turn_filtering() -> Result<()> {
+        let mut early = EarlyNotifications::default();
+        let delta = json!({"turnId":"current","delta":"hello\n猫"});
+        let stale = json!({"turn":{"id":"stale","status":"completed"}});
+        let completed = json!({"turn":{"id":"current","status":"completed"}});
+        for (method, params) in [
+            ("item/agentMessage/delta", &delta),
+            ("turn/completed", &stale),
+            ("turn/completed", &completed),
+        ] {
+            early.push(method, params)?;
+        }
+        let decoded = early.into_notifications().collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            decoded,
+            vec![
+                ("item/agentMessage/delta".into(), delta),
+                ("turn/completed".into(), stale),
+                ("turn/completed".into(), completed),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn early_notification_limits_reject_updates_without_growing_the_buffer() {
+        let mut early = EarlyNotifications::default();
+        for _ in 0..MAX_PENDING_REQUESTS {
+            assert!(early.push("turn/completed", &Value::Null).is_ok());
+        }
+        assert!(matches!(
+            early.push("turn/completed", &Value::Null),
+            Err(Fault::Local(AiError::TooManyEarlyUpdates))
+        ));
+        assert_eq!(early.into_notifications().count(), MAX_PENDING_REQUESTS);
+
+        let mut early = EarlyNotifications::default();
+        // Escaping each newline consumes two bytes in the buffered frame.
+        let payload = Value::String("\n".repeat(MAX_FRAME_BYTES / 4));
+        assert!(early.push("item/agentMessage/delta", &payload).is_ok());
+        let first_bytes = early.bytes;
+        assert!(first_bytes > MAX_FRAME_BYTES / 2);
+        assert!(matches!(
+            early.push("item/agentMessage/delta", &payload),
+            Err(Fault::Local(AiError::TooManyEarlyUpdates))
+        ));
+        assert_eq!(early.bytes, first_bytes);
+        assert_eq!(early.into_notifications().count(), 1);
     }
 
     #[test]
@@ -1002,11 +1199,18 @@ mod tests {
             ..Default::default()
         };
         codex.thinking.interrupted = true;
+        assert!(
+            codex
+                .early_notifications
+                .push("error", &Value::Null)
+                .is_ok()
+        );
         codex.reset_turn(None);
         assert!(!codex.turn_active());
         assert!(codex.approvals.is_empty());
         assert!(codex.questions.is_empty());
         assert!(!codex.thinking.interrupted);
+        assert!(codex.early_notifications.frames.is_empty());
     }
 
     #[test]

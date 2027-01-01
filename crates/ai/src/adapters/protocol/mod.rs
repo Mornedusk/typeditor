@@ -8,10 +8,13 @@ mod tools;
 
 use super::probe;
 use crate::{
-    AiError, ChatContextItem, HarnessAdapter, HarnessProfile, LiveSession, ProtocolKind,
-    QuoteAnchor, QuoteRole, SessionCommand as Cmd, SessionEvent as Event,
+    AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigCategory,
+    ConfigName, HarnessAdapter, HarnessProfile, LiveSession, ProtocolKind, QuoteAnchor, QuoteRole,
+    SessionCommand as Cmd, SessionEvent as Event,
 };
-use crossbeam_channel::{Receiver, Sender, TryRecvError, at, bounded, never, select_biased};
+use crossbeam_channel::{
+    Receiver, Sender, TryRecvError, TrySendError, at, bounded, never, select_biased,
+};
 use std::{
     collections::VecDeque,
     fmt::Write as _,
@@ -34,6 +37,14 @@ const REAP_INTERVAL: Duration = Duration::from_millis(8);
 const EXIT_GRACE: Duration = Duration::from_millis(160);
 const COMMAND_CAPACITY: usize = 32;
 const CHUNK: usize = 8192;
+// A full UTF-8 frame, the previous batch, separator, start and usage
+// events, and up to two command-channel batches during one stall.
+const DELIVERY_EVENTS: usize = jsonrpc::MAX_FRAME_BYTES
+    .div_ceil(CHUNK - (char::MAX.len_utf8() - 1))
+    + 4
+    + 2 * COMMAND_CAPACITY;
+// One full frame plus the previous delta batch with String growth.
+const DELIVERY_BYTES: usize = jsonrpc::MAX_FRAME_BYTES + 2 * CHUNK;
 
 #[derive(Debug)]
 enum Fault {
@@ -103,6 +114,8 @@ pub(super) fn open(
         pid: session.pid.clone(),
         queued: VecDeque::new(),
         batch: None,
+        delivery: Delivery::default(),
+        delivery_budget: Some(COMMAND_CAPACITY),
         overflow_pending: false,
         prefer_output: false,
     };
@@ -146,6 +159,8 @@ struct Ui {
     pid: Arc<AtomicU32>,
     queued: VecDeque<Cmd>,
     batch: Option<(Instant, Event)>,
+    delivery: Delivery,
+    delivery_budget: Option<usize>,
     overflow_pending: bool,
     prefer_output: bool,
 }
@@ -170,6 +185,9 @@ impl Ui {
     }
 
     fn finish(&mut self, result: Result<()>) {
+        while let Some(event) = self.delivery.pop_front() {
+            self.send_terminal(event);
+        }
         if let Some((_, event)) = self.batch.take() {
             self.send_terminal(event);
         }
@@ -217,6 +235,9 @@ impl Ui {
     }
 
     fn step(&mut self, mut pipes: Option<&mut Pipes>, active: bool) -> Result<Dispatch> {
+        if let Some(cmd) = self.deliver(pipes.as_deref_mut(), active)? {
+            return self.command(Ok(cmd));
+        }
         let batch = timer(self.batch.as_ref().map(|(deadline, _)| *deadline));
         let reap = timer(pipes.as_deref_mut().and_then(|pipes| pipes.reap_at(active)));
         if batch.try_recv().is_ok() {
@@ -296,20 +317,78 @@ impl Ui {
         }
     }
 
+    // Stage at most one output handler's events plus the bounded command
+    // prefix handled during the stall. Multi-event handlers are bounded by
+    // their frame and protocol replay limits. Wait before the next frame
+    // with the client available to dispatch commands.
     fn send(&mut self, event: Event) -> Result<()> {
-        let streaming = matches!(
-            event,
-            Event::TextDelta(_)
-                | Event::ThinkingDelta(_)
-                | Event::ToolActivity { .. }
-                | Event::UsageUpdated(_)
-        );
-        loop {
-            if streaming && (self.overflow_pending || self.queued.contains(&Cmd::CancelTurn)) {
-                return Ok(());
+        let event = if self.delivery.events.is_empty() {
+            match self.events.try_send(event) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => return Err(Fault::Stop),
+                Err(TrySendError::Full(event)) => event,
             }
+        } else {
+            event
+        };
+        self.delivery.push(event)
+    }
+
+    fn deliver(&mut self, mut pipes: Option<&mut Pipes>, active: bool) -> Result<Option<Cmd>> {
+        while let Some((event, bytes)) = self.delivery.events.pop_front() {
+            match self.events.try_send(event) {
+                Ok(()) => {
+                    self.delivery.bytes -= bytes;
+                    continue;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.delivery.bytes -= bytes;
+                    return Err(Fault::Stop);
+                }
+                Err(TrySendError::Full(event)) => self.delivery.events.push_front((event, bytes)),
+            }
+            if self.delivery_budget.is_some()
+                && active
+                && pipes.as_deref().is_none_or(|pipes| pipes.status.is_none())
+            {
+                match self.cancel.try_recv() {
+                    Ok(()) => self.overflow_pending = true,
+                    Err(TryRecvError::Disconnected) => return Err(Fault::Stop),
+                    Err(TryRecvError::Empty) => {}
+                }
+                // Bound ordinary commands during one stall, with one FIFO
+                // escape through an already staged cancel and its prefix.
+                let command = if std::mem::take(&mut self.overflow_pending) {
+                    Some(Cmd::CancelTurn)
+                } else if self.delivery_budget.is_some_and(|budget| budget > 0)
+                    || self.queued.contains(&Cmd::CancelTurn)
+                {
+                    self.queued.pop_front()
+                } else {
+                    None
+                };
+                if let Some(cmd) = command {
+                    if cmd == Cmd::CancelTurn {
+                        self.delivery_budget = None;
+                        self.delivery.discard_deltas();
+                        self.batch = None;
+                    } else if let Some(budget) = &mut self.delivery_budget {
+                        *budget = budget.saturating_sub(1);
+                    }
+                    return Ok(Some(cmd));
+                }
+            }
+
+            let reap = timer(pipes.as_deref_mut().and_then(|pipes| pipes.reap_at(true)));
             select_biased! {
-                send(self.events, event) -> result => return result.map_err(|_| Fault::Stop),
+                recv(reap) -> _ => {
+                    if let Some(pipes) = pipes.as_deref_mut() {
+                        pipes.reap()?;
+                    }
+                },
+                send(self.events, self.delivery.pop_front().expect("pending event")) -> result => {
+                    result.map_err(|_| Fault::Stop)?;
+                },
                 recv(self.cancel) -> signal => {
                     signal.map_err(|_| Fault::Stop)?;
                     self.overflow_pending = true;
@@ -330,6 +409,9 @@ impl Ui {
                 },
             }
         }
+        self.delivery.events.shrink_to(COMMAND_CAPACITY);
+        self.delivery_budget = Some(COMMAND_CAPACITY);
+        Ok(None)
     }
 
     fn emit(&mut self, event: Event) -> Result<()> {
@@ -375,6 +457,153 @@ impl Ui {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Delivery {
+    events: VecDeque<(Event, usize)>,
+    bytes: usize,
+}
+
+impl Delivery {
+    fn push(&mut self, event: Event) -> Result<()> {
+        let bytes = event_heap_bytes(&event);
+        if self.events.len() == DELIVERY_EVENTS || bytes > DELIVERY_BYTES - self.bytes {
+            return Err(Fault::Local(AiError::QueueFull));
+        }
+        self.bytes += bytes;
+        self.events.push_back((event, bytes));
+        Ok(())
+    }
+
+    fn pop_front(&mut self) -> Option<Event> {
+        let (event, bytes) = self.events.pop_front()?;
+        self.bytes -= bytes;
+        Some(event)
+    }
+
+    fn discard_deltas(&mut self) {
+        self.events.retain(|(event, bytes)| {
+            if matches!(
+                event,
+                Event::TextDelta(_)
+                    | Event::ThinkingDelta(_)
+                    | Event::ToolActivity { .. }
+                    | Event::UsageUpdated(_)
+            ) {
+                self.bytes -= bytes;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn event_heap_bytes(event: &Event) -> usize {
+    fn optional(value: &Option<String>) -> usize {
+        value.as_ref().map_or(0, String::capacity)
+    }
+
+    fn array<T>(items: &Vec<T>, heap_bytes: impl FnMut(&T) -> usize) -> usize {
+        items.capacity() * size_of::<T>() + items.iter().map(heap_bytes).sum::<usize>()
+    }
+
+    match event {
+        Event::Connected {
+            session_id,
+            agent_name,
+            ..
+        } => session_id.capacity() + agent_name.capacity(),
+        Event::ConfigOptionsUpdated(options) => array(options, |option| {
+            let name = match &option.name {
+                ConfigName::Peer(name) => name.capacity(),
+                _ => 0,
+            };
+            let category = match &option.category {
+                ConfigCategory::Other(category) => category.capacity(),
+                _ => 0,
+            };
+            option.id.capacity()
+                + option.current_value.capacity()
+                + name
+                + category
+                + array(&option.choices, |choice| {
+                    let label = match &choice.label {
+                        ChoiceLabel::Peer(label) => label.capacity(),
+                        _ => 0,
+                    };
+                    choice.value.capacity()
+                        + label
+                        + optional(&choice.group)
+                        + optional(&choice.description)
+                })
+        }),
+        Event::CommandsUpdated(commands) => array(commands, |command| {
+            command.name.capacity()
+                + command.description.capacity()
+                + optional(&command.argument_hint)
+        }),
+        Event::SessionsListed(sessions) => array(sessions, |session| {
+            session.session_id.capacity() + session.title.capacity() + optional(&session.updated_at)
+        }),
+        Event::TurnStarted { turn_id } => optional(turn_id),
+        Event::TurnCompleted { session_id } => optional(session_id),
+        Event::CommandError { option_id, .. } => optional(option_id),
+        Event::TextDelta(text) | Event::ThinkingDelta(text) => text.capacity(),
+        Event::ToolActivity {
+            call_id,
+            name,
+            detail,
+            status,
+            input,
+            output,
+            ..
+        } => {
+            optional(call_id)
+                + name.capacity()
+                + detail.capacity()
+                + optional(status)
+                + optional(input)
+                + optional(output)
+        }
+        Event::ProposedEdit {
+            file,
+            old_text,
+            replacement,
+            ..
+        } => file.capacity() + optional(old_text) + replacement.capacity(),
+        Event::ApprovalRequested(request) => {
+            let title = match &request.title {
+                ApprovalTitle::Peer(title) => title.capacity(),
+                _ => 0,
+            };
+            request.request_id.capacity()
+                + title
+                + request.detail.capacity()
+                + array(&request.options, |option| {
+                    let label = match &option.label {
+                        ApprovalAction::Peer(label) => label.capacity(),
+                        _ => 0,
+                    };
+                    option.id.capacity() + label
+                })
+        }
+        Event::QuestionRequested(request) => {
+            request.request_id.capacity()
+                + request.prompt.capacity()
+                + array(&request.options, |option| {
+                    option.value.capacity()
+                        + option.label.capacity()
+                        + optional(&option.description)
+                })
+        }
+        Event::UsageUpdated(_)
+        | Event::TurnCancelled
+        | Event::SessionSwitchFailed(_)
+        | Event::Error(_)
+        | Event::Disconnected(_) => 0,
     }
 }
 
@@ -613,6 +842,8 @@ mod tests {
                 pid: Arc::default(),
                 queued: VecDeque::new(),
                 batch: None,
+                delivery: Delivery::default(),
+                delivery_budget: Some(COMMAND_CAPACITY),
                 overflow_pending: false,
                 prefer_output: false,
             },
@@ -643,6 +874,9 @@ mod tests {
         ui.events
             .send(Event::TurnCancelled)
             .expect("fill event queue");
+        // The command prefix still dispatches when the ordinary budget
+        // for this stall has already been spent.
+        ui.delivery_budget = Some(0);
         commands.send(Cmd::ListSessions).expect("stage command");
         commands.send(Cmd::CancelTurn).expect("send cancellation");
 
@@ -650,24 +884,96 @@ mod tests {
         thread::scope(move |scope| {
             scope.spawn(move || {
                 ui.send(Event::TextDelta("pending".into()))
-                    .expect("cancel blocked delta");
+                    .expect("stage blocked delta");
+                ui.emit(Event::CommandsUpdated(Vec::new()))
+                    .expect("stage command snapshot");
                 assert!(matches!(
                     ui.step(None, true),
                     Ok(Dispatch::Command(Cmd::ListSessions))
                 ));
+                ui.emit(Event::SessionsListed(Vec::new()))
+                    .expect("publish preceding command result");
                 assert!(matches!(
                     ui.step(None, true),
                     Ok(Dispatch::Command(Cmd::CancelTurn))
                 ));
                 done.send(()).expect("worker completed");
+                assert!(matches!(ui.deliver(None, true), Ok(None)));
             });
             result
                 .recv_timeout(WAIT)
                 .expect("cancel woke blocked worker");
             assert_eq!(events.try_recv(), Ok(Event::TurnCancelled));
-            assert!(events.try_recv().is_err());
+            assert_eq!(
+                events.recv_timeout(WAIT),
+                Ok(Event::CommandsUpdated(Vec::new()))
+            );
+            assert_eq!(
+                events.recv_timeout(WAIT),
+                Ok(Event::SessionsListed(Vec::new()))
+            );
             drop(commands);
         });
+    }
+
+    #[test]
+    fn deferred_delivery_caps_count_and_keeps_accepted_events() {
+        let (_commands, _overflow, mut ui, _events) = ui();
+        ui.events
+            .send(Event::TurnStarted { turn_id: None })
+            .expect("fill sink");
+        for index in 0..DELIVERY_EVENTS {
+            ui.send(Event::TurnStarted {
+                turn_id: Some(index.to_string()),
+            })
+            .expect("stage bounded event");
+        }
+        assert!(matches!(
+            ui.send(Event::TurnCancelled),
+            Err(Fault::Local(AiError::QueueFull))
+        ));
+        for index in 0..DELIVERY_EVENTS {
+            assert_eq!(
+                ui.delivery.pop_front(),
+                Some(Event::TurnStarted {
+                    turn_id: Some(index.to_string())
+                })
+            );
+        }
+        assert_eq!(ui.delivery.pop_front(), None);
+        assert_eq!(ui.delivery.bytes, 0);
+    }
+
+    #[test]
+    fn full_utf8_frame_fits_but_amplified_edit_paths_hit_the_byte_cap() {
+        let (_commands, _overflow, mut ui, _events) = ui();
+        ui.events.send(Event::TurnCancelled).expect("fill sink");
+        ui.delta(&"x".repeat(CHUNK), false).expect("previous batch");
+        let unit = "x𐀀";
+        let text = unit.repeat((jsonrpc::MAX_FRAME_BYTES - 1) / unit.len());
+        ui.delta(&text, false).expect("stage frame");
+        ui.flush().expect("final text chunk");
+        let mut delivered = 0;
+        while let Some(Event::TextDelta(delta)) = ui.delivery.pop_front() {
+            delivered += delta.len();
+        }
+        assert_eq!(delivered, CHUNK + text.len());
+
+        let file = PathBuf::from("x".repeat(DELIVERY_BYTES / 2));
+        let edit = || Event::ProposedEdit {
+            file: file.clone(),
+            old_text: None,
+            start_utf8: None,
+            end_utf8: None,
+            replacement: String::from("replacement"),
+        };
+        ui.send(edit()).expect("stage first edit");
+        assert!(matches!(
+            ui.send(edit()),
+            Err(Fault::Local(AiError::QueueFull))
+        ));
+        assert_eq!(ui.delivery.pop_front(), Some(edit()));
+        assert_eq!(ui.delivery.bytes, 0);
     }
 
     #[test]
@@ -686,22 +992,34 @@ mod tests {
         let (done, result) = bounded(1);
         thread::scope(move |scope| {
             scope.spawn(move || {
-                ui.send(Event::TextDelta("pending".into()))
-                    .expect("cancel blocked delta");
+                ui.delta("blocked delta", false).expect("stage batch");
+                ui.emit(Event::CommandsUpdated(Vec::new()))
+                    .expect("stage command snapshot");
+                ui.delta("pending batch", false).expect("stage later batch");
                 assert!(matches!(
                     ui.step(None, true),
                     Ok(Dispatch::Command(Cmd::CancelTurn))
                 ));
+                assert!(ui.batch.is_none());
+                assert_eq!(ui.delivery.events.len(), 1);
+                done.send(()).expect("worker dispatched cancellation");
                 assert!(matches!(
                     ui.step(None, true),
                     Ok(Dispatch::Command(Cmd::ListSessions))
                 ));
-                done.send(()).expect("worker completed");
+                done.send(()).expect("worker dispatched ordinary command");
             });
             result
                 .recv_timeout(WAIT)
                 .expect("overflow woke blocked worker");
             assert_eq!(events.try_recv(), Ok(Event::TurnCancelled));
+            assert_eq!(
+                events.recv_timeout(WAIT),
+                Ok(Event::CommandsUpdated(Vec::new()))
+            );
+            result
+                .recv_timeout(WAIT)
+                .expect("ordinary command followed cancellation");
             drop((commands, overflow));
         });
     }
@@ -749,7 +1067,9 @@ mod tests {
         let (stopped, acknowledged) = bounded(1);
         thread::scope(move |scope| {
             scope.spawn(move || {
-                let result = ui.send(Event::SessionsListed(Vec::new()));
+                ui.emit(Event::SessionsListed(Vec::new()))
+                    .expect("stage critical event");
+                let result = ui.deliver(None, false).map(|_| ());
                 assert!(matches!(result, Err(Fault::Stop)));
                 stopped.send(()).expect("acknowledge shutdown");
                 ui.finish(result);
@@ -761,6 +1081,10 @@ mod tests {
             assert_eq!(
                 events.recv_timeout(WAIT),
                 Ok(Event::TextDelta("batched".into()))
+            );
+            assert_eq!(
+                events.recv_timeout(WAIT),
+                Ok(Event::SessionsListed(Vec::new()))
             );
             assert_eq!(events.recv_timeout(WAIT), Ok(Event::Disconnected(None)));
             drop(commands);

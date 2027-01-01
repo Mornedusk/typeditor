@@ -457,10 +457,16 @@ fn native_profiles_only_offer_persistent_protocols() {
 }
 
 // A tiny standalone Rust peer: each '>' waits for one client frame, other
-// lines are responses or server requests. No account, network or Python needed.
+// lines are responses or server requests, with '!' for fixture synchronization.
 // A descendant retains a lock, proving that a disconnected UI kills the tree.
 const PEER: &str = r#"
-use std::{io::{self,BufRead,Write},fs::{self,File},thread,time::Duration,env,process};
+use std::{io::{self,BufRead,Write},fs::{self,File},path::Path,thread,time::Duration,env,process};
+fn write_updates()->io::Result<()>{
+    let updates=fs::read("updates")?;
+    let mut out=io::stdout().lock();
+    out.write_all(&updates)?;
+    out.flush()
+}
 fn main()->io::Result<()>{
     let args=env::args().skip(1).collect::<Vec<_>>();
     if args==["holder"]{
@@ -476,13 +482,14 @@ fn main()->io::Result<()>{
         fs::write("ready",[])?;
     } else {
         let mut holder=process::Command::new(env::current_exe()?).arg("holder").spawn()?;
-        while !std::path::Path::new("ready").exists(){
+        while !Path::new("ready").exists(){
             assert!(holder.try_wait()?.is_none());
             thread::sleep(Duration::from_millis(3))
         }
     }
     let mut log=File::options().create(true).append(true).open("trace")?;
     let mut input=io::stdin().lock().lines();
+    let mut burst=None;
     eprintln!("apiKey=FAKE_SENTINEL_WAVE7 Bearer sk-secret-123 token=xyz");
     for step in steps.lines(){
         match step.trim(){
@@ -492,6 +499,21 @@ fn main()->io::Result<()>{
             }
             ""|"!no-holder"=>{},
             "!exit"=>return Ok(()),
+            "!burst"=>{
+                // Keep stdin responsive even if stdout backs up.
+                burst=Some(thread::spawn(write_updates));
+            }
+            "!join-burst"=>burst.take().expect("burst").join().expect("burst writer")?,
+            "!write-updates"=>write_updates()?,
+            mark if let Some(path)=mark.strip_prefix("!mark ")=>{
+                log.flush()?;
+                File::create(path)?;
+            }
+            "!wait-exit"=>{
+                while !Path::new("exit-go").try_exists()? {
+                    thread::yield_now();
+                }
+            }
             line=>println!("{}",line),
         }
     }
@@ -1451,6 +1473,151 @@ fn codex_cancel_before_confirmation_interrupts_once_and_reuses_connection() -> i
     verify_teardown(&dir, s)
 }
 
+const CODEX_AUDIT_THREAD: &str = r#"
+>
+{"id":1,"result":{}}
+>
+>
+>
+>
+>
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[]}}
+{"id":5,"result":{"requirements":{"allowedSandboxModes":[]}}}
+{"id":4,"result":{"thread":{"id":"thread"}}}
+"#;
+
+#[test]
+fn codex_audit_regression_rejects_older_turn_frames_before_confirmation() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let steps = format!(
+        "{CODEX_AUDIT_THREAD}{}",
+        r#"
+>
+{"id":6,"result":{"turn":{"id":"A"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"A","delta":"real A"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"A","status":"completed"}}}
+>
+{"id":7,"result":{"turn":{"id":"B"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"B","delta":"real B"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"B","status":"completed"}}}
+>
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"A","delta":"STALE_A"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"A","status":"completed"}}}
+{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"A"}}}
+{"id":8,"result":{"turn":{"id":"C"}}}
+{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"C"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"C","delta":"real C"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"C","status":"completed"}}}
+>
+{"id":9,"result":{"data":[]}}
+"#
+    );
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    assert!(matches!(next(&s)?, E::Connected { session_id, .. } if session_id == "thread"));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    let pid = s.pid().expect("live Codex peer");
+    for (turn, text) in [("A", "real A"), ("B", "real B"), ("C", "real C")] {
+        send(&s, prompt(turn))?;
+        assert_eq!(
+            next(&s)?,
+            E::TurnStarted {
+                turn_id: Some(turn.into())
+            }
+        );
+        assert_eq!(next(&s)?, E::TextDelta(text.into()));
+        assert_eq!(
+            next(&s)?,
+            E::TurnCompleted {
+                session_id: Some("thread".into())
+            }
+        );
+        assert_eq!(s.pid(), Some(pid));
+    }
+    send(&s, C::ListSessions)?;
+    assert_eq!(next(&s)?, E::SessionsListed(vec![]));
+    assert_eq!(s.pid(), Some(pid));
+    let frames = trace(&dir, &s)?;
+    assert_eq!(
+        frames[6..]
+            .iter()
+            .map(|frame| frame["method"].as_str().expect("method"))
+            .collect::<Vec<_>>(),
+        ["turn/start", "turn/start", "turn/start", "thread/list"]
+    );
+    for frame in &frames[6..9] {
+        assert_eq!(frame["params"]["threadId"], "thread");
+    }
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn codex_audit_regression_replays_current_frames_after_retirement_saturation() -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    const COMPLETED_TURNS: u64 = 129;
+    let dir = TempDir::new()?;
+    let mut steps = String::from(CODEX_AUDIT_THREAD);
+    for index in 0..COMPLETED_TURNS {
+        let rpc_id = 6 + index;
+        writeln!(
+            steps,
+            r#">
+{{"id":{rpc_id},"result":{{"turn":{{"id":"old-{index}"}}}}}}
+{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"old-{index}","status":"completed"}}}}}}"#
+        )
+        .expect("write to String");
+    }
+    let omitted = COMPLETED_TURNS - 1;
+    let start_rpc_id = 6 + COMPLETED_TURNS;
+    let list_rpc_id = start_rpc_id + 1;
+    writeln!(
+        steps,
+        r#">
+{{"method":"item/agentMessage/delta","params":{{"threadId":"thread","turnId":"old-{omitted}","delta":"STALE_OMITTED"}}}}
+{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"old-{omitted}","status":"completed"}}}}}}
+{{"method":"turn/started","params":{{"threadId":"thread","turn":{{"id":"current"}}}}}}
+{{"method":"item/agentMessage/delta","params":{{"threadId":"thread","turnId":"current","delta":"real current"}}}}
+{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"current","status":"completed"}}}}}}
+{{"id":{start_rpc_id},"result":{{"turn":{{"id":"current"}}}}}}
+>
+{{"id":{list_rpc_id},"result":{{"data":[]}}}}"#
+    )
+    .expect("write to String");
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    assert!(matches!(next(&s)?, E::Connected { session_id, .. } if session_id == "thread"));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    let pid = s.pid().expect("live Codex peer");
+    let completed = E::TurnCompleted {
+        session_id: Some("thread".into()),
+    };
+    for index in 0..COMPLETED_TURNS {
+        send(&s, prompt("retire turn"))?;
+        assert_eq!(
+            next(&s)?,
+            E::TurnStarted {
+                turn_id: Some(format!("old-{index}"))
+            }
+        );
+        assert_eq!(next(&s)?, completed);
+    }
+    send(&s, prompt("current turn"))?;
+    assert_eq!(
+        next(&s)?,
+        E::TurnStarted {
+            turn_id: Some("current".into())
+        }
+    );
+    assert_eq!(next(&s)?, E::TextDelta("real current".into()));
+    assert_eq!(next(&s)?, completed);
+    send(&s, C::ListSessions)?;
+    assert_eq!(next(&s)?, E::SessionsListed(vec![]));
+    assert_eq!(s.pid(), Some(pid));
+    verify_teardown(&dir, s)
+}
+
 #[test]
 fn codex_skill_inputs_only_use_the_current_prompt() -> io::Result<()> {
     let dir = TempDir::new()?;
@@ -1630,23 +1797,24 @@ fn acp_idle_peer_eof_delivers_terminal_events_and_closes_receiver() -> io::Resul
     Ok(())
 }
 
-#[test]
-fn acp_active_exit_reaps_inherited_pipes_and_delivers_terminal_events_in_order() -> io::Result<()> {
-    use std::fmt::Write as _;
-
-    const EVENT_CAPACITY: usize = 128;
-    let dir = TempDir::new()?;
-    let mut steps = String::from(
-        r#"
+const ACP_EVENT_CAPACITY: usize = 128;
+const ACP_BURST_COUNT: usize = 2 * ACP_EVENT_CAPACITY;
+const ACP_EXIT_UPDATE_COUNT: usize = ACP_EVENT_CAPACITY + 2;
+const ACP_CONTROL_DEADLINE: Duration = Duration::from_millis(100);
+const ACP_ACTIVE_STEPS: &str = r#"
 >
 {"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}
 >
 {"id":2,"result":{"sessionId":"active"}}
 >
 {"method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"started"}}}}
-"#,
-    );
-    for index in 0..EVENT_CAPACITY {
+"#;
+
+fn acp_command_updates(count: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut updates = String::new();
+    for index in 0..count {
         let event = json!({
             "method": "session/update",
             "params": {
@@ -1657,28 +1825,49 @@ fn acp_active_exit_reaps_inherited_pipes_and_delivers_terminal_events_in_order()
                 }
             }
         });
-        writeln!(steps, "{event}").expect("write to String");
+        writeln!(updates, "{event}").expect("write to String");
     }
-    steps.push_str(">\n!exit\n");
+    updates
+}
+
+fn wait_for_acp_event_queue(s: &LiveSession) -> io::Result<()> {
+    begin_tool_turn(s)?;
+    assert_eq!(next(s)?, E::TextDelta("started".into()));
+    let events = events(s);
+    assert_eq!(events.capacity(), Some(ACP_EVENT_CAPACITY));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !events.is_full() {
+        assert!(
+            Instant::now() < deadline,
+            "peer updates filled only {} of {ACP_EVENT_CAPACITY} event slots",
+            events.len()
+        );
+        std::thread::yield_now();
+    }
+    Ok(())
+}
+
+fn assert_acp_command_update(event: E, index: usize) {
+    let E::CommandsUpdated(commands) = event else {
+        panic!("expected command update {index}, got {event:?}");
+    };
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].name, format!("command{index}"));
+}
+
+#[test]
+fn acp_active_exit_reaps_inherited_pipes_and_delivers_terminal_events_in_order() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let updates = acp_command_updates(ACP_EVENT_CAPACITY);
+    let steps = format!("{ACP_ACTIVE_STEPS}{updates}>\n!exit\n");
     let s = peer(&dir, DshHarness.default_profile(), &steps)?;
     let lease = fs::File::options()
         .read(true)
         .write(true)
         .open(dir.0.join("lease"))?;
     assert!(lease.try_lock().is_err());
-    begin_tool_turn(&s)?;
-    assert_eq!(next(&s)?, E::TextDelta("started".into()));
-
+    wait_for_acp_event_queue(&s)?;
     let events = events(&s);
-    assert_eq!(events.capacity(), Some(EVENT_CAPACITY));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !events.is_full() {
-        assert!(
-            Instant::now() < deadline,
-            "peer updates did not fill the event queue"
-        );
-        std::thread::yield_now();
-    }
     // Let the launcher exit with the inherited pipes still open and the sink full.
     send(&s, C::ListSessions)?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1690,17 +1879,116 @@ fn acp_active_exit_reaps_inherited_pipes_and_delivers_terminal_events_in_order()
         std::thread::yield_now();
     }
     assert!(events.is_full());
-    for index in 0..EVENT_CAPACITY {
-        let E::CommandsUpdated(commands) = next(&s)? else {
-            panic!("queue lost an update before terminal delivery")
-        };
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].name, format!("command{index}"));
+    for index in 0..ACP_EVENT_CAPACITY {
+        assert_acp_command_update(next(&s)?, index);
     }
     assert_eq!(next(&s)?, E::Error(AiError::ProcessExit(Some(0))));
     assert_eq!(next(&s)?, E::Disconnected(None));
     assert_eq!(
         events.recv_timeout(Duration::from_secs(5)),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(s.pid(), None);
+    Ok(())
+}
+
+#[test]
+fn acp_audit_regression_cancel_reaches_peer_while_event_queue_is_full() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    fs::write(dir.0.join("updates"), acp_command_updates(ACP_BURST_COUNT))?;
+    let steps = format!(
+        r#"{ACP_ACTIVE_STEPS}
+!burst
+>
+!mark cancel-logged
+!join-burst
+{{"id":3,"result":{{"stopReason":"cancelled"}}}}
+"#
+    );
+    let s = peer(&dir, DshHarness.default_profile(), &steps)?;
+    wait_for_acp_event_queue(&s)?;
+    let pid = s.pid().expect("live Dsh peer");
+    let marker = dir.0.join("cancel-logged");
+    assert!(!marker.try_exists()?);
+
+    let started = Instant::now();
+    s.cancel_turn();
+    let mut acknowledged = marker.try_exists()?;
+    while !acknowledged && started.elapsed() < ACP_CONTROL_DEADLINE {
+        std::thread::yield_now();
+        acknowledged = marker.try_exists()?;
+    }
+    let elapsed = started.elapsed();
+    let queued = events(&s).len();
+    eprintln!(
+        "Dsh cancel to peer acknowledgment {elapsed:?} (acknowledged={acknowledged}, queued={queued}/{ACP_EVENT_CAPACITY}, burst={ACP_BURST_COUNT})"
+    );
+    assert!(acknowledged && elapsed < ACP_CONTROL_DEADLINE);
+    assert_eq!(queued, ACP_EVENT_CAPACITY);
+    assert_eq!(s.pid(), Some(pid));
+    let frames = trace(&dir, &s)?;
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[2]["method"], "session/prompt");
+    assert_eq!(
+        frames[3],
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"active"}})
+    );
+
+    for index in 0..ACP_BURST_COUNT {
+        assert_acp_command_update(next(&s)?, index);
+    }
+    assert_eq!(next(&s)?, E::TurnCancelled);
+    assert_eq!(s.pid(), Some(pid));
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn acp_audit_regression_reaps_launcher_and_holder_while_event_queue_is_full() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.0.join("updates"),
+        acp_command_updates(ACP_EXIT_UPDATE_COUNT),
+    )?;
+    let steps =
+        format!("{ACP_ACTIVE_STEPS}!write-updates\n!mark updates-written\n!wait-exit\n!exit\n");
+    let s = peer(&dir, DshHarness.default_profile(), &steps)?;
+    let lease = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.0.join("lease"))?;
+    assert!(lease.try_lock().is_err());
+    wait_for_acp_event_queue(&s)?;
+    let written = dir.0.join("updates-written");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !written.try_exists()? {
+        assert!(Instant::now() < deadline, "peer did not flush the burst");
+        std::thread::yield_now();
+    }
+    assert!(events(&s).is_full());
+    assert!(s.pid().is_some());
+
+    let started = Instant::now();
+    fs::File::create(dir.0.join("exit-go"))?;
+    let mut reaped = s.pid().is_none() && lease.try_lock().is_ok();
+    while !reaped && started.elapsed() < ACP_CONTROL_DEADLINE {
+        std::thread::yield_now();
+        reaped = s.pid().is_none() && lease.try_lock().is_ok();
+    }
+    let elapsed = started.elapsed();
+    let queued = events(&s).len();
+    eprintln!(
+        "Dsh exit trigger to PID cleared and descendant lease acquired {elapsed:?} (reaped={reaped}, queued={queued}/{ACP_EVENT_CAPACITY}, written={ACP_EXIT_UPDATE_COUNT})"
+    );
+    assert!(reaped && elapsed < ACP_CONTROL_DEADLINE);
+    assert_eq!(queued, ACP_EVENT_CAPACITY);
+
+    for index in 0..ACP_EXIT_UPDATE_COUNT {
+        assert_acp_command_update(next(&s)?, index);
+    }
+    assert_eq!(next(&s)?, E::Error(AiError::ProcessExit(Some(0))));
+    assert_eq!(next(&s)?, E::Disconnected(None));
+    assert_eq!(
+        events(&s).recv_timeout(Duration::from_secs(5)),
         Err(crossbeam_channel::RecvTimeoutError::Disconnected)
     );
     assert_eq!(s.pid(), None);

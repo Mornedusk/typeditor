@@ -698,6 +698,62 @@ impl Workbench {
                 self.finish_turn(Some(message), w, cx);
             }
             _ if self.live.switching => {}
+            Ev::HistoryLoaded(turns) => {
+                let chat = &mut self.assistant.chat;
+                let replacing = !chat.messages.is_empty();
+                // Rejected image recovery still refers to its local transcript row.
+                if chat.running()
+                    || (replacing && chat.images.loading())
+                    || chat.messages.iter().any(|m| m.unaccepted)
+                    || chat
+                        .messages
+                        .iter()
+                        .filter(|m| m.completed.is_some())
+                        .count()
+                        >= turns.len()
+                {
+                    retire(turns, cx);
+                    return;
+                }
+                let now = Instant::now();
+                let messages = turns
+                    .into_iter()
+                    .map(|turn| Message::from_history(turn, now))
+                    .collect();
+                let previous = std::mem::replace(&mut chat.messages, messages);
+                self.live.handoff_pending = false;
+                chat.scroll.reset(chat.messages.len());
+                chat.scroll.set_follow_mode(FollowMode::Tail);
+                if replacing {
+                    retire(previous, cx);
+                    // In-flight math plans and row callbacks refer to the old indices.
+                    self.live.generation += 1;
+                    chat.selection_segment = None;
+                    self.assistant.review.selection = None;
+                    self.assistant.review.drag_start = None;
+                    chat.math.clear(w, cx);
+                    chat.images.retire(Some(w), cx);
+                    self.motion.reset_assistant();
+                    self.sync_chat_images(w, cx);
+                }
+                // Visible rows prepare math again when the list renders.
+                self.notify_assistant(cx);
+            }
+            Ev::FileEdited(record) => {
+                if self.live.connected()
+                    && self.assistant.chat.running()
+                    && self
+                        .live
+                        .preparing
+                        .as_ref()
+                        .is_none_or(|pending| pending.steer)
+                {
+                    self.ai_file_edited(*record, w, cx);
+                    self.rescan_chat_files(w, cx);
+                } else {
+                    retire(record, cx);
+                }
+            }
             Ev::ConfigOptionsUpdated(options) => {
                 let snap = &mut self.live.snapshot;
                 if snap.options != options {
@@ -1914,6 +1970,86 @@ fn newer_editor_revision_during_save_allows_dispatch_and_preserves_both_drafts()
             assert_eq!(row.prompt.plain.as_ref(), "original draft");
             assert!(s.assistant.chat.followups.is_empty());
         });
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn history_replay_preserves_pending_and_decoded_draft_images() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use typeditor_ai::{HistorySegment, HistoryTurn};
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Hello");
+    let first = dir.0.join("first.png");
+    let second = dir.0.join("second.png");
+    for (path, color) in [(&first, [20, 30, 40, 255]), (&second, [50, 60, 70, 255])] {
+        ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba(color))
+            .save(path)
+            .unwrap();
+    }
+    let history = |len| {
+        Ev::HistoryLoaded(
+            (0..len)
+                .map(|i| HistoryTurn {
+                    prompt: format!("Prompt {i}"),
+                    segments: vec![HistorySegment::Text(format!("Reply {i}"))],
+                })
+                .collect(),
+        )
+    };
+    let generation = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.test_live(w, cx);
+            s.assistant.open = true;
+            s.live.snapshot.caps.supports_images = true;
+            let generation = s.live.generation;
+            assert!(s.assistant.chat.messages.is_empty());
+            s.attach_chat_images(vec![first], w, cx);
+            assert!(s.assistant.chat.images.loading());
+            s.consume(history(1), w, cx);
+            assert_eq!(s.live.generation, generation);
+            assert_eq!(s.assistant.chat.messages.len(), 1);
+            assert!(s.assistant.chat.images.loading());
+            generation
+        })
+    });
+    v.run_until_parked();
+    let first_attachment = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(s.assistant.chat.images.draft.len(), 1);
+            let first_attachment = s.assistant.chat.images.draft[0].attachment().clone();
+            s.attach_chat_images(vec![second], w, cx);
+            assert!(s.assistant.chat.images.loading());
+            s.consume(history(2), w, cx);
+            assert_eq!(s.live.generation, generation);
+            assert_eq!(s.assistant.chat.messages.len(), 1);
+            assert!(s.assistant.chat.images.loading());
+            first_attachment
+        })
+    });
+    v.run_until_parked();
+    let second_attachment = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let draft = &s.assistant.chat.images.draft;
+            assert_eq!(draft.len(), 2);
+            assert_eq!(draft[0].attachment(), &first_attachment);
+            let second_attachment = draft[1].attachment().clone();
+            assert_ne!(first_attachment.bytes, second_attachment.bytes);
+            assert!(!s.assistant.chat.images.loading());
+            s.consume(history(2), w, cx);
+            assert_eq!(s.live.generation, generation + 1);
+            assert_eq!(s.assistant.chat.messages.len(), 2);
+            second_attachment
+        })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let draft = &shell.read(cx).assistant.chat.images.draft;
+        assert_eq!(draft.len(), 2);
+        assert_eq!(draft[0].attachment(), &first_attachment);
+        assert_eq!(draft[1].attachment(), &second_attachment);
     });
     app.quit();
 }

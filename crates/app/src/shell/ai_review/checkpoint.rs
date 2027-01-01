@@ -1,17 +1,142 @@
 use super::*;
 use std::{
+    borrow::Cow,
     fs,
     io::{self, Read},
     path::Component,
     sync::Weak,
     time::SystemTime,
 };
+use typeditor_ai::FileEditRecord;
 use typeditor_core::vfs::{IGNORED_TREE_DIRS, canonical_root};
 
 pub(super) const FILE_TEXT_LIMIT: u64 = 4 << 20;
 // Keep peer hints and retained missing targets within the same budget.
 pub(super) const PATH_LIMIT: usize = 4096;
 const PATH_BYTES_LIMIT: usize = 4096;
+
+#[derive(Default)]
+pub(super) struct EditRecords {
+    records: VecDeque<Edit>,
+    bytes: u64,
+}
+
+struct Edit {
+    request: Request,
+    path: String,
+    before: BeforeEdit,
+}
+
+enum BeforeEdit {
+    Text(String),
+    Absent,
+    Diff(String),
+}
+
+impl EditRecords {
+    pub(super) fn push(
+        &mut self,
+        request: Request,
+        record: &mut FileEditRecord,
+        in_flight: (usize, u64),
+    ) {
+        let diff = if record.created {
+            None
+        } else {
+            record.unified_diff.as_ref()
+        };
+        let payload = record.old_text.as_ref().or(diff);
+        let len = payload.map_or(0, String::len) as u64;
+        let cost = len + record.path.len() as u64 + size_of::<Edit>() as u64;
+        if (payload.is_some() || record.created)
+            && !record.path.is_empty()
+            && record.path.len() <= PATH_BYTES_LIMIT
+            && !record.path.contains('\0')
+            && len <= FILE_TEXT_LIMIT
+            && self.records.len() + in_flight.0 < PATH_LIMIT
+            && self.bytes + in_flight.1 + cost <= media::TEXT_LIMIT
+        {
+            let before = if let Some(text) = record.old_text.take() {
+                Some(BeforeEdit::Text(text))
+            } else if record.created {
+                Some(BeforeEdit::Absent)
+            } else {
+                record.unified_diff.take().map(BeforeEdit::Diff)
+            };
+            if let Some(before) = before {
+                self.records.push_back(Edit {
+                    request,
+                    path: std::mem::take(&mut record.path),
+                    before,
+                });
+                self.bytes += cost;
+            }
+        }
+    }
+
+    pub(super) fn size(&self) -> (usize, u64) {
+        (self.records.len(), self.bytes)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub(super) fn prepend(&mut self, mut earlier: Self) {
+        self.bytes += earlier.bytes;
+        while let Some(edit) = earlier.records.pop_back() {
+            self.records.push_front(edit);
+        }
+    }
+
+    pub(super) fn contains(&self, request: Request) -> bool {
+        self.records
+            .binary_search_by_key(&request.serial, |edit| edit.request.serial)
+            .is_ok()
+    }
+
+    pub(super) fn first(&self) -> Option<Request> {
+        self.records.front().map(|edit| edit.request)
+    }
+
+    pub(super) fn take_through(&mut self, request: Option<Request>) -> Self {
+        let end = request.map_or(self.records.len(), |request| {
+            self.records
+                .partition_point(|edit| edit.request.serial <= request.serial)
+        });
+        self.drain(..end)
+    }
+
+    pub(super) fn remove(&mut self, request: Request) -> Self {
+        let start = self
+            .records
+            .partition_point(|edit| edit.request.serial < request.serial);
+        let end = start
+            + self
+                .records
+                .range(start..)
+                .take_while(|edit| edit.request == request)
+                .count();
+        self.drain(start..end)
+    }
+
+    fn drain(&mut self, range: impl std::ops::RangeBounds<usize>) -> Self {
+        let records = self.records.drain(range).collect::<VecDeque<_>>();
+        let bytes = records.iter().map(Edit::size).sum();
+        self.bytes -= bytes;
+        Self { records, bytes }
+    }
+}
+
+impl Edit {
+    fn size(&self) -> u64 {
+        let payload = match &self.before {
+            BeforeEdit::Text(text) | BeforeEdit::Diff(text) => text.len(),
+            BeforeEdit::Absent => 0,
+        };
+        (payload + self.path.len() + size_of::<Self>()) as u64
+    }
+}
 
 pub(super) type FrozenFiles = Box<dyn FnOnce() -> Vec<(PathBuf, typst::foundations::Bytes)> + Send>;
 
@@ -39,12 +164,19 @@ pub(super) enum Target {
 
 pub(super) type Targets = BTreeMap<PathBuf, Target>;
 
+#[derive(Clone, Copy)]
+enum Origin {
+    Inferred,
+    Absent,
+}
+
 #[derive(Clone)]
 pub(super) struct Sources {
     pub(super) cursor: u64,
     since: SystemTime,
     stamps: BTreeMap<PathBuf, project::DiskStamp>,
     targets: Targets,
+    origins: BTreeMap<PathBuf, Origin>,
 }
 
 impl Sources {
@@ -60,6 +192,7 @@ impl Sources {
             since,
             stamps: BTreeMap::new(),
             targets: BTreeMap::new(),
+            origins: BTreeMap::new(),
         };
         let mut disk = Snapshot::new();
         let mut local = BTreeMap::new();
@@ -105,6 +238,134 @@ impl Sources {
         }
     }
 
+    pub(super) fn confirm(&mut self, path: &Path) {
+        self.origins.remove(path);
+    }
+
+    pub(super) fn observe_edits(
+        &mut self,
+        root: &Path,
+        lease: &Weak<()>,
+        model: &mut Model,
+        edits: &EditRecords,
+        request: Option<Request>,
+        resets: &BTreeSet<PathBuf>,
+    ) -> io::Result<bool> {
+        if edits.is_empty() {
+            return Ok(false);
+        }
+        check_root(root, lease)?;
+        // Keep each path's evidence in delivery order, with one disk sample
+        // even when several edits to that file arrived during a busy scan.
+        let mut indices = BTreeMap::new();
+        let mut grouped = Vec::<(PathBuf, Vec<&BeforeEdit>)>::new();
+        for edit in edits
+            .records
+            .iter()
+            .filter(|edit| Some(edit.request) == request)
+        {
+            let path = root.join(&edit.path);
+            if !eligible_path(root, &path)
+                || matches!(&edit.before, BeforeEdit::Text(text) if !looks_like_text(text.as_bytes()))
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            let key = windows_path_key(&path).unwrap_or_else(|| path.clone());
+            #[cfg(not(windows))]
+            let key = path.clone();
+            let index = *indices.entry(key).or_insert(grouped.len());
+            if index == grouped.len() {
+                grouped.push((path, Vec::new()));
+            }
+            grouped[index].1.push(&edit.before);
+        }
+
+        let mut left = media::TEXT_LIMIT.saturating_sub(snapshot_size(model.disk()));
+        let mut originals = media::TEXT_LIMIT.saturating_sub(model.review_baseline_size());
+        let mut read_budget = media::TEXT_LIMIT;
+        let mut reverse_budget = media::TEXT_LIMIT;
+        let mut applied = false;
+        #[cfg(windows)]
+        let mut missing_keys = None;
+        for (path, records) in grouped {
+            check_lease(lease)?;
+            let (path, current) = match read_text(root, &path, &mut read_budget) {
+                Ok(ReadText::Text(text, _, real)) => (real, Some(text)),
+                Ok(ReadText::Missing(path)) => {
+                    #[cfg(windows)]
+                    let path = missing_keys
+                        .get_or_insert_with(|| {
+                            model
+                                .disk()
+                                .keys()
+                                .chain(model.deleted_paths())
+                                .chain(model.newly_saved_paths())
+                                .chain(self.origins.keys())
+                                .filter_map(|path| Some((windows_path_key(path)?, path.clone())))
+                                .collect::<BTreeMap<_, _>>()
+                        })
+                        .get(&windows_path_key(&path).unwrap_or_else(|| path.clone()))
+                        .cloned()
+                        .unwrap_or(path);
+                    (path, None)
+                }
+                Ok(ReadText::Unavailable) | Err(_) => continue,
+            };
+            let old = model.disk().get(&path);
+            if matches!(old, Some(DiskText::Excluded)) {
+                continue;
+            }
+            let cost = path_size(&path);
+            let available = left + old.map_or(0, |entry| cost + text_size(entry));
+            let next_cost = current.as_ref().map_or(0, |text| cost + text.len() as u64);
+            if next_cost > available {
+                continue;
+            }
+            let origin = self.origins.get(&path);
+            let known = model.is_saving(&path)
+                || matches!(origin, Some(Origin::Absent))
+                || (!matches!(origin, Some(Origin::Inferred))
+                    && (old.is_some() || model.has_row(&path)));
+            let baseline = if known {
+                None
+            } else {
+                let Some(before) = edit_baseline(current.as_deref(), &records, &mut reverse_budget)
+                else {
+                    continue;
+                };
+                let previous_cost = cost + before.as_ref().map_or(0, |text| text.len() as u64);
+                if previous_cost > originals {
+                    continue;
+                }
+                originals -= previous_cost;
+                Some(before.map(Arc::from))
+            };
+            let absent = current.is_none()
+                && (matches!(baseline, Some(None)) || matches!(origin, Some(Origin::Absent)));
+            let unchanged_open = self.stamps.get(&path).is_some_and(|stamp| {
+                current
+                    .as_deref()
+                    .is_some_and(|text| *stamp == project::DiskStamp::new(text))
+                    && !model.is_saving(&path)
+            });
+            if unchanged_open && !resets.contains(&path) {
+                continue;
+            }
+            self.targets.remove(&path);
+            if absent && (origin.is_some() || self.origins.len() < PATH_LIMIT) {
+                self.origins.insert(path.clone(), Origin::Absent);
+            } else {
+                self.origins.remove(&path);
+            }
+            self.stamps.remove(&path);
+            left = available - next_cost;
+            applied |= model.observe_edit(path, current, baseline, unchanged_open);
+        }
+        check_lease(lease)?;
+        Ok(applied)
+    }
+
     pub(super) fn add_targets(
         &mut self,
         root: &Path,
@@ -140,10 +401,7 @@ impl Sources {
         model: &mut super::Model,
         reset: &BTreeSet<PathBuf>,
     ) -> io::Result<()> {
-        check_lease(lease)?;
-        if !same_path(root, &canonical_root(root)?) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        check_root(root, lease)?;
         self.observe_with_budget(root, lease, model, reset, media::TEXT_LIMIT)
     }
 
@@ -201,7 +459,7 @@ impl Sources {
                         };
                         retain_text(&mut disk, path, entry, &mut left);
                     }
-                    Ok(ReadText::Missing) => {
+                    Ok(ReadText::Missing(_)) => {
                         self.stamps.remove(path);
                         left += cost;
                     }
@@ -227,17 +485,27 @@ impl Sources {
             }
             match sample_text(root, path, left - path_size(path)) {
                 Ok(ReadText::Text(text, born, real)) => {
-                    let created = match evidence {
-                        Target::Created => born.is_none_or(|time| time >= self.since),
-                        Target::Added => born.is_some_and(|time| time >= self.since),
-                        Target::Missing => true,
-                        Target::Reported if born.is_some_and(|time| time >= self.since) => {
-                            return true;
-                        }
-                        Target::Reported => false,
-                    };
+                    let origin = self.origins.get(&real);
+                    if origin.is_none() && self.origins.len() == PATH_LIMIT {
+                        return true;
+                    }
+                    let created = matches!(origin, Some(Origin::Absent))
+                        || match evidence {
+                            Target::Created => born.is_none_or(|time| time >= self.since),
+                            Target::Added => born.is_some_and(|time| time >= self.since),
+                            Target::Missing => true,
+                            Target::Reported if born.is_some_and(|time| time >= self.since) => {
+                                return true;
+                            }
+                            Target::Reported => false,
+                        };
                     let entry = DiskText::Text(text);
                     if !disk.contains_key(&real) {
+                        if matches!(origin, Some(Origin::Absent)) {
+                            self.origins.remove(&real);
+                        } else {
+                            self.origins.insert(real.clone(), Origin::Inferred);
+                        }
                         if !created {
                             seeds.insert(real.clone(), entry.clone());
                         }
@@ -246,8 +514,8 @@ impl Sources {
                     }
                     false
                 }
-                Ok(ReadText::Missing) if matches!(evidence, Target::Created) => false,
-                Ok(ReadText::Missing) => {
+                Ok(ReadText::Missing(_)) if matches!(evidence, Target::Created) => false,
+                Ok(ReadText::Missing(_)) => {
                     *evidence = Target::Missing;
                     true
                 }
@@ -410,7 +678,7 @@ fn eligible_path(root: &Path, path: &Path) -> bool {
             .is_some_and(is_staging_file)
 }
 
-fn path_size(path: &Path) -> u64 {
+pub(super) fn path_size(path: &Path) -> u64 {
     (path.as_os_str().len() + size_of::<(PathBuf, DiskText)>()) as u64
 }
 
@@ -421,6 +689,40 @@ fn bounded_text(text: &str, left: &mut u64) -> DiskText {
     }
     *left -= len;
     DiskText::Text(Arc::from(text))
+}
+
+fn edit_baseline<'a>(
+    current: Option<&'a str>,
+    records: &[&'a BeforeEdit],
+    budget: &mut u64,
+) -> Option<Option<Cow<'a, str>>> {
+    let checked =
+        |text: &str| text.len() as u64 <= FILE_TEXT_LIMIT && looks_like_text(text.as_bytes());
+    let exact = |record: &'a BeforeEdit| match record {
+        BeforeEdit::Text(text) => checked(text).then_some(Some(Cow::Borrowed(text.as_str()))),
+        BeforeEdit::Absent => Some(None),
+        BeforeEdit::Diff(_) => None,
+    };
+    let pivot = records
+        .iter()
+        .position(|record| !matches!(record, BeforeEdit::Diff(_)));
+    let (prefix, mut before) = if let Some(pivot) = pivot {
+        (&records[..pivot], exact(records[pivot])?)
+    } else {
+        (records, current.map(Cow::Borrowed))
+    };
+    for record in prefix.iter().rev() {
+        let BeforeEdit::Diff(diff) = record else {
+            return None;
+        };
+        let cost = (diff.len() + before.as_ref().map_or(0, |text| text.len())) as u64;
+        *budget = budget.checked_sub(cost)?;
+        before = super::reverse::baseline(before.as_deref(), diff)?.map(Cow::Owned);
+        if !before.as_deref().is_none_or(checked) {
+            return None;
+        }
+    }
+    Some(before)
 }
 
 fn text_size(entry: &DiskText) -> u64 {
@@ -460,17 +762,17 @@ fn retain_text(disk: &mut Snapshot, path: &Path, entry: DiskText, left: &mut u64
 
 enum ReadText {
     Text(Arc<str>, Option<SystemTime>, PathBuf),
-    Missing,
+    Missing(PathBuf),
     Unavailable,
 }
 
-fn sample_text(root: &Path, path: &Path, left: u64) -> io::Result<ReadText> {
-    read_text(root, path, left).inspect_err(|error| {
+fn sample_text(root: &Path, path: &Path, mut left: u64) -> io::Result<ReadText> {
+    read_text(root, path, &mut left).inspect_err(|error| {
         tracing::debug!(%error, ?path, "could not read AI review path");
     })
 }
 
-fn read_text(root: &Path, path: &Path, left: u64) -> io::Result<ReadText> {
+fn read_text(root: &Path, path: &Path, left: &mut u64) -> io::Result<ReadText> {
     if !eligible_path(root, path) {
         return Ok(ReadText::Unavailable);
     }
@@ -486,11 +788,18 @@ fn read_text(root: &Path, path: &Path, left: u64) -> io::Result<ReadText> {
                 .take_while(|parent| same_path(root, parent) || in_workspace(root, parent))
             {
                 match canonical_root(parent) {
-                    Ok(real) if same_path(parent, &real) => return Ok(ReadText::Missing),
+                    Ok(real)
+                        if same_path(parent, &real) && fs::symlink_metadata(parent)?.is_dir() =>
+                    {
+                        let relative = path.strip_prefix(parent).map_err(io::Error::other)?;
+                        return Ok(ReadText::Missing(real.join(relative)));
+                    }
                     Ok(_) => return Ok(ReadText::Unavailable),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        if fs::symlink_metadata(parent).is_ok() {
-                            return Ok(ReadText::Unavailable);
+                        match fs::symlink_metadata(parent) {
+                            Ok(_) => return Ok(ReadText::Unavailable),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error),
                         }
                     }
                     Err(error) => return Err(error),
@@ -500,7 +809,7 @@ fn read_text(root: &Path, path: &Path, left: u64) -> io::Result<ReadText> {
         }
         Err(error) => return Err(error),
     };
-    let limit = FILE_TEXT_LIMIT.min(left);
+    let limit = FILE_TEXT_LIMIT.min(*left);
     if meta.len() > limit {
         return Ok(ReadText::Unavailable);
     }
@@ -522,9 +831,10 @@ fn read_text(root: &Path, path: &Path, left: u64) -> io::Result<ReadText> {
     {
         return Ok(ReadText::Unavailable);
     }
+    *left -= meta.len();
     let mut bytes = Vec::new();
-    (&file).take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit
+    (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != meta.len()
         || !super::actions::same_disk_file(&meta, &file.metadata()?)?
         || !super::actions::same_disk_file(&meta, &fs::symlink_metadata(path)?)?
         || !same_path(path, &canonical_root(path)?)
@@ -571,6 +881,14 @@ fn check_lease(lease: &Weak<()>) -> io::Result<()> {
     Ok(())
 }
 
+fn check_root(root: &Path, lease: &Weak<()>) -> io::Result<()> {
+    check_lease(lease)?;
+    if !same_path(root, &canonical_root(root)?) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
 fn is_staging_file(name: &str) -> bool {
     name.starts_with(".typeditor-ai-revert-") && name.ends_with(".tmp")
         // VFS saves use the default tempfile::NamedTempFile prefix and suffix.
@@ -609,6 +927,170 @@ pub(super) fn rope_matches(rope: &Rope, text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::shell::tests::Temp;
+
+    const EDIT_REQUEST: Request = Request {
+        serial: 1,
+        turn: 0,
+        generation: 0,
+    };
+
+    fn edit(path: &str, old: Option<&str>, diff: Option<&str>, created: bool) -> FileEditRecord {
+        FileEditRecord {
+            path: path.to_owned(),
+            old_text: old.map(str::to_owned),
+            new_text: None,
+            unified_diff: diff.map(str::to_owned),
+            created,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn protocol_corrects_generic_observations_and_retains_the_first_baseline() -> io::Result<()> {
+        let tmp = Temp::new();
+        let root = canonical_root(&tmp.0)?;
+        let seeded = root.join("seeded.typ");
+        let inferred = root.join("inferred.typ");
+        let frozen = root.join("main.typ");
+        let (mut sources, disk, open) = Sources::freeze(
+            &root,
+            0,
+            SystemTime::now(),
+            Box::new(Vec::new),
+            vec![OpenText {
+                path: frozen.clone(),
+                rope: Rope::from("local baseline"),
+                stamp: project::DiskStamp::new("old disk"),
+            }],
+        );
+        let mut model = Model::default();
+        model.start(disk, open);
+        let active = Arc::new(());
+        let lease = Arc::downgrade(&active);
+        let resets = BTreeSet::new();
+        fs::write(&seeded, "agent")?;
+        fs::write(&inferred, "new from agent")?;
+        fs::write(&frozen, "agent on disk")?;
+        sources.since = SystemTime::UNIX_EPOCH;
+        sources.add_targets(&root, [(inferred.clone(), Target::Created)]);
+        sources.observe(&root, &lease, &mut model, &resets)?;
+        assert!(model.row_refs()[&inferred].baseline.is_none());
+        sources.since = SystemTime::now() + std::time::Duration::from_secs(1);
+        sources.add_targets(&root, [(seeded.clone(), Target::Reported)]);
+        sources.observe(&root, &lease, &mut model, &resets)?;
+        assert!(!model.has_row(&seeded));
+
+        let mut edits = EditRecords::default();
+        for mut record in [
+            edit("seeded.typ", Some(""), None, true),
+            edit("seeded.typ", Some("intermediate"), None, false),
+            edit("inferred.typ", Some("prior contents"), None, false),
+            edit("main.typ", Some("peer baseline"), None, false),
+        ] {
+            edits.push(EDIT_REQUEST, &mut record, (0, 0));
+        }
+        assert!(sources.observe_edits(
+            &root,
+            &lease,
+            &mut model,
+            &edits,
+            Some(EDIT_REQUEST),
+            &resets
+        )?);
+        let rows = model.row_refs();
+        assert_eq!(rows[&seeded].baseline.as_deref(), Some(""));
+        assert_eq!(rows[&inferred].baseline.as_deref(), Some("prior contents"));
+        assert_eq!(rows[&frozen].baseline.as_deref(), Some("local baseline"));
+        fs::write(&seeded, "agent again")?;
+        let mut edits = EditRecords::default();
+        edits.push(
+            EDIT_REQUEST,
+            &mut edit("seeded.typ", Some("agent"), None, false),
+            (0, 0),
+        );
+        assert!(sources.observe_edits(
+            &root,
+            &lease,
+            &mut model,
+            &edits,
+            Some(EDIT_REQUEST),
+            &resets
+        )?);
+        assert_eq!(model.row_refs()[&seeded].baseline.as_deref(), Some(""));
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn protocol_reverses_ordered_patches_and_rejects_unavailable_paths() -> io::Result<()> {
+        let tmp = Temp::new();
+        let root = canonical_root(&tmp.0)?;
+        fs::write(root.join("chain.typ"), "last\n")?;
+        fs::write(root.join("binary.typ"), b"text\0bytes")?;
+        fs::File::create(root.join("large.typ"))?.set_len(FILE_TEXT_LIMIT + 1)?;
+        fs::create_dir(root.join("directory.typ"))?;
+        #[cfg(unix)]
+        let other = Temp::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&other.0, root.join("outside"))?;
+            symlink(other.0.join("absent"), root.join("dangling"))?;
+        }
+        let (mut sources, disk, open) =
+            Sources::freeze(&root, 0, SystemTime::now(), Box::new(Vec::new), Vec::new());
+        let mut model = Model::default();
+        model.start(disk, open);
+        let active = Arc::new(());
+        let lease = Arc::downgrade(&active);
+        let mut edits = EditRecords::default();
+        let chain = root.join("chain.typ");
+        for mut record in [
+            edit(
+                "chain.typ",
+                None,
+                Some("@@ -1 +1 @@\n-first\n+middle\n"),
+                false,
+            ),
+            edit(
+                chain.to_str().expect("test path"),
+                None,
+                Some("@@ -1 +1 @@\n-middle\n+last\n"),
+                false,
+            ),
+            edit(
+                "deleted.typ",
+                None,
+                Some("--- a/deleted.typ\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n"),
+                false,
+            ),
+            edit("binary.typ", Some("original"), None, false),
+            edit("large.typ", Some("original"), None, false),
+            edit("directory.typ", Some("original"), None, false),
+            edit("outside/missing.typ", Some("original"), None, false),
+            edit("dangling/missing.typ", Some("original"), None, false),
+            edit("../escape.typ", Some("original"), None, false),
+        ] {
+            #[cfg(not(unix))]
+            if record.path.starts_with("outside/") || record.path.starts_with("dangling/") {
+                continue;
+            }
+            edits.push(EDIT_REQUEST, &mut record, (0, 0));
+        }
+        assert!(sources.observe_edits(
+            &root,
+            &lease,
+            &mut model,
+            &edits,
+            Some(EDIT_REQUEST),
+            &BTreeSet::new()
+        )?);
+        let rows = model.row_refs();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[&chain].baseline.as_deref(), Some("first\n"));
+        let deleted = &rows[&root.join("deleted.typ")];
+        assert!(deleted.deleted);
+        assert_eq!(deleted.baseline.as_deref(), Some("gone\n"));
+        Ok(())
+    }
 
     #[::core::prelude::v1::test]
     fn frozen_tab_retains_local_text_until_disk_actually_changes() -> io::Result<()> {

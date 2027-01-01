@@ -1,15 +1,16 @@
 use super::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Weak,
 };
 
 mod actions;
 mod checkpoint;
 mod model;
+mod reverse;
 mod ui;
 
-use checkpoint::{FrozenFiles, OpenText, Sources, Target, Targets};
+use checkpoint::{EditRecords, FrozenFiles, OpenText, Sources, Target, Targets};
 pub(super) use model::ChangedFile;
 use model::Model;
 
@@ -33,10 +34,13 @@ pub(super) struct AiChangeSet {
     saved: BTreeMap<PathBuf, (u64, Rope)>,
     latest_save: Option<u64>,
     keeps: Vec<Keep>,
-    pending: Option<Checkpoint>,
+    pending: VecDeque<Checkpoint>,
     targets: Targets,
     diffs: Vec<String>,
     diff_bytes: usize,
+    edits: EditRecords,
+    edits_deferred: bool,
+    scanning_edits: (usize, u64),
     request: Option<Request>,
     discard: Option<Request>,
     serial: u64,
@@ -63,6 +67,24 @@ struct Keep {
     hunk: Option<u64>,
 }
 
+impl AiChangeSet {
+    fn enqueue_checkpoint(&mut self, checkpoint: Checkpoint) -> Option<Checkpoint> {
+        let replaced = self
+            .pending
+            .pop_back_if(|old| !self.edits.contains(old.request));
+        self.pending.push_back(checkpoint);
+        replaced
+    }
+
+    fn next_checkpoint(&mut self) -> Option<Checkpoint> {
+        self.pending.pop_front_if(|pending| {
+            self.edits
+                .first()
+                .is_none_or(|request| pending.request.serial <= request.serial)
+        })
+    }
+}
+
 #[derive(Default)]
 struct ScanState {
     model: Model,
@@ -80,6 +102,8 @@ struct ScanResult {
     before_disk: Option<(Model, Sources)>,
     resets: BTreeSet<PathBuf>,
     kept: bool,
+    edited: bool,
+    edits: EditRecords,
 }
 
 impl ScanState {
@@ -127,17 +151,46 @@ impl Workbench {
             generation: self.live.generation,
         };
         changes.request = Some(request);
-        if let Some(old) = changes.pending.replace(Checkpoint {
+        let replaced = changes.enqueue_checkpoint(Checkpoint {
             request,
             files,
             tabs,
             cursor,
             since,
-        }) {
-            retire(old, cx);
-        }
+        });
+        retire(replaced, cx);
         changes.window = Some(w.window_handle());
         cx.defer_in(w, Self::run_ai_scan);
+    }
+
+    pub(super) fn ai_file_edited(
+        &mut self,
+        mut record: typeditor_ai::FileEditRecord,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let changes = &mut self.session.ai_changes;
+        if self.session.project.is_some()
+            && let Some(request) = changes
+                .request
+                .filter(|request| request.generation == self.live.generation)
+        {
+            changes
+                .edits
+                .push(request, &mut record, changes.scanning_edits);
+            if !changes.edits.is_empty() && !changes.edits_deferred {
+                // Drain this UI batch before sampling disk for successive patches.
+                changes.edits_deferred = true;
+                let lease = Arc::downgrade(&changes.lease);
+                cx.defer_in(w, move |s, w, cx| {
+                    if lease_matches(&lease, &s.session.ai_changes.lease) {
+                        s.session.ai_changes.edits_deferred = false;
+                        s.run_ai_scan(w, cx);
+                    }
+                });
+            }
+        }
+        retire(record, cx);
     }
 
     pub(super) fn ai_tool_paths(
@@ -176,9 +229,16 @@ impl Workbench {
             return;
         };
         changes.request = None;
-        retire(changes.pending.take(), cx);
+        if let Some(index) = changes
+            .pending
+            .iter()
+            .position(|pending| pending.request == request)
+        {
+            retire(changes.pending.remove(index), cx);
+        }
         retire(std::mem::take(&mut changes.targets), cx);
         retire(std::mem::take(&mut changes.diffs), cx);
+        retire(changes.edits.remove(request), cx);
         changes.diff_bytes = 0;
         changes.discard = Some(request);
         changes.rescan = true;
@@ -221,8 +281,9 @@ impl Workbench {
         let changes = &self.session.ai_changes;
         changes.busy
             || changes.rescan
-            || changes.pending.is_some()
+            || !changes.pending.is_empty()
             || changes.discard.is_some()
+            || !changes.edits.is_empty()
             || !changes.resets.is_empty()
             || !changes.saving.is_empty()
     }
@@ -328,10 +389,12 @@ impl Workbench {
     fn run_ai_scan(&mut self, w: &mut Window, cx: &mut Cx) {
         let changes = &mut self.session.ai_changes;
         if changes.busy
+            || changes.edits_deferred
             || !changes.saving.is_empty()
             || !(changes.rescan
-                || changes.pending.is_some()
+                || !changes.pending.is_empty()
                 || changes.discard.is_some()
+                || !changes.edits.is_empty()
                 || !changes.resets.is_empty()
                 || !changes.local.is_empty()
                 || !changes.keeps.is_empty())
@@ -342,7 +405,7 @@ impl Workbench {
             return;
         };
         changes.busy = true;
-        let pending = changes.pending.take();
+        let pending = changes.next_checkpoint();
         let lease = Arc::downgrade(&changes.lease);
         let scan_lease = lease.clone();
         let epoch = project.wanted.project_epoch;
@@ -367,6 +430,18 @@ impl Workbench {
         let mut targets = std::mem::take(&mut changes.targets);
         let diffs = std::mem::take(&mut changes.diffs);
         changes.diff_bytes = 0;
+        let edit_request = if let Some(pending) = &pending {
+            Some(pending.request)
+        } else if discard.is_some()
+            && state.request == discard
+            && let Some((previous, _, _)) = &state.prior
+        {
+            *previous
+        } else {
+            state.request
+        };
+        let edits = changes.edits.take_through(edit_request);
+        changes.scanning_edits = edits.size();
         work(
             w,
             cx,
@@ -392,6 +467,9 @@ impl Workbench {
                 for keep in keeps {
                     if state.model.keep(&keep.path, &keep.expected, keep.hunk) {
                         kept = true;
+                        if let Some(sources) = &mut state.sources {
+                            sources.confirm(&keep.path);
+                        }
                         if let Some((_, prior, _)) = &mut state.prior {
                             prior.keep(&keep.path, &keep.expected, keep.hunk);
                         }
@@ -400,6 +478,9 @@ impl Workbench {
                 for (path, (_, rope)) in saved {
                     match project::canonical_or_clean(&path) {
                         Ok(path) if checkpoint::in_workspace(&root, &path) => {
+                            if let Some(sources) = &mut state.sources {
+                                sources.confirm(&path);
+                            }
                             if let Some((_, prior, _)) = &mut state.prior {
                                 prior.saved(path.clone(), rope.clone());
                             }
@@ -434,8 +515,9 @@ impl Workbench {
                     state.sources = Some(sources);
                 }
                 let mut before_disk = None;
+                let mut edited = false;
                 let disk = (|| {
-                    if (rescan || !resets.is_empty())
+                    if (rescan || !resets.is_empty() || !edits.is_empty())
                         && let Some(sources) = &mut state.sources
                     {
                         for tab_path in &resets {
@@ -457,16 +539,33 @@ impl Workbench {
                         }
                         sources.add_targets(&root, targets);
                         before_disk = Some((state.model.clone(), sources.clone()));
-                        let (cursor, created) = vfs.created_paths_since(sources.cursor);
-                        sources.add_targets(
+                        edited = sources.observe_edits(
                             &root,
-                            created.into_iter().map(|path| (path, Target::Created)),
-                        );
-                        sources.observe(&root, &scan_lease, &mut state.model, &resets)?;
-                        sources.cursor = cursor;
+                            &scan_lease,
+                            &mut state.model,
+                            &edits,
+                            state.request,
+                            &resets,
+                        )?;
+                        if rescan || !resets.is_empty() {
+                            let (cursor, created) = vfs.created_paths_since(sources.cursor);
+                            sources.add_targets(
+                                &root,
+                                created.into_iter().map(|path| (path, Target::Created)),
+                            );
+                            sources.observe(&root, &scan_lease, &mut state.model, &resets)?;
+                            sources.cursor = cursor;
+                        }
                     }
                     Ok::<(), std::io::Error>(())
                 })();
+                if disk.is_err()
+                    && let Some((model, sources)) = before_disk.take()
+                {
+                    state.model = model;
+                    state.sources = Some(sources);
+                    edited = false;
+                }
                 let delta = state.model.rows_since(&state.published);
                 let rows = state.model.row_refs();
                 ScanResult {
@@ -477,6 +576,8 @@ impl Workbench {
                     before_disk,
                     resets,
                     kept,
+                    edited,
+                    edits,
                 }
             },
             move |s, scan, w, cx| {
@@ -498,27 +599,37 @@ impl Workbench {
                     before_disk,
                     resets,
                     kept,
+                    edited,
+                    edits,
                 } = scan;
                 let save_raced = s.session.ai_changes.latest_save != latest_save;
                 match before_disk {
-                    Some((model, sources)) if save_raced || disk.is_err() => {
+                    Some((model, sources)) if save_raced => {
                         retire(std::mem::replace(&mut state.model, model), cx);
                         retire(state.sources.replace(sources), cx);
                     }
                     prior => retire(prior, cx),
                 }
                 let reset_failed = !resets.is_empty() && disk.is_err();
+                let edits_applied = edited && !save_raced;
                 if let Err(error) = disk {
                     tracing::warn!(%error, "AI review could not observe workspace paths");
                 }
                 let changes = &mut s.session.ai_changes;
-                changes.immediate |= kept;
+                changes.scanning_edits = (0, 0);
+                if save_raced && changes.discard != edit_request {
+                    changes.edits.prepend(edits);
+                } else {
+                    retire(edits, cx);
+                }
+                changes.immediate |= kept || edits_applied;
                 // A failed reset waits for another wake. A newer wake queued while
                 // the worker ran can retry immediately without spinning on failure.
                 let continue_scan = !reset_failed
                     || changes.rescan
-                    || changes.pending.is_some()
+                    || !changes.pending.is_empty()
                     || changes.discard.is_some()
+                    || !changes.edits.is_empty()
                     || !changes.resets.is_empty();
                 if reset_failed || save_raced {
                     changes.resets.extend(resets);
@@ -532,7 +643,8 @@ impl Workbench {
                     && changes.keeps.is_empty()
                     && changes.resets.is_empty()
                     && changes.discard.is_none()
-                    && changes.pending.is_none()
+                    && changes.pending.is_empty()
+                    && changes.edits.is_empty()
                     && !changes.rescan
                     && !save_raced;
                 let updated = publish && !delta.is_empty();
@@ -591,6 +703,59 @@ fn lease_matches(lease: &Weak<()>, active: &Arc<()>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn queued_edit_keeps_its_checkpoint_when_a_later_turn_is_rejected() {
+        let request = Request {
+            serial: 1,
+            turn: 0,
+            generation: 0,
+        };
+        let newer = Request {
+            serial: 2,
+            turn: 1,
+            generation: 0,
+        };
+        let checkpoint = |request| Checkpoint {
+            request,
+            files: Box::new(Vec::new),
+            tabs: Vec::new(),
+            cursor: 0,
+            since: std::time::SystemTime::now(),
+        };
+        let record = |path: &str| typeditor_ai::FileEditRecord {
+            path: path.to_owned(),
+            old_text: Some("before".to_owned()),
+            new_text: None,
+            unified_diff: None,
+            created: false,
+        };
+        let mut changes = AiChangeSet::default();
+        assert!(changes.enqueue_checkpoint(checkpoint(request)).is_none());
+        changes.edits.push(request, &mut record("one.typ"), (0, 0));
+        changes.edits.push(request, &mut record("two.typ"), (0, 0));
+        assert!(changes.enqueue_checkpoint(checkpoint(newer)).is_none());
+        assert_eq!(
+            changes.next_checkpoint().map(|pending| pending.request),
+            Some(request)
+        );
+        let in_flight = changes.edits.take_through(Some(request));
+        assert_eq!(in_flight.size().0, 2);
+        changes
+            .edits
+            .push(newer, &mut record("rejected.typ"), in_flight.size());
+
+        // A save race returns older evidence before the later checkpoint.
+        changes.edits.prepend(in_flight);
+        assert!(changes.next_checkpoint().is_none());
+        assert_eq!(changes.edits.remove(newer).size().0, 1);
+        assert_eq!(
+            changes.pending.pop_back().map(|pending| pending.request),
+            Some(newer)
+        );
+        assert_eq!(changes.edits.take_through(Some(request)).size().0, 2);
+        assert!(changes.edits.is_empty());
+    }
 
     #[cfg(all(feature = "desktop", debug_assertions))]
     #[::core::prelude::v1::test]

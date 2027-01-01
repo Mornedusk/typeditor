@@ -552,14 +552,19 @@ impl Workbench {
                 .splice(n.min(prev)..prev, n.saturating_sub(prev));
         }
         let weak = cx.weak_entity();
-        list(chat.scroll.clone(), move |i, w, cx| {
-            weak.update(cx, |s, cx| {
-                s.prepare_math(i, w, cx);
-                s.message_view(i, w, cx).into_any_element()
-            })
-            .unwrap_or_else(|_| div().into_any_element())
-        })
-        .size_full()
+        div()
+            .id(("chat-transcript", self.live.generation))
+            .size_full()
+            .child(
+                list(chat.scroll.clone(), move |i, w, cx| {
+                    weak.update(cx, |s, cx| {
+                        s.prepare_math(i, w, cx);
+                        s.message_view(i, w, cx).into_any_element()
+                    })
+                    .unwrap_or_else(|_| div().into_any_element())
+                })
+                .size_full(),
+            )
     }
     fn disclosure_progress(
         &self,
@@ -883,7 +888,10 @@ impl Workbench {
             .iter()
             .position(|segment| matches!(segment, TurnSegment::Prose(_)));
         list = list
-            .child(self.user_bubble(i, None, &m.prompt, &m.quotes, &m.images, cx))
+            .when(
+                !m.prompt.plain.is_empty() || !m.quotes.is_empty() || !m.images.is_empty(),
+                |d| d.child(self.user_bubble(i, None, &m.prompt, &m.quotes, &m.images, cx)),
+            )
             .when(latest && chat.running() && !chat.waiting(), |d| {
                 d.child(self.ambient_strip())
             })
@@ -897,26 +905,36 @@ impl Workbench {
                     }
                 }),
             )
-            .when_some(m.completed.as_ref(), |d, (_, stamp)| {
-                d.child(
-                    row()
-                        .h(px(24.))
-                        .line_height(px(18.))
-                        .gap(px(4.))
-                        .text_size(px(12.))
-                        .text_color(rgb(ui.text_secondary))
-                        .when(!m.text.is_empty(), |d| {
-                            d.child(self.chat_copy(format!("copy-reply-{i}"), m.text.display()))
-                                .children(self.footer_actions(i, cx))
-                        })
-                        .child(
-                            div()
-                                .ml(px(4.))
-                                .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
-                                .child(stamp.clone()),
-                        ),
-                )
-            })
+            .when_some(
+                m.completed
+                    .as_ref()
+                    .filter(|(_, stamp)| !stamp.is_empty() || !m.text.is_empty()),
+                |d, (_, stamp)| {
+                    d.child(
+                        row()
+                            .h(px(24.))
+                            .line_height(px(18.))
+                            .gap(px(4.))
+                            .text_size(px(12.))
+                            .text_color(rgb(ui.text_secondary))
+                            .when(!m.text.is_empty(), |d| {
+                                d.child(self.chat_copy(format!("copy-reply-{i}"), m.text.display()))
+                                    .children(self.footer_actions(i, cx))
+                            })
+                            .when(!stamp.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .ml(px(4.))
+                                        .font_features(FontFeatures(Arc::new(vec![(
+                                            "tnum".into(),
+                                            1,
+                                        )])))
+                                        .child(stamp.clone()),
+                                )
+                            }),
+                    )
+                },
+            )
             .when_some(m.error.as_ref(), |d, e| {
                 d.child(div().text_color(rgb(ui.diagnostic_error)).child(e.clone()))
             })

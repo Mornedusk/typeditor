@@ -101,6 +101,9 @@ impl ChangedFile {
     }
 
     fn after_local(&self, current: Arc<str>) -> Option<Self> {
+        if self.baseline.as_deref() == Some(current.as_ref()) {
+            return None;
+        }
         if self.current == current {
             return Some(self.clone());
         }
@@ -268,6 +271,54 @@ impl Model {
 
     pub(super) fn disk(&self) -> &Snapshot {
         &self.disk
+    }
+
+    pub(super) fn review_baseline_size(&self) -> u64 {
+        self.files
+            .iter()
+            .filter(|(path, _)| !self.before_local.contains_key(*path))
+            .chain(&self.before_local)
+            .map(|(path, row)| {
+                path_size(path) + row.baseline.as_ref().map_or(0, |text| text.len() as u64)
+            })
+            .sum()
+    }
+
+    pub(super) fn observe_edit(
+        &mut self,
+        path: PathBuf,
+        current: Option<Arc<str>>,
+        baseline: Option<Option<Arc<str>>>,
+        unchanged_open: bool,
+    ) -> bool {
+        let next = current.clone().map(DiskText::Text);
+        let previous = self.files.get(&path).cloned();
+        if let Some(baseline) = baseline {
+            let disk_row = self.before_local.remove(&path).or_else(|| previous.clone());
+            let change = ChangedFile::between(baseline, current, disk_row.as_deref());
+            self.set(&path, change);
+            if let Some(local) = self.local.remove(&path) {
+                self.local(&path, local);
+            }
+        } else if !(unchanged_open && !self.has_row(&path))
+            && (self.disk.get(&path) != next.as_ref() || self.saved.contains_key(&path))
+        {
+            self.observe_path(&path, next.as_ref());
+        }
+        self.saved.remove(&path);
+        if self.disk.get(&path) != next.as_ref() {
+            let disk = Arc::make_mut(&mut self.disk);
+            if let Some(next) = next {
+                disk.insert(path.clone(), next);
+            } else {
+                disk.remove(&path);
+            }
+        }
+        match (previous, self.files.get(&path)) {
+            (None, None) => false,
+            (Some(previous), Some(next)) => !Arc::ptr_eq(&previous, next),
+            _ => true,
+        }
     }
 
     pub(super) fn deleted_paths(&self) -> impl Iterator<Item = &PathBuf> {
@@ -438,6 +489,26 @@ mod tests {
             .iter()
             .map(|(path, content)| (PathBuf::from(path), DiskText::Text(Arc::from(*content))))
             .collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn restoring_the_baseline_retires_all_hunks_before_and_after_save() {
+        let path = Path::new("main.typ");
+        let original = "Intro\n旧 text\nMiddle\nRemove me\nEnd\n";
+        let edited = "Intro\nNew text\nMiddle\nEnd\n";
+        let mut model = Model::default();
+        model.start(disk(&[("main.typ", original)]), BTreeMap::new());
+        model.observe(disk(&[("main.typ", edited)]));
+        assert_eq!(model.files[path].hunks.len(), 2);
+
+        model.local(path, Rope::from(original));
+        assert!(model.row_refs().is_empty());
+        assert!(model.before_local.contains_key(path));
+
+        model.saved(path.to_owned(), Rope::from(original));
+        model.observe(disk(&[("main.typ", original)]));
+        assert!(model.row_refs().is_empty());
+        assert!(!model.has_row(path));
     }
 
     #[::core::prelude::v1::test]

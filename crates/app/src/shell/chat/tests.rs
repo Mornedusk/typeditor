@@ -1891,6 +1891,422 @@ fn ai_checkpoint_prompt_excludes_unreadable_binary_and_oversized_files() {
 }
 
 #[::core::prelude::v1::test]
+fn active_file_edit_events_review_ten_unopened_files_and_revert_every_byte() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Main");
+    let files: Vec<_> = (0..10)
+        .map(|i| {
+            let ext = if i % 2 == 0 { "typ" } else { "txt" };
+            let name = format!("edit-{i:02}.{ext}");
+            let path = dir.0.join(&name);
+            let before = format!("Header {i}\r\n旧 line {i}\r\nFooter {i}");
+            let after = format!("Header {i}\r\nNew line {i}\r\nExtra {i}\r\nFooter {i}");
+            fs::write(&path, &before).unwrap();
+            (name, path, before, after)
+        })
+        .collect();
+    let locked = dir.0.join("unrelated.txt");
+    let binary = dir.0.join("unrelated.bin");
+    fs::write(&locked, "Unrelated text").unwrap();
+    fs::write(&binary, [0, 255, 1]).unwrap();
+    #[cfg(windows)]
+    let file_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap()
+    };
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.session.tabs.len(), 1);
+        assert!(s.session.ai_changes.files.is_empty());
+    });
+    wait_for_review_fixture_paths(
+        &mut v,
+        &shell,
+        &files
+            .iter()
+            .map(|(_, path, _, _)| path.as_path())
+            .collect::<Vec<_>>(),
+    );
+    start(&mut v, &shell);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            for (name, path, before, after) in &files {
+                fs::write(path, after).unwrap();
+                s.consume(
+                    file_edited(name, Some(before), Some(after), None, false),
+                    w,
+                    cx,
+                );
+            }
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "all ten reported edits", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files.len() >= files.len()
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.assistant.chat.running());
+        assert_eq!(s.session.tabs.len(), 1);
+        let rows = &s.session.ai_changes.files;
+        assert_eq!(rows.len(), files.len());
+        for (i, (_, path, before, after)) in files.iter().enumerate() {
+            let row = &rows[path];
+            assert_eq!(row.baseline.as_deref(), Some(before.as_str()), "{path:?}");
+            assert_eq!(row.current.as_ref(), after, "{path:?}");
+            assert!(!row.deleted, "{path:?}");
+            assert_eq!((row.added, row.removed), (2, 1), "{path:?}");
+            let [hunk] = row.hunks.as_slice() else {
+                panic!("expected one hunk for {path:?}");
+            };
+            let start = format!("Header {i}\r\n").len();
+            let end = after.find("Footer").unwrap();
+            assert_eq!(hunk.current_utf8, start..end, "{path:?}");
+            assert_eq!(hunk.baseline_removed, format!("旧 line {i}\r\n"));
+        }
+        assert!(!rows.contains_key(&locked) && !rows.contains_key(&binary));
+    });
+    assert!(v.debug_bounds("ai-changes-panel").is_some());
+    click_chat(&mut v, "ai-file-0");
+    expect_reported_edit_in_editor(&mut v, &shell, &files[0].1, &files[0].3);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx)
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "completed batch review settled", |s| {
+        !s.ai_review_pending()
+    });
+    click_chat(&mut v, "ai-revert-all");
+    wait_for_chat_peer(&mut v, &shell, "all ten originals restored", |s| {
+        !s.ai_review_pending()
+            && s.session.ai_changes.files.is_empty()
+            && files.iter().all(|(_, path, before, _)| {
+                fs::read(path).is_ok_and(|bytes| bytes == before.as_bytes())
+            })
+    });
+    for (_, path, before, _) in &files {
+        assert_eq!(fs::read(path).unwrap(), before.as_bytes(), "{path:?}");
+    }
+    assert_eq!(fs::read(&binary).unwrap(), [0, 255, 1]);
+    #[cfg(windows)]
+    drop(file_lock);
+    assert_eq!(fs::read(&locked).unwrap(), b"Unrelated text");
+    assert!(v.debug_bounds("ai-changes-panel").is_none());
+    app.quit();
+}
+
+fn file_edited(
+    path: &str,
+    old_text: Option<&str>,
+    new_text: Option<&str>,
+    unified_diff: Option<&str>,
+    created: bool,
+) -> Ev {
+    Ev::FileEdited(Box::new(FileEditRecord {
+        path: path.into(),
+        old_text: old_text.map(str::to_owned),
+        new_text: new_text.map(str::to_owned),
+        unified_diff: unified_diff.map(str::to_owned),
+        created,
+    }))
+}
+
+fn wait_for_review_fixture_paths(
+    v: &mut VisualTestContext,
+    shell: &Entity<Workbench>,
+    paths: &[&Path],
+) {
+    // These files already exist when the checkpoint captures its creation cursor.
+    wait_for_chat_peer(v, shell, "fixture files observed before checkpoint", |s| {
+        let vfs = &s.session.project.as_ref().unwrap().vfs;
+        let (_, seen) = vfs.created_paths_since(0);
+        paths
+            .iter()
+            .all(|path| seen.iter().any(|seen| seen == *path))
+    });
+}
+
+fn expect_reported_edit_in_editor(
+    v: &mut VisualTestContext,
+    shell: &Entity<Workbench>,
+    path: &Path,
+    text: &str,
+) {
+    let expected_stamp = project::DiskStamp::new(text);
+    wait_for_chat_peer(v, shell, "reported file loaded in the editor", |s| {
+        !s.ai_review_pending()
+            && s.active()
+                .is_some_and(|tab| tab.path == path && tab.disk == expected_stamp)
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        let editor = tab.view.read(cx);
+        assert_eq!(editor.snapshot(), text);
+        assert_eq!(
+            editor.applied_diff_hunks(),
+            s.session.ai_changes.files[path].hunks.as_slice()
+        );
+        assert!(!tab.dirty(cx) && !tab.conflict);
+    });
+    assert!(v.debug_bounds("ai-review-strip").is_some());
+}
+
+#[::core::prelude::v1::test]
+fn active_codex_patch_recovers_unopened_baseline_and_reverts_that_file() {
+    use std::fs;
+
+    const BEFORE: &str = "Intro\n旧 text\nMiddle\nRemove me\nEnd\n";
+    const AFTER: &str = "Intro\nNew text\nMiddle\nEnd\n";
+    const PATCH: &str = concat!(
+        "diff --git a/codex.typ b/codex.typ\n",
+        "--- a/codex.typ\n+++ b/codex.typ\n",
+        "@@ -1,5 +1,4 @@\n",
+        " Intro\n-旧 text\n+New text\n Middle\n-Remove me\n End\n",
+    );
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Main");
+    let path = dir.0.join("codex.typ");
+    fs::write(&path, BEFORE).unwrap();
+    wait_for_review_fixture_paths(&mut v, &shell, &[&path]);
+    start(&mut v, &shell);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.session.tabs.iter().all(|tab| tab.path != path));
+            fs::write(&path, AFTER).unwrap();
+            s.consume(
+                file_edited("codex.typ", None, None, Some(PATCH), false),
+                w,
+                cx,
+            );
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "reverse patch reviewed", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files.contains_key(&path)
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.assistant.chat.running());
+        let rows = &s.session.ai_changes.files;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[&path];
+        assert_eq!(row.baseline.as_deref(), Some(BEFORE));
+        assert_eq!(row.current.as_ref(), AFTER);
+        assert!(!row.deleted);
+        assert_eq!((row.added, row.removed), (1, 2));
+        let [replace, delete] = row.hunks.as_slice() else {
+            panic!("expected one replacement and one deletion");
+        };
+        assert_eq!(replace.current_utf8, 6..15);
+        assert_eq!(replace.baseline_removed, "旧 text\n");
+        assert_eq!(delete.current_utf8, 22..22);
+        assert_eq!(delete.baseline_removed, "Remove me\n");
+    });
+    click_chat(&mut v, "ai-file-0");
+    expect_reported_edit_in_editor(&mut v, &shell, &path, AFTER);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx)
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "completed patch review settled", |s| {
+        !s.ai_review_pending()
+    });
+    click_chat(&mut v, "ai-strip-revert-all");
+    wait_for_chat_peer(&mut v, &shell, "original Codex file restored", |s| {
+        !s.ai_review_pending()
+            && s.session.ai_changes.files.is_empty()
+            && fs::read(&path).is_ok_and(|bytes| bytes == BEFORE.as_bytes())
+    });
+    v.update(|_, cx| {
+        let editor = shell.read(cx).editor().unwrap();
+        assert_eq!(editor.read(cx).snapshot(), BEFORE);
+        assert!(editor.read(cx).applied_diff_hunks().is_empty());
+    });
+    assert!(v.debug_bounds("ai-review-strip").is_none());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn file_edit_review_keeps_the_first_original_across_queued_edits_and_rejects_invalid_evidence() {
+    use std::fs;
+
+    const OPEN_BEFORE: &str = "Original open text\n";
+    const OPEN_AFTER: &str = "Updated open text\n";
+    const FIRST: &str = "First original\n";
+    const SECOND: &str = "Second version\n";
+    const THIRD: &str = "Third version\n";
+    const FINAL: &str = "Final version\n";
+    const CREATED: &str = "Created by the agent\n";
+    const BAD_PATCH: &str = concat!(
+        "--- a/bad.typ\n+++ b/bad.typ\n",
+        "@@ -1,2 +1,2 @@\n",
+        " Context that does not match disk\n-Original\n+Changed\n",
+    );
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(OPEN_BEFORE);
+    let external = super::super::tests::Temp::new();
+    let outside = external.0.join("outside.typ");
+    fs::write(&outside, "Outside bytes").unwrap();
+    let traversal = Path::new("..")
+        .join(external.0.file_name().unwrap())
+        .join("outside.typ");
+    let draft = dir.0.join("draft.typ");
+    let main = dir.0.join("main.typ");
+    let created = dir.0.join("created.txt");
+    let malformed = dir.0.join("bad.typ");
+    let idle = dir.0.join("idle.txt");
+    for (path, text) in [
+        (&draft, FIRST),
+        (&malformed, "Real context\nOriginal\n"),
+        (&idle, "Original idle bytes"),
+    ] {
+        fs::write(path, text).unwrap();
+    }
+    wait_for_review_fixture_paths(&mut v, &shell, &[&draft, &malformed, &idle]);
+    let original_tab = v.update(|_, cx| shell.read(cx).active().unwrap().id);
+    start(&mut v, &shell);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            fs::write(&draft, SECOND).unwrap();
+            s.consume(
+                file_edited("draft.typ", Some(FIRST), Some(SECOND), None, false),
+                w,
+                cx,
+            );
+            fs::write(&draft, THIRD).unwrap();
+            s.consume(
+                file_edited("draft.typ", Some(SECOND), Some(THIRD), None, false),
+                w,
+                cx,
+            );
+        });
+    });
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "queued edits reached the third version",
+        |s| {
+            !s.ai_review_pending()
+                && s.session
+                    .ai_changes
+                    .files
+                    .get(&draft)
+                    .is_some_and(|row| row.current.as_ref() == THIRD)
+        },
+    );
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(
+                s.session.ai_changes.files[&draft].baseline.as_deref(),
+                Some(FIRST)
+            );
+            assert!(s.session.tabs.iter().all(|tab| tab.path != draft));
+            fs::write(&draft, FINAL).unwrap();
+            fs::write(&main, OPEN_AFTER).unwrap();
+            fs::write(&created, CREATED).unwrap();
+            fs::write(&malformed, "Real context\nChanged\n").unwrap();
+            for event in [
+                file_edited("draft.typ", Some(THIRD), Some(FINAL), None, false),
+                file_edited("main.typ", Some(OPEN_BEFORE), Some(OPEN_AFTER), None, false),
+                file_edited("created.txt", None, Some(CREATED), None, true),
+                file_edited("bad.typ", None, None, Some(BAD_PATCH), false),
+                file_edited(
+                    outside.to_str().unwrap(),
+                    Some("Forged baseline"),
+                    None,
+                    None,
+                    false,
+                ),
+                file_edited(
+                    traversal.to_str().unwrap(),
+                    Some("Forged baseline"),
+                    None,
+                    None,
+                    false,
+                ),
+            ] {
+                s.consume(event, w, cx);
+            }
+        });
+    });
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "closed, created, and clean open edits reviewed",
+        |s| {
+            let rows = &s.session.ai_changes.files;
+            !s.ai_review_pending()
+                && rows.contains_key(&created)
+                && rows.contains_key(&main)
+                && rows
+                    .get(&draft)
+                    .is_some_and(|row| row.current.as_ref() == FINAL)
+        },
+    );
+    expect_reported_edit_in_editor(&mut v, &shell, &main, OPEN_AFTER);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let rows = &s.session.ai_changes.files;
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[&draft].baseline.as_deref(), Some(FIRST));
+            assert_eq!(rows[&main].baseline.as_deref(), Some(OPEN_BEFORE));
+            assert!(rows[&created].baseline.is_none() && !rows[&created].deleted);
+            assert_eq!(rows[&created].current.as_ref(), CREATED);
+            assert!(!rows.contains_key(&malformed) && !rows.contains_key(&outside));
+            assert_eq!(s.active().unwrap().id, original_tab);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "turn finished before idle event", |s| {
+        !s.ai_review_pending() && !s.assistant.chat.running()
+    });
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            fs::write(&idle, "Idle change on disk").unwrap();
+            s.consume(
+                file_edited(
+                    "idle.txt",
+                    Some("Original idle bytes"),
+                    Some("Idle change on disk"),
+                    None,
+                    false,
+                ),
+                w,
+                cx,
+            );
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "review stable after idle edit", |s| {
+        !s.ai_review_pending()
+    });
+    v.update(|_, cx| {
+        let rows = &shell.read(cx).session.ai_changes.files;
+        assert_eq!(rows.len(), 3);
+        assert!(!rows.contains_key(&idle));
+    });
+    click_chat(&mut v, "ai-revert-all");
+    wait_for_chat_peer(&mut v, &shell, "only accepted edits reverted", |s| {
+        !s.ai_review_pending()
+            && s.session.ai_changes.files.is_empty()
+            && !created.exists()
+            && fs::read(&draft).is_ok_and(|bytes| bytes == FIRST.as_bytes())
+            && fs::read(&main).is_ok_and(|bytes| bytes == OPEN_BEFORE.as_bytes())
+    });
+    assert_eq!(fs::read(&idle).unwrap(), b"Idle change on disk");
+    assert_eq!(fs::read(&outside).unwrap(), b"Outside bytes");
+    assert_eq!(fs::read(&malformed).unwrap(), b"Real context\nChanged\n");
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
 fn ai_checkpoint_prompt_sends_with_a_clean_tab_whose_disk_text_changed() {
     use std::fs;
 
@@ -3118,6 +3534,287 @@ fn rejected_switch_restores_the_prior_session_and_allows_sending() {
             })
         });
     }
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn resumed_history_renders_settled_turns_and_preserves_richer_parked_state() {
+    const FIRST: &str = "**Restored overview**\n\n$$x^2$$";
+    const SECOND: &str = "## Restored answer\n\nSee the `main.typ` source.";
+    const REASONING: &str = "Checked the workspace";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Hi");
+    let image = dir.0.join("diagram.png");
+    ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([10, 20, 30, 255]))
+        .save(&image)
+        .unwrap();
+    let tool = HistoryToolCall {
+        call_id: Some("call-1".into()),
+        name: "Review source".into(),
+        detail: "read main.typ".into(),
+        status: Some("completed".into()),
+        input: Some("main.typ".into()),
+        output: Some("Hi".into()),
+        exit_code: Some(0),
+        kind: ToolKind::Read,
+        cwd: Some(dir.0.to_string_lossy().into_owned()),
+        locations: vec![ToolLocation {
+            path: "main.typ".into(),
+            line: Some(1),
+        }],
+        diff: Some("@@ -1 +1 @@\n-Old\n+Hi\n".into()),
+    };
+    let plan = vec![
+        PlanStep {
+            content: "Read source".into(),
+            status: PlanStepStatus::Completed,
+        },
+        PlanStep {
+            content: "Explain the result".into(),
+            status: PlanStepStatus::Pending,
+        },
+    ];
+    let history: Vec<_> = [("", FIRST), ("Explain the result", SECOND)]
+        .into_iter()
+        .map(|(prompt, prose)| HistoryTurn {
+            prompt: prompt.into(),
+            segments: vec![
+                HistorySegment::Thinking(REASONING.into()),
+                HistorySegment::Tool(Box::new(tool.clone())),
+                HistorySegment::Plan(plan.clone()),
+                HistorySegment::Text(prose.into()),
+            ],
+        })
+        .collect();
+    let update_connection = |id: &str| Ev::Connected {
+        session_id: id.into(),
+        agent_name: "test".into(),
+        capabilities: SessionCapabilities {
+            supports_resume_session: true,
+            supports_images: true,
+            ..Default::default()
+        },
+    };
+    let resumed = Cmd::ResumeSession {
+        session_id: "restored".into(),
+    };
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(520.);
+            s.switch_session(resumed.clone(), cx);
+            assert!(s.live.switching);
+            assert_eq!(
+                s.live.test_commands.as_ref().unwrap().try_recv().unwrap(),
+                resumed
+            );
+            s.consume(update_connection("restored"), w, cx);
+            s.consume(Ev::HistoryLoaded(history.clone()), w, cx);
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.live.connected() && !s.live.switching);
+        assert_eq!(s.live.snapshot.id, "restored");
+        let chat = &s.assistant.chat;
+        assert!(!chat.running());
+        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.scroll.item_count(), 2);
+        assert!(chat.scroll.is_following_tail());
+        for ((message, turn), prose) in chat.messages.iter().zip(&history).zip([FIRST, SECOND]) {
+            assert_eq!(message.prompt.plain.as_ref(), turn.prompt);
+            assert!(message.started.is_none() && message.completed.is_some());
+            assert!(message.error.is_none() && message.requests.is_empty());
+            assert!(message.text.tail.is_empty() && message.open_work.is_empty());
+            assert_eq!(message.text.frozen.as_ref(), prose);
+            let [
+                TurnSegment::Reasoning {
+                    text,
+                    completed_at: Some(_),
+                    ..
+                },
+                TurnSegment::ToolCall(step),
+                TurnSegment::Plan(steps),
+                TurnSegment::Prose(block),
+            ] = message.segments.as_slice()
+            else {
+                panic!("expected settled reasoning, tool, plan, and prose in transcript order");
+            };
+            assert_eq!(text.frozen.as_ref(), REASONING);
+            assert!(text.tail.is_empty());
+            assert_eq!(*steps, plan);
+            assert_eq!(block.frozen.as_ref(), prose);
+            assert!(block.tail.is_empty());
+            assert_eq!(step.call_id, tool.call_id);
+            assert_eq!(step.name.as_ref(), tool.name);
+            assert_eq!(step.detail.as_ref(), tool.detail);
+            assert_eq!(step.status.as_deref(), tool.status.as_deref());
+            assert_eq!(step.input.as_deref(), tool.input.as_deref());
+            assert_eq!(step.output.as_deref(), tool.output.as_deref());
+            assert_eq!(step.exit_code, tool.exit_code);
+            assert_eq!(step.kind, tool.kind);
+            assert_eq!(step.cwd.as_deref(), tool.cwd.as_deref());
+            assert_eq!(step.locations, tool.locations);
+            assert_eq!(step.diff.as_deref(), tool.diff.as_deref());
+            assert!(step.done && !step.expanded);
+            assert_eq!(step.completed_at, Some(step.started_at));
+        }
+    });
+    let viewport = v.debug_bounds("assistant-thread").unwrap();
+    for selector in [
+        "assistant-prose-0",
+        "assistant-prose-1",
+        "worked-0-0",
+        "worked-1-0",
+        "plan-0-2",
+        "plan-1-2",
+        "math-viewport-0",
+        "vector-formula-0",
+        "user-bubble-1",
+    ] {
+        let bounds = v
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector}"));
+        assert!(bounds.size.height > px(0.), "{selector}");
+        assert!(viewport.top() <= bounds.center().y && bounds.center().y < viewport.bottom());
+    }
+    for selector in ["user-bubble-0", "tool-header-0-1", "thinking-0-0"] {
+        assert!(v.debug_bounds(selector).is_none(), "{selector}");
+    }
+    click_chat(&mut v, "worked-0-0");
+    click_chat(&mut v, "tool-header-0-1");
+    assert!(v.debug_bounds("tool-details-0-1").is_some());
+    click_chat(&mut v, "worked-0-0");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.draft.update(cx, |d, cx| {
+                d.set_value("Continue with the restored result", w, cx)
+            });
+            s.attach_chat_images(vec![image], w, cx);
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "draft image decoded", |s| {
+        s.assistant.chat.images.draft.len() == 1
+    });
+    click_chat(&mut v, "quote-full-1");
+    let (draft, quotes, photo) = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let draft = s.assistant.draft.read(cx).content();
+            let quotes = s.assistant.review.quotes.clone();
+            let photo = s.assistant.chat.images.draft[0].attachment().clone();
+            assert_eq!(quotes.len(), 1);
+            assert_eq!(quotes.values().next().unwrap().excerpt, SECOND);
+            s.switch_session(Cmd::NewSession, cx);
+            assert_eq!(
+                s.live.test_commands.as_ref().unwrap().try_recv().unwrap(),
+                Cmd::NewSession
+            );
+            s.consume(update_connection("other"), w, cx);
+            assert!(s.assistant.chat.messages.is_empty());
+            assert!(s.assistant.draft.read(cx).value().is_empty());
+            assert!(s.assistant.review.quotes.is_empty());
+            assert!(s.assistant.chat.images.draft.is_empty());
+            (draft, quotes, photo)
+        })
+    });
+    let lean_history: Vec<_> = history
+        .iter()
+        .map(|turn| HistoryTurn {
+            prompt: turn.prompt.clone(),
+            segments: vec![HistorySegment::Text("Shorter peer snapshot".into())],
+        })
+        .collect();
+    let expected_prompt = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.switch_session(resumed.clone(), cx);
+            assert_eq!(
+                s.live.test_commands.as_ref().unwrap().try_recv().unwrap(),
+                resumed
+            );
+            s.consume(update_connection("restored"), w, cx);
+            s.consume(Ev::HistoryLoaded(lean_history.clone()), w, cx);
+            assert_eq!(s.assistant.draft.read(cx).content(), draft);
+            assert_eq!(s.assistant.review.quotes, quotes);
+            assert_eq!(s.assistant.chat.images.draft.len(), 1);
+            assert_eq!(s.assistant.chat.images.draft[0].attachment(), &photo);
+            assert_eq!(s.assistant.chat.messages.len(), 2);
+            assert_eq!(s.assistant.chat.messages[0].text.frozen.as_ref(), FIRST);
+            assert_eq!(s.assistant.chat.messages[1].text.frozen.as_ref(), SECOND);
+            assert!(tool_at(&s.assistant.chat.messages[0], 1).expanded);
+            let prompt = s.assistant.draft.read(cx).value().to_string();
+            assert!(prompt.contains("Continue with the restored result"));
+            prompt
+        })
+    });
+    let continuation = "\n\nFollow-up detail.".repeat(36) + "\n\nFollow-up complete.";
+    click_chat(&mut v, "send-chat");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let before = s.assistant_signal();
+            let command = s.live.test_commands.as_ref().unwrap().try_recv().unwrap();
+            let Cmd::SendPrompt {
+                prompt,
+                quotes,
+                images,
+                prior_context,
+                ..
+            } = command
+            else {
+                panic!("expected the resumed connection to receive a follow-up");
+            };
+            assert_eq!(prompt, expected_prompt);
+            assert_eq!(quotes.len(), 1);
+            assert_eq!(quotes[0].excerpt, SECOND);
+            assert_eq!(images, [photo]);
+            assert!(prior_context.is_none());
+            s.consume(
+                Ev::TurnStarted {
+                    turn_id: Some("follow-up".into()),
+                },
+                w,
+                cx,
+            );
+            s.consume(Ev::TextDelta("Live partial.".into()), w, cx);
+            let mut late_history = lean_history;
+            late_history.extend(history);
+            s.consume(Ev::HistoryLoaded(late_history), w, cx);
+            let chat = &s.assistant.chat;
+            assert!(chat.streaming());
+            assert_eq!(chat.messages.len(), 3);
+            assert_eq!(chat.messages[2].text.display().as_ref(), "Live partial.");
+            s.consume(Ev::TextDelta(continuation.clone()), w, cx);
+            s.consume(
+                Ev::TurnCompleted {
+                    session_id: Some("restored".into()),
+                },
+                w,
+                cx,
+            );
+            s.notify_chat_change(before, cx);
+        });
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let chat = &s.assistant.chat;
+        assert_eq!(s.live.snapshot.id, "restored");
+        assert!(!chat.running());
+        assert_eq!(chat.scroll.item_count(), 3);
+        assert!(chat.scroll.max_offset_for_scrollbar().y > px(0.));
+        assert!(chat.scroll.is_following_tail());
+        assert_eq!(chat.scroll.is_scrolled_to_end(), Some(true));
+        assert_eq!(chat.messages.len(), 3);
+        assert!(chat.messages[2].completed.is_some());
+        assert_eq!(
+            chat.messages[2].text.frozen.as_ref(),
+            format!("Live partial.{continuation}")
+        );
+    });
+    let viewport = v.debug_bounds("assistant-thread").unwrap();
+    let footer = v.debug_bounds("copy-reply-2").unwrap();
+    assert!(viewport.top() <= footer.top() && footer.bottom() <= viewport.bottom());
     app.quit();
 }
 

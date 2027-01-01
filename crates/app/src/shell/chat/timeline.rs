@@ -1,7 +1,9 @@
 //! Chronological turn state and the rows projected from it.
 use super::*;
 use std::ops::Range;
-use typeditor_ai::{PlanStep, ToolKind, ToolLocation};
+use typeditor_ai::{
+    HistorySegment, HistoryToolCall, HistoryTurn, PlanStep, ToolKind, ToolLocation,
+};
 
 pub(super) enum TurnSegment {
     Reasoning {
@@ -41,6 +43,27 @@ pub(super) struct ToolStep {
 }
 
 impl ToolStep {
+    fn from_snapshot(call: HistoryToolCall, done: bool, now: Instant) -> Self {
+        Self {
+            call_id: call.call_id,
+            name: call.name.into(),
+            detail: call.detail.into(),
+            done,
+            status: call.status.map(Into::into),
+            input: call.input.map(Into::into),
+            output: call.output.map(Into::into),
+            exit_code: call.exit_code,
+            kind: call.kind,
+            cwd: call.cwd.map(Into::into),
+            locations: call.locations,
+            diff: call.diff.map(Into::into),
+            started_at: now,
+            completed_at: done.then_some(now),
+            expanded: false,
+            output_open: true,
+        }
+    }
+
     pub(super) fn has_details(&self) -> bool {
         self.input.is_some()
             || self.output.is_some()
@@ -74,6 +97,45 @@ impl ToolStep {
         } else {
             self.detail.clone()
         }
+    }
+}
+
+impl Message {
+    pub(super) fn from_history(turn: HistoryTurn, now: Instant) -> Self {
+        let mut message = Self {
+            prompt: Prompt::new(vec![prompt::MessageNode::Text(turn.prompt)]),
+            segments: Vec::with_capacity(turn.segments.len()),
+            ..Default::default()
+        };
+        for part in turn.segments {
+            let segment = match part {
+                HistorySegment::Thinking(tail) => TurnSegment::Reasoning {
+                    text: Block {
+                        tail,
+                        ..Default::default()
+                    },
+                    started_at: now,
+                    completed_at: None,
+                    expanded: false,
+                },
+                HistorySegment::Tool(call) => {
+                    TurnSegment::ToolCall(Box::new(ToolStep::from_snapshot(*call, true, now)))
+                }
+                HistorySegment::Plan(steps) => TurnSegment::Plan(steps),
+                HistorySegment::Text(tail) => {
+                    message.text.tail.push_str(&tail);
+                    TurnSegment::Prose(Block {
+                        tail,
+                        ..Default::default()
+                    })
+                }
+            };
+            message.push_segment(segment, now);
+        }
+        message.settle(now);
+        // The peer supplies neither an elapsed duration nor a wall-clock timestamp.
+        message.completed = Some((Duration::ZERO, SharedString::default()));
+        message
     }
 }
 
@@ -166,24 +228,23 @@ impl<R> Message<R> {
                         input
                     }
                 });
-                let mut step = ToolStep {
-                    call_id,
-                    name: name.into(),
-                    detail: detail.into(),
+                let mut step = ToolStep::from_snapshot(
+                    HistoryToolCall {
+                        call_id,
+                        name,
+                        detail,
+                        status,
+                        input: nonempty(input),
+                        output: nonempty(output),
+                        exit_code,
+                        kind,
+                        cwd: nonempty(cwd),
+                        locations,
+                        diff: nonempty(diff),
+                    },
                     done,
-                    status: status.map(Into::into),
-                    input: nonempty(input),
-                    output: nonempty(output),
-                    exit_code,
-                    kind,
-                    cwd: nonempty(cwd),
-                    locations,
-                    diff: nonempty(diff),
-                    started_at: now,
-                    completed_at: done.then_some(now),
-                    expanded: false,
-                    output_open: true,
-                };
+                    now,
+                );
                 let existing = step
                     .call_id
                     .as_ref()
@@ -286,8 +347,8 @@ impl<R> Message<R> {
     }
 }
 
-fn nonempty(value: Option<String>) -> Option<SharedString> {
-    value.filter(|text| !text.is_empty()).map(Into::into)
+fn nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
 }
 
 #[derive(Debug, PartialEq, Eq)]

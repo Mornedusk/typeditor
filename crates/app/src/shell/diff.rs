@@ -5,7 +5,10 @@ use std::{
     borrow::Cow,
     io::{self, Read},
     ops::Range,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 #[cfg(feature = "desktop")]
 use typeditor_core::{
@@ -42,7 +45,13 @@ pub(super) struct Diff {
     #[cfg(feature = "desktop")]
     picker: Option<(u64, Task<()>)>,
     #[cfg(feature = "desktop")]
-    ready: Option<ReadyDiff>,
+    requested_export: Option<ReadyDiff>,
+    #[cfg(feature = "desktop")]
+    displayed_export: Option<ReadyDiff>,
+    #[cfg(feature = "desktop")]
+    export_observer: Option<Subscription>,
+    #[cfg(feature = "desktop")]
+    export_release: Option<Subscription>,
     #[cfg(all(test, feature = "desktop"))]
     visual_input: Option<VisualDiffInput>,
 }
@@ -106,15 +115,29 @@ struct CompiledDiff {
     before: Arc<PreviewSnapshot>,
     after: Arc<PreviewSnapshot>,
     plan: FrameDiffPlan,
-    root: Option<FileId>,
+    export: DiffExportInput,
 }
 
 #[cfg(feature = "desktop")]
-#[derive(Clone, Copy)]
 struct ReadyDiff {
-    generation: u64,
-    root: Option<FileId>,
+    after: Weak<PreviewSnapshot>,
     revision: Option<(FileId, FileRev)>,
+    input: Arc<DiffExportInput>,
+}
+
+#[cfg(feature = "desktop")]
+impl ReadyDiff {
+    fn matches(&self, after: &Arc<PreviewSnapshot>) -> bool {
+        std::ptr::eq(self.after.as_ptr(), Arc::as_ptr(after))
+    }
+}
+
+#[cfg(feature = "desktop")]
+struct DiffExportInput {
+    base: Arc<dyn FrozenWorld>,
+    sources: HashMap<FileId, (Source, Source)>,
+    root: Option<FileId>,
+    sequence: u64,
 }
 
 impl Diff {
@@ -124,11 +147,17 @@ impl Diff {
     }
 
     #[cfg(feature = "desktop")]
-    fn drop_visual_input(&mut self, _cx: &mut Cx) {
-        self.ready = None;
+    fn drop_visual_input(&mut self, cx: &mut App) {
+        self.export_observer = None;
+        let requested = self.requested_export.take();
+        let displayed = self.displayed_export.take();
+        if requested.is_some() || displayed.is_some() {
+            cx.background_spawn(async move { drop((requested, displayed)) })
+                .detach();
+        }
         #[cfg(test)]
         if let Some(input) = self.visual_input.take() {
-            retire(input, _cx);
+            cx.background_spawn(async move { drop(input) }).detach();
         }
     }
 
@@ -588,7 +617,7 @@ impl Workbench {
             );
             return;
         }
-        let Some((input, revision)) = self.diff_input(true, cx) else {
+        let Some((input, revision)) = self.diff_input(cx) else {
             self.session.diff.running = None;
             self.clear_diff(cx);
             return;
@@ -660,10 +689,64 @@ impl Workbench {
                             plan: Arc::new(compiled.plan),
                             banner: diff_banner(&s.tr, &active.kind, stats, false),
                         };
-                        s.session.diff.ready = Some(ReadyDiff {
-                            generation,
-                            root: compiled.root,
+                        let diff = &mut s.session.diff;
+                        let previous = diff.requested_export.replace(ReadyDiff {
+                            after: Arc::downgrade(&input.after),
                             revision,
+                            input: Arc::new(compiled.export),
+                        });
+                        let displayed = canvas.read(cx).displayed_overlay_snapshot();
+                        if let Some(previous) = previous {
+                            if displayed
+                                .as_ref()
+                                .is_some_and(|after| previous.matches(after))
+                            {
+                                if let Some(stale) = diff.displayed_export.replace(previous) {
+                                    retire(stale, cx);
+                                }
+                            } else {
+                                retire(previous, cx);
+                            }
+                        }
+                        if diff.displayed_export.is_some() {
+                            diff.export_observer.get_or_insert_with(|| {
+                                cx.observe(canvas, |s, canvas, cx| {
+                                    let diff = &mut s.session.diff;
+                                    let canvas = canvas.read(cx);
+                                    let shown = canvas.displayed_overlay_snapshot();
+                                    let still_shown = shown.as_ref().is_some_and(|after| {
+                                        diff.displayed_export
+                                            .as_ref()
+                                            .is_some_and(|old| old.matches(after))
+                                    });
+                                    if !still_shown {
+                                        diff.export_observer = None;
+                                        if let Some(stale) = diff.displayed_export.take() {
+                                            retire(stale, cx);
+                                            if matches!(s.overlay.modal, Some(Modal::Export)) {
+                                                cx.notify();
+                                            }
+                                        }
+                                    } else if canvas.overlay_snapshot().as_ref().is_some_and(
+                                        |queued| {
+                                            shown
+                                                .as_ref()
+                                                .is_some_and(|after| Arc::ptr_eq(queued, after))
+                                        },
+                                    ) {
+                                        // If layout failed, the old comparison is still shown.
+                                        diff.export_observer = None;
+                                    }
+                                })
+                            });
+                        }
+                        diff.export_release.get_or_insert_with(|| {
+                            cx.on_release(|s, cx| {
+                                if let Some(job) = &s.session.diff.running {
+                                    job.store(true, Ordering::Relaxed);
+                                }
+                                s.session.diff.drop_visual_input(cx);
+                            })
                         });
                         #[cfg(test)]
                         if let Some(old) = s.session.diff.visual_input.replace(input.clone()) {
@@ -689,11 +772,7 @@ impl Workbench {
         );
     }
 
-    fn diff_input(
-        &self,
-        link_hunks: bool,
-        cx: &App,
-    ) -> Option<(DiffInput, Option<(FileId, FileRev)>)> {
+    fn diff_input(&self, cx: &App) -> Option<(DiffInput, Option<(FileId, FileRev)>)> {
         match &self.session.diff.comparison.as_ref()?.kind {
             ComparisonKind::Manual {
                 id,
@@ -735,18 +814,15 @@ impl Workbench {
                         } else {
                             file.current.clone()
                         },
-                        hunks: if link_hunks {
-                            file.hunks
-                                .iter()
-                                .map(|hunk| HunkRange {
-                                    id: hunk.id,
-                                    current: hunk.current_utf8.clone(),
-                                    removed_bytes: hunk.baseline_removed.len(),
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        },
+                        hunks: file
+                            .hunks
+                            .iter()
+                            .map(|hunk| HunkRange {
+                                id: hunk.id,
+                                current: hunk.current_utf8.clone(),
+                                removed_bytes: hunk.baseline_removed.len(),
+                            })
+                            .collect(),
                     })
                     .collect();
                 (!sources.is_empty()).then_some((DiffInput::Ai(sources), None))
@@ -765,21 +841,36 @@ impl Workbench {
     }
 
     pub(super) fn available_diff_export(&self, cx: &App) -> Option<Arc<PreviewSnapshot>> {
+        self.diff_export_target(cx).map(|(after, _)| after)
+    }
+
+    fn diff_export_target(
+        &self,
+        cx: &App,
+    ) -> Option<(Arc<PreviewSnapshot>, &Arc<DiffExportInput>)> {
         let diff = &self.session.diff;
-        let ready = diff.ready?;
+        let requested = diff.requested_export.as_ref()?;
         let project = self.session.project.as_ref().filter(|p| !p.missing)?;
-        if ready.generation != diff.generation
-            || !self.diff_revision_current(ready.revision, cx)
+        let build = project.vfs.build_id();
+        // The current request must finish compiling before the installed
+        // comparison can be exported during a layout handoff.
+        if !diff.active()
+            || requested.input.sequence != diff.generation
+            || requested.input.base.build_id() != build
+            || !self.diff_revision_current(requested.revision, cx)
             || (diff.ai_active() && self.ai_review_pending())
         {
             return None;
         }
         let canvas = self.session.canvas.as_ref()?.read(cx);
-        let after = canvas.overlay_snapshot()?;
-        (canvas.visual_diff_active()
-            && after.sequence == ready.generation
-            && after.id == project.vfs.build_id())
-        .then_some(after)
+        let after = canvas.displayed_overlay_snapshot()?;
+        if !canvas.visual_diff_active() || after.id.project_epoch != build.project_epoch {
+            return None;
+        }
+        let ready = std::iter::once(requested)
+            .chain(diff.displayed_export.as_ref())
+            .find(|ready| ready.matches(&after))?;
+        Some((after, &ready.input))
     }
 
     pub(super) fn export_diff_pdf(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -793,15 +884,11 @@ impl Workbench {
             }
             return;
         }
-        let Some(after) = self.available_diff_export(cx) else {
+        let Some((after, input)) = self.diff_export_target(cx) else {
             self.notify_error(K::ReconfirmExport, "", cx);
             return;
         };
-        let (Some(ready), Some(project), Some((input, _))) = (
-            self.session.diff.ready,
-            self.session.project.as_ref(),
-            self.diff_input(false, cx),
-        ) else {
+        let Some(project) = self.session.project.as_ref() else {
             return;
         };
         if !project.compiler.memory_status().allow_export() {
@@ -811,9 +898,8 @@ impl Workbench {
         if self.session.diff.running.is_some() {
             return;
         }
-        let vfs = project.vfs.clone();
+        let input = input.clone();
         let compiler = project.compiler.clone();
-        let build = after.id;
         let job = Arc::new(AtomicBool::new(false));
         let cancelled = job.clone();
         self.session.diff.running = Some(job.clone());
@@ -821,14 +907,15 @@ impl Workbench {
         work(
             w,
             cx,
-            move || compile_marked(input, &vfs, &compiler, build, ready, &cancelled),
+            move || compile_marked(&input, &compiler, &cancelled),
             move |s, output, w, cx| {
                 if s.session.diff.finish_job(&job) {
                     s.finish_diff_export(serial, output, w, cx);
                     let diff = &s.session.diff;
                     if diff
-                        .ready
-                        .is_none_or(|ready| ready.generation != diff.generation)
+                        .requested_export
+                        .as_ref()
+                        .is_none_or(|ready| ready.input.sequence != diff.generation)
                     {
                         s.run_diff(w, cx);
                     }
@@ -954,19 +1041,11 @@ fn compile_diff(
     if !current() {
         return None;
     }
-    // OverlayWorld detaches this unread base independently for each side.
-    // Both copies start with the same build, font store and compile date.
-    let base = match vfs.freeze(build) {
-        Ok(base) => base,
-        Err(ServiceError::Stale) => return None,
-        Err(error) => return Some((build, Err(error.to_string()))),
-    };
     let result = (|| {
         let sources = input.bind(vfs, current)?;
         let first = sources.first().ok_or("No comparison sources")?.id;
         let mut links = Vec::new();
-        let mut before = HashMap::with_capacity(sources.len());
-        let mut after = HashMap::with_capacity(sources.len());
+        let mut pairs = HashMap::with_capacity(sources.len());
         for source in sources {
             if !current() {
                 return Err("Comparison superseded".into());
@@ -974,22 +1053,44 @@ fn compile_diff(
             if let Some(file) = source.file {
                 file.append_hunks(&mut links)?;
             }
-            before.insert(source.id, Source::new(source.id, source.before.to_owned()));
+            let before = Source::new(source.id, source.before.to_owned());
             if !current() {
                 return Err("Comparison superseded".into());
             }
-            after.insert(source.id, Source::new(source.id, source.after.into_owned()));
+            let after = Source::new(source.id, source.after.into_owned());
+            pairs.insert(source.id, (before, after));
         }
         for root in [None, Some(first)] {
-            if !current() {
-                return Err("Comparison superseded".into());
-            }
-            let old = Arc::new(OverlayWorld::new(base.clone(), before.clone(), root));
+            let (before_base, after_base) = loop {
+                if !current() {
+                    return Err("Comparison superseded".into());
+                }
+                // Typst's date lookup uses whole-second offsets. Keep both
+                // independent freezes within the same UTC second.
+                let second = time::OffsetDateTime::now_utc().unix_timestamp();
+                let before = vfs.freeze_latest();
+                let after = vfs.freeze_latest();
+                if !current() || before.build_id() != build || after.build_id() != build {
+                    return Err("Comparison superseded".into());
+                }
+                if time::OffsetDateTime::now_utc().unix_timestamp() == second {
+                    break (before, after);
+                }
+            };
+            let before = pairs
+                .iter()
+                .map(|(&id, (old, _))| (id, old.clone()))
+                .collect();
+            let old = Arc::new(OverlayWorld::new(before_base, before, root));
             let old_output = compiler.compile_overlay(old.clone(), generation);
             if !current() {
                 return Err("Comparison superseded".into());
             }
-            let new = Arc::new(OverlayWorld::new(base.clone(), after.clone(), root));
+            let after = pairs
+                .iter()
+                .map(|(&id, (_, new))| (id, new.clone()))
+                .collect();
+            let new = Arc::new(OverlayWorld::new(after_base.clone(), after, root));
             let new_output = compiler.compile_overlay(new.clone(), generation);
             if !current() {
                 return Err("Comparison superseded".into());
@@ -997,7 +1098,7 @@ fn compile_diff(
             if root.is_none() && old_output.is_ok() && new_output.is_ok() {
                 let old_reads = old.source_map();
                 let new_reads = new.source_map();
-                if !before
+                if !pairs
                     .keys()
                     .any(|id| old_reads.contains_key(id) || new_reads.contains_key(id))
                 {
@@ -1027,7 +1128,13 @@ fn compile_diff(
                 before,
                 after,
                 plan,
-                root,
+                export: DiffExportInput {
+                    // Keep the dependencies discovered by the After compile.
+                    base: after_base,
+                    sources: pairs,
+                    root,
+                    sequence: generation,
+                },
             });
         }
         Err("No comparison pages".into())
@@ -1037,40 +1144,31 @@ fn compile_diff(
 
 #[cfg(feature = "desktop")]
 fn compile_marked(
-    input: DiffInput,
-    vfs: &Vfs,
+    input: &DiffExportInput,
     compiler: &Compiler,
-    build: BuildId,
-    ready: ReadyDiff,
     cancelled: &AtomicBool,
 ) -> Option<Result<Arc<PreviewSnapshot>, String>> {
-    let current = || !cancelled.load(Ordering::Relaxed) && vfs.build_id() == build;
+    let current = || !cancelled.load(Ordering::Relaxed);
     if !current() {
         return None;
     }
-    let base = match vfs.freeze(build) {
-        Ok(base) => base,
-        Err(ServiceError::Stale) => return None,
-        Err(error) => return Some(Err(error.to_string())),
-    };
     let result = (|| {
-        let sources = input.bind(vfs, current)?;
         let mut inline_error = None;
         for decorate in [
             redline,
             redline_excerpt_fallback as fn(&str, &str) -> RedlineDiff,
         ] {
             let mut marked = Vec::new();
-            let mut overrides = HashMap::with_capacity(sources.len());
-            for source in &sources {
+            let mut overrides = HashMap::with_capacity(input.sources.len());
+            for (&id, (before, after)) in &input.sources {
                 if !current() {
                     return Err("Comparison superseded".into());
                 }
-                let result = decorate(source.before, &source.after);
-                if result.typst_source != source.after.as_ref() {
-                    marked.push(source.id);
+                let result = decorate(before.text(), after.text());
+                if result.typst_source != after.text() {
+                    marked.push(id);
                 }
-                overrides.insert(source.id, Source::new(source.id, result.typst_source));
+                overrides.insert(id, Source::new(id, result.typst_source));
             }
             if marked.is_empty() {
                 return Err("No marked changes in the PDF".into());
@@ -1078,9 +1176,9 @@ fn compile_marked(
             if !current() {
                 return Err("Comparison superseded".into());
             }
-            let world = OverlayWorld::new(base.clone(), overrides, ready.root);
+            let world = OverlayWorld::new(input.base.clone(), overrides, input.root);
             let output = compiler
-                .compile_overlay(Arc::new(world), ready.generation)
+                .compile_overlay(Arc::new(world), input.sequence)
                 .map_err(|error| format!("PDF: {error}"))?;
             match overlay_snapshot(output, "PDF") {
                 Ok(compiled) if marked.iter().any(|id| compiled.source_map.contains_key(id)) => {
@@ -1224,7 +1322,7 @@ mod tests {
             (result.before.id, result.after.id, compiled, vfs.build_id()),
             (build, build, build, build)
         );
-        assert!(result.root.is_none());
+        assert!(result.export.root.is_none());
         assert_eq!(result.before.sequence, 49);
         assert_eq!(result.after.sequence, 49);
         assert_eq!(rendered_text(&result.before), "SharedRemoved passage.");
@@ -1325,7 +1423,7 @@ mod tests {
         let result = result.unwrap_or_else(|error| panic!("{error}"));
         let detached = vfs.file_id(&detached).expect("detached source identity");
         let support = vfs.file_id(support).expect("support source identity");
-        assert_eq!(result.root, Some(detached));
+        assert_eq!(result.export.root, Some(detached));
         for snapshot in [&result.before, &result.after] {
             assert_eq!(snapshot.id, build);
             assert!(snapshot.source_map.contains_key(&detached));

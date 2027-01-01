@@ -661,6 +661,13 @@ impl PreviewCanvas {
         })
     }
 
+    /// The installed synthetic overlay or visual comparison's after snapshot.
+    pub fn displayed_overlay_snapshot(&self) -> Option<Arc<PreviewSnapshot>> {
+        let overlay = self.overlay.as_ref()?;
+        let book = self.book.as_ref()?;
+        Arc::ptr_eq(&overlay.snapshot, &book.snapshot).then(|| book.snapshot.clone())
+    }
+
     /// Cancel the project without scheduling draws on a disappearing window.
     /// Atlas retirement continues independently of the view's lifetime.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {

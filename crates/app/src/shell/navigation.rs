@@ -1227,7 +1227,7 @@ impl Workbench {
                     CanvasEvent::ExportOverlayPdf => {
                         if s.session.diff.active() {
                             s.export_diff_pdf(w, cx);
-                        } else if let Some(snapshot) = v.read(cx).overlay_snapshot() {
+                        } else if let Some(snapshot) = v.read(cx).displayed_overlay_snapshot() {
                             s.start_overlay_export(snapshot, w, cx);
                         }
                     }

@@ -274,6 +274,185 @@ fn compare_saved_rediffs_clean_pages_and_exports_marked_text() {
 }
 
 #[test]
+fn pending_replacement_exports_only_the_displayed_generation() {
+    fn step_until<T>(
+        visual: &mut VisualTestContext,
+        stage: &str,
+        mut ready: impl FnMut(&App) -> Option<T>,
+        mut before_tick: impl FnMut(&mut VisualTestContext),
+    ) -> T {
+        let executor = visual.executor();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(result) = visual.update(|_, cx| ready(cx)) {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "{stage} timed out");
+            before_tick(visual);
+            assert!(executor.tick(), "executor parked during {stage}");
+        }
+    }
+
+    let _lane = WORKFLOW.lock();
+    let (temp, app, mut visual, shell) = project_window(SAVED);
+    let output = temp.0.join("main-diff.pdf");
+    change(&mut visual, &shell, |s, _, _| s.settings.auto_save = false);
+    replace(&mut visual, &shell, SAVED, EDITED);
+    let working = live(&mut visual, &shell);
+    change(&mut visual, &shell, |s, w, cx| {
+        assert!(!s.session.diff.active());
+        // Closing the initial canvas during fixture setup advances the idle sequence.
+        s.session.diff = Default::default();
+        s.compare_saved(w, cx);
+    });
+    let first = comparison(&mut visual, &shell);
+    assert_eq!(first.after.sequence, 1);
+    assert_clean(&first, SAVED, EDITED, working.id);
+    let canvas = visual.update(|_, cx| {
+        let canvas = shell.read(cx).session.canvas.clone().expect("canvas");
+        let displayed = canvas
+            .read(cx)
+            .displayed_overlay_snapshot()
+            .expect("installed Working comparison");
+        assert!(Arc::ptr_eq(&displayed, &first.after));
+        canvas
+    });
+
+    replace(&mut visual, &shell, EDITED, SUPERSEDED);
+    replace(&mut visual, &shell, SUPERSEDED, FINAL);
+    let replacement = live(&mut visual, &shell);
+
+    let executor = visual.executor();
+    // Advance only the clock. Draining the executor here can install the replacement.
+    executor
+        .dispatcher()
+        .as_test()
+        .expect("GPUI test dispatcher")
+        .scheduler()
+        .clock()
+        .advance(Duration::from_millis(300));
+    let queued = step_until(
+        &mut visual,
+        "replacement comparison queueing",
+        |cx| {
+            shell
+                .read(cx)
+                .session
+                .diff
+                .visual_input()
+                .filter(|input| input.after.sequence == 3)
+                .cloned()
+        },
+        |_| {},
+    );
+    assert_clean(&queued, SAVED, FINAL, replacement.id);
+    assert_ne!(queued.after.id, first.after.id);
+    let assert_pending = |cx: &App| {
+        let canvas = canvas.read(cx);
+        let latest = canvas.overlay_snapshot().expect("queued After");
+        let displayed = canvas
+            .displayed_overlay_snapshot()
+            .expect("displayed After while replacement is pending");
+        assert!(Arc::ptr_eq(&latest, &queued.after));
+        assert!(Arc::ptr_eq(&displayed, &first.after));
+    };
+    let emit_export = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            canvas.update(cx, |_, cx| cx.emit(CanvasEvent::ExportOverlayPdf));
+        });
+    };
+    let assert_request = |s: &Workbench, cx: &App, after: &Arc<PreviewSnapshot>, text, absent| {
+        assert!(matches!(s.overlay.modal, Some(Modal::Export)));
+        let e = &s.session.export;
+        assert_eq!(e.target, Some(after.id));
+        let lease = e.overlay.as_ref().expect("export lease");
+        assert!(std::sync::Weak::ptr_eq(lease, &Arc::downgrade(after)));
+        let marked = e.marked.as_ref().expect("marked PDF snapshot");
+        assert_ne!(Arc::as_ptr(marked), Arc::as_ptr(after));
+        assert_eq!((marked.id, marked.sequence), (after.id, after.sequence));
+        assert_marked(marked, SAVED, text);
+        let rendered = rendered_text(marked);
+        assert!(!rendered.contains(absent), "{rendered:?}");
+        assert!(!rendered.contains(SUPERSEDED), "{rendered:?}");
+        let request = s.export_request(cx).expect("ready PDF request");
+        assert!(Arc::ptr_eq(&request.snapshot, marked));
+        assert_eq!(
+            request.version,
+            ExportVersion::Current {
+                id: after.id,
+                sequence: after.sequence,
+            }
+        );
+        assert!(matches!(request.format, ExportFormat::Pdf { .. }));
+        assert_eq!(request.output_path, output);
+    };
+
+    visual.update(|_, cx| assert_pending(cx));
+    emit_export(&mut visual);
+    let keep_replacement_pending = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            assert_pending(cx);
+            // Re-submit the same genuine generation so an outstanding layout callback
+            // cannot install it during this tick. Export tasks still run normally.
+            canvas.update(cx, |canvas, cx| {
+                canvas.enter_visual_diff(queued.clone(), cx)
+            });
+        });
+    };
+    let export_check_complete = |cx: &App| (!shell.read(cx).session.export.checking).then_some(());
+    step_until(
+        &mut visual,
+        "marked PDF preparation",
+        export_check_complete,
+        keep_replacement_pending,
+    );
+    visual.update(|w, cx| {
+        assert_pending(cx);
+        shell.update(cx, |s, cx| {
+            assert_request(s, cx, &first.after, EDITED, FINAL);
+            s.submit_export(w, cx);
+        });
+    });
+    step_until(
+        &mut visual,
+        "PDF preflight",
+        export_check_complete,
+        keep_replacement_pending,
+    );
+    visual.update(|_, cx| {
+        assert_pending(cx);
+        let running = shell
+            .read(cx)
+            .session
+            .export
+            .running
+            .as_ref()
+            .expect("Working PDF handed off to the writer");
+        assert_eq!(running.build, first.after.id);
+    });
+    finish_pdf(&mut visual, &shell, &output);
+    let first_pdf = temp.0.join("working-diff.pdf");
+    fs::rename(&output, &first_pdf).expect("retain Working PDF for the second export");
+
+    visual.update(|_, cx| {
+        let displayed = canvas
+            .read(cx)
+            .displayed_overlay_snapshot()
+            .expect("installed Replacement comparison");
+        assert!(Arc::ptr_eq(&displayed, &queued.after));
+    });
+    emit_export(&mut visual);
+    visual.run_until_parked();
+    change(&mut visual, &shell, |s, w, cx| {
+        assert_request(s, cx, &queued.after, FINAL, EDITED);
+        s.submit_export(w, cx);
+    });
+    finish_pdf(&mut visual, &shell, &output);
+    assert!(first_pdf.is_file());
+    app.quit();
+}
+
+#[test]
 fn export_retries_with_excerpts_when_the_document_rejects_inline_highlight() {
     let _lane = WORKFLOW.lock();
     let rule = "#show highlight: it => panic(\"reserved for this template\")";

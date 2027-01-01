@@ -443,7 +443,12 @@ impl Workbench {
     fn available_overlay(&self, cx: &App) -> Option<Arc<PreviewSnapshot>> {
         let p = self.session.project.as_ref().filter(|p| !p.missing)?;
         let target = self.session.export.target?;
-        let snapshot = self.session.canvas.as_ref()?.read(cx).overlay_snapshot()?;
+        let snapshot = self
+            .session
+            .canvas
+            .as_ref()?
+            .read(cx)
+            .displayed_overlay_snapshot()?;
         (snapshot.id.project_epoch == target.project_epoch
             && target.project_epoch == p.vfs.build_id().project_epoch)
             .then_some(snapshot)

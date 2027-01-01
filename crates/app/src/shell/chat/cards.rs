@@ -221,27 +221,32 @@ impl Workbench {
     }
     pub(super) fn request_card(
         &self,
-        i: usize,
-        j: usize,
+        turn: usize,
+        card: usize,
         r: &Request,
         w: &mut Window,
         cx: &mut Cx,
     ) -> impl IntoElement + use<> {
         let ui = self.ui();
-        let key = format!("request-{i}-{j}");
-        let p = self.motion.cards.get(&(i, j)).map_or(0., |t| t.value());
+        let key = format!("request-{turn}-{card}");
+        let p = self
+            .motion
+            .cards
+            .get(&(turn, card))
+            .map_or(0., |t| t.value());
         let button = |choice: Option<usize>, label: String, active: bool, cx: &mut Cx| {
             let id = r.id.clone();
             let g = r.generation;
+            let label = SharedString::from(label);
             let selector = format!(
                 "{key}-{}",
                 choice.map_or_else(|| "submit".to_string(), |i| i.to_string())
             );
             let run = move |s: &mut Workbench, w: &mut Window, cx: &mut Cx| {
-                s.answer_request((g, i, &id), choice, w, cx)
+                s.answer_request((g, turn, &id), choice, w, cx)
             };
             let id = SharedString::from(selector.clone());
-            let action = match (&r.content, choice) {
+            let glyph = match (&r.content, choice) {
                 (Content::Approval(a), Some(index)) => {
                     let option = &a.options[index];
                     let glyph = if option.allow {
@@ -258,11 +263,37 @@ impl Workbench {
                     } else {
                         "chevron-right"
                     };
-                    self.icon_action(id, glyph, label, active, cx, run)
-                        .h(px(28.))
+                    Some(glyph)
                 }
-                (_, None) => self.primary_action(id, label, "check", cx, run).h(px(28.)),
-                _ => self.action(id, label, active, cx, run),
+                _ => None,
+            };
+            let action = if let Some(index) = choice {
+                // The shared icon caption truncates. Request options use a wrapping caption.
+                self.action(id, "", active, cx, run)
+                    .aria_label(label.clone())
+                    .max_w_full()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .whitespace_normal()
+                    .h_auto()
+                    .min_h(px(28.))
+                    .when_some(glyph, |d, glyph| {
+                        d.gap(px(6.))
+                            .child(chrome::icon(glyph, 16., ui.text_secondary).flex_shrink_0())
+                    })
+                    .when(!label.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .flex_shrink(1.)
+                                .debug_selector(move || {
+                                    format!("request-{turn}-{card}-{index}-caption")
+                                })
+                                .child(label),
+                        )
+                    })
+            } else {
+                self.primary_action(id, label, "check", cx, run)
             };
             action
                 .text_size(px(12.))
@@ -278,6 +309,7 @@ impl Workbench {
         let frame = col()
             .relative()
             .id(SharedString::from(key.clone()))
+            .debug_selector(move || format!("request-{turn}-{card}"))
             .w_full()
             .rounded(px(8.))
             .bg(rgb(ui.bg_elevated))
@@ -312,7 +344,7 @@ impl Workbench {
                                     .bg(rgb(ui.bg_canvas))
                                     .child(
                                         gpui_component::text::TextView::markdown(
-                                            SharedString::from(format!("detail-{i}-{j}")),
+                                            SharedString::from(format!("detail-{turn}-{card}")),
                                             a.detail
                                                 .lines()
                                                 .map(|line| format!("    {line}\n"))
@@ -323,16 +355,21 @@ impl Workbench {
                             )
                         })
                         .when(!a.options.is_empty(), |d| {
-                            d.child(row().justify_end().flex_wrap().gap(px(8.)).children(
-                                a.options.iter().enumerate().map(|(i, o)| {
-                                    button(
-                                        Some(i),
-                                        ai_text::approval_action(&self.tr, &o.label).to_owned(),
-                                        o.allow,
-                                        cx,
-                                    )
-                                }),
-                            ))
+                            d.child(
+                                row()
+                                    .min_w_0()
+                                    .justify_end()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .children(a.options.iter().enumerate().map(|(i, o)| {
+                                        button(
+                                            Some(i),
+                                            ai_text::approval_action(&self.tr, &o.label).to_owned(),
+                                            o.allow,
+                                            cx,
+                                        )
+                                    })),
+                            )
                         })
                 }
                 Content::Question {
@@ -357,6 +394,7 @@ impl Workbench {
                                         .rounded(px(6.))
                                         .child(
                                             row()
+                                                .min_w_0()
                                                 .gap(px(8.))
                                                 .child(
                                                     div()
@@ -387,13 +425,8 @@ impl Workbench {
                                                         selected[i],
                                                         cx,
                                                     )
-                                                    .min_w_0()
-                                                    .flex_shrink(1.)
-                                                    .h_auto()
-                                                    .min_h(px(20.))
                                                     .py_0()
                                                     .px_0()
-                                                    .whitespace_normal()
                                                     .role(if q.multi_select {
                                                         Role::CheckBox
                                                     } else {
@@ -405,6 +438,14 @@ impl Workbench {
                                         .when_some(o.description.clone(), |d, h| {
                                             d.child(
                                                 div()
+                                                    .max_w_full()
+                                                    .min_w_0()
+                                                    .whitespace_normal()
+                                                    .debug_selector(move || {
+                                                        format!(
+                                                            "request-{turn}-{card}-{i}-description"
+                                                        )
+                                                    })
                                                     .pl(px(24.))
                                                     .text_size(px(12.))
                                                     .text_color(rgb(ui.text_secondary))
@@ -474,6 +515,99 @@ impl Workbench {
             )
         })
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn provider_options_wrap_inside_a_320_pixel_assistant_pane() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use typeditor_ai::{ApprovalAction, ApprovalOption, ApprovalTitle, QuestionOption};
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.assistant_width = Some(320.);
+            s.assistant.open = true;
+            s.assistant.draft.update(cx, |d, cx| d.insert("Hi", w, cx));
+            s.submit_prompt(false, w, cx);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    let permission = "Allow reading project files, including hidden configuration files, for this operation only";
+    assert_eq!(permission.chars().count(), 90);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let before = s.assistant_signal();
+            s.consume(SessionEvent::TurnStarted { turn_id: None }, w, cx);
+            assert!(s.assistant.chat.streaming());
+            s.consume(
+                SessionEvent::ApprovalRequested(ApprovalRequest {
+                    request_id: "permission".into(),
+                    title: ApprovalTitle::Permission,
+                    kind: ApprovalKind::Permission,
+                    detail: String::new(),
+                    options: vec![
+                        ApprovalOption {
+                            id: "allow-once".into(),
+                            label: ApprovalAction::Peer(permission.into()),
+                            allow: true,
+                        },
+                        ApprovalOption {
+                            id: "deny".into(),
+                            label: ApprovalAction::Deny,
+                            allow: false,
+                        },
+                    ],
+                }),
+                w,
+                cx,
+            );
+            s.consume(
+                SessionEvent::QuestionRequested(QuestionRequest {
+                    request_id: "question".into(),
+                    prompt: "Choose an identifier".into(),
+                    options: vec![QuestionOption {
+                        label: "ExportIdentifier".repeat(6),
+                        value: "identifier".into(),
+                        description: Some(
+                            "Use the identifier when exporting the document. ".repeat(3),
+                        ),
+                    }],
+                    multi_select: false,
+                    allow_custom: false,
+                }),
+                w,
+                cx,
+            );
+            assert_eq!(s.assistant.chat.messages[0].requests.len(), 2);
+            s.notify_chat_change(before, cx);
+        })
+    });
+    v.run_until_parked();
+
+    let mut bounds = |id| v.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+    assert_eq!(bounds("assistant-panel").size.width, px(320.));
+    for (card, option, caption) in [
+        ("request-0-0", "request-0-0-0", "request-0-0-0-caption"),
+        ("request-0-1", "request-0-1-0", "request-0-1-0-caption"),
+    ] {
+        let card = bounds(card);
+        let button = bounds(option);
+        let caption = bounds(caption);
+        assert!(button.size.height > px(28.), "{option}: {button:?}");
+        assert!(card.left() < button.left() && button.right() < card.right());
+        assert!(button.left() <= caption.left() && caption.right() <= button.right());
+        assert!(button.top() <= caption.top() && caption.bottom() <= button.bottom());
+        assert!(caption.size.height > px(28.), "{option}: {caption:?}");
+    }
+    assert_eq!(bounds("request-0-0-1").size.height, px(28.));
+    let question = bounds("request-0-1");
+    let description = bounds("request-0-1-0-description");
+    assert!(description.size.height > px(28.), "{description:?}");
+    assert!(question.left() < description.left() && description.right() < question.right());
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

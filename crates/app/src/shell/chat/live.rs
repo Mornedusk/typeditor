@@ -3,6 +3,7 @@
 use super::queue::{FollowUpState, FollowUps};
 use super::*;
 use gpui_component::input::InputContent;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A prompt may have been queued locally even though the server will reject it.
@@ -217,6 +218,7 @@ pub(in crate::shell) struct Connection {
     pub switching: bool,
     pub history_open: bool,
     pub snapshot: Snapshot,
+    deferred_options: BTreeMap<String, String>,
     pub error: Option<String>,
     handoff_pending: bool,
     turn_id: Option<String>,
@@ -279,27 +281,26 @@ impl Connection {
             .map(|error| ai_text::error(tr, error).into_owned());
         result
     }
-    fn choose(&mut self, generation: u64, id: String, value: String, tr: &dyn Translator) {
-        if self.generation != generation
-            || self.switching
-            || self.snapshot.pending.contains_key(&id)
-        {
-            return;
-        }
-        if self
-            .snapshot
-            .options
-            .iter()
-            .any(|o| o.id == id && o.choices.iter().any(|c| c.value == value))
+    pub(in crate::shell) fn deferred_value(&self, id: &str) -> Option<&str> {
+        self.deferred_options.get(id).map(String::as_str)
+    }
+
+    fn send_option(&mut self, id: &str, value: &str, tr: &dyn Translator) -> bool {
+        if !self.snapshot.pending.contains_key(id)
             && self.send(
                 Cmd::SetConfigOption {
-                    option_id: id.clone(),
-                    value: value.clone(),
+                    option_id: id.to_owned(),
+                    value: value.to_owned(),
                 },
                 tr,
             )
         {
-            self.snapshot.pending.insert(id, value);
+            self.snapshot
+                .pending
+                .insert(id.to_owned(), value.to_owned());
+            true
+        } else {
+            false
         }
     }
 }
@@ -348,9 +349,86 @@ impl Conversation {
 }
 impl Workbench {
     pub(in crate::shell) fn choose_live(&mut self, generation: u64, id: String, value: String) {
-        if !self.assistant.chat.running() {
-            self.live.choose(generation, id, value, &self.tr)
+        if self.live.generation != generation
+            || !self.live.connected()
+            || self.live.switching
+            || !self.live.targets(self.settings.current_profile())
+        {
+            return;
         }
+        let Some(option) = self
+            .live
+            .snapshot
+            .options
+            .iter()
+            .find(|o| o.id == id && o.choices.iter().any(|c| c.value == value))
+        else {
+            return;
+        };
+        let running = self.assistant.chat.running();
+        if !running && self.live.deferred_options.is_empty() {
+            self.live.send_option(&id, &value, &self.tr);
+            return;
+        }
+        let effective = self
+            .live
+            .snapshot
+            .pending
+            .get(&id)
+            .unwrap_or(&option.current_value);
+        // Codex resets these choices when the model changes. An explicit
+        // choice can matter even when it matches the current model's value.
+        let model_resets_choice = self
+            .settings
+            .current_profile()
+            .is_some_and(|profile| profile.protocol == ProtocolKind::AppServerJsonl)
+            && matches!(
+                option.category,
+                ConfigCategory::ThoughtLevel | ConfigCategory::FastMode
+            )
+            && self.live.snapshot.options.iter().any(|o| {
+                o.category == ConfigCategory::Model
+                    && (self.live.deferred_options.contains_key(&o.id)
+                        || self.live.snapshot.pending.contains_key(&o.id))
+            });
+        if *effective == value && !model_resets_choice {
+            self.live.deferred_options.remove(&id);
+        } else {
+            self.live.deferred_options.insert(id, value);
+        }
+        if !running {
+            self.flush_deferred_options();
+        }
+    }
+
+    fn flush_deferred_options(&mut self) -> bool {
+        if self.live.deferred_options.is_empty() {
+            return true;
+        }
+        if self.assistant.chat.running()
+            || !self.live.connected()
+            || self.live.switching
+            || !self.live.targets(self.settings.current_profile())
+        {
+            return false;
+        }
+        for model in [true, false] {
+            for index in 0..self.live.snapshot.options.len() {
+                let option = &self.live.snapshot.options[index];
+                if (option.category == ConfigCategory::Model) != model {
+                    continue;
+                }
+                let Some((id, value)) = self.live.deferred_options.remove_entry(&option.id) else {
+                    continue;
+                };
+                if !self.live.send_option(&id, &value, &self.tr) {
+                    self.live.deferred_options.insert(id, value);
+                    return false;
+                }
+                self.live.snapshot.applied.insert(id);
+            }
+        }
+        self.live.deferred_options.is_empty()
     }
     pub(in crate::shell) fn reset_chat(&mut self, w: &mut Window, cx: &mut Cx) {
         self.live.cancel_preparation();
@@ -633,6 +711,7 @@ impl Workbench {
                 self.live.generation += 1;
                 self.live.connecting = false;
                 self.live.switching = false;
+                self.live.deferred_options.clear();
                 self.live.error = None;
                 self.live.snapshot = Snapshot {
                     id: session_id,
@@ -655,6 +734,7 @@ impl Workbench {
                 self.assistant.chat.images.cancel_pending(cx);
                 self.live.connecting = false;
                 self.live.switching = false;
+                self.live.deferred_options.clear();
                 self.live.error = Some(reason.map_or_else(
                     || self.t(K::Disconnected),
                     |error| ai_text::error(&self.tr, error).into_owned(),
@@ -669,6 +749,13 @@ impl Workbench {
             Ev::CommandError { option_id, message } => {
                 if let Some(id) = option_id {
                     self.live.snapshot.pending.remove(&id);
+                    if !self.live.deferred_options.is_empty() {
+                        if self.assistant.chat.followups.blocked {
+                            self.drain_followup(w, cx);
+                        } else {
+                            self.flush_deferred_options();
+                        }
+                    }
                 }
                 self.live.error = Some(ai_text::error(&self.tr, message).into_owned());
             }
@@ -755,6 +842,8 @@ impl Workbench {
                 }
             }
             Ev::ConfigOptionsUpdated(options) => {
+                let retry_followup =
+                    self.assistant.chat.followups.blocked && !self.live.deferred_options.is_empty();
                 let snap = &mut self.live.snapshot;
                 if snap.options != options {
                     if let Some(name) = snap.confirmed_model_change(&options, &self.tr) {
@@ -766,9 +855,15 @@ impl Workbench {
                     snap.options = options;
                 }
                 snap.pending.clear();
-                if self.assistant.chat.running() {
+                self.live.deferred_options.retain(|id, value| {
+                    snap.options
+                        .iter()
+                        .any(|o| o.id == *id && o.choices.iter().any(|c| c.value == *value))
+                });
+                if self.assistant.chat.running() || !self.flush_deferred_options() {
                     return;
                 }
+                let snap = &mut self.live.snapshot;
                 let choices = snap
                     .options
                     .iter()
@@ -780,6 +875,9 @@ impl Workbench {
                     .collect::<Vec<_>>();
                 for (id, value) in choices {
                     self.choose_live(self.live.generation, id, value);
+                }
+                if retry_followup {
+                    self.drain_followup(w, cx);
                 }
             }
             Ev::CommandsUpdated(commands) => {
@@ -799,20 +897,21 @@ impl Workbench {
                 }
             }
             Ev::TurnCancelled => {
+                if !self.live.connected()
+                    || !self.assistant.chat.running()
+                    || self.live.preparing.as_ref().is_some_and(|p| !p.steer)
+                {
+                    return;
+                }
                 self.live.followup_reload = None;
                 self.rescan_chat_files(w, cx);
-                if self
-                    .live
-                    .preparing
-                    .as_ref()
-                    .is_none_or(|pending| pending.steer)
-                {
-                    self.finish_turn(Some(self.t(K::Stopped)), w, cx);
-                }
+                self.finish_turn(Some(self.t(K::Stopped)), w, cx);
+                self.flush_deferred_options();
             }
             Ev::TurnCompleted { session_id } => {
                 let chat = &self.assistant.chat;
-                if (!chat.streaming() && !chat.cancelling())
+                if !self.live.connected()
+                    || (!chat.streaming() && !chat.cancelling())
                     || self
                         .live
                         .preparing
@@ -831,6 +930,7 @@ impl Workbench {
                 let error = chat.cancelling().then(|| self.t(K::Stopped));
                 self.rescan_chat_files(w, cx);
                 self.finish_turn(error, w, cx);
+                self.flush_deferred_options();
                 if drain && self.assistant.chat.followups.next_sendable().is_some() {
                     if let Some(project) = &self.session.project {
                         self.live.followup_reload = Some(project.wanted.project_epoch);
@@ -1156,13 +1256,12 @@ impl Workbench {
         }
     }
     pub(in crate::shell) fn switch_session(&mut self, cmd: Cmd, cx: &mut Cx) {
-        if !self.assistant.chat.running()
-            && !self.live.switching
-            && self.live.connected()
-            && self.live.send(cmd, &self.tr)
-        {
+        if self.assistant.chat.running() {
+            self.live.error = Some(ai_text::error(&self.tr, AiError::SwitchBusy).into_owned());
+        } else if !self.live.switching && self.live.connected() && self.live.send(cmd, &self.tr) {
             self.live.followup_reload = None;
             self.live.switching = true;
+            self.live.deferred_options.clear();
             self.live.history_open = false;
             self.assistant.slash = None;
         }
@@ -1223,18 +1322,18 @@ impl Workbench {
             self.notify_chat_change(before, cx);
             return;
         }
-        let images = if comments_only {
-            &[][..]
-        } else {
-            &self.assistant.chat.images.draft
-        };
-        if !images.is_empty() && !self.live.snapshot.caps.supports_images {
+        let has_images = !comments_only && !self.assistant.chat.images.draft.is_empty();
+        if has_images && !self.live.snapshot.caps.supports_images {
             self.live.error = Some(self.t(K::ChatImagesUnsupported));
             self.notify_chat_change(before, cx);
             return;
         }
         let running = self.assistant.chat.running() || self.live.followup_reload.is_some();
-        if (running || !images.is_empty() || self.session.project.is_some())
+        if !running && !self.flush_deferred_options() {
+            self.notify_chat_change(before, cx);
+            return;
+        }
+        if (running || has_images || self.session.project.is_some())
             && self.assistant.chat.followups.full()
         {
             self.live.error = Some(self.t(K::ChatQueueFull));
@@ -1328,16 +1427,25 @@ impl Workbench {
                     && !s.session.loading
                     && s.session.closing.is_none()
                     && s.live.targets(s.settings.current_profile())
-                    && s.live.preparing.as_ref().is_some_and(|p| {
-                        Arc::ptr_eq(&p.token, &expected) && !expected.load(Ordering::Relaxed)
-                    })
+                    && s.live
+                        .preparing
+                        .as_ref()
+                        .is_some_and(|p| Arc::ptr_eq(&p.token, &expected))
             };
             let still_current = current.clone();
+            let should_save =
+                current(s) && !token.load(Ordering::Relaxed) && s.chat_save_pending(cx);
+            let saving = token.clone();
             let finish = move |s: &mut Self, _saved: bool, w: &mut Window, cx: &mut Cx| {
                 s.dispatch_prepared(&token, cmd, still_current(s), w, cx);
             };
-            if current(s) && s.chat_save_pending(cx) {
-                s.flush_for_chat(current, finish, w, cx);
+            if should_save {
+                s.flush_for_chat(
+                    move |s| current(s) && !saving.load(Ordering::Relaxed),
+                    finish,
+                    w,
+                    cx,
+                );
             } else if !steer && project_epoch.is_some() {
                 cx.defer_in(w, move |s, w, cx| finish(s, true, w, cx));
             } else {
@@ -1411,6 +1519,9 @@ impl Workbench {
                 .unwrap_or_else(|| self.t(K::Stopped));
             self.finish_turn(Some(error), w, cx);
             self.assistant.chat.followups.blocked = blocked;
+            if ready {
+                self.flush_deferred_options();
+            }
         }
         self.notify_chat_change(before, cx);
     }
@@ -1427,11 +1538,15 @@ impl Workbench {
         if self.assistant.origin.is_none() {
             return false;
         }
-        let chat = &mut self.assistant.chat;
-        let Some(index) = chat.followups.next_sendable() else {
-            chat.followups.blocked = false;
+        let Some(index) = self.assistant.chat.followups.next_sendable() else {
+            self.assistant.chat.followups.blocked = false;
             return false;
         };
+        if !self.flush_deferred_options() {
+            self.assistant.chat.followups.blocked = true;
+            return true;
+        }
+        let chat = &mut self.assistant.chat;
         let entry = &chat.followups.waiting[index];
         if !entry.backup.images.is_empty() && !self.live.snapshot.caps.supports_images {
             self.live.error = Some(self.t(K::ChatImagesUnsupported));
@@ -1600,6 +1715,226 @@ fn submit_test_prompt(s: &mut Workbench, text: &str, w: &mut Window, cx: &mut Cx
         .draft
         .update(cx, |d, cx| d.set_value(text.to_owned(), w, cx));
     s.submit_prompt(false, w, cx);
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn deferred_options_flush_model_first_before_the_queued_prompt() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    let rx = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.test_live(w, cx);
+            let rx = s.live.test_commands.as_ref().unwrap().clone();
+            s.choose_live(s.live.generation, "fast".into(), "on".into());
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SetConfigOption { option_id, value })
+                if option_id == "fast" && value == "on")
+            );
+            assert_eq!(s.live.deferred_value("fast"), None);
+            assert_eq!(s.live.snapshot.pending["fast"], "on");
+            let options = s.live.snapshot.options.clone();
+            s.consume(Ev::ConfigOptionsUpdated(options), w, cx);
+            submit_test_prompt(s, "first", w, cx);
+            rx
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "first")
+            );
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            let generation = s.live.generation;
+            for value in ["on", "off", "on", "off"] {
+                s.choose_live(generation, "fast".into(), value.into());
+                assert_eq!(
+                    s.live.deferred_value("fast"),
+                    (value == "on").then_some(value)
+                );
+            }
+            s.choose_live(generation, "effort".into(), "on".into());
+            s.choose_live(generation, "model".into(), "on".into());
+            assert_eq!(
+                s.settings.current_profile().map(|p| p.protocol),
+                Some(ProtocolKind::AppServerJsonl)
+            );
+            s.choose_live(generation, "effort".into(), "off".into());
+            assert_eq!(s.live.deferred_value("effort"), Some("off"));
+            s.choose_live(generation - 1, "model".into(), "off".into());
+            s.choose_live(generation, "model".into(), "invalid".into());
+            assert_eq!(s.live.deferred_value("model"), Some("on"));
+            assert!(s.live.snapshot.pending.is_empty());
+            assert!(
+                s.live
+                    .snapshot
+                    .options
+                    .iter()
+                    .all(|o| o.current_value == "off")
+            );
+            s.switch_session(Cmd::NewSession, cx);
+            let busy = ai_text::error(&s.tr, AiError::SwitchBusy);
+            assert_eq!(s.live.error.as_deref(), Some(busy.as_ref()));
+            submit_test_prompt(s, "queued", w, cx);
+            s.consume(
+                Ev::TurnCompleted {
+                    session_id: Some("old session".into()),
+                },
+                w,
+                cx,
+            );
+            assert!(s.assistant.chat.streaming());
+            assert!(rx.is_empty());
+
+            let options = s.live.snapshot.options.clone();
+            s.consume(Ev::ConfigOptionsUpdated(options), w, cx);
+            assert_eq!(s.live.deferred_value("effort"), Some("off"));
+            s.consume(
+                Ev::TurnCompleted {
+                    session_id: Some("session".into()),
+                },
+                w,
+                cx,
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SetConfigOption { option_id, value })
+                if option_id == "model" && value == "on")
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SetConfigOption { option_id, value })
+                if option_id == "effort" && value == "off")
+            );
+            assert!(s.live.deferred_options.is_empty());
+            assert!(rx.is_empty());
+        })
+    });
+    v.run_until_parked();
+    assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "queued"));
+    assert!(rx.is_empty());
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn cancelled_turn_keeps_unsent_options_until_the_queue_has_capacity() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    let rx = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.test_live(w, cx);
+            submit_test_prompt(s, "first", w, cx);
+            s.live.test_commands.as_ref().unwrap().clone()
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { .. })));
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            let generation = s.live.generation;
+            s.choose_live(generation, "effort".into(), "on".into());
+            s.choose_live(generation, "fast".into(), "on".into());
+            let mut options = s.live.snapshot.options.clone();
+            options
+                .iter_mut()
+                .find(|o| o.id == "fast")
+                .unwrap()
+                .choices
+                .retain(|c| c.value == "off");
+            s.consume(Ev::ConfigOptionsUpdated(options), w, cx);
+            assert_eq!(s.live.deferred_value("fast"), None);
+            assert_eq!(s.live.deferred_value("effort"), Some("on"));
+            submit_test_prompt(s, "queued", w, cx);
+            s.stop_turn(cx);
+            assert_eq!(rx.try_recv(), Ok(Cmd::CancelTurn));
+            for _ in 0..rx.capacity().unwrap() {
+                assert_eq!(s.live.try_send(Cmd::ListSessions, &s.tr), Ok(()));
+            }
+            s.consume(Ev::TurnCancelled, w, cx);
+            assert!(!s.assistant.chat.running());
+            assert_eq!(s.assistant.chat.followups.len(), 1);
+            assert_eq!(s.live.deferred_value("effort"), Some("on"));
+            assert!(s.drain_followup(w, cx));
+            assert!(s.assistant.chat.followups.blocked);
+            assert_eq!(rx.len(), rx.capacity().unwrap());
+            assert!(rx.try_iter().all(|cmd| cmd == Cmd::ListSessions));
+            // A duplicate cancellation cannot flush options or dispatch the queue.
+            s.consume(Ev::TurnCancelled, w, cx);
+            assert!(rx.is_empty());
+            assert!(s.drain_followup(w, cx));
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SetConfigOption { option_id, value })
+                if option_id == "effort" && value == "on")
+            );
+            assert!(rx.is_empty());
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "queued")
+            );
+            let generation = s.live.generation;
+            s.choose_live(generation, "model".into(), "on".into());
+            assert_eq!(s.live.deferred_value("model"), Some("on"));
+            s.consume(Ev::Disconnected(None), w, cx);
+            s.choose_live(s.live.generation, "model".into(), "on".into());
+            assert!(s.live.deferred_options.is_empty());
+            assert_eq!(rx.try_recv(), Ok(Cmd::Shutdown));
+            assert!(rx.is_empty());
+        })
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn local_stop_keeps_a_staged_option_until_the_pending_choice_is_acknowledged() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    let rx = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.test_live(w, cx);
+            let rx = s.live.test_commands.as_ref().unwrap().clone();
+            s.choose_live(s.live.generation, "model".into(), "off".into());
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SetConfigOption { option_id, value })
+                if option_id == "model" && value == "off")
+            );
+            submit_test_prompt(s, "preparing", w, cx);
+            assert!(s.live.preparing.is_some());
+            s.choose_live(s.live.generation, "model".into(), "on".into());
+            s.stop_turn(cx);
+            s.consume(Ev::TurnCancelled, w, cx);
+            assert!(s.live.preparing.is_some());
+            assert!(rx.is_empty());
+            rx
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(!s.assistant.chat.running());
+            assert_eq!(s.assistant.draft.read(cx).value(), "preparing");
+            assert_eq!(s.live.snapshot.pending["model"], "off");
+            assert_eq!(s.live.deferred_value("model"), Some("on"));
+            assert!(rx.is_empty());
+            let options = s.live.snapshot.options.clone();
+            s.consume(Ev::ConfigOptionsUpdated(options), w, cx);
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SetConfigOption { option_id, value })
+                if option_id == "model" && value == "on")
+            );
+            assert!(s.live.deferred_options.is_empty());
+            assert!(rx.is_empty());
+        })
+    });
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

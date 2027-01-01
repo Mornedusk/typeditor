@@ -13,7 +13,15 @@ const MENU_INSET: f32 = 6.;
 const MENU_BORDER: f32 = 1.; // supplied by popup_frame
 const MENU_PADDING: f32 = MENU_INSET - MENU_BORDER;
 const MENU_MARGIN: f32 = 8.;
+const MENU_MAX_WIDTH: f32 = 340.;
+const SCROLL_GUTTER: f32 = 10.;
 const ROW_HEIGHT: f32 = 26.;
+const DESCRIPTION_PADDING: f32 = 4.;
+const DESCRIPTION_LINES: usize = 3;
+const LABEL_LINE_HEIGHT: f32 = 18.;
+const DETAIL_LINE_HEIGHT: f32 = 16.;
+const DIVIDER_MARGIN: f32 = 4.;
+const DIVIDER_HEIGHT: f32 = 1.;
 const ICON_COLUMN: f32 = 20.;
 const COLUMN_GAP: f32 = 6.;
 const SHORTCUT_GAP: f32 = 16.;
@@ -82,7 +90,13 @@ impl MenuRow {
         self
     }
     pub fn description(mut self, description: Option<String>) -> Self {
-        self.description = description;
+        self.description = description.map(|text| {
+            if text.contains(['\r', '\n']) {
+                text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+            } else {
+                text
+            }
+        });
         self
     }
     pub(super) fn disabled_hint(mut self, hint: Option<String>) -> Self {
@@ -181,16 +195,20 @@ impl MenuRow {
             return row()
                 .id(("group", i))
                 .debug_selector(move || format!("menu-heading-{i}"))
+                .h(px(ROW_HEIGHT))
                 .px(px(ROW_PADDING))
                 .pt(px(6.))
                 .pb(px(4.))
-                .line_height(px(16.))
+                .line_height(px(DETAIL_LINE_HEIGHT))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(DETAIL_SIZE))
                 .text_color(rgb(theme.ui().text_secondary))
                 .child(
                     div()
                         .debug_selector(move || format!("menu-heading-label-{i}"))
+                        .min_w_0()
+                        .truncate()
+                        .line_clamp(1)
                         .child(self.label.clone()),
                 );
         }
@@ -200,7 +218,7 @@ impl MenuRow {
                 .role(Role::MenuItem)
                 .aria_label(self.label.clone())
                 .text_size(px(LABEL_SIZE))
-                .line_height(px(18.))
+                .line_height(px(LABEL_LINE_HEIGHT))
                 .text_color(rgb(theme.ui().text_primary))
                 .px(px(ROW_PADDING))
                 .gap(px(COLUMN_GAP))
@@ -225,8 +243,14 @@ impl MenuRow {
                 });
         }
         let ink = self.leading_ink(theme);
+        let description = self.description.as_deref();
+        let hint = self.disabled_hint.as_deref().filter(|_| !self.enabled);
+        let tooltip = match (description, hint) {
+            (Some(text), Some(hint)) if !hint.ends_with(text) => Some(format!("{hint}\n{text}")),
+            (text, hint) => hint.or(text).map(str::to_owned),
+        };
         Self::item_frame(("menu-row", i), theme, active, self.enabled)
-            .line_height(px(18.))
+            .line_height(px(LABEL_LINE_HEIGHT))
             .text_color(rgb(theme.ui().text_primary))
             .px(px(ROW_PADDING))
             .gap(px(COLUMN_GAP))
@@ -234,17 +258,18 @@ impl MenuRow {
             .debug_selector(move || format!("menu-row-{i}"))
             .role(Role::MenuItem)
             .aria_label(self.label.clone())
-            .when_some(self.description.clone(), |d, description| {
-                d.h(px(42.))
-                    .tooltip(move |w, cx| Tooltip::new(description.clone()).build(w, cx))
+            .when(description.is_some(), |d| {
+                d.h_auto().py(px(DESCRIPTION_PADDING))
             })
-            .when(!self.enabled, |d| {
-                d.text_color(rgb(ink))
-                    .when_some(self.disabled_hint.clone(), |d, hint| {
-                        d.aria_description(hint.clone())
-                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                    })
+            .when_some(tooltip.map(SharedString::from), |d, tooltip| {
+                d.tooltip(move |w, cx| {
+                    Tooltip::new(tooltip.clone())
+                        .max_w(px(MENU_MAX_WIDTH).min(content_bounds(w).size.width))
+                        .build(w, cx)
+                })
             })
+            .when(!self.enabled, |d| d.text_color(rgb(ink)))
+            .when_some(hint, |d, hint| d.aria_description(hint.to_owned()))
             .when(self.enabled && interactive, |d| {
                 let command = self.command.clone();
                 d.cursor_pointer()
@@ -281,19 +306,24 @@ impl MenuRow {
                     .child(
                         div()
                             .debug_selector(move || format!("menu-option-label-{i}"))
+                            .h(px(LABEL_LINE_HEIGHT))
                             .truncate()
                             .text_ellipsis_middle()
+                            .line_clamp(1)
                             .child(self.label.clone()),
                     )
-                    .when_some(self.description.clone(), |d, text| {
+                    .when_some(description, |d, text| {
                         d.child(
                             div()
                                 .debug_selector(move || format!("menu-description-{i}"))
-                                .truncate()
+                                .min_h(px(DETAIL_LINE_HEIGHT))
+                                .text_ellipsis()
+                                .line_clamp(DESCRIPTION_LINES)
                                 .text_size(px(DETAIL_SIZE))
-                                .line_height(px(16.))
+                                .line_height(px(DETAIL_LINE_HEIGHT))
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(ink))
-                                .child(text),
+                                .child(text.to_owned()),
                         )
                     }),
             )
@@ -302,8 +332,9 @@ impl MenuRow {
                     div()
                         .debug_selector(move || format!("menu-shortcut-{i}"))
                         .ml(px(SHORTCUT_GAP - COLUMN_GAP))
-                        .flex_shrink_0()
-                        .line_height(px(16.))
+                        .min_w_0()
+                        .truncate()
+                        .line_height(px(DETAIL_LINE_HEIGHT))
                         .font_weight(FontWeight::NORMAL)
                         .text_size(px(DETAIL_SIZE))
                         .text_color(rgb(theme.ui().text_muted))
@@ -430,7 +461,10 @@ impl ContextMenu {
         let scale = w.scale_factor();
         let start = (limits.origin * scale).map(|p| p.ceil()) / scale;
         let end = (limits.bottom_right() * scale).map(|p| p.floor()) / scale;
-        let padding = px(2. * MENU_INSET);
+        // GPUI snaps the border and padding separately in layout.
+        let inset =
+            w.pixel_snap(px(MENU_BORDER)).max(px(1. / scale)) + w.pixel_snap(px(MENU_PADDING));
+        let padding = inset * 2;
         if end.x - start.x <= padding || end.y - start.y <= padding {
             return div().absolute().size_0().into_any_element();
         }
@@ -445,25 +479,39 @@ impl ContextMenu {
         } else {
             px(0.)
         };
-        let height = self
-            .items
-            .iter()
-            .map(|item| {
-                let row = if item.description.is_some() {
-                    42.
-                } else {
-                    ROW_HEIGHT
-                };
-                row + if item.divider { 9. } else { 0. }
-            })
-            .sum::<f32>()
-            + 2. * MENU_INSET;
         let max_height = limits.size.height;
-        let gutter = if px(height) > max_height {
-            px(10.)
-        } else {
-            px(0.)
-        };
+        let max_width = limits
+            .size
+            .width
+            .min((px(MENU_MAX_WIDTH) * scale).floor() / scale);
+        let gutter = px(SCROLL_GUTTER).min((max_width - padding).max(px(0.)));
+        let divider = w.pixel_snap(px(DIVIDER_HEIGHT)) + w.pixel_snap(px(DIVIDER_MARGIN)) * 2;
+        let description_base =
+            w.pixel_snap(px(LABEL_LINE_HEIGHT)) + w.pixel_snap(px(DESCRIPTION_PADDING)) * 2;
+        let (min_height, full_height) =
+            self.items
+                .iter()
+                .fold((inset * 2, inset * 2), |(min, full), item| {
+                    let separator = if item.divider { divider } else { px(0.) };
+                    if item.description.is_some()
+                        && !item.is_heading()
+                        && !matches!(item.command, Command::Category(..))
+                    {
+                        (
+                            min + separator
+                                + description_base
+                                + w.pixel_snap(px(DETAIL_LINE_HEIGHT)),
+                            full + separator
+                                + description_base
+                                + (px(DETAIL_LINE_HEIGHT) * DESCRIPTION_LINES * scale).ceil()
+                                    / scale,
+                        )
+                    } else {
+                        let height = separator + w.pixel_snap(px(ROW_HEIGHT));
+                        (min + height, full + height)
+                    }
+                });
+        let measure_overflow = min_height <= max_height && full_height > max_height;
         let editor = self
             .items
             .first()
@@ -484,101 +532,134 @@ impl ContextMenu {
                 .unwrap_or_default();
             (px(70.) + labels + keys).max(px(248.))
         } else {
-            self.items
-                .iter()
-                .map(|item| item.measured_width(w, cx, columns) + rounding)
-                .fold(px(176.), Pixels::max)
+            let mut desired = px(176.);
+            for item in &self.items {
+                if desired >= max_width {
+                    break;
+                }
+                desired = desired.max(item.measured_width(w, cx, columns) + rounding);
+            }
+            desired
         };
-        let width = (desired + gutter).ceil().min(limits.size.width);
-        let (ambient, contact) = match theme.mode() {
-            ThemeMode::Dark => (0.32, 0.18),
-            ThemeMode::Light => (0.10, 0.06),
+        let mut build_card = |gutter, height_limit| {
+            let width = (desired + gutter).ceil().min(max_width);
+            let (ambient, contact) = match theme.mode() {
+                ThemeMode::Dark => (0.32, 0.18),
+                ThemeMode::Light => (0.10, 0.06),
+            };
+            let body = col()
+                .id("menu-body")
+                .debug_selector(|| "menu-body".into())
+                .min_h_0()
+                .overflow_hidden()
+                .overflow_y_scroll()
+                .pr(gutter)
+                .track_scroll(&self.scroll)
+                .children(self.items.iter().enumerate().map(|(i, item)| {
+                    col()
+                        .flex_shrink_0()
+                        .when(item.divider, |d| {
+                            d.child(
+                                div()
+                                    .debug_selector(move || format!("menu-divider-{i}"))
+                                    .mx(px(8.))
+                                    .my(px(DIVIDER_MARGIN))
+                                    .h(px(DIVIDER_HEIGHT))
+                                    .bg(rgb(theme.ui().border_subtle)),
+                            )
+                        })
+                        .child(
+                            item.render(
+                                i,
+                                self.selected == Some(i),
+                                focus.is_some(),
+                                columns,
+                                theme,
+                                cx,
+                            )
+                            .when(
+                                desired + gutter >= max_width
+                                    && item.enabled
+                                    && item.description.is_none(),
+                                |row| {
+                                    let label = item.label.clone();
+                                    row.tooltip(move |w, cx| {
+                                        Tooltip::new(label.clone()).build(w, cx)
+                                    })
+                                },
+                            ),
+                        )
+                }));
+            let id = if parent.is_some() {
+                "menu-flyout"
+            } else {
+                "workbench-menu"
+            };
+            let card = surface::floating_card(theme)
+                .opacity(motion.value())
+                .id(id)
+                .when_some(focus.filter(|_| parent.is_none()), |d, focus| {
+                    d.track_focus(focus)
+                })
+                .debug_selector(move || id.into())
+                .occlude()
+                .w(width)
+                .when_some(height_limit, |d, height| d.max_h(height))
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(8.), black().opacity(ambient)).blur_radius(px(24.)),
+                    BoxShadow::new(px(0.), px(2.), black().opacity(contact)).blur_radius(px(6.)),
+                ])
+                .p(px(MENU_PADDING))
+                .when(focus.is_some() && parent.is_none(), |d| {
+                    // Both cards share a focus handle and one outside-click policy.
+                    d.on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, w, cx| {
+                        let in_child = s
+                            .overlay
+                            .menu
+                            .as_ref()
+                            .and_then(|a| a.menu.flyout.as_ref())
+                            .is_some_and(|child| {
+                                child
+                                    .scroll
+                                    .bounds()
+                                    .dilate(px(MENU_INSET))
+                                    .contains(&event.position)
+                            });
+                        if !in_child {
+                            s.dismiss_menu(w, cx)
+                        }
+                    }))
+                })
+                .child(body);
+            surface::interactive(card, focus.is_some())
         };
-        let body = col()
-            .id("menu-body")
-            .min_h_0()
-            .overflow_y_scroll()
-            .pr(gutter)
-            .track_scroll(&self.scroll)
-            .children(self.items.iter().enumerate().map(|(i, item)| {
-                col()
-                    .flex_shrink_0()
-                    .when(item.divider, |d| {
-                        d.child(
-                            div()
-                                .debug_selector(move || format!("menu-divider-{i}"))
-                                .mx(px(8.))
-                                .my(px(4.))
-                                .h(px(1.))
-                                .bg(rgb(theme.ui().border_subtle)),
-                        )
-                    })
-                    .child(
-                        item.render(
-                            i,
-                            self.selected == Some(i),
-                            focus.is_some(),
-                            columns,
-                            theme,
-                            cx,
-                        )
-                        .when(
-                            width < desired + gutter && item.enabled && item.description.is_none(),
-                            |row| {
-                                let label = item.label.clone();
-                                row.tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                            },
-                        ),
-                    )
-            }));
-        let id = if parent.is_some() {
-            "menu-flyout"
+        let (mut card, mut overflow_card) = if measure_overflow {
+            // A wrapped row can straddle the height limit. Probe the natural layout
+            // at the unscrolled width, then lay out the gutter only if it overflows.
+            (
+                build_card(px(0.), None),
+                Some(build_card(gutter, Some(max_height))),
+            )
         } else {
-            "workbench-menu"
+            let gutter = if min_height > max_height {
+                gutter
+            } else {
+                px(0.)
+            };
+            (build_card(gutter, Some(max_height)), None)
         };
-        let card = surface::floating_card(theme)
-            .opacity(motion.value())
-            .id(id)
-            .when_some(focus.filter(|_| parent.is_none()), |d, focus| {
-                d.track_focus(focus)
-            })
-            .debug_selector(move || id.into())
-            .occlude()
-            .w(width)
-            .max_h(max_height)
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(8.), black().opacity(ambient)).blur_radius(px(24.)),
-                BoxShadow::new(px(0.), px(2.), black().opacity(contact)).blur_radius(px(6.)),
-            ])
-            .p(px(MENU_PADDING))
-            .when(focus.is_some() && parent.is_none(), |d| {
-                // Both cards share a focus handle and one outside-click policy.
-                d.on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, w, cx| {
-                    let in_child = s
-                        .overlay
-                        .menu
-                        .as_ref()
-                        .and_then(|a| a.menu.flyout.as_ref())
-                        .is_some_and(|child| {
-                            child
-                                .scroll
-                                .bounds()
-                                .dilate(px(MENU_INSET))
-                                .contains(&event.position)
-                        });
-                    if !in_child {
-                        s.dismiss_menu(w, cx)
-                    }
-                }))
-            })
-            .child(body);
         let anchor = self.anchor;
         let above = self.corner == Anchor::BottomLeft;
-        let mut card = surface::interactive(card, focus.is_some());
         canvas(
             move |_, w, cx| {
                 let available = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
-                let size = card.layout_as_root(available, w, cx);
+                let mut size = card.layout_as_root(available, w, cx);
+                if size.height > max_height
+                    && let Some(scrolling) = overflow_card.take()
+                {
+                    card = scrolling;
+                    size = card.layout_as_root(available, w, cx);
+                }
                 let left = limits.left();
                 let top = limits.top();
                 let right = (limits.right() - size.width).max(left);
@@ -588,9 +669,6 @@ impl ContextMenu {
                     // in window coordinates and include the parent's motion.
                     let mut row = scroll.bounds_for_item(index).unwrap_or_default();
                     row.origin = w.pixel_snap_point(row.origin + scroll.offset());
-                    // GPUI snaps the border and padding separately in layout.
-                    let border = w.pixel_snap(px(MENU_BORDER)).max(px(1. / w.scale_factor()));
-                    let inset = border + w.pixel_snap(px(MENU_PADDING));
                     let x = menu_origin(
                         row.right() + inset,
                         row.left() - inset - size.width,
@@ -801,6 +879,102 @@ mod tests {
         let center = v.debug_bounds(id).expect(id).center();
         v.simulate_click(center, Default::default());
         v.run_until_parked();
+    }
+
+    #[test]
+    fn wide_menu_wraps_descriptions_and_keeps_the_scroll_gutter_inside_the_cap() {
+        let _lane = WORKFLOW.lock();
+        let mut settings = Settings::default();
+        settings.reduce = true;
+        let (app, mut v, shell) = welcome_window(settings, size(px(2560.), px(1080.)));
+        let description = "Configure this item\n".repeat(12);
+        assert_eq!(description.len(), 240);
+        let anchor = point(px(2400.), px(100.));
+        let window = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let rows = [
+                    MenuRow::new("Options".into(), Some("lightbulb"), Command::LocateCurrent)
+                        .description(Some(description))
+                        .checked(true)
+                        .shortcut("Ctrl+Enter"),
+                    MenuRow::new("Next".into(), None, Command::LocateCurrent).divider(true),
+                    MenuRow::new(
+                        "A long heading ".repeat(20),
+                        None,
+                        Command::Harness(settings::HarnessChoice::Heading),
+                    )
+                    .enabled(false),
+                ];
+                s.open_menu(ContextMenu::new(anchor, rows), w, cx);
+            });
+            w.window_handle()
+        });
+        v.run_until_parked();
+
+        for (viewport, gutter) in [
+            (size(px(2560.), px(1080.)), 0.),
+            (size(px(2560.), px(145.)), SCROLL_GUTTER),
+            (size(px(260.), px(145.)), SCROLL_GUTTER),
+        ] {
+            app.simulate_window_resize(window, viewport);
+            v.run_until_parked();
+            let card = v.debug_bounds("workbench-menu").expect("menu card");
+            let body = v.debug_bounds("menu-body").expect("menu body");
+            let first = v.debug_bounds("menu-row-0").expect("described option");
+            let label = v.debug_bounds("menu-option-label-0").expect("option label");
+            let text = v.debug_bounds("menu-description-0").expect("description");
+            let next = v.debug_bounds("menu-row-1").expect("next option");
+            let divider = v.debug_bounds("menu-divider-1").expect("divider");
+            let heading = v.debug_bounds("menu-heading-label-2").expect("heading");
+            let icon = v.debug_bounds("menu-icon-0").expect("icon column");
+            let keys = v.debug_bounds("menu-shortcut-0").expect("shortcut");
+            let check = v.debug_bounds("menu-checked-0").expect("check column");
+            let limits = v.update(|w, _| content_bounds(w).inset(px(MENU_MARGIN)));
+            assert_eq!(card.size.width, limits.size.width.min(px(MENU_MAX_WIDTH)));
+            if viewport.width == px(2560.) {
+                assert_eq!(card.right(), anchor.x);
+            }
+            assert!(card.left() >= limits.left() && card.right() <= limits.right());
+            assert!(card.top() >= limits.top() && card.bottom() <= limits.bottom());
+            assert_eq!(body.right() - first.right(), px(gutter));
+            assert_eq!(first.top(), body.top());
+            assert_eq!(label.bottom(), text.top());
+            assert!(text.size.height >= px(2. * DETAIL_LINE_HEIGHT), "{text:?}");
+            assert!(text.size.height <= px(3. * DETAIL_LINE_HEIGHT), "{text:?}");
+            assert_eq!(label.top() - first.top(), px(DESCRIPTION_PADDING));
+            assert_eq!(first.bottom() - text.bottom(), px(DESCRIPTION_PADDING));
+            assert_eq!(text.left(), label.left());
+            assert_eq!(text.right(), label.right());
+            assert!(icon.right() <= text.left() && text.right() <= keys.left());
+            assert!(keys.right() <= check.left() && check.right() <= first.right());
+            assert_eq!(divider.top() - first.bottom(), px(DIVIDER_MARGIN));
+            assert_eq!(next.top() - divider.bottom(), px(DIVIDER_MARGIN));
+            assert_eq!(next.size.height, px(ROW_HEIGHT));
+            assert!(next.bottom() <= heading.top() && heading.right() <= next.right());
+            v.update(|_, cx| {
+                let menu = &shell.read(cx).overlay.menu.as_ref().expect("menu").menu;
+                let last = menu.scroll.bounds_for_item(2).expect("heading row");
+                let overflow = (last.bottom() - body.bottom()).max(px(0.));
+                assert_eq!(menu.scroll.max_offset().y, overflow);
+                assert_eq!(overflow > px(0.), gutter > 0.);
+            });
+        }
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let menu = &s.overlay.menu.as_ref().expect("menu").menu;
+                menu.scroll.scroll_to_item(2);
+                cx.notify();
+            })
+        });
+        v.run_until_parked();
+        let body = v.debug_bounds("menu-body").expect("menu body");
+        let heading = v.debug_bounds("menu-heading-2").expect("last heading");
+        assert_eq!(heading.bottom(), body.bottom());
+        v.update(|_, cx| {
+            let menu = &shell.read(cx).overlay.menu.as_ref().expect("menu").menu;
+            assert_eq!(-menu.scroll.offset().y, menu.scroll.max_offset().y);
+        });
+        app.quit();
     }
 
     #[test]

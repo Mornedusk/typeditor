@@ -43,16 +43,6 @@ struct Trigger {
     width: f32,
 }
 
-fn current<'a>(tr: &'a dyn Translator, option: &'a ConfigOption) -> &'a str {
-    option
-        .choices
-        .iter()
-        .find(|c| c.value == option.current_value)
-        .map_or(option.current_value.as_str(), |c| {
-            ai_text::choice_label(tr, &c.label)
-        })
-}
-
 fn allocation(
     width: f32,
     model: f32,
@@ -204,15 +194,36 @@ impl Workbench {
         }
         cx.notify()
     }
+    fn selected_value<'a>(&'a self, option: &'a ConfigOption) -> &'a str {
+        self.live
+            .deferred_value(&option.id)
+            .unwrap_or(&option.current_value)
+    }
+
+    fn option_label<'a>(&'a self, option: &'a ConfigOption) -> &'a str {
+        let selected = self.selected_value(option);
+        option
+            .choices
+            .iter()
+            .find(|c| c.value == selected)
+            .map_or(selected, |c| ai_text::choice_label(&self.tr, &c.label))
+    }
+
     fn group_options(&self, options: &[&ConfigOption]) -> Vec<MenuRow> {
         let mut rows = Vec::new();
         let heading = |s: String| {
             MenuRow::new(s, None, Command::Harness(HarnessChoice::Heading)).enabled(false)
         };
+        let running = self.assistant.chat.running();
         for option in options {
             rows.push(heading(
                 ai_text::config_name(&self.tr, &option.name).to_owned(),
             ));
+            let selected = self.selected_value(option);
+            let enabled = self.live.connected()
+                && !self.live.switching
+                && option.choices.len() > 1
+                && (running || !self.live.snapshot.pending.contains_key(&option.id));
             let mut group = None;
             for choice in &option.choices {
                 if group != choice.group.as_ref() {
@@ -238,12 +249,8 @@ impl Workbench {
                             .filter(|d| !d.trim().is_empty())
                             .cloned(),
                     )
-                    .checked(option.current_value == choice.value)
-                    .enabled(
-                        !self.assistant.chat.running()
-                            && option.choices.len() > 1
-                            && !self.live.snapshot.pending.contains_key(&option.id),
-                    ),
+                    .checked(selected == choice.value)
+                    .enabled(enabled),
                 );
             }
         }
@@ -261,7 +268,7 @@ impl Workbench {
     fn trigger(&self, options: &[&ConfigOption], w: &Window) -> Trigger {
         let label = options
             .first()
-            .map_or_else(|| self.model_caption(), |o| current(&self.tr, o).to_owned());
+            .map_or_else(|| self.model_caption(), |o| self.option_label(o).to_owned());
         let suffix = if options
             .iter()
             .any(|o| self.live.snapshot.pending.contains_key(&o.id))
@@ -319,7 +326,7 @@ impl Workbench {
                     format!(
                         "{} · {}",
                         ai_text::config_name(&self.tr, &o.name),
-                        current(&self.tr, o)
+                        self.option_label(o)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -345,15 +352,8 @@ impl Workbench {
                 .checked(self.settings.agent.active == p.id)
             }));
         }
-        // A different profile may finish the old turn, but live option
-        // commands must never be issued into an in-flight turn.
-        let locked = !model && self.assistant.chat.running();
         let arrow = options.iter().any(|o| o.choices.len() > 1);
-        let tint = if locked {
-            self.ui().text_muted
-        } else {
-            self.ui().text_secondary
-        };
+        let tint = self.ui().text_secondary;
         row()
             .id(selector)
             .debug_selector(move || selector.into())
@@ -398,25 +398,17 @@ impl Workbench {
                     }
                 })
             })
-            .when(locked, |d| {
-                d.text_color(rgb(tint))
-                    .aria_description(self.t(K::Disabled))
-                    .cursor_default()
+            .when(!rows.is_empty() && (arrow || model || more), |d| {
+                d.cursor_pointer()
+                    .tab_index(0)
+                    .hover({
+                        let bg = self.ui().bg_editor;
+                        move |d| d.bg(rgb(bg))
+                    })
+                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                        s.open_menu(ContextMenu::new(e.position(), rows.clone()).above(), w, cx)
+                    }))
             })
-            .when(
-                !locked && !rows.is_empty() && (arrow || model || more),
-                |d| {
-                    d.cursor_pointer()
-                        .tab_index(0)
-                        .hover({
-                            let bg = self.ui().bg_editor;
-                            move |d| d.bg(rgb(bg))
-                        })
-                        .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                            s.open_menu(ContextMenu::new(e.position(), rows.clone()).above(), w, cx)
-                        }))
-                },
-            )
     }
     pub(in crate::shell) fn assistant_controls(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let snap = &self.live.snapshot;
@@ -517,4 +509,158 @@ impl Workbench {
                     .child(p.map_or(used, |n| format!("{}%", n.floor()))),
             )
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn running_composer_stages_visible_and_overflow_options_before_followup() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use gpui::VisualTestContext;
+    use typeditor_ai::{ChoiceLabel, ConfigName, SessionCommand as Cmd, SessionEvent as Ev};
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.simulate_resize(size(px(1920.), px(900.)));
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.assistant_width = Some(600.);
+            s.assistant.open = true;
+            let mut options = s.live.snapshot.options.clone();
+            for option in &mut options {
+                option.choices[1].label = ChoiceLabel::Peer("Enabled".into());
+            }
+            let mut mode = options[1].clone();
+            mode.id = "mode".into();
+            mode.name = ConfigName::Peer("mode".into());
+            mode.category = Cat::Mode;
+            let mut automatic = mode.choices[1].clone();
+            automatic.value = "auto".into();
+            automatic.label = ChoiceLabel::Peer("Automatic".into());
+            mode.choices.push(automatic);
+            options.push(mode);
+            s.consume(Ev::ConfigOptionsUpdated(options), w, cx);
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("First", w, cx));
+            s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(matches!(
+                s.live.test_commands.as_ref().unwrap().try_recv(),
+                Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "First"
+            ));
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            assert!(s.assistant.chat.running());
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    let click = |v: &mut VisualTestContext, id: &'static str| {
+        let target = v.debug_bounds(id).expect(id).center();
+        v.simulate_click(target, Default::default());
+        v.run_until_parked();
+    };
+
+    for (id, selector) in [
+        ("model", "assistant-model"),
+        ("effort", "assistant-effort"),
+        ("mode", "assistant-mode"),
+        ("fast", "assistant-fast"),
+    ] {
+        let original = v.debug_bounds(selector).expect(selector).size.width;
+        click(&mut v, selector);
+        assert!(v.debug_bounds("menu-checked-1").is_some());
+        click(&mut v, "menu-row-2");
+        assert!(v.debug_bounds(selector).expect(selector).size.width > original);
+        click(&mut v, selector);
+        assert!(v.debug_bounds("menu-checked-2").is_some());
+        assert!(v.debug_bounds("menu-checked-1").is_none());
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+        v.update(|w, cx| {
+            let s = shell.read(cx);
+            let option = s.live.snapshot.options.iter().find(|o| o.id == id).unwrap();
+            assert_eq!(s.trigger(&[option], w).label, "Enabled");
+            assert_eq!(option.current_value, "off");
+        });
+    }
+
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.assistant_width = Some(crate::shell::pane_grid::MIN_ASSISTANT);
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("assistant-mode").is_none());
+    click(&mut v, "assistant-more");
+    assert!(v.debug_bounds("menu-checked-5").is_some());
+    click(&mut v, "menu-row-6");
+    click(&mut v, "assistant-more");
+    assert!(v.debug_bounds("menu-checked-6").is_some());
+    assert!(v.debug_bounds("menu-checked-5").is_none());
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    click(&mut v, "attach-current");
+    click(&mut v, "menu-row-0");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("Next", w, cx));
+        })
+    });
+    v.run_until_parked();
+    click(&mut v, "send-chat");
+    assert!(v.debug_bounds("queued-0").is_some());
+    click(&mut v, "new-chat");
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.live.error.as_deref(), Some(s.tr.text(K::AiSwitchBusy)));
+    });
+    click(&mut v, "chat-history");
+    assert!(v.debug_bounds("session-history").is_some());
+    let commands = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let commands = s.live.test_commands.as_ref().unwrap().clone();
+            assert!(matches!(commands.try_recv(), Ok(Cmd::ListSessions)));
+            assert!(commands.is_empty());
+            assert!(s.live.snapshot.pending.is_empty());
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            let mut received = Vec::new();
+            for _ in 0..4 {
+                let Cmd::SetConfigOption { option_id, value } = commands.try_recv().unwrap() else {
+                    panic!("expected a config command before the queued prompt");
+                };
+                received.push((option_id, value));
+            }
+            assert_eq!(received[0].0, "model");
+            received.sort();
+            assert_eq!(
+                received
+                    .iter()
+                    .map(|(id, value)| (id.as_str(), value.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("effort", "on"),
+                    ("fast", "on"),
+                    ("mode", "auto"),
+                    ("model", "on")
+                ],
+            );
+            commands
+        })
+    });
+    v.run_until_parked();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Cmd::SendPrompt { prompt, contexts, .. })
+            if prompt == "@main.typNext" && contexts.iter().any(|c|
+                c.path.as_deref() == Some(std::path::Path::new("main.typ")))
+    ));
+    assert!(commands.is_empty());
+    app.quit();
 }

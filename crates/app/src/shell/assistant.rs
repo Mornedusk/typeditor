@@ -1194,9 +1194,15 @@ impl Workbench {
             )
             .debug_selector(|| "chat-expand-work".into())
             .aria_expanded(trace_open);
+        let busy = self.assistant.chat.running();
         let mut control =
             |id: &'static str, glyph, key, callback: fn(&mut Workbench, &mut Window, &mut Cx)| {
-                self.icon_button(id, glyph, self.t(key), false, cx, callback)
+                let mut hint = self.t(key);
+                if busy && matches!(key, K::SessionHistory | K::NewChat) {
+                    hint.push_str(" · ");
+                    hint.push_str(self.tr.text(K::AiSwitchBusy));
+                }
+                self.icon_button(id, glyph, hint, false, cx, callback)
                     .debug_selector(move || id.into())
             };
         row()

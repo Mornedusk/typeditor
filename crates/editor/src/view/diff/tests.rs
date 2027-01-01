@@ -1,6 +1,14 @@
 use super::*;
-use crate::view::{paint::action_box, projection::RowKind, tests::mounted};
-use gpui::{Entity, Pixels, Point, TestAppContext};
+use crate::view::{
+    paint::action_box,
+    projection::{Ink, Piece, Row, RowKind},
+    tests::mounted,
+};
+use gpui::{
+    Bounds, Entity, Pixels, Point, ScaledPixels, ScrollDelta, ScrollEvent, TestAppContext, Window,
+    point, px, rgb, size,
+};
+use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
 
 fn hunk(id: u64, current_utf8: Range<usize>, baseline: &str) -> AppliedInlineHunk {
     AppliedInlineHunk {
@@ -379,7 +387,6 @@ fn large_deleted_baseline_can_seek_to_the_actions() {
 
 #[test]
 fn lf_only_review_paints_every_wrap_of_the_crlf_line_in_both_themes() {
-    use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
     let line = "a ".repeat(180);
     let source = format!("{line}\r\nnext");
     let (app, mut visual, editor) = mounted(&source);
@@ -409,6 +416,150 @@ fn lf_only_review_paints_every_wrap_of_the_crlf_line_in_both_themes() {
                 }
             }
             assert!(wraps > 1);
+        });
+    }
+}
+
+fn strike_bounds(
+    view: &EditorView,
+    (row, top): (&Row, Pixels),
+    piece: &Piece,
+    bytes: Range<usize>,
+) -> Bounds<Pixels> {
+    let Ink::Text(line, _) = &piece.ink else {
+        panic!("expected projected text");
+    };
+    let left = line.x_for_index(bytes.start);
+    let right = line.x_for_index(bytes.end);
+    assert!(right > left, "empty strike for {bytes:?} in {}", line.text);
+    let x = view.projection.origin_x() + px(piece.x) + left;
+    let y = top + px(row.baseline) - px(view.palette.metrics.editor_font_size) * 0.33;
+    Bounds::new(point(x, y), size(right - left, px(1.)))
+}
+
+fn assert_review_strikes(window: &Window, view: &EditorView, expected: &[Bounds<Pixels>]) {
+    let scale = window.scale_factor();
+    let viewport = view.projection.viewport.scale(scale);
+    let mask = Bounds::from_corners(
+        point(
+            ScaledPixels(viewport.left().0.floor()),
+            ScaledPixels(viewport.top().0.floor()),
+        ),
+        point(
+            ScaledPixels(viewport.right().0.ceil()),
+            ScaledPixels(viewport.bottom().0.ceil()),
+        ),
+    );
+    let red = gpui::solid_background(rgb(view.palette.ui.diagnostic_error));
+    let actual: Vec<_> = window
+        .painted_quads()
+        .into_iter()
+        .filter(|quad| quad.background == red && quad.bounds.right() > mask.left())
+        .map(|quad| (quad.bounds, quad.content_mask.bounds))
+        .collect();
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|bounds| {
+            // GPUI snaps the two corners independently when painting quads.
+            let bounds = Bounds::from_corners(
+                window.pixel_snap_point(bounds.origin),
+                window.pixel_snap_point(point(bounds.right(), bounds.bottom())),
+            );
+            assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+            (bounds.scale(scale), mask)
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn applied_review_strikes_trimmed_deleted_ink_and_clip_at_the_viewport() {
+    let scroll = 48.;
+    let source = format!("replacement\n{}\n", "x".repeat(256));
+    let baseline =
+        "\t  obsolete ASCII line  \r\n    title: [螺旋波等离子体模式转化],  \r\n \t  \r\n\r\n";
+    let (_app, mut visual, editor) = mounted(&source);
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_theme(&Theme::new(mode), cx);
+                v.set_soft_wrap(false, w, cx);
+                v.set_applied_diff(vec![hunk(1, 0.."replacement".len(), baseline)], w, cx);
+                v.projection.scroll(-scroll, 0.);
+                cx.notify();
+            });
+        });
+        for scrolled in [false, true] {
+            if scrolled {
+                let position = visual.update(|_, cx| editor.read(cx).projection.viewport.center());
+                visual.simulate_event(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(-scroll), px(0.))),
+                    ..Default::default()
+                });
+            }
+            visual.run_until_parked();
+            visual.update(|w, cx| {
+                let v = editor.read(cx);
+                let mut deleted = v
+                    .projection
+                    .rows()
+                    .filter(|(r, _)| r.kind == RowKind::Deleted);
+                let expected = [
+                    ("\t  ", "obsolete ASCII line"),
+                    ("    ", "title: [螺旋波等离子体模式转化],"),
+                ]
+                .map(|(indent, ink)| {
+                    let row = deleted.next().expect("nonempty deleted row");
+                    let [piece] = row.0.pieces.as_slice() else {
+                        panic!("expected one baseline text piece");
+                    };
+                    strike_bounds(v, row, piece, indent.len()..indent.len() + ink.len())
+                });
+                assert_eq!(deleted.count(), 2, "whitespace-only and empty deleted rows");
+                let clip_left = v.projection.viewport.left();
+                assert_eq!(expected[1].left() < clip_left, scrolled);
+                assert!(expected[1].right() > clip_left);
+                assert_review_strikes(w, v, &expected);
+            });
+        }
+    }
+}
+
+#[test]
+fn proposed_review_strikes_the_source_deletion_in_both_themes() {
+    let (_app, mut visual, editor) = mounted("prefix obsolete suffix\nnext\n");
+    let deletion = "prefix ".len().."prefix obsolete".len();
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        visual.update(|_, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_theme(&Theme::new(mode), cx);
+                v.set_inline_diff(
+                    vec![InlineDiffHunk {
+                        id: 1,
+                        replace_utf8: deletion.clone(),
+                        inserted: "replacement".into(),
+                    }],
+                    cx,
+                );
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            let v = editor.read(cx);
+            let row = v
+                .projection
+                .rows()
+                .find(|(r, _)| r.kind == RowKind::Source && r.lines.start == 0)
+                .expect("source row under review");
+            let piece = row
+                .0
+                .pieces
+                .iter()
+                .find(|p| p.source.start <= deletion.start && deletion.end <= p.source.end)
+                .expect("source piece containing the deletion");
+            let bytes = deletion.start - piece.source.start..deletion.end - piece.source.start;
+            assert_review_strikes(w, v, &[strike_bounds(v, row, piece, bytes)]);
         });
     }
 }

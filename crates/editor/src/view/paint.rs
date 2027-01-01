@@ -171,6 +171,19 @@ pub(super) fn paint_text(
     );
 }
 
+fn deleted_strike_span(line: &ShapedLine) -> Option<Range<Pixels>> {
+    let text = line.text.as_str();
+    let leading_trimmed = text.trim_start();
+    let trimmed = leading_trimmed.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let start = text.len() - leading_trimmed.len();
+    let left = line.x_for_index(start);
+    let right = line.x_for_index(start + trimmed.len());
+    (left < right).then_some(left..right)
+}
+
 /// Retain the full line across horizontal scrolling and keep one overflow result.
 pub(super) struct DiagnosticCache {
     serial: u64,
@@ -889,7 +902,19 @@ impl<'a> ContentPaint<'a> {
                 continue;
             }
             match &piece.ink {
-                Ink::Text(line, _) => paint_text(line, left, baseline, window, cx),
+                Ink::Text(line, _) => {
+                    paint_text(line, left, baseline, window, cx);
+                    if row.kind == RowKind::Deleted
+                        && let Some(span) = deleted_strike_span(line)
+                    {
+                        self.paint_strike(
+                            left + span.start,
+                            span.end - span.start,
+                            baseline,
+                            window,
+                        );
+                    }
+                }
                 Ink::Tab => {}
                 Ink::Math(list) => list.paint(point(left, baseline), window, uploads),
                 Ink::Hint(line, parameter) => {
@@ -920,6 +945,14 @@ impl<'a> ContentPaint<'a> {
         }
     }
 
+    fn paint_strike(&self, left: Pixels, width: Pixels, baseline: Pixels, window: &mut Window) {
+        let y = baseline - self.frame.font_size * 0.33;
+        window.paint_quad(fill(
+            Bounds::new(point(left, y), size(width, px(1.))),
+            rgb(self.palette.ui.diagnostic_error),
+        ));
+    }
+
     fn paint_row_decorations(
         &self,
         geom: RowPaint<'_>,
@@ -941,11 +974,7 @@ impl<'a> ContentPaint<'a> {
         let accent = self.accent;
         for h in hunks {
             fragments(row, &h.replace_utf8, |l, w| {
-                let y = baseline - font_size * 0.33;
-                window.paint_quad(fill(
-                    Bounds::new(point(x + px(l), y), size(px(w), px(1.))),
-                    rgb(ui.text_primary),
-                ));
+                self.paint_strike(x + px(l), px(w), baseline, window);
             });
         }
         if let Some(marked) = self.marked {
@@ -1109,6 +1138,37 @@ impl Render for EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
+
+    #[test]
+    fn deleted_strike_span_uses_trimmed_utf8_boundaries() {
+        use crate::view::tests::mounted;
+
+        let (_app, mut visual, _editor) = mounted("source");
+        visual.update(|window, _| {
+            let shape = |text: &'static str| {
+                let run = window.text_style().to_run(text.len());
+                window
+                    .text_system()
+                    .shape_line(text.into(), px(12.), &[run], None)
+            };
+            for (text, start, end) in [
+                ("    title: text  ", 4, 15),
+                ("    title: [螺旋波等离子体模式转化],  ", 4, 47),
+                ("\t\ttitle", 2, 7),
+                ("\u{2003}字\u{00a0}", 3, 6),
+                ("plain", 0, 5),
+            ] {
+                let line = shape(text);
+                let expected = line.x_for_index(start)..line.x_for_index(end);
+                assert!(expected.start < expected.end, "{text:?}");
+                assert_eq!(deleted_strike_span(&line), Some(expected), "{text:?}");
+            }
+            for text in ["", " \t\u{2003}"] {
+                assert_eq!(deleted_strike_span(&shape(text)), None, "{text:?}");
+            }
+        });
+    }
 
     #[test]
     fn continuation_diagnostic_fits_cjk_and_narrow_splits_without_changing_rows() {
@@ -1236,11 +1296,7 @@ mod tests {
         });
     }
 
-    #[test]
-    fn active_match_and_quickdoc_preserve_syntax_contrast() {
-        use typeditor_theme::contracts::{SyntaxRole::*, ThemeMode};
-        use typeditor_theme::tokens::Theme;
-
+    fn contrast(foreground: Rgb, background: Rgb) -> f64 {
         fn luminance(color: Rgb) -> f64 {
             let [_, r, g, b] = color.to_be_bytes().map(|channel| {
                 let c = f64::from(channel) / 255.;
@@ -1252,6 +1308,23 @@ mod tests {
             });
             0.2126 * r + 0.7152 * g + 0.0722 * b
         }
+        let fg = luminance(foreground);
+        let bg = luminance(background);
+        (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+    }
+
+    #[test]
+    fn deleted_strike_preserves_contrast() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = Palette::new(&Theme::new(mode));
+            let ratio = contrast(palette.ui.diagnostic_error, palette.surfaces.diff_deleted);
+            assert!(ratio >= 4.5, "{mode:?} deletion strike: {ratio}:1");
+        }
+    }
+
+    #[test]
+    fn active_match_and_quickdoc_preserve_syntax_contrast() {
+        use typeditor_theme::contracts::SyntaxRole::*;
 
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = Palette::new(&Theme::new(mode));
@@ -1283,10 +1356,9 @@ mod tests {
                 Punctuation,
                 Error,
             ] {
-                let fg = luminance(palette.syntax.color(role));
+                let fg = palette.syntax.color(role);
                 for background in [fill, palette.ui.bg_elevated, palette.ui.bg_editor] {
-                    let bg = luminance(background);
-                    let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                    let ratio = contrast(fg, background);
                     assert!(
                         ratio >= 4.5,
                         "{mode:?} {role:?} on #{background:06X}: {ratio}:1"

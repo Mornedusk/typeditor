@@ -1,3 +1,4 @@
+pub mod bib;
 pub mod contracts;
 pub mod lsp;
 pub mod outline;

@@ -24,7 +24,7 @@ use similar::{Algorithm, DiffOp, DiffTag, capture_diff_slices_deadline};
 use typst::foundations::Repr;
 use typst_syntax::{LinkedNode, SyntaxKind, SyntaxNode, ast, is_newline, parse};
 
-use blocks::{Block, normalize_lines};
+use blocks::{Block, MathCalls, normalize_lines};
 
 /// Typst source for a redline, together with the edits it represents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub struct RedlineDiff {
     pub fallback_blocks: usize,
 }
 
-/// Non-whitespace word, grapheme, and structural edit counts.
+/// Non-whitespace word, grapheme, equation, and structural edit counts.
 ///
 /// Each side of a structural comparison counts as one unit. Each affected
 /// block counts once, including insertions and deletions.
@@ -81,8 +81,9 @@ fn redline_until(
 
     let old_tree = parse(baseline);
     let new_tree = parse(current);
-    let old = blocks::split(baseline, &old_tree);
-    let new = blocks::split(current, &new_tree);
+    let calls = MathCalls::new(&new_tree);
+    let old = blocks::split(baseline, &old_tree, &calls);
+    let new = blocks::split(current, &new_tree, &calls);
     let old_keys: Vec<_> = old
         .iter()
         .map(|block| normalize_lines(block.source))
@@ -99,7 +100,7 @@ fn redline_until(
     let markers = Markers::new(baseline, current);
     let comparison_first = observes_content(&new_tree);
     let inline = allow_inline && !old_tree.diagnosis().errors && !new_tree.diagnosis().errors;
-    let mut edits = Edits::new(&markers, deadline);
+    let mut edits = Edits::new(&markers, &calls, deadline);
     edits.compare(current, &old, &new, &ops, inline);
     if edits.assemble(current, &new_tree, comparison_first, &mut result) || !inline {
         return result;
@@ -107,7 +108,7 @@ fn redline_until(
 
     // A successful parse alone cannot detect a splice that changes the extent
     // of a heading, adds a shorthand, or captures adjacent markup as code.
-    let mut literals = Edits::new(&markers, deadline);
+    let mut literals = Edits::new(&markers, &calls, deadline);
     literals.compare(current, &old, &new, &ops, false);
     literals.assemble(current, &new_tree, comparison_first, &mut result);
     result
@@ -143,6 +144,30 @@ impl Markers {
             "#let {stem}-del(body) = highlight(fill: rgb(\"#fde8e8\"), radius: 2pt, text(fill: rgb(\"#9f2d2d\"), strike(stroke: 0.7pt + rgb(\"#c53b3b\"), body)))\n\
              #let {stem}-add(body) = highlight(fill: rgb(\"#dff5e6\"), radius: 2pt, text(fill: rgb(\"#185c34\"), body))\n"
         ));
+        // A percentage line inside a placed element uses the available region
+        // width. Measure the equation so the strike only covers its own frame.
+        output.push_str(&format!(
+            r##"#let {stem}-del-eq(eq) = context {{
+  set text(fill: rgb("#9f2d2d"), top-edge: "bounds", bottom-edge: "bounds")
+  let w = measure(eq).width
+  box(width: w + 3pt, fill: rgb("#fde8e8"), radius: 2pt, inset: (x: 1.5pt, y: 1pt),
+    baseline: 0pt, eq + place(center + horizon, line(length: w, stroke: 0.7pt + rgb("#c53b3b"))))
+}}
+#let {stem}-add-eq(eq) = box(fill: rgb("#dff5e6"), radius: 2pt, inset: (x: 1.5pt, y: 1pt),
+  baseline: 0pt, text(fill: rgb("#185c34"), top-edge: "bounds", bottom-edge: "bounds", eq))
+#let {stem}-del-block-eq(eq) = context {{
+  set math.equation(numbering: none)
+  set text(fill: rgb("#9f2d2d"))
+  let w = measure(eq).width
+  align(center, block(width: w + 8pt, breakable: false, fill: rgb("#fde8e8"), radius: 2pt,
+    stroke: (left: 2pt + rgb("#c53b3b")), inset: (x: 4pt, y: 3pt),
+    eq + place(center + horizon, line(length: w, stroke: 0.7pt + rgb("#c53b3b")))))
+}}
+#let {stem}-add-block-eq(eq) = align(center, block(breakable: false, fill: rgb("#dff5e6"),
+  radius: 2pt, stroke: (left: 2pt + rgb("#185c34")), inset: (x: 4pt, y: 3pt),
+  text(fill: rgb("#185c34"), eq)))
+"##
+        ));
     }
 
     fn added(&self, output: &mut String, literal: &str) {
@@ -151,6 +176,12 @@ impl Markers {
 
     fn deleted(&self, output: &mut String, literal: &str) {
         self.call(output, "del", literal);
+    }
+
+    fn equation(&self, output: &mut String, action: &str, source: &str, block: bool) {
+        let kind = if block { "block-eq" } else { "eq" };
+        write!(output, "#{}-{action}-{kind}({source});", self.stem)
+            .expect("writing to a String cannot fail");
     }
 
     fn call(&self, output: &mut String, action: &str, literal: &str) {
@@ -163,8 +194,52 @@ impl Markers {
     }
 }
 
+#[derive(Default)]
+struct LexicalEquations {
+    enabled: bool,
+    definitions: String,
+    counts: [usize; 2],
+}
+
+impl LexicalEquations {
+    fn delete(&mut self, output: &mut String, markers: &Markers, source: &str, block: bool) {
+        if !self.enabled {
+            markers.equation(output, "del", source, block);
+            return;
+        }
+        let stem = &markers.stem;
+        let kind = if block { "block-eq" } else { "eq" };
+        let index = &mut self.counts[usize::from(block)];
+        // Define before user imports so the closure captures builtin math.
+        writeln!(
+            self.definitions,
+            "#let {stem}-old-{kind}-{index}() = {source}"
+        )
+        .expect("writing to a String cannot fail");
+        write!(output, "#{stem}-del-{kind}({stem}-old-{kind}-{index}());")
+            .expect("writing to a String cannot fail");
+        *index += 1;
+    }
+
+    fn contains(&self, argument: &str, stem: &str, block: bool) -> bool {
+        let prefix = if block { "-old-block-eq-" } else { "-old-eq-" };
+        let Some(index) = argument
+            .strip_prefix(stem)
+            .and_then(|tail| tail.strip_prefix(prefix))
+            .and_then(|tail| tail.strip_suffix("()"))
+        else {
+            return false;
+        };
+        index
+            .parse::<usize>()
+            .is_ok_and(|index| index < self.counts[usize::from(block)])
+    }
+}
+
 struct Edits<'a> {
     markers: &'a Markers,
+    calls: &'a MathCalls,
+    lexical: LexicalEquations,
     deadline: Instant,
     stats: DiffStats,
     fallback_blocks: usize,
@@ -173,9 +248,14 @@ struct Edits<'a> {
 }
 
 impl<'a> Edits<'a> {
-    fn new(markers: &'a Markers, deadline: Instant) -> Self {
+    fn new(markers: &'a Markers, calls: &'a MathCalls, deadline: Instant) -> Self {
         Self {
             markers,
+            calls,
+            lexical: LexicalEquations {
+                enabled: calls.needs_lexical_deletions(),
+                ..LexicalEquations::default()
+            },
             deadline,
             stats: DiffStats::default(),
             fallback_blocks: 0,
@@ -206,11 +286,8 @@ impl<'a> Edits<'a> {
                 if inline
                     && after.is_none()
                     && let Some(block) = before.filter(|block| block.is_plain())
-                    && let units = inline::count(block.source)
-                    && units > 0
+                    && self.delete_prose(current, following, block)
                 {
-                    self.stats.deleted_units += units;
-                    self.delete_prose(current, following, block.source);
                     continue;
                 }
                 self.fallback_blocks += 1;
@@ -226,16 +303,47 @@ impl<'a> Edits<'a> {
         }
     }
 
-    fn delete_prose(&mut self, current: &str, following: Option<&Block<'_>>, source: &str) {
-        if let Some(offset) = deletion_offset(current, following) {
-            let mut marked = String::new();
-            inline::render_deleted(&mut marked, self.markers, source);
+    fn delete_prose(
+        &mut self,
+        current: &str,
+        following: Option<&Block<'_>>,
+        block: &Block<'_>,
+    ) -> bool {
+        let Some([body]) = block.bodies.as_deref() else {
+            return false;
+        };
+        let mut marked = String::new();
+        let mut stats = DiffStats::default();
+        inline::render(
+            &mut marked,
+            self.markers,
+            &mut self.lexical,
+            (block.source, &body.equations),
+            ("", &[]),
+            &mut stats,
+            self.deadline,
+        );
+        if stats.deleted_units == 0 {
+            return false;
+        }
+        self.stats.deleted_units += stats.deleted_units;
+        let contains_math = !body.equations.is_empty();
+        let following = following.filter(|block| contains_math || block.is_plain());
+        let offset = deletion_offset(current, following, contains_math);
+        if let Some(offset) = offset {
             marked.push_str("\n\n");
             self.replacements.push((offset..offset, marked));
+        } else if contains_math && following.is_none() {
+            let offset = current.len();
+            if offset > 0 {
+                marked.insert_str(0, "\n\n");
+            }
+            self.replacements.push((offset..offset, marked));
         } else {
-            inline::render_deleted(&mut self.appendix, self.markers, source);
+            self.appendix.push_str(&marked);
             self.appendix.push_str("\n\n");
         }
+        true
     }
 
     fn excerpt(&mut self, source: &str, marker: fn(&Markers, &mut String, &str)) {
@@ -266,19 +374,22 @@ impl<'a> Edits<'a> {
         let mut stats = DiffStats::default();
         let mut offset = 0;
         for (index, body) in new_bodies.iter().enumerate() {
-            replacement.push_str(&new.source[offset..body.start]);
+            replacement.push_str(&new.source[offset..body.range.start]);
             let old_body = old
                 .zip(old_bodies.get(index))
-                .map_or("", |(block, range)| &block.source[range.clone()]);
+                .map_or(("", [].as_slice()), |(block, body)| {
+                    (&block.source[body.range.clone()], body.equations.as_slice())
+                });
             inline::render(
                 &mut replacement,
                 self.markers,
+                &mut self.lexical,
                 old_body,
-                &new.source[body.clone()],
+                (&new.source[body.range.clone()], &body.equations),
                 &mut stats,
                 self.deadline,
             );
-            offset = body.end;
+            offset = body.range.end;
         }
         replacement.push_str(&new.source[offset..]);
         if replacement == new.source {
@@ -333,6 +444,7 @@ impl<'a> Edits<'a> {
         }
         let helper_start = output.len();
         self.markers.define(&mut output);
+        output.push_str(&self.lexical.definitions);
         if comparison_first {
             // Keep inert excerpts outside the scope of user show transformations.
             output.push_str(&self.appendix);
@@ -355,23 +467,29 @@ impl<'a> Edits<'a> {
 
         let generated = parse(&output);
         (!generated.diagnosis().errors
-            && protected(current, tree, 0..0, current.len(), "")
+            && protected(current, tree, 0..0, current.len(), None, self.calls)
                 == protected(
                     &output,
                     &generated,
                     helper_start..helper_end,
                     appendix_start,
-                    &self.markers.stem,
+                    Some((self.markers, &self.lexical)),
+                    self.calls,
                 ))
         .then_some(output)
     }
 }
 
-fn deletion_offset(current: &str, following: Option<&Block<'_>>) -> Option<usize> {
-    let following = following.filter(|block| block.is_plain())?;
+fn deletion_offset(
+    current: &str,
+    following: Option<&Block<'_>>,
+    contains_math: bool,
+) -> Option<usize> {
+    let following = following?;
     let preceding = &current[..following.offset];
-    // Two current line breaks establish a true paragraph boundary. Treat
-    // CRLF as one, and leave indentation with the following paragraph.
+    // Keep indentation with the following block. A root-level equation block
+    // can sit against a heading on a single line break. Prose deletions keep
+    // their existing paragraph-boundary requirement.
     let boundary = preceding.trim_end_matches(|c: char| c.is_whitespace() && !is_newline(c));
     if boundary.is_empty() {
         return Some(0);
@@ -379,6 +497,9 @@ fn deletion_offset(current: &str, following: Option<&Block<'_>>) -> Option<usize
     let after_previous_line = boundary
         .strip_suffix("\r\n")
         .or_else(|| boundary.strip_suffix(is_newline))?;
+    if contains_math {
+        return Some(boundary.len());
+    }
     let previous_line =
         after_previous_line.trim_end_matches(|c: char| c.is_whitespace() && !is_newline(c));
     previous_line
@@ -412,7 +533,8 @@ fn protected<'a>(
     tree: &SyntaxNode,
     helpers: Range<usize>,
     appendix: usize,
-    marker_stem: &str,
+    markers: Option<(&Markers, &LexicalEquations)>,
+    calls: &MathCalls,
 ) -> Vec<(SyntaxKind, &'a str)> {
     let mut tokens = Vec::new();
     let mut stack = vec![LinkedNode::new(tree).children().peekable()];
@@ -429,16 +551,21 @@ fn protected<'a>(
         let parent_kind = node.parent().map(|parent| parent.kind());
         if kind == SyntaxKind::Hash
             && parent_kind == Some(SyntaxKind::Markup)
-            && !marker_stem.is_empty()
-            && children.peek().is_some_and(|next| {
-                next.kind() == SyntaxKind::FuncCall
-                    && source[next.range()]
-                        .strip_prefix(marker_stem)
-                        .is_some_and(|tail| tail.starts_with("-add(") || tail.starts_with("-del("))
-            })
+            && let Some((markers, lexical)) = markers
+            && let Some(marker) = children
+                .peek()
+                .and_then(|next| generated_marker(source, next, markers, lexical, calls))
         {
             children.next();
-            children.next_if(|next| next.kind() == SyntaxKind::Semicolon);
+            if children
+                .next_if(|next| next.kind() == SyntaxKind::Semicolon)
+                .is_none()
+            {
+                tokens.push((SyntaxKind::Hash, &source[node.range()]));
+            }
+            if let Some(equation) = marker {
+                tokens.push((SyntaxKind::Equation, equation));
+            }
         } else if blocks::opens_body(&node) {
             tokens.push((kind, ""));
             stack.push(node.children().peekable());
@@ -455,4 +582,52 @@ fn protected<'a>(
         }
     }
     tokens
+}
+
+// Return the equation that the additive call preserves in the current AST.
+// A deletion contributes no token only after its argument has been checked.
+fn generated_marker<'a>(
+    source: &'a str,
+    node: &LinkedNode<'_>,
+    markers: &Markers,
+    lexical: &LexicalEquations,
+    calls: &MathCalls,
+) -> Option<Option<&'a str>> {
+    node.cast::<ast::FuncCall>()?;
+    let mut children = node.children();
+    let callee = children.next()?;
+    callee.cast::<ast::Ident>()?;
+    let action = source[callee.range()].strip_prefix(&markers.stem)?;
+    let (add, block) = match action {
+        "-add" | "-del" => return Some(None),
+        "-add-eq" => (true, false),
+        "-del-eq" => (false, false),
+        "-add-block-eq" => (true, true),
+        "-del-block-eq" => (false, true),
+        _ => return None,
+    };
+    let args = children.next()?;
+    args.cast::<ast::Args>()?;
+    let mut nodes = args.children();
+    nodes
+        .next()
+        .filter(|node| node.kind() == SyntaxKind::LeftParen)?;
+    let equation = nodes.next()?;
+    nodes
+        .next()
+        .filter(|node| node.kind() == SyntaxKind::RightParen)?;
+    if nodes.next().is_some() || children.next().is_some() {
+        return None;
+    }
+    let argument = &source[equation.range()];
+    if calls.equation(equation.get()) == Some(block) {
+        return Some(add.then_some(argument));
+    }
+    if !add
+        && equation.kind() == SyntaxKind::FuncCall
+        && lexical.contains(argument, &markers.stem, block)
+    {
+        return Some(None);
+    }
+    None
 }

@@ -7,8 +7,8 @@ use crate::{
 use std::{fs, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use typst::{
-    layout::{Frame, FrameItem},
-    visualize::{Color, Geometry, Paint},
+    layout::{Frame, FrameItem, Point, Rect},
+    visualize::{Color, Geometry, Paint, Shape},
 };
 use typst_syntax::Source;
 
@@ -211,6 +211,315 @@ fn assert_inline_change(region: &str) {
     assert!(region.contains("-add("), "missing addition in {region:?}");
 }
 
+const INLINE_OLD: &str = "耦合网络再现了 $E -> H$ 的转化";
+const INLINE_NEW: &str = "耦合网络再现了 $E -> H -> W_1$ 的转化";
+const DISPLAY_OLD: &str = "$ integral_0^oo f(x) dif x = 1 $";
+const DISPLAY_NEW: &str = "$ integral_0^oo f(x) dif x = pi $";
+const OLD_FILL: [u8; 3] = [0xfd, 0xe8, 0xe8];
+const NEW_FILL: [u8; 3] = [0xdf, 0xf5, 0xe6];
+const OLD_INK: [u8; 3] = [0x9f, 0x2d, 0x2d];
+const NEW_INK: [u8; 3] = [0x18, 0x5c, 0x34];
+const STRIKE: [u8; 3] = [0xc5, 0x3b, 0x3b];
+const REFERENCE: [u8; 3] = [0, 0, 0xff];
+
+fn paint([r, g, b]: [u8; 3]) -> Paint {
+    Paint::Solid(Color::from_u8(r, g, b, 0xff))
+}
+
+fn positioned_items<'a>(frame: &'a Frame, origin: Point, items: &mut Vec<(Point, &'a FrameItem)>) {
+    for (position, item) in frame.items() {
+        let position = origin + *position;
+        if let FrameItem::Group(group) = item {
+            assert!(group.transform.is_identity());
+            positioned_items(&group.frame, position, items);
+        } else {
+            items.push((position, item));
+        }
+    }
+}
+
+fn equation_shapes<'a>(
+    items: &[(Point, &'a FrameItem)],
+) -> impl Iterator<Item = (Point, &'a Shape)> {
+    items.iter().filter_map(|&(position, item)| match item {
+        FrameItem::Shape(shape, _) => Some((position, shape)),
+        _ => None,
+    })
+}
+
+fn shape_rect(position: Point, shape: &Shape) -> Rect {
+    let bounds = shape.geometry.bbox(None);
+    Rect::new(position + bounds.min, position + bounds.max)
+}
+
+fn tint_rects(items: &[(Point, &FrameItem)], color: [u8; 3]) -> Vec<Rect> {
+    equation_shapes(items)
+        .filter(|(_, shape)| shape.fill == Some(paint(color)))
+        .map(|(position, shape)| shape_rect(position, shape))
+        .collect()
+}
+
+fn points_match(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() < 0.01,
+        "{actual}pt ≠ {expected}pt"
+    );
+}
+
+fn within(point: Point, bounds: Rect) -> bool {
+    point.x >= bounds.min.x
+        && point.x < bounds.max.x
+        && point.y >= bounds.min.y
+        && point.y <= bounds.max.y
+}
+
+fn assert_equation_frames(
+    snapshot: &PreviewSnapshot,
+    reference: &PreviewSnapshot,
+    display: bool,
+    mixed: bool,
+    glyphs: [&str; 2],
+) {
+    assert_eq!(snapshot.doc.pages().len(), 1);
+    let page = &snapshot.doc.pages()[0].frame;
+    let mut items = Vec::new();
+    positioned_items(page, Point::zero(), &mut items);
+    let mut reference_items = Vec::new();
+    positioned_items(
+        &reference.doc.pages()[0].frame,
+        Point::zero(),
+        &mut reference_items,
+    );
+    let references = tint_rects(&reference_items, REFERENCE);
+    let [old_reference, new_reference] = references.as_slice() else {
+        panic!("missing reference equations: {references:?}");
+    };
+    let strikes: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(position, item))| {
+            if let FrameItem::Shape(shape, _) = item
+                && let (Geometry::Line(end), Some(stroke)) = (&shape.geometry, &shape.stroke)
+                && stroke.paint == paint(STRIKE)
+            {
+                Some((index, position, *end, stroke.thickness.to_pt()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let inset = if display { (4.0, 3.0) } else { (1.5, 1.0) };
+    for (fill, ink, reference, expected_glyphs) in [
+        (OLD_FILL, OLD_INK, old_reference, glyphs[0]),
+        (NEW_FILL, NEW_INK, new_reference, glyphs[1]),
+    ] {
+        let expected = reference.size().x.to_pt();
+        let mut text = String::new();
+        let mut last_glyph = None;
+        let bounds = tint_rects(&items, fill)
+            .into_iter()
+            .find(|bounds| (bounds.size().x.to_pt() - expected - 2.0 * inset.0).abs() < 0.01)
+            .expect("equation-width tint");
+        for (index, (pos, item)) in items.iter().enumerate() {
+            if let FrameItem::Text(run) = item
+                && run.fill == paint(ink)
+                && within(*pos, bounds)
+            {
+                text.push_str(&run.text);
+                last_glyph = Some(index);
+            }
+        }
+        assert_eq!(text, expected_glyphs, "painted equation glyphs");
+        points_match(
+            bounds.size().y.to_pt(),
+            reference.size().y.to_pt() + 2.0 * inset.1,
+        );
+        let native_rules = equation_shapes(&reference_items).filter(|(position, shape)| {
+            within(*position, *reference) && matches!(shape.geometry, Geometry::Line(_))
+        });
+        let painted_rules = equation_shapes(&items).filter(|(position, shape)| {
+            within(*position, bounds)
+                && matches!(shape.geometry, Geometry::Line(_))
+                && shape
+                    .stroke
+                    .as_ref()
+                    .is_some_and(|stroke| stroke.paint == paint(ink))
+        });
+        assert_eq!(
+            painted_rules.count(),
+            native_rules.count(),
+            "equation rule paint"
+        );
+        if display {
+            let bars = tint_rects(&items, if fill == OLD_FILL { STRIKE } else { NEW_INK });
+            let [bar] = bars.as_slice() else {
+                panic!("missing left bar: {bars:?}")
+            };
+            points_match(bar.size().x.to_pt(), 2.0);
+            points_match(bar.min.x.to_pt(), bounds.min.x.to_pt() - 1.0);
+            points_match(bar.size().y.to_pt(), bounds.size().y.to_pt());
+            points_match(
+                ((bounds.max.x + bounds.min.x) / 2.0).to_pt(),
+                page.width().to_pt() / 2.0,
+            );
+            println!("equation {text:?}, left bar {bar:?}");
+        }
+
+        let equation_strikes: Vec<_> = strikes
+            .iter()
+            .filter(|(_, start, _, _)| within(*start, bounds))
+            .collect();
+        println!(
+            "equation {text:?}, tint {bounds:?}, math width {expected:.3}pt, strikes {equation_strikes:?}"
+        );
+        assert_eq!(equation_strikes.len(), usize::from(fill == OLD_FILL));
+        if let Some(&&(index, start, end, thickness)) = equation_strikes.first() {
+            points_match(end.x.to_pt(), expected);
+            points_match(end.y.to_pt(), 0.0);
+            points_match(thickness, 0.7);
+            points_match((bounds.max.x - start.x - end.x).to_pt(), inset.0);
+            points_match(
+                start.y.to_pt(),
+                ((bounds.min.y + bounds.max.y) / 2.0).to_pt(),
+            );
+            assert!(index > last_glyph.expect("equation glyph order"));
+        }
+    }
+    assert_eq!(mixed, strikes.len() > 1);
+    if display {
+        assert!(tint_rects(&items, OLD_FILL)[0].max.y <= tint_rects(&items, NEW_FILL)[0].min.y);
+    }
+
+    let rendered = Rendered::collect(snapshot);
+    for raw in ["$", "->", "integral_0", "frac("] {
+        assert!(!rendered.text.contains(raw), "{:?}", rendered.text);
+    }
+}
+
+#[test]
+fn renders_inline_equation_redline_in_paragraph_and_ctexart_abstract() {
+    let project = Project::new(&[]);
+    let reference = project.compile(
+        r##"#set text(top-edge: "bounds", bottom-edge: "bounds")
+#box(fill: rgb("#0000ff"), $E -> H$); #box(fill: rgb("#0000ff"), $E -> H -> W_1$);"##,
+        &[],
+        35,
+    );
+    let abstract_baseline = CTEXART_TEMPLATE.replace(
+        "模式转化过程用 $E -> H -> W_1 -> W_2 -> W_3$ 表示。",
+        INLINE_OLD,
+    );
+    let abstract_current = abstract_baseline.replace(INLINE_OLD, INLINE_NEW);
+    let mixed_current = abstract_current
+        .replace("再现了", "观测到")
+        .replace("螺旋波等离子体模式转化", "实验记录");
+    for (sequence, baseline, current, mixed) in [
+        (36, INLINE_OLD, INLINE_NEW, false),
+        (37, &abstract_baseline, &abstract_current, false),
+        (38, &abstract_baseline, &mixed_current, true),
+    ] {
+        let diff = redline(baseline, current);
+        assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+        let snapshot = project.compile(&diff.typst_source, &[], sequence);
+        let rendered = Rendered::collect(&snapshot);
+        rendered.assert_contains(&["耦合网络", "的转化"]);
+        if mixed {
+            rendered.assert_contains(&["实验记录", "观测到", "再现了"]);
+        }
+        assert_equation_frames(&snapshot, &reference, false, mixed, ["𝐸→𝐻", "𝐸→𝐻→𝑊1"]);
+    }
+}
+
+#[test]
+fn renders_display_equation_redline_in_display_style() {
+    let (template, arguments) = CTEXART_TEMPLATE
+        .split_once("#show:")
+        .expect("ctexart fixture show rule");
+    let project = Project::new(&[("paper.typ", template)]);
+    let imported = format!("#import \"paper.typ\": *\n#show:{arguments}\n");
+    let integral_glyphs = ["∫∞0𝑓(𝑥)d𝑥=1", "∫∞0𝑓(𝑥)d𝑥=𝜋"];
+    for (sequence, preamble, old, new, glyphs) in [
+        (39, "", DISPLAY_OLD, DISPLAY_NEW, integral_glyphs),
+        (42, "", "$ frac(a,b) $", "$ frac(a,c) $", ["𝑎𝑏", "𝑎𝑐"]),
+        (
+            44,
+            imported.as_str(),
+            DISPLAY_OLD,
+            DISPLAY_NEW,
+            integral_glyphs,
+        ),
+    ] {
+        let reference = project.compile(
+            &format!(
+                "#block(fill: rgb(\"#0000ff\"), {old});\n#block(fill: rgb(\"#0000ff\"), {new});"
+            ),
+            &[],
+            sequence,
+        );
+        let diff = redline(&format!("{preamble}{old}"), &format!("{preamble}{new}"));
+        assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+        let snapshot = project.compile(&diff.typst_source, &[], sequence + 1);
+        assert_equation_frames(&snapshot, &reference, true, false, glyphs);
+    }
+}
+
+#[test]
+fn renders_inline_equation_redlines_in_heading_and_list() {
+    let project = Project::new(&[]);
+    let baseline = "= Transition $E -> H$\n\n- Ratio $a/b$\n";
+    let current = "= Transition $E -> H -> W_1$\n\n- Ratio $a/c$\n";
+    let diff = redline(baseline, current);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    let (heading, list) = diff.typst_source.rsplit_once("\n- ").expect("list marker");
+    let (_, heading) = heading.rsplit_once("\n= ").expect("heading marker");
+    for region in [heading, list] {
+        assert!(
+            region.contains("-del-eq($") && region.contains("-add-eq($"),
+            "{region}"
+        );
+    }
+    let snapshot = project.compile(&diff.typst_source, &[], 46);
+    let rendered = Rendered::collect(&snapshot);
+    rendered.assert_contains(&["Transition", "𝐸→𝐻→𝑊1", "Ratio", "𝑎𝑏", "𝑎𝑐"]);
+    assert_eq!(rendered.red_strikes, 2);
+}
+
+#[test]
+fn imported_frac_shadow_cannot_execute_from_deleted_math() {
+    let project = Project::new(&[("paper.typ", "#let frac(a, b) = panic(\"shadowed frac\")")]);
+    let baseline = "#import \"paper.typ\": *\n\nRatio $frac(a,b)$.";
+    let current = baseline.replace("$frac(a,b)$", "$x$");
+    let diff = redline(baseline, &current);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    let snapshot = project.compile(&diff.typst_source, &[], 47);
+    let rendered = Rendered::collect(&snapshot);
+    rendered.assert_contains(&["Ratio", "𝑎𝑏", "𝑥"]);
+    assert_eq!(rendered.red_strikes, 1);
+}
+
+#[test]
+fn display_equation_redline_preserves_current_numbering() {
+    let project = Project::new(&[]);
+    let baseline = format!("#set math.equation(numbering: \"(1)\")\n{DISPLAY_OLD}\n\n$ y = 3 $");
+    let current = baseline.replace(DISPLAY_OLD, DISPLAY_NEW);
+    let diff = redline(&baseline, &current);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    let rendered = Rendered::collect(&project.compile(&diff.typst_source, &[], 41));
+    assert_eq!(
+        rendered.text.matches("(1)").count(),
+        1,
+        "{:?}",
+        rendered.text
+    );
+    assert_eq!(
+        rendered.text.matches("(2)").count(),
+        1,
+        "{:?}",
+        rendered.text
+    );
+    assert!(!rendered.text.contains("(3)"), "{:?}", rendered.text);
+}
+
 #[test]
 fn renders_title_only_edit_inside_paper_template() {
     assert_inline_template_title(PAPER_TEMPLATE, "#show: paper.with(", 30);
@@ -350,6 +659,7 @@ fn renders_inline_changes_and_preserves_typst_preamble_and_markup() {
     let diff = redline(&baseline, &current);
     assert!(diff.stats.added_units > 0 && diff.stats.deleted_units > 0);
     assert!(diff.stats.changed_blocks > 0);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
     let snapshot = project.compile(&diff.typst_source, &[], 17);
     let rendered = Rendered::collect(&snapshot);
     rendered.assert_contains(&[

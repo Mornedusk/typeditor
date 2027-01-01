@@ -153,11 +153,204 @@ fn protected_inline_markup_and_list_scaffolding_are_retained() {
 }
 
 #[test]
+fn equation_replacements_keep_their_markup_position_and_count_as_one_unit() {
+    for (prefix, before, after, suffix, marker) in [
+        (
+            "First.\n\n",
+            "$ x + z $",
+            "$ y - z $",
+            "\n\nLast.",
+            "block-eq",
+        ),
+        (
+            "= Heading ",
+            "$frac(a,b)$",
+            "$frac(a,c)$",
+            "\n\nLast.",
+            "eq",
+        ),
+        ("- Item ", "$x + z$", "$y - z$", "\n- Keep $k$.", "eq"),
+        ("#align(center, [", "$x + z$", "$y - z$", "])", "eq"),
+        (
+            "#show: ctexart.with(abstract: [摘要 ",
+            "$x + z$",
+            "$y - z$",
+            "])\n\n正文 $k$。",
+            "eq",
+        ),
+        (
+            "#import math: *\n",
+            "$ integral_0^oo f(x) dif x = 1 $",
+            "$ integral_0^oo f(x) dif x = pi $",
+            "",
+            "block-eq",
+        ),
+        (
+            "#let unrelated(frac) = frac\n\n",
+            "$frac(a,b)$",
+            "$frac(a,c)$",
+            "",
+            "eq",
+        ),
+    ] {
+        let baseline = format!("{prefix}{before}{suffix}");
+        let current = format!("{prefix}{after}{suffix}");
+        let stem = Markers::new(&baseline, &current).stem;
+        let diff = redline(&baseline, &current);
+        assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+        assert_eq!(
+            diff.stats,
+            DiffStats {
+                added_units: 1,
+                deleted_units: 1,
+                changed_blocks: 1,
+            },
+            "{diff:?}"
+        );
+        let body = format!(
+            "{prefix}#{stem}-del-{marker}({before});#{stem}-add-{marker}({after});{suffix}"
+        );
+        assert!(diff.typst_source.ends_with(&body), "{diff:?}");
+        assert!(!parse(&diff.typst_source).diagnosis().errors, "{diff:?}");
+    }
+}
+
+#[test]
+fn wildcard_template_import_keeps_integral_redlines_in_place() {
+    let import = "#import \"paper.typ\": *";
+    let old = "$ integral_0^oo f(x) dif x = 1 $";
+    let new = "$ integral_0^oo f(x) dif x = pi $";
+    let baseline = format!("{import}\n#show: ctexart.with(abstract: [{old}])");
+    let current = format!("{import}\n#show: ctexart.with(abstract: [{new}])");
+    let stem = Markers::new(&baseline, &current).stem;
+    let diff = redline(&baseline, &current);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    assert_eq!((diff.stats.deleted_units, diff.stats.added_units), (1, 1));
+    let (helpers, body) = diff
+        .typst_source
+        .split_once(import)
+        .expect("template import");
+    assert!(helpers.contains(&format!("#let {stem}-old-block-eq-0() = {old}")));
+    assert_eq!(
+        body,
+        format!(
+            "\n#show: ctexart.with(abstract: [#{stem}-del-block-eq({stem}-old-block-eq-0());#{stem}-add-block-eq({new});])"
+        )
+    );
+    let excerpts = redline_excerpt_fallback(&baseline, &current);
+    assert!(
+        !excerpts
+            .typst_source
+            .contains(&format!("{stem}-old-block-eq-0"))
+    );
+}
+
+#[test]
+fn deleted_display_stays_between_a_statement_and_heading() {
+    let baseline = "#set text(size: 15pt)\n$ x $\n= Head";
+    let current = "#set text(size: 15pt)\n= Head";
+    let stem = Markers::new(baseline, current).stem;
+    let diff = redline(baseline, current);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    assert_eq!(diff.stats.deleted_units, 1);
+    assert_eq!(diff.stats.added_units, 0);
+    assert!(
+        diff.typst_source.ends_with(&format!(
+            "#set text(size: 15pt)\n#{stem}-del-block-eq($ x $);\n\n= Head"
+        )),
+        "{diff:?}"
+    );
+}
+
+#[test]
+fn changed_equations_stay_paired_when_adjacent_prose_moves() {
+    let baseline = "Old $x$";
+    let current = "$y$ new";
+    let stem = Markers::new(baseline, current).stem;
+    let diff = redline(baseline, current);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    assert_eq!(diff.stats.deleted_units, 2);
+    assert_eq!(diff.stats.added_units, 2);
+    assert!(
+        diff.typst_source.ends_with(&format!(
+            "#{stem}-del(\"Old\"); #{stem}-del-eq($x$);#{stem}-add-eq($y$); #{stem}-add(\"new\");"
+        )),
+        "{diff:?}"
+    );
+}
+
+#[test]
+fn mixed_cjk_and_equation_edits_keep_unchanged_equations_in_place() {
+    let baseline = "旧式 $a$：$x + 1$，$b$；$g$。";
+    let current = "新式 $a$：$y + 2$，$b$；。现有 $f$！";
+    let stem = Markers::new(baseline, current).stem;
+    let diff = redline(baseline, current);
+    assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+    assert_eq!(
+        diff.stats,
+        DiffStats {
+            added_units: 6,
+            deleted_units: 3,
+            changed_blocks: 1,
+        },
+        "{diff:?}"
+    );
+    assert!(
+        diff.typst_source.contains(&format!(
+            "式 $a$：#{stem}-del-eq($x + 1$);#{stem}-add-eq($y + 2$);，$b$；#{stem}-del-eq($g$);。"
+        )),
+        "{diff:?}"
+    );
+    let (left, right) = diff
+        .typst_source
+        .split_once(&format!("#{stem}-add-eq($f$);"))
+        .expect("inserted equation is marked");
+    assert!(left.trim_end().ends_with("-add(\"现有\");"), "{diff:?}");
+    assert!(right.ends_with("-add(\"！\");"), "{diff:?}");
+    assert!(!parse(&diff.typst_source).diagnosis().errors, "{diff:?}");
+}
+
+#[test]
+fn inserted_and_deleted_equation_paragraphs_stay_between_their_neighbors() {
+    let plain = "First $k$.\n\nLast $k$.";
+    for (paragraph, marker, units) in [("Mixed $x + 1$", "eq", 2), ("$ x + 1 $", "block-eq", 1)] {
+        let filled = format!("First $k$.\n\n{paragraph}\n\nLast $k$.");
+        for (baseline, current, action, added_units, deleted_units) in [
+            (plain, filled.as_str(), "add", units, 0),
+            (filled.as_str(), plain, "del", 0, units),
+        ] {
+            let diff = redline(baseline, current);
+            assert_eq!(diff.fallback_blocks, 0, "{diff:?}");
+            assert_eq!(
+                diff.stats,
+                DiffStats {
+                    added_units,
+                    deleted_units,
+                    changed_blocks: 1
+                },
+                "{diff:?}"
+            );
+            let (_, body) = diff
+                .typst_source
+                .split_once("First $k$.\n\n")
+                .expect("first paragraph");
+            let changed = body.strip_suffix("\n\nLast $k$.").expect("last paragraph");
+            let equation = paragraph.split_once('$').expect("math paragraph").1;
+            assert!(
+                changed.ends_with(&format!("-{action}-{marker}(${equation});")),
+                "{diff:?}"
+            );
+            assert!(!parse(&diff.typst_source).diagnosis().errors, "{diff:?}");
+        }
+    }
+}
+
+#[test]
 fn escaped_source_is_inert_and_structural_changes_are_counted() {
     let old = "#include \"missing.typ\"\n\n$ x $\n\n`[old]`";
     let new = "#let answer = 42\n\n$ y $\n\n`[new]`";
     let diff = redline(old, new);
-    assert_eq!(diff.fallback_blocks, 3);
+    assert_eq!(diff.fallback_blocks, 2);
     assert_eq!(
         diff.stats,
         DiffStats {
@@ -166,7 +359,13 @@ fn escaped_source_is_inert_and_structural_changes_are_counted() {
             changed_blocks: 3
         }
     );
-    assert!(diff.typst_source.contains(new), "{diff:?}");
+    let stem = Markers::new(old, new).stem;
+    assert!(
+        diff.typst_source.contains(&format!(
+            "#let answer = 42\n\n#{stem}-del-block-eq($ x $);#{stem}-add-block-eq($ y $);\n\n`[new]`"
+        )),
+        "{diff:?}"
+    );
     assert!(
         diff.typst_source
             .contains(&format!("-del({});", "#include \"missing.typ\"".repr())),
@@ -183,7 +382,7 @@ fn escaped_source_is_inert_and_structural_changes_are_counted() {
         root.children()
             .filter(|child| child.kind() == SyntaxKind::Equation)
             .count(),
-        1
+        0
     );
 }
 
@@ -206,10 +405,79 @@ fn malformed_baseline_cannot_break_valid_current_or_swallow_fallback() {
 }
 
 #[test]
+fn executable_baseline_math_is_only_kept_as_inert_source() {
+    for (prefix, before) in [
+        ("", r#"$x + #panic("old")$"#),
+        ("", r#"$x + #box[#panic("nested")]$"#),
+        ("", r#"$std.panic("old")$"#),
+        ("#let danger(x) = panic(\"x\")\n\n", "$danger(x)$"),
+        ("#let frac(a, b) = panic(\"shadowed\")\n\n", "$frac(a,b)$"),
+        ("#import \"evil.typ\": danger as frac\n\n", "$frac(a,b)$"),
+        ("#import \"evil.typ\": *\n\n", "$danger(x)$"),
+        (
+            "#import math: *\n#(frac = (a, b) => panic(\"assigned\"))\n\n",
+            "$frac(a,b)$",
+        ),
+        (
+            "#let math = (frac: (a, b) => panic(\"shadowed\"))\n#import math: *\n\n",
+            "$frac(a,b)$",
+        ),
+    ] {
+        let old_body = format!("Before {before} after.");
+        let baseline = format!("{prefix}{old_body}");
+        let current = format!("{prefix}Before $sqrt(y)$ after.");
+        assert!(!parse(&baseline).diagnosis().errors, "{baseline}");
+        let stem = Markers::new(&baseline, &current).stem;
+        let diff = redline(&baseline, &current);
+        assert!(diff.typst_source.contains("$sqrt(y)$"), "{diff:?}");
+        assert!(
+            !diff.typst_source.contains(&format!("#{stem}-del-eq(")),
+            "{diff:?}"
+        );
+        assert!(
+            diff.typst_source
+                .contains(&format!("-del({});", old_body.repr())),
+            "{diff:?}"
+        );
+        assert!(!parse(&diff.typst_source).diagnosis().errors, "{diff:?}");
+    }
+}
+
+#[test]
+fn malformed_math_and_labeled_equations_keep_safe_fallbacks() {
+    let malformed = "Before $x +";
+    let current = "Before $y$.";
+    assert!(parse(malformed).diagnosis().errors);
+    for (baseline, current) in [
+        (malformed, current),
+        ("$ x $ <eq:target>", "$ y $ <eq:target>"),
+    ] {
+        let diff = redline(baseline, current);
+        assert_eq!(diff.fallback_blocks, 1, "{diff:?}");
+        assert!(diff.typst_source.contains(current), "{diff:?}");
+        assert!(
+            diff.typst_source
+                .contains(&format!("-del({});", baseline.repr())),
+            "{diff:?}"
+        );
+        assert!(!parse(&diff.typst_source).diagnosis().errors, "{diff:?}");
+    }
+    let diff = redline(current, malformed);
+    assert_eq!(diff.typst_source, malformed);
+    assert!(diff.fallback_blocks > 0, "{diff:?}");
+}
+
+#[test]
 fn explicit_excerpts_keep_current_bodies_and_show_scopes_intact() {
     for (prefix, old, new, suffix) in [
         ("#show heading: it => it.body.text\n", "= old", "= new", ""),
         ("#show: it => it.text\n", "old", "new", ""),
+        (
+            "#show: it => it\n",
+            r#"$std.panic("old")$"#,
+            "$frac(a,b)$",
+            "",
+        ),
         (
             "#show highlight: it => panic(\"reserved\")\n",
             "old",

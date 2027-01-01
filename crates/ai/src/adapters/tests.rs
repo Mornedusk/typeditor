@@ -1396,78 +1396,75 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
 #[test]
 fn codex_cancel_before_confirmation_interrupts_once_and_reuses_connection() -> io::Result<()> {
     let dir = TempDir::new()?;
-    let s = peer(
-        &dir,
-        CodexHarness.default_profile(),
+    let mut failures = String::new();
+    for (id, outcome) in [
+        (6, r#""error":{"message":"rejected"}"#),
+        (8, r#""result":{"turn":{}}"#),
+    ] {
+        use std::fmt::Write as _;
+        writeln!(failures, r#">
+{{"id":{id},"method":"item/commandExecution/requestApproval","params":{{"threadId":"thread","turnId":"failed","command":"stale"}}}}
+>
+{{"id":{},"result":{{"data":[]}}}}
+{{"id":{id},{outcome}}}
+>"#, id + 1).expect("write to String");
+    }
+    let steps = format!(
+        "{CODEX_AUDIT_THREAD}{failures}{}",
         r#"
 >
-{"id":1,"result":{}}
+{"id":"cancel","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"first","command":"cancelled"}}
 >
->
->
->
->
-{"id":2,"result":{"data":[]}}
-{"id":3,"result":{"data":[]}}
-{"id":5,"result":{"requirements":{"allowedSandboxModes":[]}}}
-{"id":4,"result":{"thread":{"id":"thread"}}}
+{"id":11,"result":{"data":[]}}
 >
 >
 {"method":"turn/started","params":{"threadId":"thread","turn":{"id":"first"}}}
-{"id":6,"result":{"turn":{"id":"first"}}}
+{"id":10,"result":{"turn":{"id":"first"}}}
 >
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"first","status":"interrupted"}}}
 >
-{"id":9,"result":{"turn":{"id":"second"}}}
-{"id":8,"error":{"message":"late interrupt error"}}
+{"id":14,"result":{"turn":{"id":"second"}}}
+{"id":13,"error":{"message":"late interrupt error"}}
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"first","status":"interrupted"}}}
 {"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"first","delta":"stale"}}
 {"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"second","delta":"新しい本文"}}
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"second","status":"completed"}}}
-{"id":7,"result":{"data":[]}}
-"#,
-    )?;
-    assert!(matches!(next(&s)?, E::Connected { session_id, .. } if session_id == "thread"));
-    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
-    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+{"id":12,"result":{"data":[]}}
+"#
+    );
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
     let pid = s.pid().expect("live Codex peer");
+    for _ in 0..2 {
+        send(&s, prompt("failed start"))?;
+        audit_list(&s)?;
+        assert_eq!(next(&s)?, E::Error(AiError::TurnStartFailed));
+    }
     send(&s, prompt("first"))?;
+    audit_list(&s)?;
+    send(&s, C::CancelTurn)?;
     send(&s, C::CancelTurn)?;
     // The peer waits for this request before confirming the start.
     send(&s, C::ListSessions)?;
-    assert_eq!(
-        next(&s)?,
-        E::TurnStarted {
-            turn_id: Some("first".into())
-        }
-    );
+    audit_started(&s, "first")?;
     assert_eq!(next(&s)?, E::TurnCancelled);
     send(&s, prompt("second"))?;
-    assert_eq!(
-        next(&s)?,
-        E::TurnStarted {
-            turn_id: Some("second".into())
-        }
-    );
+    audit_started(&s, "second")?;
     assert_eq!(next(&s)?, E::TextDelta("新しい本文".into()));
-    assert_eq!(
-        next(&s)?,
-        E::TurnCompleted {
-            session_id: Some("thread".into())
-        }
-    );
+    audit_completed(&s)?;
     assert_eq!(next(&s)?, E::SessionsListed(vec![]));
     assert_eq!(s.pid(), Some(pid));
     let frames = trace(&dir, &s)?;
-    assert_eq!(
-        frames[6..]
-            .iter()
-            .map(|frame| frame["method"].as_str().expect("method"))
-            .collect::<Vec<_>>(),
-        ["turn/start", "thread/list", "turn/interrupt", "turn/start"]
+    for (start, id) in [(6, json!(6)), (9, json!(8)), (12, json!("cancel"))] {
+        assert_rpc_methods(&frames[start..start + 2], &["turn/start", "thread/list"]);
+        assert_eq!(frames[start + 2], audit_rejection(id));
+    }
+    assert_rpc_methods(
+        &frames[15..],
+        &["thread/list", "turn/interrupt", "turn/start"],
     );
     assert_eq!(
-        frames[8]["params"],
+        frames[16]["params"],
         json!({"threadId":"thread","turnId":"first"})
     );
     verify_teardown(&dir, s)
@@ -1487,10 +1484,119 @@ const CODEX_AUDIT_THREAD: &str = r#"
 {"id":4,"result":{"thread":{"id":"thread"}}}
 "#;
 
+fn audit_connected(s: &LiveSession, thread: &str) -> io::Result<()> {
+    assert!(matches!(next(s)?, E::Connected { session_id, .. } if session_id == thread));
+    assert_eq!(next(s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(s)?, E::CommandsUpdated(vec![]));
+    Ok(())
+}
+
+fn audit_switch_steps(rpc_id: u64) -> String {
+    let other = json!({"id":rpc_id,"result":{"thread":{"id":"other"}}});
+    let original = json!({"id":rpc_id + 1,"result":{"thread":{"id":"thread"}}});
+    format!(">\n{other}\n>\n{original}\n")
+}
+
+fn audit_switch(s: &LiveSession) -> io::Result<()> {
+    for thread in ["other", "thread"] {
+        let session_id = thread.into();
+        send(s, C::ResumeSession { session_id })?;
+        audit_connected(s, thread)?;
+    }
+    Ok(())
+}
+
+fn audit_started(s: &LiveSession, turn: &str) -> io::Result<()> {
+    let turn_id = Some(turn.into());
+    assert_eq!(next(s)?, E::TurnStarted { turn_id });
+    Ok(())
+}
+
+fn audit_completed(s: &LiveSession) -> io::Result<()> {
+    let session_id = Some("thread".into());
+    assert_eq!(next(s)?, E::TurnCompleted { session_id });
+    Ok(())
+}
+
+fn audit_list(s: &LiveSession) -> io::Result<()> {
+    send(s, C::ListSessions)?;
+    assert_eq!(next(s)?, E::SessionsListed(vec![]));
+    Ok(())
+}
+
+fn audit_rejection(id: Value) -> Value {
+    json!({"id":id,"error":{"code":-32601,"message":"Method not supported"}})
+}
+
+fn assert_rpc_methods(frames: &[Value], expected: &[&str]) {
+    assert_eq!(frames.len(), expected.len());
+    for (frame, method) in frames.iter().zip(expected) {
+        assert_eq!(frame["method"], *method);
+    }
+}
+
+fn audit_approval_steps(id: u64, turn: &str, stale: &str) -> String {
+    format!(
+        r#">
+{{"id":700,"method":"item/commandExecution/requestApproval","params":{{"threadId":"thread","turnId":"{stale}","command":"stale approval"}}}}
+{{"method":"item/agentMessage/delta","params":{{"threadId":"thread","turnId":"{turn}","delta":"before"}}}}
+{{"id":"700","method":"item/commandExecution/requestApproval","params":{{"threadId":"thread","turnId":"{turn}","command":"current approval"}}}}
+{{"method":"item/agentMessage/delta","params":{{"threadId":"thread","turnId":"{turn}","delta":"after"}}}}
+>
+{{"id":{},"result":{{"data":[]}}}}
+>
+{{"id":{},"result":{{"data":[]}}}}
+{{"id":{id},"result":{{"turn":{{"id":"{turn}"}}}}}}
+>
+>
+{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"{turn}","status":"completed"}}}}}}
+>
+{{"id":{},"result":{{"data":[]}}}}
+"#,
+        id + 1,
+        id + 2,
+        id + 3
+    )
+}
+
+fn audit_accept_early(s: &LiveSession, dir: &TempDir, start: usize, turn: &str) -> io::Result<()> {
+    send(s, prompt("early approval"))?;
+    // The first reply proves all early frames were routed before the second list is sent.
+    audit_list(s)?;
+    audit_list(s)?;
+    audit_started(s, turn)?;
+    assert_eq!(next(s)?, E::TextDelta("before".into()));
+    let E::ApprovalRequested(request) = next(s)? else {
+        panic!("expected early approval")
+    };
+    assert_eq!(request.detail, "current approval");
+    let request_id = request.request_id;
+    let option_id = "accept".into();
+    send(
+        s,
+        C::RespondApproval {
+            request_id,
+            option_id,
+        },
+    )?;
+    assert_eq!(next(s)?, E::TextDelta("after".into()));
+    audit_completed(s)?;
+    audit_list(s)?;
+    let frames = trace(dir, s)?;
+    assert_rpc_methods(
+        &frames[start..start + 3],
+        &["turn/start", "thread/list", "thread/list"],
+    );
+    assert_eq!(frames[start + 3], audit_rejection(json!(700)));
+    let accepted = json!({"id":"700","result":{"decision":"accept"}});
+    assert_eq!(frames[start + 4], accepted);
+    assert_rpc_methods(&frames[start + 5..], &["thread/list"]);
+    Ok(())
+}
+
 #[test]
 fn codex_audit_regression_rejects_older_turn_frames_before_confirmation() -> io::Result<()> {
-    let dir = TempDir::new()?;
-    let steps = format!(
+    let initial = format!(
         "{CODEX_AUDIT_THREAD}{}",
         r#"
 >
@@ -1501,55 +1607,56 @@ fn codex_audit_regression_rejects_older_turn_frames_before_confirmation() -> io:
 {"id":7,"result":{"turn":{"id":"B"}}}
 {"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"B","delta":"real B"}}
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"B","status":"completed"}}}
->
-{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"A","delta":"STALE_A"}}
-{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"A","status":"completed"}}}
-{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"A"}}}
-{"id":8,"result":{"turn":{"id":"C"}}}
-{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"C"}}}
-{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"C","delta":"real C"}}
-{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"C","status":"completed"}}}
->
-{"id":9,"result":{"data":[]}}
 "#
     );
-    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
-    assert!(matches!(next(&s)?, E::Connected { session_id, .. } if session_id == "thread"));
-    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
-    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
-    let pid = s.pid().expect("live Codex peer");
-    for (turn, text) in [("A", "real A"), ("B", "real B"), ("C", "real C")] {
-        send(&s, prompt(turn))?;
-        assert_eq!(
-            next(&s)?,
-            E::TurnStarted {
-                turn_id: Some(turn.into())
+    for switched in [false, true] {
+        let dir = TempDir::new()?;
+        let mut steps = initial.clone();
+        let id = if switched { 10 } else { 8 };
+        if switched {
+            steps.push_str(&audit_switch_steps(8));
+        }
+        steps.push_str(&format!(r#"
+>
+{{"method":"item/agentMessage/delta","params":{{"threadId":"thread","turnId":"A","delta":"STALE_A"}}}}
+{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"A","status":"completed"}}}}}}
+{{"method":"turn/started","params":{{"threadId":"thread","turn":{{"id":"A"}}}}}}
+{{"id":{id},"result":{{"turn":{{"id":"C"}}}}}}
+{{"method":"turn/started","params":{{"threadId":"thread","turn":{{"id":"C"}}}}}}
+{{"method":"item/agentMessage/delta","params":{{"threadId":"thread","turnId":"C","delta":"real C"}}}}
+{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"C","status":"completed"}}}}}}
+>
+{{"id":{},"result":{{"data":[]}}}}
+"#, id + 1));
+        let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+        audit_connected(&s, "thread")?;
+        let pid = s.pid().expect("live Codex peer");
+        for turn in ["A", "B", "C"] {
+            if switched && turn == "C" {
+                audit_switch(&s)?;
             }
-        );
-        assert_eq!(next(&s)?, E::TextDelta(text.into()));
-        assert_eq!(
-            next(&s)?,
-            E::TurnCompleted {
-                session_id: Some("thread".into())
-            }
-        );
+            send(&s, prompt(turn))?;
+            audit_started(&s, turn)?;
+            assert_eq!(next(&s)?, E::TextDelta(format!("real {turn}")));
+            audit_completed(&s)?;
+            assert_eq!(s.pid(), Some(pid));
+        }
+        audit_list(&s)?;
         assert_eq!(s.pid(), Some(pid));
+        let frames = trace(&dir, &s)?;
+        assert_rpc_methods(&frames[6..8], &["turn/start"; 2]);
+        if switched {
+            assert_rpc_methods(&frames[8..10], &["thread/resume"; 2]);
+            assert_eq!(frames[8]["params"]["threadId"], "other");
+            assert_eq!(frames[9]["params"]["threadId"], "thread");
+        }
+        assert_rpc_methods(&frames[id..], &["turn/start", "thread/list"]);
+        for index in [6, 7, id] {
+            assert_eq!(frames[index]["params"]["threadId"], "thread");
+        }
+        verify_teardown(&dir, s)?;
     }
-    send(&s, C::ListSessions)?;
-    assert_eq!(next(&s)?, E::SessionsListed(vec![]));
-    assert_eq!(s.pid(), Some(pid));
-    let frames = trace(&dir, &s)?;
-    assert_eq!(
-        frames[6..]
-            .iter()
-            .map(|frame| frame["method"].as_str().expect("method"))
-            .collect::<Vec<_>>(),
-        ["turn/start", "turn/start", "turn/start", "thread/list"]
-    );
-    for frame in &frames[6..9] {
-        assert_eq!(frame["params"]["threadId"], "thread");
-    }
-    verify_teardown(&dir, s)
+    Ok(())
 }
 
 #[test]
@@ -1585,35 +1692,29 @@ fn codex_audit_regression_replays_current_frames_after_retirement_saturation() -
 {{"id":{list_rpc_id},"result":{{"data":[]}}}}"#
     )
     .expect("write to String");
+    let approval_id = list_rpc_id + 1;
+    let stale = format!("old-{omitted}");
+    steps.push_str(&audit_approval_steps(approval_id, "approval", &stale));
+    steps.push_str(&audit_switch_steps(approval_id + 4));
+    steps.push_str(&audit_approval_steps(approval_id + 6, "reopened", &stale));
     let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
-    assert!(matches!(next(&s)?, E::Connected { session_id, .. } if session_id == "thread"));
-    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
-    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    audit_connected(&s, "thread")?;
     let pid = s.pid().expect("live Codex peer");
-    let completed = E::TurnCompleted {
-        session_id: Some("thread".into()),
-    };
     for index in 0..COMPLETED_TURNS {
         send(&s, prompt("retire turn"))?;
-        assert_eq!(
-            next(&s)?,
-            E::TurnStarted {
-                turn_id: Some(format!("old-{index}"))
-            }
-        );
-        assert_eq!(next(&s)?, completed);
+        audit_started(&s, &format!("old-{index}"))?;
+        audit_completed(&s)?;
     }
     send(&s, prompt("current turn"))?;
-    assert_eq!(
-        next(&s)?,
-        E::TurnStarted {
-            turn_id: Some("current".into())
-        }
-    );
+    audit_started(&s, "current")?;
     assert_eq!(next(&s)?, E::TextDelta("real current".into()));
-    assert_eq!(next(&s)?, completed);
-    send(&s, C::ListSessions)?;
-    assert_eq!(next(&s)?, E::SessionsListed(vec![]));
+    audit_completed(&s)?;
+    audit_list(&s)?;
+    assert_eq!(s.pid(), Some(pid));
+    let start = approval_id as usize;
+    audit_accept_early(&s, &dir, start, "approval")?;
+    audit_switch(&s)?;
+    audit_accept_early(&s, &dir, start + 8, "reopened")?;
     assert_eq!(s.pid(), Some(pid));
     verify_teardown(&dir, s)
 }

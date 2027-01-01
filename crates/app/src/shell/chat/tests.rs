@@ -1773,22 +1773,18 @@ fn ai_redline_text(snapshot: &typeditor_core::contracts::PreviewSnapshot) -> Str
 }
 
 fn begin_review(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
-    let completed = std::rc::Rc::new(std::cell::Cell::new(false));
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.settings.auto_save = false;
             s.assistant.open = true;
             s.settings.assistant_width = Some(420.);
-            let completed = completed.clone();
-            s.ai_checkpoint(0, w, cx, move |_, accepted, _, _| {
-                assert!(accepted, "AI checkpoint rejected");
-                completed.set(true);
-            });
+            let started = Instant::now();
+            s.ai_checkpoint(0, w, cx);
+            eprintln!("Pre-turn AI review capture: {:?}", started.elapsed());
             s.notify_assistant(cx);
             cx.notify();
         });
     });
-    wait_for_chat_peer(v, shell, "AI checkpoint", |_| completed.get());
 }
 
 fn rescan_review(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
@@ -1799,6 +1795,374 @@ fn rescan_review(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
         });
     });
     wait_for_chat_peer(v, shell, "AI rescan", |s| !s.ai_review_pending());
+}
+
+fn submit_checkpoint_prompt(s: &mut Workbench, prompt: &str, w: &mut Window, cx: &mut Cx) {
+    s.assistant
+        .draft
+        .update(cx, |draft, cx| draft.set_value(prompt, w, cx));
+    s.submit_prompt(false, w, cx);
+}
+
+fn expect_checkpoint_prompt(s: &Workbench, expected: &str) {
+    assert_eq!(s.live.error, None, "composer error after checkpoint");
+    let rx = s.live.test_commands.as_ref().unwrap();
+    let command = rx
+        .try_recv()
+        .expect("prompt sent in the deferred submission pass");
+    assert!(matches!(command, Cmd::SendPrompt { prompt, .. } if prompt == expected));
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        crossbeam_channel::TryRecvError::Empty
+    );
+}
+
+#[::core::prelude::v1::test]
+fn ai_checkpoint_prompt_excludes_unreadable_binary_and_oversized_files() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("#include \"src/chapter.typ\"");
+    let chapter = dir.0.join("src").join("chapter.typ");
+    let unrelated = dir.0.join("src").join("deeper").join("part.typ");
+    let locked = dir.0.join("locked.txt");
+    let pdf = dir.0.join("paper.pdf");
+    let oversized = dir.0.join("oversized.txt");
+    fs::write(&locked, "Ordinary text").unwrap();
+    fs::write(&pdf, "Text bytes in a PDF asset").unwrap();
+    let mut large_text = vec![b'a'; (4 << 20) + 1];
+    fs::write(&oversized, &large_text).unwrap();
+    #[cfg(windows)]
+    let _lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        assert_eq!(
+            fs::File::open(&locked).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        lock
+    };
+
+    let prompt = "Edit a source file";
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.session.tabs.iter().all(|tab| tab.path != chapter));
+            assert_eq!(fs::read_to_string(&unrelated).unwrap(), "= Later");
+            submit_checkpoint_prompt(s, prompt, w, cx);
+            let chapter = chapter.clone();
+            let unrelated = unrelated.clone();
+            cx.defer_in(w, move |s, _, _| {
+                expect_checkpoint_prompt(s, prompt);
+                fs::write(&chapter, "= Revised chapter").unwrap();
+                fs::write(&unrelated, "= Unrelated edit").unwrap();
+            });
+        })
+    });
+
+    fs::write(&pdf, "Updated PDF asset text bytes").unwrap();
+    large_text[0] = b'b';
+    fs::write(&oversized, &large_text).unwrap();
+    rescan_review(&mut v, &shell);
+    wait_for_chat_peer(&mut v, &shell, "closed dependency edit reviewed", |s| {
+        s.session.ai_changes.files.contains_key(&chapter) && !s.ai_review_pending()
+    });
+
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let rows = &s.session.ai_changes.files;
+        for path in [&locked, &pdf, &oversized, &unrelated] {
+            assert!(
+                !rows.contains_key(path),
+                "excluded file in review: {path:?}"
+            );
+        }
+        assert_eq!(rows.len(), 1);
+        let row = &rows[&chapter];
+        assert_eq!(row.baseline.as_deref(), Some("= Nested"));
+        assert_eq!(row.current.as_ref(), "= Revised chapter");
+        assert!(s.live.test_commands.as_ref().unwrap().is_empty());
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_checkpoint_prompt_sends_with_a_clean_tab_whose_disk_text_changed() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Original editor text");
+    let path = dir.0.join("main.typ");
+    let prompt = "Read the external change";
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            // Keep the watcher from reloading the tab before checkpoint admission.
+            fs::write(&path, "External disk text").unwrap();
+            let tab = s.active().unwrap();
+            assert_eq!(tab.path, path);
+            assert!(!tab.dirty(cx));
+            assert_eq!(tab.view.read(cx).snapshot(), "Original editor text");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "External disk text");
+            submit_checkpoint_prompt(s, prompt, w, cx);
+            cx.defer_in(w, move |s, _, _| expect_checkpoint_prompt(s, prompt));
+        })
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_checkpoint_prompt_sends_with_a_conflicted_dirty_tab_and_freezes_its_draft() {
+    use std::fs;
+
+    const ORIGINAL: &str = "= Original";
+    const LOCAL: &str = "= Original\n\nUnsaved draft";
+    const CONFLICTING: &str = "= Conflicting disk version";
+    const SUBSEQUENT: &str = "= Subsequent disk version";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(ORIGINAL);
+    let main = dir.0.join("main.typ");
+    let editor = v.update(|w, cx| {
+        let editor = shell.update(cx, |s, _| {
+            s.settings.auto_save = false;
+            s.editor().unwrap()
+        });
+        editor.update(cx, |e, cx| {
+            let end = ORIGINAL.len();
+            assert!(e.insert_text(Some(end..end), "\n\nUnsaved draft", w, cx));
+        });
+        editor
+    });
+    fs::write(&main, CONFLICTING).unwrap();
+    rescan_review(&mut v, &shell);
+    wait_for_chat_peer(&mut v, &shell, "real disk conflict", |s| {
+        s.active().is_some_and(|tab| tab.conflict)
+    });
+
+    let prompt = "Review the conflicted file";
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let tab = s.active().unwrap();
+            let vfs = &s.session.project.as_ref().unwrap().vfs;
+            assert!(tab.dirty(cx) && tab.conflict && vfs.has_conflict(tab.id));
+            assert!(!s.chat_save_pending(cx));
+            assert_eq!(editor.read(cx).snapshot(), LOCAL);
+            assert_eq!(fs::read_to_string(&main).unwrap(), CONFLICTING);
+            submit_checkpoint_prompt(s, prompt, w, cx);
+            cx.defer_in(w, move |s, _, _| expect_checkpoint_prompt(s, prompt));
+        })
+    });
+    assert_eq!(fs::read_to_string(&main).unwrap(), CONFLICTING);
+    v.update(|_, cx| assert_eq!(editor.read(cx).snapshot(), LOCAL));
+
+    fs::write(&main, SUBSEQUENT).unwrap();
+    rescan_review(&mut v, &shell);
+    wait_for_chat_peer(&mut v, &shell, "subsequent disk edit reviewed", |s| {
+        !s.ai_review_pending()
+            && s.session
+                .ai_changes
+                .files
+                .get(&main)
+                .is_some_and(|row| row.current.as_ref() == SUBSEQUENT)
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        assert!(tab.dirty(cx) && tab.conflict);
+        assert_eq!(editor.read(cx).snapshot(), LOCAL);
+        assert_eq!(fs::read_to_string(&main).unwrap(), SUBSEQUENT);
+        assert_eq!(
+            s.session.ai_changes.files[&main].baseline.as_deref(),
+            Some(LOCAL)
+        );
+        assert!(s.live.test_commands.as_ref().unwrap().is_empty());
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_checkpoint_prompt_sends_with_the_workspace_root_missing() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Main");
+    let parking = super::super::tests::Temp::new();
+    let moved_root = parking.0.join("moved-workspace");
+    let prompt = "Continue with the workspace unavailable";
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            fs::rename(&dir.0, &moved_root).expect("move the watched workspace root");
+            assert_eq!(
+                fs::metadata(&dir.0).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(s.session.project.as_ref().unwrap().root(), dir.0);
+            submit_checkpoint_prompt(s, prompt, w, cx);
+            cx.defer_in(w, move |s, _, _| expect_checkpoint_prompt(s, prompt));
+        })
+    });
+
+    fs::rename(&moved_root, &dir.0).expect("restore the workspace root");
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_checkpoint_prompt_stopped_during_dirty_flush_does_not_send_or_track() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Main");
+    let main = dir.0.join("main.typ");
+    let editor = v.update(|_, cx| shell.read(cx).editor().unwrap());
+    let edited = v.update(|w, cx| {
+        shell.update(cx, |s, _| s.settings.auto_save = false);
+        editor.update(cx, |e, cx| {
+            assert!(e.insert_text(Some(0..0), "Edited ", w, cx));
+            e.revision()
+        })
+    });
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.active().unwrap().dirty(cx));
+            assert_eq!(fs::read_to_string(&main).unwrap(), "Main");
+            submit_checkpoint_prompt(s, "Stop before sending", w, cx);
+            assert!(s.chat_save_pending(cx));
+            assert!(s.live.test_commands.as_ref().unwrap().is_empty());
+            assert!(s.can_stop());
+            s.stop_turn(cx);
+            assert!(s.assistant.chat.cancelling());
+        })
+    });
+    wait_for_chat_peer(&mut v, &shell, "stopped flush settled", |s| {
+        !s.ai_review_pending() && !s.assistant.chat.running()
+    });
+
+    assert_eq!(fs::read_to_string(&main).unwrap(), "Edited Main");
+    fs::write(&main, "= External edit after Stop").unwrap();
+    rescan_review(&mut v, &shell);
+    wait_for_chat_peer(&mut v, &shell, "post-stop file edit reloaded", |s| {
+        !s.ai_review_pending() && s.active().is_some_and(|tab| tab.saved != edited)
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(editor.read(cx).snapshot(), "= External edit after Stop");
+        assert_eq!(s.live.error, Some(s.t(K::Stopped)));
+        assert_eq!(s.assistant.draft.read(cx).value(), "Stop before sending");
+        assert!(s.live.test_commands.as_ref().unwrap().is_empty());
+        assert!(s.session.ai_changes.files.is_empty());
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_checkpoint_prompt_tracks_tool_edits_and_closed_bibliography_dependencies() {
+    use std::fs;
+
+    const SOURCE: &str = "A citation @paper.\n#bibliography(\"refs.bib\")";
+    const BEFORE: &str = "@article{paper, title={Original title}, author={Doe, Jane}, year={2023}}";
+    const AFTER: &str = "@article{paper, title={Updated title}, author={Doe, Jane}, year={2023}}";
+    const DIFF: &str = concat!(
+        "diff --git a/tool-created.typ b/tool-created.typ\n",
+        "--- /dev/null\n+++ b/tool-created.typ\n",
+        "@@ -0,0 +1 @@\n+= Created by tool\n",
+    );
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Main");
+    let external = super::super::tests::Temp::new();
+    let outside = external.0.join("outside.typ");
+    let bibliography = dir.0.join("refs.bib");
+    let created = dir.0.join("tool-created.typ");
+    let editor = v.update(|_, cx| shell.read(cx).editor().unwrap());
+    let (previous, previous_revision) = v.update(|_, cx| {
+        let s = shell.read(cx);
+        let build = s.session.project.as_ref().unwrap().current().unwrap();
+        (build.sequence, s.active().unwrap().saved)
+    });
+    fs::write(&bibliography, BEFORE).unwrap();
+    fs::write(dir.0.join("main.typ"), SOURCE).unwrap();
+    rescan_review(&mut v, &shell);
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "main compiled with closed bibliography",
+        |s| {
+            let project = s.session.project.as_ref().unwrap();
+            s.active().is_some_and(|tab| tab.saved != previous_revision)
+                && project.current().is_some_and(|build| {
+                    build.sequence > previous
+                        && build.id == project.vfs.build_id()
+                        && build
+                            .last_success
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.sequence == build.sequence)
+                })
+        },
+    );
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(editor.read(cx).snapshot(), SOURCE);
+        assert!(s.session.tabs.iter().all(|tab| tab.path != bibliography));
+    });
+    start(&mut v, &shell);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            fs::write(&created, "= Created by tool\n").unwrap();
+            fs::write(&outside, "= Outside the workspace\n").unwrap();
+            fs::write(&bibliography, AFTER).unwrap();
+            s.consume(
+                Ev::ToolActivity {
+                    call_id: Some("write-review-files".into()),
+                    name: "Edit".into(),
+                    detail: "Write review files".into(),
+                    input: None,
+                    output: None,
+                    status: Some("completed".into()),
+                    done: true,
+                    exit_code: None,
+                    kind: ToolKind::Edit,
+                    cwd: None,
+                    locations: vec![
+                        ToolLocation {
+                            path: "tool-created.typ".into(),
+                            line: Some(1),
+                        },
+                        ToolLocation {
+                            path: outside.to_str().unwrap().into(),
+                            line: Some(1),
+                        },
+                    ],
+                    diff: Some(DIFF.into()),
+                },
+                w,
+                cx,
+            );
+        })
+    });
+    rescan_review(&mut v, &shell);
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "tool creation and bibliography edit reviewed",
+        |s| {
+            let rows = &s.session.ai_changes.files;
+            !s.ai_review_pending()
+                && rows.contains_key(&created)
+                && rows.contains_key(&bibliography)
+        },
+    );
+    v.update(|_, cx| {
+        let rows = &shell.read(cx).session.ai_changes.files;
+        assert_eq!(rows.len(), 2);
+        assert!(!rows.contains_key(&outside));
+        assert_eq!(rows[&created].baseline, None);
+        assert_eq!(rows[&created].current.as_ref(), "= Created by tool\n");
+        assert_eq!(rows[&bibliography].baseline.as_deref(), Some(BEFORE));
+        assert_eq!(rows[&bibliography].current.as_ref(), AFTER);
+    });
+    app.quit();
 }
 
 fn insert_review_text(v: &mut VisualTestContext, editor: &Editor, text: &str) {
@@ -2074,6 +2438,10 @@ fn ai_review_regression_empty_created_files_have_actions_without_navigable_hunks
     fs::write(&keep, "").expect("create empty file to keep");
     fs::write(&revert, "").expect("create empty file to revert");
     rescan_review(&mut v, &shell);
+    wait_for_chat_peer(&mut v, &shell, "both empty creations reviewed", |s| {
+        let rows = &s.session.ai_changes.files;
+        rows.contains_key(&keep) && rows.contains_key(&revert)
+    });
     assert!(v.debug_bounds("ai-file-1").is_some());
 
     for (path, control) in [

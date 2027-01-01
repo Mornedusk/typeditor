@@ -270,6 +270,45 @@ impl Model {
         &self.disk
     }
 
+    pub(super) fn deleted_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files
+            .iter()
+            .filter(|(path, row)| row.deleted && !self.disk.contains_key(*path))
+            .map(|(path, _)| path)
+    }
+
+    pub(super) fn is_saving(&self, path: &Path) -> bool {
+        self.saved.contains_key(path)
+    }
+
+    pub(super) fn newly_saved_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.saved
+            .keys()
+            .filter(|path| !self.disk.contains_key(*path))
+    }
+
+    pub(super) fn has_row(&self, path: &Path) -> bool {
+        self.files.contains_key(path) || self.before_local.contains_key(path)
+    }
+
+    pub(super) fn seed(&mut self, disk: Snapshot) {
+        if !disk.is_empty() {
+            Arc::make_mut(&mut self.disk).extend(disk);
+        }
+    }
+
+    pub(super) fn freeze(&mut self, mut disk: Snapshot, local: BTreeMap<PathBuf, Rope>) {
+        let previous = &self.files;
+        let before_local = &self.before_local;
+        disk.retain(|path, _| !previous.get(path).is_some_and(|row| row.deleted));
+        merge_baseline(Arc::make_mut(&mut self.disk), disk, |path| {
+            local.contains_key(path)
+                && !previous.contains_key(path)
+                && !before_local.contains_key(path)
+        });
+        self.set_open(local);
+    }
+
     pub(super) fn start(&mut self, disk: Snapshot, local: BTreeMap<PathBuf, Rope>) {
         self.disk = Arc::new(disk);
         self.set_open(local);

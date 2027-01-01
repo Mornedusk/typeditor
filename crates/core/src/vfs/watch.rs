@@ -1,7 +1,8 @@
 use super::*;
 use crossbeam_channel::{after, never, select_biased};
-use notify::event::{AccessKind, AccessMode, ModifyKind};
+use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Dropping this guard unregisters the native watcher. No worker join on UI.
@@ -97,6 +98,8 @@ struct Retry {
 }
 
 const MAX_PENDING_PATHS: usize = 4096;
+// Retain the full pending path count when paths average at most 256 encoded bytes.
+const MAX_CREATION_PATH_BYTES: usize = MAX_PENDING_PATHS * 256;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 const WATCH_RETRIES: u8 = 3;
 
@@ -188,8 +191,35 @@ impl Batch {
 pub(super) struct Events {
     sequence: AtomicU64,
     pub(super) pending: Mutex<Batch>,
+    creations: Mutex<Creations>,
     registration: Mutex<std::sync::Weak<WatchRegistration>>,
     tree: Mutex<Subscribers>,
+}
+
+#[derive(Default)]
+struct Creations {
+    cursor: u64,
+    path_bytes: usize,
+    paths: VecDeque<(u64, Arc<Path>)>,
+}
+
+impl Creations {
+    fn push(&mut self, path: Arc<Path>) {
+        let len = path.as_os_str().len();
+        if len > MAX_CREATION_PATH_BYTES {
+            return;
+        }
+        while self.paths.len() == MAX_PENDING_PATHS
+            || self.path_bytes + len > MAX_CREATION_PATH_BYTES
+        {
+            if let Some((_, oldest)) = self.paths.pop_front() {
+                self.path_bytes -= oldest.as_os_str().len();
+            }
+        }
+        self.cursor += 1;
+        self.path_bytes += len;
+        self.paths.push_back((self.cursor, path));
+    }
 }
 
 impl Events {
@@ -212,6 +242,22 @@ impl Events {
                 return false;
             }
             Ok(mut event) => {
+                if matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::File | CreateKind::Any)
+                ) {
+                    let start = event.paths.len().saturating_sub(MAX_PENDING_PATHS);
+                    for path in &event.paths[start..] {
+                        let key = disk::key(path);
+                        if path.is_absolute()
+                            && key != roots.project_key
+                            && visible_in_tree(&roots.project_key, &key)
+                        {
+                            let path = Arc::<Path>::from(path.as_path());
+                            self.creations.lock().push(path);
+                        }
+                    }
+                }
                 let structural = matches!(
                     event.kind,
                     EventKind::Create(_)
@@ -284,6 +330,37 @@ impl Events {
 }
 
 impl Vfs {
+    /// Capture a cursor into the native project creation journal.
+    pub fn creation_cursor(&self) -> u64 {
+        self.0.events.creations.lock().cursor
+    }
+
+    /// Read the retained creation candidates strictly after the cursor, together
+    /// with the new cursor. Older entries can fall out of the bounded journal.
+    /// Backends may report directories as untyped creates. Validate the path
+    /// and file type before use. Readers never consume watcher notifications.
+    pub fn created_paths_since(&self, cursor: u64) -> (u64, Vec<PathBuf>) {
+        let (latest, retained) = {
+            let journal = self.0.events.creations.lock();
+            let start = journal.paths.partition_point(|(seq, _)| *seq <= cursor);
+            let retained = journal
+                .paths
+                .range(start..)
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>();
+            (journal.cursor, retained)
+        };
+        let mut seen = HashSet::new();
+        let mut paths: Vec<_> = retained
+            .into_iter()
+            .rev()
+            .filter(|path| seen.insert(disk::key(path)))
+            .map(|path| path.to_path_buf())
+            .collect();
+        paths.reverse();
+        (latest, paths)
+    }
+
     /// Subscribe before the initial directory scan and retain a [WatchGuard].
     /// Each receiver holds at most one wake for project creates, renames,
     /// deletes or lost native events, independent of compiler dependencies.
@@ -802,7 +879,7 @@ impl Inner {
 mod tests {
     use super::super::tests::{project, txn};
     use super::*;
-    use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+    use notify::event::{DataChange, RemoveKind, RenameMode};
     use std::fs;
     use std::io::Write;
 
@@ -1057,11 +1134,15 @@ mod tests {
         let builds = vfs.subscribe();
         let initial = vfs.build_id();
         let _guard = vfs.watch()?;
+        let cursor = vfs.creation_cursor();
         let old = dir.path().join("untracked.txt");
         let new = dir.path().join("renamed.txt");
         let timeout = Duration::from_secs(5);
-        fs::write(&old, "new")?;
+        fs::write(&old, "")?;
         tree.recv_timeout(timeout)?;
+        let (after_create, paths) = vfs.created_paths_since(cursor);
+        assert!(after_create > cursor);
+        assert_eq!(paths, [vfs.config().root.join("untracked.txt")]);
         fs::rename(&old, &new)?;
         tree.recv_timeout(timeout)?;
         fs::remove_file(&new)?;
@@ -1071,6 +1152,89 @@ mod tests {
         assert!(builds.is_empty());
         assert_eq!(vfs.build_id(), initial);
         Ok(())
+    }
+
+    #[test]
+    fn creation_cursors_read_candidates_without_draining_the_watch_batch() {
+        let (_dir, vfs) = project("main");
+        let root = &vfs.config().root;
+        let roots = WatchRoots::new(root, std::iter::empty());
+        let events = &vfs.0.events;
+        let publish = |kind, path| {
+            assert!(events.enqueue(&roots, Ok(Event::new(kind).add_path(path))));
+        };
+        let first = root.join("Empty");
+        let second = root.join("src").join("Added.typ");
+        let cursor = vfs.creation_cursor();
+        publish(EventKind::Create(CreateKind::Any), first.clone());
+        let middle = vfs.creation_cursor();
+        publish(EventKind::Create(CreateKind::File), second.clone());
+        let latest = vfs.creation_cursor();
+        for (kind, path) in [
+            (EventKind::Create(CreateKind::Folder), root.join("folder")),
+            (
+                EventKind::Create(CreateKind::File),
+                root.join(".git").join("config"),
+            ),
+            (
+                EventKind::Create(CreateKind::File),
+                root.with_extension("outside").join("next.typ"),
+            ),
+            (
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                root.join("main.typ"),
+            ),
+            (
+                EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                second.clone(),
+            ),
+            (EventKind::Remove(RemoveKind::File), first.clone()),
+        ] {
+            publish(kind, path);
+        }
+        assert!(cursor < middle && middle < latest);
+        assert_eq!(
+            vfs.created_paths_since(middle),
+            (latest, vec![second.clone()])
+        );
+        assert_eq!(vfs.created_paths_since(latest), (latest, vec![]));
+        assert_eq!(vfs.created_paths_since(u64::MAX), (latest, vec![]));
+        assert_eq!(
+            vfs.created_paths_since(cursor),
+            (latest, vec![first.clone(), second.clone()])
+        );
+        let batch = std::mem::take(&mut *events.pending.lock());
+        assert!(batch.tree_changed);
+        assert!(batch.paths.contains_key(&disk::key(&second)));
+        assert_eq!(
+            vfs.created_paths_since(cursor),
+            (latest, vec![first, second])
+        );
+    }
+
+    #[test]
+    fn creation_journal_keeps_the_latest_entries_within_both_budgets() {
+        let mut journal = Creations::default();
+        for index in 0..=MAX_PENDING_PATHS {
+            journal.push(Arc::from(PathBuf::from(index.to_string()).as_path()));
+        }
+        assert_eq!(journal.cursor as usize, MAX_PENDING_PATHS + 1);
+        assert_eq!(journal.paths.len(), MAX_PENDING_PATHS);
+        assert_eq!(journal.paths.front().map(|(seq, _)| *seq), Some(2));
+        let half_budget = "x".repeat(MAX_CREATION_PATH_BYTES / 2);
+        let long = Arc::<Path>::from(Path::new(&half_budget));
+        journal.push(long.clone());
+        journal.push(long.clone());
+        assert_eq!(journal.paths.len(), 2);
+        assert_eq!(journal.path_bytes, MAX_CREATION_PATH_BYTES);
+        let cursor = journal.cursor;
+        journal.push(Arc::from(Path::new(
+            &"x".repeat(MAX_CREATION_PATH_BYTES + 1),
+        )));
+        assert_eq!(journal.cursor, cursor);
+        journal.push(Arc::from(Path::new("z")));
+        assert_eq!(journal.paths.front().map(|(seq, _)| *seq), Some(cursor));
+        assert_eq!(journal.path_bytes, half_budget.len() + 1);
     }
 
     #[test]

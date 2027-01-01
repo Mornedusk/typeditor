@@ -401,6 +401,66 @@ impl Vfs {
         Ok((version.rev, version.source(|hash| self.0.asset(id, hash))?))
     }
 
+    /// Pin the current project file versions in constant time. Run the
+    /// returned work on a background thread and supply open tabs separately.
+    /// Assets are included if their exact digest is still cached on the worker.
+    pub fn tracked_text_files(
+        &self,
+    ) -> impl FnOnce() -> Vec<(PathBuf, Bytes)> + Send + 'static + use<> {
+        let (files, overlays) = {
+            let state = self.0.state.lock();
+            (
+                state.snapshot.files.clone(),
+                state.snapshot.overlays.clone(),
+            )
+        };
+        let inner = self.0.clone();
+        move || {
+            let dirty: HashSet<_> = overlays.values().map(|version| version.id).collect();
+            files
+                .iter()
+                .filter(|(id, version)| {
+                    package(**id).is_none()
+                        && !dirty.contains(id)
+                        && (overlays.is_empty()
+                            || !overlays.contains_key(&disk::key(&version.path)))
+                        && !version.path.as_os_str().is_empty()
+                })
+                .filter_map(|(id, version)| {
+                    if id.vpath().extension().is_some_and(|extension| {
+                        [
+                            "pdf", "png", "jpg", "jpeg", "gif", "webp", "zip", "ttf", "otf",
+                            "woff", "woff2",
+                        ]
+                        .iter()
+                        .any(|binary| extension.eq_ignore_ascii_case(binary))
+                    }) {
+                        return None;
+                    }
+                    let Ok(bytes) = version.bytes(|digest| {
+                        inner.assets.lock().peek(digest).ok_or(FileError::NotSource)
+                    }) else {
+                        return None;
+                    };
+                    // A few binary signatures can themselves be valid UTF-8.
+                    let data = bytes.as_slice();
+                    if data.starts_with(b"%PDF-")
+                        || data.starts_with(b"RIFF")
+                        || data.iter().any(|&byte| {
+                            byte.is_ascii_control() && !matches!(byte, b'\t' | b'\r' | b'\n' | 0x0c)
+                        })
+                    {
+                        return None;
+                    }
+                    bytes
+                        .as_str()
+                        .is_ok()
+                        .then(|| (version.path.clone(), bytes))
+                })
+                .collect()
+        }
+    }
+
     /// Return a validated clean revision from memory without consulting the disk.
     /// Materializing a refreshed source and copying its text can take time.
     pub fn current_clean_snapshot(&self, id: FileId) -> Option<ReloadedFile> {
@@ -684,4 +744,90 @@ impl Snapshot {
         }
         self.overlays.get(&disk::key(real))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tracked_text_uses_the_captured_project_versions_and_resident_payloads()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{fs, time::Instant};
+
+    let (dir, vfs) = tests::project("#include \"Chapter.typ\"");
+    fs::write(dir.path().join("Chapter.typ"), "closed chapter")?;
+    fs::write(
+        dir.path().join("Refs.bib"),
+        "@book{example, title={A Book}}",
+    )?;
+    fs::write(dir.path().join("open.txt"), "original open text")?;
+    fs::write(dir.path().join("dirty.typ"), "disk baseline")?;
+    fs::write(dir.path().join("unknown"), "untracked")?;
+    fs::write(dir.path().join("invalid.typ"), [0xff])?;
+    fs::write(dir.path().join("binary.dat"), b"plain\0text")?;
+    fs::write(dir.path().join("image.png"), "known binary extension")?;
+
+    fn id(path: &str) -> FileId {
+        use typst_syntax::{RootedPath, VirtualPath, VirtualRoot};
+        RootedPath::new(
+            VirtualRoot::Project,
+            VirtualPath::new(path).expect("test path"),
+        )
+        .intern()
+    }
+
+    let world = vfs.freeze(vfs.build_id())?;
+    assert_eq!(
+        world.upcast().source(id("Chapter.typ"))?.text(),
+        "closed chapter"
+    );
+    assert_eq!(
+        world.upcast().file(id("Refs.bib"))?.as_str()?,
+        "@book{example, title={A Book}}"
+    );
+    for path in ["invalid.typ", "binary.dat", "image.png", "missing.typ"] {
+        vfs.file_id(path)?;
+    }
+    let opened = vfs.file_id("open.txt")?;
+    vfs.source(opened)?;
+    let dirty = vfs.file_id("dirty.typ")?;
+    vfs.apply_edit(tests::txn(dirty, 0, 0..0, "unsaved "))?;
+    fs::write(dir.path().join("Chapter.typ"), "refreshed clean bytes")?;
+    vfs.rescan();
+    let chapter = vfs.0.current(id("Chapter.typ"));
+    assert!(!chapter.parsed_only());
+
+    let capture_start = Instant::now();
+    let captured = vfs.tracked_text_files();
+    let capture_elapsed = capture_start.elapsed();
+    vfs.apply_edit(tests::txn(opened, 0, 0..0, "later "))?;
+    for path in ["Chapter.typ", "Refs.bib", "open.txt"] {
+        fs::remove_file(dir.path().join(path))?;
+    }
+    let worker_start = Instant::now();
+    let captured = std::thread::spawn(captured)
+        .join()
+        .expect("snapshot worker");
+    let worker_elapsed = worker_start.elapsed();
+    eprintln!("VFS text capture {capture_elapsed:?}, worker including spawn {worker_elapsed:?}");
+    let captured: HashMap<_, _> = captured.into_iter().collect();
+    let root = &vfs.config().root;
+    assert_eq!(captured.len(), 4);
+    for (path, expected) in [
+        ("main.typ", "#include \"Chapter.typ\""),
+        ("Chapter.typ", "refreshed clean bytes"),
+        ("Refs.bib", "@book{example, title={A Book}}"),
+        ("open.txt", "original open text"),
+    ] {
+        assert_eq!(captured[&root.join(path)].as_str()?, expected);
+    }
+    assert!(!chapter.parsed_only());
+    assert_eq!(vfs.0.current(dirty).pending_count(), Some(1));
+
+    let captured = vfs.tracked_text_files();
+    vfs.evict_binary_assets(0);
+    assert!(
+        !captured()
+            .iter()
+            .any(|(path, _)| path == &root.join("Refs.bib"))
+    );
+    Ok(())
 }

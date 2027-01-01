@@ -852,7 +852,6 @@ catalog! {
     RemoveContext => ("移除引用", "Remove reference"),
     Streaming => ("正在生成", "Generating"),
     Stopped => ("已停止生成", "Generation stopped"),
-    AiCheckpointFailed => ("无法记录 AI 审阅所需的工作区基线。", "Could not capture the workspace baseline for AI review."),
     CheckingHarness => ("正在检测助手", "Checking harnesses"),
     AskFix => ("问 AI 修复", "Ask AI to Fix"),
     FixPrompt => ("请分析以下 Typst 编译信息，解释原因并给出修改建议。", "Please explain these Typst build diagnostics and suggest a fix."),

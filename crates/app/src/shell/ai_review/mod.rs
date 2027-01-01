@@ -9,7 +9,7 @@ mod checkpoint;
 mod model;
 mod ui;
 
-use checkpoint::OpenText;
+use checkpoint::{FrozenFiles, OpenText, Sources, Target, Targets};
 pub(super) use model::ChangedFile;
 use model::Model;
 
@@ -34,6 +34,9 @@ pub(super) struct AiChangeSet {
     latest_save: Option<u64>,
     keeps: Vec<Keep>,
     pending: Option<Checkpoint>,
+    targets: Targets,
+    diffs: Vec<String>,
+    diff_bytes: usize,
     request: Option<Request>,
     discard: Option<Request>,
     serial: u64,
@@ -48,7 +51,10 @@ struct Request {
 
 struct Checkpoint {
     request: Request,
-    done: async_channel::Sender<bool>,
+    files: FrozenFiles,
+    tabs: Vec<OpenText>,
+    cursor: u64,
+    since: std::time::SystemTime,
 }
 
 struct Keep {
@@ -61,7 +67,8 @@ struct Keep {
 struct ScanState {
     model: Model,
     request: Option<Request>,
-    prior: Option<(Option<Request>, Model)>,
+    sources: Option<Sources>,
+    prior: Option<(Option<Request>, Model, Option<Sources>)>,
     published: model::Rows,
 }
 
@@ -70,7 +77,7 @@ struct ScanResult {
     delta: BTreeMap<PathBuf, Option<ChangedFile>>,
     rows: model::Rows,
     disk: std::io::Result<()>,
-    before_disk: Option<Model>,
+    before_disk: Option<(Model, Sources)>,
     resets: BTreeSet<PathBuf>,
     kept: bool,
 }
@@ -78,30 +85,40 @@ struct ScanResult {
 impl ScanState {
     fn discard(&mut self, request: Request) {
         if self.request == Some(request)
-            && let Some((request, model)) = self.prior.take()
+            && let Some((request, model, sources)) = self.prior.take()
         {
             self.request = request;
             self.model = model;
+            self.sources = sources;
         }
     }
 }
 
 impl Workbench {
-    pub(super) fn ai_checkpoint(
-        &mut self,
-        turn: usize,
-        w: &mut Window,
-        cx: &mut Cx,
-        done: impl FnOnce(&mut Self, bool, &mut Window, &mut Cx) + 'static,
-    ) {
-        if self.session.loading {
-            done(self, false, w, cx);
+    pub(super) fn ai_checkpoint(&mut self, turn: usize, w: &mut Window, cx: &mut Cx) {
+        let Some(project) = &self.session.project else {
             return;
-        }
-        if self.session.project.is_none() {
-            done(self, true, w, cx);
-            return;
-        }
+        };
+        let started = std::time::Instant::now();
+        let since = std::time::SystemTime::now();
+        let cursor = project.vfs.creation_cursor();
+        let files = Box::new(project.vfs.tracked_text_files());
+        let tabs = self
+            .session
+            .tabs
+            .iter()
+            .map(|tab| OpenText {
+                path: tab.path.clone(),
+                rope: tab.view.read(cx).snapshot(),
+                stamp: tab.disk,
+            })
+            .collect::<Vec<_>>();
+        tracing::trace!(
+            elapsed_us = started.elapsed().as_micros(),
+            tabs = tabs.len(),
+            "froze AI review inputs"
+        );
+
         let changes = &mut self.session.ai_changes;
         changes.serial += 1;
         let request = Request {
@@ -109,26 +126,45 @@ impl Workbench {
             turn,
             generation: self.live.generation,
         };
-        let (tx, rx) = async_channel::bounded(1);
         changes.request = Some(request);
-        changes.pending = Some(Checkpoint { request, done: tx });
+        if let Some(old) = changes.pending.replace(Checkpoint {
+            request,
+            files,
+            tabs,
+            cursor,
+            since,
+        }) {
+            retire(old, cx);
+        }
         changes.window = Some(w.window_handle());
-        let lease = Arc::downgrade(&changes.lease);
-        cx.spawn_in(w, async move |view, cx| {
-            let succeeded = matches!(rx.recv().await, Ok(true));
-            if let Err(error) = view.update_in(cx, |s, w, cx| {
-                let valid = succeeded
-                    && lease_matches(&lease, &s.session.ai_changes.lease)
-                    && s.session.ai_changes.request == Some(request)
-                    && s.live.generation == request.generation
-                    && !s.session.loading;
-                done(s, valid, w, cx);
-            }) {
-                tracing::debug!(%error, "AI checkpoint completed after its window closed");
+        cx.defer_in(w, Self::run_ai_scan);
+    }
+
+    pub(super) fn ai_tool_paths(
+        &mut self,
+        locations: &[typeditor_ai::ToolLocation],
+        diff: Option<&str>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let changes = &mut self.session.ai_changes;
+        if changes
+            .request
+            .is_some_and(|request| request.generation == self.live.generation)
+            && let Some(project) = &self.session.project
+        {
+            checkpoint::collect_targets(project.root(), &mut changes.targets, locations, None);
+            if let Some(diff) = diff
+                && !diff.is_empty()
+                && changes.diffs.len() < checkpoint::PATH_LIMIT
+                && (changes.diff_bytes + diff.len()) as u64 <= checkpoint::FILE_TEXT_LIMIT
+            {
+                changes.diff_bytes += diff.len();
+                changes.diffs.push(diff.to_owned());
             }
-        })
-        .detach();
-        self.run_ai_scan(w, cx);
+            changes.rescan = true;
+            self.run_ai_scan(w, cx);
+        }
     }
 
     pub(super) fn ai_discard_checkpoint(&mut self, turn: usize, cx: &mut Cx) {
@@ -140,8 +176,12 @@ impl Workbench {
             return;
         };
         changes.request = None;
-        changes.pending = None;
+        retire(changes.pending.take(), cx);
+        retire(std::mem::take(&mut changes.targets), cx);
+        retire(std::mem::take(&mut changes.diffs), cx);
+        changes.diff_bytes = 0;
         changes.discard = Some(request);
+        changes.rescan = true;
         if let Some(window) = changes.window {
             let view = cx.weak_entity();
             cx.defer(move |cx| {
@@ -303,22 +343,6 @@ impl Workbench {
         };
         changes.busy = true;
         let pending = changes.pending.take();
-        let versions = pending
-            .as_ref()
-            .map(|_| tab_versions(&self.session.tabs, cx));
-        let tabs = if pending.is_some() {
-            self.session
-                .tabs
-                .iter()
-                .map(|tab| OpenText {
-                    path: tab.path.clone(),
-                    rope: tab.view.read(cx).snapshot(),
-                    dirty: tab.dirty(cx),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let lease = Arc::downgrade(&changes.lease);
         let scan_lease = lease.clone();
         let epoch = project.wanted.project_epoch;
@@ -335,12 +359,14 @@ impl Workbench {
                 .extract_if(.., |path, _| !resets.contains(path))
                 .collect::<BTreeMap<_, _>>()
         };
-        let deferred = changes.local.keys().cloned().collect::<BTreeSet<_>>();
         let saved = std::mem::take(&mut changes.saved);
         let latest_save = changes.latest_save;
         let keeps = std::mem::take(&mut changes.keeps);
         let discard = changes.discard.take();
-        let checkpoint = pending.as_ref().map(|checkpoint| checkpoint.request);
+        let vfs = project.vfs.clone();
+        let mut targets = std::mem::take(&mut changes.targets);
+        let diffs = std::mem::take(&mut changes.diffs);
+        changes.diff_bytes = 0;
         work(
             w,
             cx,
@@ -351,6 +377,9 @@ impl Workbench {
                 for (path, rope) in local {
                     match project::canonical_or_clean(&path) {
                         Ok(path) if checkpoint::in_workspace(&root, &path) => {
+                            if let Some((_, prior, _)) = &mut state.prior {
+                                prior.local(&path, rope.clone());
+                            }
                             state.model.local(&path, rope);
                         }
                         Ok(_) => {}
@@ -363,7 +392,7 @@ impl Workbench {
                 for keep in keeps {
                     if state.model.keep(&keep.path, &keep.expected, keep.hunk) {
                         kept = true;
-                        if let Some((_, prior)) = &mut state.prior {
+                        if let Some((_, prior, _)) = &mut state.prior {
                             prior.keep(&keep.path, &keep.expected, keep.hunk);
                         }
                     }
@@ -371,6 +400,9 @@ impl Workbench {
                 for (path, (_, rope)) in saved {
                     match project::canonical_or_clean(&path) {
                         Ok(path) if checkpoint::in_workspace(&root, &path) => {
+                            if let Some((_, prior, _)) = &mut state.prior {
+                                prior.saved(path.clone(), rope.clone());
+                            }
                             state.model.saved(path, rope);
                         }
                         Ok(_) => {}
@@ -379,30 +411,39 @@ impl Workbench {
                         }
                     }
                 }
+                if let Some(Checkpoint {
+                    request,
+                    files,
+                    tabs,
+                    cursor,
+                    since,
+                }) = pending
+                {
+                    let (mut sources, disk, open) =
+                        Sources::freeze(&root, cursor, since, files, tabs);
+                    if let Some(previous) = &state.sources {
+                        sources.inherit_targets(previous);
+                    }
+                    state.prior = Some((state.request, state.model.clone(), state.sources.take()));
+                    if state.request.is_some() {
+                        state.model.freeze(disk, open);
+                    } else {
+                        state.model.start(disk, open);
+                    }
+                    state.request = Some(request);
+                    state.sources = Some(sources);
+                }
                 let mut before_disk = None;
                 let disk = (|| {
-                    if checkpoint.is_some()
-                        || ((rescan || !resets.is_empty()) && state.request.is_some())
+                    if (rescan || !resets.is_empty())
+                        && let Some(sources) = &mut state.sources
                     {
-                        let disk = checkpoint::snapshot(&root, &scan_lease, state.model.disk())?;
-                        let mut open = checkpoint
-                            .map(|request| {
-                                checkpoint::open_text(&root, tabs, &disk)
-                                    .map(|local| (request, local))
-                            })
-                            .transpose()?;
-                        before_disk = Some(state.model.clone());
                         for tab_path in &resets {
                             match project::canonical_or_clean(tab_path) {
                                 Ok(path) if checkpoint::in_workspace(&root, &path) => {
                                     state.model.reset(&path);
-                                    if let Some((_, prior)) = &mut state.prior {
+                                    if let Some((_, prior, _)) = &mut state.prior {
                                         prior.reset(&path);
-                                    }
-                                    if deferred.contains(tab_path)
-                                        && let Some((_, local)) = &mut open
-                                    {
-                                        local.remove(&path);
                                     }
                                 }
                                 Ok(_) => {}
@@ -411,19 +452,18 @@ impl Workbench {
                                 }
                             }
                         }
-                        if let Some((request, local)) = open {
-                            if state.request.is_some() {
-                                state.model.observe(disk);
-                                state.prior = Some((state.request, state.model.clone()));
-                                state.model.set_open(local);
-                            } else {
-                                state.prior = Some((None, Model::default()));
-                                state.model.start(disk, local);
-                            }
-                            state.request = Some(request);
-                        } else {
-                            state.model.observe(disk);
+                        for diff in diffs {
+                            checkpoint::collect_targets(&root, &mut targets, &[], Some(&diff));
                         }
+                        sources.add_targets(&root, targets);
+                        before_disk = Some((state.model.clone(), sources.clone()));
+                        let (cursor, created) = vfs.created_paths_since(sources.cursor);
+                        sources.add_targets(
+                            &root,
+                            created.into_iter().map(|path| (path, Target::Created)),
+                        );
+                        sources.observe(&root, &scan_lease, &mut state.model, &resets)?;
+                        sources.cursor = cursor;
                     }
                     Ok::<(), std::io::Error>(())
                 })();
@@ -460,33 +500,16 @@ impl Workbench {
                     kept,
                 } = scan;
                 let save_raced = s.session.ai_changes.latest_save != latest_save;
-                let accepted = checkpoint.is_some_and(|request| {
-                    disk.is_ok()
-                        && !save_raced
-                        && s.session.ai_changes.request == Some(request)
-                        && s.live.generation == request.generation
-                        && !s.session.loading
-                        && versions.as_ref().is_some_and(|old| {
-                            old.iter().all(|(_, _, composing)| !composing)
-                                && *old == tab_versions(&s.session.tabs, cx)
-                        })
-                });
-                if let Some(request) = checkpoint.filter(|_| !accepted) {
-                    state.discard(request);
-                }
                 match before_disk {
-                    Some(prior) if save_raced => {
-                        retire(std::mem::replace(&mut state.model, prior), cx)
+                    Some((model, sources)) if save_raced || disk.is_err() => {
+                        retire(std::mem::replace(&mut state.model, model), cx);
+                        retire(state.sources.replace(sources), cx);
                     }
                     prior => retire(prior, cx),
                 }
                 let reset_failed = !resets.is_empty() && disk.is_err();
                 if let Err(error) = disk {
-                    if checkpoint.is_some() {
-                        s.notify_error(K::AiCheckpointFailed, error, cx);
-                    } else {
-                        tracing::warn!(%error, "AI review could not scan workspace");
-                    }
+                    tracing::warn!(%error, "AI review could not observe workspace paths");
                 }
                 let changes = &mut s.session.ai_changes;
                 changes.immediate |= kept;
@@ -497,7 +520,7 @@ impl Workbench {
                     || changes.pending.is_some()
                     || changes.discard.is_some()
                     || !changes.resets.is_empty();
-                if reset_failed || save_raced || (checkpoint.is_some() && !accepted) {
+                if reset_failed || save_raced {
                     changes.resets.extend(resets);
                 }
                 changes.busy = false;
@@ -511,8 +534,7 @@ impl Workbench {
                     && changes.discard.is_none()
                     && changes.pending.is_none()
                     && !changes.rescan
-                    && !save_raced
-                    && checkpoint.is_none_or(|_| accepted);
+                    && !save_raced;
                 let updated = publish && !delta.is_empty();
                 let immediate = publish && std::mem::take(&mut changes.immediate);
                 let projected = if updated {
@@ -539,9 +561,6 @@ impl Workbench {
                     }
                 } else {
                     retire((delta, rows), cx);
-                    // A rejected checkpoint can require a publication even when
-                    // no newer work was queued.
-                    changes.rescan |= checkpoint.is_some() && !accepted;
                 }
                 changes.state = Some(state);
                 if updated {
@@ -553,11 +572,6 @@ impl Workbench {
                 }
                 if immediate || updated {
                     s.ai_diff_changed(immediate, w, cx);
-                }
-                if let Some(pending) = pending
-                    && let Err(error) = pending.done.try_send(accepted)
-                {
-                    tracing::debug!(%error, "AI checkpoint requester closed");
                 }
                 if continue_scan {
                     s.run_ai_scan(w, cx);
@@ -574,18 +588,28 @@ fn lease_matches(lease: &Weak<()>, active: &Arc<()>) -> bool {
     Weak::ptr_eq(lease, &Arc::downgrade(active))
 }
 
-fn tab_versions(tabs: &[Tab], cx: &App) -> Vec<(FileId, FileRev, bool)> {
-    tabs.iter()
-        .map(|tab| {
-            let view = tab.view.read(cx);
-            (tab.id, view.revision(), view.is_composing(cx))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "desktop", debug_assertions))]
+    #[::core::prelude::v1::test]
+    fn checkpoint_returns_with_the_review_worker_pending() {
+        let _lane = crate::shell::tests::WORKFLOW.lock();
+        let (_temp, app, mut visual, shell) = crate::shell::tests::project_window("Hello");
+        visual.update(|w, cx| {
+            shell.update(cx, |shell, cx| {
+                let start = std::time::Instant::now();
+                shell.ai_checkpoint(0, w, cx);
+                let elapsed = start.elapsed();
+                assert!(shell.ai_review_pending());
+                assert!(shell.session.ai_changes.request.is_some());
+                eprintln!("AI checkpoint UI call for one open tab: {elapsed:?}");
+            });
+        });
+        visual.run_until_parked();
+        app.quit();
+    }
 
     #[::core::prelude::v1::test]
     fn a_stale_project_or_reused_turn_cannot_discard_the_current_checkpoint() {
@@ -609,7 +633,7 @@ mod tests {
         };
         let mut state = ScanState {
             request: Some(second),
-            prior: Some((Some(first), Model::default())),
+            prior: Some((Some(first), Model::default(), None)),
             ..ScanState::default()
         };
         state.discard(first);

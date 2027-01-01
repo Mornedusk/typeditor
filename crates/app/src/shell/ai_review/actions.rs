@@ -534,7 +534,7 @@ impl DiskRevert {
     }
 }
 
-fn same_disk_file(first: &fs::Metadata, second: &fs::Metadata) -> io::Result<bool> {
+pub(super) fn same_disk_file(first: &fs::Metadata, second: &fs::Metadata) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

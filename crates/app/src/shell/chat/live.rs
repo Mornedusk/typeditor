@@ -830,17 +830,31 @@ impl Workbench {
                     self.live.error = Some(ai_text::error(&self.tr, error).into_owned());
                 }
             }
-            event @ Ev::ToolActivity {
-                done: true,
-                kind: ToolKind::Edit | ToolKind::Execute,
-                ..
-            } => {
-                if self.assistant.chat.streaming() || self.assistant.chat.cancelling() {
-                    self.rescan_chat_files(w, cx);
+            event => {
+                if let Ev::ToolActivity {
+                    kind,
+                    done,
+                    locations,
+                    diff,
+                    ..
+                } = &event
+                    && (self.assistant.chat.streaming() || self.assistant.chat.cancelling())
+                {
+                    if (*kind == ToolKind::Edit || diff.is_some())
+                        && self
+                            .live
+                            .preparing
+                            .as_ref()
+                            .is_none_or(|pending| pending.steer)
+                    {
+                        self.ai_tool_paths(locations, diff.as_deref(), w, cx);
+                    }
+                    if *done && matches!(kind, ToolKind::Edit | ToolKind::Execute) {
+                        self.rescan_chat_files(w, cx);
+                    }
                 }
                 self.turn_event(event, w, cx);
             }
-            other => self.turn_event(other, w, cx),
         }
     }
 
@@ -921,28 +935,19 @@ impl Workbench {
         {
             return;
         }
-        let mut stale = false;
-        for tab in &self.session.tabs {
-            if !tab.dirty(cx)
+        if self.session.tabs.iter().any(|tab| {
+            matches!(tab.reload, session::FileReload::Running { .. })
+                && !tab.dirty(cx)
                 && project
                     .vfs
                     .revision(tab.id)
                     .is_some_and(|rev| rev != tab.view.read(cx).revision())
-            {
-                if !matches!(tab.reload, session::FileReload::Idle) {
-                    return;
-                }
-                stale = true;
-            }
+        }) {
+            return;
         }
         self.live.followup_reload = None;
         let before = self.assistant_signal();
-        if stale {
-            self.live.error = Some(self.t(K::FileChanged));
-            self.assistant.chat.followups.blocked = true;
-        } else {
-            self.drain_followup(w, cx);
-        }
+        self.drain_followup(w, cx);
         self.notify_chat_change(before, cx);
     }
     fn turn_event(&mut self, event: Ev, w: &mut Window, cx: &mut Cx) {
@@ -1265,43 +1270,23 @@ impl Workbench {
                     && s.live.connected()
                     && !s.live.switching
                     && !s.session.loading
+                    && s.session.closing.is_none()
                     && s.live.targets(s.settings.current_profile())
                     && s.live.preparing.as_ref().is_some_and(|p| {
                         Arc::ptr_eq(&p.token, &expected) && !expected.load(Ordering::Relaxed)
                     })
             };
-            s.flush_for_chat(
-                current.clone(),
-                move |s, saved, w, cx| {
-                    if !saved || steer || project_epoch.is_none() {
-                        s.dispatch_prepared(&token, cmd, saved && current(s), w, cx);
-                        return;
-                    }
-                    let turn = s.assistant.chat.messages.len() - 1;
-                    let editors = s
-                        .session
-                        .tabs
-                        .iter()
-                        .map(|t| (t.view.clone(), t.view.read(cx).revision()))
-                        .collect::<Vec<_>>();
-                    s.ai_checkpoint(turn, w, cx, move |s, checkpointed, w, cx| {
-                        let stable = editors.len() == s.session.tabs.len()
-                            && editors.iter().zip(&s.session.tabs).all(
-                                |((editor, revision), tab)| {
-                                    *editor == tab.view && *revision == editor.read(cx).revision()
-                                },
-                            );
-                        let ready = current(s)
-                            && checkpointed
-                            && stable
-                            && !s.chat_save_pending(cx)
-                            && s.session.closing.is_none();
-                        s.dispatch_prepared(&token, cmd, ready, w, cx);
-                    });
-                },
-                w,
-                cx,
-            );
+            let still_current = current.clone();
+            let finish = move |s: &mut Self, _saved: bool, w: &mut Window, cx: &mut Cx| {
+                s.dispatch_prepared(&token, cmd, still_current(s), w, cx);
+            };
+            if current(s) && s.chat_save_pending(cx) {
+                s.flush_for_chat(current, finish, w, cx);
+            } else if !steer && project_epoch.is_some() {
+                cx.defer_in(w, move |s, w, cx| finish(s, true, w, cx));
+            } else {
+                finish(s, true, w, cx);
+            }
         };
         if !has_images {
             done(self, build(), w, cx);
@@ -1332,13 +1317,18 @@ impl Workbench {
         let steer = pending.steer;
         let stopped = token.load(Ordering::Relaxed);
         let before = self.assistant_signal();
-        let result = if ready {
-            cmd.map(|cmd| self.live.try_send(cmd, &self.tr))
+        let result = if ready && !stopped {
+            cmd.map(|cmd| {
+                if !steer {
+                    self.ai_checkpoint(self.assistant.chat.messages.len() - 1, w, cx);
+                }
+                self.live.try_send(cmd, &self.tr)
+            })
         } else {
             if let Some(cmd) = cmd {
                 retire(cmd, cx);
             }
-            self.live.error = Some(self.t(if stopped { K::Stopped } else { K::FileChanged }));
+            self.live.error = Some(self.t(K::Stopped));
             None
         };
         if result == Some(Ok(())) {
@@ -1816,7 +1806,65 @@ fn completed_turn_reloads_disk_before_sending_queued_followup() {
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 #[::core::prelude::v1::test]
-fn newer_editor_revision_blocks_dispatch_and_preserves_both_drafts() {
+fn completed_turn_sends_queued_followup_while_clean_reload_waits_for_ime() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use gpui::EntityInputHandler;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Before");
+    let main = dir.0.join("main.typ");
+    let rx = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.test_live(w, cx);
+            submit_test_prompt(s, "first", w, cx);
+            s.live.test_commands.as_ref().unwrap().clone()
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "first")
+            );
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            submit_test_prompt(s, "second", w, cx);
+            assert_eq!(s.assistant.chat.followups.len(), 1);
+
+            let editor = s.active().unwrap().view.clone();
+            editor.update(cx, |view, cx| {
+                view.replace_and_mark_text_in_range(Some(0..0), "拼", None, w, cx);
+                assert!(view.is_composing(cx));
+            });
+            std::fs::write(&main, "After").unwrap();
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            assert!(rx.try_recv().is_err());
+        })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        let editor = tab.view.read(cx);
+        let project = s.session.project.as_ref().unwrap();
+        assert!(matches!(
+            tab.reload,
+            session::FileReload::WaitingForIme { .. }
+        ));
+        assert!(!tab.dirty(cx));
+        assert!(editor.is_composing(cx));
+        assert_eq!(editor.snapshot(), "Before");
+        assert!(project.vfs.revision(tab.id).unwrap() > editor.revision());
+        assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "second"));
+        assert!(rx.try_recv().is_err());
+        assert!(s.live.error.is_none());
+        assert!(!s.assistant.chat.followups.blocked);
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn newer_editor_revision_during_save_allows_dispatch_and_preserves_both_drafts() {
     use crate::shell::tests::{WORKFLOW, project_window};
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
@@ -1844,19 +1892,28 @@ fn newer_editor_revision_blocks_dispatch_and_preserves_both_drafts() {
         })
     });
     v.run_until_parked();
-    v.update(|_, cx| {
-        let s = shell.read(cx);
-        assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
-        assert!(s.active().unwrap().dirty(cx));
-        assert!(!s.assistant.chat.running());
-        assert_eq!(s.assistant.draft.read(cx).value(), "newer draft");
-        let queue = &s.assistant.chat.followups;
-        assert_eq!(queue.len(), 1);
-        assert_eq!(
-            queue.waiting[0].submission.prompt.plain.as_ref(),
-            "original draft"
-        );
-        assert!(queue.next_sendable().is_none());
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let commands = s.live.test_commands.as_ref().unwrap();
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "original draft"
+            ));
+            assert!(commands.try_recv().is_err());
+            assert!(s.assistant.chat.running());
+            assert!(s.active().unwrap().dirty(cx));
+            assert_eq!(editor.read(cx).snapshot(), "Second First Hello");
+            assert_eq!(s.assistant.draft.read(cx).value(), "newer draft");
+
+            s.consume(Ev::Error(AiError::TurnStartFailed), w, cx);
+            assert!(!s.assistant.chat.running());
+            assert!(s.active().unwrap().dirty(cx));
+            assert_eq!(s.assistant.draft.read(cx).value(), "newer draft");
+            let row = s.assistant.chat.messages.last().unwrap();
+            assert!(row.unaccepted);
+            assert_eq!(row.prompt.plain.as_ref(), "original draft");
+            assert!(s.assistant.chat.followups.is_empty());
+        });
     });
     app.quit();
 }

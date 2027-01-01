@@ -24,6 +24,7 @@ mod resources;
 mod save;
 #[cfg(test)]
 mod tests;
+mod universe;
 mod version;
 mod watch;
 mod world;
@@ -57,6 +58,11 @@ use typst::{
 };
 use typst_kit::fonts::FontStore;
 use typst_syntax::{Source, package::PackageSpec};
+pub use universe::{
+    UniverseError, UniverseTemplate, create_empty_project, fetch_universe_templates,
+    init_universe_template, load_cached_universe_templates, parse_universe_templates,
+    scaffold_template_from_dir, validate_project_name,
+};
 use version::FileVersion;
 use watch::Events;
 pub use watch::{IGNORED_TREE_DIRS, WatchGuard};

@@ -5,7 +5,7 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::{ops::Range, time::Duration};
+use std::{collections::VecDeque, ops::Range, time::Duration};
 
 pub(super) const UPLOAD_CUTOFF: Duration = Duration::from_micros(1200);
 const PROMOTE_LIMIT: usize = 8 << 20;
@@ -92,6 +92,25 @@ pub(super) struct Retired {
     pub textures: Vec<Arc<RenderImage>>,
 }
 
+impl Retired {
+    fn unregister(self, mut window: Option<&mut Window>, cx: &mut App) {
+        if self.textures.is_empty() {
+            return;
+        }
+        for image in &self.textures {
+            cx.drop_image(image.clone(), window.as_deref_mut());
+        }
+        cx.defer(move |cx| {
+            cx.background_spawn(async move { drop(self) }).detach();
+        });
+    }
+}
+
+enum BandClip {
+    Stage(Bounds<Pixels>),
+    Visible(Bounds<Pixels>),
+}
+
 /// A successful draw in device pixels, after applying any missing-tile mask.
 /// Native raster keys include density. The underlying visual digest does not.
 pub(super) struct Coverage {
@@ -152,9 +171,11 @@ pub(super) struct Images {
     strip: FxHashMap<u32, RasterKey>,
     superseded: Vec<RasterKey>,
     retiring: Vec<RasterKey>,
+    detached_textures: VecDeque<Arc<RenderImage>>,
     frame: u64,
     upload_time: Duration,
     uploaded: usize,
+    peer_uploaded: usize,
     deferred: bool,
     low: bool,
 }
@@ -261,7 +282,7 @@ impl Images {
     }
 
     pub fn deferred(&self) -> bool {
-        self.deferred
+        self.deferred || !self.detached_textures.is_empty()
     }
 
     pub fn low(&self) -> bool {
@@ -292,20 +313,35 @@ impl Images {
     pub fn begin(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         self.uploaded = 0;
+        self.peer_uploaded = 0;
         self.upload_time = Duration::ZERO;
         self.deferred = false;
         self.low = false;
     }
 
+    /// Account for admissions already made by the peer in this frame.
+    pub fn share_frame_budget(&mut self, previous: &Images) {
+        self.peer_uploaded = previous.uploaded();
+    }
+
+    /// Hand off the cumulative cold-upload time before switching draw sides.
+    pub fn share_upload_time(&mut self, previous: &Images) {
+        self.upload_time = self.upload_time.max(previous.upload_time);
+    }
+
     /// Budget CPU admissions separately from timed atlas uploads. Each
     /// large raster is split once, before attaching the resident source.
     pub fn promote(&mut self, engine: &mut RenderEngine, id: BuildId, epoch: ViewEpoch) {
-        while self.uploaded < PROMOTE_LIMIT {
+        loop {
+            let used = self.uploaded + self.peer_uploaded;
+            if used >= PROMOTE_LIMIT {
+                break;
+            }
             // A single valid raster can exceed the frame admission budget.
-            let remaining = if self.uploaded == 0 {
+            let remaining = if used == 0 {
                 UPLOAD_LIMIT
             } else {
-                PROMOTE_LIMIT - self.uploaded
+                PROMOTE_LIMIT - used
             };
             let Some(ready) = engine.promote(remaining, true) else {
                 break;
@@ -327,10 +363,32 @@ impl Images {
         self.deferred = engine.has_ready();
     }
 
+    /// Converge on the comparison's per-side target as pages leave the viewport.
+    pub fn trim_visual(&mut self, engine: &mut RenderEngine, share_mib: usize) {
+        let target = share_mib.saturating_mul(1 << 20);
+        let mut resident = engine.stats().resident_effective;
+        if resident <= target {
+            return;
+        }
+        let mut retired = 0;
+        for (&key, image) in &self.resident {
+            if (0..image.last_paint.len()).any(|i| image.warm(i, self.frame)) {
+                continue;
+            }
+            engine.retire_superseded(key);
+            let remaining = engine.stats().resident_effective;
+            retired += usize::from(remaining < resident);
+            resident = remaining;
+            if resident <= target || retired == RETIRE_BATCH {
+                break;
+            }
+        }
+    }
+
     pub fn retire(
         &mut self,
         engine: &mut RenderEngine,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut App,
         limit: usize,
     ) {
@@ -344,13 +402,7 @@ impl Images {
                 engine.retire_superseded(key);
             }
         }
-        let buffers = self.drain(engine, limit);
-        for img in &buffers.textures {
-            cx.drop_image(img.clone(), window.as_deref_mut());
-        }
-        if !buffers.textures.is_empty() {
-            cx.background_spawn(async move { drop(buffers) }).detach();
-        }
+        self.drain(engine, limit).unregister(window, cx);
     }
 
     pub fn drain(&mut self, engine: &mut RenderEngine, limit: usize) -> Retired {
@@ -365,6 +417,10 @@ impl Images {
             }
             self.retiring.push(key);
         }
+        let detached = limit.min(self.detached_textures.len());
+        buffers
+            .textures
+            .extend(self.detached_textures.drain(..detached));
         buffers
     }
 
@@ -419,11 +475,35 @@ impl Images {
         engine: &mut RenderEngine,
         window: &mut Window,
     ) -> bool {
-        self.paint_bands(
+        let clip = BandClip::Stage(window.content_mask().bounds);
+        self.paint_with_clip(key, paper, engine, window, clip)
+    }
+
+    /// Draw only bands that contribute to the active content mask.
+    pub fn paint_clipped(
+        &mut self,
+        key: RasterKey,
+        paper: Bounds<Pixels>,
+        engine: &mut RenderEngine,
+        window: &mut Window,
+    ) -> bool {
+        let clip = BandClip::Visible(window.content_mask().bounds);
+        self.paint_with_clip(key, paper, engine, window, clip)
+    }
+
+    fn paint_with_clip(
+        &mut self,
+        key: RasterKey,
+        paper: Bounds<Pixels>,
+        engine: &mut RenderEngine,
+        window: &mut Window,
+        clip: BandClip,
+    ) -> bool {
+        self.draw_bands(
             key,
             paper,
             window.scale_factor(),
-            window.content_mask().bounds,
+            clip,
             Instant::now,
             |bounds, image| {
                 if let Err(error) =
@@ -438,12 +518,25 @@ impl Images {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn paint_bands(
         &mut self,
         key: RasterKey,
         paper: Bounds<Pixels>,
         scale: f32,
         clip: Bounds<Pixels>,
+        now: impl FnMut() -> Instant,
+        draw: impl FnMut(Bounds<Pixels>, Arc<RenderImage>) -> bool,
+    ) -> bool {
+        self.draw_bands(key, paper, scale, BandClip::Stage(clip), now, draw)
+    }
+
+    fn draw_bands(
+        &mut self,
+        key: RasterKey,
+        paper: Bounds<Pixels>,
+        scale: f32,
+        clip: BandClip,
         mut now: impl FnMut() -> Instant,
         mut draw: impl FnMut(Bounds<Pixels>, Arc<RenderImage>) -> bool,
     ) -> bool {
@@ -464,12 +557,28 @@ impl Images {
                 viewport::band_bounds(paper, scale, height, range(i))
             }
         };
+        let (clip, visible_only) = match clip {
+            BandClip::Stage(clip) => (clip, false),
+            BandClip::Visible(clip) => (clip, true),
+        };
+        if visible_only && paper.intersect(&clip).is_empty() {
+            return true;
+        }
         // A jump to the foot of a cold page must not wait for its header.
-        let first = (0..count)
-            .find(|&i| bounds(i).bottom() > clip.top())
-            .unwrap_or(0);
+        let first = (0..count).find(|&i| bounds(i).bottom() > clip.top());
+        let first = first.unwrap_or(if visible_only { count } else { 0 });
+        let wrap = if visible_only { 0 } else { first };
         let mut complete = true;
-        for i in (first..count).chain(0..first) {
+        for i in (first..count).chain(0..wrap) {
+            let bounds = bounds(i);
+            if visible_only {
+                if bounds.top() >= clip.bottom() {
+                    break;
+                }
+                if bounds.intersect(&clip).is_empty() {
+                    continue;
+                }
+            }
             let cold = !image.warm(i, self.frame);
             if cold && self.upload_time >= UPLOAD_CUTOFF {
                 self.deferred = true;
@@ -478,7 +587,7 @@ impl Images {
                 continue;
             }
             let start = cold.then(&mut now);
-            let success = draw(bounds(i), image.source.images[i].clone());
+            let success = draw(bounds, image.source.images[i].clone());
             if let Some(start) = start {
                 self.upload_time += now() - start;
             }
@@ -492,6 +601,50 @@ impl Images {
 }
 
 impl PreviewCanvas {
+    /// Call after clearing both publications, before recycling the comparison.
+    pub(super) fn retire_visual_images(
+        &mut self,
+        visual: &mut visual::VisualDiff,
+        mut window: Option<&mut Window>,
+        cx: Option<&mut App>,
+    ) {
+        let before = visual
+            .before_images
+            .drain(&mut visual.before_engine, usize::MAX);
+        if let Some(cx) = cx {
+            self.images
+                .retire(&mut self.engine, window.as_deref_mut(), cx, usize::MAX);
+            before.unregister(window, cx);
+        } else {
+            // The live retire path drains the primary engine's own keys. Only
+            // the detached engine's texture handles need a new owner now.
+            self.images.detached_textures.extend(before.textures);
+        }
+    }
+
+    pub(super) fn after_visual_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(visual) = self.visual.as_mut() else {
+            return;
+        };
+        if visual.before_images.retiring.is_empty() {
+            return;
+        }
+        let serial = visual.serial;
+        let retiring = std::mem::take(&mut visual.before_images.retiring);
+        cx.on_next_frame(window, move |this, _, cx| {
+            if let Some(visual) = this
+                .visual
+                .as_mut()
+                .filter(|visual| visual.serial == serial)
+            {
+                for key in retiring {
+                    visual.before_engine.ack_retired(key);
+                }
+                cx.notify();
+            }
+        });
+    }
+
     /// Atlas handles are GPUI-owned. Unregister one batch now, then yield
     /// between batches on the app executor even if the view is removed.
     /// CPU pixel storage is released off-thread. No worker polling or
@@ -546,5 +699,157 @@ impl PreviewCanvas {
                 cx.notify();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px, size};
+
+    fn banded_images() -> (Images, RasterKey) {
+        let key = RasterKey {
+            page_digest: [0; 32],
+            dpi_bucket: 0,
+            tile_rect: TileRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 6,
+            },
+        };
+        let bands = (0..3)
+            .map(|_| into_image(BgraBuffer::new(1, 2, vec![0; 8]).unwrap()))
+            .collect();
+        let mut images = Images::default();
+        images.resident.insert(
+            key,
+            Resident {
+                source: Arc::new(Bands {
+                    rows: 2,
+                    images: bands,
+                }),
+                last_paint: smallvec::smallvec![None; 3],
+            },
+        );
+        images.begin();
+        (images, key)
+    }
+
+    #[test]
+    fn clipped_draw_skips_bands_on_both_sides_of_the_mask() {
+        let (mut images, key) = banded_images();
+        let paper = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(60.)));
+        let clip = Bounds::new(point(px(0.), px(20.)), size(px(10.), px(20.)));
+        let start = Instant::now();
+        let mut time = start;
+        let mut drawn = Vec::new();
+        assert!(images.draw_bands(
+            key,
+            paper,
+            1.,
+            BandClip::Visible(clip),
+            || {
+                time += UPLOAD_CUTOFF;
+                time
+            },
+            |bounds, _| {
+                drawn.push(bounds);
+                true
+            }
+        ));
+        assert_eq!(drawn, [clip]);
+        assert_eq!(time - start, 2 * UPLOAD_CUTOFF);
+        assert_eq!(
+            &images.resident[&key].last_paint[..],
+            &[None, Some(images.frame), None]
+        );
+        assert!(!images.deferred());
+
+        let outside = Bounds::new(point(px(10.), px(0.)), size(px(10.), px(60.)));
+        assert!(images.draw_bands(
+            key,
+            paper,
+            1.,
+            BandClip::Visible(outside),
+            || { panic!("horizontal miss used upload time") },
+            |_, _| panic!("horizontal miss reached the draw callback")
+        ));
+        assert!(!images.deferred());
+    }
+
+    #[test]
+    fn comparison_budget_handoffs_preserve_local_admission_and_allow_warm_draws() {
+        let (mut after, key) = banded_images();
+        let (mut before, _) = banded_images();
+        let paper = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(60.)));
+        let top = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(20.)));
+        let middle = Bounds::new(point(px(0.), px(20.)), size(px(10.), px(20.)));
+        let now = Instant::now();
+        after.uploaded = PROMOTE_LIMIT;
+        before.share_frame_budget(&after);
+        assert_eq!(before.peer_uploaded, PROMOTE_LIMIT);
+        assert_eq!(before.uploaded(), 0);
+        assert!(after.draw_bands(key, paper, 1., BandClip::Visible(top), || now, |_, _| true));
+        let mut time = now;
+        let half = UPLOAD_CUTOFF / 2;
+        assert!(after.draw_bands(
+            key,
+            paper,
+            1.,
+            BandClip::Visible(middle),
+            || {
+                time += half;
+                time
+            },
+            |_, _| true
+        ));
+        before.share_upload_time(&after);
+        assert!(before.draw_bands(
+            key,
+            paper,
+            1.,
+            BandClip::Visible(top),
+            || {
+                time += half;
+                time
+            },
+            |_, _| true
+        ));
+        after.share_upload_time(&before);
+        let mut drawn = Vec::new();
+        assert!(!after.draw_bands(
+            key,
+            paper,
+            1.,
+            BandClip::Visible(paper),
+            || { panic!("draw exceeded the shared cold-upload cutoff") },
+            |bounds, _| {
+                drawn.push(bounds);
+                true
+            }
+        ));
+        assert_eq!(drawn, [top, middle]);
+        assert!(after.deferred());
+
+        before.begin();
+        assert_eq!(before.peer_uploaded, 0);
+        assert_eq!(before.upload_time, Duration::ZERO);
+    }
+
+    #[test]
+    fn detached_texture_batches_do_not_enqueue_primary_acknowledgments() {
+        let (mut images, key) = banded_images();
+        let mut primary = RenderEngine::try_default().unwrap();
+        images
+            .detached_textures
+            .extend(images.resident[&key].source.images.iter().cloned());
+        assert!(images.deferred());
+        assert!(images.drain(&mut primary, 0).textures.is_empty());
+        assert_eq!(images.drain(&mut primary, 2).textures.len(), 2);
+        assert!(images.deferred());
+        assert_eq!(images.drain(&mut primary, usize::MAX).textures.len(), 1);
+        assert!(!images.deferred());
+        assert!(images.retiring().is_empty());
     }
 }

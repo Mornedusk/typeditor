@@ -1,7 +1,7 @@
 //! A single-window preview. Construct with `cx.new(|cx| PreviewCanvas::new(engine,
 //! ide, session_start, cx))` and mount the entity as a flex child. Initialize
-//! gpui-component in the application for tooltips. Use one layout RenderEngine
-//! per active preview, budgeted by the host. Do not share atlas handles.
+//! gpui-component in the application for tooltips. Visual comparison adds a
+//! second RenderEngine with independent raster and atlas ownership.
 //!
 //! Subscribe to [CanvasEvent]. Forward the source intent and pulse together,
 //! suppress the corresponding selection echo, confirm external URLs, and open
@@ -34,6 +34,11 @@ mod tests;
 mod thumbnails;
 mod toolbar;
 mod viewport;
+mod visual;
+mod visual_layout;
+mod visual_review;
+#[cfg(test)]
+mod visual_tests;
 
 use crate::contracts::{PaperColorMode, PreviewCommand, PreviewController, PreviewViewMode};
 use crate::layout::{Anchor, LayoutIndex, RenderEngine, RenderStats, Viewport};
@@ -50,6 +55,7 @@ use typeditor_core::contracts::{
     EditorPulseTarget, IdeService, JumpTarget, PagePosition, PreviewSnapshot, Severity,
     SourceLocation, SyncLockState, ViewEpoch,
 };
+use typeditor_core::diff::{BandHunkLink, FrameDiffPlan};
 use typeditor_theme::{
     contracts::{I18nBundle, TextKey, ThemeProvider, Translator, UiColorTokens},
     tokens::Theme,
@@ -81,6 +87,15 @@ pub enum CanvasEvent {
     ExportOverlayPdf,
     /// An explicit overlay exit restored the live preview.
     OverlayExited,
+    ReviewBandAction {
+        band_id: u64,
+        hunks: Vec<BandHunkLink>,
+        action: BandReviewAction,
+    },
+    JumpToBandHunk {
+        path: std::path::PathBuf,
+        byte_offset: usize,
+    },
     /// True follows the cursor. False keeps only explicit clicks.
     SyncChanged(bool),
     Paper(PaperColorMode),
@@ -94,6 +109,28 @@ pub struct DiffOverlayBanner {
     pub export_pdf_label: SharedString,
     pub exit_label: SharedString,
     pub compiling: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiffLayoutMode {
+    #[default]
+    InPlace,
+    SideBySide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandReviewAction {
+    Keep,
+    Revert,
+    Comment,
+}
+
+#[derive(Clone)]
+pub struct VisualDiffInput {
+    pub before: Arc<PreviewSnapshot>,
+    pub after: Arc<PreviewSnapshot>,
+    pub plan: Arc<FrameDiffPlan>,
+    pub banner: DiffOverlayBanner,
 }
 
 /// Host policy outlives individual build generations. Memory pressure can
@@ -212,6 +249,7 @@ struct SessionState {
     landing: Option<Landing>,
     restore: Option<(ViewEpoch, Anchor, [u8; 32])>,
     last_demand: Option<(ViewEpoch, bool)>,
+    visual_pages: [viewport::visual_paint::PageScratch; 2],
     notice: Option<(TextKey, u64)>,
     wake: Option<(u64, gpui::Task<()>)>,
     redraw: bool,
@@ -234,6 +272,8 @@ struct Overlay {
     live_landing: Option<Landing>,
     live_sync: SyncLockState,
     live_zoom: (f64, ZoomMode),
+    live_mode: PreviewViewMode,
+    live_strip: Option<thumbnails::Strip>,
 }
 
 /// GPUI entity implementing the shell's foreground controller port.
@@ -257,6 +297,10 @@ pub struct PreviewCanvas {
     compile: CompilePolicy,
     book: Option<Book>,
     overlay: Option<Overlay>,
+    visual: Option<Box<visual::VisualDiff>>,
+    visual_load: visual::Load,
+    render_settings: visual::RenderSettings,
+    output_wake: Arc<visual::OutputWake>,
     recycler: BackgroundExecutor,
     prepare_id: u64,
     query_id: u64,
@@ -279,42 +323,8 @@ impl PreviewCanvas {
         session_start: Instant,
         cx: &mut Context<Self>,
     ) -> Self {
-        // One foreground task per canvas. Coalesce parallel workers and
-        // remember arrivals before the executor has registered its waker.
-        use std::sync::{
-            OnceLock,
-            atomic::{AtomicBool, Ordering},
-        };
-        use std::task::{Poll, Waker};
-        let output = Arc::new((AtomicBool::new(false), OnceLock::<Waker>::new()));
-        let weak = Arc::downgrade(&output);
-        engine.on_output(move || {
-            if !output.0.swap(true, Ordering::AcqRel)
-                && let Some(waker) = output.1.get()
-            {
-                waker.wake_by_ref();
-            }
-        });
-        let outputs = cx.spawn(async move |view, cx| {
-            std::future::poll_fn(|task| {
-                let Some(output) = weak.upgrade() else {
-                    return Poll::Ready(());
-                };
-                output.1.get_or_init(|| task.waker().clone());
-                if output.0.swap(false, Ordering::AcqRel) {
-                    let _ = view.update(cx, |this, cx| {
-                        if this.book.is_some() {
-                            cx.notify();
-                        } else if this.engine.stats().active_workers > 0 {
-                            // A canceled raster can finish after the last empty frame.
-                            this.engine.pump();
-                        }
-                    });
-                }
-                Poll::Pending
-            })
-            .await;
-        });
+        let render_settings = visual::RenderSettings::new(&engine);
+        let (output_wake, outputs) = visual::OutputWake::subscribe(&mut engine, cx);
         cx.on_release(|this, cx| {
             this.release_project();
             this.images.retire(&mut this.engine, None, cx, usize::MAX);
@@ -340,6 +350,10 @@ impl PreviewCanvas {
             compile: CompilePolicy::default(),
             book: None,
             overlay: None,
+            visual: None,
+            visual_load: visual::Load::default(),
+            render_settings,
+            output_wake,
             recycler: cx.background_executor().clone(),
             prepare_id: 0,
             query_id: 0,
@@ -377,6 +391,12 @@ impl PreviewCanvas {
         self.paper
     }
     pub fn total_pages(&self) -> u32 {
+        if let Some(visual) = &self.visual {
+            return match visual.mode {
+                DiffLayoutMode::InPlace => visual.plan.pages.len(),
+                DiffLayoutMode::SideBySide => visual.plan.side_by_side.len(),
+            } as u32;
+        }
         self.book
             .as_ref()
             .map_or(0, |b| b.snapshot.pages.len() as u32)
@@ -386,22 +406,34 @@ impl PreviewCanvas {
     }
     fn active_build(&self) -> Option<BuildId> {
         let book = self.book.as_ref()?;
-        (self.overlay.is_none() && self.builds.success_sequence == Some(book.snapshot.sequence))
+        (!self.is_overlay_active() && self.builds.success_sequence == Some(book.snapshot.sequence))
             .then_some(book.snapshot.id)
     }
     pub fn stats(&self) -> RenderStats {
-        self.engine.stats()
+        let after = self.engine.stats();
+        self.visual.as_ref().map_or(after, |visual| {
+            visual::combine_stats(after, visual.before_engine.stats())
+        })
     }
     pub fn last_upload_bytes(&self) -> usize {
         self.images.uploaded()
+            + self
+                .visual
+                .as_ref()
+                .map_or(0, |visual| visual.before_images.uploaded())
     }
     pub fn set_budget(&mut self, mib: usize) {
-        self.engine.set_budget(mib);
+        self.render_settings.budget_mib = mib.clamp(192, crate::layout::MAX_CACHE_MIB as usize);
+        self.apply_render_budget();
     }
 
     /// Maximum concurrent rasters. In-flight jobs may finish after a reduction.
     pub fn set_worker_count(&mut self, workers: usize) {
-        self.engine.set_worker_count(workers);
+        self.render_settings.workers = workers.clamp(
+            *Self::worker_count_range().start(),
+            *Self::worker_count_range().end(),
+        );
+        self.apply_render_workers();
     }
 
     /// Inclusive bounds for the preview worker control.
@@ -410,7 +442,8 @@ impl PreviewCanvas {
     }
 
     pub fn set_admission_policy(&mut self, policy: PreviewAdmissionPolicy, cx: &mut Context<Self>) {
-        if self.engine.set_admission_policy(policy) {
+        self.render_settings.policy = policy;
+        if self.visual.is_none() && self.engine.set_admission_policy(policy) {
             cx.notify();
         }
     }
@@ -498,7 +531,7 @@ impl PreviewCanvas {
     /// Pass None to revoke an automatic follow without cancelling a deliberate
     /// jump. The shell owns cancellation of any outstanding IDE query.
     pub fn follow(&mut self, id: BuildId, target: Option<BeaconTarget>) {
-        if self.overlay.is_none() {
+        if !self.is_overlay_active() {
             self.nav
                 .follow(id, target, &self.builds, self.active_build(), self.now());
         }
@@ -512,10 +545,32 @@ impl PreviewCanvas {
         banner: DiffOverlayBanner,
         cx: &mut Context<Self>,
     ) {
-        let landing = self.landing().or_else(|| self.session.landing.take());
+        self.cancel_visual_load();
+        let was_visual = self.visual.is_some();
+        let landing = if was_visual {
+            None
+        } else {
+            self.landing().or_else(|| self.session.landing.take())
+        };
+        self.begin_overlay(snapshot.clone(), banner, landing);
+        if was_visual {
+            self.retire_visual(Some(cx));
+            self.restore_overlay_geometry();
+            self.apply_render_settings();
+        }
+        self.session.queued = Some(snapshot);
+        cx.notify();
+    }
+
+    fn begin_overlay(
+        &mut self,
+        snapshot: Arc<PreviewSnapshot>,
+        banner: DiffOverlayBanner,
+        landing: Option<Landing>,
+    ) {
         if let Some(overlay) = &mut self.overlay {
             overlay.banner = banner;
-            let old = std::mem::replace(&mut overlay.snapshot, snapshot.clone());
+            let old = std::mem::replace(&mut overlay.snapshot, snapshot);
             self.retire(Some(old));
             let book = self.reset_display();
             self.retire(book);
@@ -539,19 +594,20 @@ impl PreviewCanvas {
             self.retire(displayed);
             self.overlay = Some(Overlay {
                 banner,
-                snapshot: snapshot.clone(),
+                snapshot,
                 live,
                 live_landing: landing,
                 live_sync: self.nav.sync,
                 live_zoom,
+                live_mode: self.nav.mode,
+                live_strip: None,
             });
         }
-        self.session.queued = Some(snapshot);
-        cx.notify();
     }
 
     /// Update the active overlay's labels and compile state without preparing a layout.
     pub fn update_overlay_banner(&mut self, banner: DiffOverlayBanner, cx: &mut Context<Self>) {
+        self.visual_load.update_banner(&banner);
         if let Some(overlay) = &mut self.overlay
             && overlay.banner != banner
         {
@@ -562,11 +618,21 @@ impl PreviewCanvas {
 
     /// Restore the latest live snapshot and emit one exit event for the active overlay.
     pub fn exit_overlay(&mut self, cx: &mut Context<Self>) {
+        let canceled = self.cancel_visual_load();
+        self.restore_overlay_geometry();
         let Some(overlay) = self.overlay.take() else {
+            if canceled {
+                cx.emit(CanvasEvent::OverlayExited);
+                cx.notify();
+            }
             return;
         };
         let book = self.reset_display();
         self.retire(book);
+        if self.visual.is_some() {
+            self.retire_visual(Some(cx));
+            self.apply_render_settings();
+        }
         self.retire(Some(overlay.snapshot));
         self.nav.set_sync(overlay.live_sync);
         (self.nav.view.zoom, self.nav.zoom_mode) = overlay.live_zoom;
@@ -580,16 +646,19 @@ impl PreviewCanvas {
         cx.notify();
     }
 
-    /// Whether the canvas is displaying or preparing a synthetic snapshot.
+    /// Whether a synthetic overlay or visual comparison is displayed or preparing.
     pub fn is_overlay_active(&self) -> bool {
-        self.overlay.is_some()
+        self.overlay.is_some() || self.visual_diff_active()
     }
 
-    /// The requested synthetic snapshot, including while its layout is being prepared.
+    /// The requested synthetic snapshot or visual comparison's after snapshot.
+    /// This is available while layout preparation is in progress.
     pub fn overlay_snapshot(&self) -> Option<Arc<PreviewSnapshot>> {
-        self.overlay
-            .as_ref()
-            .map(|overlay| overlay.snapshot.clone())
+        self.visual_load.snapshot().or_else(|| {
+            self.overlay
+                .as_ref()
+                .map(|overlay| overlay.snapshot.clone())
+        })
     }
 
     /// Cancel the project without scheduling draws on a disappearing window.
@@ -602,11 +671,18 @@ impl PreviewCanvas {
     fn release_project(&mut self) {
         // Project teardown drops both documents. Only an explicit exit emits
         // OverlayExited and restores the saved live document.
+        self.cancel_visual_load();
+        self.restore_overlay_geometry();
         let book = self.reset_display();
         self.retire(book);
+        if self.visual.is_some() {
+            self.retire_visual(None);
+            self.apply_render_settings();
+        }
         let overlay = self.overlay.take();
         if let Some(overlay) = &overlay {
             self.nav.set_sync(overlay.live_sync);
+            (self.nav.view.zoom, self.nav.zoom_mode) = overlay.live_zoom;
         }
         self.retire(overlay);
         self.builds = Publications::default();
@@ -661,12 +737,23 @@ impl PreviewCanvas {
         })
     }
 
+    fn restore_overlay_geometry(&mut self) {
+        if let Some(overlay) = &mut self.overlay {
+            self.nav.mode = overlay.live_mode;
+            self.nav.view.mode = self.nav.effective_mode(self.nav.view.width);
+            if let Some(strip) = overlay.live_strip.take() {
+                self.strip = strip;
+            }
+        }
+    }
+
     fn switch_epoch(&mut self, id: BuildId) {
         if self
             .builds
             .wanted
             .is_some_and(|old| old.project_epoch != id.project_epoch)
         {
+            self.cancel_visual_load();
             if let Some(overlay) = &mut self.overlay {
                 let old = overlay.live.take();
                 overlay.live_landing = None;
@@ -946,12 +1033,20 @@ impl PreviewController for PreviewCanvas {
         let v = self.nav.view;
         match cmd {
             PreviewCommand::SetMode(mode) => {
-                self.nav.mode = mode;
-                self.nav.resize(v.width, v.height, self.nav.scale);
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.live_mode = mode;
+                }
+                if self.visual.is_none() {
+                    self.nav.mode = mode;
+                    self.nav.resize(v.width, v.height, self.nav.scale);
+                }
             }
             PreviewCommand::SetPaper(paper) => {
                 if self.paper != paper {
                     self.images.clear_thumbnails();
+                    if let Some(visual) = &mut self.visual {
+                        visual.before_images.clear_frame();
+                    }
                     self.paper = paper;
                 }
                 self.nav.invalidate();

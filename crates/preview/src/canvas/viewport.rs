@@ -1,3 +1,6 @@
+#[path = "visual_paint.rs"]
+pub(super) mod visual_paint;
+
 use super::*;
 use crate::{
     contracts::{RenderDemand, TileRect},
@@ -247,6 +250,165 @@ fn tile_bounds(paper: Bounds<Pixels>, rect: TileRect, scale: f32) -> Bounds<Pixe
     )
 }
 
+fn intersect_tiles(a: TileRect, b: TileRect) -> TileRect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    TileRect {
+        x,
+        y,
+        width: (a.x + a.width).min(b.x + b.width) - x,
+        height: (a.y + a.height).min(b.y + b.height) - y,
+    }
+}
+
+fn paint_paper(window: &mut Window, bounds: Bounds<Pixels>, mode: ThemeMode, paper: Hsla) {
+    let opacity = match mode {
+        ThemeMode::Light => 0.08,
+        ThemeMode::Dark => 0.16,
+    };
+    let shadow = BoxShadow::new(px(0.), px(2.), gpui::black().opacity(opacity)).blur_radius(px(6.));
+    window.paint_drop_shadows(bounds, px(PAPER_RADIUS).into(), &[shadow]);
+    window.paint_quad(fill(bounds, paper).corner_radii(px(PAPER_RADIUS)));
+}
+
+fn paint_paper_outline(window: &mut Window, bounds: Bounds<Pixels>) {
+    window.paint_quad(
+        outline(bounds, gpui::black().opacity(0.09), Default::default())
+            .corner_radii(px(PAPER_RADIUS)),
+    );
+}
+
+struct PageRaster<'a> {
+    window: &'a mut Window,
+    engine: &'a mut RenderEngine,
+    images: &'a mut Images,
+    paper: Bounds<Pixels>,
+    region: TileRect,
+    clipped: bool,
+}
+
+impl PageRaster<'_> {
+    fn paint_backing(&mut self, page: u32, previous: Option<Drawn>, drawn: &mut Drawn) {
+        let region = self.region;
+        let bounds = self.paper;
+        let scale = self.window.scale_factor();
+        let mut missing = SmallVec::<[TileRect; 4]>::new();
+        let mut requested = self.engine.visible_tiles(page).peekable();
+        if requested.peek().is_none() {
+            missing.push(region);
+        }
+        let mut cold_native = false;
+        for key in requested {
+            let rect = self
+                .engine
+                .whole_extent(page)
+                .map_or(key.tile_rect, |_| region);
+            if self.clipped && !overlaps(rect, region) {
+                continue;
+            }
+            let resident = self.images.resident(key) && self.engine.pin(key);
+            if !resident || !self.images.warm(key) {
+                cold_native |= resident;
+                missing.push(if self.clipped {
+                    intersect_tiles(rect, region)
+                } else {
+                    rect
+                });
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        // Keep the cold budget for native pixels if they have arrived.
+        // Prefer already painted layers, then rank by source page extent.
+        let visual = self.engine.digest(page);
+        let mut layers = SmallVec::<[(_, _, _, _); 8]>::new();
+        let mut add = |key, source, identity| {
+            if cold_native && !self.images.warm(key) {
+                return;
+            }
+            if let Some(cost) = crate::layout::stand_in_cost(source, drawn.full) {
+                layers.push((key, source, identity, cost));
+            }
+        };
+        if let Some(current) = visual {
+            if let Some(key) = self.engine.page_backing(page) {
+                add(key, key.tile_rect, current);
+            }
+            for (key, source) in self.engine.ancestor_tiles(page) {
+                add(key, source, current);
+            }
+        }
+        if let Some(old) = &previous {
+            for &key in &old.keys {
+                if self.engine.visible_tiles(page).any(|k| k == key) {
+                    continue;
+                }
+                if let Some(layer) = old.coverage.iter().find(|c| c.raster == key.page_digest) {
+                    add(key, old.source(key), layer.visual);
+                }
+            }
+        }
+        layers.sort_by(|a, b| {
+            (!self.images.warm(a.0), Some(a.2) != visual)
+                .cmp(&(!self.images.warm(b.0), Some(b.2) != visual))
+                .then_with(|| a.3.total_cmp(&b.3))
+        });
+        for (key, source, identity, _) in layers {
+            if missing.is_empty() {
+                break;
+            }
+            if drawn.keys.contains(&key) {
+                continue;
+            }
+            let tile = scaled_rect(key.tile_rect, source, drawn.full);
+            let target = tile_bounds(bounds, tile, scale);
+            let mut used = false;
+            for i in (0..missing.len()).rev() {
+                let rect = missing[i];
+                if !overlaps(tile, rect) {
+                    continue;
+                }
+                let clip = intersect_tiles(tile, rect);
+                let mask = ContentMask {
+                    bounds: tile_bounds(bounds, clip, scale),
+                };
+                let clipped = self.clipped;
+                let images = &mut *self.images;
+                let engine = &mut *self.engine;
+                if self.window.with_content_mask(Some(mask), |window| {
+                    if clipped {
+                        images.paint_clipped(key, target, engine, window)
+                    } else {
+                        images.paint(key, target, engine, window)
+                    }
+                }) {
+                    // Consume only successful uploads. A deferred fine texture
+                    // can still fall through to an already warm ancestor.
+                    missing.swap_remove(i);
+                    uncovered(rect, clip, &mut missing);
+                    drawn.coverage.push(Coverage {
+                        rect: clip,
+                        raster: key.page_digest,
+                        visual: identity,
+                    });
+                    used = true;
+                }
+            }
+            if used {
+                drawn.keys.push(key);
+                if source != drawn.full {
+                    drawn.scaled.push((key, source));
+                }
+            }
+        }
+        if let Some(old) = previous {
+            self.images
+                .mark_superseded(old.keys.into_iter().filter(|key| !drawn.keys.contains(key)));
+        }
+    }
+}
+
 impl PreviewCanvas {
     fn local(&self, point: Point<Pixels>) -> (f64, f64) {
         let p = point - self.area.paper.origin;
@@ -413,9 +575,9 @@ impl PreviewCanvas {
         cx: &mut Context<Self>,
     ) {
         let now = self.now();
-        let v = self.nav.view;
-        let bucket = dpi_bucket(v.zoom, self.nav.scale);
+        let bucket = dpi_bucket(self.nav.view.zoom, self.nav.scale);
         let old_low = self.images.low();
+        let last_after_upload = self.images.uploaded();
         self.images.begin();
         self.engine.begin_frame();
         let well = self.area.paper;
@@ -429,72 +591,30 @@ impl PreviewCanvas {
             );
             window.paint_quad(fill(divider, rgb(self.ui.border_subtle)));
         }
-        if let Some(id) = self.displayed_build() {
-            let visible = self.nav.layout.device_candidates(v);
-            let origin = self.window_origin();
-            let scale = self.nav.scale;
-            self.images
-                .retain_shown(&mut self.engine, &self.nav, &visible, origin, self.paper);
-            if self.strip.open {
-                self.strip.track(
-                    self.current_page(),
-                    self.total_pages(),
-                    self.area.strip_height(),
-                );
+        let visual_frame = if self.visual.is_some() {
+            self.paint_visual(bucket, last_after_upload, window, cx)
+        } else {
+            self.session.visual_pages = Default::default();
+            if let Some(id) = self.displayed_build() {
+                self.paint_document(id, bucket, strip_hovered, now, window, cx);
+            } else {
+                // Collect cancelled completions even while the project is closed.
+                self.engine.pump();
             }
-            for i in self
-                .strip
-                .rows(self.total_pages(), self.area.strip_height(), false)
-            {
-                if let Some(key) = self.images.thumbnail(i + 1) {
-                    self.engine.pin(key);
-                }
-            }
-            self.issue_demand(id, bucket);
-            self.engine.pump();
-            self.images.promote(&mut self.engine, id, self.nav.epoch);
-            window.with_content_mask(
-                Some(ContentMask {
-                    bounds: self.area.paper,
-                }),
-                |window| {
-                    for i in visible {
-                        let page = i as u32 + 1;
-                        let Some(device) = self.nav.layout.device_page(i, v, scale, origin) else {
-                            continue;
-                        };
-                        let Some(region) = device.intersection(v, scale) else {
-                            continue;
-                        };
-                        let paper = Bounds::new(
-                            point(
-                                px((origin.0 + device.x / scale) as f32),
-                                px((origin.1 + device.y / scale) as f32),
-                            ),
-                            size(
-                                px(device.full.width as f32 / scale as f32),
-                                px(device.full.height as f32 / scale as f32),
-                            ),
-                        );
-                        self.paint_page(window, id, page, device.full, paper, region);
-                        if self.nav.beacon.is_some_and(|mark| mark.page_1based == page) {
-                            self.paint_beacon(window, paper, now, cx);
-                        }
-                    }
-                    if let Some(t) = self.nav.thumb() {
-                        paint_vertical_scrollbar(
-                            window,
-                            self.area.paper,
-                            t,
-                            self.ui.text_muted,
-                            paper_hovered || self.nav.scrubbing(),
-                        );
-                    }
-                },
-            );
-            // GPUI masks are rectangular. The inside edge of this shell
-            // stroke clips zoomed paper and shadows at the rounded corners.
+            visual_paint::FrameUpdate::default()
+        };
+        if self.book.is_some() {
             window.with_content_mask(Some(ContentMask { bounds: well }), |window| {
+                if let Some(thumb) = self.nav.thumb() {
+                    paint_vertical_scrollbar(
+                        window,
+                        well,
+                        thumb,
+                        self.ui.text_muted,
+                        paper_hovered || self.nav.scrubbing(),
+                    );
+                }
+                // GPUI masks are rectangular. This stroke covers the rounded well corners.
                 let stroke = px(ROW_RADIUS * 0.5);
                 window.paint_quad(quad(
                     well.dilate(stroke),
@@ -505,16 +625,6 @@ impl PreviewCanvas {
                     Default::default(),
                 ));
             });
-            self.paint_strip(bucket, strip_hovered, window, cx);
-            if !self.nav.scrubbing()
-                && !self.engine.pending()
-                && self.engine.unresolved_native_pages().next().is_some()
-            {
-                self.images.mark_low();
-            }
-        } else {
-            // Collect cancelled completions even while the project is closed.
-            self.engine.pump();
         }
         // Keep the inner hairline above scrolling paper and shadows without
         // changing the snapped viewport used for fit, raster and hit testing.
@@ -528,11 +638,16 @@ impl PreviewCanvas {
         self.engine
             .evict_if_idle(typeditor_core::compiler::request_comemo_evict);
         // A fling or a held scrub may settle without another input sample.
-        if let Some(delay) = self.engine.cooldown() {
+        if let Some(delay) = [self.engine.cooldown(), visual_frame.cooldown]
+            .into_iter()
+            .flatten()
+            .min()
+        {
             self.schedule_wake(now, now + (delay.as_millis() as u64).max(1), cx);
         }
         // Worker completion and indexing have their own event-driven wake.
         if std::mem::take(&mut self.session.redraw)
+            || visual_frame.redraw
             || self.engine.needs_frame()
             || self.images.deferred()
             || old_low != self.images.low()
@@ -542,123 +657,85 @@ impl PreviewCanvas {
         }
     }
 
-    fn paint_backing(
+    fn paint_document(
         &mut self,
+        id: BuildId,
+        bucket: i16,
+        strip_hovered: bool,
+        now: u64,
         window: &mut Window,
-        page: u32,
-        bounds: Bounds<Pixels>,
-        region: TileRect,
-        previous: Option<Drawn>,
-        drawn: &mut Drawn,
+        cx: &mut Context<Self>,
     ) {
-        let scale = window.scale_factor();
-        let mut missing = SmallVec::<[TileRect; 4]>::new();
-        let mut requested = self.engine.visible_tiles(page).peekable();
-        if requested.peek().is_none() {
-            missing.push(region);
+        let v = self.nav.view;
+        let visible = self.nav.layout.device_candidates(v);
+        let origin = self.window_origin();
+        let scale = self.nav.scale;
+        self.images
+            .retain_shown(&mut self.engine, &self.nav, &visible, origin, self.paper);
+        if self.strip.open {
+            self.strip.track(
+                self.current_page(),
+                self.total_pages(),
+                self.area.strip_height(),
+            );
         }
-        let mut cold_native = false;
-        for key in requested {
-            let resident = self.images.resident(key) && self.engine.pin(key);
-            if !resident || !self.images.warm(key) {
-                cold_native |= resident;
-                missing.push(
-                    self.engine
-                        .whole_extent(page)
-                        .map_or(key.tile_rect, |_| region),
-                );
-            }
-        }
-        if missing.is_empty() {
-            return;
-        }
-        // Keep the cold budget for native pixels if they have arrived.
-        // Prefer already painted layers, then rank by source page extent.
-        let visual = self.engine.digest(page);
-        let mut layers = SmallVec::<[(_, _, _, _); 8]>::new();
-        let mut add = |key, source, identity| {
-            if cold_native && !self.images.warm(key) {
-                return;
-            }
-            if let Some(cost) = crate::layout::stand_in_cost(source, drawn.full) {
-                layers.push((key, source, identity, cost));
-            }
-        };
-        if let Some(current) = visual {
-            if let Some(key) = self.engine.page_backing(page) {
-                add(key, key.tile_rect, current);
-            }
-            for (key, source) in self.engine.ancestor_tiles(page) {
-                add(key, source, current);
+        for i in self
+            .strip
+            .rows(self.total_pages(), self.area.strip_height(), false)
+        {
+            if let Some(key) = self.images.thumbnail(i + 1) {
+                self.engine.pin(key);
             }
         }
-        if let Some(old) = &previous {
-            for &key in &old.keys {
-                if self.engine.visible_tiles(page).any(|k| k == key) {
-                    continue;
+        self.issue_demand(id, bucket);
+        self.engine.pump();
+        self.images.promote(&mut self.engine, id, self.nav.epoch);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: self.area.paper,
+            }),
+            |window| {
+                for i in visible {
+                    let page = i as u32 + 1;
+                    let Some(device) = self.nav.layout.device_page(i, v, scale, origin) else {
+                        continue;
+                    };
+                    let Some(region) = device.intersection(v, scale) else {
+                        continue;
+                    };
+                    let paper = Bounds::new(
+                        point(
+                            px((origin.0 + device.x / scale) as f32),
+                            px((origin.1 + device.y / scale) as f32),
+                        ),
+                        size(
+                            px(device.full.width as f32 / scale as f32),
+                            px(device.full.height as f32 / scale as f32),
+                        ),
+                    );
+                    self.paint_page(window, id, page, device.full, paper, region);
+                    if self.nav.beacon.is_some_and(|mark| mark.page_1based == page) {
+                        self.paint_beacon(window, paper, now, cx);
+                    }
                 }
-                if let Some(layer) = old.coverage.iter().find(|c| c.raster == key.page_digest) {
-                    add(key, old.source(key), layer.visual);
-                }
-            }
+            },
+        );
+        self.paint_strip(bucket, strip_hovered, window, cx);
+        if !self.nav.scrubbing()
+            && !self.engine.pending()
+            && self.engine.unresolved_native_pages().next().is_some()
+        {
+            self.images.mark_low();
         }
-        layers.sort_by(|a, b| {
-            (!self.images.warm(a.0), Some(a.2) != visual)
-                .cmp(&(!self.images.warm(b.0), Some(b.2) != visual))
-                .then_with(|| a.3.total_cmp(&b.3))
-        });
-        for (key, source, identity, _) in layers {
-            if missing.is_empty() {
-                break;
-            }
-            if drawn.keys.contains(&key) {
-                continue;
-            }
-            let tile = scaled_rect(key.tile_rect, source, drawn.full);
-            let target = tile_bounds(bounds, tile, scale);
-            let mut used = false;
-            for i in (0..missing.len()).rev() {
-                let rect = missing[i];
-                if !overlaps(tile, rect) {
-                    continue;
-                }
-                let x = tile.x.max(rect.x);
-                let y = tile.y.max(rect.y);
-                let clip = TileRect {
-                    x,
-                    y,
-                    width: (tile.x + tile.width).min(rect.x + rect.width) - x,
-                    height: (tile.y + tile.height).min(rect.y + rect.height) - y,
-                };
-                let mask = ContentMask {
-                    bounds: tile_bounds(bounds, clip, scale),
-                };
-                if window.with_content_mask(Some(mask), |window| {
-                    self.images.paint(key, target, &mut self.engine, window)
-                }) {
-                    // Consume only successful uploads. A deferred fine texture
-                    // can still fall through to an already warm ancestor.
-                    missing.swap_remove(i);
-                    uncovered(rect, clip, &mut missing);
-                    drawn.coverage.push(Coverage {
-                        rect: clip,
-                        raster: key.page_digest,
-                        visual: identity,
-                    });
-                    used = true;
-                }
-            }
-            if used {
-                drawn.keys.push(key);
-                if source != drawn.full {
-                    drawn.scaled.push((key, source));
-                }
-            }
-        }
-        if let Some(old) = previous {
-            self.images
-                .mark_superseded(old.keys.into_iter().filter(|key| !drawn.keys.contains(key)));
-        }
+    }
+
+    fn paper_fill(&self) -> Hsla {
+        rgb(if self.paper == PaperColorMode::DarkPaper {
+            self.surfaces.dark_paper_bg
+        } else {
+            self.ui.bg_paper
+        })
+        .into()
     }
 
     fn paint_page(
@@ -670,21 +747,7 @@ impl PreviewCanvas {
         bounds: Bounds<Pixels>,
         region: TileRect,
     ) {
-        let opacity = match self.mode {
-            ThemeMode::Light => 0.08,
-            ThemeMode::Dark => 0.16,
-        };
-        let shadow =
-            BoxShadow::new(px(0.), px(2.), gpui::black().opacity(opacity)).blur_radius(px(6.));
-        window.paint_drop_shadows(bounds, px(PAPER_RADIUS).into(), &[shadow]);
-        let dark = self.paper == PaperColorMode::DarkPaper;
-        let paper: Hsla = rgb(if dark {
-            self.surfaces.dark_paper_bg
-        } else {
-            self.ui.bg_paper
-        })
-        .into();
-        window.paint_quad(fill(bounds, paper).corner_radii(px(PAPER_RADIUS)));
+        paint_paper(window, bounds, self.mode, self.paper_fill());
         let Some(sequence) = self.book.as_ref().map(|b| b.snapshot.sequence) else {
             return;
         };
@@ -701,7 +764,15 @@ impl PreviewCanvas {
             inherited: false,
         };
         let previous = self.images.take_page_draw(page);
-        self.paint_backing(window, page, bounds, region, previous, &mut drawn);
+        PageRaster {
+            window,
+            engine: &mut self.engine,
+            images: &mut self.images,
+            paper: bounds,
+            region,
+            clipped: false,
+        }
+        .paint_backing(page, previous, &mut drawn);
         let mut backing_count = drawn.keys.len();
         let backing_regions = drawn.coverage.len();
         let mut complete = true;
@@ -784,9 +855,7 @@ impl PreviewCanvas {
             drawn.inherited = true;
         }
         self.images.record_page_draw(page, drawn);
-        window.paint_quad(
-            outline(bounds, gpui::black().opacity(0.09), Default::default()).corner_radii(px(2.)),
-        );
+        paint_paper_outline(window, bounds);
     }
 
     fn schedule_overlays(&mut self, now: u64, cx: &mut Context<Self>) {
@@ -933,6 +1002,7 @@ impl Render for PreviewCanvas {
             self.nav.view.zoom,
             self.tr.as_ref(),
         );
+        let overlays = self.overlays(now, frame, window, cx);
         let body = div()
             .id("preview-body")
             .bg(rgb(self.ui.bg_editor))
@@ -953,8 +1023,23 @@ impl Render for PreviewCanvas {
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                this.review_hover(Some(e.position), cx);
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.review_hover(None, cx);
+                }
+            }))
             .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
                 if let Some(pos) = e.mouse_position() {
+                    if this.review_click(pos, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.visual.is_some() {
+                        return;
+                    }
                     let (x, y) = this.local(pos);
                     if this.strip.open
                         && this.area.strip.contains(&pos)
@@ -984,7 +1069,8 @@ impl Render for PreviewCanvas {
                     }
                 }
             }))
-            .child(PaperViewport(cx.weak_entity()));
+            .child(PaperViewport(cx.weak_entity()))
+            .children(self.review_bar(window, cx));
         div()
             .id("typeditor-preview")
             .relative()
@@ -1000,7 +1086,7 @@ impl Render for PreviewCanvas {
             .text_color(rgb(self.ui.text_primary))
             .child(self.toolbar(window, cx))
             .child(body)
-            .children(self.overlays(now, frame, window, cx))
+            .children(overlays)
     }
 }
 

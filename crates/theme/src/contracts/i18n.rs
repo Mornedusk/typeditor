@@ -466,6 +466,8 @@ catalog! {
     CompareSaved => ("与已保存版本比较", "Compare with Saved Version"),
     ExitDiff => ("退出修订差异", "Exit Redline Diff"),
     DiffTitle => ("修订差异 · {file}", "Redline Diff · {file}"),
+    DiffLayoutInPlace => ("原位", "In-Place"),
+    DiffLayoutSideBySide => ("并排", "Side-by-Side"),
     DiffExportPdf => ("导出带修订标记的 PDF", "Export Marked-Up PDF"),
     DiffFailed => ("生成修订差异失败", "Could not generate the redline diff"),
     ExportFormat => ("格式", "Format"),

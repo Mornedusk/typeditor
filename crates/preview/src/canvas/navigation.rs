@@ -367,15 +367,19 @@ impl Navigation {
         )
     }
 
+    pub fn effective_mode(&self, width: f64) -> PreviewViewMode {
+        if width >= 864. {
+            self.mode
+        } else {
+            PreviewViewMode::SingleContinuous
+        }
+    }
+
     pub fn resize(&mut self, width: f64, height: f64, scale: f64) -> bool {
         let mut view = self.view;
         view.width = width;
         view.height = height;
-        view.mode = if width >= 864. {
-            self.mode
-        } else {
-            PreviewViewMode::SingleContinuous
-        };
+        view.mode = self.effective_mode(width);
         if view == self.view && scale == self.scale {
             return false;
         }

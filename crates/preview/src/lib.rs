@@ -7,4 +7,7 @@ pub mod layout;
 pub mod canvas;
 
 #[cfg(feature = "canvas")]
-pub use canvas::{CanvasEvent, DiffOverlayBanner, PreviewCanvas};
+pub use canvas::{
+    BandReviewAction, CanvasEvent, DiffLayoutMode, DiffOverlayBanner, PreviewCanvas,
+    VisualDiffInput,
+};

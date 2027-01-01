@@ -16,8 +16,8 @@ use smallvec::SmallVec;
 use typeditor_theme::{
     contracts::{MotionKind, MotionTransition, PANE_PADDING_X, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH},
     tokens::{
-        FOCUS_CLEARANCE, IconHint, field_border, focus_ring_shadow, keyboard_focus, popup_frame,
-        toggle_frame,
+        FOCUS_CLEARANCE, IconHint, METRICS, field_border, focus_ring_shadow, keyboard_focus,
+        popup_frame, toggle_frame,
     },
 };
 /// One-shot actions never acquire a pressed shape or toggle semantics.
@@ -59,6 +59,7 @@ const BANNER_BUTTON: f32 = 26.;
 const BANNER_ICON: f32 = 14.;
 const BANNER_TEXT: f32 = 12.;
 const BANNER_HEIGHT: f32 = BANNER_BUTTON + 2. * (FOCUS_CLEARANCE + BANNER_STROKE);
+const BANNER_STACKED_HEIGHT: f32 = BANNER_HEIGHT + BANNER_GAP + BANNER_BUTTON;
 static ZOOM_PRESETS: &[(&str, f64)] = &[
     ("50%", 0.5),
     ("75%", 0.75),
@@ -245,7 +246,7 @@ impl ZoomList {
 }
 
 struct BannerWidths {
-    labels: [SharedString; 4],
+    labels: SmallVec<[SharedString; 6]>,
     font: gpui::Font,
     scale: f32,
     total: Pixels,
@@ -261,9 +262,14 @@ pub(super) struct Toolbar {
     jump: Hint,
     scrub: Hint,
     banner_widths: Option<BannerWidths>,
+    review_banner_bottom: f32,
 }
 
 impl Toolbar {
+    pub(super) fn review_banner_bottom(&self) -> f32 {
+        self.review_banner_bottom
+    }
+
     pub(super) fn dismiss(&mut self) {
         self.zoom_open = false;
         self.editing = None;
@@ -278,26 +284,33 @@ impl Toolbar {
         )
     }
 
-    fn banner_label_width(&mut self, banner: &DiffOverlayBanner, window: &Window) -> Pixels {
+    fn banner_label_width(
+        &mut self,
+        banner: &DiffOverlayBanner,
+        layout_labels: Option<&[SharedString; 2]>,
+        window: &Window,
+    ) -> Pixels {
         let labels = [
             &banner.added_label,
             &banner.deleted_label,
             &banner.export_pdf_label,
             &banner.exit_label,
-        ];
+        ]
+        .into_iter()
+        .chain(layout_labels.into_iter().flatten());
         let style = window.text_style();
         let font = style.font();
         let scale = window.scale_factor();
         if let Some(cached) = &self.banner_widths
-            && cached.labels.each_ref() == labels
+            && cached.labels.iter().eq(labels.clone())
             && cached.font == font
             && cached.scale == scale
         {
             return cached.total;
         }
         let total = labels
-            .iter()
-            .map(|&label| {
+            .clone()
+            .map(|label| {
                 window
                     .text_system()
                     .shape_line(
@@ -311,7 +324,7 @@ impl Toolbar {
             })
             .sum();
         self.banner_widths = Some(BannerWidths {
-            labels: labels.map(Clone::clone),
+            labels: labels.cloned().collect(),
             font,
             scale,
             total,
@@ -354,7 +367,7 @@ impl Hint {
     }
 }
 
-/// Cache the physical page labels for the toolbar and scrubber.
+/// Cache page or comparison row labels for the toolbar and scrubber.
 #[derive(Default)]
 pub(super) struct Captions {
     current: u32,
@@ -494,6 +507,9 @@ impl PreviewCanvas {
     }
 
     fn action(&mut self, key: K, window: &mut Window, cx: &mut Context<Self>) {
+        if key == K::Thumbnails && self.visual_diff_active() {
+            return;
+        }
         self.session.bar.zoom_open = false;
         let page = self.current_page().unwrap_or(1);
         let zoom = self.nav.view.zoom;
@@ -868,7 +884,7 @@ impl PreviewCanvas {
                     .h(px(1.))
                     .bg(rgb(self.ui.border_subtle)),
             )
-            .when(plan.thumbnails, |d| {
+            .when(plan.thumbnails && !self.visual_diff_active(), |d| {
                 d.child(icon(K::Thumbnails, "icons/thumbnails.svg"))
             })
             .when(plan.navigation, |d| {
@@ -926,11 +942,24 @@ impl PreviewCanvas {
             );
         }
         let mut hint_top = 0.;
+        self.session.bar.review_banner_bottom = 0.;
         if let Some(overlay) = &self.overlay {
             if !self.session.bar.zoom_open && zoom_fade.is_none() {
-                let labels = self.session.bar.banner_label_width(&overlay.banner, window);
-                items.push(self.overlay_banner(&overlay.banner, labels, cx));
-                hint_top = BANNER_TOP + BANNER_HEIGHT + BANNER_GAP;
+                let layout_labels = self.visual_diff_active().then(|| {
+                    [K::DiffLayoutInPlace, K::DiffLayoutSideBySide]
+                        .map(|key| SharedString::new(self.tr.text(key)))
+                });
+                let labels = self.session.bar.banner_label_width(
+                    &overlay.banner,
+                    layout_labels.as_ref(),
+                    window,
+                );
+                let (element, height) =
+                    self.overlay_banner(&overlay.banner, layout_labels, labels, cx);
+                items.push(element);
+                let bottom = BANNER_TOP + height;
+                self.session.bar.review_banner_bottom = bottom - HEIGHT;
+                hint_top = bottom + BANNER_GAP;
             }
         } else {
             self.session.bar.banner_widths = None;
@@ -1003,9 +1032,10 @@ impl PreviewCanvas {
     fn overlay_banner(
         &self,
         banner: &DiffOverlayBanner,
+        layout_labels: Option<[SharedString; 2]>,
         label_width: Pixels,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, f32) {
         let left = self.area.strip.size.width + px(PANE_PADDING_X);
         let right = self.area.body.right() - self.area.paper.right()
             + px(SCROLLBAR_TRACK_WIDTH + PANE_PADDING_X);
@@ -1021,7 +1051,20 @@ impl PreviewCanvas {
             } else {
                 0.
             };
-        let show_labels = available >= px(fixed_width) + label_width;
+        let layout_chrome = if layout_labels.is_some() {
+            4. * (BANNER_GAP + METRICS.focus_ring_width) + 2. * BANNER_GAP
+        } else {
+            0.
+        };
+        let show_labels = available >= px(fixed_width + layout_chrome) + label_width;
+        let stack_layout = layout_labels.is_some() && !show_labels;
+        let height = if stack_layout {
+            BANNER_STACKED_HEIGHT
+        } else {
+            BANNER_HEIGHT
+        };
+        let mut layout = layout_labels.map(|labels| self.diff_layout_toggle(labels, cx));
+        let inline_layout = if stack_layout { None } else { layout.take() };
 
         let badge = |id: &'static str, label: &SharedString, fill| {
             div()
@@ -1067,21 +1110,12 @@ impl PreviewCanvas {
                     .icon_hint(label.clone())
             }
         };
-        popup_frame(self.mode)
-            .id("preview-overlay-banner")
-            .debug_selector(|| "preview-overlay-banner".into())
-            .absolute()
-            .top(px(BANNER_TOP))
-            .left(left)
-            .right(right)
-            .h(px(BANNER_HEIGHT))
-            .p(px(FOCUS_CLEARANCE))
+        let content = div()
             .flex()
             .items_center()
+            .h(px(BANNER_BUTTON))
+            .flex_none()
             .gap(px(BANNER_GAP))
-            .text_size(px(BANNER_TEXT))
-            .text_color(rgb(self.ui.text_primary))
-            .block_mouse_except_scroll()
             .child(
                 div()
                     .flex_1()
@@ -1118,6 +1152,7 @@ impl PreviewCanvas {
                         self.surfaces.diff_deleted,
                     )),
             )
+            .children(inline_layout)
             .child(
                 action(
                     "preview-overlay-export",
@@ -1140,8 +1175,71 @@ impl PreviewCanvas {
                     window.focus(&this.focus, cx);
                     this.exit_overlay(cx);
                 })),
-            )
-            .into_any_element()
+            );
+        let element = popup_frame(self.mode)
+            .id("preview-overlay-banner")
+            .debug_selector(|| "preview-overlay-banner".into())
+            .absolute()
+            .top(px(BANNER_TOP))
+            .left(left)
+            .right(right)
+            .h(px(height))
+            .p(px(FOCUS_CLEARANCE))
+            .flex()
+            .flex_col()
+            .gap(px(BANNER_GAP))
+            .text_size(px(BANNER_TEXT))
+            .text_color(rgb(self.ui.text_primary))
+            .block_mouse_except_scroll()
+            .child(content)
+            .children(layout)
+            .into_any_element();
+        (element, height)
+    }
+
+    fn diff_layout_toggle(
+        &self,
+        labels: [SharedString; 2],
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let options = [
+            (DiffLayoutMode::InPlace, "preview-diff-in-place"),
+            (DiffLayoutMode::SideBySide, "preview-diff-side-by-side"),
+        ];
+        div()
+            .id("preview-diff-layout")
+            .role(Role::RadioGroup)
+            .aria_label(SharedString::new(self.tr.text(K::PreviewDiff)))
+            .flex()
+            .flex_none()
+            .self_start()
+            .gap(px(BANNER_GAP))
+            .rounded(px(ROW_RADIUS))
+            .bg(rgb(self.ui.bg_editor))
+            .children(options.into_iter().zip(labels).map(|((mode, id), label)| {
+                toggle_frame(
+                    div().id(id),
+                    self.mode,
+                    self.ui.bg_editor,
+                    self.diff_layout_mode() == mode,
+                )
+                .debug_selector(move || id.into())
+                .role(Role::RadioButton)
+                .aria_label(label.clone())
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(BANNER_BUTTON))
+                .px(px(BANNER_GAP))
+                .rounded(px(ROW_RADIUS))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_diff_layout_mode(mode, cx);
+                }))
+            }))
     }
 
     fn hint_panel(&self) -> gpui::Div {
@@ -1158,7 +1256,9 @@ impl PreviewCanvas {
         } else {
             self.tr.fmt_pages(page, self.captions.total).into()
         };
-        if let Some(title) = self.book.as_ref().and_then(|book| book.chapter(page)) {
+        if !self.visual_diff_active()
+            && let Some(title) = self.book.as_ref().and_then(|book| book.chapter(page))
+        {
             format!("{pages} · {title}").into()
         } else {
             pages
@@ -1323,6 +1423,105 @@ mod menu_focus;
 mod tests {
     use super::*;
     use typeditor_theme::contracts::Locale;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn visual_diff_layout_controls_fit_the_minimum_width_in_both_locales() {
+        use crate::canvas::tests::{
+            compile_status::{frame, overlay_banner, pending},
+            snapshot,
+        };
+        use typeditor_core::diff::frame_diff;
+
+        for locale in [Locale::EnUs, Locale::ZhCn] {
+            let tr = Arc::new(I18nBundle::builtin(locale));
+            let (mut app, mut visual, canvas) = pending();
+            let mut events = app.events::<CanvasEvent, _>(&canvas);
+            let snapshot = snapshot();
+            let plan = frame_diff(&snapshot.doc, &snapshot.doc, &[], &|_| None, &|_| None);
+            let mut banner = overlay_banner("Changes to a long document title", true);
+            banner.export_pdf_label = SharedString::new(tr.text(K::DiffExportPdf));
+            banner.exit_label = SharedString::new(tr.text(K::ExitDiff));
+            canvas.update(&mut app, |view, cx| {
+                view.set_appearance(&Theme::new(view.mode), tr.clone(), true);
+                view.enter_visual_diff(
+                    VisualDiffInput {
+                        before: snapshot.clone(),
+                        after: snapshot,
+                        plan: Arc::new(plan),
+                        banner,
+                    },
+                    cx,
+                );
+            });
+            frame(&mut visual);
+            assert!(visual.debug_bounds("preview-thumbnails").is_none());
+            visual.simulate_resize(gpui::size(px(METRICS.preview_min_width), px(480.)));
+            frame(&mut visual);
+            frame(&mut visual);
+
+            let bounds =
+                |visual: &mut gpui::VisualTestContext, id| visual.debug_bounds(id).unwrap();
+            let banner = bounds(&mut visual, "preview-overlay-banner");
+            let title = bounds(&mut visual, "preview-overlay-title");
+            let added = bounds(&mut visual, "preview-overlay-added");
+            let deleted = bounds(&mut visual, "preview-overlay-deleted");
+            let export = bounds(&mut visual, "preview-overlay-export");
+            let exit = bounds(&mut visual, "preview-overlay-exit");
+            let in_place = bounds(&mut visual, "preview-diff-in-place");
+            let side_by_side = bounds(&mut visual, "preview-diff-side-by-side");
+            assert!(title.size.width > px(0.) && title.right() <= added.left());
+            assert!(added.right() <= deleted.left() && deleted.right() <= export.left());
+            assert!(export.right() <= exit.left() && exit.right() < banner.right());
+            assert!(export.bottom() <= in_place.top() && exit.bottom() <= side_by_side.top());
+            assert!(in_place.right() <= side_by_side.left());
+            assert_eq!(banner.size.height, px(BANNER_STACKED_HEIGHT));
+            visual.update(|window, cx| {
+                let view = canvas.read(cx);
+                assert_eq!(view.diff_layout_mode(), DiffLayoutMode::InPlace);
+                assert_eq!(
+                    px(view.session.bar.review_banner_bottom()),
+                    banner.bottom() - view.area.body.top()
+                );
+                let style = window.text_style();
+                for (key, segment) in [
+                    (K::DiffLayoutInPlace, in_place),
+                    (K::DiffLayoutSideBySide, side_by_side),
+                ] {
+                    let label = SharedString::new(tr.text(key));
+                    let run = style.to_run(label.len());
+                    let width = window
+                        .text_system()
+                        .shape_line(label, px(BANNER_TEXT), &[run], None)
+                        .width;
+                    let inset = px(BANNER_GAP + METRICS.focus_ring_width);
+                    assert_eq!(segment.size.height, px(BANNER_BUTTON));
+                    assert!(segment.size.width + px(1.) >= width + 2. * inset);
+                    assert!(segment.left() > banner.left() && segment.right() < banner.right());
+                    assert!(segment.bottom() < banner.bottom());
+                }
+            });
+            visual.simulate_click(side_by_side.center(), Default::default());
+            frame(&mut visual);
+            assert_eq!(bounds(&mut visual, "preview-diff-in-place"), in_place);
+            assert_eq!(
+                bounds(&mut visual, "preview-diff-side-by-side"),
+                side_by_side
+            );
+            app.read(|cx| {
+                assert_eq!(
+                    canvas.read(cx).diff_layout_mode(),
+                    DiffLayoutMode::SideBySide
+                )
+            });
+            visual.simulate_click(export.center(), Default::default());
+            frame(&mut visual);
+            assert_eq!(events.try_recv().unwrap(), CanvasEvent::ExportOverlayPdf);
+            visual.simulate_click(exit.center(), Default::default());
+            frame(&mut visual);
+            assert_eq!(events.try_recv().unwrap(), CanvasEvent::OverlayExited);
+        }
+    }
 
     #[cfg(debug_assertions)]
     #[test]

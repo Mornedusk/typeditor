@@ -1,10 +1,16 @@
 use std::fmt::Write as _;
+use typst_syntax::SyntaxKind;
+
+use super::super::math::MAX_FORMULA;
 
 /// Convert a rectangular clipboard table to Typst markup.
 pub fn convert_table(raw: &str) -> Option<String> {
     let mut lines = raw.lines();
     let first = lines.next()?;
     let second = lines.next()?;
+    if is_dollar_formula(raw.trim()) {
+        return None;
+    }
     let markdown_columns = if markdown_cells(first).is_some()
         && second.contains('-')
         && second
@@ -94,6 +100,31 @@ pub fn convert_table(raw: &str) -> Option<String> {
     }
     output.push(')');
     Some(output)
+}
+
+/// A single dollar-wrapped formula can contain tabs and physical newlines.
+fn is_dollar_formula(raw: &str) -> bool {
+    let delimiter = if raw.starts_with("$$") { "$$" } else { "$" };
+    let Some(body) = raw
+        .strip_prefix(delimiter)
+        .and_then(|rest| rest.strip_suffix(delimiter))
+    else {
+        return false;
+    };
+    if raw.len() > MAX_FORMULA || !body.contains('$') {
+        return true;
+    }
+    // Parse ambiguous inner dollars using Typst's own rules for escapes,
+    // strings and comments. A doubled wrapper needs only one pair for this.
+    let single = if delimiter == "$$" {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    matches!(
+        typst_syntax::parse(single).children().as_slice(),
+        [node] if node.kind() == SyntaxKind::Equation
+    )
 }
 
 fn has_control(row: &str) -> bool {

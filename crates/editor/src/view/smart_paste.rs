@@ -57,7 +57,8 @@ pub fn convert_latex_math(raw: &str, in_math_mode: bool) -> Option<String> {
     } else {
         return None;
     };
-    if !clipboard_body(body, whole_env, wrapper.is_some() || whole_env) {
+    let explicit_latex = whole_env || wrapper.is_some_and(|(_, right, _)| right.starts_with('\\'));
+    if !clipboard_body(body, whole_env, explicit_latex, wrapper.is_some()) {
         return None;
     }
     let emitted = convert_latex_body(body)?;
@@ -81,12 +82,18 @@ pub fn convert_latex_math(raw: &str, in_math_mode: bool) -> Option<String> {
     })
 }
 
-fn clipboard_body(mut body: &str, whole_env: bool, mut known: bool) -> bool {
+fn clipboard_body(mut body: &str, whole_env: bool, explicit_latex: bool, wrapped: bool) -> bool {
+    let body_len = body.len();
     let mut envs = 0usize;
+    let mut known = explicit_latex;
     while let Some(ch) = body.chars().next() {
         body = &body[ch.len_utf8()..];
         match ch {
             '$' => return false,
+            // Native Typst literals and comments can contain TeX-looking text.
+            '"' | '`' | '%' if !explicit_latex => return false,
+            '/' if !explicit_latex && body.starts_with(['/', '*']) => return false,
+            '^' | '_' if wrapped && body.trim_start().starts_with('{') => known = true,
             '\\' => {
                 let len = body.bytes().take_while(u8::is_ascii_alphabetic).count();
                 if len == 0 {
@@ -96,12 +103,16 @@ fn clipboard_body(mut body: &str, whole_env: bool, mut known: bool) -> bool {
                     if matches!(symbol, '(' | ')' | '[' | ']') {
                         return false;
                     }
+                    // A row break has content before it. A leading \\ can
+                    // also be a literal backslash in Typst.
+                    known |= wrapped && symbol == '\\' && body.len() + 1 < body_len;
                     body = &body[symbol.len_utf8()..];
                     continue;
                 }
                 let (command, rest) = body.split_at(len);
                 body = rest;
                 match command {
+                    "u" if !explicit_latex && body.starts_with('{') => return false,
                     "text" => {
                         // MiTeX emits math aliases for control symbols inside
                         // text, so only quote contents it preserves literally.
@@ -118,7 +129,10 @@ fn clipboard_body(mut body: &str, whole_env: bool, mut known: bool) -> bool {
                         known = true;
                         body = tail;
                     }
-                    "begin" => envs += 1,
+                    "begin" => {
+                        envs += 1;
+                        known |= body.trim_start().starts_with('{');
+                    }
                     "end" => {
                         let Some(depth) = envs.checked_sub(1) else {
                             return false;
@@ -132,6 +146,7 @@ fn clipboard_body(mut body: &str, whole_env: bool, mut known: bool) -> bool {
                                 .is_some_and(|(_, tail)| tail.trim().is_empty());
                         }
                     }
+                    "left" | "right" => known = true,
                     _ if !known => known = known_latex_command(command),
                     _ => {}
                 }
@@ -496,6 +511,38 @@ mod tests {
             Some(r"$ a &= b \ c &= d $"),
         );
         let mut compiler = Compiler::default();
+        let mut assert_compiles = |latex: &str, output: String, display| {
+            let source = Source::detached(output);
+            assert!(
+                compiler
+                    .compile(FormulaRequest {
+                        source: &source,
+                        range: 0..source.text().len(),
+                        display,
+                        provider: None,
+                        build: Default::default(),
+                        size: 16.,
+                        fg: 0,
+                        scale: 1.,
+                    })
+                    .is_some(),
+                "{latex}: {}",
+                source.text()
+            );
+        };
+        for (latex, expected, display) in [
+            (r"$\frac{1}{2} + \alpha$", "$frac(1, 2) + alpha$", false),
+            (r"\[ \sum_{k=1}^n k \]", "$ sum_(k = 1)^(n) k $", true),
+            (r"\begin{align*}a &= b\end{align*}", "$ a &= b $", true),
+            (r"$x^{2}$", "$x^(2)$", false),
+            (r"$$x_{1}$$", "$ x_(1) $", true),
+            (r"$\left(x\right)$", r"$lr(\(x \))$", false),
+            (r"$$a\\b$$", r"$ a \ b $", true),
+        ] {
+            let output = convert_latex_math(latex, false).unwrap_or_else(|| panic!("{latex}"));
+            assert_eq!(output, expected, "{latex}");
+            assert_compiles(latex, output, display);
+        }
         let environments = [
             ("align", "a &"),
             ("align*", "a &"),
@@ -529,23 +576,7 @@ mod tests {
                 "{output}"
             );
             assert!(!output.contains("aligned(") && output.contains(expected), "{output}");
-            let source = Source::detached(output);
-            assert!(
-                compiler
-                    .compile(FormulaRequest {
-                        source: &source,
-                        range: 0..source.text().len(),
-                        display: true,
-                        provider: None,
-                        build: Default::default(),
-                        size: 16.,
-                        fg: 0,
-                        scale: 1.,
-                    })
-                    .is_some(),
-                "{latex}: {}",
-                source.text()
-            );
+            assert_compiles(&latex, output, true);
         }
     }
 
@@ -559,6 +590,19 @@ mod tests {
             "Pay $5",
             "$x$ $y$",
             "$$x$$ $$y$$",
+            "$alpha$",
+            "$ x $",
+            "$sum_(k=1)^n k$",
+            "$a / b + c$",
+            "$$ x_i + 2 $$",
+            r"$\u{03B1}$",
+            r#"$ "x^{2}" $"#,
+            r"$ x /* \alpha */ $",
+            r"$\\alpha$",
+            r"$x\^{2}$",
+            r"$x\_{1}$",
+            r"x^{2}",
+            r"x_{1}",
             r"\(x\) \(y\)",
             r"\\[x\\]",
             r"$\frac{1}$",
@@ -588,7 +632,9 @@ mod tests {
 
     #[test]
     fn recursion_guards_preserve_flat_math() {
-        assert!(convert_latex_math(&format!("$ {} $", "x_i + ".repeat(64)), false).is_some());
+        let flat = "x_i + ".repeat(64);
+        assert!(convert_latex_math(&format!(r"\( {flat} \)"), false).is_some());
+        assert_eq!(convert_latex_math(&format!("$ {flat} $"), false), None);
         for raw in [
             "x".repeat(MAX_FORMULA + 1),
             format!("{}x{}", "{".repeat(49), "}".repeat(49)),
@@ -600,6 +646,7 @@ mod tests {
             format!("{}x{}", r"\(".repeat(50), r"\)".repeat(50)),
         ] {
             assert_eq!(convert_latex_math(&format!("$ {raw} $"), true), None);
+            assert_eq!(convert_latex_math(&format!(r"\( {raw} \)"), true), None);
             assert_eq!(convert_latex_body(&raw), None);
         }
     }

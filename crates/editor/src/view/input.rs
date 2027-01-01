@@ -354,9 +354,18 @@ impl EditorView {
             self.select(0, self.committed.len(), true, w, cx);
         }
     }
-    /// Paste converted text or emit an asset import request for clipboard images.
+    /// Paste clipboard text, with conversion and image imports for Typst buffers.
     pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.ime.composing {
+            return;
+        }
+        if !self.path.as_os_str().is_empty()
+            && !self
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
+        {
+            self.paste_raw(w, cx);
             return;
         }
         let Some(item) = cx.read_from_clipboard() else {

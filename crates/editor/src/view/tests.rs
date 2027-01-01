@@ -999,11 +999,16 @@ fn smart_paste_uses_math_context_and_falls_back_to_table_then_text() {
         smart_paste::convert_latex_math(math, false)
     );
     let table_content = smart_paste::convert_table(table).unwrap();
+    let dollar_cells = "$x$\tA\nB\t$y$";
+    let dollar_table =
+        "#table(\n  columns: 2,\n  table.header([\\$x\\$], [A]),\n  [B], [\\$y\\$],\n)";
     visual.update(|window, cx| {
         editor.update(cx, |view, cx| {
             for (raw, expected, mode) in [
                 (math, math_content.as_str(), SyntaxMode::Math),
                 (table, table_content.as_str(), SyntaxMode::Markup),
+                (table, table_content.as_str(), SyntaxMode::Math),
+                (dollar_cells, dollar_table, SyntaxMode::Markup),
                 ("普通文本", "普通文本", SyntaxMode::Markup),
             ] {
                 view.select_all(window, cx);
@@ -1014,6 +1019,101 @@ fn smart_paste_uses_math_context_and_falls_back_to_table_then_text() {
             }
         });
     });
+}
+
+#[test]
+fn paste_copies_native_math_to_a_distinct_document_verbatim() {
+    use typst_syntax::{RootedPath, VirtualPath, VirtualRoot};
+
+    let document = |path, text: &str| {
+        let id = RootedPath::new(VirtualRoot::Project, VirtualPath::new(path).unwrap()).intern();
+        EditorDocument::from_source(
+            path,
+            FileRev(1),
+            BuildId::default(),
+            Source::new(id, text.into()),
+        )
+    };
+    let (_, mut visual, editor) = mounted("old");
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            for raw in [
+                "$alpha$",
+                "$ x $",
+                "$sum_(k=1)^n k$",
+                "$a / b + c$",
+                " \t$$ x_i + 2 $$\n",
+                "$ a\t&= b\nc\t&= d $",
+                "$ a\t&= \"US$\"\nc\t&= d $",
+                "$ a\t&= \\$\nc\t&= d $",
+                "$ a\t&= b /* $ */\nc\t&= d $",
+                "$ a\t&= b // $\nc\t&= d $",
+                r"$\u{03B1}$",
+                r#"$ "x^{2}" $"#,
+                r"$ x /* \alpha */ $",
+            ] {
+                view.reload_document(document("source.typ", raw), cx);
+                view.select_all(window, cx);
+                view.copy(cx);
+                view.reload_document(document("destination.typ", "old"), cx);
+                view.select_all(window, cx);
+                view.paste(window, cx);
+                assert_eq!(view.snapshot(), raw);
+                view.history_step(true, window, cx);
+                assert_eq!(view.snapshot(), "old");
+            }
+        });
+    });
+}
+
+#[test]
+fn paste_uses_the_reloaded_path_and_preserves_mixed_clipboard_text_in_other_files() {
+    let (mut app, mut visual, editor) = mounted("old");
+    let mut drops = app.events::<EditorAssetDrop, _>(&editor);
+    let tsv = "Name\tValue\r\n猫\t10\r\n";
+    let markdown = "| Name | Value |\n| --- | --- |\n| 猫 | 10 |\n";
+    let latex = r" $\frac{1}{2}$ ";
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            for path in ["data.tsv", "refs.bib", "scratch", "notes.TYP", ""] {
+                view.reload_document(
+                    EditorDocument::from_source(
+                        path,
+                        FileRev(1),
+                        BuildId::default(),
+                        Source::detached("old"),
+                    ),
+                    cx,
+                );
+                if matches!(path, "notes.TYP" | "") {
+                    view.select_all(window, cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(latex.into()));
+                    view.paste(window, cx);
+                    assert_eq!(view.snapshot(), "$frac(1, 2)$", "{path:?}");
+                    assert_eq!(view.revision(), FileRev(2));
+                    continue;
+                }
+                for raw in [tsv, markdown, latex] {
+                    view.select_all(window, cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(raw.into()));
+                    view.paste(window, cx);
+                    assert_eq!(view.snapshot(), raw, "{path:?}");
+                    view.history_step(true, window, cx);
+                    assert_eq!(view.snapshot(), "old");
+                }
+                cx.write_to_clipboard(ClipboardItem {
+                    entries: vec![
+                        clipboard_paths(&["figure.png"]),
+                        latex.to_owned().into(),
+                        ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, vec![1])),
+                    ],
+                });
+                view.paste(window, cx);
+                assert_eq!(view.snapshot(), latex, "{path:?}");
+            }
+        });
+    });
+    assert!(drops.try_recv().is_err());
 }
 
 #[test]

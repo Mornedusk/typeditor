@@ -80,7 +80,8 @@ pub(super) struct State {
     snapshot: Option<Arc<semantic::Publication>>,
     config: ConcealmentConfig,
     // A decoration-only request during IME leaves cursor metadata pending.
-    parsed: Option<(FileRev, Range<usize>, Option<usize>)>,
+    generation: u64,
+    parsed: Option<(u64, Range<usize>, Option<usize>)>,
     desired: Option<Range<usize>>,
     viewport: Range<usize>,
     ready: Option<(Range<usize>, u32)>,
@@ -133,6 +134,7 @@ impl State {
         self.parsed = None;
     }
     pub fn edit(&mut self, edit: &buffer::EditShift, cx: &mut App) {
+        self.generation = self.generation.wrapping_add(1);
         self.refresh();
         self.incomplete.retain_mut(|r| edit.range(r));
         let first = self
@@ -537,7 +539,7 @@ impl EditorView {
         let range = analysis_range(src, &visible, first..last + 1);
         let cursor = self.selection().head_utf8;
         let request = (
-            self.rev,
+            self.analysis.generation,
             range.clone(),
             (!self.ime.composing).then_some(cursor),
         );
@@ -563,9 +565,15 @@ impl EditorView {
         let need_visual = !self.ime.composing
             && state.ready.as_ref() != Some(&(range.clone(), self.scale.to_bits()))
             && state.active.is_none();
-        if state.parsed.as_ref().is_some_and(|(rev, window, head)| {
-            *rev == self.rev && *window == range && (self.ime.composing || *head == Some(cursor))
-        }) && !need_visual
+        if state
+            .parsed
+            .as_ref()
+            .is_some_and(|(generation, window, head)| {
+                *generation == state.generation
+                    && *window == range
+                    && (self.ime.composing || *head == Some(cursor))
+            })
+            && !need_visual
             && mini.is_none()
         {
             return;
@@ -580,6 +588,7 @@ impl EditorView {
             visible: exposed(range.clone(), &self.decorations.folded),
         };
         let epoch = self.document_epoch;
+        let generation = state.generation;
         let id = self.id;
         let text = self.snapshot();
         let dirty = std::mem::take(&mut self.dirty);
@@ -631,7 +640,7 @@ impl EditorView {
                 if let Some(lines) = &result.reparsed {
                     this.chrome.map.invalidate(lines);
                 }
-                if this.rev != result.request.rev {
+                if this.analysis.generation != generation {
                     if mini.is_some() {
                         cx.background_spawn(async move { drop(mini) }).detach();
                     }
@@ -706,8 +715,8 @@ impl EditorView {
         state.active = Some(stop.clone());
         let mut compiler = state.compiler.take();
         let build = self.build;
-        let rev = self.rev;
-        let snapshot = state.snapshot_for(build, self.id, rev).cloned();
+        let generation = state.generation;
+        let snapshot = state.snapshot_for(build, self.id, self.rev).cloned();
         let provider = state.provider.clone();
         let current_provider = provider.clone();
         let scale = self.scale;
@@ -773,7 +782,7 @@ impl EditorView {
                     state.compiler = compiler;
                     if !stop.load(Ordering::Acquire)
                         && !this.ime.composing
-                        && this.rev == rev
+                        && state.generation == generation
                         && this.build == build
                         && state.desired.as_ref() == Some(&key.0)
                         && this.scale.to_bits() == key.1

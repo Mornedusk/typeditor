@@ -610,7 +610,7 @@ fn inline_diff_projection_click_rebase_and_undo() {
             view.projection.viewport.right() - gpui::px(120.),
             *top + gpui::px(14.),
         );
-        assert_eq!(view.review_action(pt), Some((1, true)));
+        assert_eq!(view.review_action(pt), Some(diff::ReviewControl::Accept(1)));
         pt
     });
     visual.simulate_click(target, Default::default());

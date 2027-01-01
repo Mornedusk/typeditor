@@ -212,7 +212,7 @@ impl EditorView {
         self.ide.actions.available
             && self.focus.is_focused(w)
             && !self.ime.composing
-            && self.review.0.is_empty()
+            && self.review.is_empty()
             && self.ide.actions.key.as_ref() == Some(&(self.rev, self.selected_range()))
     }
 
@@ -581,7 +581,7 @@ impl EditorView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.ime.composing || !self.focus.is_focused(w) || !self.review.0.is_empty() {
+        if self.ime.composing || !self.focus.is_focused(w) || !self.review.is_empty() {
             return None;
         }
         let key = (self.rev, self.selected_range());

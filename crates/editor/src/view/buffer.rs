@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::VecDeque;
 
+mod sparse;
+
 type Ends = (usize, usize);
 
 #[derive(Clone, Copy)]
@@ -10,6 +12,7 @@ pub(super) enum SelectionOrigin {
     Programmatic,
     User,
     Click,
+    External,
 }
 
 /// A copied interval between replacements. The VFS sees one bounding
@@ -172,12 +175,14 @@ impl Change {
 /// complete transaction may move it, after checking every participant.
 enum Entry {
     Local(Change),
+    Sparse(sparse::Change),
     Workspace(u64),
 }
 impl Entry {
     fn weight(&self) -> usize {
         match self {
             Self::Local(c) => c.weight(),
+            Self::Sparse(c) => c.weight(),
             Self::Workspace(_) => 0,
         }
     }
@@ -213,8 +218,11 @@ pub(super) struct History {
 }
 impl History {
     fn push(&mut self, c: Change) {
+        self.record(Entry::Local(c));
+    }
+    fn record(&mut self, entry: Entry) {
         self.redo.clear();
-        self.append(Entry::Local(c));
+        self.append(entry);
     }
     fn append(&mut self, entry: Entry) {
         self.bytes += entry.weight();
@@ -232,19 +240,15 @@ impl History {
             self.redo.last()
         }
     }
-    fn step(&mut self, undo: bool) -> Option<Change> {
-        let Entry::Local(c) = self.top(undo)? else {
-            return None;
-        };
-        let change = c.clone();
+    fn step(&mut self, undo: bool) {
         if undo {
-            self.bytes -= change.weight();
-            self.redo.push(self.undo.pop_back()?);
-        } else {
-            let entry = self.redo.pop()?;
+            if let Some(entry) = self.undo.pop_back() {
+                self.bytes -= entry.weight();
+                self.redo.push(entry);
+            }
+        } else if let Some(entry) = self.redo.pop() {
             self.append(entry);
         }
-        Some(change)
     }
     fn accept(&mut self, action: WorkspaceHistoryAction, change: Change) {
         use WorkspaceHistoryAction::*;
@@ -440,14 +444,26 @@ impl EditorView {
         if self.ime.composing {
             return;
         }
-        if let Some(change) = self.history.step(undo) {
-            self.commit(&change, undo, Some(window), cx);
-        } else {
-            let transaction = match self.history.top(undo) {
-                Some(Entry::Workspace(id)) => Some(*id),
-                _ => None,
-            };
-            cx.emit(WorkspaceHistoryRequest { undo, transaction });
+        let applied = match self.history.top(undo) {
+            Some(Entry::Local(change)) => {
+                let change = change.clone();
+                self.commit(&change, undo, Some(window), cx)
+            }
+            Some(Entry::Sparse(change)) => {
+                let change = change.clone();
+                self.commit_sparse(&change, undo, None, window, cx)
+            }
+            entry => {
+                let transaction = match entry {
+                    Some(Entry::Workspace(id)) => Some(*id),
+                    _ => None,
+                };
+                cx.emit(WorkspaceHistoryRequest { undo, transaction });
+                return;
+            }
+        };
+        if applied {
+            self.history.step(undo);
         }
     }
 
@@ -524,7 +540,7 @@ impl EditorView {
         c: &Change,
         undo: bool,
         (next, (a, h)): (Rope, Ends),
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let range = c.range(undo);
@@ -533,30 +549,29 @@ impl EditorView {
         } else {
             c.inserted.clone()
         };
-        let tx = EditTxn {
-            id: self.id,
-            base_rev: self.rev,
-            new_rev: FileRev(self.rev.0 + 1),
-            range_utf8: range.clone(),
-            inserted: inserted.clone(),
-            rope_snapshot: Some(next.clone()),
-        };
-        self.dirty
-            .merge(range.start, self.committed.len() - range.end);
         let edit = EditShift {
-            removed: range.clone(),
+            removed: range,
             inserted: inserted.len(),
             gaps: c.gaps.as_deref().unwrap_or_default(),
             undo,
         };
-        if !self.review.0.is_empty() {
+        self.commit_splice(&edit, next, h, cx);
+        self.emit_splice(edit.removed, inserted, cx);
+        self.finish_commit((a, h), !undo, false, window, cx);
+    }
+
+    fn commit_splice(&mut self, edit: &EditShift, next: Rope, head: usize, cx: &mut Context<Self>) {
+        let range = edit.removed.clone();
+        self.dirty
+            .merge(range.start, self.committed.len() - range.end);
+        if !self.review.is_empty() {
             self.chrome.action_hover = None;
-            self.review.edit(&edit, |at| {
+            self.review.edit(edit, |at| {
                 self.projection.forget_proposal(&self.committed, at);
             });
         }
         self.chrome.map.edit(&self.committed, range.clone(), &next);
-        self.clusters.edit(range.clone(), inserted.len(), &next);
+        self.clusters.edit(range.clone(), edit.inserted, &next);
         self.projection.edit(&self.committed, range, &next);
         self.decorations.folded.retain_mut(|r| edit.range(r));
         self.decorations.spans.retain_mut(|s| edit.syntax(s));
@@ -568,19 +583,52 @@ impl EditorView {
         let delta = next.lines_len() as isize - self.committed.lines_len() as isize;
         edit.folds(&mut self.decorations.folds, &self.committed, delta);
         self.decorations.diagnostics_serial += 1;
-        Arc::make_mut(&mut self.decorations.diagnostics).edit(&edit, delta, &next);
-        self.analysis.edit(&edit, cx);
-        self.find.edit(&edit, &next, h);
-        self.rev = tx.new_rev;
+        Arc::make_mut(&mut self.decorations.diagnostics).edit(edit, delta, &next);
+        self.analysis.edit(edit, cx);
+        self.find.edit(edit, &next, head);
         self.committed = next;
+    }
+
+    fn emit_splice(
+        &mut self,
+        range_utf8: Range<usize>,
+        inserted: Arc<str>,
+        cx: &mut Context<Self>,
+    ) {
+        let base_rev = self.rev;
+        self.rev = FileRev(base_rev.0 + 1);
+        cx.emit(EditorEvent::Committed(EditTxn {
+            id: self.id,
+            base_rev,
+            new_rev: self.rev,
+            range_utf8,
+            inserted,
+            rope_snapshot: Some(self.committed.clone()),
+        }));
+    }
+
+    fn finish_commit(
+        &mut self,
+        (a, h): Ends,
+        typed: bool,
+        external: bool,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.schedule_find(cx);
-        cx.emit(EditorEvent::Committed(tx));
         self.pulse = None;
         self.goal_x = None;
-        self.select_source(a, h, !self.format.applying, window.as_deref_mut(), cx);
+        let origin = if external {
+            SelectionOrigin::External
+        } else if self.format.applying {
+            SelectionOrigin::Programmatic
+        } else {
+            SelectionOrigin::User
+        };
+        self.apply_selection(a, h, origin, window.as_deref_mut(), cx);
         if let Some(window) = window {
             window.notify_text_input_changed(&self.focus);
-            if !undo && !self.format.applying {
+            if typed && !self.format.applying {
                 self.typed(window, cx);
             }
         } else {
@@ -635,7 +683,9 @@ impl EditorView {
         self.cursor_serial = self.cursor_serial.wrapping_add(1);
         self.ide.dismiss(cx);
         self.follow = None;
-        self.projection.reveal(h, false);
+        if !matches!(origin, SelectionOrigin::External) {
+            self.projection.reveal(h, false);
+        }
         if let Some(window) = window {
             window.notify_text_selection_changed(&self.focus);
         } else {
@@ -653,7 +703,7 @@ impl EditorView {
                 cx.emit(EditorEvent::SelectionChanged(self.selection));
             }
             // A deliberate repeat click also resumes preview following.
-            if !matches!(origin, SelectionOrigin::Programmatic) {
+            if matches!(origin, SelectionOrigin::User | SelectionOrigin::Click) {
                 self.pulse = None;
                 let serial = self.cursor_serial;
                 self.follow = Some(cx.spawn(async move |view, cx| {
@@ -806,13 +856,19 @@ mod tests {
         let (next, sel) = c.apply(&initial, false).unwrap();
         history.push(c);
         assert_eq!(sel, (6, 6));
-        let (old, sel) = history.step(true).unwrap().apply(&next, true).unwrap();
+        let Some(Entry::Local(undo)) = history.top(true) else {
+            panic!("missing undo entry");
+        };
+        let (old, sel) = undo.apply(&next, true).unwrap();
+        history.step(true);
         assert_eq!(sel, (7, 3));
         assert_eq!(old, initial);
-        assert_eq!(
-            history.step(false).unwrap().apply(&old, false).unwrap().0,
-            next
-        );
+        let Some(Entry::Local(redo)) = history.top(false) else {
+            panic!("missing redo entry");
+        };
+        assert_eq!(redo.apply(&old, false).unwrap(), (next, (6, 6)));
+        history.step(false);
+        assert!(matches!(history.top(true), Some(Entry::Local(_))));
     }
     #[test]
     fn caret_and_crossing_selection_expand_transiently() {

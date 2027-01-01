@@ -538,7 +538,6 @@ impl EditorView {
         };
         let selection = query.in_selection.clone();
         let regex = query.use_regex;
-        let revision = self.rev;
         let generation = self.find.generation;
         let text = self.committed.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -561,7 +560,7 @@ impl EditorView {
                     return;
                 }
                 state.running = None;
-                if this.rev == revision
+                if !cancel.load(Relaxed)
                     && state.generation == generation
                     && let Some(hits) = hits
                     && let Some(pending) = state.pending.take()

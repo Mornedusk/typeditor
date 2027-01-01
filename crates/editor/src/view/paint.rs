@@ -1,7 +1,9 @@
 //! The viewport is a single GPUI element. Prepaint resolves geometry once;
 //! mouse hits, platform input bounds and painting all see this generation.
 use super::{
-    EditorView, FormatStatus, InlineDiffHunk, Palette, SelectionAnchor, TextKey, diagnostics,
+    EditorView, FormatStatus, InlineDiffHunk, Palette, ReviewHunkAction, RopeExt, SelectionAnchor,
+    TextKey, diagnostics,
+    diff::ReviewControl,
     projection::{Ink, Row, RowKind},
 };
 use gpui::{
@@ -252,11 +254,20 @@ fn fragments(row: &Row, range: &Range<usize>, mut emit: impl FnMut(f32, f32)) {
     }
 }
 
-fn action_box(viewport: Bounds<Pixels>, top: Pixels, index: usize) -> Bounds<Pixels> {
-    let width = px(82.).min(viewport.size.width * 0.5);
+pub(super) fn action_box(
+    viewport: Bounds<Pixels>,
+    top: Pixels,
+    index: usize,
+    count: usize,
+) -> Bounds<Pixels> {
+    let gutter = px(4.);
+    let width = px(88.).min((viewport.size.width - gutter).max(px(0.)) / count as f32);
     Bounds::new(
-        point(viewport.right() - width * (2 - index) as f32, top + px(2.)),
-        size(width, px(24.)),
+        point(
+            viewport.right() - width * (count - index) as f32,
+            top + px(1.),
+        ),
+        size((width - gutter).max(px(0.)), px(24.)),
     )
 }
 
@@ -305,21 +316,38 @@ impl EditorView {
         })
     }
 
-    pub(super) fn review_action(&self, p: gpui::Point<Pixels>) -> Option<(u64, bool)> {
-        if self.ime.composing || self.review.0.is_empty() || !self.projection.viewport.contains(&p)
-        {
+    pub(super) fn review_action(&self, p: gpui::Point<Pixels>) -> Option<ReviewControl> {
+        if self.ime.composing || self.review.is_empty() || !self.projection.viewport.contains(&p) {
             return None;
         }
         for (row, top) in self.projection.rows() {
             if let RowKind::Actions(id) = row.kind {
-                for i in 0..2 {
-                    if action_box(self.projection.viewport, top, i).contains(&p) {
-                        return Some((id, i == 0));
+                let controls = self.review_controls(id);
+                let count = controls.clone().count();
+                for (i, action) in controls.enumerate() {
+                    let area = action_box(self.projection.viewport, top, i, count);
+                    if area.size.width > px(0.) && area.contains(&p) {
+                        return Some(action);
                     }
                 }
             }
         }
         None
+    }
+
+    fn review_controls(&self, id: u64) -> impl Iterator<Item = ReviewControl> + Clone + use<> {
+        use ReviewControl::{Accept, Applied, Reject};
+        use ReviewHunkAction::{Comment, Keep, Revert};
+        let buttons = if self.applied_diff_hunks().is_empty() {
+            [Some(Accept(id)), Some(Reject(id)), None]
+        } else {
+            [
+                Some(Applied(Keep(id))),
+                Some(Applied(Revert(id))),
+                Some(Applied(Comment(id))),
+            ]
+        };
+        buttons.into_iter().flatten()
     }
 
     fn paint_viewport(
@@ -350,7 +378,8 @@ impl EditorView {
             pulse_row: pulse
                 .and_then(|(byte, alpha)| projection.bounds(byte).map(|b| (b.top(), alpha))),
             font_size: px(self.palette.metrics.editor_font_size),
-            reviewing: !self.review.0.is_empty() && !self.ime.composing,
+            reviewing: !self.review.is_empty() && !self.ime.composing,
+            painting_applied: !self.applied_diff_hunks().is_empty() && !self.ime.composing,
         };
         let content = ContentPaint {
             frame: &frame,
@@ -381,7 +410,9 @@ impl EditorView {
         let mut pending_content = None;
         for (row, top) in projection.rows() {
             let next_content = if let RowKind::Actions(id) = row.kind {
-                self.paint_review_actions(row, id, viewport, top, window, cx);
+                window.with_content_mask(Some(mask), |window| {
+                    self.paint_review_actions(row, id, viewport, top, window, cx);
+                });
                 None
             } else {
                 let geom = RowPaint { row, top, x };
@@ -434,6 +465,7 @@ impl EditorView {
         let GutterRow {
             active,
             numbered,
+            inserted,
             deleted,
             diagnostic,
         } = gutter;
@@ -471,7 +503,6 @@ impl EditorView {
             );
             window.paint_quad(fill(bar, glow.opacity(alpha)).corner_radii(px(1.5)));
         }
-        let inserted = row.kind == RowKind::Inserted;
         if inserted || deleted {
             let (bg, tint, sign) = if inserted {
                 (surfaces.diff_inserted, ui.diagnostic_success, "+")
@@ -491,7 +522,7 @@ impl EditorView {
             ));
             let sign = row.sign.get_or_init(|| {
                 let mut run = window.text_style().to_run(sign.len());
-                run.color = rgb(tint).into();
+                run.color = rgb(ui.text_primary).into();
                 Box::new(
                     window
                         .text_system()
@@ -533,7 +564,7 @@ impl EditorView {
             };
             let mut run = window.text_style().to_run(label.len());
             run.font = font.clone();
-            run.color = rgb(if active {
+            run.color = rgb(if active || inserted || deleted {
                 ui.text_primary
             } else {
                 surfaces.gutter_line_number
@@ -586,35 +617,56 @@ impl EditorView {
         window: &mut Window,
         cx: &mut App,
     ) {
+        use ReviewControl::{Accept, Applied, Reject};
+        use ReviewHunkAction::{Comment, Keep, Revert};
         let ui = self.palette.ui;
-        for (i, (key, glyph, color)) in [
-            (TextKey::AcceptHunk, "✓", ui.diagnostic_success),
-            (TextKey::RejectHunk, "×", ui.diagnostic_error),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let area = action_box(viewport, top, i);
-            if self.chrome.action_hover == Some((id, i == 0)) {
-                window.paint_quad(fill(area, Hsla::from(rgb(color)).opacity(0.13)));
+        let controls = self.review_controls(id);
+        let count = controls.clone().count();
+        for (i, action) in controls.enumerate() {
+            let area = action_box(viewport, top, i, count);
+            if area.size.width <= px(0.) {
+                continue;
             }
-            let label = row.labels[i].get_or_init(|| {
-                let text = format!("{glyph} {}", self.strings.text(key));
-                let mut run = window.text_style().to_run(text.len());
-                run.color = rgb(color).into();
-                Box::new(
-                    window
-                        .text_system()
-                        .shape_line(text.into(), px(13.), &[run], None),
-                )
-            });
-            paint_text(
-                label,
-                area.center().x - label.width * 0.5,
-                area.center().y + (label.ascent - label.descent) * 0.5,
-                window,
-                cx,
+            let background = if self.chrome.action_hover == Some(action) {
+                ui.bg_elevated
+            } else {
+                ui.bg_editor
+            };
+            window.paint_quad(fill(area, rgb(background)).corner_radii(px(ROW_RADIUS)));
+            window.paint_quad(
+                outline(area, rgb(ui.border_subtle), Default::default())
+                    .corner_radii(px(ROW_RADIUS)),
             );
+            let label = row.labels[i].get_or_init(|| {
+                let chinese = self.strings.locale().tag().starts_with("zh");
+                let text = match action {
+                    Accept(_) => self.strings.text(TextKey::AcceptHunk),
+                    Reject(_) => self.strings.text(TextKey::RejectHunk),
+                    Applied(Keep(_)) if chinese => "保留",
+                    Applied(Keep(_)) => "Keep",
+                    Applied(Revert(_)) if chinese => "还原",
+                    Applied(Revert(_)) => "Revert",
+                    Applied(Comment(_)) if chinese => "评论",
+                    Applied(Comment(_)) => "Comment",
+                };
+                let mut run = window.text_style().to_run(text.len());
+                run.color = rgb(ui.text_primary).into();
+                Box::new(window.text_system().shape_line(
+                    text.to_owned().into(),
+                    px(13.),
+                    &[run],
+                    None,
+                ))
+            });
+            window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+                paint_text(
+                    label,
+                    area.center().x - label.width * 0.5,
+                    area.center().y + (label.ascent - label.descent) * 0.5,
+                    window,
+                    cx,
+                );
+            });
         }
     }
 
@@ -640,6 +692,7 @@ struct ViewportPaint {
     pulse_row: Option<(Pixels, f32)>,
     font_size: Pixels,
     reviewing: bool,
+    painting_applied: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -665,6 +718,7 @@ impl RowPaint<'_> {
 struct GutterRow<'a> {
     active: bool,
     numbered: bool,
+    inserted: bool,
     deleted: bool,
     diagnostic: Option<&'a DiagnosticItem>,
 }
@@ -704,7 +758,8 @@ impl<'a> ContentPaint<'a> {
                 GutterRow {
                     active,
                     numbered: false,
-                    deleted: false,
+                    inserted: row.kind == RowKind::Inserted,
+                    deleted: row.kind == RowKind::Deleted,
                     diagnostic: None,
                 },
                 None,
@@ -735,9 +790,15 @@ impl<'a> ContentPaint<'a> {
                 && r.end > row.source.start
                 && (r.start < row.source.end || row.end_of_line && r.start == row.source.end)
         });
+        let inserted = self.frame.painting_applied
+            && self.review.applied_in_line(
+                self.committed.line_start_offset(row.lines.start)
+                    ..self.committed.line_start_offset(row.lines.end),
+            );
         let gutter = GutterRow {
             active,
             numbered,
+            inserted,
             deleted,
             diagnostic: diagnostic.filter(|_| numbered && !(active && bulb_visible())),
         };

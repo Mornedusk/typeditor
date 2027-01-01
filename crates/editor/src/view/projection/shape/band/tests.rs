@@ -1,6 +1,8 @@
 use super::*;
 use crate::view::{
-    BuildId, EditorDocument, EditorView, FileRev, Source, projection::SourceProjection,
+    AppliedInlineHunk, BuildId, EditorDocument, EditorView, FileRev, Source,
+    projection::{RowKind, SourceProjection},
+    tests::mounted,
 };
 use gpui::{AppContext, Bounds, Context, TestAppContext, Window, point, px, size};
 use unicode_segmentation::UnicodeSegmentation;
@@ -58,6 +60,151 @@ fn round_trip(p: &SourceProjection, byte: usize) {
         "{byte} {b:?}"
     );
     assert_eq!(p.hit(point(b.left(), b.center().y)), byte);
+}
+
+#[test]
+fn applied_deletion_seeks_bounded_windows_through_middle_and_end() {
+    let (_, mut visual, editor) = mounted("current\nsecond\nthird");
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            let half = 20_000;
+            let mut old = "old\n".repeat(half);
+            old.push_str(&"界".repeat(300_000));
+            old.push('\n');
+            old.push_str(&"old\r\n".repeat(half));
+            view.set_applied_diff(
+                vec![AppliedInlineHunk {
+                    id: 7,
+                    current_utf8: 0..7,
+                    baseline_removed: old,
+                }],
+                w,
+                cx,
+            );
+            let mut p = std::mem::take(&mut view.projection);
+            let font = p.font.clone().expect("mounted font");
+            let bounds = view.ide.bounds.expect("mounted bounds");
+            p.layout(view, bounds, font.clone(), w);
+            assert_eq!(p.scroll_y, 0.);
+            assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted));
+            let step = p.frame[0].review.prefix_height() / (2 * half + 1) as f64;
+            let resets = p.tree.resets;
+            let source = Rc::as_ptr(&p.frame[0].source);
+
+            p.scroll(0., (half as f64 * step + 0.25) as f32);
+            SHAPED_BYTES.set(0);
+            p.layout(view, bounds, font.clone(), w);
+            let shaped = SHAPED_BYTES.get();
+            assert!(shaped > 50 && shaped < 8192, "{shaped} baseline bytes");
+            assert_eq!(Rc::as_ptr(&p.frame[0].source), source);
+            let (row, top) = p.rows().next().expect("mid-deletion row");
+            assert!(row.kind == RowKind::Deleted);
+            assert!(row.width > 100.);
+            assert_eq!(p.hit(point(p.viewport.left(), top + px(2.))), 0);
+            assert_eq!(p.minimap_first(view.text()), half);
+            assert_eq!(p.minimap_row_start(view.text(), half), 0);
+            let anchor = p.external_anchor().expect("logical anchor in virtual rows");
+            assert_eq!(anchor.0, 0);
+            let middle = p.scroll_y;
+            p.reveal(15, true);
+            p.restore_external_anchor(Some(anchor));
+            p.layout(view, bounds, font.clone(), w);
+            assert!((p.scroll_y - middle).abs() < 0.01);
+            assert_eq!(SHAPED_BYTES.get(), shaped);
+
+            p.scrub(1.);
+            p.layout(view, bounds, font.clone(), w);
+            let source = p.bounds(3).expect("source after deletion");
+            let action = p
+                .rows()
+                .find(|(r, _)| r.kind == RowKind::Actions(7))
+                .expect("review actions");
+            assert_eq!(action.0.height, 26.);
+            assert_eq!(source.bottom(), action.1);
+            assert_eq!(p.hit(point(source.left(), action.1 + px(2.))), 7);
+            assert_eq!(
+                p.vertical_hit(point(source.left(), action.1 + px(2.)), true),
+                Some(11)
+            );
+            assert_eq!(
+                p.vertical_hit(point(source.left(), action.1 + px(2.)), false),
+                Some(3)
+            );
+            assert_eq!(p.minimap_row_start(view.text(), 2 * half + 2), 7);
+            p.scrub(0.);
+            p.layout(view, bounds, font, w);
+            assert_eq!(p.scroll_y, 0.);
+            assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted));
+            assert_eq!(p.edit_counts(), (resets, 0));
+            view.projection = p;
+        });
+    });
+}
+
+#[test]
+fn applied_review_opens_crossing_fold_and_places_boundary_and_eof_controls() {
+    let line = "alpha beta gamma delta ".repeat(8);
+    let text = format!("= Heading\n{line}\nthird\n= Next\ntail\n");
+    let start = text.find("alpha").expect("wrapped line");
+    let next = text.find("third").expect("next source line");
+    let end = text.len();
+    let (_, mut visual, editor) = mounted(&text);
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            let mut p = std::mem::take(&mut view.projection);
+            let font = p.font.clone().expect("mounted font");
+            let bounds = Bounds::new(point(px(17.), px(31.)), size(px(275.), px(720.)));
+            view.soft_wrap = true;
+            view.decorations.folded.push(start - 1..next + 3);
+            p.invalidate();
+            p.layout(view, bounds, font.clone(), w);
+            assert_eq!(p.joined.as_slice(), std::slice::from_ref(&(0..3)));
+            view.projection = p;
+            view.set_applied_diff(
+                vec![
+                    AppliedInlineHunk {
+                        id: 1,
+                        current_utf8: start..next,
+                        baseline_removed: "first\r\n".into(),
+                    },
+                    AppliedInlineHunk {
+                        id: 2,
+                        current_utf8: next..next,
+                        baseline_removed: "\n".into(),
+                    },
+                    AppliedInlineHunk {
+                        id: 3,
+                        current_utf8: end..end,
+                        baseline_removed: "last".into(),
+                    },
+                ],
+                w,
+                cx,
+            );
+            let mut p = std::mem::take(&mut view.projection);
+            p.layout(view, bounds, font, w);
+            assert!(p.joined.is_empty());
+            assert!(p.frame[1].source_rows().len() > 2);
+            for (line, id) in [(1, 1), (2, 2), (5, 3)] {
+                let g = &p.frame[line];
+                assert_eq!(g.review.deleted().len(), 1);
+                assert_eq!(g.review.actions().len(), 1);
+                let deleted = &g.review.deleted()[0];
+                let action = &g.review.actions()[0];
+                let source = g.source_rows();
+                let source_end = source.last().expect("source after deletion");
+                assert_eq!(deleted.source.start, source[0].source.start);
+                assert_eq!(action.source.start, source_end.source.end);
+                assert_eq!(action.kind, RowKind::Actions(id));
+            }
+            assert_eq!(p.frame[1].review.deleted()[0].pieces.len(), 1);
+            assert!(p.frame[2].review.deleted()[0].pieces.is_empty());
+            round_trip(&p, start + 17);
+            round_trip(&p, next + 2);
+            round_trip(&p, end);
+            view.projection = p;
+        });
+    });
 }
 
 #[test]
@@ -309,7 +456,7 @@ fn whole_line_splice_reuses_rebased_suffix_glyphs_and_hit_stops() {
         view.set_soft_wrap(true, w, cx);
         draw(view, w, 500.);
         let at = view.text().line_start_offset(2);
-        let retained = Rc::as_ptr(&view.projection.frame[2]);
+        let retained = Rc::as_ptr(&view.projection.frame[2].source);
         let paste = "新增\n";
         for (end, insert, line) in [(at, paste, 3), (at + paste.len(), "", 2)] {
             assert!(view.insert_text(Some(at..end), insert, w, cx));
@@ -320,13 +467,13 @@ fn whole_line_splice_reuses_rebased_suffix_glyphs_and_hit_stops() {
                 .iter()
                 .find(|g| g.first == line)
                 .unwrap();
-            assert_eq!(Rc::as_ptr(group), retained);
+            assert_eq!(Rc::as_ptr(&group.source), retained);
             assert_eq!(group.band, start..start + 5);
             assert_eq!(group.rows[0].lines, line..line + 1);
             assert_eq!(group.rows[0].source, start..start + 5);
             assert_eq!(group.rows[0].pieces[0].source, start..start + 5);
             draw(view, w, 500.);
-            assert_eq!(Rc::as_ptr(&view.projection.frame[line]), retained);
+            assert_eq!(Rc::as_ptr(&view.projection.frame[line].source), retained);
             round_trip(&view.projection, start + 2);
         }
     });

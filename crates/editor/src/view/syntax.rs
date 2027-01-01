@@ -55,7 +55,7 @@ impl Parser {
         changes: text::Unchanged,
     ) -> (Analysis, Option<Vec<FoldRange>>) {
         let mut reparsed = None;
-        let changed = self.rev != Some(request.rev) || self.source.is_none();
+        let changed = changes.is_dirty() || self.rev.is_none() || self.source.is_none();
         if self.rev.is_none() || self.source.is_none() {
             self.starts.clear();
             self.regions.clear();

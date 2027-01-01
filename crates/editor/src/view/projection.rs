@@ -1,5 +1,6 @@
 //! Reversible source projection. The row tree stores compact estimates and
 //! measurements. Only the viewport retains shaped text and vector resources.
+mod review;
 pub(super) mod shape;
 mod tree;
 #[cfg(test)]
@@ -100,7 +101,10 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
     });
     outermost(result);
     if !view.ime.composing {
-        result.retain(|r| view.review.touching(r.source.clone()).is_empty());
+        result.retain(|r| {
+            view.review.touching(r.source.clone()).is_empty()
+                && view.review.applied_touching(r.source.clone()).is_empty()
+        });
     }
     let shift = view.display_shift();
     if !view.clusters.ranges.is_empty() {
@@ -310,11 +314,12 @@ impl Piece {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum RowKind {
     #[default]
     Source,
     Inserted,
+    Deleted,
     Actions(u64),
 }
 pub(super) struct Row {
@@ -326,13 +331,24 @@ pub(super) struct Row {
     pub height: f32,
     pub width: f32,
     pub end_of_line: bool,
-    pub labels: [OnceCell<Box<ShapedLine>>; 2],
+    pub labels: [OnceCell<Box<ShapedLine>>; 3],
     pub sign: OnceCell<Box<ShapedLine>>,
     pub diagnostic: std::cell::RefCell<Option<Box<super::paint::DiagnosticCache>>>,
     top: f64,
 }
 
 impl Row {
+    fn rebase(&mut self, bytes: isize, lines: isize) {
+        if lines != 0 {
+            shift_range(&mut self.lines, lines);
+            self.labels = Default::default();
+        }
+        shift_range(&mut self.source, bytes);
+        for piece in &mut self.pieces {
+            shift_range(&mut piece.source, bytes);
+        }
+    }
+
     fn hit(&self, x: f32, y: f32) -> usize {
         if self.kind != RowKind::Source {
             return self.source.start;
@@ -359,6 +375,10 @@ impl Row {
     }
 }
 
+fn shift_range(range: &mut Range<usize>, delta: isize) {
+    *range = range.start.saturating_add_signed(delta)..range.end.saturating_add_signed(delta);
+}
+
 struct Group {
     replacements_epoch: Cell<u64>,
     first: usize,
@@ -375,35 +395,74 @@ impl Group {
     // Shaped glyph positions and caret stops are relative to each piece.
     // Only source coordinates and cached line numbers depend on the prefix.
     fn rebase(&mut self, bytes: isize, lines: isize) {
-        let shift = |r: &mut Range<usize>, delta| {
-            *r = r.start.saturating_add_signed(delta)..r.end.saturating_add_signed(delta);
-        };
         self.first = self.first.saturating_add_signed(lines);
-        shift(&mut self.band, bytes);
+        shift_range(&mut self.band, bytes);
         for span in &mut self.spans {
-            shift(&mut span.range_utf8, bytes);
+            shift_range(&mut span.range_utf8, bytes);
         }
         for item in &mut self.items {
-            shift(&mut item.source, bytes);
+            shift_range(&mut item.source, bytes);
         }
         for row in &mut self.rows {
-            if lines != 0 {
-                shift(&mut row.lines, lines);
-                row.labels = Default::default();
-            }
-            shift(&mut row.source, bytes);
-            for piece in &mut row.pieces {
-                shift(&mut piece.source, bytes);
-            }
+            row.rebase(bytes, lines);
         }
     }
 
+    fn source_rows(&self) -> &[Row] {
+        &self.rows[..self.rows.partition_point(|r| r.kind == RowKind::Source)]
+    }
+
     fn row(&self, offset: usize, upstream: bool) -> &Row {
-        let i = self.rows.partition_point(|r| {
-            r.kind == RowKind::Source
-                && (r.source.start < offset || (!upstream && r.source.start == offset))
+        let rows = self.source_rows();
+        let i = rows.partition_point(|r| {
+            r.source.start < offset || (!upstream && r.source.start == offset)
         });
-        &self.rows[i.saturating_sub(1)]
+        &rows[i.saturating_sub(1)]
+    }
+}
+
+struct FrameGroup {
+    source: Rc<Group>,
+    review: review::Band,
+}
+
+impl std::ops::Deref for FrameGroup {
+    type Target = Group;
+
+    fn deref(&self) -> &Self::Target {
+        &self.source
+    }
+}
+
+impl FrameGroup {
+    fn metrics(&self) -> Metrics {
+        let mut metrics = self.source.metrics;
+        metrics.height += self.review.extra_height();
+        metrics.rows += self.review.extra_rows();
+        metrics
+    }
+
+    fn rows_in(&self, top: f64, bottom: f64) -> impl Iterator<Item = (&Row, f64)> {
+        fn section(
+            rows: &[Row],
+            offset: f64,
+            top: f64,
+            bottom: f64,
+        ) -> impl Iterator<Item = (&Row, f64)> {
+            let first = rows.partition_point(|r| offset + r.top + f64::from(r.height) <= top);
+            rows[first..]
+                .iter()
+                .take_while(move |r| offset + r.top < bottom)
+                .map(move |r| (r, offset + r.top))
+        }
+        section(self.review.deleted(), 0., top, bottom)
+            .chain(section(
+                &self.rows,
+                self.review.prefix_height(),
+                top,
+                bottom,
+            ))
+            .chain(section(self.review.actions(), 0., top, bottom))
     }
 }
 
@@ -425,8 +484,8 @@ pub(super) struct SourceProjection {
     replacements: Vec<Replacement>,
     replacements_epoch: u64,
     cached_epoch: Option<u64>,
-    frame: VecDeque<Rc<Group>>,
-    next_frame: VecDeque<Rc<Group>>,
+    frame: VecDeque<FrameGroup>,
+    next_frame: VecDeque<FrameGroup>,
     tops: Vec<f64>,
     upstream: Option<usize>,
     last_hit: Cell<Option<usize>>,
@@ -443,6 +502,11 @@ pub(super) struct SourceProjection {
 }
 
 impl SourceProjection {
+    #[cfg(test)]
+    pub(super) fn edit_counts(&self) -> (usize, usize) {
+        (self.tree.resets, self.tree.edits.len())
+    }
+
     pub(super) fn minimap_font(&self) -> Option<&gpui::Font> {
         self.font.as_ref()
     }
@@ -453,11 +517,9 @@ impl SourceProjection {
 
     pub(super) fn minimap_first(&self, text: &Rope) -> usize {
         for (group, &top) in self.frame.iter().zip(&self.tops) {
-            let before = group
-                .rows
-                .partition_point(|row| top + row.top + f64::from(row.height) <= self.scroll_y);
-            if before < group.rows.len() {
-                return self.minimap_prefix(text, group.first) + group.skipped + before;
+            if let Some((row, y)) = group.rows_in(self.scroll_y - top, f64::INFINITY).next() {
+                return self.minimap_prefix(text, group.first)
+                    + group.review.row_index(group, row, y);
             }
         }
         0
@@ -482,6 +544,14 @@ impl SourceProjection {
         }
         if let Ok(i) = self.frame.binary_search_by_key(&prefix.lines, |g| g.first) {
             let g = &self.frame[i];
+            let first = g.review.prefix_rows();
+            if index < first {
+                return prefix.bytes;
+            }
+            let index = index - first;
+            if index >= g.metrics.rows {
+                return super::text::line_end(text, g.first + g.metrics.lines - 1);
+            }
             if index < g.skipped {
                 return prefix.bytes + index * (g.band.start - prefix.bytes) / g.skipped;
             }
@@ -500,6 +570,19 @@ impl SourceProjection {
     pub fn reveal(&mut self, byte: usize, center: bool) {
         self.upstream = self.last_hit.take().filter(|b| *b == byte && !center);
         self.pending = Some((byte, center));
+    }
+
+    pub(super) fn external_anchor(&self) -> Option<(usize, f64)> {
+        self.first_lock()
+    }
+
+    pub(super) fn restore_external_anchor(&mut self, anchor: Option<(usize, f64)>) {
+        self.pending = None;
+        self.upstream = None;
+        self.last_hit.set(None);
+        self.anchor = anchor.map_or(ViewAnchor::KeepScroll, |(byte, baseline)| {
+            ViewAnchor::Pin(byte, baseline)
+        });
     }
 
     pub fn scroll(&mut self, dx: f32, dy: f32) {
@@ -589,9 +672,10 @@ impl SourceProjection {
         if bytes != 0 || lines != 0 {
             for g in self.frame.iter_mut().skip(first) {
                 // next_frame releases its references at the end of layout.
-                Rc::get_mut(g)
+                Rc::get_mut(&mut g.source)
                     .expect("exclusive frame between layouts")
                     .rebase(bytes, lines);
+                g.review.rebase(bytes, lines);
             }
         }
         // The tree retains the suffix by relative length. Rebase only
@@ -630,17 +714,16 @@ impl SourceProjection {
     /// Include a small margin in the measured frame for keyboard movement;
     /// painting and analysis use only rows actually intersecting the viewport.
     pub fn rows(&self) -> impl Iterator<Item = (&Row, Pixels)> {
+        self.visible_rows()
+            .map(|(row, y)| (row, self.viewport.top() + px(y as f32)))
+    }
+
+    fn visible_rows(&self) -> impl Iterator<Item = (&Row, f64)> {
+        let height = f64::from(self.viewport.size.height);
         self.frame.iter().zip(&self.tops).flat_map(move |(g, y)| {
             let origin = y - self.scroll_y;
-            let first = g
-                .rows
-                .partition_point(|r| origin + r.top + f64::from(r.height) <= 0.);
-            g.rows[first..]
-                .iter()
-                .take_while(move |r| {
-                    origin + r.top < f64::from(f32::from(self.viewport.size.height))
-                })
-                .map(move |r| (r, self.viewport.top() + px((origin + r.top) as f32)))
+            g.rows_in(-origin, height - origin)
+                .map(move |(r, top)| (r, origin + top))
         })
     }
 
@@ -655,7 +738,10 @@ impl SourceProjection {
             return None;
         }
         let y = self.tops[index];
-        Some((row, y + row.top - self.scroll_y))
+        Some((
+            row,
+            y - self.scroll_y + group.review.prefix_height() + row.top,
+        ))
     }
 
     pub fn bounds(&self, offset: usize) -> Option<Bounds<Pixels>> {
@@ -678,21 +764,66 @@ impl SourceProjection {
         let i = self.tops.partition_point(|&top| top <= y).saturating_sub(1);
         let g = self.frame.get(i)?;
         let y = y - self.tops[i];
-        let index = g.rows.partition_point(|r| r.top <= y).saturating_sub(1);
-        let row = &g.rows[index];
-        let byte = row.hit(f32::from(p.x - self.origin_x()), (y - row.top) as f32);
-        Some((row, byte, self.tops[i] + row.top - self.scroll_y))
+        let (row, top) = g.rows_in(y, f64::INFINITY).next().or_else(|| {
+            g.review
+                .actions()
+                .last()
+                .map(|row| (row, row.top))
+                .or_else(|| {
+                    g.rows
+                        .last()
+                        .map(|row| (row, g.review.prefix_height() + row.top))
+                })
+        })?;
+        let byte = row.hit(f32::from(p.x - self.origin_x()), (y - top) as f32);
+        Some((row, byte, self.tops[i] - self.scroll_y + top))
     }
 
     pub fn hit(&self, p: Point<Pixels>) -> usize {
         let Some((row, byte, _)) = self.hit_row(p) else {
             return self.caret.min(self.tree.total().bytes);
         };
+        self.remember_hit(row, byte);
+        byte
+    }
+
+    fn remember_hit(&self, row: &Row, byte: usize) {
         self.last_hit.set(
             (row.kind == RowKind::Source && byte == row.source.end && !row.end_of_line)
                 .then_some(byte),
         );
-        byte
+    }
+
+    pub(super) fn vertical_hit(&self, point: Point<Pixels>, down: bool) -> Option<usize> {
+        let y = f64::from(point.y - self.viewport.top()) + self.scroll_y;
+        let index = self.tops.partition_point(|&top| top <= y).saturating_sub(1);
+        let row = if down {
+            self.frame
+                .iter()
+                .zip(&self.tops)
+                .skip(index)
+                .find_map(|(g, top)| {
+                    let y = y - top - g.review.prefix_height();
+                    let rows = g.source_rows();
+                    rows.get(rows.partition_point(|row| row.top + f64::from(row.height) <= y))
+                })
+        } else {
+            self.frame
+                .iter()
+                .zip(&self.tops)
+                .take(index + 1)
+                .rev()
+                .find_map(|(g, top)| {
+                    let y = y - top - g.review.prefix_height();
+                    let rows = g.source_rows();
+                    rows.partition_point(|row| row.top <= y)
+                        .checked_sub(1)
+                        .and_then(|i| rows.get(i))
+                })
+        }?;
+        let byte = row.hit(f32::from(point.x - self.origin_x()), row.height * 0.5);
+        self.remember_hit(row, byte);
+        Some(byte)
     }
 
     pub(super) fn drop_hit(&self, p: Point<Pixels>) -> (usize, Option<Bounds<Pixels>>) {
@@ -720,12 +851,27 @@ impl SourceProjection {
     }
 
     fn first_lock(&self) -> Option<(usize, f64)> {
-        self.rows().next().map(|(row, top)| {
+        let mut rows = self.visible_rows();
+        let first = rows.next()?;
+        let source = |(row, _): &(&Row, f64)| row.kind == RowKind::Source;
+        let (row, top) = if source(&first) {
+            first
+        } else if let Some(visible) = rows.find(source) {
+            visible
+        } else {
+            // A tall deletion can fill the viewport, and the anchor byte
+            // can lie outside a horizontally clipped source band. Use
+            // the matching frame group's shaped source baseline.
+            let y = self.scroll_y + first.1;
+            let i = self.tops.partition_point(|&top| top <= y).saturating_sub(1);
+            let group = self.frame.get(i)?;
+            let row = group.row(first.0.source.start, false);
             (
-                row.source.start,
-                f64::from(f32::from(top - self.viewport.top()) + row.baseline),
+                row,
+                self.tops[i] - self.scroll_y + group.review.prefix_height() + row.top,
             )
-        })
+        };
+        Some((row.source.start, top + f64::from(row.baseline)))
     }
 
     fn sync_groups(&mut self, text: &Rope, items: &[Replacement], step: f64) {
@@ -772,7 +918,7 @@ impl SourceProjection {
         shape: &Shaper,
         y: f64,
         target: Option<(usize, Option<f64>)>,
-    ) -> Rc<Group> {
+    ) -> FrameGroup {
         let lines = self
             .joined
             .binary_search_by_key(&line, |r| r.start)
@@ -783,11 +929,24 @@ impl SourceProjection {
             .ok()
             .map(|i| &self.frame[i])
             .filter(|g| g.metrics.lines == lines.len());
-        let group = shape.group(lines, previous, self.scroll_x, y, target);
-        if previous.is_some_and(|g| Rc::ptr_eq(g, &group)) {
-            return group;
+        let review = review::Band::measure(
+            shape,
+            line,
+            lines.len(),
+            self.replacements_epoch,
+            previous.map(|g| &g.review),
+        );
+        let source = shape.group(
+            lines,
+            previous.map(|g| &g.source),
+            self.scroll_x,
+            y - review.prefix_height(),
+            target,
+        );
+        let group = FrameGroup { source, review };
+        if !previous.is_some_and(|g| g.metrics() == group.metrics()) {
+            self.tree.measure(shape.text, line, group.metrics());
         }
-        self.tree.measure(shape.text, line, group.metrics);
         group
     }
 
@@ -796,12 +955,12 @@ impl SourceProjection {
     fn prepend_group(
         &mut self,
         shape: &Shaper,
-        frame: &mut VecDeque<Rc<Group>>,
+        frame: &mut VecDeque<FrameGroup>,
         start: &mut Metrics,
     ) -> f64 {
         let previous = self.tree.line(shape.text, start.lines - 1);
         let group = self.measure(previous.lines, shape, f64::INFINITY, None);
-        let delta = previous.height + group.metrics.height - start.height;
+        let delta = previous.height + group.metrics().height - start.height;
         *start = previous;
         frame.push_front(group);
         delta
@@ -906,7 +1065,7 @@ impl SourceProjection {
         let group = self.measure(prefix.lines, &shape, self.scroll_y - prefix.height, focus);
         if let Some(byte) = target {
             let row = group.row(byte, self.upstream == Some(byte));
-            let top = prefix.height + row.top;
+            let top = prefix.height + group.review.prefix_height() + row.top;
             let bottom = top + f64::from(row.height);
             if let Some((b, y)) = lock
                 && b == byte
@@ -930,16 +1089,18 @@ impl SourceProjection {
         } else {
             // A manual scroll can arrive while the tall row under the
             // viewport shrinks. Don't shape the entire newly exposed gap.
-            self.scroll_y = self.scroll_y.min(prefix.height + group.metrics.height - 1.);
+            self.scroll_y = self
+                .scroll_y
+                .min(prefix.height + group.metrics().height - 1.);
         }
         self.scroll_y = self.scroll_y.clamp(0., self.max_scroll());
         let mut next = prefix.lines + group.metrics.lines;
-        let mut bottom = prefix.height + group.metrics.height;
+        let mut bottom = prefix.height + group.metrics().height;
         frame.push_back(group);
         while next < text.lines_len() && bottom < self.scroll_y + height + margin {
             let g = self.measure(next, &shape, self.scroll_y - bottom, None);
             next += g.metrics.lines;
-            bottom += g.metrics.height;
+            bottom += g.metrics().height;
             frame.push_back(g);
         }
         self.scroll_y = self.scroll_y.min(self.max_scroll());
@@ -947,18 +1108,30 @@ impl SourceProjection {
             // Preserve every on-screen baseline as estimates above resolve.
             self.scroll_y += self.prepend_group(&shape, &mut frame, &mut start);
         }
+        self.tops.clear();
+        let mut y = start.height;
+        self.scroll_y = self.scroll_y.clamp(0., self.max_scroll());
+        self.scroll_x = self.scroll_x.clamp(0., self.max_x());
+        for g in &mut frame {
+            self.tops.push(y);
+            let old = if g.review.extra_rows() == 0 {
+                None
+            } else {
+                self.frame
+                    .binary_search_by_key(&g.first, |other| other.first)
+                    .ok()
+                    .map(|i| &self.frame[i])
+                    .filter(|old| Rc::ptr_eq(&old.source, &g.source))
+                    .map(|old| &old.review)
+            };
+            let top = self.scroll_y - y;
+            g.review.layout(&shape, &g.source, top..top + height, old);
+            y += g.metrics().height;
+        }
         self.replacements = items;
         std::mem::swap(&mut self.frame, &mut frame);
         frame.clear();
         self.next_frame = frame;
-        self.tops.clear();
-        let mut y = start.height;
-        for g in &self.frame {
-            self.tops.push(y);
-            y += g.metrics.height;
-        }
-        self.scroll_y = self.scroll_y.clamp(0., self.max_scroll());
-        self.scroll_x = self.scroll_x.clamp(0., self.max_x());
         let mut rows = self.rows();
         let Some((first, _)) = rows.next() else {
             return head..head;
@@ -1170,23 +1343,26 @@ mod tests {
             tops: vec![deep + 8.5],
             ..Default::default()
         };
-        projection.frame.push_back(Rc::new(Group {
-            replacements_epoch: Cell::default(),
-            first: 0,
-            band: range.clone(),
-            skipped: 0,
-            reversed: false,
-            metrics: Metrics {
-                height: height.into(),
-                lines: 1,
-                rows: 1,
-                bytes: range.len(),
-                width: row.width,
-            },
-            rows: vec![row],
-            spans: vec![],
-            items: vec![],
-        }));
+        projection.frame.push_back(FrameGroup {
+            review: Default::default(),
+            source: Rc::new(Group {
+                replacements_epoch: Cell::default(),
+                first: 0,
+                band: range.clone(),
+                skipped: 0,
+                reversed: false,
+                metrics: Metrics {
+                    height: height.into(),
+                    lines: 1,
+                    rows: 1,
+                    bytes: range.len(),
+                    width: row.width,
+                },
+                rows: vec![row],
+                spans: vec![],
+                items: vec![],
+            }),
+        });
         let top = projection.bounds(start).expect("projected start");
         assert_eq!(top.origin, point(px(130.), px(88.5)));
         let x = top.left() + px(width * 0.4);

@@ -1,0 +1,414 @@
+use super::*;
+use crate::view::{paint::action_box, projection::RowKind, tests::mounted};
+use gpui::{Entity, Pixels, Point, TestAppContext};
+
+fn hunk(id: u64, current_utf8: Range<usize>, baseline: &str) -> AppliedInlineHunk {
+    AppliedInlineHunk {
+        id,
+        current_utf8,
+        baseline_removed: baseline.into(),
+    }
+}
+
+fn button(
+    app: &TestAppContext,
+    editor: &Entity<EditorView>,
+    id: u64,
+    index: usize,
+    action: ReviewHunkAction,
+) -> Point<Pixels> {
+    app.read(|cx| {
+        let view = editor.read(cx);
+        let (row, top) = view
+            .projection
+            .rows()
+            .find(|(row, _)| row.kind == RowKind::Actions(id))
+            .expect("projected action row");
+        assert_eq!(row.height, 26.);
+        let at = action_box(view.projection.viewport, top, index, 3).center();
+        assert_eq!(view.review_action(at), Some(ReviewControl::Applied(action)));
+        at
+    })
+}
+
+#[test]
+fn clicks_comment_revert_and_keep_on_real_review_rows() {
+    let source = "甲new\nnext\nlast\n";
+    let (mut app, mut visual, editor) = mounted(source);
+    let mut actions = app.events::<ReviewHunkAction, _>(&editor);
+    let mut editor_events = app.events::<EditorEvent, _>(&editor);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_applied_diff(
+                vec![
+                    hunk(3, 11..15, ""),
+                    hunk(1, 3..6, "旧\r\n前"),
+                    hunk(2, 7..7, "缺失\n"),
+                ],
+                w,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        let v = editor.read(cx);
+        let rows: Vec<_> = v.projection.rows().map(|(row, _)| row.kind).collect();
+        assert!(rows.starts_with(&[
+            RowKind::Deleted,
+            RowKind::Deleted,
+            RowKind::Source,
+            RowKind::Actions(1)
+        ]));
+        assert_eq!(v.review.deleted_lines(1), &[0, 5]);
+        assert_eq!(v.review.deleted_prefix(2), 2);
+        assert_eq!(v.review.deleted_prefix(3), 3);
+        assert_eq!(v.snapshot(), source);
+        let mut rows = v.projection.rows();
+        for expected in ["−", "−", "+"] {
+            let (row, _) = rows.next().expect("painted review row");
+            assert_eq!(
+                row.sign.get().map(|line| line.text.as_str()),
+                Some(expected)
+            );
+        }
+    });
+
+    let at = button(&app, &editor, 1, 2, ReviewHunkAction::Comment(1));
+    visual.simulate_mouse_move(at, None, Default::default());
+    visual.run_until_parked();
+    app.read(|cx| {
+        assert_eq!(
+            editor.read(cx).chrome.action_hover,
+            Some(ReviewControl::Applied(ReviewHunkAction::Comment(1)))
+        );
+    });
+    visual.simulate_click(at, Default::default());
+    visual.run_until_parked();
+    assert_eq!(
+        actions.try_recv().expect("comment event"),
+        ReviewHunkAction::Comment(1)
+    );
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert_eq!(v.applied_diff_hunks().len(), 3);
+        assert_eq!(v.snapshot(), source);
+    });
+    assert!(editor_events.try_recv().is_err());
+
+    let at = button(&app, &editor, 1, 1, ReviewHunkAction::Revert(1));
+    visual.simulate_click(at, Default::default());
+    visual.run_until_parked();
+    assert_eq!(
+        actions.try_recv().expect("revert event"),
+        ReviewHunkAction::Revert(1)
+    );
+    assert!(
+        matches!(editor_events.try_recv().expect("commit"), EditorEvent::Committed(edit)
+        if edit.range_utf8 == (3..6) && edit.inserted.as_ref() == "旧\r\n前")
+    );
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert_eq!(v.snapshot(), "甲旧\r\n前\nnext\nlast\n");
+        assert_eq!(v.applied_diff_hunks()[0].current_utf8, 12..12);
+        assert_eq!(v.applied_diff_hunks()[1].current_utf8, 16..20);
+        assert_eq!(v.review.deleted_prefix(3), 1);
+    });
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    });
+    visual.run_until_parked();
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            assert_eq!(v.snapshot(), source);
+            assert_eq!(v.applied_diff_hunks()[0].current_utf8, 7..7);
+            assert_eq!(v.applied_diff_hunks()[1].current_utf8, 11..15);
+            assert!(!v.review_hunk_action(ReviewHunkAction::Revert(1), w, cx));
+        });
+    });
+    visual.run_until_parked();
+
+    let at = button(&app, &editor, 2, 1, ReviewHunkAction::Revert(2));
+    visual.simulate_click(at, Default::default());
+    visual.run_until_parked();
+    assert_eq!(
+        actions.try_recv().expect("deletion reverted"),
+        ReviewHunkAction::Revert(2)
+    );
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert_eq!(v.snapshot(), "甲new\n缺失\nnext\nlast\n");
+        assert_eq!(v.applied_diff_hunks()[0].current_utf8, 18..22);
+    });
+
+    let at = button(&app, &editor, 3, 0, ReviewHunkAction::Keep(3));
+    visual.simulate_click(at, Default::default());
+    visual.run_until_parked();
+    assert_eq!(
+        actions.try_recv().expect("keep event"),
+        ReviewHunkAction::Keep(3)
+    );
+    assert!(actions.try_recv().is_err());
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert!(v.applied_diff_hunks().is_empty());
+        assert_eq!(v.snapshot(), "甲new\n缺失\nnext\nlast\n");
+        assert!(
+            v.projection
+                .rows()
+                .all(|(row, _)| row.kind == RowKind::Source)
+        );
+    });
+}
+
+#[test]
+fn validates_leases_wraps_navigation_and_suspends_for_ime() {
+    let source = "甲ab\r\ncd\nend";
+    let (mut app, mut visual, editor) = mounted(source);
+    let mut actions = app.events::<ReviewHunkAction, _>(&editor);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_inline_diff(
+                vec![InlineDiffHunk {
+                    id: 99,
+                    replace_utf8: 0..3,
+                    inserted: "x".into(),
+                }],
+                cx,
+            );
+            assert_eq!(v.inline_diff_count(), 1);
+            v.set_applied_diff(
+                vec![
+                    hunk(3, 10..10, "EOF anchor"),
+                    hunk(1, 3..5, "outside"),
+                    hunk(2, 7..9, ""),
+                    hunk(4, 1..3, "invalid UTF-8"),
+                    hunk(5, 4..7, "overlap"),
+                    hunk(6, 100..100, "out of bounds"),
+                    hunk(2, 11..11, "duplicate ID"),
+                    hunk(7, 10..10, "duplicate anchor"),
+                    hunk(8, 9..10, "\n"),
+                    hunk(9, Range { start: 13, end: 11 }, "reversed"),
+                ],
+                w,
+                cx,
+            );
+            assert_eq!(v.inline_diff_count(), 0);
+            assert_eq!(
+                v.applied_diff_hunks()
+                    .iter()
+                    .map(|h| h.id)
+                    .collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+            v.select(0, 0, false, w, cx);
+            assert!(v.jump_to_next_review_hunk(false, w, cx));
+            assert_eq!(v.selected_range(), 10..10);
+            assert!(v.jump_to_next_review_hunk(true, w, cx));
+            assert_eq!(v.selected_range(), 3..5);
+            assert!(v.jump_to_next_review_hunk(true, w, cx));
+            assert_eq!(v.selected_range(), 7..9);
+            v.ime_update(4..4, "文", None, w, cx);
+            for action in [
+                ReviewHunkAction::Keep(1),
+                ReviewHunkAction::Comment(2),
+                ReviewHunkAction::Revert(3),
+            ] {
+                assert!(!v.review_hunk_action(action, w, cx));
+            }
+            assert!(!v.jump_to_next_review_hunk(true, w, cx));
+            assert_eq!(v.keep_all_applied_diff(w, cx), 0);
+            assert_eq!(v.revert_all_applied_diff(w, cx), 0);
+        });
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert_eq!(v.snapshot(), source);
+        assert!(
+            v.projection
+                .rows()
+                .all(|(row, _)| row.kind == RowKind::Source)
+        );
+    });
+    assert!(actions.try_recv().is_err());
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.cancel_preedit(w, cx);
+            // Insertion within the first range and at the third hunk's
+            // anchor conflicts. The adjacent range stays leased.
+            assert!(v.replace(4..4, "!", None, w, cx));
+            assert_eq!(
+                v.applied_diff_hunks()
+                    .iter()
+                    .map(|h| h.id)
+                    .collect::<Vec<_>>(),
+                [2, 3]
+            );
+            assert!(v.replace(11..11, "文", None, w, cx));
+            assert_eq!(v.applied_diff_hunks()[0].id, 2);
+            assert_eq!(v.keep_all_applied_diff(w, cx), 1);
+            assert_eq!(v.keep_all_applied_diff(w, cx), 0);
+            assert!(!v.jump_to_next_review_hunk(false, w, cx));
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        actions.try_recv().expect("bulk keep"),
+        ReviewHunkAction::Keep(2)
+    );
+    assert!(actions.try_recv().is_err());
+}
+
+#[test]
+fn bulk_revert_emits_in_source_order_and_undo_keeps_the_gap() {
+    let gap = "unmodified\n".repeat(3_000);
+    let source = format!("A{gap}B");
+    let (mut app, mut visual, editor) = mounted(&source);
+    let mut actions = app.events::<ReviewHunkAction, _>(&editor);
+    let mut events = app.events::<EditorEvent, _>(&editor);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_applied_diff(
+                vec![
+                    hunk(11, source.len() - 1..source.len(), "乙"),
+                    hunk(10, 0..1, "甲"),
+                ],
+                w,
+                cx,
+            );
+            let rev = v.rev;
+            v.rev = FileRev(u64::MAX - 1);
+            assert_eq!(v.revert_all_applied_diff(w, cx), 0);
+            assert_eq!(v.applied_diff_hunks().len(), 2);
+            assert_eq!(v.snapshot(), source);
+            v.rev = rev;
+            assert_eq!(v.revert_all_applied_diff(w, cx), 2);
+            assert_eq!(v.snapshot(), format!("甲{gap}乙"));
+            assert!(v.review.is_empty());
+            assert_eq!(v.revert_all_applied_diff(w, cx), 0);
+        });
+    });
+    assert_eq!(
+        actions.try_recv().expect("bulk revert start"),
+        ReviewHunkAction::Revert(10)
+    );
+    assert_eq!(
+        actions.try_recv().expect("bulk revert end"),
+        ReviewHunkAction::Revert(11)
+    );
+    assert!(actions.try_recv().is_err());
+    let mut commits = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let EditorEvent::Committed(edit) = event {
+            commits.push((edit.range_utf8, edit.inserted));
+        }
+    }
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].0, source.len() - 1..source.len());
+    assert_eq!(commits[1].0, 0..1);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.history_step(true, w, cx);
+            assert_eq!(v.snapshot(), source);
+            v.history_step(false, w, cx);
+            assert_eq!(v.snapshot(), format!("甲{gap}乙"));
+        });
+    });
+    assert!(actions.try_recv().is_err());
+}
+
+#[test]
+fn large_deleted_baseline_can_seek_to_the_actions() {
+    let source = "first\ncurrent\nlast\n";
+    let (app, mut visual, editor) = mounted(source);
+    let baseline = format!("{}last deleted", "文\r\n".repeat(5_000));
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_applied_diff(vec![hunk(1, 6..13, &baseline)], w, cx)
+        });
+    });
+    visual.run_until_parked();
+    let check_visible = |v: &EditorView| {
+        let mut rows = v
+            .projection
+            .rows()
+            .filter(|(r, _)| r.kind == RowKind::Deleted);
+        let (first, _) = rows.next().expect("visible deleted baseline");
+        let visible = 1 + rows.count();
+        let height = f32::from(v.projection.viewport.size.height);
+        let bound = (height / first.height).ceil() as usize + 1;
+        assert!(
+            visible <= bound,
+            "visible {visible}, viewport bound {bound}"
+        );
+    };
+    app.read(|cx| {
+        let v = editor.read(cx);
+        let lines = v.review.deleted_lines(1);
+        assert_eq!(lines.len(), 5_001);
+        assert_eq!(lines[5_000], "文\r\n".len() * 5_000);
+        check_visible(v);
+        let (row, _) = v
+            .projection
+            .rows()
+            .find(|(r, _)| r.kind == RowKind::Deleted)
+            .expect("deleted baseline");
+        assert!(v.projection.scroll_metrics().1 >= lines.len() as f64 * f64::from(row.height));
+        assert_eq!(v.snapshot(), source);
+    });
+    visual.update(|_, cx| {
+        editor.update(cx, |v, cx| {
+            v.projection.scrub(1.);
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert!(
+            v.projection
+                .rows()
+                .any(|(r, _)| r.kind == RowKind::Actions(1))
+        );
+        check_visible(v);
+    });
+}
+
+#[test]
+fn lf_only_review_paints_every_wrap_of_the_crlf_line_in_both_themes() {
+    use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
+    let line = "a ".repeat(180);
+    let source = format!("{line}\r\nnext");
+    let (app, mut visual, editor) = mounted(&source);
+    let lf = line.len() + 1;
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        visual.update(|w, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_theme(&Theme::new(mode), cx);
+                v.set_applied_diff(vec![hunk(1, lf..lf + 1, "")], w, cx);
+            });
+        });
+        visual.run_until_parked();
+        app.read(|cx| {
+            let v = editor.read(cx);
+            let mut wraps = 0;
+            for (row, _) in v
+                .projection
+                .rows()
+                .filter(|(r, _)| r.kind == RowKind::Source)
+            {
+                let sign = row.sign.get().map(|line| line.text.as_str());
+                if row.lines.start == 0 {
+                    wraps += 1;
+                    assert_eq!(sign, Some("+"));
+                } else {
+                    assert_eq!(sign, None);
+                }
+            }
+            assert!(wraps > 1);
+        });
+    }
+}

@@ -491,12 +491,18 @@ impl EditorView {
             }))
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some((id, accept)) = self.review_action(e.position) {
-            if accept {
-                self.accept_diff_hunk(id, w, cx);
-            } else {
-                self.reject_diff_hunk(id, cx);
-            }
+        if let Some(action) = self.review_action(e.position) {
+            match action {
+                super::diff::ReviewControl::Accept(id) => self.accept_diff_hunk(id, w, cx),
+                super::diff::ReviewControl::Reject(id) => self.reject_diff_hunk(id, cx),
+                super::diff::ReviewControl::Applied(action) => {
+                    let changed = self.review_hunk_action(action, w, cx);
+                    if changed && matches!(action, super::ReviewHunkAction::Revert(_)) {
+                        self.focus(w, cx);
+                    }
+                    changed
+                }
+            };
             cx.stop_propagation();
             return;
         }
@@ -522,7 +528,7 @@ impl EditorView {
         let gutter = self.projection.viewport.left() - e.position.x;
         if gutter > px(0.)
             && gutter <= px(16.)
-            && self.review.0.is_empty()
+            && self.review.is_empty()
             && let Some(folded) = self.fold_state(row)
         {
             if !folded {
@@ -670,20 +676,15 @@ impl EditorView {
         let page = key.starts_with("page");
         if let Some(bounds) = self.projection.bounds(h) {
             let x = *self.goal_x.get_or_insert(bounds.left());
-            let step = if page {
-                self.ide
-                    .bounds
-                    .map_or(bounds.size.height, |b| b.size.height)
-            } else {
-                px(1.)
-            };
             let y = if down {
-                bounds.bottom() + step
+                bounds.bottom() + px(1.)
             } else {
-                bounds.top() - step
+                bounds.top() - px(1.)
             };
-            let next = self.projection.hit(point(x, y));
-            if next != h && !page {
+            if !page
+                && let Some(next) = self.projection.vertical_hit(point(x, y), down)
+                && next != h
+            {
                 return next;
             }
         }

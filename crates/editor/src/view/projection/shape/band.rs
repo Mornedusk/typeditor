@@ -15,7 +15,7 @@ thread_local! {
 /// Only exceptional clusters need an entry. Ordinary text keeps the direct
 /// rope-to-shaper path, with a fixed amount of context at band boundaries.
 pub(in crate::view) const MAX_CLUSTER: usize = 256;
-const MAX_RUN: usize = 4096;
+pub(super) const MAX_RUN: usize = 4096;
 
 #[derive(Default)]
 pub(in crate::view) struct ClusterIndex {

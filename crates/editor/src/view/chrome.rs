@@ -16,7 +16,7 @@ enum Rail {
 
 #[derive(Default)]
 pub(super) struct Chrome {
-    pub action_hover: Option<(u64, bool)>,
+    pub action_hover: Option<diff::ReviewControl>,
     disabled: bool,
     max_width: minimap::MaxWidth,
     hover: Option<Rail>,

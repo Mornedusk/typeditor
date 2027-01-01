@@ -65,7 +65,7 @@ use typst_syntax::Source;
 
 pub use crate::{InlayHintsConfig, LspEditorEvent};
 pub use buffer::{WorkspaceBufferEdit, WorkspaceHistoryAction, WorkspaceHistoryRequest};
-pub use diff::InlineDiffHunk;
+pub use diff::{AppliedInlineHunk, InlineDiffHunk, ReviewHunkAction};
 pub use find::{FindMatches, FindQuery, FindStatus, ReplaceOptions};
 pub use format::{FormatStatus, SaveReady};
 pub use ide::CitationCatalogEntry;
@@ -332,6 +332,7 @@ pub struct SelectionAnchor {
 
 impl EventEmitter<LspEditorEvent> for EditorView {}
 impl EventEmitter<EditorEvent> for EditorView {}
+impl EventEmitter<ReviewHunkAction> for EditorView {}
 impl EventEmitter<JumpToPreview> for EditorView {}
 impl EventEmitter<CursorSettled> for EditorView {}
 

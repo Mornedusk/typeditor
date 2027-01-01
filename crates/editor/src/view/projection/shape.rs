@@ -279,7 +279,7 @@ impl<'a> Shaper<'a> {
         let size_px = view.palette.metrics.editor_font_size;
         let digit = metrics.digit;
         let digits = (text.lines_len().max(1).ilog10() + 1).max(4);
-        let review = (!view.ime.composing && !view.review.0.is_empty()).then_some(&view.review);
+        let review = (!view.ime.composing && !view.review.is_empty()).then_some(&view.review);
         let gutter = px(
             (41. + (digit * digits as f32).max(16.)).max(if review.is_some() { 80. } else { 52. }),
         );
@@ -378,6 +378,25 @@ impl<'a> Shaper<'a> {
         self.window
             .text_system()
             .shape_line(s.to_owned().into(), px(self.size), &runs, None)
+    }
+
+    pub(super) fn review(&self) -> Option<&super::super::diff::Review> {
+        self.review
+    }
+
+    pub(super) fn baseline_row_height(&self) -> f64 {
+        f64::from(geometry(self.ascent, self.descent, self.step).0)
+    }
+
+    pub(super) fn deleted_ink(&self, text: &str) -> (Ink, f32) {
+        // Shape one clipped run per baseline line. Hidden text has no
+        // horizontal caret stops or wrapping work.
+        let visible = (f32::from(self.viewport.size.width) / self.advance).ceil() as usize;
+        let cap = (visible * 4 + MAX_CLUSTER).min(band::MAX_RUN);
+        let clip = text.floor_char_boundary(cap.min(text.len()));
+        let line = self.shape(&text[..clip], self.text.len());
+        let width = f32::from(line.width);
+        (Ink::Text(Box::new(line), Carets::default()), width)
     }
 
     fn build(&self, lines: &Range<usize>, band: Range<usize>, origin: f64, tail: usize) -> Group {

@@ -24,6 +24,10 @@ fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
         ),
         done: exit_code.is_some(),
         exit_code,
+        kind: ToolKind::Execute,
+        cwd: None,
+        locations: Vec::new(),
+        diff: None,
     };
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
@@ -41,6 +45,7 @@ fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
     assert!(v.debug_bounds("tool-details-0-0").is_none());
     click_chat(&mut v, "tool-header-0-0");
     click_chat(&mut v, "tool-copy-input-0-0");
+    click_chat(&mut v, "tool-output-toggle-0-0");
     v.update(|w, cx| {
         assert_eq!(
             cx.read_from_clipboard()
@@ -57,26 +62,41 @@ fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
             );
             s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
             let message = &s.assistant.chat.messages[0];
-            let rows = &message.steps.rows;
-            assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0].detail.as_ref(), "cargo test\nsecond line");
-            assert_eq!(rows[0].summary().as_ref(), "cargo test");
-            assert!(rows[0].expanded && rows[0].failed());
-            assert!(!rows[1].expanded && !rows[1].failed());
+            assert_eq!(message.segments.len(), 2);
+            let first = tool_at(message, 0);
+            let second = tool_at(message, 1);
+            assert_eq!(first.detail.as_ref(), "cargo test\nsecond line");
+            assert_eq!(first.summary().as_ref(), "cargo test");
+            assert!(first.expanded && first.failed());
+            assert!(!first.output_open);
+            assert!(!second.expanded && !second.failed());
+            assert_eq!(second.completed_at, Some(second.started_at));
+            assert!(message.completed.is_some());
+            let rows = timeline::rows(&message.segments, true).collect::<Vec<_>>();
+            let [timeline::Row::Work { range, elapsed }] = rows.as_slice() else {
+                panic!("expected one completed work burst");
+            };
+            assert_eq!(*range, 0..2);
+            assert_eq!(
+                *elapsed,
+                first.completed_at.unwrap().max(second.started_at)
+                    - first.started_at.min(second.started_at)
+            );
             assert!(
-                message
-                    .duration_label(&I18nBundle::default())
-                    .starts_with("工作了 ")
+                timeline::work_label(&I18nBundle::default(), *elapsed, 2).starts_with("工作了 ")
             );
             cx.notify();
         })
     });
     v.run_until_parked();
-    assert!(v.debug_bounds("worked-0").is_some());
-    assert!(v.debug_bounds("thinking-0").is_none());
+    assert!(v.debug_bounds("worked-0-0").is_some());
+    assert!(v.debug_bounds("thinking-0-0").is_none());
+    assert!(v.debug_bounds("tool-header-0-0").is_none());
+    click_chat(&mut v, "worked-0-0");
     assert!(v.debug_bounds("tool-exit-0-0-17").is_some());
     assert!(v.debug_bounds("tool-exit-0-1-0").is_some());
     assert!(v.debug_bounds("tool-details-0-1").is_none());
+    click_chat(&mut v, "tool-output-toggle-0-0");
     assert_eq!(
         v.debug_bounds("tool-details-0-0").unwrap().size.height,
         px(180.)
@@ -112,12 +132,197 @@ fn thinking_uses_themed_markdown_and_its_own_code_actions() {
             cx.notify();
         })
     });
-    click_chat(&mut v, "thinking-0");
-    assert!(v.debug_bounds("reasoning-0").is_some());
-    assert!(v.debug_bounds("worked-0").is_none());
+    v.run_until_parked();
+    assert!(v.debug_bounds("worked-0-0").is_some());
+    assert!(v.debug_bounds("thinking-0-0").is_none());
+    click_chat(&mut v, "worked-0-0");
+    assert!(v.debug_bounds("thinking-0-0").is_some());
+    assert!(v.debug_bounds("reasoning-0-0").is_none());
+    click_chat(&mut v, "thinking-0-0");
+    assert!(v.debug_bounds("reasoning-0-0").is_some());
     assert!(v.debug_bounds("copy-code").is_some());
-    click_chat(&mut v, "thinking-0");
-    assert!(v.debug_bounds("reasoning-0").is_none());
+    click_chat(&mut v, "thinking-0-0");
+    assert!(v.debug_bounds("reasoning-0-0").is_none());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn interleaved_work_and_prose_keep_their_chronology_and_tool_links() {
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("First line\nSecond line");
+    let chapter_path = Path::new("src").join("chapter.typ");
+    std::fs::write(dir.0.join(&chapter_path), "= Intro\n= Findings\n").unwrap();
+    let outside = super::super::tests::Temp::new();
+    let outside_path = outside.0.join("outside.typ");
+    std::fs::write(&outside_path, "Outside the project").unwrap();
+    let plan = |content: &str, status| PlanStep {
+        content: content.into(),
+        status,
+    };
+    let final_plan = vec![plan("Review findings", PlanStepStatus::Completed)];
+    let diff = "-= Intro\n+= Replaced";
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            for event in [
+                Ev::ThinkingDelta("Read the ".into()),
+                Ev::ThinkingDelta("document".into()),
+                Ev::ThinkingCompleted,
+                Ev::ToolActivity {
+                    call_id: Some("command".into()),
+                    name: "shell".into(),
+                    detail: "read main.typ".into(),
+                    input: Some("read main.typ".into()),
+                    output: Some("First line".into()),
+                    status: None,
+                    done: true,
+                    exit_code: Some(0),
+                    kind: ToolKind::Execute,
+                    cwd: Some(dir.0.display().to_string()),
+                    locations: vec![ToolLocation {
+                        path: chapter_path.display().to_string(),
+                        line: Some(2),
+                    }],
+                    diff: None,
+                },
+                Ev::TextDelta("Found the introduction.".into()),
+                Ev::PlanUpdated(vec![plan("Read chapter", PlanStepStatus::InProgress)]),
+                Ev::ThinkingDelta("Check the chapter".into()),
+                Ev::ToolActivity {
+                    call_id: Some("edit".into()),
+                    name: "edit".into(),
+                    detail: "main.typ".into(),
+                    input: None,
+                    output: None,
+                    status: None,
+                    done: true,
+                    exit_code: None,
+                    kind: ToolKind::Edit,
+                    cwd: None,
+                    locations: vec![
+                        ToolLocation {
+                            path: "main.typ".into(),
+                            line: Some(2),
+                        },
+                        ToolLocation {
+                            path: outside_path.display().to_string(),
+                            line: Some(1),
+                        },
+                    ],
+                    diff: Some(diff.into()),
+                },
+                Ev::TextDelta("Found the chapter.".into()),
+                Ev::PlanUpdated(final_plan.clone()),
+            ] {
+                s.consume(event, w, cx);
+            }
+            let message = &s.assistant.chat.messages[0];
+            let [
+                TurnSegment::Reasoning {
+                    text: first,
+                    started_at,
+                    completed_at,
+                    expanded: false,
+                },
+                TurnSegment::ToolCall(command),
+                TurnSegment::Prose(intro),
+                TurnSegment::Plan(steps),
+                TurnSegment::Reasoning {
+                    text: second,
+                    started_at: second_start,
+                    completed_at: second_end,
+                    expanded: false,
+                },
+                TurnSegment::ToolCall(edit),
+                TurnSegment::Prose(chapter),
+            ] = message.segments.as_slice()
+            else {
+                panic!("expected two work bursts separated by prose and the updated plan");
+            };
+            assert_eq!(first.display(), "Read the document");
+            assert_eq!(second.display(), "Check the chapter");
+            assert!(*started_at <= completed_at.unwrap());
+            assert!(completed_at.unwrap() <= command.started_at);
+            assert!(*second_start >= command.completed_at.unwrap());
+            assert_eq!(*second_end, Some(edit.started_at));
+            assert_eq!(command.kind, ToolKind::Execute);
+            assert_eq!(edit.kind, ToolKind::Edit);
+            assert_eq!(edit.diff.as_deref(), Some(diff));
+            assert_eq!(intro.display(), "Found the introduction.");
+            assert_eq!(chapter.display(), "Found the chapter.");
+            assert_eq!(steps, &final_plan);
+            assert_eq!(
+                message.text.display(),
+                "Found the introduction.Found the chapter."
+            );
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    for selector in ["worked-0-0", "worked-0-4", "plan-0-3"] {
+        assert!(v.debug_bounds(selector).is_some(), "{selector}");
+    }
+    for selector in [
+        "thinking-0-0",
+        "thinking-0-4",
+        "tool-header-0-1",
+        "tool-header-0-5",
+    ] {
+        assert!(v.debug_bounds(selector).is_none(), "{selector}");
+    }
+    let first = v.debug_bounds("worked-0-0").unwrap();
+    let intro = v.debug_bounds("assistant-prose-0").unwrap();
+    let plan_bounds = v.debug_bounds("plan-0-3").unwrap();
+    let second = v.debug_bounds("worked-0-4").unwrap();
+    let chapter = v.debug_bounds("assistant-prose-0-6").unwrap();
+    assert!(first.bottom() <= intro.top());
+    assert!(intro.bottom() <= plan_bounds.top());
+    assert!(plan_bounds.bottom() <= second.top());
+    assert!(second.bottom() <= chapter.top());
+    click_chat(&mut v, "chat-expand-work");
+    assert!(v.debug_bounds("thinking-0-0").is_some());
+    assert!(v.debug_bounds("thinking-0-4").is_some());
+
+    click_chat(&mut v, "tool-header-0-1");
+    assert!(v.debug_bounds("tool-cwd-0-1").is_some());
+    click_chat(&mut v, "tool-location-0-1-0");
+    wait_for_chat_peer(&mut v, &shell, "command location opened", |s| {
+        s.active()
+            .is_some_and(|tab| tab.path.ends_with(&chapter_path))
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let editor = s.editor().unwrap();
+        let (text, lines) = editor.read(cx).selected_text().unwrap();
+        assert_eq!(text.trim_end(), "= Findings");
+        assert_eq!(lines, (2, 2));
+    });
+    click_chat(&mut v, "tool-header-0-1");
+    click_chat(&mut v, "tool-header-0-5");
+    assert!(v.debug_bounds("tool-diff-0-5").is_some());
+    click_chat(&mut v, "tool-location-0-5-0");
+    wait_for_chat_peer(&mut v, &shell, "edit location opened", |s| {
+        s.active().is_some_and(|tab| tab.path.ends_with("main.typ"))
+    });
+    click_chat(&mut v, "tool-location-0-5-1");
+    wait_for_chat_peer(&mut v, &shell, "outside location rejected", |s| {
+        s.overlay.notice == Some(K::OpenFailed)
+    });
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.active().unwrap().path.ends_with("main.typ"));
+            let editor = s.editor().unwrap();
+            let (text, lines) = editor.read(cx).selected_text().unwrap();
+            assert_eq!(text, "Second line");
+            assert_eq!(lines, (2, 2));
+            assert_eq!(
+                editor.read(cx).snapshot().to_string(),
+                "First line\nSecond line"
+            );
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            assert!(s.assistant.chat.messages[0].completed.is_some());
+        })
+    });
     app.quit();
 }
 
@@ -694,14 +899,12 @@ fn wave7_selection_popover_freezes_only_the_highlighted_excerpt() {
         shell.update(cx, |s, cx| {
             s.settings.reduce = true;
             s.assistant.open = true;
-            s.assistant.chat.messages.push(Message {
-                text: Block {
-                    frozen: "Alpha beta gamma delta".into(),
-                    ..Default::default()
-                },
-                completed: Some((Duration::from_secs(3), "10:00".into())),
-                ..Default::default()
-            });
+            let mut message = Message::default();
+            let now = Instant::now();
+            message.observe(Ev::TextDelta("Alpha beta gamma delta".into()), now);
+            message.settle(now);
+            message.completed = Some((Duration::from_secs(3), "10:00".into()));
+            s.assistant.chat.messages.push(message);
             cx.notify()
         })
     });
@@ -796,6 +999,7 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             assert!(s.assistant.chat.cancelling() && !s.assistant.chat.waiting());
             s.assistant.draft.update(cx, |d, cx| d.insert("Two", w, cx));
             s.submit_prompt(false, w, cx);
+            assert_eq!(s.assistant.chat.followups.len(), 1);
             s.consume(Ev::TextDelta("late".into()), w, cx);
             assert!(s.assistant.chat.messages[0].text.is_empty());
             s.consume(custom_question("queued"), w, cx);
@@ -840,6 +1044,15 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             s.consume(Ev::InterruptRejected(AiError::RequestFailed), w, cx);
             assert!(!s.assistant.chat.running());
             assert!(s.live.error.is_none());
+            assert_eq!(s.assistant.chat.followups.len(), 1);
+            cx.notify();
+        })
+    });
+    click_chat(&mut v, "edit-queued-0");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(s.assistant.draft.read(cx).value(), "Two");
+            assert_eq!(s.assistant.chat.followups.len(), 0);
             s.submit_prompt(false, w, cx);
             let rx = s.live.test_commands.as_ref().unwrap();
             assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="One"));
@@ -852,6 +1065,13 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
     app.quit()
 }
 
+fn tool_at(message: &Message, index: usize) -> &ToolStep {
+    let TurnSegment::ToolCall(tool) = &message.segments[index] else {
+        panic!("expected tool call at segment {index}");
+    };
+    tool
+}
+
 fn start(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
     s.assistant.open = true;
     s.settings.assistant_width = Some(520.);
@@ -861,11 +1081,250 @@ fn start(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
     s.submit_prompt(false, w, cx);
     assert!(matches!(
         s.live.test_commands.as_ref().unwrap().try_recv(),
-        Ok(Cmd::SendPrompt { .. })
+        Ok(Cmd::SendPrompt { prompt, images, .. }) if prompt == "Hello" && images.is_empty()
     ));
     s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
     cx.notify();
 }
+
+#[::core::prelude::v1::test]
+fn enter_steers_only_confirmed_turns_and_stop_keeps_the_composer_draft() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.live.snapshot.caps.supports_steer = true;
+            start(s, w, cx);
+            assert!(!s.can_steer());
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("stop-chat").is_none());
+    click_chat(&mut v, "send-chat");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.assistant.chat.cancelling());
+            let rx = s.live.test_commands.as_ref().unwrap();
+            assert_eq!(rx.try_recv().unwrap(), Cmd::CancelTurn);
+            s.consume(Ev::TurnCancelled, w, cx);
+            assert!(s.assistant.chat.messages.is_empty());
+            s.assistant.draft.update(cx, |d, cx| {
+                d.set_value("Start", w, cx);
+                d.focus(w, cx);
+            });
+            s.submit_prompt(false, w, cx);
+            assert!(matches!(
+                s.live.test_commands.as_ref().unwrap().try_recv(),
+                Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "Start"
+            ));
+            assert!(!s.can_steer());
+            s.consume(
+                Ev::TurnStarted {
+                    turn_id: Some("active".into()),
+                },
+                w,
+                cx,
+            );
+            s.consume(Ev::TextDelta("Before steering.".into()), w, cx);
+            assert!(s.can_steer());
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("send-chat").is_some());
+    assert!(v.debug_bounds("stop-chat").is_none());
+    v.simulate_keystrokes("s h o r t e r");
+    v.run_until_parked();
+    assert!(v.debug_bounds("stop-chat").is_some());
+    v.simulate_keystrokes("enter");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(matches!(
+                s.live.test_commands.as_ref().unwrap().try_recv(),
+                Ok(Cmd::SteerTurn { prompt, contexts, quotes, images })
+                    if prompt == "shorter" && contexts.is_empty() && quotes.is_empty() && images.is_empty()
+            ));
+            assert_eq!(s.assistant.chat.followups.len(), 1);
+            let message = s.assistant.chat.messages.last().unwrap();
+            assert!(matches!(message.segments.as_slice(), [TurnSegment::Prose(_)]));
+            s.consume(Ev::SteerAccepted { turn_id: "stale".into() }, w, cx);
+            assert_eq!(s.assistant.chat.followups.len(), 1);
+            assert_eq!(s.assistant.chat.messages.last().unwrap().segments.len(), 1);
+            s.consume(Ev::SteerAccepted { turn_id: "active".into() }, w, cx);
+            s.consume(Ev::TextDelta("After steering.".into()), w, cx);
+            assert_eq!(s.assistant.chat.followups.len(), 0);
+            let message = s.assistant.chat.messages.last().unwrap();
+            assert!(matches!(
+                message.segments.as_slice(),
+                [TurnSegment::Prose(before), TurnSegment::Steer { prompt, quotes, images }, TurnSegment::Prose(after)]
+                    if before.display() == "Before steering." && prompt.plain == "shorter"
+                        && quotes.is_empty() && images.is_empty() && after.display() == "After steering."
+            ));
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    let before = v.debug_bounds("assistant-prose-0").unwrap();
+    let steer = v.debug_bounds("user-bubble-0-1").unwrap();
+    let after = v.debug_bounds("assistant-prose-0-2").unwrap();
+    assert!(before.bottom() <= steer.top());
+    assert!(steer.bottom() <= after.top());
+    v.simulate_keystrokes("r e t r y");
+    click_chat(&mut v, "send-chat");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(matches!(
+                s.live.test_commands.as_ref().unwrap().try_recv(),
+                Ok(Cmd::SteerTurn { prompt, .. }) if prompt == "retry"
+            ));
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("New draft", w, cx));
+            s.consume(Ev::SteerRejected(AiError::RequestFailed), w, cx);
+            assert_eq!(s.assistant.chat.followups.len(), 1);
+            assert_eq!(s.assistant.chat.messages.last().unwrap().segments.len(), 3);
+            assert_eq!(s.assistant.draft.read(cx).value(), "New draft");
+            assert!(s.assistant.chat.streaming());
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("queued-0").is_some());
+    click_chat(&mut v, "stop-chat");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(
+                s.live.test_commands.as_ref().unwrap().try_recv().unwrap(),
+                Cmd::CancelTurn
+            );
+            assert!(s.assistant.chat.cancelling());
+            s.consume(Ev::TurnCancelled, w, cx);
+            assert!(!s.assistant.chat.running());
+            assert_eq!(s.assistant.draft.read(cx).value(), "New draft");
+            assert_eq!(s.assistant.chat.followups.len(), 1);
+            assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    assert!(v.debug_bounds("stop-chat").is_none());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn starting_and_nonsteer_turns_queue_editable_followups_and_drain_in_order() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(520.);
+            s.live.snapshot.caps.supports_steer = true;
+            s.assistant.draft.update(cx, |d, cx| {
+                d.set_value("Start", w, cx);
+                d.focus(w, cx);
+            });
+            s.submit_prompt(false, w, cx);
+            assert!(matches!(
+                s.live.test_commands.as_ref().unwrap().try_recv(),
+                Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "Start"
+            ));
+            assert!(!s.can_steer());
+            cx.notify();
+        })
+    });
+    v.run_until_parked();
+    v.simulate_keystrokes("o n e enter");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(s.assistant.chat.followups.len(), 1);
+            assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+            s.live.snapshot.caps.supports_steer = false;
+            s.consume(
+                Ev::TurnStarted {
+                    turn_id: Some("initial".into()),
+                },
+                w,
+                cx,
+            );
+            assert!(!s.can_steer());
+            cx.notify();
+        })
+    });
+    v.simulate_keystrokes("t w o enter d e l e t e enter");
+    v.run_until_parked();
+    for selector in [
+        "queued-0",
+        "queued-1",
+        "queued-2",
+        "edit-queued-1",
+        "remove-queued-2",
+    ] {
+        assert!(v.debug_bounds(selector).is_some(), "{selector}");
+    }
+    click_chat(&mut v, "remove-queued-2");
+    click_chat(&mut v, "edit-queued-1");
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.assistant.draft.read(cx).value(), "two");
+        assert_eq!(s.assistant.chat.followups.len(), 1);
+        assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+    });
+    v.simulate_keystrokes("end backspace x enter");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert_eq!(s.assistant.chat.followups.len(), 2);
+            for (id, expected) in [("first", "one"), ("second", "twx")] {
+                s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+                let rx = s.live.test_commands.as_ref().unwrap();
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Cmd::SendPrompt { prompt, images, .. }) if prompt == expected && images.is_empty()
+                ));
+                assert!(rx.try_recv().is_err());
+                s.consume(Ev::TurnStarted { turn_id: Some(id.into()) }, w, cx);
+            }
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            assert!(!s.assistant.chat.running());
+            assert_eq!(s.assistant.chat.followups.len(), 0);
+            assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+        })
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn full_followup_queue_keeps_overflow_draft_and_does_not_drain_after_error() {
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            for n in 0..16 {
+                s.assistant
+                    .draft
+                    .update(cx, |d, cx| d.set_value(format!("Queued {n}"), w, cx));
+                s.submit_prompt(false, w, cx);
+                assert_eq!(s.assistant.chat.followups.len(), n + 1);
+                assert!(s.assistant.draft.read(cx).value().is_empty());
+            }
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Overflow", w, cx));
+            s.submit_prompt(false, w, cx);
+            assert_eq!(s.assistant.chat.followups.len(), 16);
+            assert_eq!(s.assistant.draft.read(cx).value(), "Overflow");
+            assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+            s.consume(Ev::Error(AiError::TurnFailed), w, cx);
+            assert!(!s.assistant.chat.running());
+            assert_eq!(s.assistant.chat.followups.len(), 16);
+            assert_eq!(s.assistant.draft.read(cx).value(), "Overflow");
+            assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
+        })
+    });
+    app.quit();
+}
+
 fn question(id: &str) -> Ev {
     Ev::QuestionRequested(QuestionRequest {
         request_id: id.into(),
@@ -1744,7 +2203,9 @@ fn main() -> io::Result<()> {
         let message = &s.assistant.chat.messages[0];
         s.assistant.chat.streaming()
             && message.text.display() == "Before and after"
-            && message.summary.display() == "Resumed thinking"
+            && message.segments.iter().any(|segment| matches!(
+                segment, TurnSegment::Reasoning { text, .. } if text.display() == "Resumed thinking"
+            ))
     });
     v.update(|_, cx| {
         let s = shell.read(cx);
@@ -1972,6 +2433,10 @@ fn old_tool_bodies_are_released_and_deleted_composer_tokens_drop_payloads() {
                         status: None,
                         done: true,
                         exit_code: Some(0),
+                        kind: ToolKind::Execute,
+                        cwd: None,
+                        locations: Vec::new(),
+                        diff: None,
                     },
                     w,
                     cx,
@@ -1980,8 +2445,8 @@ fn old_tool_bodies_are_released_and_deleted_composer_tokens_drop_payloads() {
                 s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
             }
             let messages = &s.assistant.chat.messages;
-            assert!(!messages[0].steps.rows[0].has_details());
-            assert!(messages[1].steps.rows[0].has_details());
+            assert!(!tool_at(&messages[0], 0).has_details());
+            assert!(tool_at(&messages[1], 0).has_details());
             assert_eq!(messages[0].text.display(), "Answer");
             s.attach_reference(w, cx);
         })

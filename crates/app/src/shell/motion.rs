@@ -74,11 +74,6 @@ impl Track {
         self.started = None;
         self.motion.snap(value);
     }
-    pub(super) fn at(open: bool) -> Self {
-        let mut t = HIDDEN;
-        t.snap(f32::from(open));
-        t
-    }
     pub(super) fn collapsed() -> Self {
         HIDDEN
     }
@@ -191,8 +186,6 @@ pub(super) struct WorkbenchMotion {
     pub review_mount: Track,
     pub pending_comments: Arc<Vec<chat::Comment>>,
     pub cards: HashMap<(usize, usize), Track>,
-    pub tools: HashMap<usize, Track>,
-    pub summaries: HashMap<usize, Track>,
     pub modal: Track,
     pub exiting_modal: Option<Modal>,
     pub exiting_sheet: Option<Entity<settings::Filter>>,
@@ -257,8 +250,6 @@ impl WorkbenchMotion {
             review_mount: HIDDEN,
             pending_comments: Arc::default(),
             cards: HashMap::new(),
-            tools: HashMap::new(),
-            summaries: HashMap::new(),
             modal: HIDDEN,
             exiting_modal: None,
             exiting_sheet: None,
@@ -306,8 +297,6 @@ impl WorkbenchMotion {
         self.review_mount = HIDDEN;
         self.pending_comments = Arc::default();
         self.cards.clear();
-        self.tools.clear();
-        self.summaries.clear();
         self.tokens.clear();
         self.ai_copy_badge = HIDDEN;
         self.ai_focus = HIDDEN;
@@ -353,8 +342,6 @@ impl WorkbenchMotion {
         .into_iter()
         .chain(self.tokens.values_mut().map(|t| &mut t.track))
         .chain(self.cards.values_mut())
-        .chain(self.tools.values_mut())
-        .chain(self.summaries.values_mut())
     }
 
     #[cfg(all(test, feature = "desktop", debug_assertions))]
@@ -397,8 +384,6 @@ impl WorkbenchMotion {
             advance(track, now, delta, reduced);
             active |= track.is_active();
         }
-        self.tools.retain(|_, t| t.is_active());
-        self.summaries.retain(|_, t| t.is_active());
         self.cards.retain(|_, t| t.mounted());
         self.tokens.retain(|_, t| t.retained());
         self.ai_ambient

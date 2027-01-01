@@ -435,6 +435,7 @@ impl Workbench {
             s.set_active_tab(None, cx);
             s.clear_citations(cx);
             s.assistant.chat.math.retire(None, cx);
+            s.assistant.chat.images.retire(None, cx);
             for tab in s.session.media.drain(..) {
                 tab.retire_image(None, cx);
             }

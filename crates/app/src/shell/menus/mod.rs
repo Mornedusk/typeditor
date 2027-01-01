@@ -28,6 +28,7 @@ pub(super) enum Command {
     Tab(TabId, K),
     Harness(settings::HarnessChoice),
     Attach(FileId, PathBuf),
+    AttachImage,
     PinSelection(motion::SelectionKey),
     Toolbar(surface::RunAction),
 }
@@ -174,6 +175,7 @@ impl Workbench {
             Some(Command::Title(op)) => self.menu_command(&op, w, cx),
             Some(Command::Harness(choice)) => self.select_harness(choice, w, cx),
             Some(Command::Attach(id, path)) => self.attach_file(id, path, w, cx),
+            Some(Command::AttachImage) => self.pick_chat_images(w, cx),
             Some(Command::Toolbar(run)) => run(self, w, cx),
             Some(Command::PinSelection(key)) => {
                 if self.selection_key(cx) == Some(key) {

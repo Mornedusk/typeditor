@@ -33,7 +33,7 @@ pub(in crate::shell) fn reference_label(path: &str, lines: Option<(u32, u32)>) -
     format!("@{}{suffix}", path.replace('\\', "/"))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::shell) struct Prompt {
     pub(super) nodes: Arc<[MessageNode]>,
     pub(in crate::shell) plain: SharedString,

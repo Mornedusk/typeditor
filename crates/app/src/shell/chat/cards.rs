@@ -112,8 +112,7 @@ impl Conversation {
     }
 
     pub(in crate::shell) fn animate(&self, m: &mut motion::WorkbenchMotion, reduced: bool) {
-        // Only the active turn can receive requests. Completed rows keep their
-        // final expansion flags; only moving toggles need a track.
+        // Only the active turn can receive requests.
         for (&(i, j), track) in &mut m.cards {
             let open = self
                 .messages
@@ -121,12 +120,6 @@ impl Conversation {
                 .and_then(|msg| msg.requests.get(j))
                 .is_some_and(Request::open);
             track.expand(open, reduced);
-        }
-        for (&i, t) in &mut m.tools {
-            t.expand(self.messages.get(i).is_some_and(|r| r.tools_open), reduced)
-        }
-        for (&i, t) in &mut m.summaries {
-            t.expand(self.messages.get(i).is_some_and(|r| r.expanded), reduced)
         }
     }
 }

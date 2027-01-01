@@ -27,7 +27,10 @@ pub(in crate::shell) fn error(tr: &dyn Translator, value: AiError) -> Cow<'_, st
         AiError::InvalidProjectEncoding => K::AiInvalidProjectEncoding,
         AiError::FrameTooLarge => K::AiFrameTooLarge,
         AiError::UnsupportedCommand => K::AiUnsupportedCommand,
+        AiError::ImagesUnsupported => K::ChatImagesUnsupported,
+        AiError::InvalidImage => K::ChatInvalidImage,
         AiError::TurnBusy => K::AiTurnBusy,
+        AiError::TurnNotActive => K::ChatTurnNotActive,
         AiError::InvalidUtf8 => K::AiInvalidUtf8,
         AiError::TooManyTools => K::AiTooManyTools,
         AiError::TooManyEarlyUpdates => K::AiTooManyEarlyUpdates,
@@ -179,6 +182,32 @@ mod tests {
             "文件更改审批"
         );
         assert_eq!(approval_action(&zh, &ApprovalAction::Deny), "拒绝");
+    }
+
+    #[::core::prelude::v1::test]
+    fn image_attachment_and_steering_errors_use_the_active_locale() {
+        let en = I18nBundle::builtin(Locale::EnUs);
+        let zh = I18nBundle::builtin(Locale::ZhCn);
+        for (value, english, chinese) in [
+            (
+                AiError::ImagesUnsupported,
+                "The current harness does not support image attachments",
+                "当前助手不支持图片附件",
+            ),
+            (
+                AiError::InvalidImage,
+                "Image is invalid or too large. Use a PNG, JPEG, GIF, or WebP image up to 10 MiB.",
+                "图片无效或过大。请使用不超过 10 MiB 的 PNG、JPEG、GIF 或 WebP 图片。",
+            ),
+            (
+                AiError::TurnNotActive,
+                "There is no active turn to steer",
+                "当前没有可追加输入的对话轮次",
+            ),
+        ] {
+            assert_eq!(error(&en, value), english);
+            assert_eq!(error(&zh, value), chinese);
+        }
     }
 
     #[::core::prelude::v1::test]

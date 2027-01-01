@@ -1,5 +1,5 @@
 use super::shortcuts::{SHORTCUTS, keys};
-use crate::shell::*;
+use crate::shell::{title::CONTEXTUAL_COMMANDS, *};
 use std::sync::atomic::{AtomicU64, Ordering};
 use typeditor_core::compiler::SearchHit;
 
@@ -50,7 +50,13 @@ impl Palette {
 
 const PAGE_SIZE: usize = 100;
 type PaletteRow = (String, String, Hit);
-fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, about: String, q: &str) {
+fn command_hits(
+    rows: &mut Vec<PaletteRow>,
+    tr: &I18nBundle,
+    about: String,
+    q: &str,
+    unavailable: &[Option<K>],
+) {
     for k in [
         K::NewFile,
         K::WelcomeNewProject,
@@ -76,8 +82,13 @@ fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, about: String, q: &
         K::Search,
         K::SearchInFiles,
         K::ReplaceInFiles,
-    ] {
-        if fuzzy(tr.text(k), q) {
+    ]
+    .into_iter()
+    .chain(CONTEXTUAL_COMMANDS)
+    {
+        if !unavailable.contains(&Some(k))
+            && (fuzzy(tr.text(k), q) || (CONTEXTUAL_COMMANDS.contains(&k) && fuzzy(k.en_us(), q)))
+        {
             let hint = SHORTCUTS
                 .iter()
                 .find(|(key, _)| *key == k)
@@ -163,6 +174,7 @@ impl Workbench {
         let generation = self.overlay.palette.generation.clone();
         let serial = generation.fetch_add(1, Ordering::Relaxed) + 1;
         let main = self.overlay.palette.main;
+        let unavailable = self.unavailable_contextual_commands(cx);
         self.overlay.palette.rows.clear();
         self.overlay.palette.selected = 0;
         self.overlay.palette.next = None;
@@ -184,7 +196,7 @@ impl Workbench {
                     return (rows, None);
                 }
                 if matches!(cursor, Cursor::Start) && !main && matches!(prefix, ' ' | '>') {
-                    command_hits(&mut rows, &tr, about, q);
+                    command_hits(&mut rows, &tr, about, q, &unavailable);
                 }
                 if !matches!(cursor, Cursor::Index(_))
                     && (main || matches!(prefix, ' ' | '/'))
@@ -249,8 +261,11 @@ impl Workbench {
                 }
                 (rows, None)
             },
-            move |s, (rows, next), _, cx| {
+            move |s, (mut rows, next), _, cx| {
                 if s.overlay.palette.generation.load(Ordering::Relaxed) == serial {
+                    rows.retain(|(_, _, hit)| {
+                        !matches!(hit, Hit::Command(k) if !s.contextual_command_available(*k, cx))
+                    });
                     s.overlay.palette.next = next;
                     s.overlay.palette.rows = rows;
                     cx.notify()
@@ -262,6 +277,10 @@ impl Workbench {
         let Some((_, _, hit)) = self.overlay.palette.rows.get(i).cloned() else {
             return;
         };
+        if matches!(hit, Hit::Command(key) if !self.contextual_command_available(key, cx)) {
+            self.search(w, cx);
+            return;
+        }
         self.dismiss(w, cx);
         match hit {
             Hit::About => self.menu_command(&title::MenuCommand::About, w, cx),
@@ -355,6 +374,52 @@ impl Workbench {
             .child(results)
             .child(pagination)
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn contextual_commands_search_both_languages_and_skip_unavailable_results() {
+    let tr = I18nBundle::default();
+    for key in CONTEXTUAL_COMMANDS {
+        for query in [key.zh_cn(), key.en_us()] {
+            let mut rows = Vec::new();
+            command_hits(&mut rows, &tr, K::About.zh_cn().into(), query, &[]);
+            let matching = |row: &PaletteRow| matches!(row.2, Hit::Command(k) if k == key);
+            assert_eq!(rows.iter().filter(|row| matching(row)).count(), 1);
+            assert_eq!(
+                rows.iter().find(|row| matching(row)).unwrap().0,
+                tr.text(key)
+            );
+
+            rows.clear();
+            command_hits(&mut rows, &tr, K::About.zh_cn().into(), query, &[Some(key)]);
+            assert!(!rows.iter().any(matching));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn confirming_an_unavailable_compare_command_keeps_the_palette_open() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_tmp, app, mut v, shell) = project_window("Original");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.contextual_command_available(K::CompareFile, cx));
+            assert!(!s.contextual_command_available(K::CompareSaved, cx));
+            s.command(K::CommandPalette, w, cx);
+            s.overlay.palette.rows = vec![(
+                s.t(K::CompareSaved),
+                s.t(K::Commands),
+                Hit::Command(K::CompareSaved),
+            )];
+            s.confirm_palette(w, cx);
+            assert!(matches!(s.overlay.modal, Some(Modal::Palette)));
+            assert!(!s.contextual_command_available(K::ExitDiff, cx));
+        })
+    });
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

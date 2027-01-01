@@ -156,7 +156,7 @@ enum Line {
     },
     Omitted(usize),
     Export {
-        format: ExportFormat,
+        format: Option<ExportFormat>,
         filename: String,
         phase: ExportPhase,
     },
@@ -174,7 +174,10 @@ pub(super) enum ExportPhase {
     Cancelled(u32),
 }
 
-fn format_name(format: ExportFormat) -> String {
+fn format_name(format: Option<ExportFormat>) -> String {
+    let Some(format) = format else {
+        return "LaTeX".into();
+    };
     match format {
         ExportFormat::Pdf { pdf_standard: None } => "PDF".into(),
         ExportFormat::Pdf {
@@ -262,13 +265,18 @@ impl Record {
                         files,
                         pages,
                         elapsed,
-                    } => format!(
-                        "{}  ·  {}  ·  {} ms",
-                        tr.text(K::LogProduced)
-                            .replace("{count}", &files.to_string()),
-                        tr.text(K::LogPages).replace("{pages}", &pages.to_string()),
-                        elapsed.as_millis()
-                    ),
+                    } => {
+                        let mut written = tr
+                            .text(K::LogProduced)
+                            .replace("{count}", &files.to_string());
+                        if format.is_some() {
+                            written.push_str("  ·  ");
+                            written.push_str(
+                                &tr.text(K::LogPages).replace("{pages}", &pages.to_string()),
+                            );
+                        }
+                        format!("{written}  ·  {} ms", elapsed.as_millis())
+                    }
                     ExportPhase::Failed(message) => {
                         format!("{}  ·  {message}", tr.text(K::ExportFailed))
                     }
@@ -473,7 +481,7 @@ impl Drawer {
     pub(super) fn export_event(
         &mut self,
         id: BuildId,
-        format: ExportFormat,
+        format: impl Into<Option<ExportFormat>>,
         path: &Path,
         phase: ExportPhase,
     ) {
@@ -486,7 +494,7 @@ impl Drawer {
             id,
             level,
             Line::Export {
-                format,
+                format: format.into(),
                 filename: name(path),
                 phase,
             },
@@ -865,6 +873,47 @@ pub(super) mod tests {
 
     fn english() -> I18nBundle {
         I18nBundle::builtin(Locale::EnUs)
+    }
+
+    #[test]
+    fn latex_export_log_labels_each_phase_and_omits_page_counts() {
+        let mut drawer = Drawer::default();
+        let id = BuildId::new(2, 7);
+        let latex_path = Path::new("output").join("book.tex");
+        let completed = || ExportPhase::Completed {
+            files: 1,
+            pages: 18,
+            elapsed: Duration::from_millis(42),
+        };
+        drawer.export_event(id, None, &latex_path, ExportPhase::Started);
+        drawer.export_event(id, None, &latex_path, completed());
+        drawer.export_event(
+            id,
+            None,
+            &latex_path,
+            ExportPhase::Failed("permission denied".into()),
+        );
+        drawer.export_event(
+            id,
+            Some(ExportFormat::Svg),
+            Path::new("book.svg"),
+            completed(),
+        );
+
+        let tr = english();
+        let expected = [
+            "[INFO]  #2.7  LaTeX  ·  book.tex  ·  Export started",
+            "[OK]  #2.7  LaTeX  ·  book.tex  ·  Files written 1  ·  42 ms",
+            "[ERROR]  #2.7  LaTeX  ·  book.tex  ·  Export failed  ·  permission denied",
+            "[OK]  #2.7  SVG  ·  book.svg  ·  Files written 1  ·  18p  ·  42 ms",
+        ];
+        assert_eq!(drawer.logs.len(), expected.len());
+        for (row, expected) in drawer.logs.visible().iter().zip(expected) {
+            assert_eq!(
+                row.plain(&tr),
+                format!("{} {expected}", row.stamp.at.clock())
+            );
+        }
     }
 
     fn publication(outcome: CompileOutcome, diagnostics: Vec<DiagnosticItem>) -> BuildPublication {

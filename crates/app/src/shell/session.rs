@@ -417,6 +417,8 @@ impl Workbench {
                 self.notify_error(K::FileChanged, e, cx)
             }
         }
+        #[cfg(feature = "desktop")]
+        self.diff_changed(w, cx);
         self.search_changed(cx);
         cx.notify()
     }
@@ -566,6 +568,8 @@ impl Workbench {
         let build = p.vfs.build_id();
         if build != p.wanted {
             self.expect(build, BuildTrigger::ExternalChange, w, cx);
+            #[cfg(feature = "desktop")]
+            self.diff_changed(w, cx);
             return;
         }
         if self.activity.replay.running.is_some() && status.running == Some(build) {
@@ -828,6 +832,8 @@ impl Workbench {
                     t.disk = doc.disk;
                 });
                 view.update(cx, |v, cx| s.style_editor(v, w, cx));
+                #[cfg(feature = "desktop")]
+                s.diff_changed(w, cx);
                 s.selection(cx);
                 s.search_changed(cx);
                 cx.notify();
@@ -873,6 +879,8 @@ impl Workbench {
         }
     }
     pub(super) fn remove_tab(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
+        #[cfg(feature = "desktop")]
+        self.diff_tab_closed(id, w, cx);
         if let Some(p) = &mut self.session.project {
             if let Some(tab) = self.session.tabs.iter().find(|t| t.id == id) {
                 p.sync_lsp(lsp_panel::LspUpdate::Close(tab.path.clone()), cx);

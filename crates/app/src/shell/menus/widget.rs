@@ -823,13 +823,17 @@ mod tests {
             let s = shell.read(cx);
             let menu = &s.overlay.menu.as_ref().expect("main menu").menu;
             assert_eq!(menu.items.len(), 6);
-            for (row, (name, count)) in menu.items.iter().zip([
-                ("文件", 8),
-                ("编辑", 4),
-                ("查看", 10),
-                ("转到", 7),
-                ("编译", 6),
-                ("帮助", 3),
+            for (row, (name, count, disabled)) in menu.items.iter().zip([
+                (
+                    "文件",
+                    11,
+                    &[K::ExportLatex, K::CompareFile, K::CompareSaved][..],
+                ),
+                ("编辑", 4, &[]),
+                ("查看", 11, &[K::ExitDiff]),
+                ("转到", 7, &[]),
+                ("编译", 6, &[]),
+                ("帮助", 3, &[]),
             ]) {
                 assert_eq!(row.label, name);
                 let Command::Category(_, items) = &row.command else {
@@ -837,6 +841,13 @@ mod tests {
                 };
                 assert_eq!(items.len(), count);
                 assert!(items.iter().all(|r| matches!(r.command, Command::Title(_))));
+                for &key in disabled {
+                    let item = items
+                        .iter()
+                        .find(|item| matches!(item.command, Command::Title(Run(k)) if k == key))
+                        .expect("contextual command");
+                    assert!(!item.enabled, "{key:?} should be disabled on welcome");
+                }
             }
         });
         v.simulate_mouse_move(file.center(), None, Default::default());

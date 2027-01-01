@@ -10,6 +10,7 @@ mod chat;
 mod chrome;
 use chrome::IconHint;
 mod dialogs;
+mod diff;
 mod drawer;
 mod find_replace;
 #[path = "lsp/mod.rs"]
@@ -226,6 +227,7 @@ struct WorkspaceSession {
     sidebar: Entity<Sidebar>,
     drawer: Drawer,
     export: Export,
+    diff: diff::Diff,
     project: Option<Project>,
     folder: Option<explorer::Explorer>,
     tabs: Vec<Tab>,
@@ -356,6 +358,7 @@ impl WorkspaceSession {
             sidebar,
             drawer: Drawer::default(),
             export: Export::default(),
+            diff: Default::default(),
             project: None,
             folder: None,
             tabs: vec![],

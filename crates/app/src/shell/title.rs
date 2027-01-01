@@ -105,6 +105,23 @@ pub(super) enum MenuCommand {
 }
 use MenuCommand::{About, Assistant, Back, Forward, Run};
 
+pub(super) const CONTEXTUAL_COMMANDS: [K; 4] =
+    [K::ExportLatex, K::CompareFile, K::CompareSaved, K::ExitDiff];
+
+// AppKit revalidates items by action type. This action has no listener.
+#[derive(Clone, Copy, Debug, PartialEq, Action)]
+#[action(no_json)]
+struct UnavailableMenuCommand;
+
+#[derive(PartialEq, Eq)]
+struct NativeMenuState {
+    workbench: EntityId,
+    unavailable: [Option<K>; CONTEXTUAL_COMMANDS.len()],
+    modal_open: bool,
+}
+
+impl Global for NativeMenuState {}
+
 type Sections = &'static [&'static [MenuCommand]];
 const GROUPS: &[(K, Sections)] = &[
     (
@@ -117,7 +134,8 @@ const GROUPS: &[(K, Sections)] = &[
                 Run(K::NewFile),
             ],
             &[Run(K::Save), Run(K::SaveAs)],
-            &[Run(K::Export)],
+            &[Run(K::Export), Run(K::ExportLatex)],
+            &[Run(K::CompareFile), Run(K::CompareSaved)],
             &[Run(K::Settings)],
         ],
     ),
@@ -147,6 +165,7 @@ const GROUPS: &[(K, Sections)] = &[
                 Run(K::ToggleInlineMath),
                 Run(K::ToggleMinimap),
             ],
+            &[Run(K::ExitDiff)],
         ],
     ),
     (
@@ -203,14 +222,15 @@ impl MenuCommand {
                 K::NewFile => "new-file",
                 K::Save => "save",
                 K::SaveAs => "save-as",
-                K::Export => "export",
+                K::Export | K::ExportPdf | K::ExportLatex => "export",
+                K::CompareFile | K::CompareSaved => "diff",
+                K::ExitDiff => "close",
                 K::Settings => "settings",
                 K::FormatDocument => "format",
                 K::SelectAll => "select-all",
                 K::ToggleInlineMath => "inline-math",
                 K::ToggleMinimap => "minimap",
                 K::CommandPalette => "search",
-                K::ExportPdf => "export",
                 K::InsertSymbol => "symbols",
                 K::SidebarPackages => "packages",
                 K::TogglePreview => "preview-panel",
@@ -269,24 +289,54 @@ impl Workbench {
     }
     pub(super) fn install_menus(&self, cx: &mut Cx) {
         if cfg!(target_os = "macos") {
+            let state = self.native_menu_state(cx);
             let app = Menu::new(self.t(K::AppName))
                 .items([MenuItem::action(self.t(K::Settings), Run(K::Settings))]);
             let groups = GROUPS.iter().map(|(label, items)| {
                 Menu::new(self.t(*label)).items(commands(items).flat_map(|(divider, op)| {
-                    divider
-                        .then(MenuItem::separator)
-                        .into_iter()
-                        .chain([MenuItem::action(self.menu_label(op), op)])
+                    let disabled = matches!(op, Run(k) if state.unavailable.contains(&Some(k))
+                        || (state.modal_open && CONTEXTUAL_COMMANDS.contains(&k)));
+                    let label = self.menu_label(op);
+                    let item = if disabled {
+                        MenuItem::action(label, UnavailableMenuCommand).disabled(true)
+                    } else {
+                        MenuItem::action(label, op)
+                    };
+                    divider.then(MenuItem::separator).into_iter().chain([item])
                 }))
             });
-            cx.set_menus(std::iter::once(app).chain(groups))
+            cx.set_menus(std::iter::once(app).chain(groups));
+            cx.set_global(state);
         }
     }
-    fn available(&self, command: MenuCommand) -> bool {
+    fn native_menu_state(&self, cx: &Cx) -> NativeMenuState {
+        NativeMenuState {
+            workbench: cx.entity_id(),
+            unavailable: self.unavailable_contextual_commands(cx),
+            modal_open: self.overlay.modal.is_some(),
+        }
+    }
+    pub(super) fn unavailable_contextual_commands(
+        &self,
+        cx: &App,
+    ) -> [Option<K>; CONTEXTUAL_COMMANDS.len()] {
+        CONTEXTUAL_COMMANDS.map(|key| (!self.contextual_command_available(key, cx)).then_some(key))
+    }
+    pub(super) fn contextual_command_available(&self, key: K, cx: &App) -> bool {
+        match key {
+            K::ExportLatex => self.session.project.is_some() && !self.session.export.busy(),
+            K::CompareFile | K::CompareSaved | K::ExitDiff => self.diff_available(key, cx),
+            _ => true,
+        }
+    }
+    fn available(&self, command: MenuCommand, cx: &App) -> bool {
         match command {
             Back => self.nav.history.adjacent(-1).is_some(),
             Forward => self.nav.history.adjacent(1).is_some(),
             Run(K::StopCompile) => self.compiling(),
+            Run(key @ (K::ExportLatex | K::CompareFile | K::CompareSaved | K::ExitDiff)) => {
+                self.contextual_command_available(key, cx)
+            }
             About
             | Assistant
             | Run(
@@ -311,7 +361,7 @@ impl Workbench {
         }
     }
     pub(super) fn menu_command(&mut self, command: &MenuCommand, w: &mut Window, cx: &mut Cx) {
-        if self.overlay.modal.is_some() || !self.available(*command) {
+        if self.overlay.modal.is_some() || !self.available(*command, cx) {
             return;
         }
         match *command {
@@ -399,7 +449,7 @@ impl Workbench {
     }
     fn command_row(&self, op: MenuCommand, label: String, cx: &App) -> MenuRow {
         MenuRow::new(label, Some(op.glyph()), Command::Title(op))
-            .enabled(self.available(op))
+            .enabled(self.available(op, cx))
             .checked(self.checked(op, cx))
     }
     pub(super) fn preview_shown(&self) -> bool {
@@ -414,6 +464,20 @@ impl Workbench {
     }
 
     pub(super) fn title(&self, width: f32, w: &Window, cx: &mut Cx) -> impl IntoElement + use<> {
+        // Native menu validation checks the action type, which is shared by all
+        // MenuCommand variants. Refresh contextual items when their state changes.
+        if cfg!(target_os = "macos")
+            && w.is_window_active()
+            && cx.try_global::<NativeMenuState>() != Some(&self.native_menu_state(cx))
+        {
+            cx.defer_in(w, |s, w, cx| {
+                if w.is_window_active()
+                    && cx.try_global::<NativeMenuState>() != Some(&s.native_menu_state(cx))
+                {
+                    s.install_menus(cx);
+                }
+            });
+        }
         let ui = self.ui();
         let available = toolbar_available(width, w, cx);
         let bar = TitleBar::new()
@@ -818,7 +882,7 @@ impl Workbench {
         }
         group.child(row().gap(px(2.)).children(PANELS.map(|op| {
             let glyph = op.glyph();
-            let enabled = self.available(op);
+            let enabled = self.available(op, cx);
             let active = enabled && self.checked(op, cx);
             self.tool_toggle(
                 glyph,
@@ -1433,7 +1497,7 @@ mod tests {
             assert_eq!(p.compiler.status().pending, Some(p.wanted));
             assert_eq!(p.manual_compile, None);
             assert!(!s.manual_compiling());
-            assert!(s.available(Run(K::StopCompile)));
+            assert!(s.available(Run(K::StopCompile), cx));
         });
         assert_eq!(v.debug_bounds("title-target"), Some(target));
         assert_eq!(v.debug_bounds("build-action"), Some(run));
@@ -1477,9 +1541,9 @@ mod tests {
     #[test]
     fn menu_sections_and_icons_match_native_and_compact_order() {
         for ((_, groups), (len, starts)) in GROUPS.iter().zip([
-            (8, &[4, 6, 7][..]),
+            (11, &[4, 6, 8, 10][..]),
             (4, &[2]),
-            (10, &[4, 7]),
+            (11, &[4, 7, 10]),
             (7, &[2, 4]),
             (6, &[2, 3, 5]),
             (3, &[2]),
@@ -1501,6 +1565,22 @@ mod tests {
         let first = commands(groups).next().expect("first File command");
         assert_eq!(first, (false, super::Run(super::K::WelcomeNewProject)));
         assert_eq!(first.1.glyph(), "new-folder");
+        for (key, menu, glyph) in [
+            (super::K::ExportLatex, super::K::MenuFile, "export"),
+            (super::K::CompareFile, super::K::MenuFile, "diff"),
+            (super::K::CompareSaved, super::K::MenuFile, "diff"),
+            (super::K::ExitDiff, super::K::MenuView, "close"),
+        ] {
+            let item = super::Run(key);
+            let mut matches = GROUPS.iter().flat_map(|&(menu, groups)| {
+                commands(groups)
+                    .filter(move |&(_, op)| op == item)
+                    .map(move |_| menu)
+            });
+            assert_eq!(matches.next(), Some(menu));
+            assert_eq!(matches.next(), None);
+            assert_eq!(item.glyph(), glyph);
+        }
         let (help, groups) = GROUPS.last().expect("Help menu");
         assert_eq!(*help, super::K::MenuHelp);
         assert_eq!(commands(groups).last(), Some((true, super::About)));

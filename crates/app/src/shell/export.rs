@@ -1,6 +1,23 @@
 use super::*;
 use build_log::ExportPhase;
+use std::sync::Weak;
+use typeditor_export::contracts::{LatexExportOptions, LatexExportRequest};
 use typeditor_export::engine::{ExportEngine, ExportError, ExportHandle};
+
+mod latex;
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+mod tests;
+
+enum Request {
+    Paged(ExportJobRequest),
+    Latex(LatexExportRequest),
+}
+
+#[derive(PartialEq, Eq)]
+enum ExportSource {
+    Paged(ExportVersion),
+    Latex(Vec<(FileId, FileRev, FileRev)>),
+}
 
 struct Running {
     handle: ExportHandle,
@@ -13,6 +30,9 @@ struct Running {
 pub(super) struct Export {
     target: Option<BuildId>,
     format: ExportFormat,
+    latex: Option<LatexExportOptions>,
+    // The canvas owns the marked snapshot until export takes a job lease.
+    overlay: Option<Weak<PreviewSnapshot>>,
     path: PathBuf,
     pub(super) range: Option<PageRangeSpec>,
     previous: Option<u64>,
@@ -20,6 +40,7 @@ pub(super) struct Export {
     checking: bool,
     serial: u64,
     conflicts: Vec<PathBuf>,
+    conflict_source: Option<ExportSource>,
     running: Option<Running>,
     progress: Option<ExportProgress>,
     outcome: Option<ExportOutcome>,
@@ -76,6 +97,7 @@ impl Export {
         self.waiting = false;
         self.checking = false;
         self.conflicts.clear();
+        self.conflict_source = None;
         self.outcome = None;
     }
     pub(super) fn range(
@@ -96,8 +118,11 @@ impl Export {
         Ok((range, count))
     }
     pub(super) fn change(&mut self, format: ExportFormat, page: u32) {
+        if self.overlay.is_some() && !matches!(format, ExportFormat::Pdf { .. }) {
+            return;
+        }
         self.invalidate();
-        if extension(self.format) != extension(format) {
+        if self.latex.take().is_some() || extension(self.format) != extension(format) {
             self.range = Some(if matches!(format, ExportFormat::Pdf { .. }) {
                 PageRangeSpec::All
             } else {
@@ -106,6 +131,17 @@ impl Export {
         }
         self.format = format;
         self.path.set_extension(extension(format));
+    }
+    fn select_latex(&mut self) {
+        if self.overlay.is_some() {
+            return;
+        }
+        self.invalidate();
+        self.latex = Some(LatexExportOptions::default());
+        self.path.set_extension("tex");
+    }
+    fn paged_format(&self) -> Option<ExportFormat> {
+        self.latex.is_none().then_some(self.format)
     }
     fn cancel(&mut self) {
         if let Some(job) = &self.running {
@@ -142,10 +178,50 @@ impl Workbench {
         }
         self.show(Modal::Export, w, cx)
     }
+
+    pub(super) fn start_latex_export(&mut self, w: &mut Window, cx: &mut Cx) {
+        let select = !self.session.export.busy() && self.session.project.is_some();
+        self.start_export(self.settings.pdf(), PageRangeSpec::All, w, cx);
+        if select {
+            self.session.export.select_latex();
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn start_overlay_export(
+        &mut self,
+        snapshot: Arc<PreviewSnapshot>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if let Some(p) = &self.session.project
+            && !self.session.export.busy()
+        {
+            let mut path = p.root().join(p.main());
+            let mut filename = path.file_stem().unwrap_or_default().to_os_string();
+            filename.push("-diff.pdf");
+            path.set_file_name(filename);
+            self.session.export = Export {
+                target: Some(snapshot.id),
+                format: self.settings.pdf(),
+                path,
+                range: Some(PageRangeSpec::All),
+                overlay: Some(Arc::downgrade(&snapshot)),
+                serial: self.session.export.serial + 1,
+                ..Default::default()
+            };
+            self.show(Modal::Export, w, cx);
+        } else if self.session.export.busy() {
+            self.show(Modal::Export, w, cx);
+        }
+        retire(snapshot, cx);
+    }
+
     fn choose_output(&mut self, w: &mut Window, cx: &mut Cx) {
         let title = self.t(K::ChooseLocation);
         let path = self.session.export.path.clone();
         let serial = self.session.export.serial;
+        let target = self.session.export.target;
         work(
             w,
             cx,
@@ -158,9 +234,10 @@ impl Workbench {
             move |s, chosen, _, cx| {
                 if let Some(mut path) = chosen
                     && serial == s.session.export.serial
+                    && target == s.session.export.target
                     && !s.session.export.busy()
                 {
-                    path.set_extension(extension(s.session.export.format));
+                    path.set_extension(s.session.export.paged_format().map_or("tex", extension));
                     s.session.export.path = path;
                     s.session.export.invalidate();
                     cx.notify()
@@ -168,7 +245,7 @@ impl Workbench {
             },
         )
     }
-    fn export_request(&self, cx: &App) -> Result<ExportJobRequest, K> {
+    fn export_project(&self) -> Result<&Project, K> {
         let p = self.session.project.as_ref().ok_or(K::MissingEntry)?;
         if p.missing {
             return Err(K::MissingEntry);
@@ -177,8 +254,103 @@ impl Workbench {
             return Err(K::MemoryPressure);
         }
         let e = &self.session.export;
-        if Some(p.vfs.build_id()) != e.target || self.session.tabs.iter().any(|t| t.conflict) {
+        let build = p.vfs.build_id();
+        let matches = e.target.is_some_and(|target| {
+            if e.overlay.is_some() {
+                target.project_epoch == build.project_epoch
+            } else {
+                target == build
+            }
+        });
+        if !matches || self.session.tabs.iter().any(|t| t.conflict) {
             return Err(K::ReconfirmExport);
+        }
+        Ok(p)
+    }
+
+    fn latex_source(&self, p: &Project, cx: &App) -> Result<ExportSource, K> {
+        let options = self
+            .session
+            .export
+            .latex
+            .as_ref()
+            .ok_or(K::ReconfirmExport)?;
+        let main = p.vfs.main();
+        Ok(ExportSource::Latex(
+            self.session
+                .tabs
+                .iter()
+                .filter(|tab| {
+                    tab.id == main
+                        || (options.bundle_slim_bib
+                            && latex::bibliography_path(p.root(), &tab.path).is_some())
+                })
+                .map(|tab| (tab.id, tab.view.read(cx).revision(), tab.saved))
+                .collect(),
+        ))
+    }
+
+    #[cfg(feature = "desktop")]
+    fn available_overlay(&self, cx: &App) -> Option<Arc<PreviewSnapshot>> {
+        let p = self.session.project.as_ref().filter(|p| !p.missing)?;
+        let target = self.session.export.target?;
+        let snapshot = self.session.canvas.as_ref()?.read(cx).overlay_snapshot()?;
+        (snapshot.id.project_epoch == target.project_epoch
+            && target.project_epoch == p.vfs.build_id().project_epoch)
+            .then_some(snapshot)
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    fn available_overlay(&self, _: &App) -> Option<Arc<PreviewSnapshot>> {
+        None
+    }
+
+    fn current_overlay(
+        &self,
+        lease: &Weak<PreviewSnapshot>,
+        cx: &App,
+    ) -> Option<Arc<PreviewSnapshot>> {
+        self.available_overlay(cx)
+            .filter(|snapshot| std::ptr::eq(lease.as_ptr(), Arc::as_ptr(snapshot)))
+    }
+
+    fn renew_export(&mut self, _: &mut Window, cx: &mut Cx) {
+        if self.session.export.busy() {
+            return;
+        }
+        if self.session.export.overlay.is_some() {
+            let Some(snapshot) = self.available_overlay(cx) else {
+                return;
+            };
+            let e = &mut self.session.export;
+            e.target = Some(snapshot.id);
+            e.overlay = Some(Arc::downgrade(&snapshot));
+        } else {
+            self.session.export.target = self.session.project.as_ref().map(|p| p.vfs.build_id());
+        }
+        self.session.export.invalidate();
+        self.session.export.previous = None;
+        self.overlay.notice = None;
+        cx.notify();
+    }
+
+    fn export_request(&self, cx: &App) -> Result<ExportJobRequest, K> {
+        let p = self.export_project()?;
+        let e = &self.session.export;
+        if let Some(lease) = &e.overlay {
+            let snapshot = self.current_overlay(lease, cx).ok_or(K::ReconfirmExport)?;
+            return Ok(ExportJobRequest {
+                job_id: e.serial,
+                version: ExportVersion::Current {
+                    id: snapshot.id,
+                    sequence: snapshot.sequence,
+                },
+                snapshot,
+                format: e.format,
+                range: PageRangeSpec::All,
+                output_path: e.path.clone(),
+                overwrite: Arc::from([]),
+            });
         }
         let publication = p.current().ok_or(K::ExportWaiting)?;
         if p.compiler.latest().is_none_or(|latest| {
@@ -205,93 +377,176 @@ impl Workbench {
         let e = &self.session.export;
         self.session.drawer.export_event(
             build,
-            e.format,
+            e.paged_format(),
             &e.path,
             ExportPhase::Failed(message.clone()),
         );
         self.notify_error(key, message, cx)
     }
     pub(super) fn submit_export(&mut self, w: &mut Window, cx: &mut Cx) {
-        if self.session.export.busy() {
+        let e = &self.session.export;
+        if e.busy() {
             return;
         }
-        let request = match self.export_request(cx) {
-            Ok(request) => request,
-            Err(K::ExportWaiting) => {
-                self.session.export.waiting = true;
-                self.compile_now(w, cx);
-                cx.notify();
-                return;
-            }
-            Err(key) => {
-                if let Some(build) = self.session.export.target {
-                    self.export_failure(build, key, self.t(key), cx);
-                } else {
-                    self.notify_error(key, "", cx);
+        let error = if e.latex.is_some() {
+            match self.export_project().and_then(|p| {
+                Ok((
+                    p.vfs.build_id(),
+                    self.latex_source(p, cx)?,
+                    self.latex_request(cx)?,
+                ))
+            }) {
+                Ok((build, source, prepare)) => {
+                    self.check_export(build, source, move || prepare().map(Request::Latex), w, cx);
+                    return;
                 }
-                return;
+                Err(key) => key,
+            }
+        } else {
+            match self.export_request(cx) {
+                Ok(request) => {
+                    self.check_export(
+                        request.snapshot.id,
+                        ExportSource::Paged(request.version),
+                        move || Ok(Request::Paged(request)),
+                        w,
+                        cx,
+                    );
+                    return;
+                }
+                Err(K::ExportWaiting) => {
+                    self.session.export.waiting = true;
+                    self.compile_now(w, cx);
+                    cx.notify();
+                    return;
+                }
+                Err(key) => key,
             }
         };
+        if let Some(build) = self.session.export.target {
+            self.export_failure(build, error, self.t(error), cx);
+        } else {
+            self.notify_error(error, "", cx);
+        }
+    }
+
+    fn check_export(
+        &mut self,
+        build: BuildId,
+        source: ExportSource,
+        prepare: impl FnOnce() -> Result<Request, String> + Send + 'static,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         self.overlay.notice = None;
-        self.session.export.outcome = None;
-        self.session.export.checking = true;
-        self.session.export.progress = None;
-        let approved = std::mem::take(&mut self.session.export.conflicts);
-        let serial = self.session.export.serial;
+        let e = &mut self.session.export;
+        e.outcome = None;
+        e.checking = true;
+        e.progress = None;
+        let approved = std::mem::take(&mut e.conflicts);
+        let approved_source = e.conflict_source.take();
+        let serial = e.serial;
         let started = Instant::now();
-        let build = request.snapshot.id;
         work(
             w,
             cx,
             move || {
-                let result = ExportEngine::new().preflight(&request);
-                (request, result)
+                let request = prepare()?;
+                let engine = ExportEngine::new();
+                let result = match &request {
+                    Request::Paged(request) => engine.preflight(request),
+                    Request::Latex(request) => engine.preflight_latex(request),
+                };
+                Ok::<_, String>((request, result))
             },
-            move |s, (r, result), _, cx| {
-                let mut request = r;
-                if s.session.export.serial != serial
-                    || s.session
-                        .project
-                        .as_ref()
-                        .is_none_or(|p| p.wanted.project_epoch != build.project_epoch)
+            move |s, prepared, _, cx| {
+                let e = &mut s.session.export;
+                if e.serial != serial
+                    || e.target
+                        .is_none_or(|target| target.project_epoch != build.project_epoch)
                 {
-                    retire(request, cx);
+                    retire(prepared, cx);
                     return;
                 }
-                s.session.export.checking = false;
-                if s.export_request(cx).map(|r| r.version) != Ok(request.version) {
-                    retire(request, cx);
-                    s.export_failure(build, K::ReconfirmExport, s.t(K::ReconfirmExport), cx);
+                e.checking = false;
+                if e.overlay.is_some() && !matches!(s.overlay.modal, Some(Modal::Export)) {
+                    retire(prepared, cx);
+                    cx.notify();
                     return;
                 }
+                let current = match source {
+                    ExportSource::Paged(_) => {
+                        s.export_request(cx).map(|r| ExportSource::Paged(r.version))
+                    }
+                    ExportSource::Latex(_) => {
+                        s.export_project().and_then(|p| s.latex_source(p, cx))
+                    }
+                };
+                match current {
+                    Ok(current) if current == source => {}
+                    other => {
+                        let key = match other {
+                            Err(key @ (K::MissingEntry | K::MemoryPressure)) => key,
+                            _ => K::ReconfirmExport,
+                        };
+                        retire(prepared, cx);
+                        s.export_failure(build, key, s.t(key), cx);
+                        return;
+                    }
+                }
+                let (mut request, result) = match prepared {
+                    Ok(value) => value,
+                    Err(message) => {
+                        s.export_failure(build, K::ExportFailed, message, cx);
+                        return;
+                    }
+                };
                 match result {
                     Ok(preview)
-                        if !preview.conflicts.is_empty() && approved != preview.conflicts =>
+                        if approved != preview.conflicts
+                            || (!approved.is_empty()
+                                && approved_source.as_ref() != Some(&source)) =>
                     {
+                        if preview.conflicts.is_empty() {
+                            s.overlay.notice = Some(K::ReconfirmExport);
+                        }
                         s.session.export.conflicts = preview.conflicts;
+                        s.session.export.conflict_source = Some(source);
                     }
                     Ok(preview) => {
-                        request.overwrite = approved.into();
-                        // Preflight resolved the range against this exact snapshot.
-                        let pages = match request.range {
-                            PageRangeSpec::All => request.snapshot.pages.len() as u32,
-                            PageRangeSpec::Current(_) => 1,
-                            PageRangeSpec::Range { start, end } => end - start + 1,
+                        let engine = ExportEngine::new();
+                        let overwrite = approved.into();
+                        let (pages, submitted) = match &mut request {
+                            Request::Paged(request) => {
+                                request.overwrite = overwrite;
+                                // Preflight resolved the range against this snapshot.
+                                let pages = match request.range {
+                                    PageRangeSpec::All => request.snapshot.pages.len() as u32,
+                                    PageRangeSpec::Current(_) => 1,
+                                    PageRangeSpec::Range { start, end } => end - start + 1,
+                                };
+                                (pages, engine.submit(request))
+                            }
+                            Request::Latex(request) => {
+                                request.overwrite = overwrite;
+                                (0, engine.submit_latex(request))
+                            }
                         };
-                        s.session.drawer.export_event(
-                            build,
-                            request.format,
-                            preview.files.first().unwrap_or(&request.output_path),
-                            ExportPhase::Started,
-                        );
-                        match ExportEngine::new().submit(&request) {
+                        match submitted {
                             Ok(handle) => {
-                                s.session.export.running = Some(Running {
+                                let e = &mut s.session.export;
+                                s.session.drawer.export_event(
+                                    build,
+                                    e.paged_format(),
+                                    preview.files.first().unwrap_or(&e.path),
+                                    ExportPhase::Started,
+                                );
+                                e.running = Some(Running {
                                     handle,
                                     build,
                                     pages,
                                     started,
-                                })
+                                });
                             }
                             Err(err) => {
                                 s.export_failure(build, K::ExportFailed, err.to_string(), cx)
@@ -310,11 +565,12 @@ impl Workbench {
                     ),
                 }
                 retire(request, cx);
-                cx.notify()
+                cx.notify();
             },
         );
-        cx.notify()
+        cx.notify();
     }
+
     pub(super) fn poll_export(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.session.export.waiting
             && self.session.project.as_ref().is_some_and(|p| {
@@ -361,7 +617,7 @@ impl Workbench {
             };
             self.session
                 .drawer
-                .export_event(job.build, e.format, output, phase);
+                .export_event(job.build, e.paged_format(), output, phase);
             self.session.export.outcome = Some(result);
             self.session.export.running = None;
             self.session.export.progress = None;
@@ -399,17 +655,33 @@ impl Workbench {
         };
         let e = &self.session.export;
         let ui = self.ui();
-        let total = self.total().unwrap_or(0);
+        let overlay = e
+            .overlay
+            .as_ref()
+            .and_then(|lease| self.current_overlay(lease, cx));
+        let stale_overlay = e.overlay.is_some() && overlay.is_none();
+        let total = if e.overlay.is_some() {
+            overlay.as_ref().map_or(0, |s| s.pages.len() as u32)
+        } else {
+            self.total().unwrap_or(0)
+        };
         let page = self.page(cx).unwrap_or(1);
         let target = e.target.unwrap_or_default();
-        let mut body = col().gap_3().child(format!(
-            "{}   ·   {} {}.{}   ·   {}",
+        let mut source = format!(
+            "{}   ·   {} {}.{}",
             p.main().display(),
             self.t(K::SourceVersion),
             target.project_epoch,
             target.r#gen,
-            self.t(K::TotalPages).replace("{total}", &total.to_string())
-        ));
+        );
+        if e.latex.is_none() && !stale_overlay {
+            source.push_str("   ·   ");
+            source.push_str(&self.t(K::TotalPages).replace("{total}", &total.to_string()));
+        }
+        let mut body = col().gap_3().child(source);
+        if e.overlay.is_some() {
+            body = body.child(self.t(K::DiffExportPdf));
+        }
         if let Some(caption) = self.export_caption() {
             body = body.child(caption);
             if e.busy() {
@@ -419,7 +691,18 @@ impl Workbench {
                     false,
                     cx,
                     |s, _, cx| {
-                        s.session.export.cancel();
+                        let e = &mut s.session.export;
+                        e.cancel();
+                        if e.running.is_none()
+                            && let Some(build) = e.target
+                        {
+                            s.session.drawer.export_event(
+                                build,
+                                e.paged_format(),
+                                &e.path,
+                                ExportPhase::Cancelled(0),
+                            );
+                        }
                         cx.notify()
                     },
                 ));
@@ -437,24 +720,70 @@ impl Workbench {
         if p.missing {
             return body.child(self.t(K::MissingEntry));
         }
-        if p.vfs.build_id() != target {
-            return body
-                .child(self.t(K::ReconfirmExport))
-                .child(self.primary_action(
+        let build = p.vfs.build_id();
+        if stale_overlay || (e.overlay.is_none() && build != target) {
+            body = body.child(self.t(K::ReconfirmExport));
+            if !stale_overlay || self.available_overlay(cx).is_some() {
+                body = body.child(self.primary_action(
                     "renew",
                     self.t(K::Confirm),
                     "check",
                     cx,
-                    |s, _, cx| {
-                        s.session.export.target =
-                            s.session.project.as_ref().map(|p| p.vfs.build_id());
-                        s.session.export.invalidate();
-                        s.session.export.previous = None;
-                        cx.notify()
-                    },
+                    Self::renew_export,
                 ));
+            }
+            return body;
         }
-        if let Some(failure) = p.current().filter(|b| b.outcome == CompileOutcome::Failure) {
+        if e.overlay.is_none() {
+            let mut formats = self.track();
+            for (i, f) in [self.settings.pdf(), self.settings.png(), ExportFormat::Svg]
+                .into_iter()
+                .enumerate()
+            {
+                formats = formats.child(
+                    self.action(
+                        ("format", i),
+                        extension(f).to_uppercase(),
+                        e.latex.is_none() && extension(f) == extension(e.format),
+                        cx,
+                        move |s, _, cx| {
+                            s.session.export.change(f, page);
+                            cx.notify()
+                        },
+                    )
+                    .h(px(26.)),
+                )
+            }
+            formats = formats.child(
+                self.action(
+                    ("format", 3usize),
+                    self.t(K::LatexFormat),
+                    e.latex.is_some(),
+                    cx,
+                    |s, _, cx| {
+                        if s.session.export.latex.is_none() {
+                            s.session.export.select_latex();
+                            cx.notify();
+                        }
+                    },
+                )
+                .h(px(26.)),
+            );
+            body = body.child(
+                row()
+                    .child(
+                        div()
+                            .w(px(latex::LABEL_WIDTH))
+                            .flex_shrink_0()
+                            .child(self.t(K::ExportFormat)),
+                    )
+                    .child(formats.ml(px(-SEGMENT_TRACK_PADDING))),
+            );
+        }
+        if e.latex.is_none()
+            && e.overlay.is_none()
+            && let Some(failure) = p.current().filter(|b| b.outcome == CompileOutcome::Failure)
+        {
             let sequence = failure.sequence;
             let confirmed = e.previous == Some(sequence);
             body = body.child(self.t(K::CompileFailed));
@@ -486,23 +815,82 @@ impl Workbench {
                 return body;
             }
         }
-        let mut formats = self.track();
-        for (i, f) in [self.settings.pdf(), self.settings.png(), ExportFormat::Svg]
-            .into_iter()
-            .enumerate()
-        {
-            formats = formats.child(self.action(
-                ("format", i),
-                extension(f).to_uppercase(),
-                extension(f) == extension(e.format),
-                cx,
-                move |s, _, cx| {
-                    s.session.export.change(f, page);
-                    cx.notify()
-                },
-            ))
+        if e.latex.is_some() {
+            body = body.child(self.latex_options(cx));
+        } else {
+            body = body.child(self.paged_export_options(page, total, cx));
         }
-        body = body.child(row().gap_3().child(self.t(K::ExportFormat)).child(formats));
+        body = body.child(
+            row()
+                .gap_2()
+                .child(
+                    div()
+                        .truncate()
+                        .flex_1()
+                        .child(e.path.display().to_string()),
+                )
+                .child(self.action(
+                    "choose",
+                    self.t(K::ChooseLocation),
+                    false,
+                    cx,
+                    Self::choose_output,
+                )),
+        );
+        if e.latex.is_none() {
+            let pending = overlay.is_none() && p.current().is_none();
+            match e.range(
+                &self.overlay.export_input.read(cx).value(),
+                if pending { u32::MAX } else { total },
+            ) {
+                Ok((_, n)) => {
+                    if !pending {
+                        body = body.child(self.t(K::OutputCount).replace("{count}", &n.to_string()))
+                    }
+                }
+                Err(error) => {
+                    return body.child(div().text_color(rgb(ui.diagnostic_error)).child(self.t(
+                        match error {
+                            PageRangeError::Reversed => K::ReversedRange,
+                            PageRangeError::OutOfBounds { .. } => K::InvalidPage,
+                            _ => K::InvalidRange,
+                        },
+                    )));
+                }
+            }
+        }
+        let overwrite = !e.conflicts.is_empty();
+        if overwrite {
+            body = body
+                .child(format!(
+                    "{} ({})",
+                    self.t(K::ConfirmOverwrite),
+                    e.conflicts.len()
+                ))
+                .child(
+                    div()
+                        .id("conflicts")
+                        .max_h(px(100.))
+                        .overflow_scroll()
+                        .children(
+                            e.conflicts
+                                .iter()
+                                .map(|p| div().child(p.display().to_string())),
+                        ),
+                )
+        }
+        body.child(row().justify_end().child(self.primary_action(
+            "submit",
+            self.t(if overwrite { K::Overwrite } else { K::Export }),
+            "export",
+            cx,
+            Self::submit_export,
+        )))
+    }
+
+    fn paged_export_options(&self, page: u32, total: u32, cx: &mut Cx) -> Div {
+        let e = &self.session.export;
+        let mut body = col().gap_3();
         let options = match e.format {
             ExportFormat::Pdf { .. } => vec![
                 (
@@ -546,6 +934,9 @@ impl Workbench {
                     })),
             )
         }
+        if e.overlay.is_some() {
+            return body;
+        }
         body = body.child(
             row().gap_2().children(
                 [
@@ -577,70 +968,6 @@ impl Workbench {
                 surface::text_field(&self.overlay.export_input, self.theme.mode(), cx),
             ))
         }
-        body = body.child(
-            row()
-                .gap_2()
-                .child(
-                    div()
-                        .truncate()
-                        .flex_1()
-                        .child(e.path.display().to_string()),
-                )
-                .child(self.action(
-                    "choose",
-                    self.t(K::ChooseLocation),
-                    false,
-                    cx,
-                    Self::choose_output,
-                )),
-        );
-        let pending = p.current().is_none();
-        match e.range(
-            &self.overlay.export_input.read(cx).value(),
-            if pending { u32::MAX } else { total },
-        ) {
-            Ok((_, n)) => {
-                if !pending {
-                    body = body.child(self.t(K::OutputCount).replace("{count}", &n.to_string()))
-                }
-            }
-            Err(error) => {
-                return body.child(div().text_color(rgb(ui.diagnostic_error)).child(self.t(
-                    match error {
-                        PageRangeError::Reversed => K::ReversedRange,
-                        PageRangeError::OutOfBounds { .. } => K::InvalidPage,
-                        _ => K::InvalidRange,
-                    },
-                )));
-            }
-        }
-        let overwrite = !e.conflicts.is_empty();
-        if overwrite {
-            body = body
-                .child(format!(
-                    "{} ({})",
-                    self.t(K::ConfirmOverwrite),
-                    e.conflicts.len()
-                ))
-                .child(
-                    div()
-                        .id("conflicts")
-                        .max_h(px(100.))
-                        .overflow_y_scroll()
-                        .children(
-                            e.conflicts
-                                .iter()
-                                .take(5)
-                                .map(|p| div().child(p.display().to_string())),
-                        ),
-                )
-        }
-        body.child(row().justify_end().child(self.primary_action(
-            "submit",
-            self.t(if overwrite { K::Overwrite } else { K::Export }),
-            "export",
-            cx,
-            Self::submit_export,
-        )))
+        body
     }
 }

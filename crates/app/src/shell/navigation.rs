@@ -91,6 +91,7 @@ pub(super) enum SourceJump {
         byte: usize,
         position: Option<PagePosition>,
     },
+    #[cfg(feature = "desktop")]
     FromPreview {
         publication: (BuildId, u64),
         byte: usize,
@@ -230,6 +231,7 @@ impl Project {
 
     // The worker may have published another success before its wake reaches
     // the shell. Check both ends, including same-generation refreshes.
+    #[cfg(feature = "desktop")]
     fn holds_preview(&self, key: (BuildId, u64)) -> bool {
         self.preview_key() == Some(key) && self.compiler.ide_lease(key.0, key.1).is_ok()
     }
@@ -691,6 +693,7 @@ impl Workbench {
         // Capture the UI publication synchronously. A compiler wake can
         // arrive before this read finishes, even for an unchanged BuildId.
         let displayed = match &jump {
+            #[cfg(feature = "desktop")]
             Some(SourceJump::FromPreview { publication, .. }) => Some(*publication),
             Some(SourceJump::Explicit { .. }) => p.displayed_snapshot(),
             _ => None,
@@ -718,9 +721,12 @@ impl Workbench {
             };
             if (jump.is_some()
                 && (p.vfs.build_id() != build
-                    || displayed.is_some_and(|key| match jump {
-                        Some(SourceJump::FromPreview { .. }) => !p.holds_preview(key),
-                        _ => !p.accepts_source(key),
+                    || displayed.is_some_and(|key| {
+                        #[cfg(feature = "desktop")]
+                        if matches!(jump, Some(SourceJump::FromPreview { .. })) {
+                            return !p.holds_preview(key);
+                        }
+                        !p.accepts_source(key)
                     })))
                 || p.vfs.revision(doc.id) != Some(doc.rev)
             {
@@ -766,6 +772,7 @@ impl Workbench {
                 self.focus_editor(w, cx);
                 return;
             }
+            #[cfg(feature = "desktop")]
             SourceJump::FromPreview { byte, at, .. } => {
                 self.jump(byte, at, w, cx);
                 return;
@@ -1081,6 +1088,12 @@ impl Workbench {
                     CanvasEvent::ExportRequested => {
                         s.start_export(s.settings.pdf(), PageRangeSpec::All, w, cx)
                     }
+                    CanvasEvent::ExportOverlayPdf => {
+                        if let Some(snapshot) = v.read(cx).overlay_snapshot() {
+                            s.start_overlay_export(snapshot, w, cx);
+                        }
+                    }
+                    CanvasEvent::OverlayExited => s.diff_overlay_exited(cx),
                     CanvasEvent::SyncChanged(follow) => {
                         s.settings.click_only = !follow;
                         s.settings.persist(cx);
@@ -1108,8 +1121,11 @@ impl Workbench {
     }
     pub(super) fn close_canvas(&mut self, w: &mut Window, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
-        if let Some(canvas) = self.session.canvas.take() {
-            canvas.update(cx, |v, cx| v.close(w, cx))
+        {
+            self.session.diff.close_canvas(cx);
+            if let Some(canvas) = self.session.canvas.take() {
+                canvas.update(cx, |v, cx| v.close(w, cx))
+            }
         }
         #[cfg(not(feature = "desktop"))]
         let _ = (w, cx);

@@ -1,5 +1,5 @@
-- **Scope**: 工程输入与 Universe 模板、构建发布、内存、工作区搜索、BibTeX、导出与 Tinymist 生命周期。
-- **Authoritative Code**: `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/bib/`、`crates/core/src/lsp/`、`crates/process/`、`crates/export/src/engine/`。
+- **Scope**: 工程输入与 Universe 模板、构建发布、差异预览、内存、工作区搜索、BibTeX、导出与 Tinymist 生命周期。
+- **Authoritative Code**: `crates/core/src/{contracts,vfs,compiler,diff,search,bib,lsp}/`、`crates/process/`、`crates/export/src/{engine,latex}/`。
 - **Supersedes**: 原设计文档 04 §3–4、05 §1–2、17 核心语言服务生命周期。
 
 # 02 · 工程快照、编译与输出
@@ -49,6 +49,14 @@
 
 **读集提交点**　`crates/core/src/vfs/world.rs` 的 `validate_read_set` 在成功与失败路径均检查冻结世界归属、当前代次、文件版本指针及读取期间的新事件。确认稳定后，成功用主文件与本次读集替换依赖，失败将本次读集合入旧集合，保留修复错误所需的监听。只有成功时才清理不再依赖、未修改、未转为 Rope 的非 `.typ` 原始资源，同时重置发现缓存。冻结世界持有旧快照，移除的资源在锁外释放。
 
+## 差异预览与独立编译
+
+`crates/core/src/diff/` 按 Typst 语法划分段落、标题和列表等块，对齐时统一 CRLF 与 LF。结构一致的正文按词和 Unicode 字素簇标记增删，保留现版代码与标记结构。块级和行内 Myers 对齐共享 500 ms 的截止时间。结构性变更以转义后的源文摘录展示，旧版代码始终作为文本。现版含 `context` 或转换型 `show` 规则时，摘录置于正文前，保留正文供这些规则读取。生成后重解析并比对受保护的语法结构，行内拼接失败时退回摘录，摘录也无法安全拼接时保留现版源文。
+
+`Vfs::freeze_latest` 捕获当前构建代次、文件版本根和字体。未发现文件在首次读取时取样，发现和二进制缓存留在冻结世界。`OverlayWorld` 以 `FileId` 覆盖 `source` 和 `file` 的读取，可指定入口，其余查找委托给冻结底座。后台调用 `Compiler::compile_overlay` 返回独立诊断和可选的成功 `PreviewSnapshot`，使用冻结世界的 `BuildId` 和调用方提供的序号。此路径不提交读集、更新正式依赖或发布构建结果，也不写入工程文件和打开的缓冲区。
+
+`crates/app/src/shell/diff.rs` 将首次读取的基线与所选文件的当前缓冲区比较，编辑后等待 300 ms 再重算。回调核对差异请求代次、缓冲区修订和工程 `BuildId`，丢弃过期结果。在途排版可运行至返回。带标记 PDF 的预检与提交使用发起导出时所见的同一成功覆盖快照及其 ID、序号。预览退出或更换快照后，旧请求须重新确认。
+
 ## 内存反馈与后台回收
 
 [全局预算](01-architecture-and-baselines.md)列出物理 RAM 对应的水位。`compiler/memory.rs` 在工程打开、编译结束、语言服务 PID 变化或收到回收请求时，采样主进程与已注册 Tinymist 的 RSS 及主机可用内存。仅在确认压力或等待恢复时定时复核。预览预算为 `min(配置值, max(192 MiB, 可用内存 / 2))`，按整 MiB 向下取整。
@@ -79,7 +87,9 @@
 
 ## 导出引擎
 
-`crates/export/src/contracts/mod.rs` 与 `crates/export/src/engine/mod.rs` 仅接收成功快照。进程级 `ACTIVE: AtomicBool` 排除并行导出，作用域守卫在退出时释放。`ExportVersion::Current` 必须匹配快照 ID 与序号。`ConfirmedPrevious` 须显式确认同一 epoch 的旧快照，要求请求代次 ≥ 确认代次、请求序号 > 确认序号，核对确认 ID、序号、页数和 `compiled_at_unix_ms`，时间必须为正且不晚于当前时间。
+`crates/export/src/engine/mod.rs` 的进程级 `ACTIVE: AtomicBool` 由分页和 LaTeX 导出共用，并行提交立即返回 `Busy`，工作线程在报告结果前释放名额。预检列出计划路径和既有冲突，提交时在后台重查，写入前要求确认的路径集合与当时的冲突集合完全一致。预检不占用名额或预留目标。
+
+分页导出要求成功快照。`ExportVersion::Current` 必须匹配快照 ID 与序号。`ConfirmedPrevious` 须显式确认同一 epoch 的旧快照，要求请求代次 ≥ 确认代次、请求序号 > 确认序号，核对确认 ID、序号、页数和 `compiled_at_unix_ms`，时间必须为正且不晚于当前时间。
 
 | 输出 | 约束 |
 | --- | --- |
@@ -87,7 +97,15 @@
 | PNG | 仅 144、300、600 DPI。每个工作线程的单页画布 ≤ 256 MiB，单边 ≤ 32,768 px，超限拒绝 |
 | SVG | 按物理页输出矢量图。PNG 与 SVG 编码并发数为 `min(文件数, clamp(ceil(逻辑核数/2), 2, 6))`，按顺序发布 |
 
-`crates/export/src/engine/output.rs` 在目标目录创建 `NamedTempFile`。覆盖已获确认的目标用 `persist`，否则用 `persist_noclobber`。编码、写入与发布间检查取消标志，取消或失败时清理未发布的临时文件，保留已完成文件。
+`crates/export/src/engine/output.rs` 在目标目录暂存并同步文件，再以 `persist` 替换仍存在且获准覆盖的目标，其余用 `persist_noclobber` 发布。覆盖授权绑定路径，路径与文件检查无法锁定外部进程的并发修改。取消在阶段交界及分块写入时检查，在途的 Typst 编码或 `tylax` 转换可运行至返回。发布以单文件为原子单位，取消或失败会清理未发布的临时文件，已发布文件及已创建目录保留。
+
+### LaTeX 源码导出
+
+`crates/export/src/latex/` 通过 `tylax` 静态转换 `LatexExportRequest.main_source`，支持完整文档或片段。工作台优先捕获主文件的打开缓冲区，包括未保存编辑，否则从 VFS 读取主文件。转换范围限于该主文件，不执行 Typst，也不展开 `include`、`import` 或动态表达式。
+
+可选打包仅解析主文件中 `image` 与 `bibliography` 的字面量路径，以主文件所在目录为基准解析，并约束在工程根下。图像按工程相对路径复制，多个 `.bib` 合为与 `.tex` 同目录的 `<stem>-slim.bib`。引用键由请求显式提供或从主文件静态提取，精简库仅保留命中条目和定义。解析诊断与跨库重复的引用键会阻止导出。规范化的工程相对路径用于查找未保存 `.bib` 文本和资源字节覆盖，覆盖优先于磁盘。
+
+路径检查拒绝越界、链接、Windows 重解析点及输入输出重合或目标冲突，重合检测包括硬链接。工作线程在写入前复核路径，先发布依赖，再发布 `.tex`。
 
 ## Tinymist 进程与语言服务边界
 

@@ -775,7 +775,12 @@ impl Workbench {
                     group(
                         Agent,
                         L::SessionGroup,
-                        &[(F::Live(i), o.name.clone(), L::OptionDefault, &o.id)],
+                        &[(
+                            F::Live(i),
+                            super::super::chat::ai_text::config_name(c.english, &o.name).to_owned(),
+                            L::OptionDefault,
+                            &o.id,
+                        )],
                     );
                 }
             } else {

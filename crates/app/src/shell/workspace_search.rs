@@ -165,7 +165,7 @@ impl Workbench {
                 Request::Run { immediate } => s.run_workspace_search(*immediate, cx),
                 Request::Replace(plan) => s.replace_workspace(plan.clone(), w, cx),
                 Request::Open(path, hit) => {
-                    s.find.clear(cx);
+                    s.close_find(cx);
                     s.intent(AppIntent::OpenFile(path.clone()), w, cx);
                     s.workspace_search.jump = Some((path.clone(), hit.clone(), s.nav.nav_serial));
                     s.sync_search_target(w, cx);
@@ -327,7 +327,7 @@ impl Workbench {
 
     /// Normal navigation may finish synchronously or on a later frame.
     pub(super) fn sync_search_target(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.find.sync_target(self.editor(), cx);
+        self.sync_find_target(cx);
         if let Some((path, hit, serial)) = self.workspace_search.jump.take() {
             if self.active().is_some_and(|tab| tab.path == path) {
                 let serial = self.nav.nav_serial;

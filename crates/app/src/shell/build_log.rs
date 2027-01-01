@@ -455,10 +455,11 @@ impl BuildLog {
 
 impl Drawer {
     pub(super) fn record(&mut self, batch: Batch) {
-        let follow = self.scroll[1].is_scrolled_to_end() != Some(false);
+        let scroll = &self.scroll[drawer::Page::Build as usize];
+        let follow = scroll.is_scrolled_to_end() != Some(false);
         self.logs.insert(batch);
         if follow {
-            self.scroll[1].scroll_to_bottom()
+            scroll.scroll_to_bottom()
         }
     }
 

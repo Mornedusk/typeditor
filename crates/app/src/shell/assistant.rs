@@ -13,6 +13,27 @@ const PANEL_INSET: f32 = typeditor_theme::contracts::PANE_PADDING_X;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ICON_BUTTON: f32 = 24.;
 const CARD_PADDING: f32 = 6.;
+
+pub(super) struct AssistantView {
+    owner: WeakEntity<Workbench>,
+}
+
+impl AssistantView {
+    pub(super) fn new(owner: WeakEntity<Workbench>) -> Self {
+        Self { owner }
+    }
+}
+
+impl Render for AssistantView {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner
+            .update(cx, |s, cx| {
+                s.sync_assistant_motion(w, cx);
+                s.assistant(s.layout.grid.assistant_width, cx)
+            })
+            .unwrap_or_else(|_| div())
+    }
+}
 /// Resolve advances during layout, using the window's actual font and scale.
 #[derive(IntoElement)]
 struct ComposerControls {
@@ -100,15 +121,15 @@ impl AssistantState {
                     s.assistant.completion = s.reference_completion(cx);
                     s.refresh_slash(cx);
                     s.assistant.copied = false;
-                    cx.notify();
+                    s.notify_assistant(cx);
                 }
                 InputEvent::Blur => {
                     s.assistant.completion = None;
                     s.assistant.slash = None;
                     s.assistant.copied = false;
-                    cx.notify();
+                    s.notify_assistant(cx);
                 }
-                InputEvent::Focus => cx.notify(),
+                InputEvent::Focus => s.notify_assistant(cx),
                 _ => {}
             }
         });
@@ -238,10 +259,13 @@ impl Workbench {
         });
         if result.is_ok() {
             self.assistant.references.entry(id).or_insert(reference);
-            self.assistant.open = true;
+            if !self.assistant.open {
+                self.assistant.open = true;
+                cx.notify();
+            }
             self.assistant.completion = None;
             self.assistant.copied = false;
-            cx.notify();
+            self.notify_assistant(cx);
         }
     }
     fn relative_reference(&self, path: &Path) -> Option<PathBuf> {
@@ -331,22 +355,26 @@ impl Workbench {
             "escape" => self.assistant.completion = None,
             "enter" => {
                 let i = list.selected;
-                self.complete_reference(i, w, cx)
+                self.complete_reference(i, w, cx);
+                return true;
             }
             _ => return false,
         }
-        cx.notify();
+        self.notify_assistant(cx);
         true
     }
     fn complete_reference(&mut self, i: usize, w: &mut Window, cx: &mut Cx) {
-        if let Some(list) = self.assistant.completion.take()
-            && let Some(path) = list.choices.get(i)
+        let Some(list) = self.assistant.completion.take() else {
+            return;
+        };
+        if let Some(path) = list.choices.get(i)
             && self
                 .reference_completion(cx)
                 .is_some_and(|c| c.range == list.range)
         {
             self.insert_reference(Reference::path(path.clone()), Some(list.range), w, cx);
         }
+        self.notify_assistant(cx);
     }
     fn attachment_menu(&mut self, at: Point<Pixels>, w: &mut Window, cx: &mut Cx) {
         use menus::{Command, ContextMenu, MenuRow};
@@ -395,7 +423,7 @@ impl Workbench {
         if prompt.contains('\0') || pins.clone().any(|r| r.item.content.contains('\0')) {
             drop(pins);
             self.live.error = Some(self.settings.label(L::BinaryContext));
-            cx.notify();
+            self.notify_assistant(cx);
             return None;
         }
         Some(pins.map(|r| r.item.clone()).collect())
@@ -484,7 +512,7 @@ impl Workbench {
         {
             if selection.item.content.contains('\0') {
                 self.live.error = Some(self.settings.label(L::BinaryContext));
-                cx.notify();
+                self.notify_assistant(cx);
                 return None;
             }
             contexts.push(selection.item);
@@ -508,7 +536,7 @@ impl Workbench {
             self.pin(Reference::path(path.to_owned()), w, cx);
         }
     }
-    pub(super) fn token_exits(&self) -> Vec<AnyElement> {
+    fn token_exits(&self) -> Vec<AnyElement> {
         let ui = self.ui();
         self.motion
             .tokens
@@ -518,19 +546,30 @@ impl Workbench {
                     return None;
                 }
                 let b = t.last_bounds.get()?;
-                Some(surface::interactive(
+                let mut pill = surface::interactive(
                     t.pill(ui)
-                        .absolute()
-                        .left(b.left())
-                        .top(b.top())
-                        .w(b.size.width)
-                        .h(b.size.height)
+                        .size_full()
                         .opacity(t.track.value())
                         .overflow_hidden()
                         .debug_selector(|| "exiting-token".into())
                         .child(icon("x", 12., ui.text_secondary)),
                     false,
-                ))
+                );
+                Some(
+                    deferred(
+                        canvas(
+                            move |_, w, cx| {
+                                pill.layout_as_root(b.size.into(), w, cx);
+                                pill.prepaint_at(b.origin, w, cx);
+                                pill
+                            },
+                            |_, mut pill, w, cx| pill.paint(w, cx),
+                        )
+                        .absolute()
+                        .size_0(),
+                    )
+                    .into_any_element(),
+                )
             })
             .collect()
     }
@@ -870,7 +909,7 @@ impl Workbench {
         }
         if chat::copy_verified(&text, cx) {
             self.assistant.copied = true;
-            cx.notify();
+            self.notify_assistant(cx);
         }
     }
 
@@ -1079,7 +1118,18 @@ impl Workbench {
                 ))
             })
     }
-    pub(super) fn assistant_slot(&self, width: f32, slot: f32, cx: &mut Cx) -> Div {
+    pub(super) fn notify_assistant(&self, cx: &mut Cx) {
+        App::notify(cx, self.assistant_view.entity_id());
+    }
+
+    pub(super) fn notify_chat_change(&self, before: Option<chrome::Signal>, cx: &mut Cx) {
+        self.notify_assistant(cx);
+        if before != self.assistant_signal() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn assistant_slot(&self, width: f32, slot: f32) -> Div {
         col()
             .debug_selector(|| "assistant-dock".into())
             .w(px(slot))
@@ -1087,7 +1137,7 @@ impl Workbench {
             .flex_shrink_0()
             .when(slot < width + self.layout.grid.gap, |d| d.overflow_hidden())
             .child(surface::interactive(
-                self.assistant(width, cx),
+                self.assistant_view.clone(),
                 self.motion.assistant_dock.effectively_open(),
             ))
     }
@@ -1182,5 +1232,66 @@ impl Workbench {
             .py(px(self.layout.grid.inset))
             .pr(px(self.layout.grid.gap))
             .child(super::surface::island(self.theme, panel))
+            .when(self.assistant.open, |d| d.children(self.token_exits()))
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+pub(super) fn test_window() -> (
+    tests::Temp,
+    TestAppContext,
+    VisualTestContext,
+    Entity<Workbench>,
+) {
+    // Keep project-service notifications outside the assistant observer tests.
+    let temp = tests::Temp::new();
+    let mut settings = Settings::load_from(temp.0.join("settings.json"));
+    settings.reduce = true;
+    settings.set_probe_state(false, true);
+    let (app, visual, shell) = tests::welcome_window(settings, size(px(1440.), px(900.)));
+    (temp, app, visual, shell)
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn draft_input_notifies_only_assistant_and_paints_completion() {
+    use std::{cell::Cell, rc::Rc};
+
+    let _lane = tests::WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = test_window();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            w.focus(&s.assistant.draft.focus_handle(cx), cx);
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+
+    let parent = Rc::new(Cell::new(0));
+    let child = Rc::new(Cell::new(0));
+    let _subscriptions = v.update(|_, cx| {
+        let view = shell.read(cx).assistant_view.clone();
+        let parent = parent.clone();
+        let child = child.clone();
+        (
+            cx.observe(&shell, move |_, _| parent.set(parent.get() + 1)),
+            cx.observe(&view, move |_, _| child.set(child.get() + 1)),
+        )
+    });
+
+    v.simulate_input("/");
+    v.run_until_parked();
+    assert!(v.debug_bounds("slash-menu").is_some());
+    assert_eq!(parent.get(), 0);
+    let after_input = child.get();
+    assert!(after_input > 0);
+
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("slash-menu").is_none());
+    assert!(v.debug_bounds("assistant-panel").is_some());
+    assert_eq!(parent.get(), 0);
+    assert!(child.get() > after_input);
+    app.quit();
 }

@@ -542,7 +542,8 @@ fn assistant_trigger_renders_complete_profile_and_model_names_at_each_scale() {
                         if connected {
                             s.test_live(w, cx);
                             let snap = &mut s.live.snapshot;
-                            snap.options[0].choices[0].label = expected.into();
+                            snap.options[0].choices[0].label =
+                                typeditor_ai::ChoiceLabel::Peer(expected.into());
                             if pending {
                                 snap.pending.insert("model".into(), "on".into());
                             }
@@ -599,7 +600,8 @@ fn model_trigger_hugs_short_labels_and_never_pushes_send_offscreen() {
             shell.update(cx, |s, cx| {
                 s.settings.assistant_width = Some(700.);
                 s.assistant.open = true;
-                s.live.snapshot.options[0].choices[0].label = label.to_owned();
+                s.live.snapshot.options[0].choices[0].label =
+                    typeditor_ai::ChoiceLabel::Peer(label.to_owned());
                 cx.notify();
             })
         });

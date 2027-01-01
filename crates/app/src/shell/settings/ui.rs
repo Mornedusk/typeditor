@@ -182,7 +182,13 @@ impl AgentRows {
             .flatten()
             .enumerate()
             .filter(|(_, option)| !option.choices.is_empty())
-            .map(|(i, option)| (i, option.name.as_str(), option.id.as_str()))
+            .map(move |(i, option)| {
+                (
+                    i,
+                    super::super::chat::ai_text::config_name(s.settings.english, &option.name),
+                    option.id.as_str(),
+                )
+            })
     }
 }
 
@@ -1703,11 +1709,12 @@ fn matches_cache_reuses_rows_and_tracks_catalog_dependencies() {
 
             assert!(s.live.connected());
             let rows = cache.get(s, "").rows.as_ptr();
-            s.live.snapshot.options[0].choices[0].label = "different label".into();
+            s.live.snapshot.options[0].choices[0].label =
+                typeditor_ai::ChoiceLabel::Peer("different label".into());
             assert_eq!(cache.get(s, "").rows.as_ptr(), rows);
             let query = "uniqueliveterm";
             assert_eq!(cache.get(s, query).count, 0);
-            s.live.snapshot.options[0].name = query.into();
+            s.live.snapshot.options[0].name = typeditor_ai::ConfigName::Peer(query.into());
             assert_eq!(cache.get(s, query).count, 1);
             let query = "uniqueliveid";
             assert_eq!(cache.get(s, query).count, 0);

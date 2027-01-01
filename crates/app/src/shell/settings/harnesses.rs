@@ -1,8 +1,10 @@
 //! Saved adapter profiles are shared by the assistant, settings and JSONL.
 use super::*;
+use crate::shell::chat::ai_text;
 use Label as L;
 use typeditor_ai::{
-    HarnessCapabilities, HarnessProfile, HarnessRegistry, ProtocolKind, ThinkingEffort as Effort,
+    DetectedInstallation, HarnessCapabilities, HarnessProfile, HarnessRegistry, ProbeReport,
+    ProtocolKind, ThinkingEffort as Effort,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -11,6 +13,13 @@ struct Unverified {
     thought_level: String,
     mode: String,
 }
+#[derive(Clone)]
+enum Detection {
+    Configured,
+    Installed(DetectedInstallation),
+    Probed(ProbeReport),
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct AgentSettings {
@@ -18,7 +27,7 @@ pub(super) struct AgentSettings {
     profiles: Vec<HarnessProfile>,
     pub(super) implicit_selection: bool,
     #[serde(skip)]
-    pub(super) detection: HashMap<String, Option<String>>,
+    detection: HashMap<String, Option<Detection>>,
     #[serde(skip)]
     busy: bool,
     #[serde(skip)]
@@ -270,7 +279,14 @@ impl AppSettings {
         }
         self.agent.detection.insert(
             self.agent.active.clone(),
-            available.then(|| "1.0".to_owned()),
+            available.then(|| {
+                Detection::Probed(ProbeReport {
+                    available,
+                    resolved_path: None,
+                    version: Some("1.0".to_owned()),
+                    code: typeditor_ai::ProbeCode::Available,
+                })
+            }),
         );
     }
 
@@ -370,6 +386,12 @@ impl Workbench {
         self.settings.dialog.category = Category::Agent;
         self.show(Modal::Settings, w, cx);
     }
+    pub(in crate::shell) fn notify_harness_settings(&self, cx: &mut App) {
+        if let Some(sheet) = &self.overlay.settings {
+            App::notify(cx, sheet.entity_id());
+        }
+    }
+
     pub(in crate::shell) fn send_unavailable(&self) -> Option<String> {
         if self.session.project.is_none() || self.assistant.origin.is_none() {
             return Some(self.settings.label(L::NeedProject));
@@ -384,6 +406,9 @@ impl Workbench {
             return Some(reason.clone());
         }
         match self.settings.agent.detection.get(&p.id) {
+            Some(Some(Detection::Probed(report))) if !report.available => {
+                Some(ai_text::probe(self.settings.english, report.code).into_owned())
+            }
             Some(Some(_)) => None,
             Some(None) => Some(self.t(K::HarnessNotFound).to_string()),
             None => Some(self.settings.label(L::CheckingHarness)),
@@ -410,18 +435,17 @@ impl Workbench {
                 profiles
                     .into_iter()
                     .map(|p| {
-                        let version = if explicit {
-                            let report = registry.probe_profile(&p);
-                            report.available.then(|| report.version.unwrap_or_default())
+                        let detection = if explicit {
+                            Some(Detection::Probed(registry.probe_profile(&p)))
                         } else if let Some(path) = &p.executable_path {
-                            (path.is_absolute() && path.is_file()).then(String::new)
+                            (path.is_absolute() && path.is_file()).then_some(Detection::Configured)
                         } else {
                             registry
                                 .get(&p.adapter_id)
                                 .and_then(|adapter| adapter.detect())
-                                .map(|v| v.version.unwrap_or_default())
+                                .map(Detection::Installed)
                         };
-                        (p, version)
+                        (p, detection)
                     })
                     .collect::<Vec<_>>()
             },
@@ -434,21 +458,41 @@ impl Workbench {
                     }
                 }
                 a.normalize();
-                if std::mem::take(&mut a.reprobe) {
-                    s.detect_harnesses(true, w, cx);
-                } else if s.settings.needs_harness_detection() {
-                    s.detect_harnesses(false, w, cx);
+                let explicit = std::mem::take(&mut a.reprobe);
+                if explicit || s.settings.needs_harness_detection() {
+                    s.detect_harnesses(explicit, w, cx);
                 }
-                cx.notify()
+                s.sync_chat(w, cx);
+                s.notify_assistant(cx);
+                s.notify_harness_settings(cx);
             },
         );
     }
     fn harness_status(&self, cx: &mut Cx) -> Div {
         let c = &self.settings;
         let id = c.agent.detail_id();
+        let versioned = |status: &str, version: Option<&str>| match version {
+            Some(version) if !version.is_empty() => {
+                format!("{status} · {} {version}", self.bilingual("版本", "Version"),)
+            }
+            _ => status.to_owned(),
+        };
         let (ok, text) = match c.agent.detection.get(id) {
-            Some(Some(v)) if !v.is_empty() => (Some(true), format!("Version: {v}")),
-            Some(Some(_)) => (Some(true), self.t(K::HarnessDetected)),
+            Some(Some(Detection::Configured)) => (Some(true), self.t(K::HarnessDetected)),
+            Some(Some(Detection::Installed(entry))) => (
+                Some(true),
+                versioned(
+                    ai_text::installation_source(c.english, entry.source),
+                    entry.version.as_deref(),
+                ),
+            ),
+            Some(Some(Detection::Probed(report))) => (
+                Some(report.available),
+                versioned(
+                    &ai_text::probe(c.english, report.code),
+                    report.version.as_deref(),
+                ),
+            ),
             None if c.agent.busy => (None, c.label(L::HarnessDetecting)),
             None => (None, c.label(L::Unverified)),
             Some(None) => (Some(false), self.t(K::HarnessNotFound)),
@@ -586,9 +630,17 @@ impl Workbench {
             .choices
             .iter()
             .find(|v| v.value == o.current_value)
-            .map_or(&o.current_value, |v| &v.label);
-        let options = std::iter::once((String::new(), c.label(L::SystemDefault)))
-            .chain(o.choices.iter().map(|v| (v.value.clone(), v.label.clone())));
+            .map_or(o.current_value.as_str(), |v| {
+                ai_text::choice_label(c.english, &v.label)
+            });
+        let options = std::iter::once((String::new(), c.label(L::SystemDefault))).chain(
+            o.choices.iter().map(|v| {
+                (
+                    v.value.clone(),
+                    ai_text::choice_label(c.english, &v.label).to_owned(),
+                )
+            }),
+        );
         col()
             .gap(px(4.))
             .child(
@@ -821,7 +873,8 @@ fn profiles_round_trip_reconcile_and_reset() -> gpui::Result<()> {
     assert_eq!(a.current().unwrap(), &initial);
     a.add("写作".into());
     a.current_mut().unwrap().extra_args = vec!["two words".into()];
-    a.detection.insert(a.active.clone(), Some("v1".into()));
+    a.detection
+        .insert(a.active.clone(), Some(Detection::Configured));
     let mut b: AgentSettings = serde_json::from_str(&serde_json::to_string(&a)?)?;
     b.normalize();
     assert!(b.detection.is_empty());

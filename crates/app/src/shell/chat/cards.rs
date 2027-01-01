@@ -129,6 +129,7 @@ impl Workbench {
         {
             return;
         }
+        let before = self.assistant_signal();
         let Some(r) = self.assistant.chat.messages.last_mut().and_then(|m| {
             m.requests
                 .iter_mut()
@@ -150,7 +151,10 @@ impl Workbench {
                         request_id,
                         option_id: o.id.clone(),
                     },
-                    format!("{status} · {}", o.label),
+                    format!(
+                        "{status} · {}",
+                        ai_text::approval_action(self.settings.english, &o.label)
+                    ),
                 )
             }
             Content::Question {
@@ -169,7 +173,7 @@ impl Workbench {
                         }
                     }
                     selected[i] = !selected[i];
-                    cx.notify();
+                    self.notify_assistant(cx);
                     return;
                 }
                 let mut answers: Vec<_> = q
@@ -205,11 +209,11 @@ impl Workbench {
                 )
             }
         };
-        if self.live.send(cmd) {
+        if self.live.send(cmd, self.settings.english) {
             r.settled = Some(label);
             r.expire();
         }
-        cx.notify()
+        self.notify_chat_change(before, cx)
     }
     pub(super) fn request_card(
         &self,
@@ -288,40 +292,44 @@ impl Workbench {
         let frame = if p > 0. {
             let body = col().w_full().gap(px(8.)).p(px(10.));
             let body = match &r.content {
-                Content::Approval(a) => body
-                    .when(!a.title.trim().is_empty(), |d| d.child(a.title.clone()))
-                    .when(!a.detail.trim().is_empty(), |d| {
-                        d.child(
-                            div()
-                                .p(px(8.))
-                                .rounded(px(4.))
-                                .id("details")
-                                .max_h(px(120.))
-                                .overflow_y_scroll()
-                                .font_family("monospace")
-                                .bg(rgb(ui.bg_canvas))
-                                .child(
-                                    gpui_component::text::TextView::markdown(
-                                        SharedString::from(format!("detail-{i}-{j}")),
-                                        a.detail
-                                            .lines()
-                                            .map(|line| format!("    {line}\n"))
-                                            .collect::<String>(),
+                Content::Approval(a) => {
+                    let title = ai_text::approval_title(self.settings.english, &a.title);
+                    body.when(!title.is_empty(), |d| d.child(title.to_owned()))
+                        .when(!a.detail.trim().is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .p(px(8.))
+                                    .rounded(px(4.))
+                                    .id("details")
+                                    .max_h(px(120.))
+                                    .overflow_y_scroll()
+                                    .font_family("monospace")
+                                    .bg(rgb(ui.bg_canvas))
+                                    .child(
+                                        gpui_component::text::TextView::markdown(
+                                            SharedString::from(format!("detail-{i}-{j}")),
+                                            a.detail
+                                                .lines()
+                                                .map(|line| format!("    {line}\n"))
+                                                .collect::<String>(),
+                                        )
+                                        .selectable(true),
+                                    ),
+                            )
+                        })
+                        .when(!a.options.is_empty(), |d| {
+                            d.child(row().justify_end().flex_wrap().gap(px(8.)).children(
+                                a.options.iter().enumerate().map(|(i, o)| {
+                                    button(
+                                        Some(i),
+                                        ai_text::approval_action(self.settings.english, &o.label)
+                                            .to_owned(),
+                                        o.allow,
                                     )
-                                    .selectable(true),
-                                ),
-                        )
-                    })
-                    .when(!a.options.is_empty(), |d| {
-                        d.child(
-                            row().justify_end().flex_wrap().gap(px(8.)).children(
-                                a.options
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, o)| button(Some(i), o.label.clone(), o.allow)),
-                            ),
-                        )
-                    }),
+                                }),
+                            ))
+                        })
+                }
                 Content::Question {
                     request: q,
                     selected,
@@ -453,4 +461,65 @@ impl Workbench {
             )
         })
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn settling_the_last_request_refreshes_the_workbench_badge() {
+    use crate::shell::{
+        chrome::Signal,
+        tests::{WORKFLOW, project_window},
+    };
+    use std::{cell::Cell, rc::Rc};
+    use typeditor_ai::{ApprovalAction, ApprovalOption, ApprovalTitle};
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("Hello", w, cx));
+            s.submit_prompt(false, w, cx);
+            s.consume(SessionEvent::TurnStarted { turn_id: None }, w, cx);
+            for request_id in ["first", "last"] {
+                s.consume(
+                    SessionEvent::ApprovalRequested(ApprovalRequest {
+                        request_id: request_id.into(),
+                        kind: ApprovalKind::Command,
+                        title: ApprovalTitle::Command,
+                        detail: String::new(),
+                        options: vec![ApprovalOption {
+                            id: "allow".into(),
+                            label: ApprovalAction::Allow,
+                            allow: true,
+                        }],
+                    }),
+                    w,
+                    cx,
+                );
+            }
+            assert_eq!(s.assistant_signal(), Some(Signal::Attention));
+        })
+    });
+    v.run_until_parked();
+
+    let parent = Rc::new(Cell::new(0));
+    let _observation = v.update(|_, cx| {
+        let parent = parent.clone();
+        cx.observe(&shell, move |_, _| parent.set(parent.get() + 1))
+    });
+    for (request, signal, notifications) in
+        [("first", Signal::Attention, 0), ("last", Signal::Good, 1)]
+    {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.answer_request((s.live.generation, 0, request), Some(0), w, cx);
+                assert_eq!(s.assistant_signal(), Some(signal));
+            })
+        });
+        v.run_until_parked();
+        assert_eq!(parent.get(), notifications);
+    }
+    app.quit();
 }

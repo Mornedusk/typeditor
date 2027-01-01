@@ -87,6 +87,7 @@ impl Workbench {
                 if s.live.generation != generation {
                     return;
                 }
+                let mut published = false;
                 let installed = target.editor.upgrade().is_some_and(|e| {
                     if e.read(cx).revision() != target.rev
                         || e.read(cx).inline_diff_count() != 0
@@ -95,15 +96,20 @@ impl Workbench {
                         return false;
                     }
                     e.update(cx, |editor, cx| editor.set_inline_diff(hunks, cx));
-                    if e.read(cx).inline_diff_count() > 0 {
+                    let count = e.read(cx).inline_diff_count();
+                    published = count > 0;
+                    if published {
                         s.assistant.chat.review_source = Some((target.editor, turn));
                     }
-                    e.read(cx).inline_diff_count() == expected
+                    count == expected
                 });
                 if !installed && let Some(msg) = s.assistant.chat.messages.get_mut(turn) {
                     msg.error = Some(s.settings.label(L::SkippedProposal).into());
+                    s.notify_assistant(cx);
                 }
-                cx.notify();
+                if published {
+                    cx.notify();
+                }
             },
         );
     }

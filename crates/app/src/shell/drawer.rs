@@ -215,7 +215,29 @@ impl Drawer {
     }
 }
 
+pub(super) struct DrawerView {
+    owner: WeakEntity<Workbench>,
+}
+
+impl DrawerView {
+    pub(super) fn new(owner: WeakEntity<Workbench>) -> Self {
+        Self { owner }
+    }
+}
+
+impl Render for DrawerView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner
+            .update(cx, |owner, cx| owner.drawer_body(cx))
+            .unwrap_or_else(|_| div())
+    }
+}
+
 impl Workbench {
+    pub(super) fn notify_drawer(&self, cx: &mut Cx) {
+        App::notify(cx, self.drawer_view.entity_id());
+    }
+
     pub(super) fn drawer_visible(&self) -> bool {
         self.session.project.is_some()
             && self.session.drawer.open
@@ -229,26 +251,38 @@ impl Workbench {
     /// Selecting an internal tab or following a diagnostic always reveals it.
     /// The external toggle commands decide separately whether to close it.
     pub(super) fn show_drawer(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
+        let previous = self.drawer_visible().then_some(self.session.drawer.tab);
         let hidden = self.layout.preset == LayoutPreset::Write;
         if hidden && key != K::CloseDrawer {
             self.layout(LayoutPreset::Split, w, cx);
         }
-        self.overlay.hud = false;
+        let hud_closed = std::mem::take(&mut self.overlay.hud);
         if hidden && key == K::ToggleDrawer {
             self.session.drawer.open = true;
         } else {
             self.session.drawer.show(key);
         }
-        cx.notify();
+        self.drawer_selection_changed(previous, hud_closed, cx);
     }
     pub(super) fn show_page(&mut self, page: Page, w: &mut Window, cx: &mut Cx) {
+        let previous = self.drawer_visible().then_some(self.session.drawer.tab);
         if self.layout.preset == LayoutPreset::Write {
             self.layout(LayoutPreset::Split, w, cx)
         }
-        self.overlay.hud = false;
+        let hud_closed = std::mem::take(&mut self.overlay.hud);
         self.session.drawer.open = true;
         self.session.drawer.tab = page;
-        cx.notify();
+        self.drawer_selection_changed(previous, hud_closed, cx);
+    }
+
+    fn drawer_selection_changed(&self, previous: Option<Page>, hud_closed: bool, cx: &mut Cx) {
+        let current = self.drawer_visible().then_some(self.session.drawer.tab);
+        if current.is_some() {
+            self.notify_drawer(cx);
+        }
+        if previous != current || hud_closed {
+            cx.notify();
+        }
     }
 
     fn drawer_rows(
@@ -325,7 +359,7 @@ impl Workbench {
                             p.collapsed.insert(path.clone());
                         }
                         p.rebuild(s.session.drawer.filter);
-                        cx.notify()
+                        s.notify_drawer(cx)
                     }))
                     .into_any_element(),
             );
@@ -482,7 +516,7 @@ impl Workbench {
                             let d = &mut s.session.drawer;
                             d.filter = (d.filter != Some(filter)).then_some(filter);
                             d.problems.rebuild(d.filter);
-                            cx.notify()
+                            s.notify_drawer(cx)
                         }),
                     )
                     .debug_selector(move || format!("drawer-filter-{label}"))
@@ -526,8 +560,8 @@ impl Workbench {
                     Some(|s: &mut Self, _: &mut Window, cx: &mut Cx| {
                         let drawer = &mut s.session.drawer;
                         drawer.logs.filtered = !drawer.logs.filtered;
-                        drawer.scroll[1].scroll_to_bottom();
-                        cx.notify()
+                        drawer.scroll[Page::Build as usize].scroll_to_bottom();
+                        s.notify_drawer(cx)
                     }),
                 )
                 .debug_selector(|| "filter-log".into())
@@ -565,12 +599,12 @@ impl Workbench {
             cx,
             |s, _, cx| {
                 s.session.drawer.logs.clear();
-                cx.notify()
+                s.notify_drawer(cx)
             },
         ))
     }
 
-    pub(super) fn drawer_body(&self, cx: &mut Cx) -> Div {
+    fn drawer_body(&self, cx: &mut Cx) -> Div {
         let d = &self.session.drawer;
         let n = d.count();
         let stale = d.tab == Page::Problems
@@ -579,6 +613,7 @@ impl Workbench {
                 .project
                 .as_ref()
                 .is_none_or(|p| Some(p.wanted) != d.publication.map(|(id, _)| id));
+        let owner = cx.weak_entity();
         col()
             .debug_selector(|| "bottom-drawer".into())
             .size_full()
@@ -610,11 +645,11 @@ impl Workbench {
             })
             .when(n != 0 && !stale, |v| {
                 v.child(
-                    uniform_list(
-                        ("drawer-body", d.index()),
-                        n,
-                        cx.processor(Self::drawer_rows),
-                    )
+                    uniform_list(("drawer-body", d.index()), n, move |range, w, cx| {
+                        owner
+                            .update(cx, |s, cx| s.drawer_rows(range, w, cx))
+                            .unwrap_or_default()
+                    })
                     .track_scroll(&d.scroll[d.index()])
                     .text_size(px(12.))
                     .line_height(px(18.))

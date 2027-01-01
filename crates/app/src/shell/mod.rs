@@ -95,7 +95,7 @@ use typeditor_theme::{
         UiColorTokens,
     },
     tokens::{
-        METRICS, PILL, Theme, control_hover, field_border, focus_ring, interactive_field_border,
+        METRICS, Theme, control_hover, field_border, focus_ring, interactive_field_border,
         keyboard_focus,
     },
 };
@@ -308,7 +308,8 @@ struct ActivityState {
 }
 
 pub struct Workbench {
-    find: find_replace::FindBar,
+    find: Option<Entity<find_replace::FindBarView>>,
+    find_defaults: find_replace::FindDefaults,
     workspace_search: workspace_search::Controller,
     motion: motion::WorkbenchMotion,
     focus: FocusHandle,
@@ -321,6 +322,8 @@ pub struct Workbench {
     nav: NavSync,
     overlay: OverlayState,
     assistant: AssistantState,
+    assistant_view: Entity<assistant::AssistantView>,
+    drawer_view: Entity<drawer::DrawerView>,
     live: chat::Connection,
     home: WelcomeState,
     activity: ActivityState,
@@ -423,8 +426,10 @@ impl Workbench {
             }
         })
         .detach();
+        let owner = cx.weak_entity();
         let mut shell = Self {
-            find: find_replace::FindBar::new(w, cx),
+            find: None,
+            find_defaults: Default::default(),
             workspace_search: workspace_search::Controller::default(),
             motion: motion::WorkbenchMotion::new(),
             session: WorkspaceSession::new(theme, &tr, &settings, w, cx),
@@ -444,6 +449,8 @@ impl Workbench {
                 notice: None,
             },
             assistant: AssistantState::new(None, w, cx),
+            assistant_view: cx.new(|_| assistant::AssistantView::new(owner.clone())),
+            drawer_view: cx.new(|_| drawer::DrawerView::new(owner)),
             live: Default::default(),
             home: WelcomeState {
                 tab: K::WelcomeProjects,

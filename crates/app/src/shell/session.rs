@@ -230,6 +230,7 @@ impl Workbench {
         self.activity.hud = None;
         self.activity.memory = p.compiler.memory_status();
         self.session.drawer = Drawer::default();
+        self.notify_drawer(cx);
         self.session.export = Export::default();
         self.layout.tab_strip.invalidate();
         self.rotate_assistant(p.root(), w, cx);
@@ -299,7 +300,7 @@ impl Workbench {
             cx.subscribe_in(&view, w, Self::workspace_history_request),
             cx.observe_in(&view, w, |s, view, w, cx| {
                 s.resume_auto_save(&view, w, cx);
-                if s.editor().as_ref() == Some(&view) {
+                if s.editor().as_ref() == Some(&view) && !s.find_input_focused(&view, w, cx) {
                     let sel = view.read(cx).selection();
                     if sel.anchor_utf8 != sel.head_utf8 || s.motion.selection_anchor.is_some() {
                         cx.notify();
@@ -315,11 +316,14 @@ impl Workbench {
                     EditorEvent::SelectionChanged(_) | EditorEvent::SyntaxModeChanged
                         if s.editor().as_ref() == Some(view) =>
                     {
-                        if matches!(event, EditorEvent::SelectionChanged(_)) {
+                        let selection_changed = matches!(event, EditorEvent::SelectionChanged(_));
+                        if selection_changed {
                             s.stop_follow(cx);
                         }
                         s.selection(cx);
-                        cx.notify()
+                        if !selection_changed || !s.find_input_focused(view, w, cx) {
+                            cx.notify();
+                        }
                     }
                     EditorEvent::Intent(intent) => s.intent(intent.clone(), w, cx),
                     _ => {}
@@ -469,6 +473,7 @@ impl Workbench {
                 Ok(_) => {}
                 Err(e) => {
                     self.session.drawer.compiler_failure(build, &e);
+                    self.notify_drawer(cx);
                     self.notify_error(K::CompileFailed, e, cx);
                     return;
                 }
@@ -481,6 +486,9 @@ impl Workbench {
         self.session
             .sidebar
             .update(cx, |s, cx| s.update_model(cx, |m| m.expect_build(build)));
+        if self.drawer_visible() && self.session.drawer.tab == drawer::Page::Problems {
+            self.notify_drawer(cx);
+        }
         if let Some(tab) = self.active() {
             let path = tab.path.clone();
             let id = tab.id;
@@ -700,31 +708,52 @@ impl Workbench {
                 (deps, problems, batch)
             },
             move |s, (deps, problems, batch), w, cx| {
-                if s.session
+                let Some(p) = s
+                    .session
                     .project
                     .as_ref()
-                    .is_none_or(|p| p.wanted.project_epoch != build.project_epoch)
-                {
+                    .filter(|p| p.wanted.project_epoch == build.project_epoch)
+                else {
                     return;
-                }
+                };
+                let current = p
+                    .current()
+                    .filter(|pubn| (pubn.id, pubn.sequence) == (build, sequence));
+                let publishing_problems = current.is_some();
+                let counts_changed = publishing_problems
+                    && s.published_counts(p) != Some((problems.errors, problems.warnings));
+                let failure_caption_changed = current.is_some_and(|pubn| {
+                    pubn.outcome != CompileOutcome::Success
+                        && s.session.drawer.counts(pubn).map(|(errors, _)| errors)
+                            != Some(problems.errors)
+                });
                 // Superseded builds still belong in this project's history.
                 s.session.drawer.record(batch);
-                if let Some(p) = s.session.project.as_mut().filter(|p| {
-                    p.current()
-                        .is_some_and(|pubn| (pubn.id, pubn.sequence) == (build, sequence))
-                }) {
+                let mut palette_changed = false;
+                if publishing_problems {
                     s.session.drawer.apply(build, sequence, problems);
                     if let Some(deps) = deps
+                        && let Some(p) = s.session.project.as_mut()
                         && p.dependencies != deps
                     {
                         p.dependencies = deps;
                         s.sync_files(cx)
                     }
-                    if matches!(s.overlay.modal, Some(Modal::Palette)) {
-                        s.search(w, cx)
+                    palette_changed = matches!(s.overlay.modal, Some(Modal::Palette));
+                    if palette_changed {
+                        s.search(w, cx);
                     }
                 }
-                cx.notify()
+                let page = s.session.drawer.tab;
+                if s.drawer_visible()
+                    && (page == drawer::Page::Build
+                        || (page == drawer::Page::Problems && publishing_problems))
+                {
+                    s.notify_drawer(cx);
+                }
+                if counts_changed || failure_caption_changed || palette_changed {
+                    cx.notify();
+                }
             },
         );
         if let Some(query) = self.nav.settled.take() {

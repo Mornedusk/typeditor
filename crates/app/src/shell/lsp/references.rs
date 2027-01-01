@@ -110,6 +110,7 @@ impl Workbench {
         }
         refs.selected = Some(index);
         if let Some(loc) = refs.locations.get(index).cloned() {
+            self.notify_drawer(cx);
             self.navigate_lsp(&loc, w, cx)
         }
     }
@@ -160,7 +161,7 @@ impl Workbench {
                                 refs.collapsed.insert(index);
                             }
                             refs.rebuild();
-                            cx.notify()
+                            s.notify_drawer(cx)
                         }))
                 }
                 Reference::Hit(index) => {

@@ -126,7 +126,7 @@ fn narrow_composer_keeps_the_active_model_and_exposes_secondary_choices() {
         shell.update(cx, |s, cx| {
             s.assistant.open = true;
             s.settings.assistant_width = Some(260.);
-            s.live.snapshot.options[0].choices[0].label = label.into();
+            s.live.snapshot.options[0].choices[0].label = ChoiceLabel::Peer(label.into());
             cx.notify();
             surface::advance(w, label, 12.) + px(38.)
         })
@@ -255,7 +255,7 @@ fn confirmed_model_change_adds_one_divider_without_restarting_the_thread() {
             assert!(s.assistant.chat.messages[0].divider_after.is_none());
             let mut opts = s.live.snapshot.options.clone();
             opts[0].current_value = "on".into();
-            opts[0].choices[1].label = "Live Model".into();
+            opts[0].choices[1].label = ChoiceLabel::Peer("Live Model".into());
             s.consume(Ev::ConfigOptionsUpdated(opts.clone()), w, cx);
             opts[1].current_value = "on".into();
             s.consume(Ev::ConfigOptionsUpdated(opts), w, cx);
@@ -320,7 +320,7 @@ fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
             assert_eq!(s.assistant.chat.messages[1].prompt.plain, current);
             s.consume(Ev::TurnStarted {turn_id:None},w,cx);
             if reject {
-                s.consume(Ev::Error("Rejected".into()), w,cx);
+                s.consume(Ev::Error(AiError::TurnStartFailed), w,cx);
                 assert_unsent(s,cx);
                 assert_eq!(s.assistant.chat.messages.len(), 1);
             }
@@ -508,12 +508,12 @@ fn wave7_interactive_requests_review_and_vector_math() {
             s.consume(
                 Ev::ApprovalRequested(ApprovalRequest {
                     request_id: "1".into(),
-                    title: "Test".into(),
+                    title: ApprovalTitle::Peer("Test".into()),
                     kind: ApprovalKind::Permission,
                     detail: "read".into(),
                     options: vec![ApprovalOption {
                         id: "ok".into(),
-                        label: "Allow".into(),
+                        label: ApprovalAction::Allow,
                         allow: true,
                     }],
                 }),
@@ -867,7 +867,7 @@ fn independent_subquestions_survive_option_failure_and_expire_on_stop() {
             s.consume(
                 Ev::CommandError {
                     option_id: Some("model".into()),
-                    message: "option rejected".into(),
+                    message: AiError::ConfigRejected,
                 },
                 w,
                 cx,
@@ -879,7 +879,8 @@ fn independent_subquestions_survive_option_failure_and_expire_on_stop() {
                 !s.live.snapshot.pending.contains_key("model")
                     && s.live.snapshot.pending.contains_key("mode")
             );
-            assert_eq!(s.live.error.as_deref(), Some("option rejected"));
+            let expected = ai_text::error(s.settings.english, AiError::ConfigRejected);
+            assert_eq!(s.live.error.as_deref(), Some(expected.as_ref()));
         })
     });
     for (id, option, submit) in [
@@ -915,20 +916,92 @@ fn independent_subquestions_survive_option_failure_and_expire_on_stop() {
 }
 
 #[::core::prelude::v1::test]
-fn edit_event_resolves_utf8_and_posts_review_anchor() {
+fn transport_invalidates_workbench_only_when_the_assistant_badge_changes() {
+    use crate::shell::chrome::Signal;
+    use std::{cell::Cell, rc::Rc};
+
     let _lane = WORKFLOW.lock();
-    let (_dir, app, mut v, shell) = project_window("Hello 世界!");
-    // Use the production receiver bridge and command port, with a local
-    // protocol peer so the regression does not require a signed-in account.
-    let (tx, events) = std::sync::mpsc::channel();
-    let (commands, rx) = std::sync::mpsc::sync_channel(16);
+    let (tx, events) = crossbeam_channel::bounded(16);
+    let (commands, rx) = crossbeam_channel::bounded(16);
+    let (cancel, _cancel_rx) = crossbeam_channel::bounded(1);
+    let (_dir, app, mut v, shell) = project_window("Hello");
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.attach_transport(
-                LiveSession::new(commands, events, Arc::new(false.into())),
-                w,
-                cx,
-            );
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(500.);
+            s.attach_transport(LiveSession::new(commands, events, cancel), w, cx);
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("Hello", w, cx));
+            s.submit_prompt(false, w, cx);
+        })
+    });
+    assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { .. })));
+
+    let wait_for = |v: &mut VisualTestContext, condition: fn(&Workbench) -> bool, message: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            v.run_until_parked();
+            if v.update(|_, cx| condition(shell.read(cx))) {
+                break;
+            }
+            assert!(Instant::now() < until, "{message}");
+            std::thread::yield_now();
+        }
+    };
+    tx.send(Ev::TurnStarted { turn_id: None }).unwrap();
+    wait_for(
+        &mut v,
+        |s| s.assistant_signal() == Some(Signal::Good),
+        "turn start did not reach the Workbench",
+    );
+    assert!(v.debug_bounds("assistant-panel").is_some());
+
+    let parent = Rc::new(Cell::new(0));
+    let assistant = Rc::new(Cell::new(0));
+    let _observations = v.update(|_, cx| {
+        let view = shell.read(cx).assistant_view.clone();
+        let parent = parent.clone();
+        let assistant = assistant.clone();
+        [
+            cx.observe(&shell, move |_, _| parent.set(parent.get() + 1)),
+            cx.observe(&view, move |_, _| assistant.set(assistant.get() + 1)),
+        ]
+    });
+
+    tx.send(Ev::TextDelta("delta".into())).unwrap();
+    wait_for(
+        &mut v,
+        |s| s.assistant.chat.messages[0].text.display() == "delta",
+        "streaming delta was not delivered",
+    );
+    assert_eq!(parent.get(), 0);
+    let after_delta = assistant.get();
+    assert!(after_delta > 0);
+
+    tx.send(Ev::TurnCompleted { session_id: None }).unwrap();
+    wait_for(
+        &mut v,
+        |s| s.assistant_signal().is_none(),
+        "turn completion did not clear the badge",
+    );
+    assert!(assistant.get() > after_delta);
+    assert_eq!(parent.get(), 1);
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn edit_event_resolves_utf8_and_posts_review_anchor() {
+    let _lane = WORKFLOW.lock();
+    // Use the production receiver bridge and command port, with a local
+    // protocol peer so the regression does not require a signed-in account.
+    let (tx, events) = crossbeam_channel::bounded(16);
+    let (commands, rx) = crossbeam_channel::bounded(16);
+    let (cancel, _cancel_rx) = crossbeam_channel::bounded(1);
+    let (_dir, app, mut v, shell) = project_window("Hello 世界!");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.attach_transport(LiveSession::new(commands, events, cancel), w, cx);
             s.assistant.open = true;
             s.settings.assistant_width = Some(500.);
             s.assistant
@@ -1010,7 +1083,7 @@ fn rejected_comments_and_inline_draft_remain_editable_without_overwriting_newer_
                 assert_eq!(quotes, std::slice::from_ref(&comment.anchor));
                 s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
                 assert!(s.assistant.review.comments.is_empty());
-                s.consume(Ev::Error("rejected".into()), w, cx);
+                s.consume(Ev::Error(AiError::TurnStartFailed), w, cx);
                 assert_eq!(s.assistant.draft.read(cx).content(), draft);
                 assert_eq!(s.assistant.review.comments.len(), 1);
             }
@@ -1180,17 +1253,18 @@ fn rejected_switch_restores_the_prior_session_and_allows_sending() {
                 s.consume(
                     Ev::CommandError {
                         option_id: None,
-                        message: "late history error".into(),
+                        message: AiError::RequestFailed,
                     },
                     w,
                     cx,
                 );
                 assert!(s.live.switching && !s.can_send_or_stop(cx));
-                s.consume(Ev::SessionSwitchFailed("Switch rejected".into()), w, cx);
+                s.consume(Ev::SessionSwitchFailed(AiError::SwitchFailed), w, cx);
                 assert!(s.live.connected() && !s.live.switching && s.can_send_or_stop(cx));
                 assert_eq!(s.live.snapshot.id, "session");
                 assert_eq!(s.live.generation, generation);
-                assert_eq!(s.live.error.as_deref(), Some("Switch rejected"));
+                let expected = ai_text::error(s.settings.english, AiError::SwitchFailed);
+                assert_eq!(s.live.error.as_deref(), Some(expected.as_ref()));
                 assert_unsent(s, cx);
             })
         });
@@ -1356,12 +1430,16 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
         shell.update(cx, |s, cx| {
             assert_unsent(s, cx);
             assert!(s.assistant.chat.messages.is_empty() && s.can_send_or_stop(cx));
-            assert!(s.live.send(Cmd::ListSessions));
+            assert!(s.live.send(Cmd::ListSessions, s.settings.english));
         })
     });
     wait(&mut v, &|s| s.live.snapshot.history.is_some());
     // Wait for process teardown before dropping the temporary executable on Windows.
-    v.update(|_, cx| shell.update(cx, |s, _| assert!(s.live.send(Cmd::Shutdown))));
+    v.update(|_, cx| {
+        shell.update(cx, |s, _| {
+            assert!(s.live.send(Cmd::Shutdown, s.settings.english))
+        })
+    });
     wait(&mut v, &|s| !s.live.connected());
     let frames = std::fs::read_to_string(peer_dir.0.join("trace")).unwrap();
     let methods = frames
@@ -1419,7 +1497,7 @@ fn implicit_selection_is_send_only_and_deduplicated() {
             assert_eq!(prompt, "Ask");
             assert_eq!(contexts.len(), 1);
             assert_eq!(contexts[0].content, "Private");
-            s.consume(Ev::Error("declined".into()), w, cx);
+            s.consume(Ev::Error(AiError::TurnFailed), w, cx);
             assert_eq!(s.assistant.draft.read(cx).value(), "Ask");
             assert!(s.assistant.chat.messages.is_empty());
             s.add_to_chat(w, cx);
@@ -1482,7 +1560,7 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
             ]
             .into_iter()
             .map(|(value, name, description)| ConfigChoice {
-                label: name.into(),
+                label: ChoiceLabel::Peer(name.into()),
                 value: value.into(),
                 group: None,
                 description: description.map(String::from),
@@ -1490,7 +1568,7 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
             .collect();
             s.consume(
                 Ev::ConfigOptionsUpdated(vec![ConfigOption {
-                    name: "Mode".into(),
+                    name: ConfigName::Mode,
                     id: "mode".into(),
                     category: ConfigCategory::Mode,
                     choices,

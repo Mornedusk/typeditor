@@ -3,6 +3,7 @@
 use super::*;
 use settings::Label as L;
 use typeditor_ai::{QuoteAnchor, SessionCommand, SessionEvent};
+pub(super) mod ai_text;
 mod cards;
 mod handoff;
 mod highlight;
@@ -757,7 +758,7 @@ impl Workbench {
                             && step.has_details()
                         {
                             step.expanded = !step.expanded;
-                            cx.notify();
+                            s.notify_assistant(cx);
                         }
                     }))
             });
@@ -976,7 +977,7 @@ impl Workbench {
                                             .or_insert_with(|| motion::Track::at(old.expanded));
                                         old.expanded = !old.expanded;
                                     }
-                                    cx.notify();
+                                    s.notify_assistant(cx);
                                 },
                             )
                             .debug_selector(move || format!("thinking-{i}"))
@@ -1021,7 +1022,7 @@ impl Workbench {
                                     .entry(i)
                                     .or_insert_with(|| motion::Track::at(message.tools_open));
                                 message.tools_open = !message.tools_open;
-                                cx.notify()
+                                s.notify_assistant(cx)
                             }
                         },
                     )))

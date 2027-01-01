@@ -2,19 +2,29 @@
 //! match set, active index, highlight layers and undo transactions.
 use super::*;
 use std::ops::Range;
-use typeditor_editor::view::{FindQuery, ReplaceOptions};
+use typeditor_editor::view::{FindQuery, FindStatus, ReplaceOptions};
 use typeditor_sidebar::panels::search::{Glyph, button, field, label};
 
-pub(super) struct FindBar {
+#[derive(Default)]
+pub(super) struct FindDefaults {
+    query: FindQuery,
+    options: ReplaceOptions,
+}
+
+pub(super) struct FindBarView {
+    owner: WeakEntity<Workbench>,
     focus: FocusHandle,
     inputs: [Entity<InputState>; 2],
-    _events: Vec<Subscription>,
-    target: Option<(Editor, Subscription)>,
+    subscriptions: Vec<Subscription>,
+    target: Option<Editor>,
     expanded: bool,
     query: FindQuery,
+    status: FindStatus,
     options: ReplaceOptions,
     selection: Option<Range<usize>>,
 }
+
+type FindCx<'a> = Context<'a, FindBarView>;
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -29,12 +39,37 @@ enum Command {
     Preserve,
     Replace,
     All,
+    FocusInput(usize),
 }
 
-impl FindBar {
-    pub(super) fn new(w: &mut Window, cx: &mut Cx) -> Self {
-        let inputs = std::array::from_fn(|_| cx.new(|cx| InputState::new(w, cx)));
-        let events = inputs
+fn placeholders(tr: &I18nBundle) -> [&str; 2] {
+    let replacement = if matches!(tr.locale(), Locale::EnUs) {
+        "Replace"
+    } else {
+        "替换"
+    };
+    [tr.text(K::Search), replacement]
+}
+
+impl FindBarView {
+    fn new(
+        owner: Entity<Workbench>,
+        editor: Editor,
+        defaults: FindDefaults,
+        tr: &I18nBundle,
+        w: &mut Window,
+        cx: &mut FindCx,
+    ) -> Self {
+        let hints = placeholders(tr);
+        let values = [&defaults.query.pattern, &defaults.options.replacement];
+        let inputs = std::array::from_fn(|i| {
+            cx.new(|cx| {
+                let mut state = InputState::new(w, cx).placeholder(hints[i].to_owned());
+                state.set_value(values[i].as_str(), w, cx);
+                state
+            })
+        });
+        let mut subscriptions: Vec<_> = inputs
             .iter()
             .enumerate()
             .map(|(i, input)| {
@@ -44,10 +79,10 @@ impl FindBar {
                         InputEvent::Change if !input.read(cx).is_composing() => {
                             let value = input.read(cx).value().to_string();
                             if i == 1 {
-                                s.find.options.replacement = value;
-                            } else if value != s.find.query.pattern {
-                                s.find.query.pattern = value;
-                                s.find.install(cx);
+                                s.options.replacement = value;
+                            } else if value != s.query.pattern {
+                                s.query.pattern = value;
+                                s.install(cx);
                             }
                         }
                         _ => return,
@@ -56,19 +91,47 @@ impl FindBar {
                 })
             })
             .collect();
+        subscriptions.push(cx.subscribe(&editor, |bar, _, event: &EditorEvent, cx| {
+            if let EditorEvent::Committed(edit) = event {
+                bar.shift(edit);
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.observe(&editor, |bar, editor, cx| {
+            let status = editor.read(cx).find_status();
+            if bar.status != status {
+                bar.status = status;
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.observe_in(&owner, w, |bar, owner, w, cx| {
+            let hints = placeholders(&owner.read(cx).tr);
+            let changes: [_; 2] = std::array::from_fn(|i| {
+                let current = bar.inputs[i].read(cx).presentation();
+                (current.placeholder().as_ref() != hints[i]).then(|| hints[i].to_owned())
+            });
+            for (input, hint) in bar.inputs.iter().zip(changes) {
+                if let Some(hint) = hint {
+                    input.update(cx, |input, cx| input.set_placeholder(hint, w, cx));
+                }
+            }
+        }));
+        subscriptions.push(cx.on_release(|bar, cx| bar.detach(cx)));
         Self {
+            owner: owner.downgrade(),
             focus: cx.focus_handle(),
             inputs,
-            _events: events,
-            target: None,
+            subscriptions,
+            status: editor.read(cx).find_status(),
+            target: Some(editor),
             expanded: false,
-            query: Default::default(),
-            options: Default::default(),
+            query: defaults.query,
+            options: defaults.options,
             selection: None,
         }
     }
-    fn install(&self, cx: &mut Cx) {
-        if let Some((editor, _)) = &self.target {
+    fn install(&self, cx: &mut FindCx) {
+        if let Some(editor) = &self.target {
             editor.update(cx, |view, cx| {
                 view.set_find_query(Some(self.query.clone()), cx)
             });
@@ -96,22 +159,148 @@ impl FindBar {
             self.query.in_selection = Some(scope.clone());
         }
     }
-    pub(super) fn clear(&mut self, cx: &mut Cx) {
-        if let Some((view, _)) = self.target.take() {
+    fn detach(&mut self, cx: &mut App) {
+        self.subscriptions.clear();
+        if let Some(view) = self.target.take() {
             view.update(cx, |e, cx| e.set_find_query(None, cx));
         }
         self.query.in_selection = None;
         self.selection = None;
     }
 
-    pub(super) fn sync_target(&mut self, active: Option<Editor>, cx: &mut Cx) {
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|(v, _)| Some(v) != active.as_ref())
-        {
-            self.clear(cx);
+    fn show(&mut self, expanded: bool, w: &mut Window, cx: &mut FindCx) {
+        let Some(editor) = &self.target else { return };
+        if self.focused_input(w, cx).is_none() {
+            self.selection = selection(editor.read(cx));
+            self.query.in_selection = None;
+            if let Some(range) = self.selection.clone() {
+                let rope = editor.read(cx).snapshot();
+                if rope.offset_to_point(range.start).row == rope.offset_to_point(range.end).row {
+                    let text = rope.slice(range).to_string();
+                    if !text.contains(['\n', '\r']) {
+                        self.query.pattern = text.clone();
+                        self.inputs[0].update(cx, |i, cx| i.set_value(text, w, cx));
+                    }
+                }
+            }
         }
+        self.expanded = expanded;
+        self.install(cx);
+        self.focus_input(0, w, cx);
+        cx.notify();
+    }
+
+    fn focus_input(&self, index: usize, w: &mut Window, cx: &mut FindCx) {
+        self.inputs[index].update(cx, |input, cx| {
+            input.focus(w, cx);
+            input.select_all(w, cx);
+        });
+    }
+
+    fn focused_input(&self, w: &Window, cx: &App) -> Option<usize> {
+        self.inputs
+            .iter()
+            .position(|i| i.focus_handle(cx).is_focused(w))
+    }
+
+    fn key(&self, key: &str, m: Modifiers, w: &Window, cx: &App) -> Option<Command> {
+        let editor = self.target.as_ref()?;
+        let input = self.focused_input(w, cx);
+        if input.is_some_and(|i| self.inputs[i].read(cx).is_composing()) {
+            return None;
+        }
+        Some(match key {
+            "escape"
+                if input.is_some()
+                    || self.focus.contains_focused(w, cx)
+                    || editor.focus_handle(cx).is_focused(w) =>
+            {
+                Command::Close
+            }
+            "enter" if m.secondary(cx) && m.alt && self.expanded && input.is_some() => Command::All,
+            "enter" if input.is_some() && !m.alt && !m.secondary(cx) => {
+                if m.shift {
+                    Command::Prev
+                } else if input == Some(1) {
+                    Command::Replace
+                } else {
+                    Command::Next
+                }
+            }
+            "tab"
+                if input == Some(usize::from(m.shift))
+                    && self.expanded
+                    && !m.secondary(cx)
+                    && !m.alt =>
+            {
+                Command::FocusInput(usize::from(!m.shift))
+            }
+            _ => return None,
+        })
+    }
+
+    fn command(&mut self, command: Command, w: &mut Window, cx: &mut FindCx) {
+        let Some(editor) = &self.target else { return };
+        match command {
+            Command::Close => {
+                let owner = self.owner.clone();
+                let id = cx.entity_id();
+                w.defer(cx, move |w, cx| {
+                    let Some(owner) = owner.upgrade() else { return };
+                    owner.update(cx, |s, cx| {
+                        if s.find.as_ref().is_some_and(|bar| bar.entity_id() == id) {
+                            s.close_find(cx);
+                            s.focus_editor(w, cx);
+                        }
+                    });
+                });
+                return;
+            }
+            Command::FocusInput(index) => self.focus_input(index, w, cx),
+            Command::Toggle => {
+                self.expanded = !self.expanded;
+                if !self.expanded {
+                    self.inputs[0].update(cx, |i, cx| i.focus(w, cx));
+                }
+            }
+            Command::Preserve => self.options.preserve_case = !self.options.preserve_case,
+            Command::Prev | Command::Next | Command::Replace | Command::All => {
+                editor.update(cx, |e, cx| match command {
+                    Command::Prev => {
+                        e.find_prev(cx);
+                    }
+                    Command::Next => {
+                        e.find_next(cx);
+                    }
+                    Command::Replace => {
+                        e.replace_active(&self.options, cx);
+                    }
+                    _ => {
+                        e.replace_all(&self.options, cx);
+                    }
+                });
+            }
+            _ => {
+                let q = &mut self.query;
+                match command {
+                    Command::Case => q.case_sensitive = !q.case_sensitive,
+                    Command::Word => q.whole_word = !q.whole_word,
+                    Command::Regex => q.use_regex = !q.use_regex,
+                    _ => {
+                        if q.in_selection.is_some() {
+                            q.in_selection = None;
+                        } else {
+                            if self.selection.is_none() {
+                                self.selection = selection(editor.read(cx));
+                            }
+                            q.in_selection = self.selection.clone();
+                        }
+                    }
+                }
+                self.install(cx);
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -128,46 +317,13 @@ impl Workbench {
             self.layout(LayoutPreset::Split, w, cx);
         }
         self.layout.temporary = false;
-        let from_bar = self
-            .find
-            .inputs
-            .iter()
-            .any(|i| i.focus_handle(cx).is_focused(w));
-        if !from_bar || self.find.target.is_none() {
-            self.find.selection = selection(editor.read(cx));
-            self.find.query.in_selection = None;
-            if let Some(range) = self.find.selection.clone() {
-                let rope = editor.read(cx).snapshot();
-                if rope.offset_to_point(range.start).row == rope.offset_to_point(range.end).row {
-                    let text = rope.slice(range).to_string();
-                    if !text.contains(['\n', '\r']) {
-                        self.find.query.pattern = text.clone();
-                        self.find.inputs[0].update(cx, |i, cx| i.set_value(text, w, cx));
-                    }
-                }
-            }
-        }
-        let subscription = cx.subscribe(&editor, |s, _, event: &EditorEvent, cx| {
-            if let EditorEvent::Committed(edit) = event {
-                s.find.shift(edit);
-                cx.notify();
-            }
+        self.sync_find_target(cx);
+        let bar = self.find.get_or_insert_with(|| {
+            let owner = cx.entity();
+            let defaults = std::mem::take(&mut self.find_defaults);
+            cx.new(|cx| FindBarView::new(owner, editor, defaults, &self.tr, w, cx))
         });
-        self.find.target = Some((editor, subscription));
-        self.find.expanded = expanded;
-        for (input, hint) in self
-            .find
-            .inputs
-            .iter()
-            .zip([self.t(K::Search), label(&self.tr, "替换", "Replace")])
-        {
-            input.update(cx, |i, cx| i.set_placeholder(hint, w, cx));
-        }
-        self.find.install(cx);
-        self.find.inputs[0].update(cx, |input, cx| {
-            input.focus(w, cx);
-            input.select_all(w, cx);
-        });
+        bar.update(cx, |bar, cx| bar.show(expanded, w, cx));
         cx.notify();
     }
 
@@ -178,148 +334,89 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) -> bool {
-        let Some((editor, _)) = &self.find.target else {
+        let Some(bar) = &self.find else { return false };
+        let Some(command) = bar.read(cx).key(key, m, w, cx) else {
             return false;
         };
-        let input = self
-            .find
-            .inputs
-            .iter()
-            .position(|i| i.focus_handle(cx).is_focused(w));
-        if input.is_some_and(|i| self.find.inputs[i].read(cx).is_composing()) {
-            return false;
+        if matches!(command, Command::Close) {
+            self.close_find(cx);
+            self.focus_editor(w, cx);
+        } else {
+            bar.update(cx, |bar, cx| bar.command(command, w, cx));
         }
-        let command = match key {
-            "escape"
-                if input.is_some()
-                    || self.find.focus.contains_focused(w, cx)
-                    || editor.focus_handle(cx).is_focused(w) =>
-            {
-                Command::Close
-            }
-            "enter" if m.secondary(cx) && m.alt && self.find.expanded && input.is_some() => {
-                Command::All
-            }
-            "enter" if input.is_some() && !m.alt && !m.secondary(cx) => {
-                if m.shift {
-                    Command::Prev
-                } else if input == Some(1) {
-                    Command::Replace
-                } else {
-                    Command::Next
-                }
-            }
-            "tab"
-                if input == Some(usize::from(m.shift))
-                    && self.find.expanded
-                    && !m.secondary(cx)
-                    && !m.alt =>
-            {
-                let next = usize::from(input == Some(0));
-                self.find.inputs[next].update(cx, |i, cx| {
-                    i.focus(w, cx);
-                    i.select_all(w, cx);
-                });
-                return true;
-            }
-            _ => return false,
-        };
-        self.find_command(command, w, cx);
         true
     }
 
-    fn find_command(&mut self, command: Command, w: &mut Window, cx: &mut Cx) {
-        let Some(editor) = self.find.target.as_ref().map(|(v, _)| v.clone()) else {
-            return;
-        };
-        let bar = &mut self.find;
-        match command {
-            Command::Close => {
-                bar.clear(cx);
-                self.focus_editor(w, cx);
-            }
-            Command::Toggle => {
-                bar.expanded = !bar.expanded;
-                if !bar.expanded {
-                    bar.inputs[0].update(cx, |i, cx| i.focus(w, cx));
+    pub(super) fn close_find(&mut self, cx: &mut Cx) {
+        if let Some(bar) = self.find.take() {
+            self.find_defaults = bar.update(cx, |bar, cx| {
+                bar.detach(cx);
+                FindDefaults {
+                    query: std::mem::take(&mut bar.query),
+                    options: std::mem::take(&mut bar.options),
                 }
-            }
-            Command::Preserve => bar.options.preserve_case = !bar.options.preserve_case,
-            Command::Prev | Command::Next | Command::Replace | Command::All => {
-                editor.update(cx, |e, cx| match command {
-                    Command::Prev => {
-                        e.find_prev(cx);
-                    }
-                    Command::Next => {
-                        e.find_next(cx);
-                    }
-                    Command::Replace => {
-                        e.replace_active(&bar.options, cx);
-                    }
-                    _ => {
-                        e.replace_all(&bar.options, cx);
-                    }
-                });
-            }
-            _ => {
-                let q = &mut bar.query;
-                match command {
-                    Command::Case => q.case_sensitive = !q.case_sensitive,
-                    Command::Word => q.whole_word = !q.whole_word,
-                    Command::Regex => q.use_regex = !q.use_regex,
-                    _ => {
-                        if q.in_selection.is_some() {
-                            q.in_selection = None;
-                        } else {
-                            if bar.selection.is_none() {
-                                bar.selection = selection(editor.read(cx));
-                            }
-                            q.in_selection = bar.selection.clone();
-                        }
-                    }
-                }
-                bar.install(cx);
-            }
+            });
+            cx.notify();
         }
-        cx.notify();
     }
 
-    pub(super) fn find_widget(&self, cx: &Cx) -> Option<AnyElement> {
-        let bar = &self.find;
-        let (editor, _) = bar.target.as_ref()?;
-        let mode = self.theme.mode();
-        let ui = self.ui();
-        let status = editor.read(cx).find_status();
-        let local = |zh, en| label(&self.tr, zh, en);
+    pub(super) fn sync_find_target(&mut self, cx: &mut Cx) {
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|bar| bar.read(cx).target != self.editor())
+        {
+            self.close_find(cx);
+        }
+    }
+
+    pub(super) fn find_input_focused(&self, editor: &Editor, w: &Window, cx: &App) -> bool {
+        self.find.as_ref().is_some_and(|bar| {
+            let bar = bar.read(cx);
+            bar.target.as_ref() == Some(editor) && bar.focused_input(w, cx).is_some()
+        })
+    }
+}
+
+impl Render for FindBarView {
+    fn render(&mut self, _: &mut Window, cx: &mut FindCx) -> impl IntoElement {
+        let (Some(editor), Some(owner)) = (&self.target, self.owner.upgrade()) else {
+            return Empty.into_any_element();
+        };
+        let shell = owner.read(cx);
+        let mode = shell.theme.mode();
+        let ui = shell.ui();
+        let status = &self.status;
+        let local = |zh, en| label(&shell.tr, zh, en);
         let tool = |id, icon, hint, pressed, cmd| {
             button(id, icon, hint, pressed, mode)
-                .on_click(cx.listener(move |s, _, w, cx| s.find_command(cmd, w, cx)))
+                .on_click(cx.listener(move |s, _, w, cx| s.command(cmd, w, cx)))
         };
-        let query = field(&bar.inputs[0], mode, "find-query")
+        let query = field(&self.inputs[0], mode, "find-query")
             .child(tool(
                 "find-case",
                 Glyph::Text("Aa"),
-                self.t(K::MatchCase),
-                bar.query.case_sensitive,
+                shell.t(K::MatchCase),
+                self.query.case_sensitive,
                 Command::Case,
             ))
             .child(tool(
                 "find-word",
                 Glyph::Text("ab"),
-                self.t(K::WholeWord),
-                bar.query.whole_word,
+                shell.t(K::WholeWord),
+                self.query.whole_word,
                 Command::Word,
             ))
             .child(tool(
                 "find-regex",
                 Glyph::Text(".*"),
-                self.t(K::UseRegex),
-                bar.query.use_regex,
+                shell.t(K::UseRegex),
+                self.query.use_regex,
                 Command::Regex,
             ));
         let counter = if status.error.is_some() {
             local("正则错误", "Regex error")
-        } else if bar.query.pattern.is_empty() {
+        } else if self.query.pattern.is_empty() {
             String::new()
         } else if status.total == 0 {
             local("无结果", "No results")
@@ -337,7 +434,7 @@ impl Workbench {
             }))
             .whitespace_nowrap()
             .child(counter)
-            .when_some(status.error, |d, err| {
+            .when_some(status.error.clone(), |d, err| {
                 d.tooltip(move |w, cx| Tooltip::new(err.clone()).build(w, cx))
             });
         let nav = row()
@@ -368,19 +465,19 @@ impl Workbench {
             .child(tool(
                 "find-close",
                 Glyph::Close,
-                format!("{}  Esc", self.t(K::Close)),
+                format!("{}  Esc", shell.t(K::Close)),
                 false,
                 Command::Close,
             ));
-        let width = match self.layout.grid.panes {
+        let width = match shell.layout.grid.panes {
             pane_grid::Center::Pair(split) => split.editor,
             pane_grid::Center::Write(Some(width)) => width,
-            _ => self.layout.grid.center,
+            _ => shell.layout.grid.center,
         };
         let tight = width < 410.;
         let expand = tool(
             "find-expand",
-            if bar.expanded {
+            if self.expanded {
                 Glyph::ChevronDown
             } else {
                 Glyph::ChevronRight
@@ -391,7 +488,7 @@ impl Workbench {
         )
         .h_auto()
         .self_stretch()
-        .aria_expanded(bar.expanded);
+        .aria_expanded(self.expanded);
         let mut top = row().gap(px(4.)).child(query);
         let mut lines = col().flex_1().gap(px(4.));
         if tight {
@@ -400,15 +497,15 @@ impl Workbench {
             top = top.child(nav);
             lines = lines.child(top);
         }
-        if bar.expanded {
+        if self.expanded {
             lines = lines.child(
                 row()
                     .gap(px(4.))
-                    .child(field(&bar.inputs[1], mode, "find-replacement").child(tool(
+                    .child(field(&self.inputs[1], mode, "find-replacement").child(tool(
                         "find-preserve",
                         Glyph::Text("AB"),
-                        self.t(K::PreserveCase),
-                        bar.options.preserve_case,
+                        shell.t(K::PreserveCase),
+                        self.options.preserve_case,
                         Command::Preserve,
                     )))
                     .child(tool(
@@ -423,7 +520,7 @@ impl Workbench {
                         Glyph::ReplaceAll,
                         format!(
                             "{}  {}",
-                            self.t(K::ReplaceAll),
+                            shell.t(K::ReplaceAll),
                             dialogs::keys("Ctrl+Alt+Enter")
                         ),
                         false,
@@ -432,7 +529,7 @@ impl Workbench {
             );
         }
         let mut widget = typeditor_theme::tokens::popup_frame(mode)
-            .track_focus(&bar.focus)
+            .track_focus(&self.focus)
             .tab_group()
             .debug_selector(|| "find-widget".into())
             .occlude()
@@ -444,48 +541,229 @@ impl Workbench {
         let editor = editor.clone();
         // The editor prepaints first, so both the revealed match and the
         // responsive row count belong to this frame, even after a resize.
-        Some(
-            canvas(
-                move |viewport, w, cx| {
-                    let bar = widget.layout_as_root(
-                        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
-                        w,
-                        cx,
-                    );
-                    let target = editor.update(cx, |view, cx| {
-                        if let Some(anchor) = view.selection_pill_anchor() {
-                            return Some(anchor.first_row.union(&anchor.last_row));
-                        }
-                        let selection = view.selected_text_range(false, w, cx)?;
-                        view.bounds_for_range(selection.range, viewport, w, cx)
-                    });
-                    let gap = px(8.);
-                    let top = viewport.top() + gap;
-                    let bottom = viewport.bottom() - gap - bar.height;
-                    let below = target.is_some_and(|r| {
-                        let above_space = r.top() - (top + bar.height);
-                        r.bottom() > viewport.top()
-                            && above_space < gap
-                            && bottom - r.bottom() > above_space
-                    });
-                    let x = (viewport.right() - px(14.) - bar.width).max(viewport.left());
-                    let y = if below { bottom } else { top };
-                    widget.prepaint_at(point(x, y), w, cx);
-                    widget
-                },
-                |_, mut widget, w, cx| widget.paint(w, cx),
-            )
-            .absolute()
-            .inset_0()
-            .into_any_element(),
+        canvas(
+            move |viewport, w, cx| {
+                let bar = widget.layout_as_root(
+                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                    w,
+                    cx,
+                );
+                let target = editor.update(cx, |view, cx| {
+                    if let Some(anchor) = view.selection_pill_anchor() {
+                        return Some(anchor.first_row.union(&anchor.last_row));
+                    }
+                    let selection = view.selected_text_range(false, w, cx)?;
+                    view.bounds_for_range(selection.range, viewport, w, cx)
+                });
+                let gap = px(8.);
+                let top = viewport.top() + gap;
+                let bottom = viewport.bottom() - gap - bar.height;
+                let below = target.is_some_and(|r| {
+                    let above_space = r.top() - (top + bar.height);
+                    r.bottom() > viewport.top()
+                        && above_space < gap
+                        && bottom - r.bottom() > above_space
+                });
+                let x = (viewport.right() - px(14.) - bar.width).max(viewport.left());
+                let y = if below { bottom } else { top };
+                widget.prepaint_at(point(x, y), w, cx);
+                widget
+            },
+            |_, mut widget, w, cx| widget.paint(w, cx),
         )
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 mod tests {
+    use super::*;
     use crate::shell::tests::{WORKFLOW, project_window};
-    use gpui::{Focusable, px, size};
+    use std::prelude::v1::test;
+    use std::{cell::Cell, rc::Rc};
+
+    fn count_notifications<T: 'static>(
+        view: &Entity<T>,
+        cx: &mut App,
+    ) -> (Rc<Cell<usize>>, Subscription) {
+        let count = Rc::new(Cell::new(0));
+        let observed = count.clone();
+        let subscription = cx.observe(view, move |_, _| observed.set(observed.get() + 1));
+        (count, subscription)
+    }
+
+    #[test]
+    fn typing_matching_queries_and_replacement_only_notifies_find_bar() {
+        let _lane = WORKFLOW.lock();
+        // The editor scans large sources asynchronously. The comment keeps the
+        // document single-page while putting both query forms on the worker.
+        let comment_line = format!("{}\n", "x".repeat(256));
+        let source = format!("red red rose\n/*\n{}*/", comment_line.repeat(256));
+        let (_dir, app, mut v, shell) = project_window(&source);
+        v.update(|w, cx| shell.update(cx, |s, cx| s.show_find(true, w, cx)));
+        v.run_until_parked();
+        let (bar, editor, (child, _child), (parent, _parent)) = v.update(|_, cx| {
+            let s = shell.read(cx);
+            let bar = s.find.clone().unwrap();
+            let editor = s.editor().unwrap();
+            let child = count_notifications(&bar, cx);
+            let parent = count_notifications(&shell, cx);
+            (bar, editor, child, parent)
+        });
+
+        for (text, total) in [("r", 3), ("ed", 2)] {
+            child.set(0);
+            v.simulate_input(text);
+            v.run_until_parked();
+            assert!(child.get() > 0);
+            assert_eq!(parent.get(), 0);
+            v.update(|_, cx| {
+                assert_eq!(editor.read(cx).find_status().total, total);
+                assert_eq!(bar.read(cx).status.total, total);
+                assert_eq!(editor.read(cx).selection().head_utf8, 0);
+            });
+        }
+        v.update(|w, cx| {
+            bar.update(cx, |bar, cx| bar.command(Command::Regex, w, cx));
+            assert!(editor.read(cx).find_status().pending);
+        });
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let status = &bar.read(cx).status;
+            assert!(!status.pending);
+            assert_eq!(status.total, 2);
+            assert_eq!(*status, editor.read(cx).find_status());
+        });
+        assert_eq!(parent.get(), 0);
+
+        v.simulate_keystrokes("tab");
+        v.run_until_parked();
+        child.set(0);
+        v.simulate_input("green");
+        v.run_until_parked();
+        assert!(child.get() > 0);
+        assert_eq!(parent.get(), 0);
+        v.update(|_, cx| assert_eq!(bar.read(cx).options.replacement, "green"));
+        app.quit();
+    }
+
+    #[test]
+    fn close_and_target_switch_release_bar_and_keep_unscoped_defaults() {
+        let _lane = WORKFLOW.lock();
+        let (dir, app, mut v, shell) = project_window("red\nred\nred");
+        let (editor, bar, input) = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let editor = s.editor().unwrap();
+                editor.update(cx, |e, cx| e.select_range(0..7, w, cx));
+                s.show_find(true, w, cx);
+                let bar = s.find.clone().unwrap();
+                let input = bar.read(cx).inputs[0].clone();
+                (editor, bar, input)
+            })
+        });
+        v.run_until_parked();
+        v.simulate_input("red");
+        v.update(|w, cx| {
+            bar.update(cx, |bar, cx| {
+                bar.command(Command::Selection, w, cx);
+                bar.command(Command::Case, w, cx);
+            });
+            assert_eq!(editor.read(cx).find_status().total, 2);
+        });
+        let (child, _child) = v.update(|_, cx| count_notifications(&bar, cx));
+        v.update(|w, cx| {
+            bar.update(cx, |bar, cx| bar.command(Command::Close, w, cx));
+        });
+        v.run_until_parked();
+        v.update(|w, cx| {
+            assert!(shell.read(cx).find.is_none());
+            assert!(editor.focus_handle(cx).is_focused(w));
+            assert_eq!(editor.read(cx).find_status(), FindStatus::default());
+        });
+        child.set(0);
+        v.update(|w, cx| {
+            input.update(cx, |input, cx| input.replace_all("stale", w, cx));
+            editor.update(cx, |editor, cx| {
+                assert!(editor.insert_text(Some(0..0), "prefix ", w, cx));
+            });
+        });
+        v.run_until_parked();
+        assert_eq!(child.get(), 0);
+        let old_bar = bar.downgrade();
+        drop(bar);
+        v.update(|w, cx| {
+            assert!(old_bar.upgrade().is_none());
+            shell.update(cx, |s, cx| {
+                s.show_find(false, w, cx);
+                let bar = s.find.as_ref().unwrap().read(cx);
+                assert!(bar.query.case_sensitive);
+                assert_eq!(bar.query.pattern, "red");
+                assert!(bar.query.in_selection.is_none());
+                s.navigate(dir.0.join("src/chapter.typ"), None, w, cx);
+            });
+        });
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_ne!(s.editor().unwrap(), editor);
+            assert!(s.find.is_none());
+            assert_eq!(editor.read(cx).find_status(), FindStatus::default());
+        });
+        assert!(v.debug_bounds("find-widget").is_none());
+        app.quit();
+    }
+
+    #[test]
+    fn committed_edit_shifts_scope_and_notifies_child_with_isolated_editor() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("red");
+        let (bar, editor) = v.update(|w, cx| {
+            let s = shell.read(cx);
+            let theme = s.settings.editor_theme();
+            let tr = s.tr.clone();
+            let doc = EditorDocument::from_source(
+                "isolated.typ",
+                FileRev(0),
+                BuildId::default(),
+                typst::syntax::Source::detached("red\nred"),
+            );
+            let editor = cx.new(|cx| EditorView::new(doc, &theme, w, cx));
+            let bar = cx.new(|cx| {
+                FindBarView::new(
+                    shell.clone(),
+                    editor.clone(),
+                    FindDefaults::default(),
+                    &tr,
+                    w,
+                    cx,
+                )
+            });
+            bar.update(cx, |bar, _| {
+                bar.selection = Some(0..7);
+                bar.query.in_selection = bar.selection.clone();
+            });
+            (bar, editor)
+        });
+        v.run_until_parked();
+        let ((child, _child), (parent, _parent)) = v.update(|_, cx| {
+            (
+                count_notifications(&bar, cx),
+                count_notifications(&shell, cx),
+            )
+        });
+        v.update(|w, cx| {
+            editor.update(cx, |editor, cx| {
+                assert!(editor.insert_text(Some(0..0), "!", w, cx));
+            });
+        });
+        v.run_until_parked();
+        assert_eq!(child.get(), 1);
+        assert_eq!(parent.get(), 0);
+        v.update(|_, cx| assert_eq!(bar.read(cx).query.in_selection, Some(0..8)));
+        app.quit();
+    }
 
     #[test]
     fn both_find_fields_keep_their_text_and_actions_fixed_through_focus() {
@@ -497,15 +775,21 @@ mod tests {
                 shell.update(cx, |s, cx| {
                     use crate::shell::K;
                     s.command(if light { K::ThemeLight } else { K::ThemeDark }, w, cx);
+                    s.command(K::LanguageZhCn, w, cx);
                     s.show_find(true, w, cx);
                     (
-                        s.find.inputs.clone(),
+                        s.find.as_ref().unwrap().read(cx).inputs.clone(),
                         s.theme.mode().surfaces().control_border,
                     )
                 })
             });
             v.run_until_parked();
             assert_eq!(idle, if light { 0xC2C8D2 } else { 0x4E5157 });
+            v.update(|_, cx| {
+                for (input, hint) in inputs.iter().zip(["搜索", "替换"]) {
+                    assert_eq!(input.read(cx).presentation().placeholder().as_ref(), hint);
+                }
+            });
             let frames = [0, 1].map(|focused| {
                 v.update(|w, cx| w.focus(&inputs[focused].focus_handle(cx), cx));
                 v.run_until_parked();
@@ -537,6 +821,13 @@ mod tests {
             v.update(|w, cx| {
                 let hover = shell.read(cx).theme.mode().surfaces().control_border_hover;
                 crate::shell::tests::assert_field_paint(w, query, host, hover);
+            });
+            v.update(|w, cx| shell.update(cx, |s, cx| s.command(K::LanguageEnUs, w, cx)));
+            v.run_until_parked();
+            v.update(|_, cx| {
+                for (input, hint) in inputs.iter().zip(["Search", "Replace"]) {
+                    assert_eq!(input.read(cx).presentation().placeholder().as_ref(), hint);
+                }
             });
             app.quit();
         }
@@ -624,7 +915,17 @@ mod tests {
         click(&mut v, "find-replace-all");
         v.update(|_, cx| {
             assert_eq!(editor.read(cx).snapshot().to_string(), "Blue\nblue\nred");
-            assert_eq!(shell.read(cx).find.query.in_selection, Some(0..9));
+            assert_eq!(
+                shell
+                    .read(cx)
+                    .find
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .query
+                    .in_selection,
+                Some(0..9)
+            );
         });
         v.simulate_keystrokes("shift-tab");
         v.simulate_input("[");
@@ -670,14 +971,19 @@ mod tests {
         }
         assert!(v.debug_bounds("find-replace").is_none());
         v.update(|w, cx| {
-            let s = shell.read(cx);
-            assert!(s.find.inputs[0].focus_handle(cx).is_focused(w));
-            assert_eq!(s.find.inputs[0].read(cx).value(), "Alpha");
+            let bar = shell.read(cx).find.as_ref().unwrap().read(cx);
+            assert!(bar.inputs[0].focus_handle(cx).is_focused(w));
+            assert_eq!(bar.inputs[0].read(cx).value(), "Alpha");
             assert_eq!(editor.read(cx).find_status().total, 2);
         });
         v.simulate_input("beta");
         v.run_until_parked();
-        v.update(|_, cx| assert_eq!(shell.read(cx).find.query.pattern, "beta"));
+        v.update(|_, cx| {
+            assert_eq!(
+                shell.read(cx).find.as_ref().unwrap().read(cx).query.pattern,
+                "beta"
+            )
+        });
         v.simulate_keystrokes("enter");
         v.update(|_, cx| assert_eq!(editor.read(cx).selection().head_utf8, 17));
         v.simulate_keystrokes("shift-enter");

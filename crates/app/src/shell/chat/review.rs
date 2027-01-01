@@ -124,7 +124,8 @@ impl Workbench {
             if let Some(t) = &x.anchor.comment {
                 draft.update(cx, |d, cx| d.set_value(t.clone(), w, cx))
             }
-            cx.observe(&draft, |_, _, cx| cx.notify()).detach();
+            cx.observe(&draft, |s, _, cx| s.notify_assistant(cx))
+                .detach();
             let restore = w.focused(cx).map(|f| f.downgrade());
             w.focus(&draft.focus_handle(cx), cx);
             self.assistant.review.editor = Some(CommentEditor {
@@ -222,7 +223,7 @@ impl Workbench {
         cx.notify()
     }
     pub(in crate::shell) fn review_overlays(&self, w: &Window, cx: &mut Cx) -> Vec<AnyElement> {
-        let mut out = self.token_exits();
+        let mut out = Vec::new();
         let review = &self.assistant.review;
         let scroll = &self.assistant.chat.scroll;
         let mut bounds = scroll.viewport_bounds();
@@ -540,7 +541,7 @@ impl Workbench {
                             cx,
                             |s, _, cx| {
                                 s.assistant.review.expanded ^= true;
-                                cx.notify()
+                                s.notify_assistant(cx)
                             },
                         )
                         .h(px(24.))
@@ -632,7 +633,7 @@ impl Workbench {
                                         let review = &mut s.assistant.review;
                                         Arc::make_mut(&mut review.comments).retain(|r| r.id != id);
                                         review.expanded = !review.comments.is_empty();
-                                        cx.notify()
+                                        s.notify_assistant(cx)
                                     },
                                 ))
                         })),

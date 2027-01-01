@@ -60,8 +60,8 @@ impl Backup {
 use SessionCommand as Cmd;
 use SessionEvent as Ev;
 use typeditor_ai::{
-    ChatContextItem, ConfigCategory, ConfigOption, ContextUsage, HarnessProfile, HarnessRegistry,
-    LiveSession, SessionCapabilities, SessionSummary, SlashCommand,
+    AiError, ChatContextItem, ConfigCategory, ConfigOption, ContextUsage, HarnessProfile,
+    HarnessRegistry, LiveSession, SessionCapabilities, SessionSummary, SlashCommand,
 };
 
 #[derive(Default)]
@@ -79,7 +79,11 @@ pub(in crate::shell) struct Snapshot {
     applied: std::collections::HashSet<String>,
 }
 impl Snapshot {
-    fn confirmed_model_change<'a>(&mut self, options: &'a [ConfigOption]) -> Option<&'a str> {
+    fn confirmed_model_change<'a>(
+        &mut self,
+        options: &'a [ConfigOption],
+        english: bool,
+    ) -> Option<&'a str> {
         let model = options
             .iter()
             .find(|o| o.category == ConfigCategory::Model)?;
@@ -92,7 +96,9 @@ impl Snapshot {
                 .choices
                 .iter()
                 .find(|choice| choice.value == model.current_value)
-                .map_or(&model.current_value, |choice| &choice.label),
+                .map_or(model.current_value.as_str(), |choice| {
+                    ai_text::choice_label(english, &choice.label)
+                }),
         )
     }
 }
@@ -153,7 +159,9 @@ pub(in crate::shell) struct Connection {
     handoff_pending: bool,
     parked: Sessions,
     #[cfg(all(test, feature = "desktop", debug_assertions))]
-    pub test_commands: Option<std::sync::mpsc::Receiver<Cmd>>,
+    pub test_commands: Option<crossbeam_channel::Receiver<Cmd>>,
+    #[cfg(all(test, feature = "desktop", debug_assertions))]
+    test_cancel: Option<crossbeam_channel::Receiver<()>>,
 }
 impl Connection {
     // Model and presentation preferences do not change the native process.
@@ -177,11 +185,19 @@ impl Connection {
     pub fn pid(&self) -> Option<u32> {
         self.port.as_ref().and_then(LiveSession::pid)
     }
-    pub fn send(&mut self, cmd: Cmd) -> bool {
+    fn settings_state(&self) -> (bool, bool, u64, u64) {
+        (
+            self.connected(),
+            self.connecting,
+            self.generation,
+            self.snapshot.revision,
+        )
+    }
+    pub fn send(&mut self, cmd: Cmd, english: bool) -> bool {
         match self
             .port
             .as_ref()
-            .ok_or_else(|| "Session disconnected".to_string())
+            .ok_or(AiError::Disconnected)
             .and_then(|p| p.send(cmd))
         {
             Ok(()) => {
@@ -189,12 +205,12 @@ impl Connection {
                 true
             }
             Err(e) => {
-                self.error = Some(e);
+                self.error = Some(ai_text::error(english, e).into_owned());
                 false
             }
         }
     }
-    fn choose(&mut self, generation: u64, id: String, value: String) {
+    fn choose(&mut self, generation: u64, id: String, value: String, english: bool) {
         if self.generation != generation
             || self.switching
             || self.snapshot.pending.contains_key(&id)
@@ -206,10 +222,13 @@ impl Connection {
             .options
             .iter()
             .any(|o| o.id == id && o.choices.iter().any(|c| c.value == value))
-            && self.send(Cmd::SetConfigOption {
-                option_id: id.clone(),
-                value: value.clone(),
-            })
+            && self.send(
+                Cmd::SetConfigOption {
+                    option_id: id.clone(),
+                    value: value.clone(),
+                },
+                english,
+            )
         {
             self.snapshot.pending.insert(id, value);
         }
@@ -223,7 +242,8 @@ pub(in crate::shell) struct Submission {
 impl Workbench {
     pub(in crate::shell) fn choose_live(&mut self, generation: u64, id: String, value: String) {
         if !self.assistant.chat.running() {
-            self.live.choose(generation, id, value)
+            self.live
+                .choose(generation, id, value, self.settings.english)
         }
     }
     pub(in crate::shell) fn reset_chat(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -311,16 +331,14 @@ impl Workbench {
         };
     }
     pub(in crate::shell) fn sync_chat(&mut self, w: &mut Window, cx: &mut Cx) {
-        let Some(root) = self
-            .assistant
-            .origin
-            .clone()
-            .filter(|_| self.session.project.is_some())
-        else {
+        if self.assistant.origin.is_none() || self.session.project.is_none() {
             return;
-        };
+        }
+        let before = self.assistant_signal();
+        let settings_before = self.live.settings_state();
         let profile = self.settings.current_profile();
-        if !self.live.targets(profile) {
+        let changed = !self.live.targets(profile);
+        if changed {
             self.change_transport(profile.cloned(), w, cx);
         }
         // Closing the panel preserves healthy processes. A disconnected panel
@@ -328,19 +346,36 @@ impl Workbench {
         if !self.assistant.open {
             self.live.retry_on_open =
                 self.live.profile.is_some() && !self.live.connecting && !self.live.connected();
-            return;
         }
-        if std::mem::take(&mut self.live.retry_on_open) {
+        let retry = self.assistant.open && std::mem::take(&mut self.live.retry_on_open);
+        if retry {
             self.live.error = None;
         }
-        if self.live.connected() || self.live.connecting || self.send_unavailable().is_some() {
-            return;
+        let start = self.assistant.open
+            && !self.live.connected()
+            && !self.live.connecting
+            && self.send_unavailable().is_none();
+        let pending = if start {
+            self.settings
+                .current_profile()
+                .cloned()
+                .zip(self.assistant.origin.clone())
+        } else {
+            None
+        };
+        if pending.is_some() {
+            self.live.connecting = true;
+            self.live.epoch += 1;
         }
-        let Some(profile) = self.settings.current_profile().cloned() else {
+        if changed || retry || pending.is_some() {
+            self.notify_chat_change(before, cx);
+        }
+        if settings_before != self.live.settings_state() {
+            self.notify_harness_settings(cx);
+        }
+        let Some((profile, root)) = pending else {
             return;
         };
-        self.live.connecting = true;
-        self.live.epoch += 1;
         let epoch = self.live.epoch;
         work(
             w,
@@ -350,17 +385,27 @@ impl Workbench {
                 if s.live.epoch != epoch {
                     return;
                 }
+                let before = s.assistant_signal();
+                let settings_before = s.live.settings_state();
                 match result {
                     Ok(port) => s.attach_transport(port, w, cx),
                     Err(e) => s.consume(Ev::Disconnected(Some(e)), w, cx),
                 }
-                cx.notify();
+                s.notify_chat_change(before, cx);
+                if settings_before != s.live.settings_state() {
+                    s.notify_harness_settings(cx);
+                }
             },
         );
     }
     pub(super) fn attach_transport(&mut self, mut port: LiveSession, w: &Window, cx: &mut Cx) {
         let epoch = self.live.epoch;
-        let events = std::mem::replace(&mut port.events, std::sync::mpsc::channel().1);
+        let Some(events) = port.take_events() else {
+            self.live.connecting = false;
+            self.live.error =
+                Some(ai_text::error(self.settings.english, AiError::Communication).into_owned());
+            return;
+        };
         let (tx, rx) = async_channel::bounded(128);
         let result = std::thread::Builder::new()
             .name("typeditor-session-events".into())
@@ -371,9 +416,10 @@ impl Workbench {
                     }
                 }
             });
-        if let Err(e) = result {
+        if result.is_err() {
             self.live.connecting = false;
-            self.live.error = Some(e.to_string());
+            self.live.error =
+                Some(ai_text::error(self.settings.english, AiError::ThreadSpawn).into_owned());
             return;
         }
         self.live.port = Some(port);
@@ -385,17 +431,21 @@ impl Workbench {
                         if s.live.epoch != epoch {
                             return false;
                         }
+                        let before = s.assistant_signal();
+                        let settings_before = s.live.settings_state();
                         for e in std::iter::once(first)
                             .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(63))
                         {
                             s.consume(e, w, cx);
                             if s.live.epoch != epoch {
-                                cx.notify();
-                                return false;
+                                break;
                             }
                         }
-                        cx.notify();
-                        true
+                        s.notify_chat_change(before, cx);
+                        if settings_before != s.live.settings_state() {
+                            s.notify_harness_settings(cx);
+                        }
+                        s.live.epoch == epoch
                     }),
                     Ok(true)
                 ) {
@@ -446,8 +496,10 @@ impl Workbench {
                 self.assistant.chat.math.cancel_pending();
                 self.live.connecting = false;
                 self.live.switching = false;
-                self.live.error =
-                    Some(reason.unwrap_or_else(|| self.settings.label(L::Disconnected)));
+                self.live.error = Some(reason.map_or_else(
+                    || self.settings.label(L::Disconnected),
+                    |error| ai_text::error(self.settings.english, error).into_owned(),
+                ));
                 self.live.history_open = false;
                 self.live.snapshot = Snapshot {
                     id: std::mem::take(&mut self.live.snapshot.id),
@@ -459,22 +511,24 @@ impl Workbench {
                 if let Some(id) = option_id {
                     self.live.snapshot.pending.remove(&id);
                 }
-                self.live.error = Some(message);
+                self.live.error = Some(ai_text::error(self.settings.english, message).into_owned());
             }
             Ev::SessionSwitchFailed(message) => {
                 self.live.switching = false;
-                self.live.error = Some(message);
+                self.live.error = Some(ai_text::error(self.settings.english, message).into_owned());
             }
             Ev::Error(e) => {
                 self.live.snapshot.pending.clear();
-                self.live.error = Some(e.clone());
-                self.finish_turn(Some(e), w, cx);
+                let message = ai_text::error(self.settings.english, e).into_owned();
+                self.live.error = Some(message.clone());
+                self.finish_turn(Some(message), w, cx);
             }
             _ if self.live.switching => {}
             Ev::ConfigOptionsUpdated(options) => {
                 let snap = &mut self.live.snapshot;
                 if snap.options != options {
-                    if let Some(name) = snap.confirmed_model_change(&options) {
+                    if let Some(name) = snap.confirmed_model_change(&options, self.settings.english)
+                    {
                         self.assistant.chat.mark_switch(
                             self.settings
                                 .label(L::ModelSwitched)
@@ -661,24 +715,27 @@ impl Workbench {
         }
     }
     pub(in crate::shell) fn new_chat(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.assistant.open = true;
+        let was_open = std::mem::replace(&mut self.assistant.open, true);
         self.switch_session(Cmd::NewSession, cx);
         w.focus(&self.assistant.draft.focus_handle(cx), cx);
-        cx.notify()
+        if !was_open {
+            cx.notify();
+        }
     }
     pub(in crate::shell) fn switch_session(&mut self, cmd: Cmd, cx: &mut Cx) {
         if !self.assistant.chat.running()
             && !self.live.switching
             && self.live.connected()
-            && self.live.send(cmd)
+            && self.live.send(cmd, self.settings.english)
         {
             self.live.switching = true;
             self.live.history_open = false;
             self.assistant.slash = None;
         }
-        cx.notify();
+        self.notify_assistant(cx);
     }
     pub(in crate::shell) fn stop_turn(&mut self, cx: &mut Cx) {
+        let before = self.assistant_signal();
         let Some(port) = self.live.port.as_ref() else {
             return;
         };
@@ -694,7 +751,7 @@ impl Workbench {
         }
         chat.turn = Turn::Cancelling(flight);
         port.cancel_turn();
-        cx.notify();
+        self.notify_chat_change(before, cx);
     }
     pub(in crate::shell) fn submit_prompt(
         &mut self,
@@ -722,13 +779,17 @@ impl Workbench {
         } else {
             None
         };
-        if !self.live.send(Cmd::SendPrompt {
-            prompt: send.prompt.plain.to_string(),
-            prior_context,
-            contexts: send.contexts,
-            quotes: send.quotes.clone(),
-        }) {
-            cx.notify();
+        let before = self.assistant_signal();
+        if !self.live.send(
+            Cmd::SendPrompt {
+                prompt: send.prompt.plain.to_string(),
+                prior_context,
+                contexts: send.contexts,
+                quotes: send.quotes.clone(),
+            },
+            self.settings.english,
+        ) {
+            self.notify_chat_change(before, cx);
             return;
         }
         let backup = Backup::take(&mut self.assistant, comments_only, w, cx);
@@ -754,22 +815,21 @@ impl Workbench {
         let prev = chat.scroll.item_count();
         chat.scroll.splice(prev..prev, n.saturating_sub(prev));
         chat.scroll.set_follow_mode(FollowMode::Tail);
-        cx.notify();
+        self.notify_chat_change(before, cx);
     }
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 impl Workbench {
     pub(in crate::shell) fn test_live(&mut self, w: &mut Window, cx: &mut Cx) {
-        use typeditor_ai::{ConfigCategory, ConfigChoice};
+        use typeditor_ai::{ChoiceLabel, ConfigCategory, ConfigChoice, ConfigName};
         self.live.profile = self.settings.current_profile().cloned();
-        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let (tx, rx) = crossbeam_channel::bounded(32);
+        let (_events, event_rx) = crossbeam_channel::bounded(1);
+        let (cancel, cancel_rx) = crossbeam_channel::bounded(1);
+        self.live.port = Some(LiveSession::new(tx, event_rx, cancel));
         self.live.test_commands = Some(rx);
-        self.live.port = Some(LiveSession::new(
-            tx,
-            std::sync::mpsc::channel().1,
-            Arc::new(false.into()),
-        ));
+        self.live.test_cancel = Some(cancel_rx);
         self.consume(
             Ev::Connected {
                 session_id: "session".into(),
@@ -794,14 +854,14 @@ impl Workbench {
                 .into_iter()
                 .map(|(id, category)| ConfigOption {
                     id: id.into(),
-                    name: id.into(),
+                    name: ConfigName::Peer(id.into()),
                     category,
                     current_value: "off".into(),
                     choices: ["off", "on"]
                         .into_iter()
                         .map(|v| ConfigChoice {
                             value: v.into(),
-                            label: v.into(),
+                            label: ChoiceLabel::Peer(v.into()),
                             description: None,
                             group: None,
                         })

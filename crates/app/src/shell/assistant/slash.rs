@@ -94,10 +94,11 @@ impl Workbench {
             "enter" | "tab" => {
                 let i = l.selected;
                 self.insert_command(i, w, cx);
+                return true;
             }
             _ => return false,
         }
-        cx.notify();
+        self.notify_assistant(cx);
         true
     }
     fn insert_command(&mut self, i: usize, w: &mut Window, cx: &mut Cx) {
@@ -114,7 +115,7 @@ impl Workbench {
             }
         });
         self.assistant.slash = None;
-        cx.notify();
+        self.notify_assistant(cx);
     }
     pub(super) fn composer_popup(&self, track: motion::Track) -> Div {
         let dy = motion::offset(typeditor_theme::contracts::MotionKind::Popover, track);
@@ -232,9 +233,10 @@ impl Workbench {
         self.live.history_open = !self.live.history_open;
         if self.live.history_open && self.live.snapshot.caps.supports_list_sessions {
             self.live.snapshot.history = None;
-            self.live.send(SessionCommand::ListSessions);
+            self.live
+                .send(SessionCommand::ListSessions, self.settings.english);
         }
-        cx.notify()
+        self.notify_assistant(cx)
     }
     pub(super) fn history_menu(&self, width: f32, cx: &mut Cx) -> Deferred {
         let snap = &self.live.snapshot;
@@ -261,7 +263,7 @@ impl Workbench {
         .debug_selector(|| "session-history".into())
         .on_mouse_down_out(cx.listener(|s, _, _, cx| {
             s.live.history_open = false;
-            cx.notify()
+            s.notify_assistant(cx)
         }))
         .child(
             col()

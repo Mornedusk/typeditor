@@ -1,7 +1,6 @@
 //! Tinymist transport, editor bindings, and journal delivery.
 use super::{console::ServiceRecord, workspace_edit::WorkspaceEditHistory};
 use crate::shell::*;
-use drawer::Page;
 use typeditor_core::lsp::LspClient;
 
 pub(in crate::shell) enum LspUpdate {
@@ -153,17 +152,7 @@ impl Project {
                         typeditor_core::compiler::register_child_pid(
                             project.lsp.as_ref().and_then(LspClient::pid),
                         );
-                        let drawer_visible = s.drawer_visible();
-                        let drawer = &mut s.session.drawer;
-                        if drawer.service.update(
-                            telemetry,
-                            entries,
-                            &drawer.scroll[Page::Lsp as usize],
-                            drawer_visible,
-                            drawer.tab,
-                        ) {
-                            cx.notify();
-                        }
+                        s.apply_lsp_journal(telemetry, entries, cx);
                         true
                     })
                     .unwrap_or(false)
@@ -230,7 +219,7 @@ impl Workbench {
             Ok(()) => {
                 self.session.drawer.service.restarting = true;
                 self.refresh_lsp_bindings(true, cx);
-                cx.notify();
+                self.notify_drawer(cx);
             }
             Err(e) => self.lsp_notice(e.to_string(), cx),
         }

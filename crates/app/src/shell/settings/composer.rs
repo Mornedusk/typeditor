@@ -1,5 +1,6 @@
 //! Controls are projections of a single, replaceable protocol snapshot.
 use super::*;
+use crate::shell::chat::ai_text;
 use crate::shell::menus::{Command, ContextMenu, MenuRow};
 use Label as L;
 use typeditor_ai::{ConfigCategory as Cat, ConfigOption, ContextUsage};
@@ -43,12 +44,14 @@ struct Trigger {
     width: f32,
 }
 
-fn current(option: &ConfigOption) -> &str {
+fn current(english: bool, option: &ConfigOption) -> &str {
     option
         .choices
         .iter()
         .find(|c| c.value == option.current_value)
-        .map_or(option.current_value.as_str(), |c| c.label.as_str())
+        .map_or(option.current_value.as_str(), |c| {
+            ai_text::choice_label(english, &c.label)
+        })
 }
 
 fn allocation(
@@ -193,22 +196,14 @@ impl Workbench {
                 });
                 self.sync_chat(w, cx);
             }
-            HarnessChoice::Option(gen_id, id, value) => self.choose_live(gen_id, id, value),
+            HarnessChoice::Option(gen_id, id, value) => {
+                self.choose_live(gen_id, id, value);
+                self.notify_assistant(cx);
+                return;
+            }
             HarnessChoice::Heading => return,
         }
         cx.notify()
-    }
-    fn option_heading(&self, option: &ConfigOption) -> String {
-        if !option.name.trim().is_empty() {
-            return option.name.clone();
-        }
-        match &option.category {
-            Cat::Model => self.settings.label(L::Model),
-            Cat::Mode => self.t(K::ExecutionMode),
-            Cat::ThoughtLevel => self.settings.label(L::Reasoning),
-            Cat::FastMode => self.settings.label(L::Fast),
-            Cat::Other(name) => name.clone(),
-        }
     }
     fn group_options(&self, options: &[&ConfigOption]) -> Vec<MenuRow> {
         let mut rows = Vec::new();
@@ -216,7 +211,9 @@ impl Workbench {
             MenuRow::new(s, None, Command::Harness(HarnessChoice::Heading)).enabled(false)
         };
         for option in options {
-            rows.push(heading(self.option_heading(option)));
+            rows.push(heading(
+                ai_text::config_name(self.settings.english, &option.name).to_owned(),
+            ));
             let mut group = None;
             for choice in &option.choices {
                 if group != choice.group.as_ref() {
@@ -227,7 +224,7 @@ impl Workbench {
                 }
                 rows.push(
                     MenuRow::new(
-                        choice.label.clone(),
+                        ai_text::choice_label(self.settings.english, &choice.label).to_owned(),
                         None,
                         Command::Harness(HarnessChoice::Option(
                             self.live.generation,
@@ -254,19 +251,19 @@ impl Workbench {
         rows
     }
     fn model_caption(&self) -> String {
+        if !self.live.snapshot.name.is_empty() {
+            return self.live.snapshot.name.clone();
+        }
         self.settings
             .current_profile()
-            .filter(|_| self.live.snapshot.name.is_empty())
-            .map_or_else(
-                || self.live.snapshot.name.clone(),
-                |p| p.display_name.clone(),
-            )
+            .map_or_else(|| self.settings.label(L::Model), |p| p.display_name.clone())
     }
 
     fn trigger(&self, options: &[&ConfigOption], w: &Window) -> Trigger {
-        let label = options
-            .first()
-            .map_or_else(|| self.model_caption(), |o| current(o).to_owned());
+        let label = options.first().map_or_else(
+            || self.model_caption(),
+            |o| current(self.settings.english, o).to_owned(),
+        );
         let suffix = if options
             .iter()
             .any(|o| self.live.snapshot.pending.contains_key(&o.id))
@@ -328,7 +325,13 @@ impl Workbench {
         } = trigger.unwrap_or_else(|| Trigger {
             label: options
                 .iter()
-                .map(|o| format!("{} · {}", self.option_heading(o), current(o)))
+                .map(|o| {
+                    format!(
+                        "{} · {}",
+                        ai_text::config_name(self.settings.english, &o.name),
+                        current(self.settings.english, o)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(" / "),
             suffix: Suffix::None,

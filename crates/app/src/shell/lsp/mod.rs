@@ -23,6 +23,7 @@ impl Workbench {
     fn lsp_notice(&mut self, msg: String, cx: &mut Cx) {
         self.session.drawer.service.notice = Some(msg.chars().take(220).collect());
         self.overlay.notice = Some(K::Error);
+        self.notify_drawer(cx);
         cx.notify()
     }
     pub(super) fn lsp_editor_event(
@@ -57,7 +58,7 @@ impl Workbench {
                         s.session.drawer.references = refs;
                         s.session.drawer.scroll[Page::References as usize] =
                             UniformListScrollHandle::new();
-                        cx.notify();
+                        s.notify_drawer(cx);
                     });
                 }));
                 self.session.drawer.references = References::default();
@@ -78,6 +79,7 @@ impl Workbench {
     fn workspace_changed(&mut self, cx: &mut Cx) {
         self.session.drawer.service.notice = Some(self.t(K::WorkspaceChanged));
         self.overlay.notice = Some(K::WorkspaceChanged);
+        self.notify_drawer(cx);
         cx.notify();
     }
 

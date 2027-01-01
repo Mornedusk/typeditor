@@ -110,12 +110,9 @@ impl Console {
         t: LspTelemetry,
         entries: Vec<ServiceRecord>,
         scroll: &UniformListScrollHandle,
-        drawer_visible: bool,
-        tab: Page,
     ) -> bool {
-        let notify = (drawer_visible && tab == Page::Lsp)
-            || chrome::Signal::language(&self.telemetry.status)
-                != chrome::Signal::language(&t.status);
+        let signal_changed =
+            chrome::Signal::language(&self.telemetry.status) != chrome::Signal::language(&t.status);
         if entries.iter().any(|e| e.event.method == "restart") {
             self.restarting = false
         }
@@ -158,10 +155,30 @@ impl Console {
                 handle.set_offset(offset);
             }
         }
-        notify
+        signal_changed
     }
 }
 impl Workbench {
+    pub(super) fn apply_lsp_journal(
+        &mut self,
+        telemetry: LspTelemetry,
+        entries: Vec<ServiceRecord>,
+        cx: &mut Cx,
+    ) {
+        let visible = self.drawer_visible() && self.session.drawer.tab == Page::Lsp;
+        let drawer = &mut self.session.drawer;
+        let signal_changed =
+            drawer
+                .service
+                .update(telemetry, entries, &drawer.scroll[Page::Lsp as usize]);
+        if visible {
+            self.notify_drawer(cx);
+        }
+        if signal_changed {
+            cx.notify();
+        }
+    }
+
     pub(in crate::shell) fn language_label(&self, status: &LspStatus) -> String {
         match status {
             LspStatus::Ready { version } => {
@@ -193,7 +210,7 @@ impl Workbench {
                         d.service.selected = None;
                         d.service.unread = 0;
                         d.scroll[Page::Lsp as usize].scroll_to_bottom();
-                        cx.notify()
+                        s.notify_drawer(cx)
                     }),
                 )
                 .size(px(24.))
@@ -225,7 +242,7 @@ impl Workbench {
                     c.issues.clear();
                     c.selected = None;
                     c.unread = 0;
-                    cx.notify()
+                    s.notify_drawer(cx)
                 },
             ))
     }
@@ -344,7 +361,7 @@ impl Workbench {
                             let d = &mut s.session.drawer;
                             d.service.unread = 0;
                             d.scroll[Page::Lsp as usize].scroll_to_bottom();
-                            cx.notify()
+                            s.notify_drawer(cx)
                         },
                     )
                     .h(px(24.)),
@@ -458,7 +475,7 @@ impl Workbench {
             .on_click(cx.listener(move |s, _, _, cx| {
                 let c = &mut s.session.drawer.service;
                 c.selected = (c.selected != Some(id)).then_some(id);
-                cx.notify()
+                s.notify_drawer(cx)
             }))
             .into_any_element(),
         )
@@ -535,13 +552,7 @@ mod tests {
                 record
             })
             .collect();
-        c.update(
-            Default::default(),
-            entries,
-            &UniformListScrollHandle::new(),
-            false,
-            Page::Lsp,
-        );
+        c.update(Default::default(), entries, &UniformListScrollHandle::new());
         assert_eq!(c.len(), 1000);
         c.filtered = true;
         assert_eq!(c.len(), 500);
@@ -549,48 +560,38 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn journal_notifies_for_visible_console_or_changed_language_signal() {
+    fn journal_detects_language_signal_changes() {
         let mut console = Console::default();
         let scroll = UniformListScrollHandle::new();
         let cases = [
-            (false, Page::Lsp, LspStatus::Stopped, false),
-            (true, Page::Build, LspStatus::Stopped, false),
-            (true, Page::Lsp, LspStatus::Stopped, true),
-            (false, Page::Lsp, LspStatus::Starting, true),
+            (LspStatus::Stopped, false),
+            (LspStatus::Starting, true),
             (
-                true,
-                Page::Build,
                 LspStatus::Ready {
                     version: "1".into(),
                 },
                 true,
             ),
             (
-                false,
-                Page::Lsp,
                 LspStatus::Ready {
                     version: "2".into(),
                 },
                 false,
             ),
             (
-                false,
-                Page::Lsp,
                 LspStatus::Failed {
                     message: "failed".into(),
                 },
                 true,
             ),
             (
-                true,
-                Page::Build,
                 LspStatus::Unavailable {
                     reason: "unavailable".into(),
                 },
                 false,
             ),
         ];
-        for (index, (drawer_visible, tab, status, notify)) in cases.into_iter().enumerate() {
+        for (index, (status, signal_changed)) in cases.into_iter().enumerate() {
             let event = LspLogEntry {
                 id: index as u64 + 1,
                 timestamp_ms: 1234,
@@ -609,10 +610,8 @@ mod tests {
                     },
                     vec![record],
                     &scroll,
-                    drawer_visible,
-                    tab,
                 ),
-                notify,
+                signal_changed,
                 "journal update {index}"
             );
             assert_eq!(console.telemetry.status, status);
@@ -626,6 +625,110 @@ mod tests {
         use super::*;
         use crate::shell::lsp_panel::tests::sidecar;
         use crate::shell::tests::{WORKFLOW, project_window};
+        use std::{cell::Cell, rc::Rc};
+
+        #[::core::prelude::v1::test]
+        fn visible_journal_notifies_drawer_and_only_signals_parent_on_change() {
+            let _guard = WORKFLOW.lock();
+            let (_tmp, app, mut v, shell) = project_window("Hello");
+            v.update(|w, cx| shell.update(cx, |s, cx| s.show_page(Page::Lsp, w, cx)));
+            v.run_until_parked();
+            assert!(v.debug_bounds("lsp-summary").is_some());
+
+            let record = |id| {
+                ServiceRecord::new(
+                    LspLogEntry {
+                        id,
+                        timestamp_ms: 1234,
+                        level: LspLogLevel::Notification,
+                        method: "textDocument/didOpen".into(),
+                        detail: String::new(),
+                        elapsed_ms: None,
+                    },
+                    Path::new("."),
+                )
+                .expect("valid journal record")
+            };
+            let drawer_notifications = Rc::new(Cell::new(0));
+            let parent_notifications = Rc::new(Cell::new(0));
+            let observers = v.update(|_, cx| {
+                let drawer = shell.read(cx).drawer_view.clone();
+                let drawer_count = Rc::clone(&drawer_notifications);
+                let parent_count = Rc::clone(&parent_notifications);
+                [
+                    cx.observe(&drawer, move |_, _| {
+                        drawer_count.set(drawer_count.get() + 1)
+                    }),
+                    cx.observe(&shell, move |_, _| parent_count.set(parent_count.get() + 1)),
+                ]
+            });
+            v.update(|_, cx| {
+                shell.update(cx, |s, cx| {
+                    let console = &s.session.drawer.service;
+                    let telemetry = console.telemetry.clone();
+                    let len = console.len();
+                    s.apply_lsp_journal(telemetry, vec![record(9_000)], cx);
+                    assert_eq!(s.session.drawer.service.len(), len + 1);
+                });
+            });
+            assert_eq!(drawer_notifications.get(), 1);
+            assert_eq!(parent_notifications.get(), 0);
+
+            v.update(|_, cx| {
+                shell.update(cx, |s, cx| {
+                    let mut telemetry = s.session.drawer.service.telemetry.clone();
+                    telemetry.status = if telemetry.status == LspStatus::Stopped {
+                        LspStatus::Starting
+                    } else {
+                        LspStatus::Stopped
+                    };
+                    s.apply_lsp_journal(telemetry, Vec::new(), cx);
+                });
+            });
+            assert_eq!(drawer_notifications.get(), 2);
+            assert_eq!(parent_notifications.get(), 1);
+
+            for (index, version) in ["1", "2"].into_iter().enumerate() {
+                v.update(|_, cx| {
+                    shell.update(cx, |s, cx| {
+                        let mut telemetry = s.session.drawer.service.telemetry.clone();
+                        telemetry.status = LspStatus::Ready {
+                            version: version.into(),
+                        };
+                        s.apply_lsp_journal(telemetry, Vec::new(), cx);
+                    });
+                });
+                assert_eq!(drawer_notifications.get(), 3 + index);
+                assert_eq!(parent_notifications.get(), 2);
+            }
+
+            for (visible, id) in [(true, 9_001), (false, 9_002)] {
+                v.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        if visible {
+                            s.show_page(Page::Build, w, cx);
+                        } else {
+                            s.show_drawer(K::CloseDrawer, w, cx);
+                        }
+                    });
+                });
+                let drawer_before = drawer_notifications.get();
+                let parent_before = parent_notifications.get();
+                v.update(|_, cx| {
+                    shell.update(cx, |s, cx| {
+                        let console = &s.session.drawer.service;
+                        let telemetry = console.telemetry.clone();
+                        let len = console.len();
+                        s.apply_lsp_journal(telemetry, vec![record(id)], cx);
+                        assert_eq!(s.session.drawer.service.len(), len + 1);
+                    });
+                });
+                assert_eq!(drawer_notifications.get(), drawer_before);
+                assert_eq!(parent_notifications.get(), parent_before);
+            }
+            drop(observers);
+            app.quit();
+        }
 
         #[::core::prelude::v1::test]
         fn service_summary_and_direction_column_preserve_order_and_full_level() {

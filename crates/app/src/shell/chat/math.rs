@@ -267,7 +267,7 @@ impl Workbench {
                     // Compare the finished scan with the latest tail and style.
                     // prepare_math is idempotent when no delta arrived.
                     s.prepare_math(i, w, cx);
-                    cx.notify();
+                    s.notify_assistant(cx);
                 }
             },
         );
@@ -330,7 +330,7 @@ impl Workbench {
                 if !c.visible.is_empty() {
                     s.compile_visible(w, cx);
                 }
-                cx.notify();
+                s.notify_assistant(cx);
             },
         );
     }
@@ -570,9 +570,9 @@ $$
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 #[::core::prelude::v1::test]
 fn streaming_scans_and_inflight_batches_converge_on_every_formula() {
-    use super::super::tests::{WORKFLOW, project_window};
+    use super::super::tests::WORKFLOW;
     let _lane = WORKFLOW.lock();
-    let (_dir, app, mut v, shell) = project_window("Math");
+    let (_dir, app, mut v, shell) = assistant::test_window();
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.assistant.open = true;
@@ -596,6 +596,17 @@ fn streaming_scans_and_inflight_batches_converge_on_every_formula() {
         })
     });
     v.run_until_parked();
+    let parent = std::rc::Rc::new(std::cell::Cell::new(0));
+    let child = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _subscriptions = v.update(|_, cx| {
+        let view = shell.read(cx).assistant_view.clone();
+        let parent = parent.clone();
+        let child = child.clone();
+        (
+            cx.observe(&shell, move |_, _| parent.set(parent.get() + 1)),
+            cx.observe(&view, move |_, _| child.set(child.get() + 1)),
+        )
+    });
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             let c = &mut s.assistant.chat.math;
@@ -619,6 +630,8 @@ fn streaming_scans_and_inflight_batches_converge_on_every_formula() {
         })
     });
     v.run_until_parked();
+    assert_eq!(parent.get(), 0);
+    assert!(child.get() > 0);
     for id in [
         "vector-formula-0",
         "vector-formula-1",

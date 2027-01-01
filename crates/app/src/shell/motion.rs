@@ -221,7 +221,7 @@ pub(super) struct WorkbenchMotion {
     #[cfg(test)]
     pub pumps: usize,
     last_tick: Option<Instant>,
-    frame_scheduled: bool,
+    assistant_tick: Option<Instant>,
     // GPUI can't cancel a queued callback. If motion stops and restarts in
     // one platform frame, reuse that callback rather than submitting two.
     queued: bool,
@@ -286,7 +286,7 @@ impl WorkbenchMotion {
             #[cfg(test)]
             pumps: 0,
             last_tick: None,
-            frame_scheduled: false,
+            assistant_tick: None,
             queued: false,
             #[cfg(test)]
             requests: 0,
@@ -313,18 +313,14 @@ impl WorkbenchMotion {
         self.ai_trace = HIDDEN;
         self.review_count = 0;
         self.ai_ambient.stop();
+        self.assistant_tick = None;
     }
 
-    fn tracks(&mut self) -> impl Iterator<Item = &mut Track> {
+    fn shell_tracks(&mut self) -> impl Iterator<Item = &mut Track> {
         [
             &mut self.preview_dock,
-            &mut self.files.track,
-            &mut self.slash.track,
             &mut self.selection.track,
             &mut self.comment.track,
-            &mut self.history,
-            &mut self.review,
-            &mut self.review_mount,
             &mut self.modal,
             &mut self.hud,
             &mut self.menu,
@@ -336,6 +332,17 @@ impl WorkbenchMotion {
             &mut self.assistant_dock,
             &mut self.drawer_dock,
             &mut self.settings_indicator,
+        ]
+        .into_iter()
+    }
+
+    fn assistant_tracks(&mut self) -> impl Iterator<Item = &mut Track> {
+        [
+            &mut self.files.track,
+            &mut self.slash.track,
+            &mut self.history,
+            &mut self.review,
+            &mut self.review_mount,
             &mut self.ai_copy_badge,
             &mut self.ai_focus,
             &mut self.ai_diff_review,
@@ -348,37 +355,20 @@ impl WorkbenchMotion {
         .chain(self.summaries.values_mut())
     }
 
-    pub fn is_active(&mut self) -> bool {
-        self.ai_ambient.is_active() || self.tracks().any(|track| track.is_active())
-    }
-
     #[cfg(all(test, feature = "desktop", debug_assertions))]
     pub fn idle(&self) -> bool {
-        self.last_tick.is_none() && !self.frame_scheduled
+        self.last_tick.is_none() && self.assistant_tick.is_none()
     }
 
-    pub fn pump(&mut self, window: &mut Window, cx: &mut Cx, reduced: bool) {
+    fn pump_shell(&mut self, now: Instant, reduced: bool) {
         #[cfg(test)]
         {
             self.pumps += 1;
         }
-        let now = cx.background_executor().now();
-        let delta = self.last_tick.map_or(0., |then| {
-            now.saturating_duration_since(then).as_secs_f32() * 1000.
-        });
-        for track in self.tracks() {
-            if reduced {
-                track.snap(track.target())
-            } else {
-                track.advance(now, delta);
-            }
+        let delta = elapsed_ms(self.last_tick, now);
+        for track in self.shell_tracks() {
+            advance(track, now, delta, reduced);
         }
-        self.tools.retain(|_, t| t.is_active());
-        self.summaries.retain(|_, t| t.is_active());
-        self.cards.retain(|_, t| t.mounted());
-        self.tokens.retain(|_, t| t.retained());
-        self.ai_ambient
-            .advance(delta, TOKENS.ambient_period_ms(reduced));
         // Finish a floating-to-pinned transfer only when the whole dock fits.
         if self.sidebar_dock.effectively_open() && !self.sidebar_dock.is_active() {
             self.sidebar_float.snap(0.);
@@ -393,17 +383,31 @@ impl WorkbenchMotion {
         if self.notice.value() == 0. && !self.notice.is_active() {
             self.notice_key = None;
         }
+        let active = self.shell_tracks().any(|track| track.is_active());
+        self.last_tick = active.then_some(now);
+    }
+
+    fn pump_assistant(&mut self, now: Instant, reduced: bool) {
+        let delta = elapsed_ms(self.assistant_tick, now);
+        let mut active = self.ai_ambient.is_active();
+        for track in self.assistant_tracks() {
+            advance(track, now, delta, reduced);
+            active |= track.is_active();
+        }
+        self.tools.retain(|_, t| t.is_active());
+        self.summaries.retain(|_, t| t.is_active());
+        self.cards.retain(|_, t| t.mounted());
+        self.tokens.retain(|_, t| t.retained());
+        self.ai_ambient
+            .advance(delta, TOKENS.ambient_period_ms(reduced));
         if self.ai_diff_review.value() == 0. && !self.ai_diff_review.is_active() {
             self.review_count = 0;
         }
-        if !self.is_active() {
-            self.last_tick = None;
-            self.frame_scheduled = false;
-            return;
-        }
-        self.last_tick = Some(now);
-        self.frame_scheduled = true;
-        if self.queued {
+        self.assistant_tick = active.then_some(now);
+    }
+
+    fn schedule_frame(&mut self, window: &mut Window, cx: &mut Cx) {
+        if self.queued || (self.last_tick.is_none() && self.assistant_tick.is_none()) {
             return;
         }
         self.queued = true;
@@ -417,11 +421,28 @@ impl WorkbenchMotion {
         window.on_next_frame(move |_, cx| {
             let _ = view.update(cx, |s, cx| {
                 s.motion.queued = false;
-                if std::mem::take(&mut s.motion.frame_scheduled) {
+                if s.motion.last_tick.is_some() {
                     cx.notify();
+                }
+                if s.motion.assistant_tick.is_some() {
+                    s.notify_assistant(cx);
                 }
             });
         });
+    }
+}
+
+fn elapsed_ms(last_tick: Option<Instant>, now: Instant) -> f32 {
+    last_tick.map_or(0., |then| {
+        now.saturating_duration_since(then).as_secs_f32() * 1000.
+    })
+}
+
+fn advance(track: &mut Track, now: Instant, delta: f32, reduced: bool) {
+    if reduced {
+        track.snap(track.target())
+    } else {
+        track.advance(now, delta);
     }
 }
 
@@ -433,11 +454,6 @@ impl Workbench {
         let split = self.layout.preset == LayoutPreset::Split;
         let sidebar = (self.session.folder.is_some() || project && split) && placement.visible;
         let drawer = self.drawer_visible();
-        let count = if self.assistant.open {
-            self.editor().map_or(0, |e| e.read(cx).inline_diff_count())
-        } else {
-            0
-        };
         use resize::Dock;
         let grid = self.layout.grid;
         if self.motion.dismissed_selection.is_some()
@@ -446,7 +462,6 @@ impl Workbench {
             self.motion.dismissed_selection = None;
         }
         let anchor = self.selection_anchor(w, cx);
-        let busy = self.chat_busy();
         let targets = DockTargets {
             sidebar: if sidebar && placement.pinned {
                 grid.slot(Dock::Sidebar)
@@ -465,8 +480,6 @@ impl Workbench {
             notice: self.overlay.notice,
             category: self.settings.category_index(),
         };
-        let live = self.assistant.draft.read(cx).tokens();
-        let review = &self.assistant.review;
         let m = &mut self.motion;
         // The grid may have started a preview transition before this call.
         // Resize also writes dock tracks directly. Never skip either path,
@@ -478,19 +491,12 @@ impl Workbench {
             && self.overlay.menu.is_none()
             && m.exiting_modal.is_none()
             && m.exiting_menu.is_none()
-            && !self.assistant.open
-            && self.assistant.slash.is_none()
-            && self.assistant.completion.is_none()
-            && !self.live.history_open
-            && review.selection.is_none()
-            && review.editor.is_none()
-            && review.comments.is_empty()
-            && !review.expanded
-            && live.is_empty()
-            && m.cards.is_empty()
-            && m.tools.is_empty()
-            && m.summaries.is_empty();
+            && self.assistant.review.selection.is_none()
+            && self.assistant.review.editor.is_none();
         if reusable && m.settled == Some(targets) {
+            if !w.is_visible() && self.motion.assistant_tick.is_some() {
+                self.sync_assistant_motion(w, cx);
+            }
             return;
         }
         target(&mut m.selection_pill, anchor.is_some(), Popover, reduced);
@@ -524,6 +530,38 @@ impl Workbench {
         } else {
             m.settings_indicator.snap(index);
         }
+        m.selection
+            .sync(self.assistant.review.selection.as_ref(), reduced);
+        m.comment
+            .sync(self.assistant.review.editor.as_ref(), reduced);
+        m.pump_shell(cx.background_executor().now(), reduced);
+        m.schedule_frame(w, cx);
+        m.settled = (reusable && m.last_tick.is_none()).then_some(targets);
+        if !m.selection_pill.mounted() {
+            m.selection_anchor = None;
+        }
+        if (self.motion.assistant_tick.is_some() && !self.motion.assistant_dock.mounted())
+            || !w.is_visible()
+        {
+            self.sync_assistant_motion(w, cx);
+        }
+        self.check_resize(w, cx);
+    }
+
+    pub(super) fn sync_assistant_motion(&mut self, w: &mut Window, cx: &mut Cx) {
+        let reduced = self.settings.reduce
+            || cx.reduce_motion()
+            || !w.is_visible()
+            || !self.motion.assistant_dock.mounted();
+        let count = if self.assistant.open {
+            self.editor().map_or(0, |e| e.read(cx).inline_diff_count())
+        } else {
+            0
+        };
+        let busy = self.chat_busy();
+        let live = self.assistant.draft.read(cx).tokens();
+        let review = &self.assistant.review;
+        let m = &mut self.motion;
         let spec = TOKENS.resolve(Popover, Enter, reduced);
         if live.len() != m.tokens.len()
             || live.iter().any(|span| {
@@ -572,10 +610,6 @@ impl Workbench {
             .expand(self.assistant.open && self.assistant.trace_open, reduced);
         m.slash.sync(self.assistant.slash.as_ref(), reduced);
         m.files.sync(self.assistant.completion.as_ref(), reduced);
-        m.selection
-            .sync(self.assistant.review.selection.as_ref(), reduced);
-        m.comment
-            .sync(self.assistant.review.editor.as_ref(), reduced);
         target(&mut m.history, self.live.history_open, Popover, reduced);
         m.review_mount.expand(!review.comments.is_empty(), reduced);
         m.review.expand(review.expanded, reduced);
@@ -588,11 +622,7 @@ impl Workbench {
         } else {
             m.ai_ambient.stop()
         }
-        m.pump(w, cx, reduced);
-        m.settled = (reusable && m.last_tick.is_none()).then_some(targets);
-        if !m.selection_pill.mounted() {
-            m.selection_anchor = None;
-        }
-        self.check_resize(w, cx);
+        m.pump_assistant(cx.background_executor().now(), reduced);
+        m.schedule_frame(w, cx);
     }
 }

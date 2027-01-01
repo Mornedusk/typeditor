@@ -206,7 +206,11 @@ impl Session {
                     .map(|entry| Installation {
                         executable_path: entry.executable_path,
                         version: entry.version,
-                        source: entry.source,
+                        source: crate::shell::chat::ai_text::installation_source(
+                            true,
+                            entry.source,
+                        )
+                        .to_owned(),
                     });
                 Harness {
                     id: p.id.clone(),

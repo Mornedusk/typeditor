@@ -21,6 +21,7 @@ mod dir;
 mod disk;
 mod edit_log;
 mod resources;
+mod save;
 #[cfg(test)]
 mod tests;
 mod version;
@@ -30,6 +31,7 @@ mod world;
 use crate::contracts::{
     BuildId, EditError, EditTxn, FileId, FileRev, ProjectConfig, Rope, WorldProvider,
 };
+use crate::subscribers::Subscribers;
 use crossbeam_channel::{Receiver, Sender, bounded};
 pub use dir::{DirEntryInfo, list_project_dir};
 use disk::{DiskRead, Probe, Record};
@@ -99,7 +101,7 @@ struct Inner {
     library: LazyHash<Library>,
     packages: Packages,
     events: Events,
-    saves: Sender<watch::Save>,
+    saves: Sender<save::Save>,
     // Serialize I/O writers, never held by the foreground. Lock order is
     // io -> state. Parsing and disk/network access do not hold state.
     io: Mutex<()>,
@@ -140,26 +142,6 @@ struct State {
     next_rev: HashMap<FileId, FileRev>,
     edits: HashMap<FileId, edit_log::EditLog>,
     navigation_base: std::sync::Weak<()>,
-}
-
-#[derive(Default)]
-struct Subscribers(Vec<Sender<()>>);
-
-impl Subscribers {
-    fn subscribe(&mut self) -> Receiver<()> {
-        let (tx, rx) = bounded(1);
-        self.0.push(tx);
-        rx
-    }
-
-    fn notify(&mut self) {
-        self.0.retain(|tx| {
-            !matches!(
-                tx.try_send(()),
-                Err(crossbeam_channel::TrySendError::Disconnected(_))
-            )
-        });
-    }
 }
 
 impl State {
@@ -324,7 +306,7 @@ impl Vfs {
             state: Mutex::new(state),
         });
         inner.packages.start(Arc::downgrade(&inner), rx)?;
-        watch::start_saves(Arc::downgrade(&inner), jobs)?;
+        save::start_saves(Arc::downgrade(&inner), jobs)?;
         let vfs = Self(inner);
         // Cache missing or non-UTF8 entry errors as a normal file version.
         let _ = vfs.source(main);

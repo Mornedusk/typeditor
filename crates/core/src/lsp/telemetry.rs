@@ -1,7 +1,7 @@
 //! Publish snapshots and coalesced wake hints without going through the
 //! session queue. Never hold the journal lock over I/O or decoding.
 use super::*;
-use crossbeam_channel::TrySendError;
+use crate::subscribers::Subscribers;
 use std::{
     collections::VecDeque,
     sync::{MutexGuard, atomic::AtomicU32},
@@ -22,15 +22,10 @@ struct Journal {
     snapshot: LspTelemetry,
     entries: VecDeque<Arc<LspLogEntry>>,
     last_id: u64,
-    listeners: Vec<Sender<()>>,
+    listeners: Subscribers,
 }
 
 impl Journal {
-    fn wake(&mut self) {
-        self.listeners
-            .retain(|tx| !matches!(tx.try_send(()), Err(TrySendError::Disconnected(_))));
-    }
-
     fn push(&mut self, level: LspLogLevel, method: &str, detail: &str, elapsed_ms: Option<f64>) {
         if self.entries.len() == HISTORY {
             self.entries.pop_front();
@@ -47,7 +42,7 @@ impl Journal {
             detail: detail[..detail.floor_char_boundary(MAX_DETAIL)].into(),
             elapsed_ms,
         }));
-        self.wake();
+        self.listeners.notify();
     }
 }
 
@@ -80,14 +75,14 @@ impl State {
     pub fn process(&self, pid: Option<u32>) {
         let mut journal = self.lock();
         self.pid.store(pid.unwrap_or_default(), Ordering::Release);
-        journal.wake();
+        journal.listeners.notify();
     }
 
     pub fn documents(&self, count: usize, main: &Option<PathBuf>) {
         let mut journal = self.lock();
         journal.snapshot.open_documents = count;
         journal.snapshot.main_file.clone_from(main);
-        journal.wake();
+        journal.listeners.notify();
     }
 
     pub fn log(&self, level: LspLogLevel, method: &str, detail: &str) {
@@ -155,14 +150,12 @@ impl LspClient {
     pub fn clear_logs(&self) {
         let mut journal = self.state.lock();
         journal.entries.clear();
-        journal.wake();
+        journal.listeners.notify();
     }
 
     /// Subscribe before reading the initial snapshot. Each listener has an
     /// independent capacity-one channel. Re-read telemetry and logs on wake.
     pub fn subscribe_events(&self) -> Receiver<()> {
-        let (tx, rx) = bounded(1);
-        self.state.lock().listeners.push(tx);
-        rx
+        self.state.lock().listeners.subscribe()
     }
 }

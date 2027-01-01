@@ -7,6 +7,8 @@ use typst_syntax::{
     ast::{Arg, AstNode, Equation, Expr, FuncCall, Heading, Label},
 };
 
+pub(crate) const EXCERPT_CHARS: usize = 512;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceOutlineEntry {
     pub id: u64,
@@ -68,7 +70,7 @@ fn table_body(body: Expr<'_>) -> bool {
 fn excerpt(expr: Expr<'_>) -> String {
     let node = match expr {
         Expr::ContentBlock(block) => block.body().to_untyped(),
-        Expr::Str(text) => return text.get().chars().take(512).collect(),
+        Expr::Str(text) => return text.get().chars().take(EXCERPT_CHARS).collect(),
         _ => expr.to_untyped(),
     };
     let mut stack = vec![node];
@@ -83,7 +85,7 @@ fn excerpt(expr: Expr<'_>) -> String {
     });
     leaves
         .flat_map(str::chars)
-        .take(512)
+        .take(EXCERPT_CHARS)
         .collect::<String>()
         .trim()
         .to_owned()
@@ -154,14 +156,19 @@ pub fn extract_source_outline(source: &Source) -> Vec<SourceOutlineEntry> {
                     .trim_start_matches('=')
                     .trim()
                     .chars()
-                    .take(512)
+                    .take(EXCERPT_CHARS)
                     .collect();
                 (OutlineKind::Heading, level, title, false)
             }),
             SyntaxKind::Equation if node.cast::<Equation>().is_some_and(|eq| eq.block()) => Some((
                 OutlineKind::Equation,
                 0,
-                text().trim_matches('$').trim().chars().take(512).collect(),
+                text()
+                    .trim_matches('$')
+                    .trim()
+                    .chars()
+                    .take(EXCERPT_CHARS)
+                    .collect(),
                 false,
             )),
             SyntaxKind::Label => node.cast::<Label>().map(|label| {
@@ -260,6 +267,23 @@ $ <eq>"#,
         assert_eq!(rows[4].title, "Unwrapped");
         assert_eq!(rows[6].title, "x = y\n   + 2");
         assert_eq!(rows[6].label.as_deref(), Some("eq"));
+    }
+
+    #[test]
+    fn source_excerpts_stop_at_the_shared_unicode_boundary() {
+        let expected = "é".repeat(512);
+        let text = format!("{expected}終");
+        let source = Source::detached(format!(
+            "= {text}\n$ {text} $\n#heading[{text}]\n#heading(\"{text}\")"
+        ));
+        let rows = extract_source_outline(&source);
+        assert_eq!(
+            rows.iter().map(|row| row.kind).collect::<Vec<_>>(),
+            [Heading, Equation, Heading, Heading]
+        );
+        for row in rows {
+            assert_eq!(row.title, expected);
+        }
     }
 
     #[test]

@@ -379,6 +379,10 @@ fn cancel_clears_pending_debounced_build_and_wakes_subscribers() {
     assert!(compiler.latest().is_none());
     assert!(provider.requests.lock().is_empty());
     compiler.shutdown();
+    assert_eq!(
+        compiler.subscribe().try_recv(),
+        Err(crossbeam_channel::TryRecvError::Disconnected)
+    );
     assert!(matches!(compiler.cancel(), Err(ServiceError::Stopped)));
 }
 

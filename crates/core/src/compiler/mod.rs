@@ -64,8 +64,11 @@ pub use memory::{MemoryStatus, Pressure, adaptive_preview_budget_mib, register_c
 pub use process::request_comemo_evict;
 
 use crate::contracts::*;
+use crate::subscribers::Subscribers;
 use arc_swap::ArcSwapOption;
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+#[cfg(test)]
+use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, bounded};
 use memory::Event;
 use parking_lot::Mutex;
 use process::Runtime;
@@ -147,7 +150,7 @@ struct State {
     sequence: u64,
     priority: u64,
     stopped: bool,
-    subscribers: Vec<Sender<()>>,
+    subscribers: Subscribers,
 }
 
 #[derive(Clone, Copy)]
@@ -217,8 +220,7 @@ impl State {
         }
     }
     fn notify(&mut self) {
-        self.subscribers
-            .retain(|s| !matches!(s.try_send(()), Err(TrySendError::Disconnected(_))));
+        self.subscribers.notify();
     }
 }
 
@@ -388,12 +390,11 @@ impl CompilerService for Compiler {
             .map(|p| p.publication.clone())
     }
     fn subscribe(&self) -> Receiver<()> {
-        let (tx, rx) = bounded(1);
         let mut state = self.entry.state.lock();
-        if !state.stopped {
-            state.subscribers.push(tx)
+        if state.stopped {
+            return bounded(1).1;
         }
-        rx
+        state.subscribers.subscribe()
     }
 }
 

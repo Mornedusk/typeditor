@@ -60,8 +60,8 @@ fn live_tinymist() {
             version: "0.15.14".into()
         }
     );
-    let pid = client.process_id().unwrap();
-    assert_eq!(client.pid(), Some(pid));
+    let pid = client.pid().unwrap();
+    assert_eq!(client.telemetry().pid, Some(pid));
     assert!(alive(pid));
     let calc = source.find("#calc").unwrap() + 2;
     for (word, docs) in [
@@ -263,7 +263,7 @@ fn live_crash_restart_and_drop() {
     let client = LspClient::start(root.path(), LspConfig::default());
     client.open_document(&main, "#te").unwrap();
     wait_for(&client, |s| matches!(s, LspStatus::Ready { .. }));
-    let pid = client.process_id().unwrap();
+    let pid = client.pid().unwrap();
     let mut system = System::new().unwrap();
     let child = Pid::from_u32(pid);
     system.refresh_processes(ProcessesToUpdate::Some(&[child]), true);
@@ -275,8 +275,8 @@ fn live_crash_restart_and_drop() {
     assert!(!alive(pid));
     client.update_config(LspConfig::default()).unwrap();
     wait_for(&client, |s| matches!(s, LspStatus::Ready { .. }));
-    let restarted = client.process_id().unwrap();
-    assert_eq!(client.pid(), Some(restarted));
+    let restarted = client.pid().unwrap();
+    assert_eq!(client.telemetry().pid, Some(restarted));
     assert!(
         get(client.complete(&main, 3))
             .iter()
@@ -302,7 +302,6 @@ fn unavailable_path_can_be_disabled() {
     };
     let client = LspClient::start(root.path(), config);
     wait_for(&client, |s| matches!(s, LspStatus::Unavailable { .. }));
-    assert!(client.process_id().is_none());
     assert_eq!(client.pid(), None);
     client
         .update_config(LspConfig {

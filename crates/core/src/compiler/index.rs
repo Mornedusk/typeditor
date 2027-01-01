@@ -1,6 +1,6 @@
 use super::dag;
 use crate::contracts::*;
-use crate::outline::{OutlineIds, extract_source_outline};
+use crate::outline::{EXCERPT_CHARS, OutlineIds, extract_source_outline};
 use rayon::prelude::*;
 use std::{
     cell::LazyCell,
@@ -192,6 +192,20 @@ struct CachedSource {
     outline: Vec<OutlineEntry>,
     dependencies: Vec<dag::Literal>,
 }
+struct SourceOutline<'a> {
+    rows: Vec<(String, SearchHit)>,
+    labels: HashMap<(FileId, &'a str), usize>,
+    syntax: Vec<&'a OutlineEntry>,
+}
+
+#[derive(Default)]
+struct LayoutOutline {
+    outline: Vec<OutlineEntry>,
+    outline_positions: HashMap<u64, PagePosition>,
+    by_page: Vec<(u32, f64, usize)>,
+    placed: HashSet<(FileId, OutlineKind, usize)>,
+}
+
 impl SyntaxCache {
     pub(super) fn dependencies(&self, id: FileId) -> &[dag::Literal] {
         self.entries
@@ -205,6 +219,51 @@ impl SyntaxCache {
         sources: &SourceMap,
         doc: Option<&PagedDocument>,
     ) -> SearchIndex {
+        let SourceOutline {
+            mut rows,
+            labels,
+            syntax,
+        } = self.refresh_sources(world, sources);
+        let file_rows = rows.len();
+        let LayoutOutline {
+            mut outline,
+            outline_positions,
+            mut by_page,
+            placed,
+        } = doc.map_or_else(LayoutOutline::default, |doc| {
+            collect_layout_outline(world, doc, &labels)
+        });
+        outline.extend(
+            syntax
+                .into_iter()
+                .filter(|e| !placed.contains(&(e.file_id, e.kind, e.byte_offset)))
+                .cloned(),
+        );
+        rows.extend(
+            outline
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.title.to_lowercase(), SearchHit::Outline(i))),
+        );
+        if let Some(doc) = doc {
+            append_bibliography(&mut rows, doc);
+        }
+        let by_source = build_heading_indices(&outline, &mut by_page);
+        SearchIndex {
+            outline: outline.into(),
+            outline_positions: Arc::new(outline_positions),
+            rows,
+            file_rows,
+            by_source,
+            by_page,
+        }
+    }
+
+    fn refresh_sources<'a>(
+        &'a mut self,
+        world: &dyn FrozenWorld,
+        sources: &SourceMap,
+    ) -> SourceOutline<'a> {
         let epoch = world.build_id().project_epoch;
         if self.epoch.replace(epoch) != Some(epoch) {
             self.entries.clear()
@@ -255,7 +314,6 @@ impl SyntaxCache {
                 );
             }
         }
-        let file_rows = rows.len();
         for (&id, _) in files {
             if let Some(entry) = self.entries.get(&id) {
                 for e in &entry.outline {
@@ -266,183 +324,189 @@ impl SyntaxCache {
                 }
             }
         }
-        let mut outline = vec![];
-        let mut outline_positions = HashMap::new();
-        let mut by_page = Vec::new();
-        let mut placed = HashSet::new();
-        if let Some(doc) = doc {
-            let intro = doc.introspector();
-            // Both figures and tables are locatable. Suppress nested table
-            // rows by layout location, not span: a reused body may also occur
-            // on its own elsewhere. Still emit labels on nested tables.
-            let wrapped_tables = LazyCell::new(|| {
-                intro
-                    .elements()
-                    .query(&Selector::Within {
-                        selector: Arc::new(Selector::Elem(TableElem::ELEM, None)),
-                        ancestor: Arc::new(Selector::Elem(FigureElem::ELEM, None)),
-                    })
-                    .iter()
-                    .filter_map(|e| e.location())
-                    .collect::<HashSet<_>>()
-            });
-            let mut instances = HashMap::new();
-            let mut ids = HashMap::new();
-            for elem in intro.elements().all() {
-                let span = elem.span();
-                let Some(file_id) = span.id() else { continue };
-                let item = if let Some(h) = elem.to_packed::<HeadingElem>() {
-                    Some((
-                        OutlineKind::Heading,
-                        h.resolve_level(StyleChain::default()).get() as u32,
-                        h.body.plain_text(),
-                    ))
-                } else if let Some(f) = elem.to_packed::<FigureElem>() {
-                    let kind = match f.kind.get_ref(StyleChain::default()) {
-                        Smart::Custom(FigureKind::Elem(func)) if *func == TableElem::ELEM => {
-                            OutlineKind::Table
-                        }
-                        _ => OutlineKind::Figure,
-                    };
-                    let body = f
-                        .caption
-                        .get_ref(StyleChain::default())
-                        .as_ref()
-                        .map_or(&f.body, |c| &c.body);
-                    Some((kind, 0, body.plain_text()))
-                } else if elem.is::<TableElem>() {
-                    if elem
-                        .location()
-                        .is_some_and(|loc| wrapped_tables.contains(&loc))
-                    {
-                        if let Some(range) = world.range(span) {
-                            placed.insert((file_id, OutlineKind::Table, range.start));
-                        }
-                        None
-                    } else {
-                        // Avoid flattening every cell of a large standalone
-                        // table. Unlabelled ones use the bounded source excerpt.
-                        Some((
-                            OutlineKind::Table,
-                            0,
-                            elem.label()
-                                .map(|l| l.resolve().as_str().into())
-                                .unwrap_or_default(),
-                        ))
-                    }
-                } else {
-                    elem.to_packed::<EquationElem>()
-                        .filter(|e| e.block.get(StyleChain::default()))
-                        .map(|e| (OutlineKind::Equation, 0, e.body.plain_text()))
-                };
-                if item.is_none() && elem.label().is_none() {
-                    continue;
-                }
-                let Some(range) = world.range(span) else {
-                    continue;
-                };
-                if elem.is::<FigureElem>() {
-                    // A dynamic body or an explicit override can change the
-                    // source-only classification at this same call site.
-                    placed.insert((file_id, OutlineKind::Figure, range.start));
-                    placed.insert((file_id, OutlineKind::Table, range.start));
-                }
-                let position = elem
-                    .location()
-                    .and_then(|loc| intro.position(loc))
-                    .and_then(|p| PagePosition::try_from(p).ok());
-                let page = position.map(|p| p.page_1based);
-                let mut push = |kind, level, title: String, offset| {
-                    let n = instances.entry((file_id, offset, kind)).or_insert(0usize);
-                    let id = ids
-                        .entry(file_id)
-                        .or_insert_with(|| OutlineIds::new(file_id))
-                        .entry(kind, offset, *n);
-                    *n += 1;
-                    placed.insert((file_id, kind, offset));
-                    if let Some(pos) = position {
-                        outline_positions.insert(id, pos);
-                        if kind == OutlineKind::Heading {
-                            by_page.push((pos.page_1based, pos.y_pt, outline.len()));
-                        }
-                    }
-                    outline.push(OutlineEntry {
-                        id,
-                        kind,
-                        level,
-                        title,
-                        page,
-                        file_id,
-                        byte_offset: offset,
-                    });
-                };
-                if let Some((kind, level, title)) = item {
-                    let title = if title.is_empty() {
-                        world
-                            .source(file_id)
-                            .ok()
-                            .and_then(|src| {
-                                src.text()
-                                    .get(range.clone())
-                                    .map(|s| s.chars().take(512).collect())
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        title.to_string()
-                    };
-                    push(kind, level, title, range.start)
-                }
-                if let Some(label) = elem.label() {
-                    let title = label.resolve().to_string();
-                    let offset = labels
-                        .get(&(file_id, title.as_str()))
-                        .copied()
-                        .unwrap_or(range.start);
-                    push(OutlineKind::Label, 0, title, offset);
-                }
-            }
-        }
-        outline.extend(
-            syntax
-                .into_iter()
-                .filter(|e| !placed.contains(&(e.file_id, e.kind, e.byte_offset)))
-                .cloned(),
-        );
-        rows.extend(
-            outline
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.title.to_lowercase(), SearchHit::Outline(i))),
-        );
-        if let Some(doc) = doc {
-            let (keys, split) = typst_ide::analyze_labels(doc);
-            for (label, description) in keys.into_iter().skip(split) {
-                let key = label.resolve().to_string();
-                let title = description.map(|d| d.to_string());
-                let text =
-                    format!("{} {}", key, title.as_deref().unwrap_or_default()).to_lowercase();
-                rows.push((text, SearchHit::Bibliography { key, title }));
-            }
-        }
-        let mut by_source: HashMap<_, Vec<_>> = HashMap::new();
-        for (row, item) in outline.iter().enumerate() {
-            if item.kind == OutlineKind::Heading {
-                by_source.entry(item.file_id).or_default().push(row)
-            }
-        }
-        for rows in by_source.values_mut() {
-            rows.sort_by_key(|&i| outline[i].byte_offset)
-        }
-        by_page.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        SearchIndex {
-            outline: outline.into(),
-            outline_positions: Arc::new(outline_positions),
+        SourceOutline {
             rows,
-            file_rows,
-            by_source,
-            by_page,
+            labels,
+            syntax,
         }
     }
+}
+
+fn collect_layout_outline(
+    world: &dyn FrozenWorld,
+    doc: &PagedDocument,
+    labels: &HashMap<(FileId, &str), usize>,
+) -> LayoutOutline {
+    let mut result = LayoutOutline::default();
+    let LayoutOutline {
+        outline,
+        outline_positions,
+        by_page,
+        placed,
+    } = &mut result;
+    let intro = doc.introspector();
+    // Both figures and tables are locatable. Suppress nested table
+    // rows by layout location, not span: a reused body may also occur
+    // on its own elsewhere. Still emit labels on nested tables.
+    let wrapped_tables = LazyCell::new(|| {
+        intro
+            .elements()
+            .query(&Selector::Within {
+                selector: Arc::new(Selector::Elem(TableElem::ELEM, None)),
+                ancestor: Arc::new(Selector::Elem(FigureElem::ELEM, None)),
+            })
+            .iter()
+            .filter_map(|e| e.location())
+            .collect::<HashSet<_>>()
+    });
+    let mut instances = HashMap::new();
+    let mut ids = HashMap::new();
+    for elem in intro.elements().all() {
+        let span = elem.span();
+        let Some(file_id) = span.id() else { continue };
+        let item = if elem.is::<TableElem>()
+            && elem
+                .location()
+                .is_some_and(|loc| wrapped_tables.contains(&loc))
+        {
+            if let Some(range) = world.range(span) {
+                placed.insert((file_id, OutlineKind::Table, range.start));
+            }
+            None
+        } else {
+            classify_layout_elem(elem)
+        };
+        if item.is_none() && elem.label().is_none() {
+            continue;
+        }
+        let Some(range) = world.range(span) else {
+            continue;
+        };
+        if elem.is::<FigureElem>() {
+            // A dynamic body or an explicit override can change the
+            // source-only classification at this same call site.
+            placed.insert((file_id, OutlineKind::Figure, range.start));
+            placed.insert((file_id, OutlineKind::Table, range.start));
+        }
+        let position = elem
+            .location()
+            .and_then(|loc| intro.position(loc))
+            .and_then(|p| PagePosition::try_from(p).ok());
+        let page = position.map(|p| p.page_1based);
+        let mut push = |kind, level, title: String, offset| {
+            let n = instances.entry((file_id, offset, kind)).or_insert(0usize);
+            let id = ids
+                .entry(file_id)
+                .or_insert_with(|| OutlineIds::new(file_id))
+                .entry(kind, offset, *n);
+            *n += 1;
+            placed.insert((file_id, kind, offset));
+            if let Some(pos) = position {
+                outline_positions.insert(id, pos);
+                if kind == OutlineKind::Heading {
+                    by_page.push((pos.page_1based, pos.y_pt, outline.len()));
+                }
+            }
+            outline.push(OutlineEntry {
+                id,
+                kind,
+                level,
+                title,
+                page,
+                file_id,
+                byte_offset: offset,
+            });
+        };
+        if let Some((kind, level, title)) = item {
+            let title = if title.is_empty() {
+                world
+                    .source(file_id)
+                    .ok()
+                    .and_then(|src| {
+                        src.text()
+                            .get(range.clone())
+                            .map(|s| s.chars().take(EXCERPT_CHARS).collect())
+                    })
+                    .unwrap_or_default()
+            } else {
+                title.to_string()
+            };
+            push(kind, level, title, range.start)
+        }
+        if let Some(label) = elem.label() {
+            let title = label.resolve().to_string();
+            let offset = labels
+                .get(&(file_id, title.as_str()))
+                .copied()
+                .unwrap_or(range.start);
+            push(OutlineKind::Label, 0, title, offset);
+        }
+    }
+    result
+}
+
+fn classify_layout_elem(
+    elem: &typst::foundations::Content,
+) -> Option<(OutlineKind, u32, typst::diag::EcoString)> {
+    if let Some(h) = elem.to_packed::<HeadingElem>() {
+        Some((
+            OutlineKind::Heading,
+            h.resolve_level(StyleChain::default()).get() as u32,
+            h.body.plain_text(),
+        ))
+    } else if let Some(f) = elem.to_packed::<FigureElem>() {
+        let kind = match f.kind.get_ref(StyleChain::default()) {
+            Smart::Custom(FigureKind::Elem(func)) if *func == TableElem::ELEM => OutlineKind::Table,
+            _ => OutlineKind::Figure,
+        };
+        let body = f
+            .caption
+            .get_ref(StyleChain::default())
+            .as_ref()
+            .map_or(&f.body, |c| &c.body);
+        Some((kind, 0, body.plain_text()))
+    } else if elem.is::<TableElem>() {
+        // Avoid flattening every cell of a large standalone table.
+        // Unlabelled ones use the bounded source excerpt.
+        Some((
+            OutlineKind::Table,
+            0,
+            elem.label()
+                .map(|l| l.resolve().as_str().into())
+                .unwrap_or_default(),
+        ))
+    } else {
+        elem.to_packed::<EquationElem>()
+            .filter(|e| e.block.get(StyleChain::default()))
+            .map(|e| (OutlineKind::Equation, 0, e.body.plain_text()))
+    }
+}
+
+fn append_bibliography(rows: &mut Vec<(String, SearchHit)>, doc: &PagedDocument) {
+    let (keys, split) = typst_ide::analyze_labels(doc);
+    for (label, description) in keys.into_iter().skip(split) {
+        let key = label.resolve().to_string();
+        let title = description.map(|d| d.to_string());
+        let text = format!("{} {}", key, title.as_deref().unwrap_or_default()).to_lowercase();
+        rows.push((text, SearchHit::Bibliography { key, title }));
+    }
+}
+
+fn build_heading_indices(
+    outline: &[OutlineEntry],
+    by_page: &mut [(u32, f64, usize)],
+) -> HashMap<FileId, Vec<usize>> {
+    let mut by_source: HashMap<_, Vec<_>> = HashMap::new();
+    for (row, item) in outline.iter().enumerate() {
+        if item.kind == OutlineKind::Heading {
+            by_source.entry(item.file_id).or_default().push(row)
+        }
+    }
+    for rows in by_source.values_mut() {
+        rows.sort_by_key(|&i| outline[i].byte_offset)
+    }
+    by_page.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    by_source
 }
 
 #[cfg(test)]

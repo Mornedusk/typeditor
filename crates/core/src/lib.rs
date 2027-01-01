@@ -3,6 +3,7 @@ pub mod lsp;
 pub mod outline;
 mod paths;
 pub mod search;
+mod subscribers;
 
 pub use contracts::search::*;
 pub use search::{

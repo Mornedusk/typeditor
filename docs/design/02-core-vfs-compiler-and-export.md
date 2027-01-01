@@ -1,5 +1,5 @@
 - **Scope**: 工程输入、构建发布、内存、工作区搜索、导出与 Tinymist 生命周期。
-- **Authoritative Code**: `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/export/src/engine/`。
+- **Authoritative Code**: `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/process/`、`crates/export/src/engine/`。
 - **Supersedes**: 原设计文档 04 §3–4、05 §1–2、17 核心语言服务生命周期。
 
 # 02 · 工程快照、编译与输出
@@ -18,6 +18,7 @@
 | 版本缺口 | `base_rev < current` 拒绝。`base_rev > current` 仅能用完整的事务后 `rope_snapshot` 恢复，废弃增量序列。正常路径也可复用已校验事务的完整 Rope |
 | 增量解析 | 从最后已解析的 `Source` 重放 `Source::edit`。`MAX_OPS = 64`，删除与插入累计 `MAX_BYTES = 256 KiB`。超限或重放区间失效时，`recover` 逐 Unicode 标量比较公共前后缀，仅替换中间差异。无解析基线才从全文构造 `Source` |
 | 别名与代次 | `aliases` 按磁盘真实路径关联多个 `FileId`。别名共享 Rope，独立递增修订并分别解析，以保持 span 的文件身份。`dependencies` 初始含主文件，影响依赖的提交推进 `BuildId` |
+| 异步保存 | `crates/core/src/vfs/save.rs` 的 `save_async` 捕获待保存版本并交给后台线程。写入前核对磁盘读取的稳定性、路径与摘要，替换前复核磁盘探测结果。保存期间的新编辑保持未保存状态 |
 
 `crates/core/src/vfs/watch.rs` 通过 `notify` 接收变更，工作线程等待 30 ms 合并事件。待处理路径数加新事件路径数 > 4,096、事件要求重扫、路径为空或监听出错时，转为重扫。目录树通知按项目相对路径过滤 `IGNORED_TREE_DIRS`，涵盖版本库、依赖、虚拟环境、缓存和构建目录。文件树刷新、已打开文件冲突与编译依赖失效分别通知。订阅者先订阅再取样，收到合并唤醒后重读状态，脏缓冲区不得被磁盘版本直接覆盖。
 
@@ -83,7 +84,7 @@
 | 文本同步 | `session/sync.rs` 遵循服务端 `textDocumentSync`。增量模式以先前发送的 Rope 为基准，按 UTF-8 字符边界剔除公共前后缀。区间端点无法转换为合法编码位置（包括落在 CRLF 中间）、从首行开始的变更切换了首个换行符格式，或区间开销大于省下的文本时，本次回退到全文快照。全文模式发送完整快照，禁用模式跳过变更通知 |
 | 功能配置 | `session/rpc.rs` 发送 `semanticTokens: "disable"` 与 `lint: {"enabled":false}`。语法着色由编辑器承担 |
 | 行内提示 | `inlay_hints` 只请求 `textDocument/inlayHint`。`inferred_type_hints` 独立解析请求范围开头最多 64 KiB，最多为 24 个 `let` 绑定查询 hover 签名。类型查询使用独立取消键，避免打断光标悬停和其他文件 |
-| 写入 | `crates/core/src/lsp/decode/workspace.rs` 校验服务端文档版本，将范围转换为半开 UTF-8 字节区间，并计算 `LspFileTextEdit.base_digest`。`crates/app/src/shell/lsp_panel.rs` 重新计算目标内容的 BLAKE3，摘要不符时拒绝应用 |
-| 退出与恢复 | 禁用、`Failed` 或 `Unavailable` 时保留文档快照，配置更新或显式重启后重放。`shutdown` 与 `exit` 共用 900 ms 期限。`crates/core/src/lsp/process.rs`、`crates/core/src/lsp/process/windows.rs` 用 Unix 进程组或 Windows Job Object 清理进程树并等待子进程退出 |
+| 写入 | `crates/core/src/lsp/decode/workspace.rs` 校验服务端文档版本，将范围转换为半开 UTF-8 字节区间，并计算 `LspFileTextEdit.base_digest`。`crates/app/src/shell/lsp/workspace_edit.rs` 重新计算目标内容的 BLAKE3，由 `check_base_digest` 在已提供的基线摘要不符时拒绝应用 |
+| 退出与恢复 | 禁用、`Failed` 或 `Unavailable` 时保留文档快照，配置更新或显式重启后重放。`shutdown` 与 `exit` 共用 900 ms 期限。`crates/core/src/lsp/process.rs` 的 `spawn` 委托给 `crates/process/` 的 `ProcessTree`，后者持有 Unix 进程组或 Windows Job Object，析构时清理进程树并等待直接子进程退出 |
 
 语言补全、签名、悬停和重构经 Tinymist。`compiler/ide.rs` 在成功租约上优先调用 `typst-ide`，按字形簇细化命中。正向定位无原生命中时才通过 `OnceLock` 构建并复用 `SyncMap`，反向回退只查点击页。返回前复核租约。交互接纳条件见[编辑、预览与语言服务](03-editor-preview-and-lsp-ux.md)。

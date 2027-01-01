@@ -22,7 +22,7 @@
 
 `crates/editor/src/view/buffer.rs` 的 `History` 新建记录时清空重做栈，撤销队列从最早记录起裁剪至 512 项和 8 MiB，保留最后一项。`Entry::Local` 记录文本差异和前后选区。`Entry::Workspace(u64)` 为跨文件事务屏障，编辑器不能独自越过该项。
 
-1. 遇到屏障发出 `WorkspaceHistoryRequest`，`crates/app/src/shell/lsp_panel.rs` 核对工作区栈顶事务、目标文件与基线摘要，选择正向或逆向编辑。工作区历史保存各文件前后摘要及 UTF-8 差量，剔除未改动的前后缀。撤销与重做移动同一记录，最多保留 32 项、8 MiB。
+1. 遇到屏障发出 `WorkspaceHistoryRequest`，`crates/app/src/shell/lsp/mod.rs` 核对工作区栈顶事务，按撤销或重做发起回放。同目录的 `workspace_edit.rs` 核对目标文件，暂存时验证打开缓冲区和未打开文件的基线摘要。工作区历史保存各文件前后摘要及 UTF-8 差量，剔除未改动的前后缀。撤销与重做移动同一记录，最多保留 32 项、8 MiB。
 2. `EditorView::apply_workspace_edits` 先检查重复视图、合成状态、版本上限及 UTF-8 边界，准备所有新 Rope。全部成功后才在同一轮提交并移动匹配的历史屏障。打开缓冲区成组提交。未打开文件预先暂存新内容及备份，逐文件复核路径和内容后改名发布。事务失败时，`DiskEdit` 仅在磁盘仍等于本次写入内容时尝试恢复备份。
 
 ## 三层公式与语义替换
@@ -101,7 +101,7 @@ thumbnails ≤ min(max(64 MiB, 15% × budget), budget / 3, 256 MiB)
 | --- | --- |
 | 光标稳定 | `crates/editor/src/view/buffer.rs` 等待 120 ms，并在光标序列有效且未合成时发出 `CursorSettled`。`crates/app/src/shell/session.rs` 按 `from_click` 区分点击与自动跟随。程序触发的选区变动不回发跟随请求 |
 | 输入与方向键 | `crates/app/src/shell/navigation.rs` 在后台查询当前成功快照。回到前台复核导航序号、构建及发布序号、文件、修订、光标与合成状态。`ClickOnly` 拒绝自动跟随。`Following` 通过 `Destination::Follow` 静默移动，不触发高亮 |
-| 编辑区点击、F4、大纲 | 显式跳转使用 `PreviewCommand::Beacon`。`crates/app/src/shell/dialogs.rs` 绑定 F4。`crates/core/src/compiler/index.rs` 的 `outline_positions` 以实例 ID 保存编译坐标，`crates/sidebar/src/panels/outline.rs` 优先使用该坐标，只有页码可用时才以 `(0, 0)` 定位页首 |
+| 编辑区点击、F4、大纲 | 显式跳转使用 `PreviewCommand::Beacon`。`crates/app/src/shell/dialogs/shortcuts.rs` 绑定 F4。`crates/core/src/compiler/index.rs` 的 `outline_positions` 以实例 ID 保存编译坐标，`crates/sidebar/src/panels/outline.rs` 优先使用该坐标，只有页码可用时才以 `(0, 0)` 定位页首 |
 | 预览反馈 | `crates/preview/src/canvas/beacon.rs` 在后台仅遍历目标页，按字形基线、变换与分栏范围解析行边界，复核目标及快照序号。`crates/preview/src/canvas/navigation.rs` 在首次显示匹配页时启动朱红色 `jump_beacon`，持续 950 ms |
 | 预览点击 | `crates/preview/src/canvas/mod.rs` 将点击转换为稳定的页码与页内坐标，核对指针下最上层已绘制图块的视觉摘要。当前成功发布的原生或缩放像素、摘要相同的保留像素可立即反查，旧内容尚未替换时提示等待。返回时复核构建、发布序号与查询 ID，同一发布内的视口动画不使查询失效。命中已核对路径的源文件时，预览标记点击位置。源位置被接纳后，`crates/editor/src/view/paint.rs` 绘制 900 ms 脉冲，减少动态效果时保持静态至到期 |
 
@@ -110,6 +110,8 @@ thumbnails ≤ min(max(64 MiB, 15% × budget), budget / 3, 256 MiB)
 ## IntelliJ 风格语言服务浮层
 
 `crates/editor/src/view/ide/layout.rs` 共用窗口坐标碰撞算法。安全区从窗口四边内缩 8 px，距锚点 4 px，默认向下，空间不足且上方更宽裕时翻转。水平限制在安全区，列表高度按完整行取整。锚点不可用时关闭浮层并释放按键。颜色、边框与焦点环统一遵循[设计令牌与动效](05-design-system-tokens-and-motion.md)。
+
+编辑器 IDE 浮层（`crates/editor/src/view/ide/mod.rs`）与预览工具栏和缩略图栏（`crates/preview/src/canvas/toolbar.rs`、`crates/preview/src/canvas/thumbnails.rs`）共用 `typeditor_theme::contracts::MotionTransition`。
 
 | 表面 | 触发与约束 | 实现 |
 | --- | --- | --- |

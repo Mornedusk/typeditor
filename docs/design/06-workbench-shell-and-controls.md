@@ -76,10 +76,10 @@ WindowFrame
 | 入口 | 几何与行为 |
 |---|---|
 | `chrome.rs` · `rail` | 活动栏宽 42，按钮 34×34，左右各留 4 px，纵向间隔 6 px。22×22 图标居中，四面各留 6 px。九个图标在 16×16 网格上使用 1.2 单位描边，主轴轮廓约为 1.5–14.5。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
-| `crates/sidebar/src/panels/view.rs`、`crates/sidebar/src/panels/search.rs` | Files / Outline 行高 24，Search 26，Symbols 28，Packages 34。过滤和搜索字段共用 `field_border`，静止 1 px Gunmetal，聚焦时保持边界尺寸。 |
+| `crates/sidebar/src/panels/view.rs`、`crates/sidebar/src/panels/search/` | Files / Outline 行高 24，Search 26，Symbols 28，Packages 34。过滤和搜索字段共用 `field_border`，静止 1 px Gunmetal，聚焦时保持边界尺寸。 |
 | `crates/sidebar/src/panels/view/rows.rs`、`tabs.rs` | JetBrains ExpUI 风格的 `FileKind::document_icon` 与文件树共用类型、主入口标记及[语义色](05-design-system-tokens-and-motion.md#图形资源)。 |
 | `drawer.rs`、`build_log.rs` | Problems 与 Build Log 使用相同构建发布的诊断。结构化日志保留 `[ERROR]`、文件与行列、`↳ hint:`。AI 修复请求仅在源码版本匹配时附加对应摘录，可包含该版本未保存内容。 |
-| `drawer.rs`、`lsp_panel.rs` | Tinymist LSP 页展示实时服务日志，References 页展示引用结果。各页独立维护滚动位置。 |
+| `drawer.rs`、`lsp/console.rs`、`lsp/references.rs` | Tinymist LSP 页展示实时服务日志，References 页展示引用结果。各页独立维护滚动位置。 |
 | `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。按钮点击区域高 24，焦点框高 18，垂直居中，四边至少留 4 px 光晕净空。仅文字层截断溢出内容。左侧仅保留诊断和导出期间的进度入口，主入口切换位于标题栏和菜单。右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
 
 `workspace_search.rs` 仅在搜索面板可见时启动查询，隐藏后取消在途任务。隐藏期间的修改只标记结果过期，重开时刷新。仅未保存标签提供缓冲区快照，“仅打开的文件”模式另传干净标签的路径。
@@ -98,7 +98,7 @@ WindowFrame
 
 `welcome.rs` 用 `project_badge` 绘制 28×28 R6 的近期项目标识，按项目名稳定选择[五组配色](05-design-system-tokens-and-motion.md)。共用 `search_field` 按路径忽略大小写过滤。新建项目、打开文件夹、打开文件与模板使用同组 26 高按钮。测量全部标签后统一显示图标加文字，宽度不足时整组切换为图标并保留提示与可访问名称。
 
-`dialogs.rs` 为 Settings 与 About 统一使用 R10 外框、1 px 结构边线、40 高标题区。宽高分别受视口宽高减 32 限制。About 设计尺寸 620×540，`about.rs` 的 `CREDITS` 列出 14 项开源组件，提供名称、版本及许可信息。
+`dialogs/mod.rs` 为 Settings 与 About 统一使用 R10 外框、1 px 结构边线、40 高标题区。宽高分别受视口宽高减 32 限制。About 设计尺寸 620×540，`about.rs` 的 `CREDITS` 列出 14 项开源组件，提供名称、版本及许可信息。
 
 ### 分层设置
 
@@ -121,7 +121,7 @@ WindowFrame
 
 ## 菜单与浮动操作
 
-`menus.rs` 的 `ContextMenu` 使用 R8 弹出框，内容内缩 6（边框 1、内距 5）。测量后的菜单卡片以窗口为坐标系直接定位在 `content_bounds` 各边内缩 8 的安全区。普通行高 26，含说明行高 42。分隔线高 1，上下各留 4。
+`menus/widget.rs` 的 `ContextMenu` 使用 R8 弹出框，内容内缩 6（边框 1、内距 5）。测量后的菜单卡片以窗口为坐标系直接定位在 `content_bounds` 各边内缩 8 的安全区。普通行高 26，含说明行高 42。分隔线高 1，上下各留 4。
 
 - **动态列**。每级菜单独立计算是否存在图标或勾选项。`Columns.icons` 对应 `has_icons` 条件，`Columns.checks` 对应 `has_checks` 条件。仅存在时保留对应列，图标列宽 20、图标 16、勾选标记 14。`harness-` 前缀经 `brand_icons::harness_icon` 选择提供方全彩图形。DeepSeek 在两种主题下共用 `brand-dsh.svg` 钴蓝鲸鱼，随主题切换渐变。
 - **级联定位**。对父行实际边界加滚动偏移并进行像素对齐。边框和内距分别吸附。子菜单首行和父行顶部目标偏差 0 px，`flyout_first_row_aligns_with_each_category_at_fractional_dpi` 允许 ≤ 0.5 物理 px。空间不足时反向展开并限制在安全区。

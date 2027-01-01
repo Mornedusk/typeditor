@@ -126,10 +126,6 @@ impl LspClient {
         self.state.lock().snapshot.status.clone()
     }
 
-    pub fn process_id(&self) -> Option<u32> {
-        self.pid()
-    }
-
     /// The current Tinymist child, available without locking the journal.
     /// Cleared after the session reaps the child, including on restart.
     pub fn pid(&self) -> Option<u32> {

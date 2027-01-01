@@ -103,7 +103,6 @@ fn pid_lives_until_child_is_reaped() {
     assert_eq!(peer.next()["method"], "initialized");
     assert!(super::super::tests::alive(pid));
     assert_eq!(client.pid(), Some(pid));
-    assert_eq!(client.process_id(), client.pid());
     assert_eq!(client.telemetry().pid, client.pid());
     peer.finish();
     assert!(!super::super::tests::alive(pid));

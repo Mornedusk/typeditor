@@ -19,9 +19,9 @@ use typst::{
 use typst_layout::Page;
 
 // Independent test cases share the process-wide admission slot.
-static ENGINE: Mutex<()> = Mutex::new(());
+pub(super) static ENGINE: Mutex<()> = Mutex::new(());
 const BUILD: BuildId = BuildId::new(7, 42);
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn page(width: f64, height: f64, rgba: [u8; 4]) -> Page {
     let [r, g, b, a] = rgba;
@@ -149,9 +149,10 @@ fn image_jobs_trim_the_compiler_cache_after_completion_or_cancellation() {
             let dir = tempdir().unwrap();
             let request = job(dir.path(), format);
             if cancel {
-                let mut worker = Worker::new(&request);
+                let mut worker = Worker::new(request.job_id, request.snapshot.id);
                 worker.cancelled.store(true, Ordering::Release);
-                let outcome = worker.execute(&request, selection(&request).unwrap());
+                let pages = selection(&request).unwrap();
+                let outcome = worker.execute(&Work::Paged(request, pages));
                 assert!(matches!(
                     outcome,
                     ExportOutcome::Cancelled { completed_files: 0 }
@@ -504,8 +505,8 @@ fn late_conflict_keeps_completed_page_count_and_cleans_up() {
     request.overwrite = Arc::from([first.clone()]);
     let preview = ExportEngine::new().preflight(&request).unwrap();
     fs::write(&second, b"concurrent writer").unwrap();
-    let mut worker = Worker::new(&request);
-    let err = worker.write_files(&request, 1..=3, preview).unwrap_err();
+    let mut worker = Worker::new(request.job_id, request.snapshot.id);
+    let err = worker.write_files(&request, &(1..=3), preview).unwrap_err();
     assert!(err.to_string().contains("book-2.svg"));
     assert_eq!(worker.event.completed_files, 1);
     assert!(fs::read_to_string(first).unwrap().contains("<svg"));
@@ -525,7 +526,7 @@ fn encoders_report_real_write_failure_with_destination_path() {
         ExportFormat::default(),
     ] {
         let request = job(dir.path(), format);
-        let worker = Worker::new(&request);
+        let worker = Worker::new(request.job_id, request.snapshot.id);
         let document = &request.snapshot.doc;
         let err = match format {
             ExportFormat::Pdf { pdf_standard } => {
@@ -688,6 +689,50 @@ fn preflight_and_sequential_jobs_reuse_one_bounded_worker() {
 }
 
 #[test]
+fn paged_startup_rejects_latex_submission() {
+    let _guard = ENGINE.lock();
+    let dir = tempdir().unwrap();
+    let paged = job(dir.path(), ExportFormat::Svg);
+    let latex = LatexExportRequest::default();
+    let engine = ExportEngine::new();
+
+    let paged_start = ExportEngine::submit_with(&paged, || {
+        assert!(matches!(
+            engine.submit_latex(&latex),
+            Err(ExportError::Busy)
+        ));
+        Err(io::Error::other("paged startup failure"))
+    });
+    assert!(matches!(paged_start, Err(ExportError::Spawn(_))));
+    assert_sole_owner(&paged);
+    assert_eq!(completed(paged).len(), 3);
+}
+
+#[test]
+fn latex_startup_rejects_paged_submission() {
+    let _guard = ENGINE.lock();
+    let dir = tempdir().unwrap();
+    let paged = job(dir.path(), ExportFormat::Svg);
+    let latex = LatexExportRequest {
+        main_source: Arc::from("= Title"),
+        output_path: dir.path().join("book.tex"),
+        ..Default::default()
+    };
+    let engine = ExportEngine::new();
+
+    // The incomplete source request must reach startup without source validation.
+    let latex_start = ExportEngine::submit_latex_with(&latex, || {
+        assert_eq!(Arc::strong_count(&latex.main_source), 1);
+        assert!(matches!(engine.submit(&paged), Err(ExportError::Busy)));
+        assert_sole_owner(&paged);
+        Err(io::Error::other("LaTeX startup failure"))
+    });
+    assert!(matches!(latex_start, Err(ExportError::Spawn(_))));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(completed(paged).len(), 3);
+}
+
+#[test]
 fn disconnected_worker_releases_only_its_clone_and_unreserves_slot() {
     let _guard = ENGINE.lock();
     let dir = tempdir().unwrap();
@@ -770,7 +815,7 @@ fn second_encoder_can_finish_first_and_cancel_before_ordered_publication() {
     ] {
         let dir = tempdir().unwrap();
         let request = job(dir.path(), format);
-        let mut worker = Worker::new(&request);
+        let mut worker = Worker::new(request.job_id, request.snapshot.id);
         let progress = worker.stale.clone();
         let cancelled = worker.cancelled.clone();
         let files = output::inspect(&request, 1..=3, &cancelled).unwrap().files;

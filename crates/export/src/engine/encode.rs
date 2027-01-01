@@ -116,13 +116,15 @@ pub(super) fn pdf(
     })
 }
 
+pub(super) const WRITE_CHUNK: usize = 256 * 1024;
+
 pub(super) fn write_data(
     data: &[u8],
     writer: &mut impl Write,
     path: &Path,
     cancelled: &AtomicBool,
 ) -> Result<(), ExportError> {
-    for bytes in data.chunks(256 * 1024) {
+    for bytes in data.chunks(WRITE_CHUNK) {
         checkpoint(cancelled)?;
         writer
             .write_all(bytes)

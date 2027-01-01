@@ -1,6 +1,5 @@
-//! A job owns a lease on exactly one successful document, independent of
-//! preview DPI, paper mode and cache residency.
-use std::{path::PathBuf, sync::Arc};
+//! Requests and progress for paged and source export jobs.
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use typeditor_core::contracts::{BuildId, PreviewSnapshot};
 
 pub use typeditor_core::contracts::{PageRangeError, PageRangeSpec};
@@ -39,6 +38,7 @@ pub enum ExportVersion {
     },
 }
 
+/// Owns a lease on one successful document, independent of preview state.
 #[derive(Debug, Clone)]
 pub struct ExportJobRequest {
     pub job_id: u64,
@@ -50,6 +50,69 @@ pub struct ExportJobRequest {
     pub output_path: PathBuf,
     /// Only these specific preflight conflicts were approved for replacement.
     pub overwrite: Arc<[PathBuf]>,
+}
+
+/// Controls the TeX document wrapper and bundled dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatexExportOptions {
+    /// Emit a standalone document when enabled, or a TeX fragment otherwise.
+    pub full_document: bool,
+    /// LaTeX document class used for a standalone document.
+    pub document_class: String,
+    /// Bundle a bibliography restricted to cited entries.
+    pub bundle_slim_bib: bool,
+    /// Bundle assets referenced by the source.
+    pub bundle_assets: bool,
+    /// Omit private fields from the bundled bibliography.
+    pub strip_private_bib_fields: bool,
+}
+
+impl Default for LatexExportOptions {
+    fn default() -> Self {
+        let tylax::T2LOptions {
+            full_document,
+            document_class,
+            ..
+        } = tylax::T2LOptions::full_document();
+        Self {
+            full_document,
+            document_class,
+            bundle_slim_bib: false,
+            bundle_assets: false,
+            strip_private_bib_fields: true,
+        }
+    }
+}
+
+/// Exports the main Typst buffer as LaTeX through static conversion.
+#[derive(Debug, Clone, Default)]
+pub struct LatexExportRequest {
+    /// Caller-provided job identifier reported in progress events.
+    pub job_id: u64,
+    /// Source build identifier reported in progress events.
+    pub build_id: BuildId,
+    /// Contents of the main source file, including unsaved edits.
+    /// Literal dependency paths are resolved relative to this file's location.
+    pub main_source: Arc<str>,
+    /// Absolute directory that anchors project-relative paths.
+    pub source_root: PathBuf,
+    /// Main source path, absolute under the source root or relative to it.
+    pub main_path: PathBuf,
+    /// Absolute `.tex` output path with an existing parent directory.
+    pub output_path: PathBuf,
+    /// Only these specific preflight conflicts were approved for replacement.
+    pub overwrite: Arc<[PathBuf]>,
+    /// Document and bundle settings.
+    pub options: LatexExportOptions,
+    /// The full, authoritative citation list when nonempty, including any computed keys.
+    /// An empty list discovers main-buffer `@reference` and literal `cite` keys.
+    pub cited_keys: Arc<[String]>,
+    /// In-memory overrides for referenced BibTeX files, keyed by normalized paths
+    /// relative to `source_root`.
+    pub bibliography_sources: Arc<BTreeMap<PathBuf, Arc<str>>>,
+    /// In-memory overrides for referenced images, keyed by normalized paths
+    /// relative to `source_root`.
+    pub asset_sources: Arc<BTreeMap<PathBuf, Arc<[u8]>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

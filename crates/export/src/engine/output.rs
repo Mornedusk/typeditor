@@ -22,9 +22,10 @@ pub struct ExportPreview {
 impl ExportPreview {
     pub(super) fn approved<'a>(
         &self,
-        request: &'a ExportJobRequest,
+        overwrite: &'a [PathBuf],
+        output_path: &Path,
     ) -> Result<HashSet<&'a Path>, ExportError> {
-        let approved: HashSet<_> = request.overwrite.iter().map(PathBuf::as_path).collect();
+        let approved: HashSet<_> = overwrite.iter().map(PathBuf::as_path).collect();
         for conflict in &self.conflicts {
             if !approved.contains(conflict.as_path()) {
                 return Err(error(
@@ -37,7 +38,7 @@ impl ExportPreview {
         // the first page. An obsolete approval must not enable clobber later.
         if approved.len() != self.conflicts.len() {
             return Err(error(
-                &request.output_path,
+                output_path,
                 "overwrite approvals changed, confirm the current conflicts again",
             ));
         }

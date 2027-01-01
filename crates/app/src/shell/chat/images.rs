@@ -1,7 +1,9 @@
+use super::queue::reveal_scroll_item;
 use super::*;
 use ::image::{Frame, RgbaImage};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use typeditor_ai::ImageAttachment;
+use typeditor_theme::tokens::FOCUS_CLEARANCE;
 
 mod decode;
 use decode::{MAX_BYTES, MAX_CLIPBOARD_BYTES, Source};
@@ -9,6 +11,34 @@ use decode::{MAX_BYTES, MAX_CLIPBOARD_BYTES, Source};
 const MAX_IMAGES: usize = 8;
 const EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 const CHIP_SIZE: f32 = 48.;
+
+#[derive(IntoElement)]
+struct ImageStrip {
+    key: (&'static str, u64),
+    viewport: Stateful<Div>,
+    chips: Vec<(u64, Stateful<Div>)>,
+}
+
+impl RenderOnce for ImageStrip {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        w.with_id(self.key, |w| {
+            let scroll = w
+                .use_keyed_state("focus-scroll", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone();
+            self.viewport
+                .track_scroll(&scroll)
+                .children(
+                    self.chips
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (id, chip))| {
+                            reveal_scroll_item(chip, id, index, Axis::Horizontal, &scroll, w, cx)
+                        }),
+                )
+        })
+    }
+}
 
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -462,6 +492,24 @@ impl Workbench {
         self.notify_assistant(cx);
     }
 
+    fn chat_image_chip(&self, id: u64) -> Stateful<Div> {
+        let mode = self.theme.mode();
+        let ui = self.ui();
+        div()
+            .id(("chat-image", id as usize))
+            .group("chat-image")
+            .relative()
+            .size(px(CHIP_SIZE))
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(ui.border_subtle))
+            .bg(rgb(ui.bg_elevated))
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |d| focus_ring(d, mode))
+    }
+
     pub(in crate::shell) fn image_strip(
         &self,
         photos: &[Photo],
@@ -475,107 +523,110 @@ impl Workbench {
         let textures = &self.assistant.chat.images.textures;
         let weak = cx.weak_entity();
         let generation = self.live.generation;
-        Some(
-            row()
-                .id(if draft {
-                    "draft-image-strip"
-                } else {
-                    "message-image-strip"
+        let strip_id = if draft {
+            "draft-image-strip"
+        } else {
+            "message-image-strip"
+        };
+        let viewport = row()
+            .id(strip_id)
+            .debug_selector(move || strip_id.into())
+            .w_full()
+            .p(px(FOCUS_CLEARANCE))
+            .h(px(CHIP_SIZE + 2. * FOCUS_CLEARANCE))
+            .flex_shrink_0()
+            .overflow_x_scroll()
+            .gap(px(4.));
+        let chips = photos.iter().enumerate().map(|(index, photo)| {
+            let id = photo.id;
+            let label = photo
+                .attachment()
+                .name
+                .clone()
+                .unwrap_or_else(|| self.t(K::ChatClipboardImage));
+            let zoom = photo.clone();
+            let weak = weak.clone();
+            let thumbnail = photo.thumbnail.clone();
+            let image = textures.get(&id).map(|texture| {
+                img(texture.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+            });
+            let chip = self
+                .chat_image_chip(id)
+                .debug_selector(move || {
+                    if draft {
+                        format!("chat-draft-image-{index}")
+                    } else {
+                        format!("chat-image-{id}")
+                    }
                 })
-                .w_full()
-                .h(px(CHIP_SIZE))
-                .flex_shrink_0()
-                .overflow_x_scroll()
-                .gap(px(4.))
-                .children(photos.iter().enumerate().map(|(index, photo)| {
-                    let id = photo.id;
-                    let label = photo
-                        .attachment()
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| self.t(K::ChatClipboardImage));
-                    let zoom = photo.clone();
-                    let weak = weak.clone();
-                    let thumbnail = photo.thumbnail.clone();
-                    let image = textures.get(&id).map(|texture| {
-                        img(texture.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                    });
+                .icon_hint(label)
+                .on_click(cx.listener(move |s, _, w, cx| s.zoom_chat_image(&zoom, w, cx)))
+                .child(
                     div()
-                        .id(("chat-image", id as usize))
-                        .debug_selector(move || {
-                            if draft {
-                                format!("chat-draft-image-{index}")
-                            } else {
-                                format!("chat-image-{id}")
-                            }
-                        })
-                        .group("chat-image")
-                        .relative()
-                        .size(px(CHIP_SIZE))
-                        .flex_shrink_0()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(rgb(ui.border_subtle))
-                        .bg(rgb(ui.bg_elevated))
-                        .cursor_pointer()
-                        .tab_index(0)
-                        .icon_hint(label)
-                        .on_click(cx.listener(move |s, _, w, cx| s.zoom_chat_image(&zoom, w, cx)))
-                        .child(
-                            div()
-                                .size_full()
-                                .overflow_hidden()
-                                .rounded(px(4.))
-                                .children(image),
-                        )
-                        .when(!draft, |chip| {
-                            chip.child(
-                                canvas(
-                                    |_, _, _| (),
-                                    move |bounds, _, w, cx| {
-                                        if bounds.intersects(&w.content_mask().bounds)
-                                            && let Some(owner) = weak.upgrade()
-                                        {
-                                            owner.update(cx, |s, _| {
-                                                if s.live.generation == generation {
-                                                    s.assistant
-                                                        .chat
-                                                        .images
-                                                        .painted
-                                                        .insert(id, thumbnail);
-                                                }
-                                            });
+                        .size_full()
+                        .overflow_hidden()
+                        .rounded(px(4.))
+                        .children(image),
+                )
+                .when(!draft, |chip| {
+                    chip.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, w, cx| {
+                                if bounds.intersects(&w.content_mask().bounds)
+                                    && let Some(owner) = weak.upgrade()
+                                {
+                                    owner.update(cx, |s, _| {
+                                        if s.live.generation == generation {
+                                            s.assistant.chat.images.painted.insert(id, thumbnail);
                                         }
-                                    },
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                        })
-                        .when(draft, |chip| {
-                            chip.child(
-                                self.icon_button(
-                                    ("chat-remove-image", id as usize),
-                                    "x",
-                                    self.t(K::ChatRemoveImage),
-                                    false,
-                                    cx,
-                                    move |s, w, cx| s.remove_chat_image(id, w, cx),
-                                )
-                                .debug_selector(move || format!("chat-remove-image-{index}"))
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .invisible()
-                                .group_hover("chat-image", |button| button.visible())
-                                .size(px(20.))
-                                .bg(rgb(ui.bg_elevated)),
-                            )
-                        })
-                }))
-                .into_any_element(),
+                                    });
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
+                .when(draft, |chip| {
+                    chip.child(
+                        self.icon_button(
+                            ("chat-remove-image", id as usize),
+                            "x",
+                            self.t(K::ChatRemoveImage),
+                            false,
+                            cx,
+                            move |s, w, cx| s.remove_chat_image(id, w, cx),
+                        )
+                        .debug_selector(move || format!("chat-remove-image-{index}"))
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .invisible()
+                        .group_hover("chat-image", |button| button.visible())
+                        .size(px(20.))
+                        .bg(rgb(ui.bg_elevated)),
+                    )
+                });
+            (id, chip)
+        });
+        if photos.len() == 1 {
+            return Some(
+                viewport
+                    .children(chips.map(|(_, chip)| chip))
+                    .into_any_element(),
+            );
+        }
+        let key = (strip_id, if draft { generation } else { photos[0].id });
+        Some(
+            ImageStrip {
+                key,
+                viewport,
+                chips: chips.collect(),
+            }
+            .into_any_element(),
         )
     }
 
@@ -650,6 +701,34 @@ impl Workbench {
             );
         Some(deferred(panel).with_priority(2).into_any_element())
     }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+pub(in crate::shell) fn assert_chat_image_chip_focus(
+    v: &mut VisualTestContext,
+    shell: &Entity<Workbench>,
+    chip_bounds: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+) {
+    use crate::shell::tests::assert_field_paint;
+    use typeditor_theme::tokens::focus_ring_shadow;
+
+    let mode = v.update(|_, cx| shell.read(cx).theme.mode());
+    let core = mode.surfaces().focus;
+    assistant::tab_to_painted_focus(v, "chat-draft-image-0", core, "tab");
+    let mut chip = v.update(|w, cx| {
+        assert_field_paint(w, chip_bounds, viewport, core);
+        let focus = w.focused(cx).expect("keyboard focus");
+        let s = shell.read(cx);
+        let id = s.assistant.chat.images.draft[0].id;
+        s.chat_image_chip(id).track_focus(&focus)
+    });
+    v.draw(point(px(0.), px(0.)), chip_bounds.size, |w, cx| {
+        let style = chip.interactivity().compute_style(None, None, w, cx);
+        assert_eq!(style.border_color, Some(rgb(core).into()));
+        assert_eq!(style.box_shadow, [focus_ring_shadow(mode)]);
+        div()
+    });
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

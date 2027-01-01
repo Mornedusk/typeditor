@@ -1398,7 +1398,10 @@ impl Workbench {
                     )
                 })
             })
-            .children(self.queued_stack(cx))
+            .children(
+                self.queued_stack(w, cx)
+                    .map(|card| card.mx(px(PANEL_INSET))),
+            )
             .children(
                 self.ai_changes_panel(w, cx)
                     .map(|card| card.mx(px(PANEL_INSET))),
@@ -1559,16 +1562,53 @@ fn running_composer_keeps_send_and_stop_accessible_at_minimum_width() {
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
+pub(super) fn tab_to_painted_focus(
+    v: &mut VisualTestContext,
+    selector: &'static str,
+    core: u32,
+    key: &str,
+) -> Bounds<Pixels> {
+    let mut visited = Vec::new();
+    loop {
+        v.simulate_keystrokes(key);
+        v.run_until_parked();
+        let bounds = v.debug_bounds(selector).expect(selector);
+        let (focus, painted) = v.update(|w, cx| {
+            let bounds = w.pixel_snap_bounds(bounds).scale(w.scale_factor());
+            (
+                w.focused(cx),
+                w.painted_quads()
+                    .iter()
+                    .any(|q| q.bounds == bounds && q.border_color == rgb(core).into()),
+            )
+        });
+        if painted {
+            return bounds;
+        }
+        assert!(
+            !visited.contains(&focus),
+            "No painted keyboard focus for {selector} at {bounds:?}"
+        );
+        visited.push(focus);
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
 #[::core::prelude::v1::test]
 fn image_strip_and_expanded_review_fit_in_narrow_composer() {
     use typeditor_ai::{QuoteAnchor, QuoteRole};
+    use typeditor_theme::tokens::FOCUS_CLEARANCE;
 
     let _lane = tests::WORKFLOW.lock();
     let (dir, app, mut v, shell) = tests::project_window("Hello");
-    let path = dir.0.join("attachment.png");
-    ::image::RgbaImage::from_pixel(2, 2, ::image::Rgba([40, 60, 80, 255]))
-        .save(&path)
-        .unwrap();
+    let image = ::image::RgbaImage::from_pixel(2, 2, ::image::Rgba([40, 60, 80, 255]));
+    let paths = (0..6)
+        .map(|i| {
+            let path = dir.0.join(format!("attachment-{i}.png"));
+            image.save(&path).unwrap();
+            path
+        })
+        .collect();
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.settings.assistant_width = Some(pane_grid::MIN_ASSISTANT);
@@ -1584,19 +1624,42 @@ fn image_strip_and_expanded_review_fit_in_narrow_composer() {
                     comment: Some("Review this".into()),
                 },
             }]);
-            s.attach_chat_images(vec![path], w, cx);
+            s.attach_chat_images(paths, w, cx);
             cx.notify();
         });
     });
-    v.run_until_parked();
-    let strip = v.debug_bounds("assistant-draft-images").unwrap();
-    let review = v.debug_bounds("pending-review").unwrap();
-    let actions = v.debug_bounds("assistant-actions").unwrap();
-    let composer = v.debug_bounds("assistant-composer").unwrap();
-    assert_eq!(strip.size.height, px(48.));
-    assert!(review.top() - strip.bottom() >= px(GAP));
-    assert!(actions.top() - review.bottom() >= px(GAP));
-    assert!(actions.bottom() <= composer.bottom());
+    for theme in [K::ThemeDark, K::ThemeLight] {
+        v.update(|w, cx| shell.update(cx, |s, cx| s.command(theme, w, cx)));
+        v.run_until_parked();
+        let strip = v.debug_bounds("draft-image-strip").unwrap();
+        let chip = v.debug_bounds("chat-draft-image-0").unwrap();
+        let review = v.debug_bounds("pending-review").unwrap();
+        let actions = v.debug_bounds("assistant-actions").unwrap();
+        let composer = v.debug_bounds("assistant-composer").unwrap();
+        assert_eq!(
+            composer.size.width,
+            px(pane_grid::MIN_ASSISTANT - 2. * PANEL_INSET)
+        );
+        assert_eq!(strip, v.debug_bounds("assistant-draft-images").unwrap());
+        assert_eq!(strip.size.height, px(56.));
+        assert!(chip.left() - strip.left() >= px(FOCUS_CLEARANCE));
+        assert!(strip.right() - chip.right() >= px(FOCUS_CLEARANCE));
+        assert!(chip.top() - strip.top() >= px(FOCUS_CLEARANCE));
+        assert!(strip.bottom() - chip.bottom() >= px(FOCUS_CLEARANCE));
+        assert!(review.top() - strip.bottom() >= px(GAP));
+        assert!(actions.top() - review.bottom() >= px(GAP));
+        assert!(actions.bottom() <= composer.bottom());
+        chat::images::assert_chat_image_chip_focus(&mut v, &shell, chip, strip);
+        let core = v.update(|_, cx| shell.read(cx).theme.mode().surfaces().focus);
+        assert!(v.debug_bounds("chat-draft-image-5").unwrap().right() > strip.right());
+        for (selector, key) in [
+            ("chat-draft-image-5", "tab"),
+            ("chat-draft-image-0", "shift-tab"),
+        ] {
+            let chip = tab_to_painted_focus(&mut v, selector, core, key);
+            v.update(|w, _| tests::assert_field_paint(w, chip, strip, core));
+        }
+    }
     app.quit();
 }
 

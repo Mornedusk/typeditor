@@ -340,17 +340,22 @@ impl Workbench {
                     let mut changed = false;
                     let results = publish
                         .into_iter()
-                        .map(|(edit, staged, revision)| {
-                            if publish_lease.strong_count() == 0 {
-                                return Err(io::ErrorKind::Interrupted.into());
-                            }
-                            if revision.is_some_and(|(id, rev, _)| vfs.revision(id) != Some(rev)) {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::ResourceBusy,
-                                    edit.path.display().to_string(),
-                                ));
-                            }
-                            edit.publish(vfs.config().root.as_path(), staged)?;
+                        .map(|(edit, staged, revision)| -> io::Result<()> {
+                            let check_current = || {
+                                if publish_lease.strong_count() == 0 {
+                                    return Err(io::ErrorKind::Interrupted.into());
+                                }
+                                if revision
+                                    .is_some_and(|(id, rev, _)| vfs.revision(id) != Some(rev))
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::ResourceBusy,
+                                        edit.path.display().to_string(),
+                                    ));
+                                }
+                                Ok(())
+                            };
+                            edit.publish(vfs.config().root.as_path(), staged, check_current)?;
                             changed = true;
                             if let Some((id, rev, true)) = revision {
                                 vfs.discard(id, rev).map_err(io::Error::other)?;
@@ -515,23 +520,46 @@ impl DiskRevert {
         })
     }
 
-    fn publish(&self, root: &Path, plan: DiskPlan) -> io::Result<()> {
-        let actual = self.verify(root)?;
-        if let (Some(expected), Some(actual)) = (&plan.expected, actual)
-            && !same_disk_file(expected, &actual)?
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                self.path.display().to_string(),
-            ));
-        }
-        match (self.current.is_some(), plan.staged) {
-            (true, Some(staged)) => fs::rename(&staged.0, &self.path),
-            (false, Some(staged)) => fs::hard_link(&staged.0, &self.path),
-            (true, None) => fs::remove_file(&self.path),
-            (false, None) => Ok(()),
+    fn publish(
+        &self,
+        root: &Path,
+        plan: DiskPlan,
+        check_current: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        retry_disk_publish(|| {
+            check_current()?;
+            let actual = self.verify(root)?;
+            if let (Some(expected), Some(actual)) = (&plan.expected, actual)
+                && !same_disk_file(expected, &actual)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    self.path.display().to_string(),
+                ));
+            }
+            check_current()?;
+            match (self.current.is_some(), &plan.staged) {
+                (true, Some(staged)) => fs::rename(&staged.0, &self.path),
+                (false, Some(staged)) => fs::hard_link(&staged.0, &self.path),
+                (true, None) => fs::remove_file(&self.path),
+                (false, None) => Ok(()),
+            }
+        })
+    }
+}
+
+fn retry_disk_publish(mut attempt: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(windows)]
+    for delay_ms in [10, 25, 50] {
+        match attempt() {
+            // ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION.
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
         }
     }
+    attempt()
 }
 
 pub(super) fn same_disk_file(first: &fs::Metadata, second: &fs::Metadata) -> io::Result<bool> {
@@ -565,6 +593,117 @@ pub(super) fn same_disk_file(first: &fs::Metadata, second: &fs::Metadata) -> io:
 mod tests {
     use super::*;
     use crate::shell::tests::Temp;
+    #[cfg(windows)]
+    use std::cell::Cell;
+
+    #[cfg(windows)]
+    fn deny_delete(path: &Path) -> io::Result<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn disk_revert_recovers_from_sharing_denied_on_replace_and_remove() -> io::Result<()> {
+        let tmp = Temp::new();
+        let path = tmp.0.join("review.typ");
+        for baseline in [Some("base"), None] {
+            fs::write(&path, "agent")?;
+            let edit = DiskRevert {
+                path: path.clone(),
+                current: Some(Arc::from("agent")),
+                baseline: baseline.map(Arc::from),
+            };
+            let plan = edit.stage(&tmp.0)?;
+            let lock = Cell::new(Some(deny_delete(&path)?));
+            let checks = Cell::new(0);
+            edit.publish(&tmp.0, plan, || {
+                checks.set(checks.get() + 1);
+                // Each attempt checks before verification and before mutation.
+                if checks.get() == 3 {
+                    assert_eq!(fs::read_to_string(&path)?, "agent");
+                    drop(lock.take());
+                }
+                Ok(())
+            })?;
+            assert_eq!(checks.get(), 4);
+            if let Some(baseline) = baseline {
+                assert_eq!(fs::read_to_string(&path)?, baseline);
+            } else {
+                assert!(!path.exists());
+            }
+        }
+        assert_eq!(fs::read_dir(&tmp.0)?.count(), 0, "orphaned staged file");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn disk_revert_exhausts_sharing_retries_and_cleans_up() -> io::Result<()> {
+        let tmp = Temp::new();
+        let path = tmp.0.join("review.typ");
+        fs::write(&path, "agent")?;
+        let edit = DiskRevert {
+            path: path.clone(),
+            current: Some(Arc::from("agent")),
+            baseline: Some(Arc::from("base")),
+        };
+        let plan = edit.stage(&tmp.0)?;
+        let lock = deny_delete(&path)?;
+        let staged = &plan.staged.as_ref().expect("staged baseline").0;
+        let expected =
+            fs::rename(staged, &path).expect_err("the destination denies delete sharing");
+        let checks = Cell::new(0);
+        let error = edit
+            .publish(&tmp.0, plan, || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            })
+            .expect_err("the destination still denies delete sharing");
+        assert_eq!(checks.get(), 8);
+        assert!(matches!(expected.raw_os_error(), Some(5 | 32)));
+        assert_eq!(error.raw_os_error(), expected.raw_os_error());
+        drop(lock);
+        assert_eq!(fs::read_to_string(&path)?, "agent");
+        assert_eq!(fs::read_dir(&tmp.0)?.count(), 1, "orphaned staged file");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn disk_revert_stops_on_a_disk_edit_between_attempts() -> io::Result<()> {
+        let tmp = Temp::new();
+        let path = tmp.0.join("review.typ");
+        fs::write(&path, "agent")?;
+        let edit = DiskRevert {
+            path: path.clone(),
+            current: Some(Arc::from("agent")),
+            baseline: Some(Arc::from("base")),
+        };
+        let plan = edit.stage(&tmp.0)?;
+        let lock = Cell::new(Some(deny_delete(&path)?));
+        let checks = Cell::new(0);
+        let error = edit
+            .publish(&tmp.0, plan, || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 3 {
+                    drop(lock.take());
+                    fs::write(&path, "owner")?;
+                }
+                Ok(())
+            })
+            .expect_err("the target content changed after staging");
+        assert_eq!(checks.get(), 3);
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(fs::read_to_string(&path)?, "owner");
+        assert_eq!(fs::read_dir(&tmp.0)?.count(), 1, "orphaned staged file");
+        Ok(())
+    }
 
     #[::core::prelude::v1::test]
     fn disk_revert_refuses_a_new_external_revision_after_staging() -> io::Result<()> {
@@ -585,7 +724,7 @@ mod tests {
             };
             let staged = edit.stage(&tmp.0)?;
             fs::write(&path, replacement)?;
-            assert!(edit.publish(&tmp.0, staged).is_err());
+            assert!(edit.publish(&tmp.0, staged, || Ok(())).is_err());
             assert_eq!(fs::read_to_string(&path)?, replacement);
             assert_eq!(fs::read_dir(&tmp.0)?.count(), 1, "orphaned staged file");
             fs::remove_file(&path)?;
@@ -608,7 +747,7 @@ mod tests {
                 baseline: after.map(Arc::from),
             };
             let stage = edit.stage(&tmp.0)?;
-            edit.publish(&tmp.0, stage)?;
+            edit.publish(&tmp.0, stage, || Ok(()))?;
             if let Some(after) = after {
                 assert_eq!(fs::read_to_string(&path)?, after);
             } else {

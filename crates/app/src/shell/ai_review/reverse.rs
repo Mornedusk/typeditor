@@ -8,19 +8,25 @@ type PatchLines<'a> = Peekable<SplitInclusive<'a, char>>;
 enum FileKind {
     Unspecified,
     Existing,
+    AddedByMode,
     Added,
     Deleted,
 }
 
 /// Recover the old text by matching the patch's new side at its declared positions.
-/// `Some(None)` denotes creation, while outer `None` means the baseline is unproven.
+/// `Some(None)` requires a validated `--- /dev/null` header and an empty old side.
+/// Outer `None` means the baseline is unproven.
 pub(super) fn baseline(current: Option<&str>, patch: &str) -> Option<Option<String>> {
     let mut patch = patch.split_inclusive('\n').peekable();
     let kind = file_kind(&mut patch)?;
     let missing = current.is_none();
     let current = current.unwrap_or_default();
     if current.len() as u64 > FILE_TEXT_LIMIT
-        || (missing && matches!(kind, FileKind::Added | FileKind::Existing))
+        || (missing
+            && matches!(
+                kind,
+                FileKind::AddedByMode | FileKind::Added | FileKind::Existing
+            ))
         || (!missing && kind == FileKind::Deleted)
     {
         return None;
@@ -60,8 +66,7 @@ pub(super) fn baseline(current: Option<&str>, patch: &str) -> Option<Option<Stri
 
     match kind {
         FileKind::Added if original.is_empty() => Some(None),
-        FileKind::Added => None,
-        FileKind::Unspecified if !missing && original.is_empty() => Some(None),
+        FileKind::Added | FileKind::AddedByMode if !original.is_empty() => None,
         _ => Some(Some(original)),
     }
 }
@@ -199,9 +204,12 @@ fn file_kind(patch: &mut PatchLines<'_>) -> Option<FileKind> {
         {
             return None;
         }
-        kind = pair;
+        return Some(pair);
     }
-    Some(kind)
+    Some(match kind {
+        FileKind::Added => FileKind::AddedByMode,
+        _ => kind,
+    })
 }
 
 fn take_header<'a>(patch: &mut PatchLines<'a>, prefix: &str) -> Option<&'a str> {
@@ -302,11 +310,13 @@ mod tests {
     #[test]
     fn distinguishes_creation_from_an_insertion() {
         let added = "@@ -0,0 +1 @@\n+甲\n";
-        assert_eq!(baseline(Some("甲\n"), added), Some(None));
+        assert_eq!(baseline(Some("甲\n"), added), Some(Some(String::new())));
         assert_eq!(baseline(Some("甲\nrest"), added), Some(Some("rest".into())));
         assert_eq!(baseline(None, added), None);
         let pair_only = "--- /dev/null\n+++ new.typ\n@@ -0,0 +1 @@\n+甲\n";
         assert_eq!(baseline(Some("甲\n"), pair_only), Some(None));
+        assert_eq!(baseline(Some("乙\n"), pair_only), None);
+        assert_eq!(baseline(None, pair_only), None);
         let git = concat!(
             "diff --git a/new.typ b/new.typ\nnew file mode 100644\n",
             "index 0000000..deadbee\n--- /dev/null\n+++ b/new.typ\n",
@@ -316,6 +326,27 @@ mod tests {
         assert_eq!(baseline(Some("甲\nrest"), git), None);
         let existing = "--- a/empty.typ\n+++ b/empty.typ\n@@ -0,0 +1 @@\n+甲\n";
         assert_eq!(baseline(Some("甲\n"), existing), Some(Some(String::new())));
+    }
+
+    #[test]
+    fn git_new_file_mode_requires_explicit_file_headers_to_prove_creation() {
+        let metadata = "diff --git a/f.typ b/f.typ\nnew file mode 100644\nindex 000..123\n";
+        let hunk = "@@ -0,0 +1 @@\n+new\n";
+        let metadata_and_hunk = format!("{metadata}{hunk}");
+        assert_eq!(baseline(Some(""), metadata), None);
+        assert_eq!(
+            baseline(Some("new\n"), &metadata_and_hunk),
+            Some(Some(String::new()))
+        );
+        assert_eq!(baseline(Some("new\nrest"), &metadata_and_hunk), None);
+        for headers in [
+            "--- a/f.typ\n+++ b/f.typ\n",
+            "--- /dev/null\n+++ b/other.typ\n",
+            "deleted file mode 100644\n--- /dev/null\n+++ b/f.typ\n",
+        ] {
+            let patch = format!("{metadata}{headers}{hunk}");
+            assert_eq!(baseline(Some("new\n"), &patch), None, "{patch:?}");
+        }
     }
 
     #[test]
@@ -461,7 +492,10 @@ mod tests {
         assert_eq!(baseline(None, &oversized), None);
         let at_limit = "x".repeat(limit - 1) + "\n";
         let addition = format!("@@ -0,0 +1 @@\n+{at_limit}");
-        assert_eq!(baseline(Some(&at_limit), &addition), Some(None));
+        assert_eq!(
+            baseline(Some(&at_limit), &addition),
+            Some(Some(String::new()))
+        );
         assert_eq!(baseline(Some(&at_limit), "@@ -0,0 +1 @@\n+x\n"), None);
         let deletion_at_start = "@@ -1 +0,0 @@\n-before\n";
         assert_eq!(baseline(Some(&at_limit), deletion_at_start), None);

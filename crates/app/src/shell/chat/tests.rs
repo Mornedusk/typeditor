@@ -2135,6 +2135,84 @@ fn active_codex_patch_recovers_unopened_baseline_and_reverts_that_file() {
 }
 
 #[::core::prelude::v1::test]
+fn ai_revert_all_preserves_unopened_empty_file_and_removes_created_file() {
+    use std::{fs, io::ErrorKind};
+
+    const AFTER: &str = "Agent text\n";
+    const PATCH: &str = "@@ -0,0 +1 @@\n+Agent text\n";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Main");
+    let original = dir.0.join("empty.txt");
+    let created = dir.0.join("created.txt");
+    fs::write(&original, b"").unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&created).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    wait_for_review_fixture_paths(&mut v, &shell, &[&original]);
+    start(&mut v, &shell);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            fs::write(&original, AFTER).unwrap();
+            fs::write(&created, AFTER).unwrap();
+            s.consume(
+                file_edited("empty.txt", None, None, Some(PATCH), false),
+                w,
+                cx,
+            );
+            s.consume(
+                file_edited("created.txt", None, None, Some(PATCH), true),
+                w,
+                cx,
+            );
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "both reported edits reviewed", |s| {
+        let rows = &s.session.ai_changes.files;
+        !s.ai_review_pending() && rows.contains_key(&original) && rows.contains_key(&created)
+    });
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.assistant.chat.running());
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "completed review settled", |s| {
+        !s.ai_review_pending() && !s.assistant.chat.running()
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(
+            s.session
+                .tabs
+                .iter()
+                .all(|tab| tab.path != original && tab.path != created)
+        );
+        let rows = &s.session.ai_changes.files;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[&original].baseline.as_deref(), Some(""));
+        assert!(rows[&created].baseline.is_none());
+        for path in [&original, &created] {
+            assert_eq!(rows[path].current.as_ref(), AFTER);
+            assert!(!rows[path].deleted);
+        }
+    });
+    click_chat(&mut v, "ai-revert-all");
+    wait_for_chat_peer(&mut v, &shell, "revert all settled", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files.is_empty()
+    });
+    let metadata = fs::symlink_metadata(&original).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.len(), 0);
+    assert_eq!(
+        fs::symlink_metadata(&created).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert!(v.debug_bounds("ai-changes-panel").is_none());
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
 fn file_edit_review_keeps_the_first_original_across_queued_edits_and_rejects_invalid_evidence() {
     use std::fs;
 
@@ -2402,12 +2480,23 @@ fn ai_checkpoint_prompt_sends_with_a_conflicted_dirty_tab_and_freezes_its_draft(
 #[::core::prelude::v1::test]
 fn ai_checkpoint_prompt_sends_with_the_workspace_root_missing() {
     use std::fs;
+    use typeditor_core::contracts::LspStatus;
 
     let _lane = WORKFLOW.lock();
     let (dir, app, mut v, shell) = project_window("Main");
     let parking = super::super::tests::Temp::new();
     let moved_root = parking.0.join("moved-workspace");
     let prompt = "Continue with the workspace unavailable";
+    v.update(|_, cx| {
+        let project = shell.read(cx).session.project.as_ref().unwrap();
+        if let Some(client) = &project.lsp {
+            client.shutdown();
+        }
+    });
+    // Tinymist can hold the workspace directory open until the child is reaped.
+    wait_for_chat_peer(&mut v, &shell, "Tinymist stopped", |s| {
+        s.lsp_status() == LspStatus::Stopped
+    });
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
             fs::rename(&dir.0, &moved_root).expect("move the watched workspace root");

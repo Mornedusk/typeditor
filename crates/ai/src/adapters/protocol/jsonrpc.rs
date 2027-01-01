@@ -2,7 +2,10 @@
 use super::{
     Cmd, Command, Dispatch, Event, Fault, INVALID, Output, PathBuf, Pipes, Result, Ui, with_process,
 };
-use crate::{AiError, ChoiceLabel, ConfigChoice, ConfigOption, ContextUsage, SessionSummary};
+use crate::{
+    AiError, ChoiceLabel, ConfigChoice, ConfigOption, ContextUsage, PlanStep, PlanStepStatus,
+    SessionSummary,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -44,17 +47,26 @@ impl<T> Rpc<'_, T> {
             frame["jsonrpc"] = json!("2.0")
         }
         let mut bytes = serde_json::to_vec(&frame).map_err(|_| INVALID)?;
+        drop(frame);
         bytes.push(b'\n');
         self.pipes.write(bytes)
     }
     pub fn call(&mut self, method: &str, params: Value, state: T) -> Result<()> {
-        if self.pending.len() >= MAX_PENDING_REQUESTS {
+        if self.pending_count() >= MAX_PENDING_REQUESTS {
             return Err(Fault::Local(AiError::TooManyRequests));
         }
         self.next += 1;
-        self.write(json!({"method":method,"id":self.next,"params":params}))?;
+        let mut frame = json!({"method":method,"id":self.next});
+        frame["params"] = params;
+        self.write(frame)?;
         self.pending.insert(self.next, state);
         Ok(())
+    }
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn discard_pending(&mut self, obsolete: impl Fn(&T) -> bool) {
+        self.pending.retain(|_, state| !obsolete(state));
     }
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
         let mut frame = json!({"method":method});
@@ -166,6 +178,33 @@ pub(super) fn run<C: Client>(
 pub(super) fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
+pub(super) fn plan(entries: &Value, key: &str) -> Option<Vec<PlanStep>> {
+    let in_progress = match key {
+        "content" => "in_progress",
+        "step" => "inProgress",
+        _ => return None,
+    };
+    entries
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            let content = entry.get(key)?;
+            if content.as_str()?.trim().is_empty() {
+                return None;
+            }
+            let status = match entry["status"].as_str()? {
+                "pending" => PlanStepStatus::Pending,
+                "completed" => PlanStepStatus::Completed,
+                status if status == in_progress => PlanStepStatus::InProgress,
+                _ => return None,
+            };
+            Some(PlanStep {
+                content: super::tools::snippet(content)?,
+                status,
+            })
+        })
+        .collect()
+}
 pub(super) fn string(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
@@ -241,4 +280,67 @@ pub(super) fn sessions(v: &Value, id: &str, name: &str) -> Vec<SessionSummary> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_parse_atomically_and_only_an_explicit_empty_array_clears() {
+        for (key, active, wrong_case) in [
+            ("content", "in_progress", "inProgress"),
+            ("step", "inProgress", "in_progress"),
+        ] {
+            let entries = json!([
+                {(key): "Prepare", "status": "pending"},
+                {(key): "Run", "status": active},
+                {(key): "Verify", "status": "completed"}
+            ]);
+            assert_eq!(
+                plan(&entries, key),
+                Some(vec![
+                    PlanStep {
+                        content: "Prepare".into(),
+                        status: PlanStepStatus::Pending
+                    },
+                    PlanStep {
+                        content: "Run".into(),
+                        status: PlanStepStatus::InProgress
+                    },
+                    PlanStep {
+                        content: "Verify".into(),
+                        status: PlanStepStatus::Completed
+                    },
+                ])
+            );
+            assert_eq!(plan(&json!([]), key), Some(Vec::new()));
+            for invalid in [
+                Value::Null,
+                json!({}),
+                json!([{"status": "pending"}]),
+                json!([{(key): 7, "status": "pending"}]),
+                json!([{(key): " ", "status": "pending"}]),
+                json!([{(key): "Run"}]),
+                json!([{(key): "Run", "status": false}]),
+                json!([{(key): "Run", "status": wrong_case}]),
+                json!([{(key): "Prepare", "status": "pending"}, {(key): "Run", "status": "unknown"}]),
+            ] {
+                assert_eq!(plan(&invalid, key), None, "{invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn plans_bound_and_redact_display_content() {
+        let text = "𐀀".repeat(16 * 1024);
+        let entries = json!([
+            {"step": text, "status": "pending"},
+            {"step": "https://user:password@example.org", "status": "pending"}
+        ]);
+        let steps = plan(&entries, "step").expect("parse plan");
+        assert!(steps[0].content.len() <= 16 * 1024);
+        assert!(text.starts_with(&steps[0].content));
+        assert!(!steps[1].content.contains("password"));
+    }
 }

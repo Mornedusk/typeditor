@@ -1,6 +1,6 @@
 //! Bounded display snapshots. Keep protocol payloads used for edit review separate.
 use super::{Event, Fault, Result, Ui};
-use crate::AiError;
+use crate::{AiError, ToolKind, ToolLocation};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use std::io::ErrorKind;
 
 const LIMIT: usize = 16 * 1024;
 const REDACTED: &str = "[REDACTED]";
+const IMAGE_URL: &str = "data:image/";
 
 fn prefix(s: &str, limit: usize) -> &str {
     &s[..s.floor_char_boundary(limit.min(s.len()))]
@@ -98,19 +99,61 @@ fn open_authority(s: &str) -> bool {
 
 const AUTH_MARKERS: [&str; 3] = ["basic", "bearer", "authorization"];
 
+fn image_type(value: &str) -> bool {
+    [
+        "image",
+        "image_url",
+        "imageUrl",
+        "input_image",
+        "inputImage",
+        "output_image",
+        "outputImage",
+        "image_generation",
+        "imageGeneration",
+    ]
+    .iter()
+    .any(|kind| value.eq_ignore_ascii_case(kind))
+}
+
+fn image_mime(value: &str) -> bool {
+    value
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
+fn quoted_field(s: &str) -> Option<&str> {
+    s.trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?
+        .split_once('"')
+        .map(|(value, _)| value)
+}
+
 // Reject the whole free-text field on credential indicators. Trying to find
 // the end of a quoted shell value, PEM block or header risks exposing its tail.
 fn sensitive(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    lower.split("://").skip(1).any(|url| {
-        let host = authority(url);
-        host.contains('@')
-            || (!host.starts_with('[')
-                && host
-                    .split_once(':')
-                    .is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit())))
-    }) || s
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')'))
+    lower.contains(IMAGE_URL)
+        || lower
+            .match_indices("\"type\"")
+            .any(|(i, key)| quoted_field(&lower[i + key.len()..]).is_some_and(image_type))
+        || ["\"mimetype\"", "\"mime_type\""].iter().any(|key| {
+            lower
+                .match_indices(key)
+                .any(|(i, key)| quoted_field(&lower[i + key.len()..]).is_some_and(image_mime))
+        })
+        || lower.split("://").skip(1).any(|url| {
+            let host = authority(url);
+            host.contains('@')
+                || (!host.starts_with('[')
+                    && host
+                        .split_once(':')
+                        .is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit())))
+        })
+        || s.split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')')
+        })
         .any(|word| credential_flag(word).is_some())
         || assignment(s)
         || lower.contains("-----begin")
@@ -169,15 +212,42 @@ impl Serialize for DisplayJson<'_> {
         match self.0 {
             Value::Object(map) => {
                 use serde::ser::SerializeMap;
+                let image = map
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(image_type)
+                    || ["mimeType", "mime_type"].iter().any(|key| {
+                        map.get(*key)
+                            .and_then(Value::as_str)
+                            .is_some_and(image_mime)
+                    });
                 let mut out = serializer.serialize_map(None)?;
                 for (key, value) in map {
                     if key == "_meta" {
                         continue;
                     }
-                    if credential_key(prefix(key, LIMIT)) || sensitive(prefix(key, LIMIT)) {
+                    if credential_key(prefix(key, LIMIT)) || safe(key) == REDACTED {
                         out.serialize_entry(REDACTED, REDACTED)?;
+                    } else if image
+                        && matches!(
+                            key.as_str(),
+                            "data"
+                                | "url"
+                                | "imageUrl"
+                                | "image_url"
+                                | "image"
+                                | "base64"
+                                | "b64_json"
+                                | "blob"
+                                | "bytes"
+                                | "result"
+                                | "content"
+                                | "output"
+                        )
+                    {
+                        out.serialize_entry(key, REDACTED)?;
                     } else {
-                        out.serialize_entry(key, &DisplayJson(value))?;
+                        out.serialize_entry(prefix(key, LIMIT), &DisplayJson(value))?;
                     }
                 }
                 out.end()
@@ -231,12 +301,41 @@ pub(super) fn snippet(value: &Value) -> Option<String> {
 }
 
 pub(super) fn lines<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    join(parts.into_iter().map(safe))
+    let mut guard = HeaderGuard::default();
+    join(parts.into_iter().map(|part| guard.display(part)))
 }
 
-pub(super) fn command_input(command: &Value, cwd: Option<&str>) -> Option<String> {
-    let command = snippet(command);
-    join(command.as_deref().into_iter().chain(cwd.map(safe)))
+pub(super) fn locations<'a>(entries: impl Iterator<Item = &'a Value>) -> Vec<ToolLocation> {
+    let mut locations = Vec::new();
+    let mut remaining = LIMIT;
+    for entry in entries {
+        let Some(path) = entry["path"].as_str() else {
+            continue;
+        };
+        let overhead = size_of::<ToolLocation>();
+        if path.len() > LIMIT - overhead
+            || path.trim().is_empty()
+            || path.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            || sensitive(path)
+            || open_authority(path)
+        {
+            continue;
+        }
+        let cost = path.len() + overhead;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        // Keep the peer's numeric coordinate as reported. The consumer owns
+        // conversion to an editor row and validation against the document.
+        locations.push(ToolLocation {
+            path: path.to_owned(),
+            line: entry["line"]
+                .as_u64()
+                .and_then(|line| u32::try_from(line).ok()),
+        });
+    }
+    locations
 }
 
 fn join<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -259,11 +358,12 @@ pub(super) fn exit_code(value: &Value) -> Option<i32> {
     value.as_i64().and_then(|n| n.try_into().ok())
 }
 
-// ACP fields replace their previous snapshot. Carry just the trailing word
-// across text fragments so a split authorization marker cannot expose its value.
+// Carry marker prefixes across fragments so split authorization and image
+// indicators cannot expose payloads in later fragments.
 #[derive(Default)]
 struct HeaderGuard {
     tail: String,
+    image_prefix: usize,
     masked: bool,
 }
 
@@ -273,6 +373,21 @@ impl HeaderGuard {
             return REDACTED;
         }
         let fragment = prefix(text, LIMIT).to_ascii_lowercase();
+        let image_rest = &IMAGE_URL[self.image_prefix..];
+        if fragment.contains(IMAGE_URL)
+            || (self.image_prefix > 0 && fragment.starts_with(image_rest))
+        {
+            self.masked = true;
+            return REDACTED;
+        }
+        if self.image_prefix > 0 && image_rest.starts_with(&fragment) {
+            self.image_prefix += fragment.len();
+        } else {
+            self.image_prefix = (1..IMAGE_URL.len())
+                .rev()
+                .find(|&len| fragment.ends_with(&IMAGE_URL[..len]))
+                .unwrap_or_default();
+        }
         let boundary = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_');
         let mut words = fragment.split(boundary);
         let first = words.next().unwrap_or_default();
@@ -321,8 +436,11 @@ pub(super) struct Call {
     pub input: Option<String>,
     pub output: Option<String>,
     pub exit_code: Option<i32>,
-    // ACP updates replace these arrays independently of rawInput/rawOutput.
-    pub locations: Option<String>,
+    pub kind: ToolKind,
+    pub cwd: Option<String>,
+    pub locations: Vec<ToolLocation>,
+    pub diff: Option<String>,
+    // ACP content is independent of rawOutput.
     pub content: Option<String>,
     output_guard: HeaderGuard,
     content_guard: HeaderGuard,
@@ -384,6 +502,7 @@ impl ToolCalls {
             if call.name.is_empty() {
                 call.name = "commandExecution".into();
             }
+            call.kind = ToolKind::Execute;
             call.delta(delta)
         })
     }
@@ -419,13 +538,17 @@ impl ToolCalls {
             },
             done,
             status: call.status.clone(),
-            input: join(call.input.iter().chain(&call.locations).map(String::as_str)),
+            input: call.input.clone(),
             output: join(
                 call.displayed_output(done)
                     .into_iter()
                     .chain(call.content.as_deref()),
             ),
             exit_code: call.exit_code,
+            kind: call.kind,
+            cwd: call.cwd.clone(),
+            locations: call.locations.clone(),
+            diff: call.diff.clone(),
         };
         if done && let Some(id) = id {
             self.0.remove(id);
@@ -535,5 +658,120 @@ mod tests {
             assert!(!call.delta("SENTINEL"));
             assert_eq!(call.output.as_deref(), Some(REDACTED));
         }
+    }
+
+    #[test]
+    fn images_are_redacted_in_strings_and_nested_objects() {
+        let uri = "DATA:IMAGE/png;base64,UkFXUElYRUxT";
+        let input = json!({
+            "content": [
+                {"type": "text", "text": "ordinary output"},
+                {"type": "image", "mimeType": "image/png", "data": "UkFXUElYRUxT"},
+                {"type": "inputImage", "imageUrl": uri},
+                {"type": "output_image", "data": "UkFXUElYRUxT"},
+                {"type": "imageGeneration", "result": "UkFXUElYRUxT", "status": "completed"},
+                {"mimeType": "IMAGE/png", "data": "UkFXUElYRUxT", "height": 120},
+                {"mimeType": "text/plain", "data": "plain payload"},
+            ],
+            "errors": [
+                format!("unhandled tool output: {uri}"),
+                r#"unhandled tool output: {"type": "imageGeneration", "result": "UkFXUElYRUxT"}"#,
+            ],
+            (uri): "hidden key value",
+        });
+        let display = snippet(&input).expect("object snippet");
+        assert!(!display.contains("UkFXUElYRUxT"));
+        assert!(!display.contains("hidden key value"));
+        assert!(display.contains("ordinary output"));
+        assert!(display.contains("completed") && display.contains("120"));
+        assert!(display.contains("plain payload"));
+        assert_eq!(header(uri), REDACTED);
+
+        for split in 0..=IMAGE_URL.len() {
+            let mut call = Call::default();
+            call.delta(&uri[..split]);
+            call.delta(&uri[split..]);
+            assert_eq!(call.displayed_output(true), Some(REDACTED));
+
+            let mut call = Call::default();
+            call.acp_output(&json!(&uri[..split]));
+            call.acp_output(&json!(&uri[split..IMAGE_URL.len()]));
+            call.acp_output(&json!(&uri[IMAGE_URL.len()..]));
+            assert_eq!(call.output.as_deref(), Some(REDACTED));
+        }
+
+        let display = lines(["context", "data:", "image/png;base64,", "UkFXUElYRUxT"])
+            .expect("redacted diff");
+        assert!(display.starts_with("context\n"));
+        assert!(display.ends_with(REDACTED));
+        assert!(!display.contains("UkFXUElYRUxT"));
+    }
+
+    #[test]
+    fn locations_keep_valid_paths_and_only_representable_lines() {
+        let entries = [
+            json!({"path": "src/章节.typ", "line": 0}),
+            json!({"path": "C:\\src\\file.typ", "line": u32::MAX}),
+            json!({"path": "first.typ", "line": -1}),
+            json!({"path": "second.typ", "line": u64::from(u32::MAX) + 1}),
+            json!({"path": "third.typ", "line": "2"}),
+            json!({"path": "fourth.typ", "line": 1.5}),
+            json!({"path": "fifth.typ"}),
+            json!({"path": " "}),
+            json!({"path": "bad\0path"}),
+            json!({"path": "bad\npath"}),
+            json!({"path": 19}),
+            json!({"line": 2}),
+            json!({"path": "https://user:secret@example.test/path"}),
+            json!({"path": "data:image/png;base64,UkFXUElYRUxT"}),
+        ];
+        let result = locations(entries.iter());
+        let expected = [
+            ("src/章节.typ", Some(0)),
+            ("C:\\src\\file.typ", Some(u32::MAX)),
+            ("first.typ", None),
+            ("second.typ", None),
+            ("third.typ", None),
+            ("fourth.typ", None),
+            ("fifth.typ", None),
+        ];
+        assert!(
+            result
+                .iter()
+                .map(|loc| (loc.path.as_str(), loc.line))
+                .eq(expected)
+        );
+    }
+
+    #[test]
+    fn location_and_diff_budgets_are_byte_based() {
+        let overhead = size_of::<ToolLocation>();
+        let room = LIMIT - 2 * overhead - 1;
+        let exact = format!("{}{}", "中".repeat(room / 3), "a".repeat(room % 3));
+        let first = json!({"path": "a"});
+        let second = json!({"path": exact});
+        let extra = json!({"path": "b"});
+        let result = locations([&first, &second, &extra].into_iter());
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[1].path, exact);
+
+        let over = json!({"path": format!("{exact}b")});
+        assert_eq!(locations([&first, &over].into_iter()).len(), 1);
+        let oversized = json!({"path": "中".repeat(LIMIT / 3 + 1)});
+        assert_eq!(locations([&oversized, &first].into_iter()).len(), 1);
+
+        let secret = "-ACCESS_TOKEN=HIDDENVALUE";
+        let start = 1 + REDACTED.len();
+        let room = LIMIT - start;
+        let exact = format!("{}{}", "中".repeat(room / 3), "a".repeat(room % 3));
+        let display = lines([secret, &exact, "omitted"]).expect("bounded diff");
+        assert_eq!(display.len(), LIMIT);
+        assert_eq!(&display[..start], format!("{REDACTED}\n"));
+        assert_eq!(&display[start..], exact);
+
+        let split = format!("{}中", "a".repeat(room - 1));
+        let display = lines([secret, &split]).expect("UTF-8 diff");
+        assert_eq!(display.len(), LIMIT - 1);
+        assert_eq!(&display[start..], &split[..room - 1]);
     }
 }

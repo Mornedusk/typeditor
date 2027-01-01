@@ -9,7 +9,7 @@
 | `LiveSession` 字段 | 类型与容量 | 调用约束 |
 |---|---|---|
 | `commands` | `Sender<SessionCommand>`，32 | 私有。`send` 使用 `try_send`，队满返回 `AiError::QueueFull`，断开返回 `AiError::Disconnected`。 |
-| `events` | `Option<Receiver<SessionEvent>>`，事件队列容量 128 | 私有。`take_events(&mut self)` 一次性转移接收端。事件队满时工作线程仍处理取消和关闭，暂存的普通命令有独立上限。取消时可舍弃阻塞中的文字、思考、工具与用量增量。 |
+| `events` | `Option<Receiver<SessionEvent>>`，事件队列容量 128 | 私有。`take_events(&mut self)` 一次性转移接收端。事件队满时工作线程仍处理取消和关闭，暂存的普通命令有独立上限。取消时可舍弃阻塞的正文、工具、用量和计划更新。暂存的思考增量与对应的结束事件一并保留。 |
 | `cancel` | `Sender<()>`，1 | 私有。`cancel_turn` 优先将 `CancelTurn` 加入命令 FIFO。命令队列满时改用该通道唤醒工作线程，多次待处理唤醒合并成一次。 |
 
 `LiveSession::drop` 尝试发送 `Shutdown`。发送端关闭也能让等待事件队列腾出容量的工作线程退出并释放进程树。`typeditor_process::ProcessTree` 管理直接子进程和进程树。Windows 挂起启动，将进程纳入启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object 后恢复执行。Unix 以 `process_group(0)` 建组，释放时向整组发 `SIGKILL`。释放进程树会等待直接子进程退出，覆盖启动失败和启动器先退出的路径。
@@ -38,13 +38,13 @@
 | 实现 | 握手、会话管理与轮次 |
 |---|---|
 | `jsonrpc.rs` | 每帧以 LF 结束，跳过纯空白行。入站行含换行上限 16 MiB，超限或无效 JSON 终止协议处理。客户端最多 128 个未决 RPC。先按 `method` 分流请求与通知，再用本地递增 `u64` 匹配响应。服务端字符串和整数 ID 独立保存，对 UI 发独立的 `request-N` 句柄，回复时还原原始 ID。未知请求可返回 `-32601`。 |
-| `acp.rs` | `initialize` 协商 `protocolVersion = 1`，客户端文件读写与终端能力均为 false。`session/new` 创建，按能力使用 `session/list`、`session/load` 或 `session/resume`。打开期间 `EarlyUpdates` 按会话分组，以参数序列化后的实际 JSON 字节数计入 16 MiB 总限额，仅回放确认 ID 的更新。`session/prompt` 发送文本，`session/update` 推送增量，`session/cancel` 取消并清理待审批请求。正常轮次为 `Idle → Awaiting → Streaming → Idle`，等待或流式阶段均可转入 `Cancelling`。 |
+| `acp.rs` | `initialize` 协商 `protocolVersion = 1`，客户端文件读写与终端能力均为 false。`session/new` 创建，按能力使用 `session/list`、`session/load` 或 `session/resume`。打开期间 `EarlyUpdates` 按会话分组，以参数序列化后的实际 JSON 字节数计入 16 MiB 总限额，仅回放确认 ID 的更新。`session/prompt` 发送内容块，`session/update` 推送增量，`session/cancel` 取消并清理待审批请求。正常轮次为 `Idle → Awaiting → Streaming → Idle`，等待或流式阶段均可转入 `Cancelling`。 |
 | `codex_app_server.rs` | `initialize` 后通知 `initialized`，查询 `model/list`（分页）、`skills/list`、`configRequirements/read`。`thread/start`、`thread/list`、`thread/resume` 管理会话。`CodexTurn` 依次经历 `Idle`、`Starting`、`Active`。确认前登记取消，首次确认轮次 ID 时仅发一次 `turn/interrupt`，按轮次与代次忽略迟到的事件及响应。仅当服务端允许且能映射所选模式时发送 `sandboxPolicy`，否则继承受管策略。 |
 | `raw_cli.rs` | 仅用于 Custom。每轮新建进程，写入组合文本后关闭 stdin，按 UTF-8 字符边界转发 stdout，保留原始文本。仅声明可取消，不解析协议消息。 |
 
 ### 双向消息
 
-`SessionCapabilities` 记录列举、恢复、图片和取消能力。模型、模式、思考级别、快速模式和命令以本次连接发布的选项为准。以下为工作台消费事件的契约。
+`SessionCapabilities` 记录列举、恢复、图片、取消和追加输入能力。只有 Codex v2 的 `supports_steer` 为 true。`supports_images` 是连接建立时的快照，Codex 每次提交或追加输入时重新检查当前模型。模型、模式、思考级别、快速模式和命令以本次连接发布的选项为准。
 
 `Error`、`SessionSwitchFailed`、`InterruptRejected`、`CommandError.message` 和 `Disconnected` 的可选原因使用 `AiError`。配置名称、选项标签、审批标题和操作分别使用 `ConfigName`、`ChoiceLabel`、`ApprovalTitle` 和 `ApprovalAction`。内建变体供界面本地化，对端显示文本保留在 `Peer(String)` 中。
 
@@ -54,23 +54,45 @@
 | `ConfigOptionsUpdated(Vec<ConfigOption>)` | 显示类别、当前值与可选项。`SetConfigOption` 提交 ID 和值，回报前保留待确认项。ACP 使用 `session/set_config_option` 或相应的 `session/set_model`、`session/set_mode`。Codex 将已选参数随下一次 `turn/start` 发送。`CommandError` 清除对应待确认项并显示错误。 |
 | `CommandsUpdated(Vec<SlashCommand>)` | ACP 从 `available_commands_update` 保留触发字符，无符号的字母数字名称默认用 `/`。Codex 将可用命令映射到 `/`，启用的技能映射到 `$`，`skills/changed` 触发刷新。 |
 | `UsageUpdated(ContextUsage)` | `crates/app/src/shell/settings/composer.rs` 的 `usage_pill` 优先使用有效百分比，否则在上限为正时计算 `100 × used_tokens / max_tokens`。百分比向下取整，未知时显示已用量。未收到用量时隐藏。 |
-| `TurnStarted`、`ThinkingDelta`、`TextDelta`、`ToolActivity` | 分别维护轮次、思考摘要、回复与工具步骤。按 `call_id` 合并工具更新，保留名称、详情、状态、输入、输出、退出码和完成标记。 |
+| `TurnStarted`、`ThinkingDelta`、`TextDelta`、`ToolActivity` | 分别维护轮次、思考摘要、回复与工具步骤。工作台按 `call_id` 更新工具卡。 |
 | `ApprovalRequested` → `RespondApproval` | ACP `session/request_permission` 按对端选项 ID 回复。Codex 的命令、文件变更和权限请求分别映射到 `Command`、`FileChange`、`Permission`，权限授权范围为当前轮次。两适配器各最多 64 个未决审批。 |
 | `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项、多选标志及自定义回答。收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |
 | `InterruptRejected(AiError)` | 点击停止后进入 `Cancelling`，暂时禁用待处理请求卡的交互，保留卡片与已填内容。只有当前取消请求被拒绝才恢复 `Streaming`，重新启用卡片并显示本地化错误。普通 `CommandError` 不改变轮次状态。 |
 | `TurnCompleted`、`TurnCancelled`、`Error`、`Disconnected` | 收束本轮并使请求卡失效。取消保留可复用连接。未被接受的提交优先恢复草稿，无法恢复时标记 `unaccepted`。仅成功完成才解析积累的修改提案。 |
 
+### 协议层事件
+
+- `ToolActivity` 按 `call_id` 合并部分更新，缺省字段沿用已有值。名称、详情、状态、输入、输出、退出码和完成标记之外，单独传递 `kind: ToolKind`（`Read`、`Edit`、`Execute`、`Search`、`Mcp`、`Web`、`Agent`、`Image`、`Other`）、`cwd: Option<String>`、`locations: Vec<ToolLocation>`（`path: String`、`line: Option<u32>`）及 `diff: Option<String>`。差异预览独立于工具输入和 `ProposedEdit`，脱敏后按 UTF-8 字符边界截断，上限 16 KiB。
+- `PlanUpdated(Vec<PlanStep>)` 发布本轮计划快照。ACP 在当前会话的轮次等待或流式阶段读取 `sessionUpdate: "plan"` 的 `entries`，步骤文本取 `content`，进行中状态为 `in_progress`。Codex 从匹配当前活跃轮次 ID 的 `turn/plan/updated` 读取 `plan`，步骤文本取 `step`，进行中状态为 `inProgress`。每步映射为 `content: String` 和 `status: PlanStepStatus`（`Pending`、`InProgress`、`Completed`）。空数组清除计划，畸形快照整批丢弃。
+- 无载荷的 `ThinkingCompleted` 在工具事件、正文、审批、问答或轮次终止前结束当前思考段，可供界面用本地时间计算持续时长。
+
 ## 输入及隐私边界
 
-`SendPrompt` 将 `prompt`、`prior_context`、`contexts: Vec<ChatContextItem>`、`quotes: Vec<QuoteAnchor>` 分开传递。`compose` 依次组合历史、当前文本、文件或选区、引用及批注。附加内容以 Markdown 标签 **Context**、**Quote**、**Comment** 标记，正文保留原始 Unicode。以下边界在组合前生效。
+`SendPrompt` 将 `prompt`、`prior_context`、`contexts: Vec<ChatContextItem>`、`quotes: Vec<QuoteAnchor>` 和 `images: Vec<ImageAttachment>` 分开传递。`compose` 依次组合历史、当前文本、文件或选区、引用及批注。文本附件以 Markdown 标签 **Context**、**Quote**、**Comment** 标记，正文保留原始 Unicode。以下边界在组合前生效。
 
 1. **自动交接**。`crates/app/src/shell/chat/handoff.rs` 的 `prior_context` 只取已接受轮次的用户纯文本、助手冻结正文与用户批注，排除工具、推理、临时状态及先前的交接封装。先脱敏多行私钥、凭证赋值和已知密钥前缀，再从最近内容向前按 UTF-8 字符边界截取，恢复时间顺序。含 `<prior_conversation_context>` 首尾标记与角色行共 ≤ 24,576 B。当前显式输入和本地记录保持原文。入队不等于接受，收到实际响应或成功完成后解除交接待发送状态。
 2. **技能触发**。`crates/ai/src/adapters/protocol/codex_app_server.rs` 的 `skill_inputs` 只扫描当前 `prompt`。去除前导空白后，`/` 仅在开头匹配，`$` 可在多个合法词边界匹配。排除路径成分，要求名称对应已公布且路径非空的技能，去重后生成技能输入。历史、上下文和引文不参与扫描。ACP 与 CLI 传递组合文本，对端自行解释。
 3. **工具展示**。`crates/ai/src/adapters/protocol/tools.rs` 以 `credential_key` 识别敏感键，以 `credential_flag` 处理参数及相邻值，识别 URL 用户信息、授权头、PEM 头、凭证赋值与密钥前缀。递归序列化跳过 `_meta`，流式输出保留跨片段检测状态。展示片段上限 16 KiB，按 UTF-8 边界截断。该限制独立于协议帧上限。
 
+### 图片附件
+
+`ImageAttachment` 包含 `mime_type: String`、`bytes: Vec<u8>`、`name: Option<String>` 和 `local_path: Option<PathBuf>`。`validate()` 要求每张图的字节非空、大小 ≤ 10 MiB，MIME 类型精确为 `image/png`、`image/jpeg`、`image/webp` 或 `image/gif`。普通提交在发出 RPC 或启动单轮进程前以 `Error(AiError::ImagesUnsupported)` 或 `Error(AiError::InvalidImage)` 拒绝不受支持或无效的图片。序列化后释放原始字节缓冲。`Debug` 只显示字节数，省略原始字节、名称、路径及用户提供的 MIME 值。
+
+| 传输 | 图片条件与编码 |
+|---|---|
+| ACP | `promptCapabilities.image` 为 true 时发送图片内容块，携带 `mimeType` 和采用标准带填充 Base64 的 `data`。 |
+| Codex v2 | 所选模型的 `inputModalities` 含 `image` 时，`turn/start` 和 `turn/steer` 均优先对可用的现有文件路径发送 `localImage`，否则发送携带数据 URL 的 `image`。 |
+| Raw CLI | 拒绝带图提交。 |
+
+### 向活跃轮次追加输入
+
+`SessionCommand::SteerTurn { prompt, contexts, quotes, images }` 沿用显式输入的组合、技能触发和图片校验边界，字段中省去 `prior_context`。只有确认轮次 ID 且尚未进入取消状态的 Codex 轮次可发出 `turn/steer`，参数为 `{ threadId, expectedTurnId, input }`。
+
+`SteerAccepted { turn_id }` 确认追加输入。拒绝以 `SteerRejected(AiError)` 返回，错误包括 `TurnNotActive`、`UnsupportedCommand`、`RequestFailed`、`ImagesUnsupported` 和 `InvalidImage`。Codex 为 `turn/interrupt` 保留一个未决 RPC 名额，追加输入触及此上限时返回 `SteerRejected(AiError::TooManyRequests)`。当前轮次的审批、问答与流式响应继续处理。
+
 ## 聊天工作台
 
-以下路径相对 `crates/app/src/shell/`。
+以下为现有工作台行为，路径相对 `crates/app/src/shell/`。图片附件、追加输入和新增事件字段的工作台接入尚待实现。
 
 | 入口 | 行为 |
 |---|---|

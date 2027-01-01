@@ -10,7 +10,10 @@ use std::sync::{
 };
 
 pub mod adapters;
+mod images;
+
 pub use adapters::HarnessRegistry;
+pub use images::ImageAttachment;
 
 /// A local harness failure without raw process output or peer error text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +37,10 @@ pub enum AiError {
     InvalidProjectEncoding,
     FrameTooLarge,
     UnsupportedCommand,
+    ImagesUnsupported,
+    InvalidImage,
     TurnBusy,
+    TurnNotActive,
     InvalidUtf8,
     TooManyTools,
     TooManyEarlyUpdates,
@@ -76,7 +82,12 @@ impl fmt::Display for AiError {
             Self::InvalidProjectEncoding => "Project path is not valid UTF-8",
             Self::FrameTooLarge => "Harness message exceeds the size limit",
             Self::UnsupportedCommand => "Unsupported session command",
+            Self::ImagesUnsupported => "The harness does not support image attachments",
+            Self::InvalidImage => {
+                "Image attachments must be PNG, JPEG, WebP, or GIF and contain 1 byte to 10 MiB"
+            }
             Self::TurnBusy => "A turn is already active",
+            Self::TurnNotActive => "No turn is active",
             Self::InvalidUtf8 => "Harness output is not valid UTF-8",
             Self::TooManyTools => "Too many tool calls",
             Self::TooManyEarlyUpdates => "Too many updates before session initialization",
@@ -438,6 +449,44 @@ pub struct SessionCapabilities {
     pub supports_resume_session: bool,
     pub supports_images: bool,
     pub supports_cancel: bool,
+    /// Whether the harness accepts additional input during an active turn.
+    #[serde(default)]
+    pub supports_steer: bool,
+}
+
+/// Category of a tool call reported by the harness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Execute,
+    Search,
+    Mcp,
+    Web,
+    Agent,
+    Image,
+    #[default]
+    Other,
+}
+
+/// A source location referenced by a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolLocation {
+    pub path: String,
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub content: String,
+    pub status: PlanStepStatus,
 }
 
 /// One connection may deliver many turns before disconnection.
@@ -457,7 +506,11 @@ pub enum SessionEvent {
     },
     /// Markdown progress or reasoning text explicitly streamed by the harness.
     ThinkingDelta(String),
+    /// The client observed the end of a streamed reasoning phase.
+    ThinkingCompleted,
     TextDelta(String),
+    /// Replacement snapshot of the plan reported for the active turn.
+    PlanUpdated(Vec<PlanStep>),
     /// Replacement snapshot keyed by call ID within a turn. Output includes
     /// streamed data so far, superseded by the peer's final aggregate if present.
     /// Display snippets are redacted and limited to 16 KiB each. Never execute
@@ -471,6 +524,11 @@ pub enum SessionEvent {
         input: Option<String>,
         output: Option<String>,
         exit_code: Option<i32>,
+        kind: ToolKind,
+        cwd: Option<String>,
+        locations: Vec<ToolLocation>,
+        /// Display-only diff reported by the tool.
+        diff: Option<String>,
     },
     /// Proposed changes require review. Byte ranges are half-open UTF-8 offsets.
     ProposedEdit {
@@ -487,6 +545,12 @@ pub enum SessionEvent {
         session_id: Option<String>,
     },
     TurnCancelled,
+    /// The harness accepted additional input for this turn.
+    SteerAccepted {
+        turn_id: String,
+    },
+    /// Non-terminal failure to add input to the active turn.
+    SteerRejected(AiError),
     /// Non-terminal auxiliary command failure. Keep the active turn and open
     /// requests intact. Only a failed configuration change carries an option ID.
     CommandError {
@@ -514,6 +578,14 @@ pub enum SessionCommand {
         prior_context: Option<String>,
         contexts: Vec<ChatContextItem>,
         quotes: Vec<QuoteAnchor>,
+        images: Vec<ImageAttachment>,
+    },
+    /// Send additional input to the active turn.
+    SteerTurn {
+        prompt: String,
+        contexts: Vec<ChatContextItem>,
+        quotes: Vec<QuoteAnchor>,
+        images: Vec<ImageAttachment>,
     },
     CancelTurn,
     SetConfigOption {
@@ -640,6 +712,19 @@ mod contracts {
         let command: SlashCommand =
             serde_json::from_str(r#"{"name":"review","description":"Review","kind":"Skill"}"#)?;
         assert_eq!(command.trigger, '/');
+        Ok(())
+    }
+
+    #[test]
+    fn missing_steering_capability_defaults_to_false() -> serde_json::Result<()> {
+        let capabilities: SessionCapabilities = serde_json::from_value(serde_json::json!({
+            "supports_list_sessions": false,
+            "supports_resume_session": false,
+            "supports_images": false,
+            "supports_cancel": true,
+        }))?;
+        assert!(!capabilities.supports_steer);
+        assert!(capabilities.supports_cancel);
         Ok(())
     }
 

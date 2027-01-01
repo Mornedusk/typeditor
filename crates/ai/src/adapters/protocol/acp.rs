@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     AiError, ApprovalAction, ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalTitle,
-    CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName, ConfigOption,
-    SessionCapabilities, SlashCommand,
+    CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName, ConfigOption, ProtocolKind,
+    SessionCapabilities, SlashCommand, ToolKind,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -230,7 +230,10 @@ impl Acp {
             options,
         }))
     }
-    fn update(&mut self, r: &mut Wire, u: &Value) -> Result<()> {
+    fn update(&mut self, r: &mut Wire, u: &Value, replaying: bool) -> Result<()> {
+        let active = matches!(self.turn, Turn::Awaiting | Turn::Streaming);
+        // Session-open replay can contain history even though no prompt is active.
+        let show_stream = active || replaying;
         match u["sessionUpdate"].as_str() {
             Some("available_commands_update") => self.commands(r, &u["availableCommands"])?,
             Some("config_option_update") => {
@@ -249,9 +252,7 @@ impl Acp {
                 }
                 self.configs(r)?;
             }
-            Some("agent_message_chunk" | "agent_thought_chunk")
-                if self.turn != Turn::Cancelling =>
-            {
+            Some("agent_message_chunk" | "agent_thought_chunk") if show_stream => {
                 if let Some(text) = u["content"]["text"].as_str() {
                     self.accepted(r)?;
                     if u["sessionUpdate"] == "agent_thought_chunk" {
@@ -263,14 +264,18 @@ impl Acp {
                             false,
                         )?;
                     } else {
-                        self.thinking.interrupted = true;
                         r.ui.delta(text, false)?;
                     }
                 }
             }
-            Some("tool_call" | "tool_call_update") if self.turn != Turn::Cancelling => {
+            Some("plan") if active => {
+                if let Some(steps) = plan(&u["entries"], "content") {
+                    self.accepted(r)?;
+                    r.ui.emit(Event::PlanUpdated(steps))?;
+                }
+            }
+            Some("tool_call" | "tool_call_update") if show_stream => {
                 self.accepted(r)?;
-                self.thinking.interrupted = true;
                 tool_update(&mut self.tools, r.ui, u)?;
                 if self.turn == Turn::Streaming && super::edits::unapplied(u) {
                     for diff in items(&u["content"]).filter(|c| c["type"] == "diff") {
@@ -285,6 +290,29 @@ impl Acp {
     }
 }
 
+fn diff_preview(content: &Value) -> Option<String> {
+    tools::lines(
+        items(content)
+            .filter_map(|block| {
+                if block["type"] != "diff" {
+                    return None;
+                }
+                let path = block["path"].as_str().filter(|path| !path.is_empty())?;
+                let old = block["oldText"].as_str();
+                let new = block["newText"].as_str();
+                if old.is_none() && new.is_none() {
+                    return None;
+                }
+                Some(
+                    [Some(path), old.map(|_| "---"), old, new.map(|_| "+++"), new]
+                        .into_iter()
+                        .flatten(),
+                )
+            })
+            .flatten(),
+    )
+}
+
 fn tool_update(tools: &mut ToolCalls, ui: &mut super::Ui, u: &Value) -> Result<()> {
     let status = u["status"].as_str();
     let done = matches!(status, Some("completed" | "failed" | "cancelled"));
@@ -295,8 +323,24 @@ fn tool_update(tools: &mut ToolCalls, ui: &mut super::Ui, u: &Value) -> Result<(
         if let Some(status) = status {
             call.status = Some(tools::header(status));
         }
+        if let Some(kind) = u["kind"].as_str() {
+            call.kind = match kind {
+                "read" => ToolKind::Read,
+                "edit" | "delete" | "move" => ToolKind::Edit,
+                "search" => ToolKind::Search,
+                "execute" => ToolKind::Execute,
+                "fetch" => ToolKind::Web,
+                _ => ToolKind::Other,
+            };
+        }
         let input = &u["rawInput"];
         let output = &u["rawOutput"];
+        if let Some(cwd) = [&u["cwd"], &input["cwd"]]
+            .into_iter()
+            .find(|cwd| cwd.is_string())
+        {
+            call.cwd = tools::snippet(cwd);
+        }
         if !input.is_null() {
             call.input = tools::snippet(input);
         }
@@ -304,9 +348,10 @@ fn tool_update(tools: &mut ToolCalls, ui: &mut super::Ui, u: &Value) -> Result<(
             call.acp_output(output);
         }
         if u["locations"].is_array() {
-            call.locations = tools::snippet(&u["locations"]);
+            call.locations = tools::locations(items(&u["locations"]));
         }
         if u["content"].is_array() {
+            call.diff = diff_preview(&u["content"]);
             call.acp_content(items(&u["content"]).filter_map(
                 |block| match block["type"].as_str()? {
                     "content" => block["content"]["text"].as_str(),
@@ -362,6 +407,7 @@ impl Client for Acp {
     fn command(&mut self, r: &mut Wire, cmd: Cmd) -> Result<()> {
         match cmd {
             Cmd::Shutdown => Err(Fault::Stop),
+            Cmd::SteerTurn { .. } => r.ui.emit(Event::SteerRejected(AiError::UnsupportedCommand)),
             Cmd::CancelTurn => {
                 if matches!(self.turn, Turn::Awaiting | Turn::Streaming) {
                     self.turn = Turn::Cancelling;
@@ -409,13 +455,23 @@ impl Client for Acp {
                 prior_context,
                 contexts,
                 quotes,
+                images,
             } => {
                 let text = compose(prompt, prior_context, contexts, quotes);
-                r.call(
-                    "session/prompt",
-                    json!({"sessionId":self.active_session_id,"prompt":[{"type":"text","text":text}]}),
-                    Pending::Prompt,
-                )?;
+                let mut block = json!({"type":"text"});
+                block["text"] = Value::String(text);
+                let mut blocks = vec![block];
+                if let Err(error) = crate::images::append(
+                    &mut blocks,
+                    images,
+                    self.caps.supports_images,
+                    ProtocolKind::Acp,
+                ) {
+                    return r.error(error);
+                }
+                let mut params = json!({"sessionId":self.active_session_id});
+                params["prompt"] = Value::Array(blocks);
+                r.call("session/prompt", params, Pending::Prompt)?;
                 self.turn = Turn::Awaiting;
                 self.tools = ToolCalls::default();
                 self.thinking = Thinking::default();
@@ -504,6 +560,7 @@ impl Client for Acp {
                     supports_resume_session: self.load || supports("resume"),
                     supports_images: a["promptCapabilities"]["image"] == true,
                     supports_cancel: true,
+                    supports_steer: false,
                 };
                 self.open(r, None)
             }
@@ -542,10 +599,10 @@ impl Client for Acp {
                     self.commands(r, &v["availableCommands"])?;
                 }
                 for params in buffered {
-                    self.update(r, &params["update"])?;
+                    self.update(r, &params["update"], true)?;
                     publish_usage(r, &params["_meta"]["turnUsage"])?;
                 }
-                Ok(())
+                r.ui.complete_thinking()
             }
             Pending::Set(_, id, value) => {
                 if v["configOptions"].is_array() {
@@ -591,7 +648,7 @@ impl Client for Acp {
                 return buffer.push(sid, p);
             }
             if matches {
-                self.update(r, &p["update"])?;
+                self.update(r, &p["update"], false)?;
                 publish_usage(r, &p["_meta"]["turnUsage"])?;
             }
         }
@@ -688,6 +745,25 @@ fn extensions(v: &Value) -> Vec<ConfigOption> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_preview_ignores_missing_changes_and_redacts_credentials() {
+        let content = json!([
+            {"type":"diff","path":"missing.typ"},
+            {"type":"diff","oldText":"no path"},
+            {"type":"text","text":"not a diff"},
+            {"type":"diff","path":"doc.typ","oldText":null,"newText":"API_KEY=hidden"},
+            {"type":"diff","path":"deleted.typ","oldText":"old"}
+        ]);
+        assert_eq!(
+            diff_preview(&content).as_deref(),
+            Some("doc.typ\n+++\n[REDACTED]\ndeleted.typ\n---\nold")
+        );
+        assert_eq!(
+            diff_preview(&json!([{"type":"diff","path":"only.typ"}])),
+            None
+        );
+    }
 
     #[test]
     fn native_config_options_shadow_extensions_by_id_or_category() {

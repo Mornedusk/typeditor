@@ -10,6 +10,7 @@ pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
         agent_name: name,
         capabilities: SessionCapabilities {
             supports_cancel: true,
+            supports_steer: false,
             ..Default::default()
         },
     })?;
@@ -23,7 +24,12 @@ pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
                 prior_context,
                 contexts,
                 quotes,
+                images,
             } => {
+                if !images.is_empty() {
+                    ui.emit(Event::Error(AiError::ImagesUnsupported))?;
+                    continue;
+                }
                 let body = compose(prompt, prior_context, contexts, quotes);
                 match with_process(cmd, ui.pid.clone(), |pipes| {
                     ui.emit(Event::TurnStarted { turn_id: None })?;
@@ -38,6 +44,7 @@ pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
             }
             Cmd::Shutdown => return Err(Fault::Stop),
             Cmd::CancelTurn => {}
+            Cmd::SteerTurn { .. } => ui.emit(Event::SteerRejected(AiError::UnsupportedCommand))?,
             cmd => ui.rejected(cmd, AiError::UnsupportedCommand)?,
         }
     }
@@ -50,6 +57,14 @@ fn turn(mut pipes: Pipes, ui: &mut Ui, body: String) -> Result<()> {
     loop {
         let bytes = match ui.step(Some(&mut pipes), true)? {
             Dispatch::Command(Cmd::CancelTurn) => return Ok(()),
+            Dispatch::Command(Cmd::SteerTurn { .. }) => {
+                ui.emit(Event::SteerRejected(AiError::UnsupportedCommand))?;
+                continue;
+            }
+            Dispatch::Command(Cmd::SendPrompt { images, .. }) if !images.is_empty() => {
+                ui.command_error(None, AiError::ImagesUnsupported)?;
+                continue;
+            }
             Dispatch::Command(cmd) => {
                 ui.rejected(cmd, AiError::TurnBusy)?;
                 continue;

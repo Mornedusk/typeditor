@@ -6,8 +6,9 @@ use super::{
 };
 use crate::{
     AiError, ApprovalAction, ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalTitle,
-    ChoiceLabel, CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName, ConfigOption,
-    QuestionOption, QuestionRequest, SessionCapabilities, SlashCommand,
+    ChatContextItem, ChoiceLabel, CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName,
+    ConfigOption, ImageAttachment, ProtocolKind, QuestionOption, QuestionRequest, QuoteAnchor,
+    SessionCapabilities, SlashCommand, ToolKind,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -82,6 +83,7 @@ pub(super) enum Pending {
     Open(String),
     List,
     Start,
+    Steer(u64),
     Policy,
     Interrupt(u64),
 }
@@ -101,6 +103,16 @@ enum CodexTurn {
 }
 
 impl CodexTurn {
+    fn steer_id(&self) -> Option<&str> {
+        match self {
+            Self::Active {
+                id,
+                cancelling: false,
+            } => Some(id),
+            _ => None,
+        }
+    }
+
     fn cancel(&mut self) -> bool {
         match self {
             Self::Starting { cancelling, .. } | Self::Active { cancelling, .. } => {
@@ -119,7 +131,7 @@ struct Questions {
 pub(super) struct Codex {
     sid: String,
     turn: CodexTurn,
-    // An interrupt reply can arrive after its turn has already ended.
+    // Steering and interrupt replies can outlive their turns.
     turn_generation: u64,
     models: Vec<Value>,
     options: Vec<ConfigOption>,
@@ -156,6 +168,9 @@ impl Codex {
         r.ui.emit(Event::SessionSwitchFailed(AiError::SwitchFailed))
     }
     fn skills(&self, r: &mut Wire, reload: bool) -> Result<()> {
+        if r.pending_count() >= MAX_PENDING_REQUESTS - usize::from(self.turn_active()) {
+            return r.ui.command_error(None, AiError::TooManyRequests);
+        }
         r.call(
             "skills/list",
             json!({"cwds":[r.cwd],"forceReload":reload}),
@@ -207,16 +222,24 @@ impl Codex {
         Ok(())
     }
     fn selected(&self) -> Option<&Value> {
-        self.models
-            .iter()
-            .find(|v| v["model"] == self.model || v["id"] == self.model)
+        self.models.iter().find(|v| {
+            if self.model.is_empty() {
+                v["isDefault"] == true
+            } else {
+                v["model"] == self.model || v["id"] == self.model
+            }
+        })
+    }
+    fn supports_images(&self) -> bool {
+        self.selected()
+            .is_some_and(|model| items(&model["inputModalities"]).any(|m| m == "image"))
     }
     fn configs(&mut self, r: &mut Wire) -> Result<()> {
         if self.sid.is_empty() {
             return Ok(());
         }
         if self.model.is_empty()
-            && let Some(model) = self.models.iter().find(|v| v["isDefault"] == true)
+            && let Some(model) = self.selected()
         {
             self.model = model_key(model).into();
         }
@@ -337,23 +360,32 @@ impl Codex {
         }
         input
     }
-    fn start(
-        &mut self,
-        r: &mut Wire,
+    fn input(
+        &self,
         prompt: String,
         prior_context: Option<String>,
-        contexts: Vec<crate::ChatContextItem>,
-        quotes: Vec<crate::QuoteAnchor>,
-    ) -> Result<()> {
-        self.turn_generation += 1;
-        self.turn = CodexTurn::Starting {
-            cancelling: false,
-            early: EarlyFrames::default(),
-        };
+        contexts: Vec<ChatContextItem>,
+        quotes: Vec<QuoteAnchor>,
+        images: Vec<ImageAttachment>,
+    ) -> std::result::Result<Value, AiError> {
         let mut input = self.skill_inputs(&prompt);
-        let text = compose(prompt, prior_context, contexts, quotes);
-        input.push(json!({"type":"text","text":text}));
-        let mut params = json!({"threadId":self.sid,"input":input});
+        let mut text = json!({"type":"text"});
+        text["text"] = Value::String(compose(prompt, prior_context, contexts, quotes));
+        input.push(text);
+        crate::images::append(
+            &mut input,
+            images,
+            self.supports_images(),
+            ProtocolKind::AppServerJsonl,
+        )?;
+        Ok(Value::Array(input))
+    }
+    fn start(&mut self, r: &mut Wire, input: Value) -> Result<()> {
+        if r.pending_count() >= MAX_PENDING_REQUESTS {
+            return r.error(AiError::TooManyRequests);
+        }
+        let mut params = json!({"threadId":self.sid});
+        params["input"] = input;
         // Inherit managed policy unless the server listed this exact mode.
         if valid(&self.options, "mode", &self.mode)
             && let Some(sandbox) = sandbox_type(&self.mode)
@@ -369,7 +401,53 @@ impl Codex {
                 params[key] = json!(value)
             }
         }
-        r.call("turn/start", params, Pending::Start)
+        r.call("turn/start", params, Pending::Start)?;
+        self.turn_generation += 1;
+        self.turn = CodexTurn::Starting {
+            cancelling: false,
+            early: EarlyFrames::default(),
+        };
+        Ok(())
+    }
+    fn steer(
+        &self,
+        r: &mut Wire,
+        prompt: String,
+        contexts: Vec<ChatContextItem>,
+        quotes: Vec<QuoteAnchor>,
+        images: Vec<ImageAttachment>,
+    ) -> Result<()> {
+        let Some(id) = self.turn.steer_id() else {
+            return r.ui.emit(Event::SteerRejected(AiError::TurnNotActive));
+        };
+        // An interrupt must still fit if the peer leaves every steering request pending.
+        if r.pending_count() >= MAX_PENDING_REQUESTS - 1 {
+            return r.ui.emit(Event::SteerRejected(AiError::TooManyRequests));
+        }
+        let input = match self.input(prompt, None, contexts, quotes, images) {
+            Ok(input) => input,
+            Err(error) => return r.ui.emit(Event::SteerRejected(error)),
+        };
+        let mut params = json!({"threadId":self.sid,"expectedTurnId":id});
+        params["input"] = input;
+        r.call("turn/steer", params, Pending::Steer(self.turn_generation))
+    }
+    fn steer_response(&self, generation: u64, result: Option<&Value>) -> Option<Event> {
+        let CodexTurn::Active { id, .. } = &self.turn else {
+            return None;
+        };
+        if generation != self.turn_generation {
+            return None;
+        }
+        Some(
+            if result.and_then(|v| v["turnId"].as_str()) == Some(id.as_str()) {
+                Event::SteerAccepted {
+                    turn_id: id.clone(),
+                }
+            } else {
+                Event::SteerRejected(AiError::RequestFailed)
+            },
+        )
     }
     fn start_response(&mut self, r: &mut Wire, result: Option<&Value>) -> Result<()> {
         let CodexTurn::Starting { cancelling, early } = &mut self.turn else {
@@ -378,7 +456,7 @@ impl Codex {
         let (cancelling, mut early) = (*cancelling, std::mem::take(early));
         // Codex v2 returns the initial turn independently of subsequent approvals.
         let Ok(id) = required(&result.unwrap_or(&Value::Null)["turn"], "id") else {
-            self.reset_turn();
+            self.finish_turn(r);
             early.discard(r, false)?;
             return r.error(AiError::TurnStartFailed);
         };
@@ -417,6 +495,10 @@ impl Codex {
         self.questions.clear();
         self.tools = ToolCalls::default();
         self.thinking = Thinking::default();
+    }
+    fn finish_turn(&mut self, r: &mut Wire) {
+        r.discard_pending(|pending| matches!(pending, Pending::Steer(_) | Pending::Interrupt(_)));
+        self.reset_turn();
     }
     fn interrupt_response(&mut self, generation: u64, result: Option<&Value>) -> Option<AiError> {
         let CodexTurn::Active { cancelling, .. } = &mut self.turn else {
@@ -596,14 +678,30 @@ impl Client for Codex {
                 }
                 Ok(())
             }
+            Cmd::SteerTurn {
+                prompt,
+                contexts,
+                quotes,
+                images,
+            } => self.steer(r, prompt, contexts, quotes, images),
             Cmd::NewSession | Cmd::ResumeSession { .. }
                 if self.sid.is_empty() || self.turn_active() =>
             {
                 r.ui.emit(Event::SessionSwitchFailed(AiError::SwitchBusy))
             }
             cmd if self.sid.is_empty() => r.ui.rejected(cmd, AiError::NotReady),
+            Cmd::ListSessions
+                if r.pending_count() >= MAX_PENDING_REQUESTS - usize::from(self.turn_active()) =>
+            {
+                r.ui.command_error(None, AiError::TooManyRequests)
+            }
             Cmd::ListSessions => r.call("thread/list", json!({"cwd":r.cwd}), Pending::List),
             cmd if self.turn_active() => r.ui.rejected(cmd, AiError::TurnBusy),
+            Cmd::NewSession | Cmd::ResumeSession { .. }
+                if r.pending_count() >= MAX_PENDING_REQUESTS =>
+            {
+                r.ui.emit(Event::SessionSwitchFailed(AiError::TooManyRequests))
+            }
             Cmd::NewSession => self.open(r, None),
             Cmd::ResumeSession { session_id } => self.open(r, Some(session_id)),
             Cmd::SetConfigOption { option_id, value } => {
@@ -628,7 +726,11 @@ impl Client for Codex {
                 prior_context,
                 contexts,
                 quotes,
-            } => self.start(r, prompt, prior_context, contexts, quotes),
+                images,
+            } => match self.input(prompt, prior_context, contexts, quotes, images) {
+                Ok(input) => self.start(r, input),
+                Err(error) => r.error(error),
+            },
         }
     }
     fn response(&mut self, r: &mut Wire, req: Pending, result: Option<&Value>) -> Result<()> {
@@ -636,6 +738,9 @@ impl Client for Codex {
             (Pending::Start, result) => self.start_response(r, result),
             (Pending::Init, None) => Err(Fault::Local(AiError::InitializationFailed)),
             (Pending::Open(previous), None) => self.open_failed(r, previous),
+            (Pending::Steer(generation), result) => self
+                .steer_response(generation, result)
+                .map_or(Ok(()), |event| r.ui.emit(event)),
             (Pending::Interrupt(generation), result) => {
                 if let Some(error) = self.interrupt_response(generation, result) {
                     r.ui.emit(Event::InterruptRejected(error))
@@ -692,17 +797,15 @@ impl Client for Codex {
                 self.model = string(v, "model");
                 self.effort = string(v, "reasoningEffort");
                 self.tier = string(v, "serviceTier");
-                let supports_images = self
-                    .selected()
-                    .is_some_and(|m| items(&m["inputModalities"]).any(|i| i == "image"));
                 r.ui.emit(Event::Connected {
                     session_id: self.sid.clone(),
                     agent_name: "Codex".into(),
                     capabilities: SessionCapabilities {
                         supports_list_sessions: true,
                         supports_resume_session: true,
-                        supports_images,
+                        supports_images: self.supports_images(),
                         supports_cancel: true,
+                        supports_steer: true,
                     },
                 })?;
                 self.configs(r)?;
@@ -782,7 +885,7 @@ impl Client for Codex {
             "skills/changed" => self.skills(r, true),
             "turn/completed" if self.turn_active() && is_terminal(method, p) => {
                 let t = &p["turn"];
-                self.reset_turn();
+                self.finish_turn(r);
                 match t["status"].as_str() {
                     Some("completed") => r.ui.emit(Event::TurnCompleted {
                         session_id: Some(self.sid.clone()),
@@ -798,7 +901,6 @@ impl Client for Codex {
             {
                 if let Some(text) = p["delta"].as_str() {
                     if method == "item/agentMessage/delta" {
-                        self.thinking.interrupted = true;
                         return r.ui.delta(text, false);
                     }
                     let summary = method == "item/reasoning/summaryTextDelta";
@@ -815,6 +917,12 @@ impl Client for Codex {
                         index,
                         summary,
                     )?;
+                }
+                Ok(())
+            }
+            "turn/plan/updated" if streaming && turn_id.is_some() => {
+                if let Some(steps) = plan(&p["plan"], "step") {
+                    r.ui.emit(Event::PlanUpdated(steps))?;
                 }
                 Ok(())
             }
@@ -839,6 +947,7 @@ impl Client for Codex {
                         | "webSearch"
                         | "dynamicToolCall"
                         | "collabAgentToolCall"
+                        | "collabToolCall"
                         | "imageView"
                         | "imageGeneration"
                 ) {
@@ -872,7 +981,7 @@ impl Client for Codex {
                 Ok(())
             }
             "error" if self.turn_active() && is_terminal(method, p) => {
-                self.reset_turn();
+                self.finish_turn(r);
                 r.error(AiError::PeerError)
             }
             _ => Ok(()),
@@ -889,54 +998,85 @@ impl Codex {
         item: &Value,
         done: bool,
     ) -> Result<()> {
-        self.thinking.interrupted = true;
         self.tools.update(ui, id, done, |call| {
             if let Some(tool) = item["tool"].as_str() {
                 call.name = tools::header(tool);
             } else if call.name.is_empty() {
                 call.name = kind.into();
             }
-            if done || item["status"].is_string() {
-                call.status = item["status"].as_str().map(tools::header);
+            if let Some(status) = item["status"].as_str() {
+                call.status = Some(tools::header(status));
             }
             let (detail, input, output) = match kind {
                 "commandExecution" => {
+                    call.kind = ToolKind::Execute;
                     let command = item["command"].as_str();
-                    let cwd = item["cwd"].as_str();
+                    if item["cwd"].is_string() {
+                        call.cwd = tools::snippet(&item["cwd"]);
+                    }
                     if let Some(code) = tools::exit_code(&item["exitCode"]) {
                         call.exit_code = Some(code);
                     }
                     (
                         command,
-                        tools::command_input(&item["command"], cwd),
+                        tools::snippet(&item["command"]),
                         tools::snippet(&item["aggregatedOutput"]),
                     )
                 }
-                "mcpToolCall" => (
-                    item["server"].as_str(),
-                    tools::snippet(&item["arguments"]),
-                    tools::snippet(&item["error"]).or_else(|| tools::snippet(&item["result"])),
-                ),
-                "dynamicToolCall" => (
-                    item["namespace"].as_str(),
-                    tools::snippet(&item["arguments"]),
-                    tools::snippet(&item["contentItems"]),
-                ),
-                "webSearch" => (
-                    item["query"].as_str(),
-                    tools::snippet(&item["query"]),
-                    tools::snippet(&item["results"]),
-                ),
-                "fileChange" => {
-                    let changes = &item["changes"];
-                    let paths = items(changes).filter_map(|c| c["path"].as_str());
+                "mcpToolCall" => {
+                    call.kind = ToolKind::Mcp;
                     (
-                        changes[0]["path"].as_str(),
-                        tools::lines(paths),
+                        item["server"].as_str(),
+                        tools::snippet(&item["arguments"]),
+                        tools::snippet(&item["error"]).or_else(|| tools::snippet(&item["result"])),
+                    )
+                }
+                "dynamicToolCall" => {
+                    call.kind = ToolKind::Other;
+                    (
+                        item["namespace"].as_str(),
+                        tools::snippet(&item["arguments"]),
+                        tools::snippet(&item["contentItems"]),
+                    )
+                }
+                "webSearch" => {
+                    call.kind = ToolKind::Web;
+                    (
+                        item["query"].as_str(),
+                        tools::snippet(&item["query"]),
+                        tools::snippet(&item["results"]),
+                    )
+                }
+                "fileChange" => {
+                    call.kind = ToolKind::Edit;
+                    let changes = &item["changes"];
+                    let direct = changes.is_null() && item["path"].is_string();
+                    let entries = || items(changes).chain(direct.then_some(item));
+                    if changes.is_array() || direct {
+                        call.locations = tools::locations(entries());
+                        call.diff =
+                            tools::lines(entries().filter_map(|c| {
+                                c["diff"].as_str().or_else(|| c["patch"].as_str())
+                            }));
+                    }
+                    (
+                        entries().next().and_then(|c| c["path"].as_str()),
+                        None,
                         tools::snippet(changes),
                     )
                 }
-                "imageView" => (item["path"].as_str(), tools::snippet(&item["path"]), None),
+                "collabAgentToolCall" | "collabToolCall" => {
+                    call.kind = ToolKind::Agent;
+                    (None, None, None)
+                }
+                "imageView" => {
+                    call.kind = ToolKind::Image;
+                    (item["path"].as_str(), tools::snippet(&item["path"]), None)
+                }
+                "imageGeneration" => {
+                    call.kind = ToolKind::Image;
+                    (None, None, None)
+                }
                 _ => (None, None, None),
             };
             if let Some(detail) = detail {
@@ -970,6 +1110,88 @@ fn file_changes(r: &mut Wire, payload: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steering_requires_a_confirmed_turn_without_cancellation() {
+        let mut turn = CodexTurn::Idle;
+        assert_eq!(turn.steer_id(), None);
+        turn = CodexTurn::Starting {
+            cancelling: false,
+            early: EarlyFrames::default(),
+        };
+        assert_eq!(turn.steer_id(), None);
+        turn = CodexTurn::Active {
+            id: "turn".into(),
+            cancelling: false,
+        };
+        assert_eq!(turn.steer_id(), Some("turn"));
+        assert!(turn.cancel());
+        assert_eq!(turn.steer_id(), None);
+    }
+
+    #[test]
+    fn steering_acknowledgements_require_the_current_generation_and_turn_id() {
+        let mut codex = Codex {
+            turn: CodexTurn::Active {
+                id: "reused".into(),
+                cancelling: false,
+            },
+            turn_generation: 2,
+            ..Default::default()
+        };
+        let matching = json!({"turnId":"reused"});
+        let foreign = json!({"turnId":"other"});
+        assert_eq!(codex.steer_response(1, Some(&matching)), None);
+        assert_eq!(codex.steer_response(1, None), None);
+        for result in [None, Some(&Value::Null), Some(&foreign)] {
+            assert_eq!(
+                codex.steer_response(2, result),
+                Some(Event::SteerRejected(AiError::RequestFailed))
+            );
+        }
+        assert_eq!(
+            codex.steer_response(2, Some(&matching)),
+            Some(Event::SteerAccepted {
+                turn_id: "reused".into(),
+            })
+        );
+        codex.reset_turn();
+        assert_eq!(codex.steer_response(2, Some(&matching)), None);
+    }
+
+    #[test]
+    fn image_input_uses_the_selected_model_or_the_reported_default() {
+        let mut codex = Codex {
+            models: vec![
+                json!({"id":"vision-id","model":"vision","isDefault":true,"inputModalities":["text","image"]}),
+                json!({"id":"text-id","model":"text","inputModalities":["text"]}),
+            ],
+            ..Default::default()
+        };
+        let image = || ImageAttachment {
+            mime_type: "image/png".into(),
+            bytes: vec![1],
+            name: None,
+            local_path: None,
+        };
+        let input = |codex: &Codex, image| {
+            codex.input("prompt".into(), None, Vec::new(), Vec::new(), vec![image])
+        };
+        let built = input(&codex, image()).expect("the advertised default supports images");
+        assert_eq!(built[1]["type"], "image");
+
+        let mut invalid = image();
+        invalid.bytes.clear();
+        assert_eq!(input(&codex, invalid), Err(AiError::InvalidImage));
+        assert!(!codex.turn_active());
+
+        for model in ["text-id", "missing"] {
+            codex.model = model.into();
+            assert_eq!(input(&codex, image()), Err(AiError::ImagesUnsupported));
+        }
+        codex.model = "vision-id".into();
+        assert!(input(&codex, image()).is_ok());
+    }
 
     #[test]
     fn starting_cancel_latches_without_a_turn_id() {

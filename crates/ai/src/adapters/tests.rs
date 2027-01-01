@@ -1,13 +1,16 @@
 use super::*;
 use crate::{
     AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigName,
-    DetectedInstallation, HarnessCapabilities, ProbeCode, ProtocolKind,
+    DetectedInstallation, HarnessCapabilities, PlanStep, PlanStepStatus, ProbeCode, ProtocolKind,
+    ToolKind, ToolLocation,
 };
 use std::{
     env, fs, io,
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+mod multimodal;
 
 pub(super) struct TempDir(pub(super) PathBuf);
 
@@ -394,6 +397,7 @@ fn events(s: &LiveSession) -> &crossbeam_channel::Receiver<E> {
 fn prompt(text: &str) -> C {
     C::SendPrompt {
         prompt: text.into(),
+        images: vec![],
         prior_context: None,
         contexts: vec![ChatContextItem {
             label: "selection".into(),
@@ -809,17 +813,158 @@ fn codex_tool_credentials_and_safe_text() -> io::Result<()> {
 }
 
 // Batching depends on pipe timing. Assert the reconstructed Markdown stream.
-fn thinking_before_tool(s: &LiveSession, expected: &str) -> io::Result<E> {
+fn assert_thinking(s: &LiveSession, expected: &str) -> io::Result<()> {
     let mut text = String::new();
     loop {
         match next(s)? {
             E::ThinkingDelta(chunk) => text.push_str(&chunk),
-            event => {
+            E::ThinkingCompleted => {
                 assert_eq!(text, expected);
-                return Ok(event);
+                return Ok(());
             }
+            event => panic!("expected thinking completion, got {event:?}"),
         }
     }
+}
+
+fn assert_bounded_tool_diff(event: E, body: &str) {
+    assert!(!format!("{event:?}").contains("SENTINEL"));
+    let E::ToolActivity {
+        kind: ToolKind::Edit,
+        diff: Some(diff),
+        ..
+    } = event
+    else {
+        panic!("expected an edit tool with a diff");
+    };
+    assert!((16 * 1024 - 3..=16 * 1024).contains(&diff.len()));
+    assert!(diff.contains("[REDACTED]"));
+    assert!(diff.ends_with(body));
+}
+
+fn assert_plan_and_thinking_turn(s: &LiveSession, kind: ToolKind) -> io::Result<()> {
+    let expected = [
+        ("Read sources", PlanStepStatus::Completed),
+        ("Check notes", PlanStepStatus::InProgress),
+        ("Write summary", PlanStepStatus::Pending),
+    ]
+    .map(|(content, status)| PlanStep {
+        content: content.into(),
+        status,
+    });
+    assert_eq!(next(s)?, E::PlanUpdated(expected.to_vec()));
+    assert_thinking(s, "**First**\n\n- detail")?;
+    assert!(matches!(next(s)?, E::ToolActivity { kind: actual, .. } if actual == kind));
+    assert_eq!(next(s)?, E::TextDelta("Found it.".into()));
+    assert_thinking(s, "**Second**\n\n- summary")?;
+    assert_eq!(next(s)?, E::TextDelta("Done.".into()));
+    assert_eq!(next(s)?, E::PlanUpdated(vec![]));
+    assert_thinking(s, "Final check")?;
+    assert!(matches!(next(s)?, E::TurnCompleted { .. }));
+    Ok(())
+}
+
+#[test]
+fn acp_plan_snapshots_and_thinking_boundaries_in_one_pipe_batch() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.0.join("updates"),
+        r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[{"content":"Read sources","status":"completed","priority":"high"},{"content":"Check notes","status":"in_progress","priority":"medium"},{"content":"Write summary","status":"pending","priority":"low"}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Fir"}}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"st**\n\n- detail"}}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"read","kind":"read","title":"Read notes","status":"completed"}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Found it."}}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Second**\n"}}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"\n- summary"}}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
+{"method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"plan","entries":[{"content":"Stale","status":"pending","priority":"high"}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Final check"}}}}
+{"id":3,"result":{"stopReason":"end_turn"}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Late prose"}}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Late thought"}}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[{"content":"Late plan","status":"pending","priority":"high"}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"late","kind":"read","status":"completed"}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"inspect"}]}}}
+"#,
+    )?;
+    let s = peer(
+        &dir,
+        DshHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1}}
+>
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Replayed thought"}}}}
+{"id":2,"result":{"sessionId":"s"}}
+>
+!write-updates
+"#,
+    )?;
+    assert!(matches!(next(&s)?, E::Connected { .. }));
+    assert!(matches!(next(&s)?, E::ConfigOptionsUpdated(_)));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    assert_thinking(&s, "Replayed thought")?;
+    send(&s, prompt("inspect"))?;
+    assert!(matches!(next(&s)?, E::TurnStarted { .. }));
+    assert_plan_and_thinking_turn(&s, ToolKind::Read)?;
+    assert!(
+        matches!(next(&s)?, E::CommandsUpdated(commands) if commands.len() == 1 && commands[0].name == "inspect")
+    );
+    assert_rpc_methods(
+        &trace(&dir, &s)?,
+        &["initialize", "session/new", "session/prompt"],
+    );
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn codex_plan_snapshots_and_thinking_boundaries_in_one_pipe_batch() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.0.join("updates"),
+        r#"{"id":6,"result":{"turn":{"id":"a"}}}
+{"method":"turn/plan/updated","params":{"threadId":"t","turnId":"a","plan":[{"step":"Read sources","status":"completed"},{"step":"Check notes","status":"inProgress"},{"step":"Write summary","status":"pending"}]}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t","turnId":"a","itemId":"r1","summaryIndex":0,"delta":"**Fir"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t","turnId":"a","itemId":"r1","summaryIndex":0,"delta":"st**\n\n- detail"}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"read","type":"commandExecution","command":"cat notes","status":"completed"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"a","delta":"Found it."}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t","turnId":"a","itemId":"r2","summaryIndex":0,"delta":"**Second**\n"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t","turnId":"a","itemId":"r2","summaryIndex":1,"delta":"\n- summary"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"a","delta":"Done."}}
+{"method":"turn/plan/updated","params":{"threadId":"t","turnId":"stale","plan":[{"step":"Stale turn","status":"pending"}]}}
+{"method":"turn/plan/updated","params":{"threadId":"old","turnId":"a","plan":[{"step":"Stale thread","status":"pending"}]}}
+{"method":"turn/plan/updated","params":{"threadId":"t","turnId":"a","plan":[]}}
+{"method":"item/reasoning/textDelta","params":{"threadId":"t","turnId":"a","itemId":"r3","contentIndex":0,"delta":"Final check"}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}
+"#,
+    )?;
+    let s = peer(
+        &dir,
+        CodexHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{}}
+>
+>
+>
+>
+>
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[]}}
+{"id":5,"result":{}}
+{"id":4,"result":{"thread":{"id":"t"}}}
+>
+!write-updates
+"#,
+    )?;
+    begin_tool_turn(&s)?;
+    assert_plan_and_thinking_turn(&s, ToolKind::Execute)?;
+    assert_eq!(
+        trace(&dir, &s)?.last().expect("turn/start")["method"],
+        "turn/start"
+    );
+    verify_teardown(&dir, s)
 }
 
 #[test]
@@ -833,15 +978,19 @@ fn acp_tool_snapshots_keep_partial_updates_and_separate_edits() -> io::Result<()
 >
 {"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Thi"}}}}
 {"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"nk**\n\n- item\n"}}}}
-{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"a","title":"Shell\nmore","status":"pending","rawInput":{"command":"cat doc.typ","options":{"apiKey":"SENTINEL"}},"locations":[{"path":"doc.typ","line":9}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"a","title":"Shell\nmore","kind":"execute","status":"pending","rawInput":{"command":"cat doc.typ","cwd":"/workspace","options":{"apiKey":"SENTINEL"}},"locations":[{"path":"doc.typ","line":9},{"path":"refs.typ"}]}}}
 {"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","rawInput":null,"rawOutput":{"stdout":"one","exitCode":0,"password":"SENTINEL"},"content":[{"type":"content","content":{"type":"text","text":"two\n"}},{"type":"terminal","terminalId":"t","output":"three"},{"type":"diff","path":"doc.typ","oldText":"old","newText":"new"}]}}}
 {"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":null}}}
-{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"b","title":"Fetch","status":"completed","rawOutput":"BIG"}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"b","title":"Fetch","kind":"fetch","status":"completed","rawOutput":"BIG"}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"large-diff","kind":"edit","status":"completed","content":[{"type":"diff","path":"large.typ","oldText":"api_key=SENTINEL","newText":"BIG"}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"search","kind":"search","status":"completed","rawInput":{"query":"heading"}}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"custom","kind":"extension","status":"completed"}}}
 {"id":3,"result":{"stopReason":"end_turn"}}
 "#.replace("BIG", &"文".repeat(14000));
     let s = peer(&dir, DshHarness.default_profile(), &steps)?;
     begin_tool_turn(&s)?;
-    let first = thinking_before_tool(&s, "**Think**\n\n- item\n")?;
+    assert_thinking(&s, "**Think**\n\n- item\n")?;
+    let first = next(&s)?;
     assert!(!format!("{first:?}").contains("SENTINEL"));
     let E::ToolActivity {
         call_id,
@@ -851,6 +1000,10 @@ fn acp_tool_snapshots_keep_partial_updates_and_separate_edits() -> io::Result<()
         output: None,
         exit_code: None,
         done: false,
+        kind: ToolKind::Execute,
+        cwd: Some(cwd),
+        locations,
+        diff: None,
         ..
     } = first
     else {
@@ -859,7 +1012,21 @@ fn acp_tool_snapshots_keep_partial_updates_and_separate_edits() -> io::Result<()
     assert_eq!(call_id.as_deref(), Some("a"));
     assert_eq!(name, "Shell");
     assert_eq!(detail, "cat doc.typ");
-    assert!(input.contains("cat doc.typ") && input.contains(r#""line":9"#));
+    assert_eq!(cwd, "/workspace");
+    assert!(input.contains("cat doc.typ") && !input.contains(r#""line""#));
+    assert_eq!(
+        locations,
+        [
+            ToolLocation {
+                path: "doc.typ".into(),
+                line: Some(9)
+            },
+            ToolLocation {
+                path: "refs.typ".into(),
+                line: None
+            },
+        ]
+    );
     for (status, finished) in [("in_progress", false), ("completed", true)] {
         let update = next(&s)?;
         assert!(!format!("{update:?}").contains("SENTINEL"));
@@ -871,6 +1038,10 @@ fn acp_tool_snapshots_keep_partial_updates_and_separate_edits() -> io::Result<()
             exit_code: Some(0),
             done,
             status: state,
+            kind: ToolKind::Execute,
+            cwd: Some(update_cwd),
+            locations: update_locations,
+            diff: Some(diff),
             ..
         } = update
         else {
@@ -879,16 +1050,30 @@ fn acp_tool_snapshots_keep_partial_updates_and_separate_edits() -> io::Result<()
         assert_eq!(id, call_id);
         assert_eq!(label, name);
         assert_eq!(args.as_ref(), Some(&input));
+        assert_eq!(update_cwd, cwd);
+        assert_eq!(update_locations, locations);
         assert_eq!(state.as_deref(), Some(status));
         assert_eq!(done, finished);
         assert!(output.contains("one") && output.contains("two\nthree"));
+        assert!(diff.contains("doc.typ") && diff.contains("old") && diff.contains("new"));
         if !finished {
             assert!(matches!(next(&s)?, E::ProposedEdit {replacement, ..} if replacement == "new"));
         }
     }
     assert!(
-        matches!(next(&s)?, E::ToolActivity {output: Some(o), ..} if o == "文".repeat(16384 / 3))
+        matches!(next(&s)?, E::ToolActivity {kind: ToolKind::Web, output: Some(o), ..} if o == "文".repeat(16384 / 3))
     );
+    assert_bounded_tool_diff(tool_snapshot(&s, "large-diff", true)?, "文");
+    assert!(
+        matches!(tool_snapshot(&s, "search", true)?, E::ToolActivity {kind: ToolKind::Search, detail, ..} if detail == "heading")
+    );
+    assert!(matches!(
+        tool_snapshot(&s, "custom", true)?,
+        E::ToolActivity {
+            kind: ToolKind::Other,
+            ..
+        }
+    ));
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
     verify_teardown(&dir, s)
 }
@@ -922,11 +1107,16 @@ fn codex_tool_snapshots_stream_by_item_and_bound_output() -> io::Result<()> {
 {"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"a","itemId":"c","delta":"stdout\n"}}
 {"method":"item/started","params":{"threadId":"t","turnId":"a","item":{"id":"m","type":"mcpToolCall","server":"local","tool":"read","arguments":{"path":"doc.typ","access_token":"SENTINEL"},"status":"inProgress"}}}
 {"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"a","itemId":"c","delta":"stderr"}}
-{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"c","type":"commandExecution","command":"cargo test","commandActions":[],"cwd":"/work","status":"failed","aggregatedOutput":"stdout\nstderr\n","exitCode":17}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"c","type":"commandExecution","status":"failed","aggregatedOutput":"stdout\nstderr\n","exitCode":17}}}
 {"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"m","type":"mcpToolCall","server":"local","tool":"read","arguments":{"path":"doc.typ","access_token":"SENTINEL"},"status":"completed","result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"lines":3}}}}}
 {"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"err","type":"mcpToolCall","tool":"read","status":"failed","error":{"message":"missing file"}}}}
 {"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"w","type":"webSearch","query":"Typst tables"}}}
 {"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"f","type":"fileChange","status":"completed","changes":[{"kind":{"type":"add"},"path":"doc.typ","diff":"+first"}]}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"large-diff","type":"fileChange","status":"completed","changes":[{"kind":{"type":"update"},"path":"config.typ","diff":"-api_key=SENTINEL"},{"kind":{"type":"update"},"path":"doc.typ","diff":"+BIG"}]}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"agent","type":"collabAgentToolCall","tool":"spawnAgent","status":"completed","senderThreadId":"t","receiverThreadIds":["child"],"prompt":"SENTINEL_AGENT_PROMPT","agentsStates":{"child":{"status":"completed","message":"SENTINEL_AGENT_RESULT"}}}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"view","type":"imageView","path":"diagram.png","data":"SENTINEL_IMAGE_VIEW"}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"generate","type":"imageGeneration","status":"completed","revisedPrompt":"SENTINEL_IMAGE_PROMPT","result":"SENTINEL_IMAGE_RESULT"}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"dynamic","type":"dynamicToolCall","namespace":"workspace","tool":"lookup","arguments":{"path":"doc.typ","token":"SENTINEL"},"contentItems":[{"type":"inputText","text":"indexed"},{"type":"inputImage","imageUrl":"data:image/png;base64,SENTINEL_DYNAMIC_IMAGE"}]}}}
 {"method":"item/started","params":{"threadId":"t","turnId":"a","item":{"id":"b","type":"commandExecution","command":"curl -H 'Authorization: Bearer SENTINEL'"}}}
 {"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"a","itemId":"b","delta":"api_"}}
 {"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"a","itemId":"b","delta":"key=SENTINEL"}}
@@ -938,9 +1128,10 @@ fn codex_tool_snapshots_stream_by_item_and_bound_output() -> io::Result<()> {
 "#.replace("BIG", &"中".repeat(14000));
     let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
     begin_tool_turn(&s)?;
-    let first = thinking_before_tool(&s, "Summary\n\n**Next**\n\nRaw\n\n- detail")?;
+    assert_thinking(&s, "Summary\n\n**Next**\n\nRaw\n\n- detail")?;
+    let first = next(&s)?;
     assert!(
-        matches!(first, E::ToolActivity {detail, input:Some(args), output:None, exit_code:None, done:false, ..} if detail=="cargo test" && args.contains("cargo test") && args.contains("/work"))
+        matches!(first, E::ToolActivity {kind:ToolKind::Execute, cwd:Some(cwd), detail, input:Some(args), output:None, exit_code:None, done:false, ..} if detail=="cargo test" && args.contains("cargo test") && !args.contains("/work") && cwd=="/work")
     );
     let tool = |expected: &str, finished: bool| -> io::Result<E> {
         let event = next(&s)?;
@@ -950,13 +1141,15 @@ fn codex_tool_snapshots_stream_by_item_and_bound_output() -> io::Result<()> {
         );
         Ok(event)
     };
-    assert!(matches!(tool("c",false)?, E::ToolActivity{output:Some(o),..} if o=="stdout\n"));
     assert!(
-        matches!(tool("m",false)?, E::ToolActivity{name,input:Some(i),..} if name=="read" && i.contains("doc.typ"))
+        matches!(tool("c",false)?, E::ToolActivity{kind:ToolKind::Execute,cwd:Some(cwd),output:Some(o),..} if cwd=="/work" && o=="stdout\n")
+    );
+    assert!(
+        matches!(tool("m",false)?, E::ToolActivity{kind:ToolKind::Mcp,name,input:Some(i),..} if name=="read" && i.contains("doc.typ"))
     );
     assert!(matches!(tool("c",false)?, E::ToolActivity{output:Some(o),..} if o=="stdout\nstderr"));
     assert!(
-        matches!(tool("c",true)?, E::ToolActivity{output:Some(o),exit_code:Some(17),status:Some(status),..} if o=="stdout\nstderr\n" && status=="failed")
+        matches!(tool("c",true)?, E::ToolActivity{kind:ToolKind::Execute,cwd:Some(cwd),input:Some(args),output:Some(o),exit_code:Some(17),status:Some(status),..} if cwd=="/work" && args.contains("cargo test") && !args.contains("/work") && o=="stdout\nstderr\n" && status=="failed")
     );
     assert!(
         matches!(tool("m",true)?, E::ToolActivity{output:Some(o),exit_code:None,..} if o.contains("ok") && o.contains("lines"))
@@ -964,9 +1157,28 @@ fn codex_tool_snapshots_stream_by_item_and_bound_output() -> io::Result<()> {
     assert!(
         matches!(tool("err",true)?, E::ToolActivity{output:Some(o),..} if o.contains("missing file"))
     );
-    assert!(matches!(tool("w",true)?, E::ToolActivity{input:Some(i),..} if i=="Typst tables"));
     assert!(
-        matches!(tool("f",true)?, E::ToolActivity{detail,output:Some(o),..} if detail=="doc.typ" && o.contains("add") && o.contains("+first"))
+        matches!(tool("w",true)?, E::ToolActivity{kind:ToolKind::Web,input:Some(i),..} if i=="Typst tables")
+    );
+    assert!(
+        matches!(tool("f",true)?, E::ToolActivity{kind:ToolKind::Edit,detail,locations,diff:Some(diff),output:Some(output),..} if detail=="doc.typ" && locations==[ToolLocation{path:"doc.typ".into(),line:None}] && diff.contains("+first") && output.contains("add"))
+    );
+    assert_bounded_tool_diff(tool("large-diff", true)?, "中");
+    assert!(
+        matches!(tool("agent",true)?, E::ToolActivity{kind:ToolKind::Agent,name,..} if name=="spawnAgent")
+    );
+    assert!(
+        matches!(tool("view",true)?, E::ToolActivity{kind:ToolKind::Image,detail,..} if detail=="diagram.png")
+    );
+    assert!(matches!(
+        tool("generate", true)?,
+        E::ToolActivity {
+            kind: ToolKind::Image,
+            ..
+        }
+    ));
+    assert!(
+        matches!(tool("dynamic",true)?, E::ToolActivity{kind:ToolKind::Other,name,input:Some(i),output:Some(o),..} if name=="lookup" && i.contains("doc.typ") && o.contains("indexed"))
     );
     tool("b", false)?;
     tool("b", false)?;
@@ -1051,6 +1263,7 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
     send(&s, prompt("first"))?;
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
     assert_eq!(next(&s)?, E::ThinkingDelta("thinking".into()));
+    assert_eq!(next(&s)?, E::ThinkingCompleted);
     let E::ApprovalRequested(a) = next(&s)? else {
         panic!("approval")
     };
@@ -1136,7 +1349,9 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
 >
 {"id":6,"result":{"turn":{"id":"a"}}}
 {"method":"turn/started","params":{"threadId":"t","turn":{"id":"a"}}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t","turnId":"a","itemId":"approve-thought","summaryIndex":0,"delta":"approval thought"}}
 {"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"t","turnId":"a","command":"ls"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"t","turnId":"a","itemId":"question-thought","summaryIndex":0,"delta":"question thought"}}
 {"id":"ask","method":"item/tool/requestUserInput","params":{"threadId":"t","turnId":"a","questions":[{"id":"first","question":"title?","options":[{"label":"book"}]},{"id":"second","question":"body?"}]}}
 >
 >
@@ -1222,12 +1437,14 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
             turn_id: Some("a".into())
         }
     );
+    assert_thinking(&s, "approval thought")?;
     let E::ApprovalRequested(a) = next(&s)? else {
         panic!("approval")
     };
     assert_eq!(a.title, ApprovalTitle::Command);
     assert_eq!(a.options[0].label, ApprovalAction::Allow);
     assert_eq!(a.options[1].label, ApprovalAction::Deny);
+    assert_thinking(&s, "question thought")?;
     let E::QuestionRequested(q) = next(&s)? else {
         panic!("question")
     };
@@ -1264,6 +1481,7 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
         );
     }
     assert_eq!(next(&s)?, E::ThinkingDelta("summary".into()));
+    assert_eq!(next(&s)?, E::ThinkingCompleted);
     assert_eq!(next(&s)?, E::TextDelta("ok".into()));
     assert!(matches!(next(&s)?,E::UsageUpdated(u) if u.percent==Some(20.0)));
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
@@ -2105,6 +2323,7 @@ fn codex_skill_inputs_only_use_the_current_prompt() -> io::Result<()> {
             &s,
             C::SendPrompt {
                 prompt: prompt.into(),
+                images: vec![],
                 prior_context: Some(history.into()),
                 contexts: vec![],
                 quotes: vec![],

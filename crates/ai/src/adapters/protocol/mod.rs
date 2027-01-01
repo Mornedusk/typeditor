@@ -43,11 +43,11 @@ const INPUT_STALL_LIMIT: Duration = Duration::from_secs(2);
 const COMMAND_CAPACITY: usize = 32;
 const CHUNK: usize = 8192;
 const SPILL_CHUNKS: usize = jsonrpc::MAX_FRAME_BYTES / CHUNK;
-// A full UTF-8 frame, the previous batch, separator, start and usage
-// events, and up to two command-channel batches during one stall.
+// A full UTF-8 frame, the previous batch, separator, reasoning completion,
+// start and usage events, and up to two command-channel batches during one stall.
 const DELIVERY_EVENTS: usize = jsonrpc::MAX_FRAME_BYTES
     .div_ceil(CHUNK - (char::MAX.len_utf8() - 1))
-    + 4
+    + 5
     + 2 * COMMAND_CAPACITY;
 // One full frame plus the previous delta batch with String growth.
 const DELIVERY_BYTES: usize = jsonrpc::MAX_FRAME_BYTES + 2 * CHUNK;
@@ -120,6 +120,7 @@ pub(super) fn open(
         pid: session.pid.clone(),
         queued: VecDeque::new(),
         batch: None,
+        thinking_open: false,
         delivery: Delivery::default(),
         delivery_budget: Some(COMMAND_CAPACITY),
         overflow_pending: false,
@@ -165,6 +166,7 @@ struct Ui {
     pid: Arc<AtomicU32>,
     queued: VecDeque<Cmd>,
     batch: Option<(Instant, Event)>,
+    thinking_open: bool,
     delivery: Delivery,
     delivery_budget: Option<usize>,
     overflow_pending: bool,
@@ -178,6 +180,7 @@ impl Ui {
     fn rejected(&mut self, cmd: Cmd, message: AiError) -> Result<()> {
         let option_id = match cmd {
             Cmd::SetConfigOption { option_id, .. } => Some(option_id),
+            Cmd::SteerTurn { .. } => return self.emit(Event::SteerRejected(message)),
             _ => None,
         };
         self.command_error(option_id, message)
@@ -196,6 +199,9 @@ impl Ui {
         }
         if let Some((_, event)) = self.batch.take() {
             self.send_terminal(event);
+        }
+        if std::mem::take(&mut self.thinking_open) {
+            self.send_terminal(Event::ThinkingCompleted);
         }
         if let Some(error) = result.err().and_then(Fault::error) {
             self.send_terminal(Event::Error(error));
@@ -382,7 +388,9 @@ impl Ui {
                     if cmd == Cmd::CancelTurn {
                         self.delivery_budget = None;
                         self.delivery.discard_deltas();
-                        self.batch = None;
+                        if matches!(self.batch, Some((_, Event::TextDelta(_)))) {
+                            self.batch = None;
+                        }
                     } else if let Some(budget) = &mut self.delivery_budget {
                         *budget = budget.saturating_sub(1);
                     }
@@ -426,8 +434,30 @@ impl Ui {
     }
 
     fn emit(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::ThinkingCompleted => return self.complete_thinking(),
+            Event::TextDelta(_)
+            | Event::ToolActivity { .. }
+            | Event::ApprovalRequested(_)
+            | Event::QuestionRequested(_)
+            | Event::TurnStarted { .. }
+            | Event::TurnCompleted { .. }
+            | Event::TurnCancelled
+            | Event::Error(_)
+            | Event::Disconnected(_) => self.complete_thinking()?,
+            _ => {}
+        }
         self.flush()?;
         self.send(event)
+    }
+
+    fn complete_thinking(&mut self) -> Result<()> {
+        if self.thinking_open {
+            self.flush()?;
+            self.send(Event::ThinkingCompleted)?;
+            self.thinking_open = false;
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -438,6 +468,12 @@ impl Ui {
     }
 
     fn delta(&mut self, mut text: &str, thinking: bool) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if !thinking {
+            self.complete_thinking()?;
+        }
         while !text.is_empty() {
             let n = text.floor_char_boundary(CHUNK.min(text.len()));
             let part = &text[..n];
@@ -456,6 +492,7 @@ impl Ui {
                         Event::TextDelta(part.into())
                     };
                     self.batch = Some((Instant::now() + BATCH_INTERVAL, event));
+                    self.thinking_open |= thinking;
                 }
             }
             text = &text[n..];
@@ -495,13 +532,15 @@ impl Delivery {
     }
 
     fn discard_deltas(&mut self) {
+        // Keep reasoning deltas paired with their completion, including
+        // phases whose earlier chunks may already be visible.
         self.events.retain(|(event, bytes)| {
             if matches!(
                 event,
                 Event::TextDelta(_)
-                    | Event::ThinkingDelta(_)
                     | Event::ToolActivity { .. }
                     | Event::UsageUpdated(_)
+                    | Event::PlanUpdated(_)
             ) {
                 self.bytes -= bytes;
                 false
@@ -561,8 +600,10 @@ fn event_heap_bytes(event: &Event) -> usize {
         }),
         Event::TurnStarted { turn_id } => optional(turn_id),
         Event::TurnCompleted { session_id } => optional(session_id),
+        Event::SteerAccepted { turn_id } => turn_id.capacity(),
         Event::CommandError { option_id, .. } => optional(option_id),
         Event::TextDelta(text) | Event::ThinkingDelta(text) => text.capacity(),
+        Event::PlanUpdated(steps) => array(steps, |step| step.content.capacity()),
         Event::ToolActivity {
             call_id,
             name,
@@ -570,6 +611,9 @@ fn event_heap_bytes(event: &Event) -> usize {
             status,
             input,
             output,
+            cwd,
+            locations,
+            diff,
             ..
         } => {
             optional(call_id)
@@ -578,6 +622,9 @@ fn event_heap_bytes(event: &Event) -> usize {
                 + optional(status)
                 + optional(input)
                 + optional(output)
+                + optional(cwd)
+                + array(locations, |location| location.path.capacity())
+                + optional(diff)
         }
         Event::ProposedEdit {
             file,
@@ -611,7 +658,9 @@ fn event_heap_bytes(event: &Event) -> usize {
                 })
         }
         Event::UsageUpdated(_)
+        | Event::ThinkingCompleted
         | Event::TurnCancelled
+        | Event::SteerRejected(_)
         | Event::SessionSwitchFailed(_)
         | Event::InterruptRejected(_)
         | Event::Error(_)
@@ -639,6 +688,9 @@ impl Thinking {
     ) -> Result<()> {
         if text.is_empty() {
             return Ok(());
+        }
+        if !ui.thinking_open {
+            *self = Self::default();
         }
         let id = &id[..id.floor_char_boundary(512.min(id.len()))];
         if self.interrupted
@@ -937,6 +989,7 @@ mod tests {
                 pid: Arc::default(),
                 queued: VecDeque::new(),
                 batch: None,
+                thinking_open: false,
                 delivery: Delivery::default(),
                 delivery_budget: Some(COMMAND_CAPACITY),
                 overflow_pending: false,
@@ -1128,6 +1181,7 @@ mod tests {
                 prior_context: None,
                 contexts: Vec::new(),
                 quotes: Vec::new(),
+                images: Vec::new(),
             })
             .expect("send earlier prompt");
         overflow.send(()).expect("signal overflow");
@@ -1151,12 +1205,156 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_stays_open_across_timer_flush_chunks_and_auxiliary_events() -> Result<()> {
+        let (_commands, _overflow, mut ui, events) = ui();
+        let mut thinking = Thinking::default();
+        thinking.push(&mut ui, "first", "first", None, false)?;
+        if let Some((deadline, _)) = &mut ui.batch {
+            *deadline = Instant::now();
+            assert!(matches!(ui.step(None, true), Ok(Dispatch::Timer)));
+        }
+        assert_eq!(events.try_recv(), Ok(Event::ThinkingDelta("first".into())));
+        assert!(ui.batch.is_none());
+
+        let chunk = "x".repeat(CHUNK);
+        thinking.push(&mut ui, &chunk, "first", None, false)?;
+        thinking.push(&mut ui, "tail", "first", None, false)?;
+        ui.emit(Event::PlanUpdated(Vec::new()))?;
+        ui.emit(Event::SteerRejected(AiError::RequestFailed))?;
+        ui.emit(jsonrpc::usage(20, 100))?;
+        ui.delta("", false)?;
+        assert_eq!(events.try_recv(), Ok(Event::ThinkingDelta(chunk)));
+        for event in [
+            Event::ThinkingDelta("tail".into()),
+            Event::PlanUpdated(Vec::new()),
+            Event::SteerRejected(AiError::RequestFailed),
+            jsonrpc::usage(20, 100),
+        ] {
+            assert_eq!(ui.delivery.pop_front(), Some(event));
+        }
+        assert_eq!(ui.delivery.pop_front(), None);
+
+        ui.delta("answer", false)?;
+        assert_eq!(events.try_recv(), Ok(Event::ThinkingCompleted));
+        ui.flush()?;
+        assert_eq!(events.try_recv(), Ok(Event::TextDelta("answer".into())));
+
+        thinking.push(&mut ui, "second", "second", None, false)?;
+        ui.emit(Event::TurnCompleted { session_id: None })?;
+        assert_eq!(events.try_recv(), Ok(Event::ThinkingDelta("second".into())));
+        assert_eq!(ui.delivery.pop_front(), Some(Event::ThinkingCompleted));
+        assert_eq!(
+            ui.delivery.pop_front(),
+            Some(Event::TurnCompleted { session_id: None })
+        );
+        ui.emit(Event::ThinkingCompleted)?;
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_cancel_preserves_pending_reasoning_and_its_completion() -> Result<()> {
+        let (_commands, overflow, mut ui, events) = ui();
+        let blocking_event = Event::CommandsUpdated(Vec::new());
+        ui.events.send(blocking_event.clone()).expect("fill sink");
+        ui.delta("first", true)?;
+        let question = Event::QuestionRequested(crate::QuestionRequest {
+            request_id: "question".into(),
+            prompt: "Continue?".into(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_custom: true,
+        });
+        ui.emit(question.clone())?;
+        ui.delta("second", true)?;
+        overflow.send(()).expect("signal cancel");
+        assert!(matches!(
+            ui.step(None, true),
+            Ok(Dispatch::Command(Cmd::CancelTurn))
+        ));
+        ui.emit(Event::TurnCancelled)?;
+
+        assert_eq!(events.try_recv(), Ok(blocking_event));
+        for event in [
+            Event::ThinkingDelta("first".into()),
+            Event::ThinkingCompleted,
+            question,
+            Event::ThinkingDelta("second".into()),
+            Event::ThinkingCompleted,
+            Event::TurnCancelled,
+        ] {
+            assert_eq!(ui.delivery.pop_front(), Some(event));
+        }
+        assert_eq!(ui.delivery.pop_front(), None);
+        assert_eq!(ui.delivery.bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_charges_plan_tool_metadata_and_steer_ids() -> Result<()> {
+        let mut steps = Vec::with_capacity(4);
+        steps.push(crate::PlanStep {
+            content: String::with_capacity(64),
+            status: crate::PlanStepStatus::InProgress,
+        });
+        let plan_bytes =
+            steps.capacity() * size_of::<crate::PlanStep>() + steps[0].content.capacity();
+        let plan = Event::PlanUpdated(steps);
+        assert_eq!(event_heap_bytes(&plan), plan_bytes);
+
+        let mut locations = Vec::with_capacity(2);
+        locations.push(crate::ToolLocation {
+            path: String::with_capacity(32),
+            line: Some(1),
+        });
+        let cwd = String::with_capacity(64);
+        let diff = String::with_capacity(DELIVERY_BYTES);
+        let tool_bytes = locations.capacity() * size_of::<crate::ToolLocation>()
+            + locations[0].path.capacity()
+            + cwd.capacity()
+            + diff.capacity();
+        let tool = Event::ToolActivity {
+            call_id: None,
+            name: String::new(),
+            detail: String::new(),
+            done: true,
+            status: None,
+            input: None,
+            output: None,
+            exit_code: None,
+            kind: crate::ToolKind::Edit,
+            cwd: Some(cwd),
+            locations,
+            diff: Some(diff),
+        };
+        assert_eq!(event_heap_bytes(&tool), tool_bytes);
+        let turn_id = String::with_capacity(16);
+        let steer_bytes = turn_id.capacity();
+        let steer = Event::SteerAccepted { turn_id };
+        let mut delivery = Delivery::default();
+        delivery.push(steer)?;
+        delivery.push(plan)?;
+        assert_eq!(delivery.bytes, steer_bytes + plan_bytes);
+        assert!(matches!(
+            delivery.push(tool),
+            Err(Fault::Local(AiError::QueueFull))
+        ));
+        delivery.discard_deltas();
+        assert_eq!(delivery.bytes, steer_bytes);
+        assert!(matches!(
+            delivery.pop_front(),
+            Some(Event::SteerAccepted { .. })
+        ));
+        assert_eq!(delivery.bytes, 0);
+        Ok(())
+    }
+
+    #[test]
     fn explicit_shutdown_delivers_terminal_event_after_backpressure() {
         let (commands, _overflow, mut ui, events) = ui();
         ui.events
             .send(Event::TurnCancelled)
             .expect("fill event queue");
-        ui.batch = Some((Instant::now(), Event::TextDelta("batched".into())));
         commands.send(Cmd::Shutdown).expect("send shutdown");
 
         let (stopped, acknowledged) = bounded(1);
@@ -1164,6 +1362,7 @@ mod tests {
             scope.spawn(move || {
                 ui.emit(Event::SessionsListed(Vec::new()))
                     .expect("stage critical event");
+                ui.delta("batched", true).expect("stage reasoning");
                 let result = ui.deliver(None, false).map(|_| ());
                 assert!(matches!(result, Err(Fault::Stop)));
                 stopped.send(()).expect("acknowledge shutdown");
@@ -1175,12 +1374,13 @@ mod tests {
             assert_eq!(events.recv_timeout(WAIT), Ok(Event::TurnCancelled));
             assert_eq!(
                 events.recv_timeout(WAIT),
-                Ok(Event::TextDelta("batched".into()))
+                Ok(Event::SessionsListed(Vec::new()))
             );
             assert_eq!(
                 events.recv_timeout(WAIT),
-                Ok(Event::SessionsListed(Vec::new()))
+                Ok(Event::ThinkingDelta("batched".into()))
             );
+            assert_eq!(events.recv_timeout(WAIT), Ok(Event::ThinkingCompleted));
             assert_eq!(events.recv_timeout(WAIT), Ok(Event::Disconnected(None)));
             drop(commands);
         });

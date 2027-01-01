@@ -164,7 +164,7 @@ impl Diff {
     }
 
     #[cfg(feature = "desktop")]
-    fn ai_active(&self) -> bool {
+    pub(super) fn ai_active(&self) -> bool {
         matches!(
             self.comparison,
             Some(Comparison {

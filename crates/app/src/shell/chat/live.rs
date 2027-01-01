@@ -845,6 +845,11 @@ impl Workbench {
                 let retry_followup =
                     self.assistant.chat.followups.blocked && !self.live.deferred_options.is_empty();
                 let snap = &mut self.live.snapshot;
+                for option in &options {
+                    if snap.pending.get(&option.id) == Some(&option.current_value) {
+                        snap.pending.remove(&option.id);
+                    }
+                }
                 if snap.options != options {
                     if let Some(name) = snap.confirmed_model_change(&options, &self.tr) {
                         self.assistant
@@ -854,7 +859,6 @@ impl Workbench {
                     snap.revision += 1;
                     snap.options = options;
                 }
-                snap.pending.clear();
                 self.live.deferred_options.retain(|id, value| {
                     snap.options
                         .iter()
@@ -1735,6 +1739,14 @@ fn deferred_options_flush_model_first_before_the_queued_prompt() {
             assert_eq!(s.live.deferred_value("fast"), None);
             assert_eq!(s.live.snapshot.pending["fast"], "on");
             let options = s.live.snapshot.options.clone();
+            let mut acknowledged = options.clone();
+            acknowledged
+                .iter_mut()
+                .find(|o| o.id == "fast")
+                .unwrap()
+                .current_value = "on".into();
+            s.consume(Ev::ConfigOptionsUpdated(acknowledged), w, cx);
+            // Restore the peer's initial value for the choices made during the turn.
             s.consume(Ev::ConfigOptionsUpdated(options), w, cx);
             submit_test_prompt(s, "first", w, cx);
             rx
@@ -1932,6 +1944,62 @@ fn local_stop_keeps_a_staged_option_until_the_pending_choice_is_acknowledged() {
             );
             assert!(s.live.deferred_options.is_empty());
             assert!(rx.is_empty());
+        })
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn config_snapshot_only_acknowledges_matching_pending_choices() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.test_live(w, cx);
+            let rx = s.live.test_commands.as_ref().unwrap().clone();
+            let generation = s.live.generation;
+            for id in ["model", "effort"] {
+                s.choose_live(generation, id.into(), "on".into());
+                assert!(
+                    matches!(rx.try_recv(), Ok(Cmd::SetConfigOption { option_id, value })
+                    if option_id == id && value == "on")
+                );
+                assert_eq!(s.live.snapshot.pending[id], "on");
+            }
+
+            let mut options = s.live.snapshot.options.clone();
+            options
+                .iter_mut()
+                .find(|o| o.id == "model")
+                .unwrap()
+                .current_value = "on".into();
+            s.consume(Ev::ConfigOptionsUpdated(options.clone()), w, cx);
+            assert!(!s.live.snapshot.pending.contains_key("model"));
+            assert_eq!(s.live.snapshot.pending["effort"], "on");
+            s.choose_live(generation, "effort".into(), "off".into());
+            assert!(rx.is_empty());
+
+            let mut without_effort = options.clone();
+            without_effort.retain(|o| o.id != "effort");
+            s.consume(Ev::ConfigOptionsUpdated(without_effort), w, cx);
+            assert_eq!(s.live.snapshot.pending["effort"], "on");
+
+            options
+                .iter_mut()
+                .find(|o| o.id == "effort")
+                .unwrap()
+                .current_value = "on".into();
+            s.consume(Ev::ConfigOptionsUpdated(options), w, cx);
+            assert!(s.live.snapshot.pending.is_empty());
+            assert!(rx.is_empty());
+            s.choose_live(generation, "effort".into(), "off".into());
+            assert!(
+                matches!(rx.try_recv(), Ok(Cmd::SetConfigOption { option_id, value })
+                if option_id == "effort" && value == "off")
+            );
+            assert_eq!(s.live.snapshot.pending["effort"], "off");
         })
     });
     app.quit();

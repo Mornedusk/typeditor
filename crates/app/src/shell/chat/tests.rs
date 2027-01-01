@@ -3385,8 +3385,72 @@ fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
     assert_review_text(&marked, &[], &["OldPending"], &["FreshPending"]);
     assert!(!preview_text(&marked.before).contains("NewPending"));
     assert!(!preview_text(&marked.after).contains("NewPending"));
+    let pending = v.update(|_, cx| {
+        let s = shell.read(cx);
+        let [pending] = s.session.ai_changes.files[&main].hunks.as_slice() else {
+            panic!("expected one pending review hunk");
+        };
+        pending.clone()
+    });
+    let (band_id, link) = single_hunk_band(&marked, &main, pending.id);
+    assert_eq!(link.line_hint_utf8, pending.current_utf8.start);
+    let expected_hunks = std::slice::from_ref(&pending);
+
+    let assert_stale_band_events_ignored = |v: &mut VisualTestContext| {
+        let (selection, notice) = v.update(|_, cx| {
+            assert!(!shell.read(cx).ai_review_pending());
+            (editor.read(cx).selection(), shell.read(cx).overlay.notice)
+        });
+        assert_ne!(selection.head_utf8, link.line_hint_utf8);
+        for event in [
+            CanvasEvent::ReviewBandAction {
+                band_id,
+                hunks: vec![link.clone()],
+                action: BandReviewAction::Keep,
+            },
+            CanvasEvent::ReviewBandAction {
+                band_id,
+                hunks: vec![link.clone()],
+                action: BandReviewAction::Revert,
+            },
+            CanvasEvent::JumpToBandHunk {
+                path: link.path.clone(),
+                byte_offset: link.line_hint_utf8,
+            },
+        ] {
+            emit_review_event(v, &shell, event);
+            v.update(|_, cx| {
+                let s = shell.read(cx);
+                let e = editor.read(cx);
+                assert!(!s.ai_review_pending());
+                assert_eq!(
+                    s.session.ai_changes.files[&main].hunks.as_slice(),
+                    expected_hunks
+                );
+                assert_eq!(e.applied_diff_hunks(), expected_hunks);
+                assert_eq!(e.snapshot(), fresh.as_str());
+                assert_eq!(e.selection(), selection);
+                assert_eq!(s.overlay.notice, notice);
+            });
+        }
+    };
 
     click_chat(&mut v, "preview-overlay-exit");
+    assert_live_mode(&mut v, 1);
+    v.update(|w, cx| editor.update(cx, |e, cx| e.select_range(0..0, w, cx)));
+    v.run_until_parked();
+    assert_stale_band_events_ignored(&mut v);
+
+    let baseline = dir.0.join("src").join("chapter.typ");
+    v.update(|w, cx| shell.update(cx, |s, cx| s.start_diff(baseline, w, cx)));
+    v.run_until_parked();
+    let manual = review_input(&mut v, &shell);
+    assert!(plan_links(&manual).next().is_none());
+    assert_stale_band_events_ignored(&mut v);
+    assert_same_review(&manual, &review_input(&mut v, &shell));
+    click_chat(&mut v, "preview-overlay-exit");
+    assert_live_mode(&mut v, 1);
+
     v.update(|w, cx| shell.update(cx, |s, cx| s.ai_checkpoint(1, w, cx)));
     wait_for_chat_peer(&mut v, &shell, "next checkpoint settled", |s| {
         !s.ai_review_pending()

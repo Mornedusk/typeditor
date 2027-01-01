@@ -1179,6 +1179,13 @@ impl Workbench {
                 if s.session.canvas.as_ref() != Some(v) {
                     return;
                 }
+                if matches!(
+                    event,
+                    CanvasEvent::ReviewBandAction { .. } | CanvasEvent::JumpToBandHunk { .. }
+                ) && !(v.read(cx).visual_diff_active() && s.session.diff.ai_active())
+                {
+                    return;
+                }
                 match event {
                     CanvasEvent::Source {
                         intent: AppIntent::JumpToSource(loc),

@@ -171,16 +171,20 @@ pub(super) fn paint_text(
     );
 }
 
+fn strike_bytes(
+    mut leading: impl Iterator<Item = (usize, char)>,
+    mut trailing: impl Iterator<Item = (usize, char)>,
+) -> Option<Range<usize>> {
+    let (start, _) = leading.find(|(_, ch)| !ch.is_whitespace())?;
+    let (last, ch) = trailing.find(|(_, ch)| !ch.is_whitespace())?;
+    Some(start..last + ch.len_utf8())
+}
+
 fn deleted_strike_span(line: &ShapedLine) -> Option<Range<Pixels>> {
     let text = line.text.as_str();
-    let leading_trimmed = text.trim_start();
-    let trimmed = leading_trimmed.trim_end();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let start = text.len() - leading_trimmed.len();
-    let left = line.x_for_index(start);
-    let right = line.x_for_index(start + trimmed.len());
+    let bytes = strike_bytes(text.char_indices(), text.char_indices().rev())?;
+    let left = line.x_for_index(bytes.start);
+    let right = line.x_for_index(bytes.end);
     (left < right).then_some(left..right)
 }
 
@@ -973,9 +977,20 @@ impl<'a> ContentPaint<'a> {
         let shift = &self.shift;
         let accent = self.accent;
         for h in hunks {
-            fragments(row, &h.replace_utf8, |l, w| {
-                self.paint_strike(x + px(l), px(w), baseline, window);
-            });
+            let start = row.source.start.max(h.replace_utf8.start);
+            let end = row.source.end.min(h.replace_utf8.end);
+            if start >= end {
+                continue;
+            }
+            let text = self.committed.slice(start..end);
+            if let Some(bytes) = strike_bytes(
+                text.char_indices(),
+                text.char_indices_at(text.len()).reversed(),
+            ) {
+                fragments(row, &(start + bytes.start..start + bytes.end), |l, w| {
+                    self.paint_strike(x + px(l), px(w), baseline, window);
+                });
+            }
         }
         if let Some(marked) = self.marked {
             fragments(row, marked, |l, w| {

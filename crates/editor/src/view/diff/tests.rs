@@ -528,38 +528,68 @@ fn applied_review_strikes_trimmed_deleted_ink_and_clip_at_the_viewport() {
 
 #[test]
 fn proposed_review_strikes_the_source_deletion_in_both_themes() {
-    let (_app, mut visual, editor) = mounted("prefix obsolete suffix\nnext\n");
-    let deletion = "prefix ".len().."prefix obsolete".len();
-    for mode in [ThemeMode::Light, ThemeMode::Dark] {
-        visual.update(|_, cx| {
-            editor.update(cx, |v, cx| {
-                v.set_theme(&Theme::new(mode), cx);
-                v.set_inline_diff(
-                    vec![InlineDiffHunk {
-                        id: 1,
-                        replace_utf8: deletion.clone(),
-                        inserted: "replacement".into(),
-                    }],
-                    cx,
-                );
+    let plain = "prefix ".len().."prefix obsolete".len();
+    let prefix = "prefix";
+    let leading = "  \t\u{2003}";
+    let ink = "obsolete";
+    let trailing = "\u{00a0}\t ";
+    let padded = format!("{prefix}{leading}{ink}{trailing}suffix\nnext\n");
+    let start = prefix.len();
+    let ink_start = start + leading.len();
+    let ink_end = ink_start + ink.len();
+    for (source, deletion, inserted, strike) in [
+        (
+            "prefix obsolete suffix\nnext\n",
+            plain.clone(),
+            "replacement",
+            Some(plain),
+        ),
+        (padded.as_str(), start..start + 2, "", None),
+        (padded.as_str(), start + 2..start + 3, "", None),
+        (
+            padded.as_str(),
+            start..ink_end + trailing.len(),
+            "",
+            Some(ink_start..ink_end),
+        ),
+    ] {
+        let (_app, mut visual, editor) = mounted(source);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            visual.update(|_, cx| {
+                editor.update(cx, |v, cx| {
+                    v.set_theme(&Theme::new(mode), cx);
+                    v.set_inline_diff(
+                        vec![InlineDiffHunk {
+                            id: 1,
+                            replace_utf8: deletion.clone(),
+                            inserted: inserted.into(),
+                        }],
+                        cx,
+                    );
+                });
             });
-        });
-        visual.run_until_parked();
-        visual.update(|w, cx| {
-            let v = editor.read(cx);
-            let row = v
-                .projection
-                .rows()
-                .find(|(r, _)| r.kind == RowKind::Source && r.lines.start == 0)
-                .expect("source row under review");
-            let piece = row
-                .0
-                .pieces
-                .iter()
-                .find(|p| p.source.start <= deletion.start && deletion.end <= p.source.end)
-                .expect("source piece containing the deletion");
-            let bytes = deletion.start - piece.source.start..deletion.end - piece.source.start;
-            assert_review_strikes(w, v, &[strike_bounds(v, row, piece, bytes)]);
-        });
+            visual.run_until_parked();
+            visual.update(|w, cx| {
+                let v = editor.read(cx);
+                assert_eq!(v.inline_diff_hunks()[0].replace_utf8, deletion);
+                if let Some(strike) = &strike {
+                    let row = v
+                        .projection
+                        .rows()
+                        .find(|(r, _)| r.kind == RowKind::Source && r.lines.start == 0)
+                        .expect("source row under review");
+                    let piece = row
+                        .0
+                        .pieces
+                        .iter()
+                        .find(|p| p.source.start <= strike.start && strike.end <= p.source.end)
+                        .expect("source piece containing the deleted ink");
+                    let bytes = strike.start - piece.source.start..strike.end - piece.source.start;
+                    assert_review_strikes(w, v, &[strike_bounds(v, row, piece, bytes)]);
+                } else {
+                    assert_review_strikes(w, v, &[]);
+                }
+            });
+        }
     }
 }

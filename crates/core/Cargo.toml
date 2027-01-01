@@ -54,6 +54,7 @@ memchr.workspace = true
 memmap2 = { workspace = true, optional = true }
 regex.workspace = true
 serde_json.workspace = true
+similar.workspace = true
 
 [dev-dependencies]
 # Compiler tests load embedded fonts without a VFS.

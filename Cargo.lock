@@ -1099,6 +1099,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d1275808335c5583ea45a4141d631dafcb36b79fa8a5e10b00e356b6af3e08a"
 
 [[package]]
+name = "chrono"
+version = "0.4.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+dependencies = [
+ "iana-time-zone",
+ "js-sys",
+ "num-traits",
+ "wasm-bindgen",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3493,6 +3506,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45f2b4f6b5da34d400d4c112eadcc14512cc5d04307a8eee182586d9bebd7ce6"
 
 [[package]]
+name = "iana-time-zone"
+version = "0.1.65"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
+dependencies = [
+ "android_system_properties",
+ "core-foundation-sys",
+ "iana-time-zone-haiku",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "iana-time-zone-haiku"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "icu_collator"
 version = "2.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5651,6 +5688,7 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
 dependencies = [
+ "phf_macros 0.11.3",
  "phf_shared 0.11.3",
 ]
 
@@ -5660,7 +5698,7 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1562dc717473dbaa4c1f85a36410e03c047b2e7df7f45ee938fbef64ae7fadf"
 dependencies = [
- "phf_macros",
+ "phf_macros 0.13.1",
  "phf_shared 0.13.1",
  "serde",
 ]
@@ -5693,6 +5731,19 @@ checksum = "135ace3a761e564ec88c03a77317a7c6b80bb7f7135ef2544dbe054243b89737"
 dependencies = [
  "fastrand",
  "phf_shared 0.13.1",
+]
+
+[[package]]
+name = "phf_macros"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f84ac04429c13a7ff43785d75ad27569f2951ce0ffd30a3321230db2fc727216"
+dependencies = [
+ "phf_generator 0.11.3",
+ "phf_shared 0.11.3",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7963,6 +8014,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tylax"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "145d65de1d49c044ae64c664edf034f4956c17dbddaa0cf2fad3afea85400672"
+dependencies = [
+ "chrono",
+ "fxhash",
+ "globset",
+ "indexmap",
+ "lazy_static",
+ "mitex",
+ "mitex-parser",
+ "mitex-spec",
+ "mitex-spec-gen",
+ "phf 0.11.3",
+ "regex",
+ "rowan",
+ "typst-syntax 0.14.2",
+]
+
+[[package]]
 name = "typed-arena"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8011,7 +8083,7 @@ dependencies = [
  "typeditor-sidebar",
  "typeditor-theme",
  "typst",
- "typst-syntax",
+ "typst-syntax 0.15.1",
  "unicode-segmentation",
  "url",
 ]
@@ -8038,6 +8110,7 @@ dependencies = [
  "rpds",
  "serde",
  "serde_json",
+ "similar",
  "sysinfo 0.40.5",
  "tempfile",
  "thiserror 2.0.27",
@@ -8048,7 +8121,7 @@ dependencies = [
  "typst-ide",
  "typst-kit",
  "typst-layout",
- "typst-syntax",
+ "typst-syntax 0.15.1",
 ]
 
 [[package]]
@@ -8071,7 +8144,7 @@ dependencies = [
  "typst-ide",
  "typst-kit",
  "typst-render",
- "typst-syntax",
+ "typst-syntax 0.15.1",
  "typstyle-core",
  "unicode-segmentation",
  "unicode-width",
@@ -8087,6 +8160,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "tracing",
+ "tylax",
  "typeditor-core",
  "typst",
  "typst-layout",
@@ -8143,7 +8217,7 @@ dependencies = [
  "typeditor-theme",
  "typst-kit",
  "typst-library",
- "typst-syntax",
+ "typst-syntax 0.15.1",
 ]
 
 [[package]]
@@ -8179,9 +8253,9 @@ dependencies = [
  "typst-library",
  "typst-macros",
  "typst-realize",
- "typst-syntax",
- "typst-timing",
- "typst-utils",
+ "typst-syntax 0.15.1",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
 ]
 
 [[package]]
@@ -8207,9 +8281,9 @@ dependencies = [
  "toml 0.8.23",
  "typst-library",
  "typst-macros",
- "typst-syntax",
- "typst-timing",
- "typst-utils",
+ "typst-syntax 0.15.1",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
  "unicode-segmentation",
 ]
 
@@ -8230,9 +8304,9 @@ dependencies = [
  "typst-library",
  "typst-macros",
  "typst-svg",
- "typst-syntax",
- "typst-timing",
- "typst-utils",
+ "typst-syntax 0.15.1",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
  "unicode-math-class",
 ]
 
@@ -8251,7 +8325,7 @@ dependencies = [
  "typst-eval",
  "typst-html",
  "typst-layout",
- "typst-utils",
+ "typst-utils 0.15.1",
  "unscanny",
 ]
 
@@ -8277,9 +8351,9 @@ dependencies = [
  "tar",
  "typst-assets",
  "typst-library",
- "typst-syntax",
- "typst-timing",
- "typst-utils",
+ "typst-syntax 0.15.1",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
  "ureq",
  "url",
 ]
@@ -8311,9 +8385,9 @@ dependencies = [
  "typst-assets",
  "typst-library",
  "typst-macros",
- "typst-syntax",
- "typst-timing",
- "typst-utils",
+ "typst-syntax 0.15.1",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
  "unicode-bidi",
  "unicode-math-class",
  "unicode-script",
@@ -8374,9 +8448,9 @@ dependencies = [
  "typed-arena",
  "typst-assets",
  "typst-macros",
- "typst-syntax",
- "typst-timing",
- "typst-utils",
+ "typst-syntax 0.15.1",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
  "unicode-math-class",
  "unicode-normalization",
  "unicode-segmentation",
@@ -8423,9 +8497,9 @@ dependencies = [
  "typst-layout",
  "typst-library",
  "typst-macros",
- "typst-syntax",
- "typst-timing",
- "typst-utils",
+ "typst-syntax 0.15.1",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
 ]
 
 [[package]]
@@ -8442,9 +8516,9 @@ dependencies = [
  "typst-html",
  "typst-library",
  "typst-macros",
- "typst-syntax",
- "typst-timing",
- "typst-utils",
+ "typst-syntax 0.15.1",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
 ]
 
 [[package]]
@@ -8466,8 +8540,8 @@ dependencies = [
  "typst-layout",
  "typst-library",
  "typst-macros",
- "typst-timing",
- "typst-utils",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
 ]
 
 [[package]]
@@ -8492,9 +8566,28 @@ dependencies = [
  "typst-layout",
  "typst-library",
  "typst-macros",
- "typst-timing",
- "typst-utils",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
  "xmlwriter",
+]
+
+[[package]]
+name = "typst-syntax"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a95d9192060e23b1e491b0b94dff676acddc92a4d672aeb8ca3890a5a734e879"
+dependencies = [
+ "ecow",
+ "rustc-hash 2.1.5",
+ "serde",
+ "toml 0.8.23",
+ "typst-timing 0.14.2",
+ "typst-utils 0.14.2",
+ "unicode-ident",
+ "unicode-math-class",
+ "unicode-script",
+ "unicode-segmentation",
+ "unscanny",
 ]
 
 [[package]]
@@ -8507,13 +8600,24 @@ dependencies = [
  "rustc-hash 2.1.5",
  "serde",
  "toml 0.8.23",
- "typst-timing",
- "typst-utils",
+ "typst-timing 0.15.1",
+ "typst-utils 0.15.1",
  "unicode-ident",
  "unicode-math-class",
  "unicode-script",
  "unicode-segmentation",
  "unscanny",
+]
+
+[[package]]
+name = "typst-timing"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7be94f8faf19841b49574ef5c7fd7a12e2deb7c3d8deba5a596f35d2222024cd"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -8525,6 +8629,21 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "typst-utils"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3966c92e8fa48c7ce898130d07000d985f18206d92b250f0f939287fbccdee3"
+dependencies = [
+ "once_cell",
+ "portable-atomic",
+ "rayon",
+ "rustc-hash 2.1.5",
+ "siphasher",
+ "thin-vec",
+ "unicode-math-class",
 ]
 
 [[package]]
@@ -8557,7 +8676,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "smallvec",
  "thiserror 2.0.27",
- "typst-syntax",
+ "typst-syntax 0.15.1",
  "unicode-width",
 ]
 

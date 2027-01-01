@@ -24,13 +24,16 @@ impl<'a> HunkIndex<'a> {
     pub(super) fn new(hunks: &'a [SourceHunkRef]) -> Self {
         let mut index = Self::default();
         for hunk in hunks {
+            if hunk.baseline_utf8.start > hunk.baseline_utf8.end
+                || hunk.current_utf8.start > hunk.current_utf8.end
+            {
+                continue;
+            }
             for (side, range) in [
                 (&mut index.before, &hunk.baseline_utf8),
                 (&mut index.after, &hunk.current_utf8),
             ] {
-                if hunk.baseline_utf8.start <= hunk.baseline_utf8.end
-                    && hunk.current_utf8.start <= hunk.current_utf8.end
-                {
+                if !range.is_empty() {
                     side.entry(&hunk.path).or_default().starts.push(Hunk {
                         range,
                         source: hunk,
@@ -96,20 +99,20 @@ impl<'a> FileHunks<'a> {
         }
     }
 
-    fn visit(&self, range: &Range<usize>, mut visitor: impl FnMut(&'a SourceHunkRef, bool)) {
+    fn visit(&self, range: &Range<usize>, mut visitor: impl FnMut(&'a SourceHunkRef)) {
+        if range.is_empty() {
+            return;
+        }
         let end = self
             .starts
-            .partition_point(|hunk| hunk.range.start <= range.end);
+            .partition_point(|hunk| hunk.range.start < range.end);
         self.intersect(
             1,
             0,
             self.max_ends.len() / 2,
             end,
             range.start,
-            &mut |hunk| {
-                let overlaps = hunk.range.start.max(range.start) < hunk.range.end.min(range.end);
-                visitor(hunk.source, overlaps);
-            },
+            &mut visitor,
         );
     }
 
@@ -120,13 +123,13 @@ impl<'a> FileHunks<'a> {
         width: usize,
         end: usize,
         target_start: usize,
-        visitor: &mut impl FnMut(Hunk<'a>),
+        visitor: &mut impl FnMut(&'a SourceHunkRef),
     ) {
-        if start >= end || self.max_ends[node] < target_start {
+        if start >= end || self.max_ends[node] <= target_start {
             return;
         }
         if width == 1 {
-            visitor(self.starts[start]);
+            visitor(self.starts[start].source);
             return;
         }
         let half = width / 2;
@@ -165,7 +168,7 @@ impl<'a, 'b> SpanLinks<'a, 'b> {
             let Some((&path, hunks)) = self.hunks.get_key_value(path.as_path()) else {
                 continue;
             };
-            if range.start > range.end {
+            if range.start >= range.end {
                 continue;
             }
             let target = match &token.cluster {
@@ -177,17 +180,11 @@ impl<'a, 'b> SpanLinks<'a, 'b> {
                 _ => range.clone(),
             };
 
-            hunks.visit(&target, |hunk, overlaps| {
-                let selected = links.0.entry(path).or_default();
-                if !overlaps && selected.has_overlap {
-                    return;
-                }
-                if overlaps && !selected.has_overlap {
-                    selected.matches.clear();
-                    selected.has_overlap = true;
-                }
-                selected
-                    .matches
+            hunks.visit(&target, |hunk| {
+                links
+                    .0
+                    .entry(path)
+                    .or_default()
                     .entry(hunk.hunk_id)
                     .and_modify(|line| *line = (*line).min(hunk.current_utf8.start))
                     .or_insert(hunk.current_utf8.start);
@@ -197,25 +194,21 @@ impl<'a, 'b> SpanLinks<'a, 'b> {
 }
 
 #[derive(Default)]
-struct BandLinks<'a>(BTreeMap<&'a Path, PathLinks>);
-
-#[derive(Default)]
-struct PathLinks {
-    matches: BTreeMap<u64, usize>,
-    has_overlap: bool,
-}
+struct BandLinks<'a>(BTreeMap<&'a Path, BTreeMap<u64, usize>>);
 
 impl BandLinks<'_> {
     fn finish(self) -> Vec<BandHunkLink> {
         let mut result = Vec::new();
         for (path, links) in self.0 {
-            result.extend(links.matches.into_iter().map(|(hunk_id, line_hint_utf8)| {
-                BandHunkLink {
-                    path: path.to_path_buf(),
-                    hunk_id,
-                    line_hint_utf8,
-                }
-            }));
+            result.extend(
+                links
+                    .into_iter()
+                    .map(|(hunk_id, line_hint_utf8)| BandHunkLink {
+                        path: path.to_path_buf(),
+                        hunk_id,
+                        line_hint_utf8,
+                    }),
+            );
         }
         result
     }
@@ -228,16 +221,18 @@ mod tests {
     use typst_syntax::Source;
 
     #[test]
-    fn source_ranges_match_only_overlaps_and_direct_touches() {
+    fn source_ranges_match_only_strict_overlaps_on_each_side() {
         let path = PathBuf::from("main.typ");
         let hunks = [
             (0..0, 20..20),
             (1..3, 21..23),
             (3..3, 23..23),
             (3..5, 23..25),
-            (usize::MAX..usize::MAX, 25..25),
+            (usize::MAX - 2..usize::MAX, usize::MAX..usize::MAX),
             (5..6, Range { start: 26, end: 25 }),
             (Range { start: 7, end: 6 }, 26..27),
+            (2..2, 22..24),
+            (2..4, 22..22),
         ]
         .into_iter()
         .enumerate()
@@ -251,27 +246,31 @@ mod tests {
         let index = HunkIndex::new(&hunks);
         let matches = |file: &FileHunks<'_>, target| {
             let mut matches = Vec::new();
-            file.visit(&target, |hunk, overlaps| {
-                matches.push((hunk.hunk_id, overlaps));
+            file.visit(&target, |hunk| {
+                matches.push(hunk.hunk_id);
             });
             matches
         };
         let before = &index.before[path.as_path()];
         let after = &index.after[path.as_path()];
-        assert_eq!(matches(before, 0..0), [(0, false)]);
-        assert_eq!(matches(before, 2..2), [(1, false)]);
-        assert_eq!(matches(before, 3..3), [(1, false), (2, false), (3, false)]);
-        assert_eq!(matches(before, 2..4), [(1, true), (2, false), (3, true)]);
-        assert_eq!(matches(before, 5..5), [(3, false)]);
-        assert!(matches(before, 6..7).is_empty());
-        assert_eq!(matches(before, usize::MAX..usize::MAX), [(4, false)]);
+        assert!(matches(before, 0..1).is_empty());
+        assert!(matches(before, 5..6).is_empty());
+        assert!(matches(before, 2..2).is_empty());
+        assert!(matches(before, Range { start: 4, end: 2 }).is_empty());
+        assert_eq!(matches(before, 2..5), [1, 8, 3]);
+        assert_eq!(matches(before, 3..4), [8, 3]);
+        assert_eq!(matches(before, usize::MAX - 1..usize::MAX), [4]);
+        assert!(matches(before, usize::MAX..usize::MAX).is_empty());
         assert!(matches(after, 2..4).is_empty());
-        assert_eq!(matches(after, 24..25), [(3, true), (4, false)]);
+        assert!(matches(after, 20..21).is_empty());
+        assert!(matches(after, 25..26).is_empty());
+        assert_eq!(matches(after, 21..23), [1, 7]);
+        assert_eq!(matches(after, 23..24), [7, 3]);
         assert!(matches(after, 26..27).is_empty());
     }
 
     #[test]
-    fn cluster_ranges_prefer_half_open_overlaps_to_touches_per_file() {
+    fn cluster_ranges_keep_exact_matches_and_minimum_current_hint_per_path() {
         let a = PathBuf::from("a.typ");
         let b = PathBuf::from("b.typ");
         let hunks = [
@@ -308,15 +307,14 @@ mod tests {
             if span == root {
                 Some((a.clone(), 6..16))
             } else {
-                Some((b.clone(), 11..11))
+                Some((b.clone(), 11..12))
             }
         };
-        let mut old = SpanLinks::new(&resolver, &index.before);
-        let mut glyph = Token {
+        let glyph = Token {
             key: 0,
             page: 0,
             span: root,
-            cluster: None,
+            cluster: Some(4..7),
             mark: VisualMark {
                 kind: VisualMarkKind::Glyph,
                 rect_pt: RectPt {
@@ -327,12 +325,24 @@ mod tests {
                 },
             },
         };
-        glyph.cluster = Some(4..7);
+        for (path, range) in [
+            (&b, 11..11),
+            (&b, Range { start: 11, end: 10 }),
+            (&PathBuf::from("missing.typ"), 11..12),
+        ] {
+            let resolver = |_| Some((path.clone(), range.clone()));
+            let mut spans = SpanLinks::new(&resolver, &index.before);
+            let mut links = BandLinks::default();
+            spans.collect(std::slice::from_ref(&glyph), &mut links);
+            assert!(links.finish().is_empty());
+        }
+        let other_file = Token {
+            span: child,
+            cluster: Some(0..1),
+            ..glyph.clone()
+        };
         let mut links = BandLinks::default();
-        old.collect(&[glyph.clone(), glyph.clone()], &mut links);
-        glyph.span = child;
-        glyph.cluster = Some(9..11);
-        old.collect(&[glyph], &mut links);
+        SpanLinks::new(&resolver, &index.before).collect(&[other_file, glyph], &mut links);
         assert_eq!(
             links.finish(),
             [

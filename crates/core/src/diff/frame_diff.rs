@@ -1,5 +1,6 @@
 //! Visual comparison of two compiled Typst documents.
 
+mod alignment;
 mod geometry;
 mod plan;
 
@@ -14,7 +15,7 @@ use std::{
 };
 
 use geometry::GeometryCache;
-use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
+use similar::DiffTag;
 use typst_layout::{Page, PagedDocument};
 use typst_syntax::Span;
 
@@ -167,8 +168,7 @@ pub fn frame_diff(
         .collect();
     // Share the existing exact line patch search budget across all alignments.
     let deadline = Instant::now() + Duration::from_millis(250);
-    let ops =
-        capture_diff_slices_deadline(Algorithm::Myers, &old_hashes, &new_hashes, Some(deadline));
+    let ops = alignment::align_fingerprints(&old_hashes, &new_hashes, deadline);
     drop((old_hashes, new_hashes));
     let mut rows = Vec::with_capacity(before_pages.len().max(after_pages.len()));
     let mut retained = RetainedGlyphs {
@@ -219,21 +219,26 @@ fn align_window(
 ) {
     let mut before = Vec::new();
     let mut after = Vec::new();
+    let mut before_page_ends = Vec::with_capacity(old.len());
+    let mut after_page_ends = Vec::with_capacity(new.len());
     for (index, page) in before_pages[old.clone()].iter().enumerate() {
         geometry.extract(&page.frame, old.start + index, &mut before);
+        before_page_ends.push(before.len());
     }
     for (index, page) in after_pages[new.clone()].iter().enumerate() {
         let start = after.len();
         geometry.extract(&page.frame, new.start + index, &mut after);
+        after_page_ends.push(after.len());
         rows[index].added_blank = rows[index].before.is_none() && after.len() == start;
     }
 
-    // Match across the whole window so a reflow across page boundaries does
-    // not turn otherwise identical content into deletions and insertions.
-    let old_keys: Vec<_> = before.iter().map(|token| token.key).collect();
-    let new_keys: Vec<_> = after.iter().map(|token| token.key).collect();
-    let ops = capture_diff_slices_deadline(Algorithm::Myers, &old_keys, &new_keys, Some(deadline));
-    drop((old_keys, new_keys));
+    let ops = alignment::align_tokens(
+        &before,
+        &after,
+        &before_page_ends,
+        &after_page_ends,
+        deadline,
+    );
     // Reflow can match whole pages inside this window. Only pages with
     // multiple changed glyphs need geometry for separating marks.
     let edits = || ops.iter().filter(|op| op.tag() != DiffTag::Equal);
@@ -505,6 +510,108 @@ mod alignment_tests {
             (plan.change_count, plan.added_marks, plan.deleted_marks),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn reflow_keeps_cross_page_matches_among_real_edits() {
+        let before = document(&[&[6.0], &[8.0, 12.0, 14.0], &[16.0], &[22.0]]);
+        let after = document(&[&[4.0], &[6.0], &[8.0], &[14.0, 16.0, 18.0], &[22.0]]);
+        let plan = frame_diff(&before, &after, &[], &|_| None, &|_| None);
+        assert_eq!((plan.added_marks, plan.deleted_marks), (2, 1));
+        let pairs = &plan.side_by_side;
+        assert_eq!(pairs[2].before_page_1based, Some(2));
+        assert_eq!(pairs[2].after_page_1based, Some(3));
+        assert_eq!(pairs[2].before_marks[0].rect_pt.width, 12.0);
+        assert_eq!(pairs[3].after_marks[0].rect_pt.width, 18.0);
+        assert!(pairs[2].after_marks.is_empty() && pairs[3].before_marks.is_empty());
+    }
+
+    #[test]
+    fn bulk_mixed_edits_preserve_matches_with_shared_keys() {
+        let repeated = |widths: &[f64]| {
+            PagedDocument::new(
+                vec![page(widths, Span::detached()); 3_000].into(),
+                Default::default(),
+            )
+        };
+        let before = repeated(&[8.0, 12.0, 16.0, 20.0, 24.0]);
+        let after = repeated(&[8.0, 20.0, 16.0, 24.0]);
+        let plan = frame_diff(&before, &after, &[], &|_| None, &|_| None);
+        assert_eq!((plan.added_marks, plan.deleted_marks), (3_000, 6_000));
+        assert_eq!(plan.side_by_side.len(), 3_000);
+        for (i, pair) in plan.side_by_side.iter().enumerate() {
+            assert_eq!(pair.before_page_1based, Some(i as u32 + 1));
+            assert_eq!(pair.after_page_1based, pair.before_page_1based);
+            assert_eq!((pair.before_marks.len(), pair.after_marks.len()), (2, 1));
+            let moved = pair.after_marks[0].rect_pt.width;
+            assert!(matches!(moved, 16.0 | 20.0));
+            assert_eq!(pair.before_marks[0].rect_pt.width, 12.0);
+            assert_eq!(pair.before_marks[1].rect_pt.width, moved);
+        }
+    }
+
+    #[test]
+    fn bulk_deletions_keep_a_reflowed_line_with_an_expired_deadline() {
+        const PAGES: usize = 3_000;
+        let make_document = |regular: &[f64], moved: &[f64], index| {
+            let mut pages = vec![page(regular, Span::detached()); PAGES];
+            pages[index] = page(moved, Span::detached());
+            PagedDocument::new(pages.into(), Default::default())
+        };
+        // Width 12 is deleted in the regular content and retained in the moved line.
+        let before = make_document(
+            &[8.0, 12.0, 16.0, 20.0, 24.0],
+            &[8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 12.0],
+            PAGES / 2 - 1,
+        );
+        let after = make_document(
+            &[8.0, 16.0, 24.0],
+            &[28.0, 12.0, 8.0, 16.0, 24.0],
+            PAGES / 2,
+        );
+        let mut rows: Vec<_> = (0..PAGES)
+            .map(|index| Row {
+                before: Some(index),
+                after: Some(index),
+                ..Row::default()
+            })
+            .collect();
+        let mut retained = RetainedGlyphs {
+            before: vec![Vec::new(); PAGES],
+            after: vec![Vec::new(); PAGES],
+        };
+        align_window(
+            &mut GeometryCache::default(),
+            before.pages(),
+            after.pages(),
+            (0..PAGES, 0..PAGES),
+            Instant::now(),
+            &mut rows,
+            &mut retained,
+        );
+        let plan = plan::assemble(rows, &before, &after, &[], &|_| None, &|_| None, retained);
+        assert_eq!((plan.added_marks, plan.deleted_marks), (0, 2 * PAGES));
+        assert_eq!(plan.side_by_side.len(), PAGES);
+        for pair in &plan.side_by_side {
+            assert!(pair.after_marks.is_empty());
+            let marks = &pair.before_marks;
+            assert_eq!(marks.len(), 2);
+            assert_eq!(
+                (marks[0].rect_pt.width, marks[1].rect_pt.width),
+                (12.0, 20.0)
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_fingerprints_keep_equal_pages_at_an_expired_deadline() {
+        let ops = alignment::align_fingerprints(&[0, 1, 2, 3, 4], &[5, 6, 1, 3, 7], Instant::now());
+        let equal: Vec<_> = ops
+            .into_iter()
+            .filter(|op| op.tag() == DiffTag::Equal)
+            .flat_map(|op| op.old_range().zip(op.new_range()))
+            .collect();
+        assert_eq!(equal, [(1, 2), (3, 3)]);
     }
 
     #[test]

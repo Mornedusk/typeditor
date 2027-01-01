@@ -485,6 +485,38 @@ fn changed_values_link_no_indirect_definition_hunks() {
         },
     ];
     let plan = compare(&before, &after, &hunks);
+    assert_visible_unlinked_page_one(&plan);
+}
+
+#[test]
+fn changed_text_size_links_no_adjacent_definition_hunks() {
+    let project = Project::new(&[]);
+    let before = project.compile(
+        "#let x = 10pt\n#set text(size: x)\n#let y = 3\nFirst\n#pagebreak()\nOther value is #y",
+    );
+    let after = project.compile(
+        "#let x = 18pt\n#set text(size: x)\n#let y = 4\nFirst\n#pagebreak()\nOther value is #y",
+    );
+    let path = after.world.path_for(after.world.main()).expect("main path");
+    let hunks = [
+        SourceHunkRef {
+            path: path.clone(),
+            hunk_id: 1,
+            baseline_utf8: 0..14,
+            current_utf8: 0..14,
+        },
+        SourceHunkRef {
+            path,
+            hunk_id: 2,
+            baseline_utf8: 33..44,
+            current_utf8: 33..44,
+        },
+    ];
+    let plan = compare(&before, &after, &hunks);
+    assert_visible_unlinked_page_one(&plan);
+}
+
+fn assert_visible_unlinked_page_one(plan: &FrameDiffPlan) {
     let page_one = plan
         .pages
         .iter()
@@ -505,7 +537,7 @@ fn changed_values_link_no_indirect_definition_hunks() {
                 .any(|slice| !slice.marks.is_empty());
             assert!(
                 hunks.is_empty(),
-                "indirect source links on page one: {hunks:?}"
+                "unexpected source links on page one: {hunks:?}"
             );
         }
     }
@@ -618,6 +650,64 @@ fn retained_letter_keeps_deletions_and_insertions_separate() {
             center_x < rect.x || center_x > rect.x + rect.width
         }));
     }
+}
+
+#[test]
+fn bulk_deletions_preserve_retained_letter_on_all_3000_pages() {
+    const PAGE_COUNT: u32 = 3000;
+
+    let project = Project::new(&[]);
+    let before = project.compile(&format!("{PAGE}ABCDE#linebreak()ABCDE#linebreak()ABCDE"));
+    let after = project.compile(&format!("{PAGE}ACE#linebreak()ACE#linebreak()ACE"));
+    let repeat_page = |document: &PagedDocument| {
+        let [page] = document.pages() else {
+            panic!("expected one fixture page");
+        };
+        PagedDocument::new(
+            (0..PAGE_COUNT).map(|_| page.clone()).collect(),
+            Default::default(),
+        )
+    };
+    let before_doc = repeat_page(&before.doc);
+    let after_doc = repeat_page(&after.doc);
+    let plan = frame_diff(
+        &before_doc,
+        &after_doc,
+        &[],
+        &|span| resolve(&before.world, span),
+        &|span| resolve(&after.world, span),
+    );
+
+    assert_eq!(plan.pages.len(), PAGE_COUNT as usize);
+    assert_eq!(plan.side_by_side.len(), PAGE_COUNT as usize);
+    assert!(plan.change_count > 0 && plan.deleted_marks > 0);
+
+    // Each baseline page is a clone, so all pages share these probe positions.
+    let probes = glyphs(&before.doc.pages()[0].frame);
+    assert_eq!(probes.len(), 15);
+    let mut retained_centers_checked = 0;
+    for (page, pair) in (1..=PAGE_COUNT).zip(&plan.side_by_side) {
+        assert_eq!(pair.before_page_1based, Some(page));
+        assert_eq!(pair.after_page_1based, Some(page));
+        assert!(
+            pair.after_marks.is_empty(),
+            "unexpected insertion on page {page}"
+        );
+        for glyph in &probes {
+            let center = glyph.center();
+            let marked = pair.before_marks.iter().any(|mark| contains(mark, center));
+            assert_eq!(
+                marked,
+                matches!(glyph.text, "B" | "D"),
+                "incorrect deletion coverage for {} on page {page}",
+                glyph.text
+            );
+            retained_centers_checked += usize::from(glyph.text == "C");
+        }
+        assert_eq!(pair.before_marks.len(), 6, "deletion marks on page {page}");
+    }
+    assert_eq!(retained_centers_checked, 9000);
+    assert_eq!(plan.added_marks, 0);
 }
 
 #[test]

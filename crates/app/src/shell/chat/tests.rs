@@ -2695,6 +2695,462 @@ fn review_snapshot(
 }
 
 #[::core::prelude::v1::test]
+fn ai_review_regression_redline_reopens_only_for_new_ai_content() {
+    use std::fs;
+    use typeditor_editor::view::ReviewHunkAction;
+
+    const ORIGINAL: &str = "OldKeep\n\nFirst divider\n\nOldRevert\n\nSecond divider\n\nOldPending";
+    const CHANGED: &str = "NewKeep\n\nFirst divider\n\nNewRevert\n\nSecond divider\n\nNewPending";
+    const PARTIAL: &str = "NewKeep\n\nFirst divider\n\nOldRevert\n\nSecond divider\n\nNewPending";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(ORIGINAL);
+    let main = project::canonical_or_clean(&dir.0)
+        .expect("resolve review fixture root")
+        .join("main.typ");
+    begin_review(&mut v, &shell);
+    let canvas = v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.preview_shown());
+        let canvas = s.session.canvas.clone().expect("preview canvas");
+        assert!(canvas.read(cx).displayed_build().is_some());
+        canvas
+    });
+
+    fs::write(&main, CHANGED).expect("write three AI hunks");
+    rescan_review(&mut v, &shell);
+    let editor = v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(canvas.read(cx).is_overlay_active());
+        let editor = s.editor().expect("main editor");
+        editor.update(cx, |e, cx| {
+            assert_eq!(e.snapshot(), CHANGED);
+            assert_eq!(e.applied_diff_hunks().len(), 3);
+            e.set_format_on_save(false, cx);
+        });
+        editor
+    });
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("OldPending") && marked.contains("NewPending"),
+        "{marked:?}"
+    );
+
+    let hunk_count = |s: &Workbench| {
+        s.session
+            .ai_changes
+            .files
+            .get(&main)
+            .map_or(0, |file| file.hunks.len())
+    };
+    let assert_live_mode = |v: &mut VisualTestContext, pending: usize| {
+        assert!(v.debug_bounds("preview-overlay-banner").is_none());
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(!s.session.diff.active());
+            assert!(!canvas.read(cx).is_overlay_active());
+            assert_eq!(hunk_count(s), pending);
+        });
+    };
+    let decide = |v: &mut VisualTestContext, action: fn(u64) -> ReviewHunkAction, pending| {
+        v.update(|w, cx| {
+            editor.update(cx, |e, cx| {
+                let first = e.applied_diff_hunks()[0].id;
+                assert!(e.review_hunk_action(action(first), w, cx));
+            });
+        });
+        wait_for_chat_peer(v, &shell, "review decision settled", |s| {
+            !s.ai_review_pending() && hunk_count(s) == pending
+        });
+    };
+
+    click_chat(&mut v, "preview-overlay-exit");
+    assert_live_mode(&mut v, 3);
+    decide(&mut v, ReviewHunkAction::Keep, 2);
+    assert_live_mode(&mut v, 2);
+    decide(&mut v, ReviewHunkAction::Revert, 1);
+    assert_live_mode(&mut v, 1);
+    assert_eq!(
+        fs::read_to_string(&main).expect("read partial revert"),
+        PARTIAL
+    );
+    rescan_review(&mut v, &shell);
+    assert_live_mode(&mut v, 1);
+
+    let fresh = PARTIAL.replace("NewPending", "FreshPending");
+    fs::write(&main, &fresh).expect("write new AI content to the pending file");
+    rescan_review(&mut v, &shell);
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("OldPending") && marked.contains("FreshPending"),
+        "{marked:?}"
+    );
+    assert!(!marked.contains("NewPending"), "{marked:?}");
+
+    click_chat(&mut v, "preview-overlay-exit");
+    v.update(|w, cx| shell.update(cx, |s, cx| s.ai_checkpoint(1, w, cx)));
+    wait_for_chat_peer(&mut v, &shell, "next checkpoint settled", |s| {
+        !s.ai_review_pending()
+    });
+    assert_live_mode(&mut v, 1);
+    let next_turn = PARTIAL.replace("NewPending", "NextTurnPending");
+    fs::write(&main, &next_turn).expect("write AI content in the next turn");
+    rescan_review(&mut v, &shell);
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(marked.contains("NextTurnPending"), "{marked:?}");
+
+    decide(&mut v, ReviewHunkAction::Keep, 0);
+    let live = v.update(|w, cx| {
+        shell.update(cx, |s, cx| s.refresh_project(w, cx));
+        let p = shell
+            .read(cx)
+            .session
+            .project
+            .as_ref()
+            .expect("review project");
+        let publication = super::super::tests::wait(p, p.vfs.build_id());
+        shell.update(cx, |s, cx| s.refresh_project(w, cx));
+        publication
+            .last_success
+            .as_ref()
+            .expect("latest live compile")
+            .id
+    });
+    v.run_until_parked();
+    assert_live_mode(&mut v, 0);
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.session.ai_changes.files.is_empty());
+        assert_eq!(canvas.read(cx).displayed_build(), Some(live));
+        assert_eq!(editor.read(cx).snapshot(), next_turn.as_str());
+    });
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_ai_edits_preserve_compare_file_baseline() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("BeforeAgent");
+    let root = project::canonical_or_clean(&dir.0).expect("resolve comparison fixture root");
+    let main = root.join("main.typ");
+    let baseline = root.join("src").join("chapter.typ");
+    fs::write(&baseline, "ManualBaseline").expect("write Compare File baseline");
+    begin_review(&mut v, &shell);
+    v.update(|w, cx| shell.update(cx, |s, cx| s.start_diff(baseline, w, cx)));
+    v.run_until_parked();
+    let initial = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        initial.contains("ManualBaseline") && initial.contains("BeforeAgent"),
+        "{initial:?}"
+    );
+
+    fs::write(&main, "AfterAgent").expect("write AI edit during Compare File");
+    rescan_review(&mut v, &shell);
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.session.ai_changes.files[&main].hunks.len(), 1);
+        let canvas = s.session.canvas.as_ref().expect("preview canvas");
+        assert!(canvas.read(cx).is_overlay_active());
+    });
+    v.executor().advance_clock(Duration::from_millis(300));
+    v.run_until_parked();
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("ManualBaseline") && marked.contains("AfterAgent"),
+        "{marked:?}"
+    );
+    assert!(!marked.contains("BeforeAgent"), "{marked:?}");
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_hidden_preview_requires_explicit_redline() {
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("HiddenBefore");
+    let main = project::canonical_or_clean(&dir.0)
+        .expect("resolve hidden preview fixture root")
+        .join("main.typ");
+    v.update(|w, cx| shell.update(cx, |s, cx| s.layout(LayoutPreset::Write, w, cx)));
+    begin_review(&mut v, &shell);
+    std::fs::write(&main, "HiddenAfter").expect("write AI edit with preview hidden");
+    rescan_review(&mut v, &shell);
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.session.ai_changes.files[&main].hunks.len(), 1);
+        assert!(!s.preview_shown());
+        assert!(!s.session.diff.active());
+        let canvas = s.session.canvas.as_ref().expect("preview canvas");
+        assert!(!canvas.read(cx).is_overlay_active());
+    });
+
+    click_chat(&mut v, "ai-preview-redline");
+    v.update(|_, cx| assert!(shell.read(cx).preview_shown()));
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("HiddenBefore") && marked.contains("HiddenAfter"),
+        "{marked:?}"
+    );
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_reloading_hidden_hunk_keeps_redline_dismissed() {
+    use std::fs;
+
+    const BEFORE: &str = "MainBefore\n\n#include \"src/chapter.typ\"";
+    const AFTER: &str = "MainAfter\n\n#include \"src/chapter.typ\"";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(BEFORE);
+    let root = project::canonical_or_clean(&dir.0).expect("resolve reload fixture root");
+    let main = root.join("main.typ");
+    let chapter = root.join("src").join("chapter.typ");
+    begin_review(&mut v, &shell);
+    fs::write(&main, AFTER).expect("write AI main edit");
+    fs::write(&chapter, "= ChapterAfter").expect("write AI chapter edit");
+    rescan_review(&mut v, &shell);
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("MainAfter") && marked.contains("ChapterAfter"),
+        "{marked:?}"
+    );
+    let (id, editor, hunk) = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let tab = s.active().expect("main tab");
+            let hunks = tab.view.read(cx).applied_diff_hunks();
+            assert_eq!(hunks.len(), 1);
+            let result = (tab.id, tab.view.clone(), hunks[0].id);
+            s.command(K::ExitDiff, w, cx);
+            result
+        })
+    });
+    let assert_dismissed = |v: &mut VisualTestContext| {
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let canvas = s.session.canvas.as_ref().expect("preview canvas");
+            assert!(!s.session.diff.active());
+            assert!(!canvas.read(cx).is_overlay_active());
+            assert_eq!(s.session.ai_changes.files[&chapter].hunks.len(), 1);
+        });
+    };
+    assert_dismissed(&mut v);
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            assert_eq!(e.snapshot(), AFTER);
+            assert!(e.insert_text(Some(0.."MainAfter".len()), "LocalDraft", w, cx));
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "local edit hides the main hunk", |s| {
+        !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(&main)
+    });
+    assert_dismissed(&mut v);
+    v.update(|w, cx| shell.update(cx, |s, cx| s.reload_disk(id, w, cx)));
+    wait_for_chat_peer(&mut v, &shell, "disk reload restores the main hunk", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files.contains_key(&main)
+    });
+    assert_dismissed(&mut v);
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let row = &s.session.ai_changes.files[&main];
+        assert_eq!(row.hunks.len(), 1);
+        assert_eq!(row.hunks[0].id, hunk);
+        assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
+        assert_eq!(editor.read(cx).snapshot(), AFTER);
+    });
+    click_chat(&mut v, "ai-preview-redline");
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("MainBefore") && marked.contains("MainAfter"),
+        "{marked:?}"
+    );
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_ai_overwrite_after_editor_save_reopens_redline() {
+    assert_ai_overwrite_after_editor_save(false);
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_concurrent_save_preserves_ai_overwrite_on_retry() {
+    assert_ai_overwrite_after_editor_save(true);
+}
+
+fn assert_ai_overwrite_after_editor_save(concurrent_save: bool) {
+    use std::fs;
+
+    const BASELINE: &str = "EditorPrelude\n\nBeforeAgent";
+    const SAVED: &str = "EditorPrelude\n\nFirstAgentEdit";
+    const LATER: &str = "EditorPrelude\n\nLaterAgentEdit";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("BeforeAgent");
+    let root = project::canonical_or_clean(&dir.0).expect("resolve save race fixture root");
+    let main = root.join("main.typ");
+    let chapter = root.join("src").join("chapter.typ");
+    if concurrent_save {
+        for path in [&chapter, &main] {
+            v.update(|w, cx| shell.update(cx, |s, cx| s.navigate(path.clone(), None, w, cx)));
+            wait_for_chat_peer(&mut v, &shell, "save race fixture tab active", |s| {
+                s.active().is_some_and(|tab| &tab.path == path)
+            });
+        }
+    }
+    begin_review(&mut v, &shell);
+    fs::write(&main, "FirstAgentEdit").expect("write initial AI edit");
+    rescan_review(&mut v, &shell);
+    let initial = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        initial.contains("BeforeAgent") && initial.contains("FirstAgentEdit"),
+        "{initial:?}"
+    );
+    click_chat(&mut v, "preview-overlay-exit");
+
+    let editor = v.update(|_, cx| shell.read(cx).editor().expect("main editor"));
+    insert_review_text(&mut v, &editor, "EditorPrelude\n\n");
+    wait_for_chat_peer(&mut v, &shell, "local save snapshot projected", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files[&main].current.as_ref() == SAVED
+    });
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(!s.session.diff.active());
+            let id = s.active().expect("main tab").id;
+            let snapshot = editor.read(cx).snapshot();
+            assert_eq!(snapshot, SAVED);
+            let token = s.ai_tab_saving(id, snapshot).expect("tracked editor save");
+            fs::write(&main, SAVED).expect("complete the editor save");
+            fs::write(&main, LATER).expect("AI overwrites the saved file before its scan");
+            s.ai_tab_save_finished(id, Some(token), true, w, cx);
+            if concurrent_save {
+                assert!(s.ai_review_pending());
+                let tab = s
+                    .session
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.path == chapter)
+                    .expect("open chapter tab");
+                let chapter_id = tab.id;
+                let snapshot = tab.view.read(cx).snapshot();
+                assert_eq!(snapshot, "= Nested");
+                let token = s
+                    .ai_tab_saving(chapter_id, snapshot)
+                    .expect("tracked chapter save");
+                fs::write(&chapter, "= Nested").expect("complete the chapter save");
+                // Both acknowledgements run before the first scan can publish.
+                s.ai_tab_save_finished(chapter_id, Some(token), true, w, cx);
+            }
+        });
+    });
+    rescan_review(&mut v, &shell);
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(!s.session.ai_changes.files.contains_key(&chapter));
+        let row = &s.session.ai_changes.files[&main];
+        assert_eq!(row.baseline.as_deref(), Some(BASELINE));
+        assert_eq!(row.current.as_ref(), LATER);
+        assert_eq!(row.hunks.len(), 1);
+        assert!(row.current[row.hunks[0].current_utf8.clone()].contains("LaterAgentEdit"));
+    });
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("BeforeAgent") && marked.contains("LaterAgentEdit"),
+        "{marked:?}"
+    );
+    assert!(!marked.contains("FirstAgentEdit"), "{marked:?}");
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_ai_write_matching_local_text_reopens_on_new_baseline() {
+    const BEFORE: &str = "Divider\n\nBeforeAgent";
+    const AI_EDIT: &str = "Divider\n\nAfterAgent";
+    const PROJECTED: &str = "LocalPrefix\n\nDivider\n\nAfterAgent";
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(BEFORE);
+    let main = project::canonical_or_clean(&dir.0)
+        .expect("resolve projected text fixture root")
+        .join("main.typ");
+    begin_review(&mut v, &shell);
+    std::fs::write(&main, AI_EDIT).expect("write initial AI edit");
+    rescan_review(&mut v, &shell);
+    click_chat(&mut v, "preview-overlay-exit");
+    let editor = v.update(|_, cx| shell.read(cx).editor().expect("main editor"));
+    insert_review_text(&mut v, &editor, "LocalPrefix\n\n");
+    wait_for_chat_peer(&mut v, &shell, "local prefix projected", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files[&main].current.as_ref() == PROJECTED
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let row = &s.session.ai_changes.files[&main];
+        assert_eq!(
+            row.baseline.as_deref(),
+            Some("LocalPrefix\n\nDivider\n\nBeforeAgent")
+        );
+        assert_eq!(row.hunks.len(), 1);
+        assert!(!s.session.diff.active());
+    });
+
+    std::fs::write(&main, PROJECTED).expect("AI writes the same bytes as the unsaved editor");
+    rescan_review(&mut v, &shell);
+    v.update(|_, cx| {
+        let row = &shell.read(cx).session.ai_changes.files[&main];
+        assert_eq!(row.current.as_ref(), PROJECTED);
+        assert_eq!(row.baseline.as_deref(), Some(BEFORE));
+        assert_eq!(row.hunks.len(), 2);
+    });
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("LocalPrefix") && marked.contains("BeforeAgent"),
+        "{marked:?}"
+    );
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_regression_failed_redline_keeps_live_preview_and_recovers() {
+    use std::fs;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("WorkingBefore");
+    let main = project::canonical_or_clean(&dir.0)
+        .expect("resolve failed preview fixture root")
+        .join("main.typ");
+    begin_review(&mut v, &shell);
+    let (canvas, live) = v.update(|_, cx| {
+        let s = shell.read(cx);
+        let canvas = s.session.canvas.clone().expect("preview canvas");
+        let live = canvas
+            .read(cx)
+            .displayed_build()
+            .expect("initial live build");
+        (canvas, live)
+    });
+
+    fs::write(&main, "#assert(false)").expect("write invalid AI content");
+    rescan_review(&mut v, &shell);
+    wait_for_chat_peer(&mut v, &shell, "initial redline compile failed", |s| {
+        s.overlay.notice == Some(K::DiffFailed)
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.session.ai_changes.files.contains_key(&main));
+        assert!(!s.session.diff.active());
+        let preview = canvas.read(cx);
+        assert!(!preview.is_overlay_active());
+        assert_eq!(preview.displayed_build(), Some(live));
+    });
+
+    fs::write(&main, "WorkingAfter").expect("write valid AI content");
+    rescan_review(&mut v, &shell);
+    let marked = ai_redline_text(&review_snapshot(&mut v, &shell));
+    assert!(
+        marked.contains("WorkingBefore") && marked.contains("WorkingAfter"),
+        "{marked:?}"
+    );
+
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
 fn ai_review_regression_discarded_chapter_edit_does_not_reach_redline_or_export() {
     use std::fs;
 
@@ -2940,14 +3396,41 @@ fn ai_review_regression_empty_created_files_have_actions_without_navigable_hunks
     let keep = root.join("keep.typ");
     let revert = root.join("revert.typ");
     begin_review(&mut v, &shell);
+    wait_for_chat_peer(&mut v, &shell, "empty-file checkpoint settled", |s| {
+        !s.ai_review_pending()
+    });
     fs::write(&keep, "").expect("create empty file to keep");
     fs::write(&revert, "").expect("create empty file to revert");
-    rescan_review(&mut v, &shell);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let p = s
+                .session
+                .project
+                .as_ref()
+                .expect("empty-file fixture project");
+            p.vfs.rescan();
+            s.refresh_file_state(w, cx);
+            assert!(s.ai_review_pending());
+            // The second wake lands before the first scan can publish on the UI thread.
+            s.ai_files_changed(w, cx);
+        });
+    });
     wait_for_chat_peer(&mut v, &shell, "both empty creations reviewed", |s| {
         let rows = &s.session.ai_changes.files;
-        rows.contains_key(&keep) && rows.contains_key(&revert)
+        !s.ai_review_pending() && rows.contains_key(&keep) && rows.contains_key(&revert)
     });
     assert!(v.debug_bounds("ai-file-1").is_some());
+    assert!(v.debug_bounds("preview-overlay-banner").is_some());
+    click_chat(&mut v, "preview-overlay-exit");
+    let assert_dismissed = |v: &mut VisualTestContext| {
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            let canvas = s.session.canvas.as_ref().expect("preview canvas");
+            assert!(!s.session.diff.active());
+            assert!(!canvas.read(cx).is_overlay_active());
+        });
+    };
+    assert_dismissed(&mut v);
 
     for (path, control) in [
         (&keep, "ai-strip-keep-all"),
@@ -2975,8 +3458,9 @@ fn ai_review_regression_empty_created_files_have_actions_without_navigable_hunks
         });
         click_chat(&mut v, control);
         wait_for_chat_peer(&mut v, &shell, "file action completed", |s| {
-            !s.session.ai_changes.files.contains_key(path)
+            !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(path)
         });
+        assert_dismissed(&mut v);
         assert_eq!(fs::read(&keep).expect("read kept empty file"), b"");
     }
     assert!(!revert.exists());

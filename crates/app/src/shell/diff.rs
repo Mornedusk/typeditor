@@ -31,7 +31,16 @@ pub(super) struct Diff {
     #[cfg(feature = "desktop")]
     ai_deferred: bool,
     #[cfg(feature = "desktop")]
+    dismissed_ai_redline: bool,
+    #[cfg(feature = "desktop")]
     picker: Option<(u64, Task<()>)>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum AiRedlineUpdate {
+    Refresh,
+    Observed,
+    Edited,
 }
 
 #[cfg(feature = "desktop")]
@@ -102,6 +111,7 @@ impl Diff {
     #[cfg(feature = "desktop")]
     pub(super) fn close_canvas(&mut self, cx: &mut Cx) {
         self.cancel(cx);
+        self.dismissed_ai_redline = false;
         self.session_token += 1;
         self.picker = None;
     }
@@ -229,6 +239,9 @@ impl Workbench {
     pub(super) fn exit_diff(&mut self, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
         {
+            if self.session.diff.ai_active() {
+                self.session.diff.dismissed_ai_redline = true;
+            }
             self.session.diff.session_token += 1;
             self.clear_diff(cx);
         }
@@ -242,37 +255,60 @@ impl Workbench {
             if !self.diff_available(K::PreviewRedline, cx) {
                 return;
             }
-            if !self.session.diff.ai_active() {
-                self.exit_diff(cx);
-                self.session.diff.comparison = Some(Comparison {
-                    kind: ComparisonKind::Ai,
-                    stats: None,
-                });
-            }
+            self.session.diff.dismissed_ai_redline = false;
             if !self.preview_shown() {
                 self.show_preview(w, cx);
             }
-            self.run_diff(w, cx);
+            if self.session.diff.ai_active() {
+                self.ai_diff_changed(true, AiRedlineUpdate::Refresh, w, cx);
+            } else {
+                self.replace_diff(ComparisonKind::Ai, cx);
+                self.run_diff(w, cx);
+            }
         }
         #[cfg(not(feature = "desktop"))]
         let _ = (w, cx);
     }
 
-    pub(super) fn ai_diff_changed(&mut self, immediate: bool, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn ai_diff_changed(
+        &mut self,
+        immediate: bool,
+        update: AiRedlineUpdate,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         #[cfg(feature = "desktop")]
-        if self.session.diff.ai_active() {
+        {
             if !self.has_ai_diff_sources() {
-                self.clear_diff(cx);
-            } else if immediate || self.session.diff.debounce.is_none() {
-                // A non-explicit refresh can use the timer armed by the edit.
-                self.invalidate_diff();
-                self.session.diff.debounce = None;
-                self.update_diff_banner(true, cx);
-                self.run_diff(w, cx);
+                self.session.diff.dismissed_ai_redline = false;
+                if self.session.diff.ai_active() {
+                    self.clear_diff(cx);
+                }
+                return;
+            }
+            if update == AiRedlineUpdate::Edited {
+                self.session.diff.dismissed_ai_redline = false;
+            }
+            let diff = &self.session.diff;
+            if diff.ai_active() {
+                if immediate || update == AiRedlineUpdate::Edited || diff.debounce.is_none() {
+                    // A non-explicit refresh can use the timer armed by the edit.
+                    self.invalidate_diff();
+                    self.session.diff.debounce = None;
+                    self.update_diff_banner(true, cx);
+                    self.run_diff(w, cx);
+                }
+            } else if update != AiRedlineUpdate::Refresh
+                && !diff.dismissed_ai_redline
+                && diff.comparison.is_none()
+                && diff.picker.is_none()
+                && self.preview_shown()
+            {
+                self.preview_ai_diff(w, cx);
             }
         }
         #[cfg(not(feature = "desktop"))]
-        let _ = (immediate, w, cx);
+        let _ = (immediate, update, w, cx);
     }
 
     pub(super) fn ai_diff_reset(&mut self, cx: &mut Cx) {
@@ -327,6 +363,12 @@ impl Workbench {
         cx.notify();
     }
 
+    fn replace_diff(&mut self, kind: ComparisonKind, cx: &mut Cx) {
+        self.session.diff.session_token += 1;
+        self.clear_diff(cx);
+        self.session.diff.comparison = Some(Comparison { kind, stats: None });
+    }
+
     pub(super) fn start_diff(&mut self, baseline: PathBuf, w: &mut Window, cx: &mut Cx) {
         if self.session.loading || self.session.project.is_none() || self.session.canvas.is_none() {
             return;
@@ -342,15 +384,14 @@ impl Workbench {
             self.notify_error(K::DiffFailed, "Comparison requires a Typst file", cx);
             return;
         }
-        self.exit_diff(cx);
-        self.session.diff.comparison = Some(Comparison {
-            kind: ComparisonKind::Manual {
+        self.replace_diff(
+            ComparisonKind::Manual {
                 id,
                 filename: name(&baseline),
                 baseline: Baseline::Disk(baseline),
             },
-            stats: None,
-        });
+            cx,
+        );
         if !self.preview_shown() {
             self.show_preview(w, cx);
         }
@@ -391,7 +432,7 @@ impl Workbench {
 
     pub(super) fn diff_external_changed(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.session.diff.ai_active() {
-            self.ai_diff_changed(false, w, cx);
+            self.ai_diff_changed(false, AiRedlineUpdate::Refresh, w, cx);
         } else {
             self.diff_changed(w, cx);
         }
@@ -878,7 +919,7 @@ mod tests {
                 s.session.diff.running = Some(job.clone());
                 s.start_diff(dir.0.join("main.typ"), w, cx);
                 let generation = s.session.diff.generation;
-                s.ai_diff_changed(true, w, cx);
+                s.ai_diff_changed(true, AiRedlineUpdate::Refresh, w, cx);
                 s.ai_diff_reset(cx);
                 assert_eq!(s.session.diff.generation, generation);
                 assert!(s.session.diff.active() && !s.session.diff.ai_active());
@@ -890,7 +931,7 @@ mod tests {
                     kind: ComparisonKind::Ai,
                     stats: Some(DiffStats::default()),
                 });
-                s.ai_diff_changed(false, w, cx);
+                s.ai_diff_changed(false, AiRedlineUpdate::Refresh, w, cx);
                 assert!(!s.session.diff.active());
                 assert_eq!(s.session.diff.session_token, token);
                 assert_eq!(

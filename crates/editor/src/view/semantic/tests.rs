@@ -73,6 +73,97 @@ fn tagged_reference_and_function_uses_actual_formatted_number() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
+fn mounted_reference_hover_falls_back_to_the_atom_and_yields_to_a_catalog_hit() {
+    use crate::{
+        CitationCatalogEntry,
+        view::{EditorDocument, tests::mounted},
+    };
+    use std::time::Duration;
+
+    let text = concat!(
+        "#set heading(numbering: \"1.\")\n",
+        "= Introduction <sec:intro>\n",
+        "= Related work <known>\n\n",
+        "See @sec:intro and @known.",
+    );
+    let project = Project::new(text);
+    let (source, snap) = snapshot(&project);
+    let doc = EditorDocument::from_source(
+        project.root.join("main.typ"),
+        snap.source_map[&source.id()].rev,
+        snap.id,
+        source,
+    );
+    let (app, mut visual, editor) = mounted("");
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            view.reload_document(doc, cx);
+            view.set_world_provider(Some(Arc::new(project.vfs.clone())), cx);
+            view.set_preview_snapshot(Some(Arc::new(snap)), cx);
+            view.set_citations(Arc::from([CitationCatalogEntry {
+                key: "known".into(),
+                title: "Bibliography metadata".into(),
+                ..Default::default()
+            }]));
+            view.set_reduce_motion(true);
+            view.focus(w, cx);
+        })
+    });
+    visual.run_until_parked();
+    let (reference, known, prose) = app.read(|cx| {
+        let view = editor.read(cx);
+        let position = |byte| {
+            view.projection
+                .bounds(byte)
+                .expect("visible source")
+                .center()
+        };
+        let reference = text.find("@sec:intro").expect("section reference");
+        let known = text.find("@known").expect("cataloged reference");
+        for (start, expected) in [(reference, "Introduction"), (known, "Related work")] {
+            let atom = view
+                .visible_atoms()
+                .find(|atom| atom.source.start == start)
+                .expect("visible reference atom");
+            let AtomVisual::RefOrCitation { hover, .. } = atom.visual else {
+                panic!("expected a reference atom");
+            };
+            assert_eq!(hover.as_ref(), expected);
+            assert_eq!(view.projection.hit(position(start)), start);
+        }
+        (
+            position(reference),
+            position(known),
+            position(text.find("See").expect("prose")),
+        )
+    });
+
+    visual.simulate_mouse_move(reference, None, Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("lsp-quickdoc").is_none());
+    visual.executor().advance_clock(Duration::from_millis(280));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("lsp-doc-plain").is_some());
+
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("lsp-quickdoc").is_none());
+    visual.simulate_mouse_move(prose, None, Default::default());
+    visual.simulate_mouse_move(reference, None, Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("lsp-quickdoc").is_none());
+    visual.simulate_mouse_move(known, None, Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("lsp-quickdoc").is_some());
+    assert!(visual.debug_bounds("lsp-doc-plain").is_none());
+    visual.executor().advance_clock(Duration::from_millis(280));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("lsp-quickdoc").is_some());
+    assert!(visual.debug_bounds("lsp-doc-plain").is_none());
+}
+
+#[test]
 fn equation_and_figure_keep_the_document_supplements() {
     let project = Project::new(
         "#set math.equation(numbering: \"(1)\")\n$ x^2 $ <eq>\n\n#figure(rect(),caption: [A box]) <fig>\n\nSee @eq and @fig or #ref(<eq>).",

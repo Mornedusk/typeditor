@@ -13,6 +13,7 @@ struct LookupBindings;
 impl gpui::Global for LookupBindings {}
 
 const LOOKUP: &str = "TypeditorLookup";
+const MAX_VISIBLE_ROWS: usize = 10;
 const QUICK_DOC_KEY: &str = if cfg!(target_os = "macos") {
     "cmd-q"
 } else {
@@ -131,6 +132,7 @@ impl Choices {
             Self::Actions(items) => items.len(),
         }
     }
+
     pub(super) fn row<'a>(
         &'a self,
         i: usize,
@@ -166,12 +168,16 @@ pub(super) enum Documentation {
     Auto,
     Requested,
     Docked,
+    AutoDockedCitation,
     Standalone,
 }
 
 impl Documentation {
     pub fn visible(self) -> bool {
-        matches!(self, Self::Docked | Self::Standalone)
+        matches!(
+            self,
+            Self::Docked | Self::AutoDockedCitation | Self::Standalone
+        )
     }
 }
 
@@ -186,6 +192,7 @@ pub(super) struct Menu {
     rail: scroll::Rail,
     pub documentation: Documentation,
     pub preview: Option<Document>,
+    local_citations: usize,
     footer: RefCell<Option<Box<CachedFooter>>>,
 }
 
@@ -211,7 +218,7 @@ fn scan_matches(label: &str, prefix: &str, mut hit: impl FnMut(Range<usize>)) ->
     false
 }
 
-fn matches_prefix(label: &str, prefix: &str) -> bool {
+pub(super) fn matches_prefix(label: &str, prefix: &str) -> bool {
     scan_matches(label, prefix, |_| {})
 }
 
@@ -224,6 +231,34 @@ pub(super) fn matches(label: &str, prefix: &str) -> Vec<Range<usize>> {
     }
 }
 
+fn filter_completions(
+    mut items: Vec<LspCompletionItem>,
+    prefix: &str,
+    range: Range<usize>,
+) -> Vec<LspCompletionItem> {
+    items.retain(|item| {
+        // Both ranges must contain the request position. The decoder already
+        // checked that the insertion prefix fits in the replacement range.
+        if item
+            .insert_range_utf8
+            .as_ref()
+            .is_some_and(|r| range.end < r.start || range.end > r.end)
+        {
+            return false;
+        }
+        let candidate = item.filter_text.as_deref().unwrap_or(&item.label);
+        // Contextual edits may replace a different prefix (e.g. paths).
+        prefix.is_empty()
+            || item
+                .text_edit
+                .as_ref()
+                .is_some_and(|e| e.range_utf8.start != range.start)
+            || matches_prefix(candidate, prefix)
+    });
+    items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+    items
+}
+
 impl Menu {
     pub fn new(
         choices: Choices,
@@ -233,19 +268,20 @@ impl Menu {
         v: &EditorView,
         cx: &App,
     ) -> Self {
-        let count = choices.len().min(10);
-        let width = (0..count)
-            .map(|i| {
-                let (name, tail, _) = choices.row(i, v.strings.as_ref());
-                let label = v.measure(&name, 13., FontWeight::BOLD, w, cx);
-                label
-                    + tail.map_or(px(56.), |s| {
-                        v.measure(s, 12., FontWeight::NORMAL, w, cx) + px(64.)
-                    })
-            })
-            .max()
-            .unwrap_or_default()
-            .clamp(px(280.), px(560.));
+        Self::with_citations(choices, start, prefix, 0, w, v, cx)
+    }
+
+    fn with_citations(
+        choices: Choices,
+        start: usize,
+        prefix: String,
+        local_citations: usize,
+        w: &Window,
+        v: &EditorView,
+        cx: &App,
+    ) -> Self {
+        let count = choices.len().min(MAX_VISIBLE_ROWS);
+        let width = Self::measure_width(&choices, 0..count, w, v, cx);
         let mut menu = Self {
             start,
             prefix: prefix.into(),
@@ -254,20 +290,49 @@ impl Menu {
             rows: count,
             scroll: UniformListScrollHandle::new(),
             rail: Default::default(),
-            documentation: if v.ide.auto_docs && matches!(&choices, Choices::Lookup(_)) {
+            documentation: if local_citations != 0
+                || (v.ide.auto_docs && matches!(&choices, Choices::Lookup(_)))
+            {
                 Documentation::Auto
             } else {
                 Documentation::Off
             },
             choices: Rc::new(choices),
             preview: None,
+            local_citations,
             footer: RefCell::default(),
         };
         menu.select(0);
         menu
     }
+
+    fn measure_width(
+        choices: &Choices,
+        rows: Range<usize>,
+        w: &Window,
+        v: &EditorView,
+        cx: &App,
+    ) -> Pixels {
+        rows.map(|i| {
+            let (name, tail, _) = choices.row(i, v.strings.as_ref());
+            let label = v.measure(&name, 13., FontWeight::BOLD, w, cx);
+            label
+                + tail.map_or(px(56.), |s| {
+                    v.measure(s, 12., FontWeight::NORMAL, w, cx) + px(64.)
+                })
+        })
+        .max()
+        .unwrap_or_default()
+        .clamp(px(280.), px(560.))
+    }
     pub fn actions(&self) -> bool {
         matches!(&*self.choices, Choices::Actions(_))
+    }
+    pub fn selected_citation(&self) -> bool {
+        self.selected < self.local_citations
+    }
+    pub fn citation_lookup(&self) -> bool {
+        self.local_citations != 0
     }
     pub fn metrics(&self) -> (usize, f32, f32) {
         let (row, extra) = if self.actions() {
@@ -275,26 +340,28 @@ impl Menu {
         } else {
             (24., 30.)
         };
-        (self.choices.len().min(10), row, extra)
+        (self.choices.len().min(MAX_VISIBLE_ROWS), row, extra)
     }
     pub fn select(&mut self, i: usize) {
         self.selected = i;
         self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
-        self.preview = match &*self.choices {
-            Choices::Lookup(items) => items[i]
-                .documentation_markdown
+        self.preview = if let Choices::Lookup(items) = &*self.choices {
+            let item = &items[i];
+            item.documentation_markdown
                 .as_ref()
-                .filter(|d| !d.trim().is_empty())
-                .map(|d| {
-                    let item = &items[i];
-                    let sig = item
-                        .detail
-                        .as_ref()
-                        .filter(|s| s.contains('('))
-                        .unwrap_or(&item.label);
-                    Document::markdown(Some(sig.clone()), d.clone())
-                }),
-            Choices::Actions(_) => None,
+                .filter(|body| !body.trim().is_empty())
+                .map(|body| {
+                    let signature = (!self.selected_citation()).then(|| {
+                        item.detail
+                            .as_ref()
+                            .filter(|s| s.contains('('))
+                            .unwrap_or(&item.label)
+                            .clone()
+                    });
+                    Document::markdown(signature, body.clone())
+                })
+        } else {
+            None
         };
     }
 }
@@ -322,10 +389,19 @@ impl EditorView {
     }
 
     pub(super) fn complete(&mut self, explicit: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.ime.composing {
+        if self.ime.composing || self.ide.renaming() {
             return;
         }
         let head = self.selection.head_utf8;
+        if !self.citations.is_empty()
+            && let Some(range) = self.citation_query(head)
+        {
+            self.complete_citations(range, explicit, w, cx);
+            return;
+        }
+        if !explicit && self.ide.binding.is_none() {
+            return;
+        }
         let mut start = head;
         while start > 0 && head - start < 512 {
             let at = self.committed.floor_char_boundary(start - 1);
@@ -343,30 +419,11 @@ impl EditorView {
             move |c, p| {
                 let request = c.complete(p, head);
                 async move {
-                    let mut items = request.await?;
+                    let items = request.await?;
                     // Large standard-library and package lists must not sort on the UI thread.
                     executor
                         .spawn(async move {
-                            items.retain(|item| {
-                                // Both ranges must contain the request position. The
-                                // decoder already checked that insert prefixes replace.
-                                if item
-                                    .insert_range_utf8
-                                    .as_ref()
-                                    .is_some_and(|r| head < r.start || head > r.end)
-                                {
-                                    return false;
-                                }
-                                let candidate = item.filter_text.as_deref().unwrap_or(&item.label);
-                                // Contextual edits may replace a different prefix (e.g. paths).
-                                prefix.is_empty()
-                                    || item
-                                        .text_edit
-                                        .as_ref()
-                                        .is_some_and(|e| e.range_utf8.start != start)
-                                    || matches_prefix(candidate, &prefix)
-                            });
-                            items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+                            let items = filter_completions(items, &prefix, start..head);
                             Ok((prefix, items))
                         })
                         .await
@@ -383,6 +440,155 @@ impl EditorView {
                 v.ide.popup.show(Card::Completion(menu), cx);
             },
         );
+    }
+
+    fn complete_citations(
+        &mut self,
+        range: Range<usize>,
+        explicit: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ide.close_card(cx);
+        self.ide.citation_active = true;
+        cx.notify();
+
+        let serial = self.ide.serial;
+        let rev = self.rev;
+        let (start, head) = (range.start, range.end);
+        let current = move |v: &Self| {
+            v.ide.citation_active
+                && v.ide.serial == serial
+                && v.rev == rev
+                && v.selection.head_utf8 == head
+                && !v.ime.composing
+        };
+        let prefix = self.committed.slice(range.clone()).to_string();
+        let suffix_end =
+            citation_context::ref_end(&self.committed, start).filter(|&end| end > head);
+        let entries = self.citations.clone();
+        let binding = self.ide.binding.clone();
+        self.ide.task = Some(cx.spawn_in(w, async move |view, cx| {
+            let executor = cx.background_executor().clone();
+            let bound = binding.is_some();
+            let delay = (bound && !explicit).then(|| executor.timer(Duration::from_millis(75)));
+            let query = prefix.clone();
+            let (mut local, display) = executor
+                .spawn(async move {
+                    let mut local = citation::completions(&entries, &query, range);
+                    if let Some(end) = suffix_end {
+                        for item in &mut local {
+                            if let Some(edit) = &mut item.text_edit {
+                                item.insert_range_utf8 = Some(edit.range_utf8.clone());
+                                edit.range_utf8.end = end;
+                            }
+                        }
+                    }
+                    let display = (bound && !local.is_empty()).then(|| local.clone());
+                    (local, display)
+                })
+                .await;
+            let local_count = local.len();
+            let (prefix, remote) = if let Some((client, path)) = binding {
+                let published = cx.update(|w, cx| {
+                    view.update(cx, |v, cx| {
+                        if !current(v) {
+                            return false;
+                        }
+                        if let Some(display) = display {
+                            v.publish_citations(display, start, prefix.clone(), local_count, w, cx);
+                        }
+                        true
+                    })
+                });
+                if !matches!(published, Ok(Ok(true))) {
+                    return;
+                }
+                if let Some(delay) = delay {
+                    delay.await;
+                }
+                match client.complete(&path, head).await {
+                    Ok(items) if !items.is_empty() => {
+                        executor
+                            .spawn(async move {
+                                let items = filter_completions(items, &prefix, start..head);
+                                citation::merge(&mut local, items);
+                                (prefix, Ok(local))
+                            })
+                            .await
+                    }
+                    Ok(_) => (prefix, Ok(local)),
+                    Err(error) => (prefix, Err(error)),
+                }
+            } else {
+                (prefix, Ok(local))
+            };
+            // A disconnected window or editor has no result to update.
+            drop(cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    if !current(v) {
+                        return;
+                    }
+                    v.ide.task = None;
+                    match remote {
+                        Ok(items) if !items.is_empty() && (!bound || local_count == 0) => {
+                            v.publish_citations(items, start, prefix, local_count, w, cx);
+                        }
+                        Ok(items) if items.len() > local_count => {
+                            let count = items.len().min(MAX_VISIBLE_ROWS);
+                            let choices = Choices::Lookup(items);
+                            let added_width = (local_count < count).then(|| {
+                                Menu::measure_width(&choices, local_count..count, w, v, cx)
+                            });
+                            if v.ide.popup.open
+                                && let Some(Card::Completion(menu)) = &mut v.ide.popup.card
+                            {
+                                // Appending preserves each displayed index, the
+                                // selection, scroll position and QuickDoc state.
+                                if let Some(width) = added_width {
+                                    menu.width = menu.width.max(width);
+                                }
+                                menu.choices = Rc::new(choices);
+                                cx.notify();
+                            }
+                        }
+                        other if local_count == 0 => {
+                            v.ide.citation_active = false;
+                            if explicit {
+                                match other {
+                                    Err(LspError::Cancelled) => {}
+                                    Err(error) => v.notice(error.to_string(), cx),
+                                    Ok(_) => v.notice(v.strings.text(TextKey::NoResults), cx),
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                })
+            }));
+        }));
+    }
+
+    fn publish_citations(
+        &mut self,
+        items: Vec<LspCompletionItem>,
+        start: usize,
+        prefix: String,
+        local_count: usize,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = Menu::with_citations(
+            Choices::Lookup(items),
+            start,
+            prefix,
+            local_count,
+            w,
+            self,
+            cx,
+        );
+        self.ide.popup.show(Card::Completion(menu), cx);
+        cx.notify();
     }
 
     pub(in crate::view) fn commit_character(

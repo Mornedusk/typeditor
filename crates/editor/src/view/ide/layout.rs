@@ -6,6 +6,7 @@ use lookup::Documentation;
 use typeditor_theme::tokens::popup_frame;
 
 type Rect = Bounds<Pixels>;
+const DOCK_MIN_HEIGHT: Pixels = px(74.);
 
 /// Measure the very same runs rendered by StyledText, including hard breaks
 /// and every soft wrap at the actual content width.
@@ -51,7 +52,7 @@ pub(super) fn place(safe: Rect, anchor: Rect, wanted: Size<Pixels>, left: Pixels
 }
 
 pub(super) fn dock(safe: Rect, list: Rect) -> Option<Rect> {
-    if list.size.height < px(74.) {
+    if list.size.height < DOCK_MIN_HEIGHT {
         return None;
     }
     let right = safe.right() - list.right();
@@ -279,19 +280,41 @@ impl EditorView {
                 }
                 menu.rows = rows;
                 if menu.documentation.visible() {
-                    menu.documentation =
-                        if self.ide.auto_docs && menu.documentation == Documentation::Docked {
+                    menu.documentation = match menu.documentation {
+                        Documentation::AutoDockedCitation => Documentation::Auto,
+                        Documentation::Docked if self.ide.auto_docs && !menu.citation_lookup() => {
                             Documentation::Auto
-                        } else {
-                            Documentation::Requested
-                        };
+                        }
+                        _ => Documentation::Requested,
+                    };
                 }
                 let list = self.menu_view(menu, rect.size.width, w, cx);
                 if menu.documentation != Documentation::Off
+                    && (menu.documentation != Documentation::Auto
+                        || self.ide.auto_docs
+                        || menu.selected_citation())
                     && let Some(doc) = &menu.preview
                 {
-                    if let Some(side) = dock(safe, rect) {
-                        menu.documentation = Documentation::Docked;
+                    let above = rect.top() < anchor.top();
+                    let mut dock_rect = rect;
+                    if menu.selected_citation() && rect.size.height < DOCK_MIN_HEIGHT {
+                        // One row plus its footer is shorter than a readable
+                        // preview. Extend only the side panel away from the caret.
+                        if above && rect.bottom() - safe.top() >= DOCK_MIN_HEIGHT {
+                            dock_rect.origin.y = rect.bottom() - DOCK_MIN_HEIGHT;
+                            dock_rect.size.height = DOCK_MIN_HEIGHT;
+                        } else if !above && safe.bottom() - rect.top() >= DOCK_MIN_HEIGHT {
+                            dock_rect.size.height = DOCK_MIN_HEIGHT;
+                        }
+                    }
+                    if let Some(side) = dock(safe, dock_rect) {
+                        menu.documentation = if menu.citation_lookup()
+                            && menu.documentation == Documentation::Auto
+                        {
+                            Documentation::AutoDockedCitation
+                        } else {
+                            Documentation::Docked
+                        };
                         let on_left = side.left() < rect.left();
                         let preview = div()
                             .w(side.size.width + px(1.))
@@ -301,10 +324,13 @@ impl EditorView {
                             .when(!on_left, |d| d.border_l_1())
                             .border_color(rgb(self.palette.ui.border_subtle))
                             .child(doc.render(self, w, cx));
+                        let expanded = side.size.height > rect.size.height;
+                        let list = list.when(expanded, |d| d.h(rect.size.height));
+                        let frame = frame.flex().when(expanded && above, |d| d.items_end());
                         let frame = if on_left {
-                            frame.flex().child(preview).child(list)
+                            frame.child(preview).child(list)
                         } else {
-                            frame.flex().child(list).child(preview)
+                            frame.child(list).child(preview)
                         };
                         return Some((rect.union(&side), frame));
                     } else if menu.documentation == Documentation::Requested {

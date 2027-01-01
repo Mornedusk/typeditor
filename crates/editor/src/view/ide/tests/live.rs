@@ -59,6 +59,83 @@ fn workspace(name: &str) -> Option<Workspace> {
 }
 
 #[test]
+fn live_citation_completion_merges_tinymist_labels_and_deduplicates_the_shared_key() {
+    let Some(workspace) = workspace("citations") else {
+        return;
+    };
+    let client = &workspace.client;
+    let path = workspace.root.join("main.typ");
+    let source = "#set heading(numbering: \"1.\")\n\
+                  = Introduction <fig:intro>\n\n\
+                  #bibliography(bytes(\"@book{ABC, title={Demo Title}, author={Doe, Jane}, year={2020}}\"), full: true)\n\n\
+                  @";
+    fs::write(&path, source).expect("main.typ");
+    client.open_document(&path, source).expect("open main");
+    client.set_main_file(Some(path.clone())).expect("main");
+    let caret = source.len();
+    let (app, mut visual, editor) = mounted(source);
+
+    wait(&mut visual, || {
+        matches!(client.status(), LspStatus::Ready { .. })
+    });
+    // Wait for Tinymist to compile the fixture and expose its citation alias.
+    let mut probe = client.complete(&path, caret);
+    wait(&mut visual, || {
+        let Some(result) = probe.try_recv() else {
+            return false;
+        };
+        let items = result.expect("Tinymist label completion");
+        if ["fig:intro", "ABC", "Demo Title"]
+            .iter()
+            .all(|label| items.iter().any(|item| item.label == *label))
+        {
+            return true;
+        }
+        probe = client.complete(&path, caret);
+        false
+    });
+
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.set_reduce_motion(true);
+            view.set_lsp_client(Some(client.clone()), Some(path), cx);
+            view.set_citations(Arc::from([
+                citations::entry("ABC"),
+                citations::entry("fig:paper"),
+            ]));
+            view.focus(window, cx);
+            view.select(caret, caret, false, window, cx);
+        });
+    });
+    visual.simulate_keystrokes(citations::completion_shortcut());
+    wait(&mut visual, || {
+        app.read(|cx| editor.read(cx).ide.task.is_none())
+    });
+    app.read(|cx| {
+        let (_, items) = citations::choices(editor.read(cx));
+        for label in ["fig:intro", "ABC", "fig:paper"] {
+            assert_eq!(
+                items.iter().filter(|item| item.label == label).count(),
+                1,
+                "{label}: {items:?}",
+            );
+        }
+        assert!(!items.iter().any(|item| item.label == "Demo Title"));
+        let shared = items
+            .iter()
+            .find(|item| item.label == "ABC")
+            .expect("shared key");
+        assert!(
+            shared
+                .documentation_markdown
+                .as_deref()
+                .is_some_and(|doc| doc.contains("Language and Typesetting"))
+        );
+        assert_eq!(editor.read(cx).snapshot(), source);
+    });
+}
+
+#[test]
 fn live_eager_hints_scroll_without_rpc_and_typing_refreshes_once() {
     let Some(workspace) = workspace("hints") else {
         return;

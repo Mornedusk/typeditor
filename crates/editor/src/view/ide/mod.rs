@@ -1,5 +1,7 @@
 //! Language service interactions are scoped to one tab. Workbench owns the
 //! client and document notifications. No request depends on a compile lease.
+mod citation;
+mod citation_context;
 mod edits;
 mod icons;
 mod layout;
@@ -12,6 +14,7 @@ mod scroll;
 mod tests;
 
 use super::*;
+pub use citation::CitationCatalogEntry;
 use gpui::{
     AnyElement, Bounds, Div, FontWeight, HighlightStyle, MouseButton, MouseMoveEvent, Pixels,
     ScrollHandle, StyledText, div, point, px, rgb, size,
@@ -37,6 +40,7 @@ pub(super) struct Queries {
     actions: Actions,
     inserting: bool,
     auto_docs: bool,
+    citation_active: bool,
 }
 
 enum Card {
@@ -91,17 +95,23 @@ impl Queries {
     pub fn renaming(&self) -> bool {
         self.popup.open && matches!(self.popup.card, Some(Card::Rename(_)))
     }
-    fn close_card(&mut self, cx: &mut App) {
+    fn cancel_query(&mut self) {
         self.serial = self.serial.wrapping_add(1);
         self.task = None;
-        self.popup.open = false;
-        // Hidden views may never paint an exit frame. Text cards can fade,
-        // but a thumbnail must relinquish its atlas entry immediately.
-        if matches!(self.popup.card, Some(Card::Thumbnail(..))) {
-            self.popup.retire(None, cx);
-        }
         self.hover = None;
         self.hover_exit = None;
+        self.citation_active = false;
+    }
+    fn close_card(&mut self, cx: &mut App) {
+        // Hidden views may never paint an exit frame. Text cards can fade,
+        // but thumbnails and catalog snapshots are released immediately.
+        if (self.citation_active && self.popup.open)
+            || matches!(self.popup.card, Some(Card::Thumbnail(..)))
+        {
+            self.popup.retire(None, cx);
+        }
+        self.popup.open = false;
+        self.cancel_query();
     }
     pub fn dismiss(&mut self, cx: &mut App) {
         self.close_card(cx);
@@ -119,6 +129,28 @@ impl Queries {
 }
 
 impl EditorView {
+    /// Supply a shared catalog snapshot for this document, or an empty snapshot
+    /// on close. The host must notify the editor when a change needs repainting.
+    pub fn set_citations(&mut self, entries: Arc<[CitationCatalogEntry]>) {
+        if Arc::ptr_eq(&self.citations, &entries) {
+            return;
+        }
+        self.citations = entries;
+        if self.ide.citation_active {
+            self.ide.cancel_query();
+            if self.ide.popup.open
+                && matches!(
+                    self.ide.popup.card,
+                    Some(Card::Completion(_) | Card::Documentation(..))
+                )
+            {
+                self.ide.popup.card = None;
+                self.ide.popup.open = false;
+                self.ide.popup.anchor = None;
+            }
+        }
+    }
+
     /// Set after didOpen. Forward Committed snapshots before the next query.
     /// Rebinding also fences late responses from an earlier client for this path.
     pub fn set_lsp_client(
@@ -200,7 +232,7 @@ impl EditorView {
 
     pub(super) fn typed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let head = self.selection.head_utf8;
-        if self.ide.binding.is_none()
+        if (self.ide.binding.is_none() && self.citations.is_empty())
             || head == 0
             || !self.selected_range().is_empty()
             || self.ime.composing
@@ -218,7 +250,9 @@ impl EditorView {
         {
             self.complete(false, w, cx);
         }
-        if matches!(ch, '(' | ',' | ':') || self.call_start().is_some() {
+        if self.ide.binding.is_some()
+            && (matches!(ch, '(' | ',' | ':') || self.call_start().is_some())
+        {
             self.signature(false, cx);
         }
     }

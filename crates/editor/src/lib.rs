@@ -4,3 +4,5 @@ pub mod contracts;
 pub mod view;
 
 pub use contracts::{InlayHintsConfig, LspEditorEvent};
+#[cfg(feature = "view")]
+pub use view::CitationCatalogEntry;

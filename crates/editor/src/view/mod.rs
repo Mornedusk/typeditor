@@ -68,6 +68,7 @@ pub use buffer::{WorkspaceBufferEdit, WorkspaceHistoryAction, WorkspaceHistoryRe
 pub use diff::InlineDiffHunk;
 pub use find::{FindMatches, FindQuery, FindStatus, ReplaceOptions};
 pub use format::{FormatStatus, SaveReady};
+pub use ide::CitationCatalogEntry;
 pub use math_service::{MathDialect, MathSnippetCompiler, MathSnippetKey, RenderedMathSnippet};
 pub use text::{byte_to_utf16, utf16_to_byte};
 
@@ -304,6 +305,7 @@ pub struct EditorView {
     review: diff::Review,
     hint_config: InlayHintsConfig,
     ide: ide::Queries,
+    citations: Arc<[CitationCatalogEntry]>,
     follow: Option<Task<()>>,
     cursor_serial: u64,
     format: format::Formatting,
@@ -462,6 +464,7 @@ impl EditorView {
             scale: window.scale_factor(),
             decorations: Default::default(),
             ide: Default::default(),
+            citations: Arc::default(),
             follow: None,
             cursor_serial: 0,
             format: Default::default(),

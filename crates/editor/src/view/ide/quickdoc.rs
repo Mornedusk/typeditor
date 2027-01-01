@@ -228,7 +228,11 @@ impl EditorView {
     }
 
     pub fn trigger_hover(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.hover_at(self.selection.head_utf8, true, w, cx);
+        let byte = self.selection.head_utf8;
+        if self.open_citation_doc(byte, false, cx) {
+            return;
+        }
+        self.hover_at(byte, true, w, cx);
     }
     pub(super) fn toggle_doc(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.ide.popup.open
@@ -294,6 +298,34 @@ impl EditorView {
         }
     }
 
+    fn open_citation_doc(&mut self, byte: usize, pointer: bool, cx: &mut Context<Self>) -> bool {
+        if matches!(
+            self.ide.current(),
+            Some(Card::Completion(_) | Card::Rename(_))
+        ) {
+            return false;
+        }
+        let hit = self.citation_at(byte).or_else(|| {
+            if pointer || byte == 0 || byte > self.committed.len() {
+                return None;
+            }
+            let prev = self.committed.floor_char_boundary(byte - 1);
+            self.citation_at(prev)
+                .filter(|(range, _)| range.end == byte)
+        });
+        let Some((range, entry)) = hit else {
+            return false;
+        };
+        let mut doc = Document::markdown(None, citation::markdown(entry));
+        doc.range = Some(range);
+        self.ide.close_card(cx);
+        self.ide.popup.show(Card::Documentation(byte, doc), cx);
+        self.ide.citation_active = true;
+        self.ide.hover = pointer.then_some(byte);
+        cx.notify();
+        true
+    }
+
     pub(in crate::view) fn pointer(
         &mut self,
         event: &MouseMoveEvent,
@@ -309,9 +341,16 @@ impl EditorView {
         if byte > self.committed.len() {
             return;
         }
-        if self.ide.hover == Some(byte)
-            || matches!(self.ide.current(),Some(Card::Documentation(_,doc)) if doc.range.as_ref().is_some_and(|r|r.contains(&byte)))
-        {
+        let in_doc_range = matches!(self.ide.current(), Some(Card::Documentation(_, doc))
+            if doc.range.as_ref().is_some_and(|range| range.contains(&byte)));
+        if self.ide.hover == Some(byte) || (self.ide.citation_active && in_doc_range) {
+            self.ide.hover_exit = None;
+            return;
+        }
+        if self.open_citation_doc(byte, true, cx) {
+            return;
+        }
+        if in_doc_range {
             self.ide.hover_exit = None;
             return;
         }
@@ -416,5 +455,107 @@ impl EditorView {
             message.push_str(&h.message);
         }
         Some(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::tests::mounted;
+
+    #[test]
+    fn pointer_opens_rich_citation_doc_without_a_task_and_keeps_its_range() {
+        let source = "@known.:\n\n#cite(<known>)";
+        let (app, mut visual, editor) = mounted(source);
+        visual.update(|_, cx| {
+            editor.update(cx, |view, _| {
+                view.set_reduce_motion(true);
+                view.set_citations(Arc::from([CitationCatalogEntry {
+                    key: "known".into(),
+                    title: "Notation Across Languages".into(),
+                    entry_type: "article".into(),
+                    authors: "Ada Lovelace".into(),
+                    year: "1843".into(),
+                    venue: "Transactions".into(),
+                    doi: "10.0000/example".into(),
+                    url: "https://example.org/article".into(),
+                    tags: vec!["typography".into()],
+                    cited_count: 7,
+                    abstract_snippet: "Notes on translating notation".into(),
+                }]));
+                assert!(view.ide.binding.is_none());
+            })
+        });
+        let position = |byte| {
+            app.read(|cx| {
+                editor
+                    .read(cx)
+                    .projection
+                    .bounds(byte)
+                    .expect("visible source")
+                    .center()
+            })
+        };
+        visual.simulate_mouse_move(position(2), None, Default::default());
+        let serial = app.read(|cx| {
+            let view = editor.read(cx);
+            let Some(Card::Documentation(_, doc)) = view.ide.current() else {
+                panic!("expected an immediate citation card");
+            };
+            assert!(view.ide.citation_active);
+            assert!(view.ide.task.is_none());
+            assert!(doc.markdown);
+            assert_eq!(doc.range, Some(0..6));
+            for field in [
+                "Notation Across Languages",
+                "article",
+                "Ada Lovelace",
+                "1843",
+                "Transactions",
+                "DOI",
+                "example",
+                "URL",
+                "typography",
+                "7×",
+                "Notes on translating notation",
+            ] {
+                assert!(doc.body.contains(field), "missing {field}");
+            }
+            view.ide.serial
+        });
+        visual.simulate_mouse_move(position(4), None, Default::default());
+        app.read(|cx| assert_eq!(editor.read(cx).ide.serial, serial));
+
+        visual.update(|window, cx| {
+            editor.update(cx, |view, cx| {
+                view.ide.close_card(cx);
+                view.select_range(6..6, window, cx);
+                view.trigger_hover(window, cx);
+                assert!(view.ide.citation_active, "explicit hover at the key end");
+                assert!(view.ide.task.is_none());
+                let catalog = view.citations.clone();
+                view.set_citations(Arc::from([CitationCatalogEntry {
+                    key: "replacement".into(),
+                    ..Default::default()
+                }]));
+                assert!(!view.ide.citation_active);
+                assert!(view.ide.current().is_none());
+                view.set_citations(catalog);
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+        let arg = source.find("<known>").expect("citation argument");
+        visual.simulate_mouse_move(position(arg + 2), None, Default::default());
+        app.read(|cx| {
+            let view = editor.read(cx);
+            let Some(Card::Documentation(_, doc)) = view.ide.current() else {
+                panic!("expected an immediate citation card on #cite");
+            };
+            assert!(view.ide.citation_active);
+            assert!(view.ide.task.is_none());
+            assert!(doc.markdown);
+            assert_eq!(doc.range, Some(arg..arg + "<known>".len()));
+        });
     }
 }

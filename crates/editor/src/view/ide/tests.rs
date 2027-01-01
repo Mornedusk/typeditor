@@ -1,5 +1,6 @@
 //! Editor language service regression tests.
 
+mod citations;
 mod live;
 use super::*;
 use crate::view::tests::{hints_at, mounted};

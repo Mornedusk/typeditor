@@ -358,6 +358,51 @@ def unix_process(command, env):
             proc.wait(timeout=TIMEOUT)
 
 
+def valid_x11_click(window, target, size, loc, root_point, screen, client_point, path):
+    """Require xdotool and the native hit test to agree on the target.
+
+    The path runs from the root to the deepest window under the pointer.
+    A descendant is identified by that path, even if a sibling has the same PID.
+
+    >>> loc = {"X": 31, "Y": 42, "SCREEN": 0, "WINDOW": 3}
+    >>> def valid(observed, target=(10, 20), size=(100, 100), path=(1, 2, 3, 4)):
+    ...     return valid_x11_click(3, target, size, observed, (31, 42), 0, (10, 20), path)
+    >>> valid(loc)
+    True
+    >>> valid(dict(loc, WINDOW=4))  # child of the verified client, including same-PID children
+    True
+    >>> valid(dict(loc, WINDOW=2))  # immediate window manager frame
+    True
+    >>> valid(dict(loc, WINDOW=2), path=(1, 2, 6, 3, 4))
+    False
+    >>> valid(dict(loc, WINDOW=5))  # unrelated window, even a same-PID sibling
+    False
+    >>> valid(loc, path=(1, 2, 5))  # an overlapping sibling obscures the client
+    False
+    >>> valid(dict(loc, WINDOW=1))  # root is never an acceptable frame
+    False
+    >>> valid(loc, size=(10, 100))  # the right edge is outside the client
+    False
+    >>> valid(loc, target=(11, 20))
+    False
+    >>> valid(dict(loc, X=32)) or valid(dict(loc, SCREEN=1))
+    False
+    >>> valid(dict(loc, WINDOW=0))
+    True
+    >>> valid(dict(loc, WINDOW=0), path=(1, 2, 5))
+    False
+    """
+    x, y = target
+    width, height = size
+    if not (0 <= x < width and 0 <= y < height and client_point == target
+            and root_point == (loc.get("X"), loc.get("Y")) and screen == loc.get("SCREEN")
+            and window in path[1:]):
+        return False
+    client = path.index(window)
+    observed = loc.get("WINDOW")
+    return observed == 0 or observed in path[max(1, client - 1):]
+
+
 class X11:
     process = staticmethod(unix_process)
 
@@ -372,10 +417,83 @@ class X11:
             raise ValueError("GPUI_X11_SCALE_FACTOR must be numeric and positive")
 
     @staticmethod
-    def _size(window):
+    def _geometry(window):
         lines = run("xdotool", "getwindowgeometry", "--shell", window).splitlines()
         geometry = dict(line.split("=", 1) for line in lines)
-        return int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+        return (int(geometry["WIDTH"]), int(geometry["HEIGHT"])), int(geometry["SCREEN"])
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _display():
+        class XErrorEvent(ct.Structure):
+            _fields_ = [("type", ct.c_int), ("display", ct.c_void_p),
+                        ("resourceid", ct.c_ulong), ("serial", ct.c_ulong),
+                        ("error_code", ct.c_ubyte), ("request_code", ct.c_ubyte),
+                        ("minor_code", ct.c_ubyte)]
+
+        xlib = ct.CDLL("libX11.so.6")
+        open_display = bind(xlib, "XOpenDisplay", ct.c_void_p, ct.c_char_p)
+        close_display = bind(xlib, "XCloseDisplay", ct.c_int, ct.c_void_p)
+        set_error_handler = bind(xlib, "XSetErrorHandler", ct.c_void_p, ct.c_void_p)
+
+        # Convert protocol errors, such as a disappearing window, to Python errors.
+        x_error = None
+
+        @ct.CFUNCTYPE(ct.c_int, ct.c_void_p, ct.POINTER(XErrorEvent))
+        def error_handler(_, event):
+            nonlocal x_error
+            if x_error is None:
+                data = event.contents
+                x_error = (data.error_code, data.request_code, data.minor_code, data.resourceid)
+            return 0
+
+        display = open_display(None)
+        if not display:
+            raise RuntimeError("could not open the X11 display")
+        previous = set_error_handler(ct.cast(error_handler, ct.c_void_p))
+        try:
+            yield xlib, display
+        finally:
+            try:
+                close_display(display)
+            finally:
+                set_error_handler(previous)
+            if x_error is not None:
+                code, request, minor, resource = x_error
+                raise RuntimeError(f"X11 error {code} on request {request}.{minor} for resource {resource}")
+
+    def _pointer(self, path):
+        with self._display() as (xlib, display):
+            query_pointer = bind(
+                xlib, "XQueryPointer", ct.c_int, ct.c_void_p, ct.c_ulong,
+                ct.POINTER(ct.c_ulong), ct.POINTER(ct.c_ulong),
+                ct.POINTER(ct.c_int), ct.POINTER(ct.c_int),
+                ct.POINTER(ct.c_int), ct.POINTER(ct.c_int), ct.POINTER(ct.c_uint))
+            client = int(self.window)
+            root_point = client_point = None
+            seen = set()
+            window = self.root
+            deadline = time.monotonic() + TIMEOUT
+            while window:
+                if window in seen or time.monotonic() >= deadline:
+                    raise RuntimeError(f"incomplete X11 pointer path at window {window}")
+                path.append(window)
+                seen.add(window)
+                root, child = ct.c_ulong(), ct.c_ulong()
+                root_x, root_y, local_x, local_y = (ct.c_int() for _ in range(4))
+                mask = ct.c_uint()
+                if not query_pointer(display, window, ct.byref(root), ct.byref(child),
+                                     ct.byref(root_x), ct.byref(root_y),
+                                     ct.byref(local_x), ct.byref(local_y), ct.byref(mask)):
+                    raise RuntimeError(f"XQueryPointer failed on window {window}")
+                hit_point = root_x.value, root_y.value
+                if root.value != self.root or (root_point is not None and hit_point != root_point):
+                    raise RuntimeError(f"X11 pointer changed during hit test at window {window}")
+                root_point = hit_point
+                if window == client:
+                    client_point = local_x.value, local_y.value
+                window = child.value
+            return root_point, client_point
 
     def attach(self, pid, width, height):
         self.pid = str(pid)
@@ -391,7 +509,7 @@ class X11:
             sizes = {}
             for window in result.stdout.splitlines():
                 try:
-                    client_w, client_h = self._size(window)
+                    (client_w, client_h), _ = self._geometry(window)
                 except sp.CalledProcessError:
                     return None  # a transient window disappeared, repeat the search
                 if client_w >= round(510 * self.scale) and client_h >= round(400 * self.scale):
@@ -404,25 +522,69 @@ class X11:
         # Ask the EWMH window manager first. Bare Xvfb needs XSetInputFocus.
         if sp.run(["xdotool", "windowactivate", self.window], timeout=TIMEOUT).returncode:
             run("xdotool", "windowfocus", self.window)
-        wait_for(self._ready, f"X11 workbench did not receive focus at {w}x{h}")
+        _, self.screen = wait_for(self._ready, f"X11 workbench did not receive focus at {w}x{h}")
+        with self._display() as (xlib, display):
+            screen_count = bind(xlib, "XScreenCount", ct.c_int, ct.c_void_p)
+            root_window = bind(xlib, "XRootWindow", ct.c_ulong, ct.c_void_p, ct.c_int)
+            translate = bind(
+                xlib, "XTranslateCoordinates", ct.c_int, ct.c_void_p, ct.c_ulong, ct.c_ulong,
+                ct.c_int, ct.c_int, ct.POINTER(ct.c_int), ct.POINTER(ct.c_int), ct.POINTER(ct.c_ulong))
+            if not 0 <= self.screen < screen_count(display):
+                raise RuntimeError(f"invalid X11 screen {self.screen} for client {self.window}")
+            self.root = root_window(display, self.screen)
+            x, y, child = ct.c_int(), ct.c_int(), ct.c_ulong()
+            # Translate the client origin directly, even if the pointer is on another screen.
+            if not translate(display, int(self.window), self.root, 0, 0,
+                             ct.byref(x), ct.byref(y), ct.byref(child)):
+                raise RuntimeError(f"could not translate X11 client {self.window} to root {self.root}")
+            left, top = x.value, y.value
+        (screen_w, screen_h), _ = self._geometry(str(self.root))
+        if not (0 <= left <= screen_w - w and 0 <= top <= screen_h - h):
+            raise RuntimeError(f"X11 client {self.window} at ({left}, {top}) size {self.expected} "
+                               f"does not fit root {self.root} size {(screen_w, screen_h)}")
 
     def _ready(self):
         # GPUI handles XTEST input on its client window, even under a reparenting WM.
-        return (run("xdotool", "getwindowfocus", "-f") == self.window
-                and run("xdotool", "getwindowpid", self.window) == self.pid
-                and self._size(self.window) == self.expected)
+        if (run("xdotool", "getwindowfocus", "-f") != self.window
+                or run("xdotool", "getwindowpid", self.window) != self.pid):
+            return None
+        size, screen = self._geometry(self.window)
+        return (size, screen) if size == self.expected else None
 
     def check(self):
         if not self._ready():
             raise RuntimeError("Typeditor lost X11 focus, changed owner or resized")
 
     def click(self, x, y):
-        self.check()
-        run("xdotool", "mousemove", "--window", self.window, str(round(x * self.scale)),
-            str(round(y * self.scale)))
-        # xdotool resolves the WM frame to its WM_STATE client.
-        if f"WINDOW={self.window}" not in run("xdotool", "getmouselocation", "--shell").splitlines():
-            raise RuntimeError("preview control is obscured or off screen")
+        px, py = round(x * self.scale), round(y * self.scale)
+        target = px, py
+        width, height = self.expected
+        loc = None
+        path = []
+        geometry = {"size": self.expected, "root": self.root, "screen": self.screen}
+        try:
+            self.check()
+            if not (0 <= px < width and 0 <= py < height):
+                raise RuntimeError("target is outside the client")
+            run("xdotool", "mousemove", "--sync", "--window", self.window, str(px), str(py))
+            lines = run("xdotool", "getmouselocation", "--shell").splitlines()
+            loc = dict(line.split("=", 1) for line in lines)
+            loc = {key: int(loc[key]) for key in ("X", "Y", "SCREEN", "WINDOW")}
+            self.check()
+            root_point, client_point = self._pointer(path)
+            geometry.update(root_point=root_point, client_point=client_point)
+            if client_point is not None:
+                geometry["origin"] = tuple(root - local for root, local in zip(root_point, client_point))
+            # xdotool's WM_STATE lookup can return zero on a decoration subtree.
+            if not valid_x11_click(int(self.window), target, self.expected, loc,
+                                   root_point, self.screen, client_point, path):
+                raise RuntimeError("pointer did not reach the unobscured client target")
+        except (RuntimeError, OSError, ValueError, KeyError, sp.SubprocessError) as error:
+            reason = " ".join(str(error).splitlines())
+            raise RuntimeError(f"X11 click rejected at expected px={px} py={py} "
+                               f"client={self.window} pid={self.pid} "
+                               f"geometry={geometry!r} "
+                               f"loc={loc!r} path={path!r}: {reason}") from error
         run("xdotool", "click", "1")
 
     def key(self, key):

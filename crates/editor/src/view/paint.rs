@@ -638,17 +638,13 @@ impl EditorView {
                     .corner_radii(px(ROW_RADIUS)),
             );
             let label = row.labels[i].get_or_init(|| {
-                let chinese = self.strings.locale().tag().starts_with("zh");
-                let text = match action {
-                    Accept(_) => self.strings.text(TextKey::AcceptHunk),
-                    Reject(_) => self.strings.text(TextKey::RejectHunk),
-                    Applied(Keep(_)) if chinese => "保留",
-                    Applied(Keep(_)) => "Keep",
-                    Applied(Revert(_)) if chinese => "还原",
-                    Applied(Revert(_)) => "Revert",
-                    Applied(Comment(_)) if chinese => "评论",
-                    Applied(Comment(_)) => "Comment",
-                };
+                let text = self.strings.text(match action {
+                    Accept(_) => TextKey::AcceptHunk,
+                    Reject(_) => TextKey::RejectHunk,
+                    Applied(Keep(_)) => TextKey::AiKeep,
+                    Applied(Revert(_)) => TextKey::AiRevert,
+                    Applied(Comment(_)) => TextKey::AiComment,
+                });
                 let mut run = window.text_style().to_run(text.len());
                 run.color = rgb(ui.text_primary).into();
                 Box::new(window.text_system().shape_line(

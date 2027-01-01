@@ -1,6 +1,7 @@
 //! The native shell. A project owns a single VFS and compiler. Tabs retain
 //! their EditorView, while the canvas survives every layout change.
 mod about;
+mod ai_review;
 mod assets;
 mod assets_import;
 mod assistant;
@@ -219,6 +220,8 @@ struct Tab {
     auto_save: closing::AutoSave,
     saved: FileRev,
     conflict: bool,
+    edit_conflict: bool,
+    reload: session::FileReload,
     _subscriptions: Vec<Subscription>,
 }
 impl Tab {
@@ -232,6 +235,7 @@ struct WorkspaceSession {
     drawer: Drawer,
     export: Export,
     diff: diff::Diff,
+    ai_changes: ai_review::AiChangeSet,
     project: Option<Project>,
     folder: Option<explorer::Explorer>,
     tabs: Vec<Tab>,
@@ -364,6 +368,7 @@ impl WorkspaceSession {
             drawer: Drawer::default(),
             export: Export::default(),
             diff: Default::default(),
+            ai_changes: Default::default(),
             project: None,
             folder: None,
             tabs: vec![],

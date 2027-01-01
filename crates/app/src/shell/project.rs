@@ -302,11 +302,15 @@ pub(super) struct DiskStamp {
 }
 
 impl DiskStamp {
-    pub fn new(text: &str) -> Self {
+    pub fn from_digest(len: usize, blake3: [u8; 32]) -> Self {
         Self {
-            len: text.len() as u64,
-            blake3: blake3::hash(text.as_bytes()).into(),
+            len: len as u64,
+            blake3,
         }
+    }
+
+    pub fn new(text: &str) -> Self {
+        Self::from_digest(text.len(), blake3::hash(text.as_bytes()).into())
     }
 
     pub fn from_rope(text: &Rope) -> Self {
@@ -314,10 +318,7 @@ impl DiskStamp {
         for chunk in text.chunks() {
             hash.update(chunk.as_bytes());
         }
-        Self {
-            len: text.len() as u64,
-            blake3: hash.finalize().into(),
-        }
+        Self::from_digest(text.len(), hash.finalize().into())
     }
 }
 

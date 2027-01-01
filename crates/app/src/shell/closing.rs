@@ -55,6 +55,9 @@ fn editing(view: &EditorView, cx: &App) -> bool {
         || view.inline_diff_count() != 0
         || view.format_status() == typeditor_editor::view::FormatStatus::Running
 }
+fn chat_saveable(tab: &Tab, cx: &App) -> bool {
+    tab.path.is_absolute() && tab.dirty(cx) && !tab.conflict && !editing(tab.view.read(cx), cx)
+}
 impl Workbench {
     pub(super) fn schedule_auto_save(&mut self, id: FileId, w: &Window, cx: &mut Cx) {
         let Some(tab) = self.session.tabs.iter_mut().find(|t| t.id == id) else {
@@ -133,6 +136,42 @@ impl Workbench {
         self.save_ready(&editor, &ready, w, cx)
     }
 
+    pub(super) fn chat_save_pending(&self, cx: &App) -> bool {
+        self.session.tabs.iter().any(|tab| chat_saveable(tab, cx))
+    }
+
+    pub(super) fn flush_for_chat(
+        &mut self,
+        active: impl Fn(&Self) -> bool + 'static,
+        done: impl FnOnce(&mut Self, bool, &mut Window, &mut Cx) + 'static,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if !active(self) || self.session.closing.is_some() {
+            done(self, false, w, cx);
+            return;
+        }
+        let Some(tab) = self.session.tabs.iter().find(|t| chat_saveable(t, cx)) else {
+            done(self, true, w, cx);
+            return;
+        };
+        let editor = tab.view.clone();
+        let view = editor.read(cx);
+        let ready = SaveReady {
+            file_id: tab.id,
+            rev: view.revision(),
+            text: view.snapshot(),
+        };
+        // Admit one save at a time and recheck the live tabs after each acknowledgement.
+        self.save_ready_then(&editor, &ready, w, cx, move |s, saved, w, cx| {
+            if saved {
+                s.flush_for_chat(active, done, w, cx);
+            } else {
+                done(s, false, w, cx);
+            }
+        });
+    }
+
     pub(super) fn abort_close(&mut self, cx: &mut Cx) {
         if self.session.closing.take().is_some() {
             self.session.close_queue.clear();
@@ -196,7 +235,19 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        self.save_ready_then(view, ready, w, cx, |_, _, _, _| {});
+    }
+
+    fn save_ready_then(
+        &mut self,
+        view: &Editor,
+        ready: &SaveReady,
+        w: &mut Window,
+        cx: &mut Cx,
+        done: impl FnOnce(&mut Self, bool, &mut Window, &mut Cx) + 'static,
+    ) {
         let Some(p) = &self.session.project else {
+            done(self, false, w, cx);
             return;
         };
         let id = ready.file_id;
@@ -207,11 +258,13 @@ impl Workbench {
             .iter()
             .find(|t| t.view == *view && t.id == id)
         else {
+            done(self, false, w, cx);
             return;
         };
         if tab.conflict || view.read(cx).revision() != rev || p.vfs.revision(id) != Some(rev) {
             self.abort_close(cx);
             self.notify_error(K::FileChanged, "", cx);
+            done(self, false, w, cx);
             return;
         }
         let op = if let Some(tx) = self
@@ -222,6 +275,7 @@ impl Workbench {
         {
             if !tx.admit(id, rev) {
                 self.abort_close(cx);
+                done(self, false, w, cx);
                 return;
             }
             Some(tx.op_id)
@@ -234,9 +288,11 @@ impl Workbench {
             Err(e) => {
                 self.abort_close(cx);
                 self.notify_error(K::SaveFailed, e, cx);
+                done(self, false, w, cx);
                 return;
             }
         };
+        let ai_save = self.ai_tab_saving(id, ready.text.clone());
         if let Some(tab) = self.session.tabs.iter_mut().find(|t| t.id == id) {
             tab.auto_save.timer = None;
             tab.auto_save.blocked = false;
@@ -254,12 +310,17 @@ impl Workbench {
                     .map(|saved| (saved, project::DiskStamp::from_rope(&disk)))
             },
             move |s, result, w, cx| {
-                let Some(p) = s
-                    .session
+                if s.session
                     .project
                     .as_ref()
-                    .filter(|p| p.wanted.project_epoch == epoch)
-                else {
+                    .is_none_or(|p| p.wanted.project_epoch != epoch)
+                {
+                    done(s, false, w, cx);
+                    return;
+                }
+                s.ai_tab_save_finished(id, ai_save, result.is_ok(), w, cx);
+                let Some(p) = s.session.project.as_ref() else {
+                    done(s, false, w, cx);
                     return;
                 };
                 let closing = op.is_some() && s.session.closing.as_ref().map(|t| t.op_id) == op;
@@ -267,6 +328,7 @@ impl Workbench {
                     if closing {
                         s.abort_close(cx);
                     }
+                    done(s, false, w, cx);
                     return;
                 };
                 if tab.auto_save.writing == Some(rev) {
@@ -285,6 +347,7 @@ impl Workbench {
                     } else {
                         s.notify_error(K::FileChanged, "", cx)
                     }
+                    done(s, false, w, cx);
                     return;
                 };
                 tab.saved = rev;
@@ -305,6 +368,7 @@ impl Workbench {
                     s.finish_close(target, w, cx);
                 }
                 cx.notify();
+                done(s, !stale, w, cx);
             },
         )
     }

@@ -75,6 +75,37 @@ fn quote_preview(excerpt: &str) -> String {
     preview
 }
 impl Workbench {
+    pub(in crate::shell) fn begin_ai_diff_comment(
+        &mut self,
+        turn_index: usize,
+        excerpt: String,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.assistant.review.editor.is_some() || self.assistant.draft.read(cx).is_composing() {
+            return;
+        }
+        if !self.assistant.open {
+            self.menu_command(&title::MenuCommand::Assistant, w, cx);
+        }
+        self.annotate(
+            Excerpt {
+                anchor: QuoteAnchor {
+                    turn_index,
+                    role: QuoteRole::Diff,
+                    excerpt,
+                    comment: None,
+                },
+                at: w.mouse_position(),
+                rows: None,
+            },
+            true,
+            None,
+            w,
+            cx,
+        );
+    }
+
     pub(super) fn footer_actions(&self, i: usize, cx: &mut Cx) -> [Stateful<Div>; 3] {
         let generation = self.live.generation;
         let selected = self
@@ -430,12 +461,7 @@ impl Workbench {
         let Some(e) = self.editor() else {
             return Vec::new();
         };
-        let chat = &self.assistant.chat;
-        let turn_index = chat
-            .review_source
-            .as_ref()
-            .filter(|(view, _)| view == &e.downgrade())
-            .map_or_else(|| chat.messages.len().saturating_sub(1), |(_, turn)| *turn);
+        let turn_index = self.assistant.chat.messages.len().saturating_sub(1);
         let rev = e.read(cx).revision();
         let hunks = e
             .read(cx)

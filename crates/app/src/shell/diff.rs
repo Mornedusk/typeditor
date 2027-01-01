@@ -29,15 +29,25 @@ pub(super) struct Diff {
     #[cfg(feature = "desktop")]
     running: Option<Arc<AtomicBool>>,
     #[cfg(feature = "desktop")]
+    ai_deferred: bool,
+    #[cfg(feature = "desktop")]
     picker: Option<(u64, Task<()>)>,
 }
 
 #[cfg(feature = "desktop")]
 struct Comparison {
-    id: FileId,
-    filename: String,
-    baseline: Baseline,
+    kind: ComparisonKind,
     stats: Option<DiffStats>,
+}
+
+#[cfg(feature = "desktop")]
+enum ComparisonKind {
+    Manual {
+        id: FileId,
+        filename: String,
+        baseline: Baseline,
+    },
+    Ai,
 }
 
 #[cfg(feature = "desktop")]
@@ -45,6 +55,26 @@ enum Baseline {
     Disk(PathBuf),
     Frozen(Arc<str>),
 }
+
+#[cfg(feature = "desktop")]
+struct AiSource {
+    path: PathBuf,
+    baseline: Option<Arc<str>>,
+    current: Arc<str>,
+}
+
+#[cfg(feature = "desktop")]
+enum DiffInput {
+    Manual {
+        id: FileId,
+        baseline: Arc<str>,
+        current: Rope,
+    },
+    Ai(Vec<AiSource>),
+}
+
+#[cfg(feature = "desktop")]
+type DiffResult = Result<(Arc<PreviewSnapshot>, DiffStats), String>;
 
 impl Diff {
     pub(super) fn active(&self) -> bool {
@@ -59,8 +89,8 @@ impl Diff {
     #[cfg(feature = "desktop")]
     fn cancel(&mut self, cx: &mut Cx) {
         self.generation += 1;
-        self.session_token += 1;
         self.debounce = None;
+        self.ai_deferred = false;
         if let Some(job) = &self.running {
             job.store(true, Ordering::Relaxed);
         }
@@ -72,8 +102,19 @@ impl Diff {
     #[cfg(feature = "desktop")]
     pub(super) fn close_canvas(&mut self, cx: &mut Cx) {
         self.cancel(cx);
+        self.session_token += 1;
         self.picker = None;
-        self.running = None;
+    }
+
+    #[cfg(feature = "desktop")]
+    fn ai_active(&self) -> bool {
+        matches!(
+            self.comparison,
+            Some(Comparison {
+                kind: ComparisonKind::Ai,
+                ..
+            })
+        )
     }
 
     #[cfg(feature = "desktop")]
@@ -94,6 +135,13 @@ impl Workbench {
     pub(super) fn diff_available(&self, key: K, cx: &App) -> bool {
         if key == K::ExitDiff {
             return self.session.diff.active();
+        }
+        #[cfg(feature = "desktop")]
+        if key == K::PreviewRedline {
+            return !self.session.loading
+                && self.session.project.is_some()
+                && self.session.canvas.is_some()
+                && self.has_ai_diff_sources();
         }
         #[cfg(feature = "desktop")]
         if !self.session.loading
@@ -181,24 +229,81 @@ impl Workbench {
     pub(super) fn exit_diff(&mut self, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
         {
-            self.session.diff.cancel(cx);
-            if let Some(canvas) = &self.session.canvas
-                && canvas.read(cx).is_overlay_active()
-            {
-                canvas.update(cx, |v, cx| v.exit_overlay(cx));
-            }
-            if self.overlay.notice == Some(K::DiffFailed) {
-                self.overlay.notice = None;
-            }
-            cx.notify();
+            self.session.diff.session_token += 1;
+            self.clear_diff(cx);
         }
         #[cfg(not(feature = "desktop"))]
         let _ = cx;
+    }
+
+    pub(super) fn preview_ai_diff(&mut self, w: &mut Window, cx: &mut Cx) {
+        #[cfg(feature = "desktop")]
+        {
+            if !self.diff_available(K::PreviewRedline, cx) {
+                return;
+            }
+            if !self.session.diff.ai_active() {
+                self.exit_diff(cx);
+                self.session.diff.comparison = Some(Comparison {
+                    kind: ComparisonKind::Ai,
+                    stats: None,
+                });
+            }
+            if !self.preview_shown() {
+                self.show_preview(w, cx);
+            }
+            self.run_diff(w, cx);
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = (w, cx);
+    }
+
+    pub(super) fn ai_diff_changed(&mut self, w: &mut Window, cx: &mut Cx) {
+        #[cfg(feature = "desktop")]
+        if self.session.diff.ai_active() {
+            if self.has_ai_diff_sources() {
+                self.diff_changed(w, cx);
+            } else {
+                self.clear_diff(cx);
+            }
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = (w, cx);
+    }
+
+    pub(super) fn resume_ai_diff(&mut self, w: &mut Window, cx: &mut Cx) {
+        #[cfg(feature = "desktop")]
+        if self.session.diff.ai_deferred {
+            self.run_diff(w, cx);
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = (w, cx);
     }
 }
 
 #[cfg(feature = "desktop")]
 impl Workbench {
+    fn has_ai_diff_sources(&self) -> bool {
+        self.session
+            .ai_changes
+            .files
+            .keys()
+            .any(|path| project::is_typ(path))
+    }
+
+    fn clear_diff(&mut self, cx: &mut Cx) {
+        self.session.diff.cancel(cx);
+        if let Some(canvas) = &self.session.canvas
+            && canvas.read(cx).is_overlay_active()
+        {
+            canvas.update(cx, |v, cx| v.exit_overlay(cx));
+        }
+        if self.overlay.notice == Some(K::DiffFailed) {
+            self.overlay.notice = None;
+        }
+        cx.notify();
+    }
+
     pub(super) fn start_diff(&mut self, baseline: PathBuf, w: &mut Window, cx: &mut Cx) {
         if self.session.loading || self.session.project.is_none() || self.session.canvas.is_none() {
             return;
@@ -216,9 +321,11 @@ impl Workbench {
         }
         self.exit_diff(cx);
         self.session.diff.comparison = Some(Comparison {
-            id,
-            filename: name(&baseline),
-            baseline: Baseline::Disk(baseline),
+            kind: ComparisonKind::Manual {
+                id,
+                filename: name(&baseline),
+                baseline: Baseline::Disk(baseline),
+            },
             stats: None,
         });
         if !self.preview_shown() {
@@ -251,7 +358,7 @@ impl Workbench {
             .diff
             .comparison
             .as_ref()
-            .is_some_and(|active| active.id == id)
+            .is_some_and(|active| matches!(active.kind, ComparisonKind::Manual { id: target, .. } if target == id))
         {
             self.exit_diff(cx);
         } else {
@@ -264,8 +371,13 @@ impl Workbench {
         let Some(active) = &diff.comparison else {
             return;
         };
-        if matches!(&active.baseline, Baseline::Frozen(_))
-            && let Some(job) = &diff.running
+        if !matches!(
+            active.kind,
+            ComparisonKind::Manual {
+                baseline: Baseline::Disk(_),
+                ..
+            }
+        ) && let Some(job) = &diff.running
         {
             job.store(true, Ordering::Relaxed);
         }
@@ -288,125 +400,111 @@ impl Workbench {
     }
 
     fn run_diff(&mut self, w: &mut Window, cx: &mut Cx) {
-        let diff = &mut self.session.diff;
         // Typst compiles synchronously on the worker. Edits and comparisons
         // within the project share this slot until the worker returns.
-        if diff.running.is_some() || diff.debounce.is_some() {
+        if self.session.diff.running.is_some() || self.session.diff.debounce.is_some() {
             return;
         }
-        let (Some(active), Some(p)) = (&diff.comparison, &self.session.project) else {
+        if self.session.diff.ai_active() && self.ai_review_pending() {
+            self.session.diff.ai_deferred = true;
+            self.update_diff_banner(true, cx);
             return;
-        };
-        let id = active.id;
-        let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id) else {
-            self.exit_diff(cx);
+        }
+        let diff = &mut self.session.diff;
+        diff.ai_deferred = false;
+        let (Some(active), Some(p)) = (&diff.comparison, &self.session.project) else {
             return;
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let job = cancelled.clone();
-        diff.running = Some(cancelled.clone());
+        diff.running = Some(job.clone());
         let generation = diff.generation;
         let session_token = diff.session_token;
-        let baseline = match &active.baseline {
-            Baseline::Frozen(text) => text.clone(),
-            Baseline::Disk(path) => {
-                let path = path.clone();
-                work(
-                    w,
-                    cx,
-                    move || (!cancelled.load(Ordering::Relaxed)).then(|| read_baseline(&path)),
-                    move |s, result, w, cx| {
-                        if !s.session.diff.finish_job(&job) {
-                            retire(result, cx);
-                            return;
-                        }
-                        if s.session.diff.session_token == session_token
-                            && let Some(active) = &mut s.session.diff.comparison
-                        {
-                            match result {
-                                Some(Ok(text)) => active.baseline = Baseline::Frozen(text),
-                                Some(Err(error)) => {
-                                    s.exit_diff(cx);
-                                    s.notify_error(K::DiffFailed, error, cx);
+        let (input, revision) = match &active.kind {
+            ComparisonKind::Manual { id, baseline, .. } => {
+                let id = *id;
+                let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id) else {
+                    diff.running = None;
+                    self.exit_diff(cx);
+                    return;
+                };
+                let baseline = match baseline {
+                    Baseline::Frozen(text) => text.clone(),
+                    Baseline::Disk(path) => {
+                        let path = path.clone();
+                        work(
+                            w,
+                            cx,
+                            move || {
+                                (!cancelled.load(Ordering::Relaxed)).then(|| read_baseline(&path))
+                            },
+                            move |s, result, w, cx| {
+                                if !s.session.diff.finish_job(&job) {
+                                    retire(result, cx);
                                     return;
                                 }
-                                None => {}
-                            }
-                        } else {
-                            retire(result, cx);
-                        }
-                        s.run_diff(w, cx);
+                                if s.session.diff.session_token == session_token
+                                    && let Some(Comparison {
+                                        kind: ComparisonKind::Manual { baseline, .. },
+                                        ..
+                                    }) = &mut s.session.diff.comparison
+                                {
+                                    match result {
+                                        Some(Ok(text)) => *baseline = Baseline::Frozen(text),
+                                        Some(Err(error)) => {
+                                            s.exit_diff(cx);
+                                            s.notify_error(K::DiffFailed, error, cx);
+                                            return;
+                                        }
+                                        None => {}
+                                    }
+                                } else {
+                                    retire(result, cx);
+                                }
+                                s.run_diff(w, cx);
+                            },
+                        );
+                        return;
+                    }
+                };
+                let view = tab.view.read(cx);
+                (
+                    DiffInput::Manual {
+                        id,
+                        baseline,
+                        current: view.snapshot(),
                     },
-                );
-                return;
+                    Some((id, view.revision())),
+                )
+            }
+            ComparisonKind::Ai => {
+                let sources: Vec<_> = self
+                    .session
+                    .ai_changes
+                    .files
+                    .iter()
+                    .filter(|(path, _)| project::is_typ(path))
+                    .map(|(path, file)| AiSource {
+                        path: path.clone(),
+                        baseline: file.baseline.clone(),
+                        current: file.current.clone(),
+                    })
+                    .collect();
+                if sources.is_empty() {
+                    diff.running = None;
+                    self.clear_diff(cx);
+                    return;
+                }
+                (DiffInput::Ai(sources), None)
             }
         };
-        let view = tab.view.read(cx);
-        let current = view.snapshot();
-        let revision = view.revision();
         let vfs = p.vfs.clone();
+        let starting_build = vfs.build_id();
         let compiler = p.compiler.clone();
         work(
             w,
             cx,
-            move || {
-                if cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let base = vfs.freeze_latest();
-                let build = base.build_id();
-                let current = current.as_str().map_or_else(
-                    || Cow::Owned(current.chunks().collect::<String>()),
-                    Cow::Borrowed,
-                );
-                if cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let redline = redline(&baseline, &current);
-                if cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let source = Source::new(id, redline.typst_source);
-                let world = Arc::new(OverlayWorld::new(
-                    base.clone(),
-                    HashMap::from([(id, source.clone())]),
-                    None,
-                ));
-                let mut result = compiler.compile_overlay(world.clone(), generation);
-                if cancelled.load(Ordering::Relaxed) {
-                    return None;
-                }
-                if let Ok(output) = &result {
-                    let used = output.snapshot.as_ref().map_or_else(
-                        || world.source_map().contains_key(&id),
-                        |s| s.source_map.contains_key(&id),
-                    );
-                    if !used {
-                        let detached =
-                            OverlayWorld::new(base, HashMap::from([(id, source)]), Some(id));
-                        if cancelled.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        result = compiler.compile_overlay(Arc::new(detached), generation);
-                    }
-                }
-                let result = result
-                    .map_err(|error| error.to_string())
-                    .and_then(|output| {
-                        let snapshot = output.snapshot.ok_or_else(|| {
-                            output
-                                .diagnostics
-                                .iter()
-                                .find(|item| item.severity == Severity::Error)
-                                .map_or_else(
-                                    || "No comparison pages".into(),
-                                    |item| item.message.clone(),
-                                )
-                        })?;
-                        Ok((snapshot, redline.stats))
-                    });
-                Some((build, result))
-            },
+            move || compile_diff(input, &vfs, &compiler, generation, &cancelled),
             move |s, output, w, cx| {
                 if !s.session.diff.finish_job(&job) {
                     retire(output, cx);
@@ -421,16 +519,24 @@ impl Workbench {
                     s.run_diff(w, cx);
                     return;
                 }
-                let Some(tab) = s.session.tabs.iter().find(|tab| tab.id == id) else {
+                if s.session.diff.ai_active() && s.ai_review_pending() {
                     retire(result, cx);
-                    s.exit_diff(cx);
+                    s.session.diff.ai_deferred = true;
+                    s.update_diff_banner(true, cx);
                     return;
-                };
-                if tab.view.read(cx).revision() != revision
+                }
+                if build != starting_build
+                    || revision.is_some_and(|(id, rev)| {
+                        s.session
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.id == id)
+                            .is_none_or(|tab| tab.view.read(cx).revision() != rev)
+                    })
                     || s.session
                         .project
                         .as_ref()
-                        .is_some_and(|p| p.vfs.build_id() != build)
+                        .is_none_or(|p| p.vfs.build_id() != build)
                 {
                     retire(result, cx);
                     s.diff_changed(w, cx);
@@ -445,7 +551,7 @@ impl Workbench {
                 match result {
                     Ok((snapshot, stats)) => {
                         active.stats = Some(stats);
-                        let banner = diff_banner(&s.tr, active, stats, false);
+                        let banner = diff_banner(&s.tr, &active.kind, stats, false);
                         canvas.update(cx, |v, cx| v.enter_overlay(snapshot, banner, cx));
                         if s.overlay.notice == Some(K::DiffFailed) {
                             s.overlay.notice = None;
@@ -455,7 +561,7 @@ impl Workbench {
                     Err(error) => {
                         // An established comparison can recover on the next edit.
                         if active.stats.is_none() {
-                            s.exit_diff(cx);
+                            s.clear_diff(cx);
                         }
                         s.update_diff_banner(false, cx);
                         s.notify_error(K::DiffFailed, error, cx);
@@ -469,24 +575,129 @@ impl Workbench {
         if let (Some(canvas), Some(active)) = (&self.session.canvas, &self.session.diff.comparison)
             && let Some(stats) = active.stats
         {
-            let banner = diff_banner(&self.tr, active, stats, compiling);
+            let banner = diff_banner(&self.tr, &active.kind, stats, compiling);
             canvas.update(cx, |v, cx| v.update_overlay_banner(banner, cx));
         }
     }
 }
 
 #[cfg(feature = "desktop")]
+fn compile_diff(
+    input: DiffInput,
+    vfs: &Vfs,
+    compiler: &Compiler,
+    generation: u64,
+    cancelled: &AtomicBool,
+) -> Option<(BuildId, DiffResult)> {
+    let cancelled = || cancelled.load(Ordering::Relaxed);
+    if cancelled() {
+        return None;
+    }
+    let base = vfs.freeze_latest();
+    let build = base.build_id();
+    let (sources, stats, detached_root) = match input {
+        DiffInput::Manual {
+            id,
+            baseline,
+            current,
+        } => {
+            let current = current.as_str().map_or_else(
+                || Cow::Owned(current.chunks().collect::<String>()),
+                Cow::Borrowed,
+            );
+            if cancelled() {
+                return None;
+            }
+            let line = redline(&baseline, &current);
+            (
+                HashMap::from([(id, Source::new(id, line.typst_source))]),
+                line.stats,
+                id,
+            )
+        }
+        DiffInput::Ai(files) => {
+            let mut sources = HashMap::with_capacity(files.len());
+            let mut stats = DiffStats::default();
+            let mut detached_root = None;
+            for file in files {
+                if cancelled() {
+                    return None;
+                }
+                let id = match vfs.file_id(&file.path) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Some((build, Err(format!("{}: {error}", file.path.display()))));
+                    }
+                };
+                // The model supplies BTreeMap order, independent of the editor tab.
+                detached_root.get_or_insert(id);
+                if cancelled() {
+                    return None;
+                }
+                let line = redline(file.baseline.as_deref().unwrap_or_default(), &file.current);
+                stats.added_units += line.stats.added_units;
+                stats.deleted_units += line.stats.deleted_units;
+                stats.changed_blocks += line.stats.changed_blocks;
+                sources.insert(id, Source::new(id, line.typst_source));
+            }
+            (sources, stats, detached_root?)
+        }
+    };
+    if cancelled() {
+        return None;
+    }
+    let world = Arc::new(OverlayWorld::new(base, sources.clone(), None));
+    let mut result = compiler.compile_overlay(world.clone(), generation);
+    if cancelled() {
+        return None;
+    }
+    if let Ok(output) = &result {
+        let read = output.snapshot.as_ref().map_or_else(
+            || world.source_map(),
+            |snapshot| snapshot.source_map.clone(),
+        );
+        if !sources.keys().any(|id| read.contains_key(id)) && !cancelled() {
+            // A fresh frozen reader keeps the entrypoint attempt's read set
+            // out of the detached snapshot. A build change rejects both.
+            let base = vfs.freeze_latest();
+            if base.build_id() == build {
+                let world = OverlayWorld::new(base, sources, Some(detached_root));
+                result = compiler.compile_overlay(Arc::new(world), generation);
+            }
+        }
+    }
+    if cancelled() {
+        return None;
+    }
+    let result = result
+        .map_err(|error| error.to_string())
+        .and_then(|output| {
+            let snapshot = output.snapshot.ok_or_else(|| {
+                output
+                    .diagnostics
+                    .iter()
+                    .find(|item| item.severity == Severity::Error)
+                    .map_or_else(|| "No comparison pages".into(), |item| item.message.clone())
+            })?;
+            Ok((snapshot, stats))
+        });
+    Some((build, result))
+}
+
+#[cfg(feature = "desktop")]
 fn diff_banner(
     tr: &I18nBundle,
-    active: &Comparison,
+    kind: &ComparisonKind,
     stats: DiffStats,
     compiling: bool,
 ) -> DiffOverlayBanner {
     DiffOverlayBanner {
-        title: tr
-            .text(K::DiffTitle)
-            .replace("{file}", &active.filename)
-            .into(),
+        title: match kind {
+            ComparisonKind::Manual { filename, .. } => {
+                tr.text(K::DiffTitle).replace("{file}", filename).into()
+            }
+            ComparisonKind::Ai => tr.text(K::PreviewRedline).into(),
+        },
         added_label: format!("+{}", stats.added_units).into(),
         deleted_label: format!("-{}", stats.deleted_units).into(),
         export_pdf_label: tr.text(K::DiffExportPdf).into(),
@@ -513,4 +724,148 @@ fn read_baseline(path: &Path) -> io::Result<Arc<str>> {
         ));
     }
     Ok(text.into())
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod tests {
+    use super::*;
+    use crate::shell::tests::{Temp, WORKFLOW};
+    use std::fs;
+
+    #[::core::prelude::v1::test]
+    fn ai_redline_resolves_unopened_missing_sources_in_one_project_overlay() {
+        let _lane = WORKFLOW.lock();
+        let dir = Temp::new();
+        let entry = r#"
+#include "section/new.typ"
+#include "section/deleted.typ"
+"#;
+        fs::write(dir.0.join("main.typ"), entry).expect("project entrypoint");
+        let section = dir.0.join("section");
+        fs::create_dir(&section).expect("chapter directory");
+        let added = section.join("new.typ");
+        let deleted = section.join("deleted.typ");
+        let vfs = Arc::new(
+            Vfs::with_system_fonts(ProjectConfig::new(&dir.0, "main.typ"), false)
+                .expect("project VFS"),
+        );
+        let compiler = Compiler::new(vfs.clone()).expect("project compiler");
+        let build = vfs.build_id();
+        let (compiled, result) = compile_diff(
+            DiffInput::Ai(vec![
+                AiSource {
+                    path: added.clone(),
+                    baseline: None,
+                    current: "New passage.".into(),
+                },
+                AiSource {
+                    path: deleted.clone(),
+                    baseline: Some("Removed passage.".into()),
+                    current: "".into(),
+                },
+            ]),
+            &vfs,
+            &compiler,
+            49,
+            &AtomicBool::new(false),
+        )
+        .expect("comparison ran");
+        let (snapshot, stats) = result.expect("both missing includes supplied by the overlay");
+        assert_eq!(
+            (snapshot.id, compiled, vfs.build_id()),
+            (build, build, build)
+        );
+        assert_eq!(snapshot.sequence, 49);
+        assert!(snapshot.source_map.contains_key(&vfs.main()));
+        for path in [added, deleted] {
+            let id = vfs.file_id(&path).expect("VFS identity for missing file");
+            assert!(snapshot.source_map.contains_key(&id), "{path:?}");
+            assert!(vfs.source(id).is_err(), "redline leaked into live sources");
+            assert!(!path.exists(), "redline was written to disk");
+        }
+        assert_eq!(
+            stats.added_units,
+            redline("", "New passage.").stats.added_units
+        );
+        assert_eq!(
+            stats.deleted_units,
+            redline("Removed passage.", "").stats.deleted_units
+        );
+        assert_eq!(stats.changed_blocks, 2);
+        assert!(compiler.latest().is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn ai_redline_retries_a_disconnected_file_with_its_own_relative_includes() {
+        let _lane = WORKFLOW.lock();
+        let dir = Temp::new();
+        fs::write(dir.0.join("main.typ"), "Unrelated document").expect("project entrypoint");
+        let section = dir.0.join("section");
+        fs::create_dir(&section).expect("chapter directory");
+        let detached = section.join("detached.typ");
+        let support = section.join("support.typ");
+        fs::write(&support, "Sibling text").expect("nested relative dependency");
+        let vfs = Arc::new(
+            Vfs::with_system_fonts(ProjectConfig::new(&dir.0, "main.typ"), false)
+                .expect("project VFS"),
+        );
+        let compiler = Compiler::new(vfs.clone()).expect("project compiler");
+        let input = || {
+            DiffInput::Ai(vec![AiSource {
+                path: detached.clone(),
+                baseline: None,
+                current: "Inserted text.\n\n#include \"support.typ\"".into(),
+            }])
+        };
+        assert!(compile_diff(input(), &vfs, &compiler, 1, &AtomicBool::new(true)).is_none());
+        let (_, result) = compile_diff(input(), &vfs, &compiler, 2, &AtomicBool::new(false))
+            .expect("comparison ran");
+        let (snapshot, stats) = result.expect("detached chapter compiles with relative include");
+        assert!(stats.added_units > 0);
+        for path in [&detached, &support] {
+            let id = vfs.file_id(path).expect("section source identity");
+            assert!(snapshot.source_map.contains_key(&id), "{path:?}");
+        }
+        assert!(!snapshot.source_map.contains_key(&vfs.main()));
+    }
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn passive_ai_refresh_preserves_manual_target_picker_and_busy_slot() {
+        let _lane = WORKFLOW.lock();
+        let (dir, app, mut visual, shell) = crate::shell::tests::project_window("Live paper");
+        visual.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let job = Arc::new(AtomicBool::new(false));
+                s.session.diff.running = Some(job.clone());
+                s.start_diff(dir.0.join("main.typ"), w, cx);
+                let generation = s.session.diff.generation;
+                s.ai_diff_changed(w, cx);
+                assert_eq!(s.session.diff.generation, generation);
+                assert!(s.session.diff.active() && !s.session.diff.ai_active());
+
+                let token = s.session.diff.session_token;
+                let picker = cx.spawn_in(w, async |_, _| std::future::pending::<()>().await);
+                s.session.diff.picker = Some((token, picker));
+                s.session.diff.comparison = Some(Comparison {
+                    kind: ComparisonKind::Ai,
+                    stats: Some(DiffStats::default()),
+                });
+                s.ai_diff_changed(w, cx);
+                assert!(!s.session.diff.active());
+                assert_eq!(s.session.diff.session_token, token);
+                assert_eq!(
+                    s.session.diff.picker.as_ref().map(|(token, _)| *token),
+                    Some(token)
+                );
+
+                s.close_canvas(w, cx);
+                assert!(job.load(Ordering::Relaxed));
+                assert!(s.session.diff.picker.is_none());
+                assert!(!s.session.diff.finish_job(&Arc::new(AtomicBool::new(true))));
+                assert!(s.session.diff.finish_job(&job));
+            });
+        });
+        app.quit();
+    }
 }

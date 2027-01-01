@@ -1,5 +1,89 @@
 use super::*;
 use crate::contracts::FrameStage;
+use std::ops::Range;
+use typeditor_core::{
+    diff::minimal_text_edits,
+    vfs::{ReloadedFile, VfsError},
+};
+
+#[derive(Default)]
+pub(super) enum FileReload {
+    #[default]
+    Idle,
+    WaitingForIme {
+        explicit: Option<(FileRev, ReloadMode)>,
+    },
+    Running {
+        woke: bool,
+        requested: Option<FileRev>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReloadMode {
+    Automatic,
+    ReadDisk,
+    Published,
+}
+
+struct ReloadPatch {
+    rev: FileRev,
+    stamp: project::DiskStamp,
+    edits: Vec<(Range<usize>, String)>,
+}
+
+impl ReloadPatch {
+    fn new(rope: &Rope, disk: ReloadedFile) -> Self {
+        let mut before = String::with_capacity(rope.len());
+        for chunk in rope.chunks() {
+            before.push_str(chunk);
+        }
+        Self {
+            rev: disk.rev,
+            stamp: project::DiskStamp::from_digest(disk.text.len(), disk.digest),
+            edits: minimal_text_edits(&before, &disk.text)
+                .into_iter()
+                .map(|edit| (edit.range, edit.replacement))
+                .collect(),
+        }
+    }
+}
+
+fn reload_explicit(
+    vfs: &Vfs,
+    id: FileId,
+    target: FileRev,
+    editor_rev: FileRev,
+    editor: &Rope,
+) -> Result<ReloadedFile, VfsError> {
+    let target = if editor_rev > target {
+        let (rev, source) = vfs.source(id)?;
+        if rev != target {
+            return Err(EditError::RevisionGap.into());
+        }
+        let mut text = String::with_capacity(editor.len());
+        for chunk in editor.chunks() {
+            text.push_str(chunk);
+        }
+        // Recover local edits that could not be mirrored while the previous
+        // disk revision was being installed. A failed read keeps this overlay.
+        vfs.apply_edit(EditTxn {
+            id,
+            base_rev: rev,
+            new_rev: editor_rev,
+            range_utf8: 0..source.text().len(),
+            inserted: Arc::from(text),
+            rope_snapshot: Some(editor.clone()),
+        })?;
+        editor_rev
+    } else {
+        target
+    };
+    if vfs.revision(id) != Some(target) {
+        return Err(EditError::RevisionGap.into());
+    }
+    vfs.reload_from_disk(id)
+}
 
 impl Workbench {
     pub(super) fn new_document(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -245,12 +329,15 @@ impl Workbench {
             .as_ref()
             .is_some_and(|previous| previous.root() != p.root());
         for t in &mut self.session.tabs {
+            t.reload = FileReload::Idle;
             let rebase = p.rebased.remove(&t.id);
             let reloaded = rebase.is_some();
             t.view.update(cx, |v, cx| {
                 if let Some((rev, doc)) = rebase {
                     v.reload_document(doc, cx);
                     t.saved = rev;
+                    t.conflict = false;
+                    t.edit_conflict = false;
                 }
                 v.set_preview_snapshot(None, cx);
                 v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
@@ -285,6 +372,15 @@ impl Workbench {
             side.update_model(cx, |m| m.expect_build(build))
         });
         self.sync_files(cx);
+        let retained = self
+            .session
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>();
+        for id in retained {
+            self.project_ai_tab(id, w, cx);
+        }
         if self.session.tabs.iter().all(|t| t.id != doc.id) {
             self.add_tab(doc, w, cx)
         }
@@ -319,7 +415,9 @@ impl Workbench {
             cx.subscribe_in(&view, w, Self::import_assets),
             cx.subscribe_in(&view, w, Self::lsp_editor_event),
             cx.subscribe_in(&view, w, Self::workspace_history_request),
+            cx.subscribe_in(&view, w, Self::review_hunk_action),
             cx.observe_in(&view, w, move |s, view, w, cx| {
+                s.resume_file_reload(&view, w, cx);
                 s.resume_auto_save(&view, w, cx);
                 if is_bib {
                     s.restore_bib_focus(&view.focus_handle(cx), w, cx);
@@ -413,6 +511,8 @@ impl Workbench {
             disk: doc.disk,
             auto_save: Default::default(),
             saved: doc.rev,
+            edit_conflict: false,
+            reload: FileReload::Idle,
             view,
             bib_view: self.settings.bib_view,
             bib: None,
@@ -421,6 +521,7 @@ impl Workbench {
             _subscriptions: subs,
         });
         self.attach_bib_manager(id, w, cx);
+        self.project_ai_tab(id, w, cx);
         self.refresh_citations(false, cx);
         self.search_tab_changed(cx);
     }
@@ -438,6 +539,15 @@ impl Workbench {
             );
             self.layout.tab_strip.dirty(id, tab.saved != rev);
         }
+        if self
+            .session
+            .tabs
+            .iter()
+            .any(|t| t.id == id && t.edit_conflict)
+        {
+            self.tab_text_changed(id, w, cx);
+            return;
+        }
         match p.vfs.apply_edit(edit) {
             Ok(build) => {
                 self.activity.replay.committed(build, rev);
@@ -447,16 +557,29 @@ impl Workbench {
                 self.schedule_auto_save(id, w, cx);
             }
             Err(e) => {
-                if let Some(tab) = self.session.tabs.iter_mut().find(|t| t.id == id) {
-                    tab.conflict = true
+                if let Some(tab) = self
+                    .session
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == id && t.dirty(cx))
+                {
+                    tab.conflict = true;
+                    tab.edit_conflict = true;
+                    self.notify_error(K::FileChanged, e, cx);
+                } else {
+                    tracing::debug!(?id, ?rev, %e, "discarded stale editor commit");
                 }
-                self.notify_error(K::FileChanged, e, cx)
             }
         }
+        self.tab_text_changed(id, w, cx);
+    }
+
+    fn tab_text_changed(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
         #[cfg(feature = "desktop")]
         self.diff_changed(w, cx);
         self.search_changed(cx);
         self.refresh_citations(false, cx);
+        self.ai_tab_changed(id, w, cx);
         cx.notify()
     }
 
@@ -581,6 +704,7 @@ impl Workbench {
                         project::Signal::Tree => {
                             s.refresh_files(w, cx);
                             s.refresh_citations(true, cx);
+                            s.ai_files_changed(w, cx);
                         }
                         project::Signal::FileState => {
                             s.refresh_file_state(w, cx);
@@ -810,83 +934,230 @@ impl Workbench {
 
     /// Reconcile file-state wakes independently of compiler dependency wakes.
     pub(super) fn refresh_file_state(&mut self, w: &mut Window, cx: &mut Cx) {
-        let Some(p) = &mut self.session.project else {
+        for index in 0..self.session.tabs.len() {
+            self.reconcile_file(index, w, cx);
+        }
+        self.ai_files_changed(w, cx);
+    }
+
+    fn resume_file_reload(&mut self, view: &Editor, w: &mut Window, cx: &mut Cx) {
+        if view.read(cx).is_composing(cx) {
+            return;
+        }
+        let Some(index) = self.session.tabs.iter().position(|t| t.view == *view) else {
+            return;
+        };
+        let tab = &mut self.session.tabs[index];
+        let FileReload::WaitingForIme { explicit } = tab.reload else {
+            return;
+        };
+        tab.reload = FileReload::Idle;
+        if let Some((_, mode)) = explicit.filter(|(rev, _)| *rev == view.read(cx).revision()) {
+            self.start_file_reload(index, mode, w, cx);
+        } else {
+            self.reconcile_file(index, w, cx);
+        }
+        self.defer_followup_after_reload(w, cx);
+    }
+
+    fn reconcile_file(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
+        let Some(p) = &self.session.project else {
+            return;
+        };
+        let tab = &mut self.session.tabs[index];
+        let id = tab.id;
+        if let FileReload::Running { woke, .. } = &mut tab.reload {
+            *woke = true;
+            return;
+        }
+        let target = p.vfs.revision(id);
+        let changed = target != Some(tab.view.read(cx).revision());
+        let dirty = tab.dirty(cx);
+        if !dirty {
+            tab.edit_conflict = false;
+        }
+        let conflict = dirty && (tab.edit_conflict || p.vfs.has_conflict(id) || changed);
+        let reload = changed
+            && target.is_some()
+            && !conflict
+            && matches!(tab.reload, FileReload::Idle)
+            && !p.vfs.is_dirty(id);
+        if conflict != tab.conflict {
+            tab.conflict = conflict;
+            cx.notify();
+        }
+        if reload {
+            self.start_file_reload(index, ReloadMode::Automatic, w, cx);
+        }
+    }
+
+    pub(super) fn reload_disk(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
+        if let Some(index) = self.session.tabs.iter().position(|tab| tab.id == id) {
+            self.start_file_reload(index, ReloadMode::ReadDisk, w, cx);
+        }
+    }
+
+    fn start_file_reload(&mut self, index: usize, mode: ReloadMode, w: &mut Window, cx: &mut Cx) {
+        let Some(p) = self.session.project.as_mut() else {
+            return;
+        };
+        let tab = &mut self.session.tabs[index];
+        let id = tab.id;
+        let explicit = mode != ReloadMode::Automatic;
+        let editor = tab.view.read(cx);
+        let expected = editor.revision();
+        if let FileReload::Running { requested, .. } = &mut tab.reload {
+            if mode == ReloadMode::ReadDisk {
+                *requested = Some(expected);
+            }
+            return;
+        }
+        if editor.is_composing(cx) {
+            tab.reload = FileReload::WaitingForIme {
+                explicit: explicit.then_some((expected, mode)),
+            };
+            return;
+        }
+        let Some(target) = p.vfs.revision(id) else {
+            if explicit {
+                self.notify_error(K::FileChanged, VfsError::NotOpen, cx);
+            }
             return;
         };
         let epoch = p.wanted.project_epoch;
-        let mut reload = Vec::new();
-        for t in &mut self.session.tabs {
-            let current = t.view.read(cx).revision();
-            let changed = p.vfs.revision(t.id) != Some(current);
-            if p.vfs.has_conflict(t.id)
-                || (changed && (t.dirty(cx) || t.view.read(cx).is_composing(cx)))
-            {
-                t.conflict = true;
-                cx.notify();
-            } else if changed && !t.conflict {
-                reload.push((t.id, t.path.clone(), current, t.view.clone()));
+        let view = tab.view.clone();
+        let rope = editor.snapshot();
+        tab.reload = FileReload::Running {
+            woke: false,
+            requested: None,
+        };
+        let job = move |vfs: &Vfs| -> Result<Option<ReloadPatch>, VfsError> {
+            let disk = if mode == ReloadMode::ReadDisk {
+                Some(reload_explicit(vfs, id, target, expected, &rope)?)
+            } else {
+                vfs.current_clean_snapshot(id)
+            };
+            Ok(disk.map(|disk| ReloadPatch::new(&rope, disk)))
+        };
+        let task = if mode == ReloadMode::ReadDisk {
+            p.tab_task(cx, job)
+        } else {
+            let vfs = p.vfs.clone();
+            cx.background_spawn(async move { job(&vfs) })
+        };
+        deliver(w, cx, task, move |s, result, w, cx| {
+            let Some(p) = s
+                .session
+                .project
+                .as_ref()
+                .filter(|p| p.wanted.project_epoch == epoch)
+            else {
+                return;
+            };
+            s.defer_followup_after_reload(w, cx);
+            let same_tab = |tab: &Tab| tab.id == id && tab.view == view;
+            let index = if s.session.tabs.get(index).is_some_and(same_tab) {
+                index
+            } else if let Some(moved) = s.session.tabs.iter().position(same_tab) {
+                moved
+            } else {
+                return;
+            };
+            let tab = &mut s.session.tabs[index];
+            let FileReload::Running { woke, requested } = std::mem::take(&mut tab.reload) else {
+                return;
+            };
+            let editor = view.read(cx);
+            let current = editor.revision();
+            let latest = p.vfs.revision(id);
+            let patch = match result {
+                Ok(patch) => patch,
+                Err(e) => {
+                    s.notify_error(K::FileChanged, e, cx);
+                    s.reconcile_file(index, w, cx);
+                    return;
+                }
+            };
+            if current != expected {
+                if explicit && patch.is_some() && tab.dirty(cx) {
+                    // Disk publication won, but the editor has newer local bytes.
+                    // Keep later deltas from being interpreted in disk coordinates.
+                    tab.edit_conflict = true;
+                }
+                if requested == Some(current) {
+                    s.start_file_reload(index, ReloadMode::ReadDisk, w, cx);
+                } else {
+                    s.reconcile_file(index, w, cx);
+                }
+                return;
             }
-        }
-        for (id, path, expected, view) in reload {
-            let task = p.tab_task(cx, move |vfs| Opened::inspect(vfs, &path));
-            deliver(w, cx, task, move |s, result, w, cx| {
-                let Some(p) = s
-                    .session
-                    .project
-                    .as_ref()
-                    .filter(|p| p.wanted.project_epoch == epoch)
-                else {
-                    return;
-                };
-                let Some(t) = s
-                    .session
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.view == view && t.saved == expected)
-                else {
-                    return;
-                };
-                let Ok(project::TabContent::Document(doc)) = result else {
-                    t.conflict = true;
-                    cx.notify();
-                    return;
-                };
-                if doc.id != id || p.vfs.revision(id) != Some(doc.rev) {
-                    return;
+            if requested == Some(current)
+                && (!explicit || patch.as_ref().is_none_or(|patch| latest != Some(patch.rev)))
+            {
+                s.start_file_reload(index, ReloadMode::ReadDisk, w, cx);
+                return;
+            }
+            let Some(patch) = patch else {
+                if woke || latest != Some(target) {
+                    s.reconcile_file(index, w, cx);
                 }
-                if t.dirty(cx)
-                    || t.conflict
-                    || view.read(cx).is_composing(cx)
-                    || p.vfs.has_conflict(id)
-                {
-                    t.conflict = true;
-                    cx.notify();
-                    return;
+                return;
+            };
+            let clean = !p.vfs.has_conflict(id) && !p.vfs.is_dirty(id);
+            if latest != Some(patch.rev) || !clean {
+                if explicit && clean && latest.is_some_and(|rev| rev > current) {
+                    s.start_file_reload(index, ReloadMode::Published, w, cx);
+                } else {
+                    s.reconcile_file(index, w, cx);
                 }
-                t.saved = doc.rev;
-                s.layout.tab_strip.dirty(id, false);
-                view.update(cx, |v, cx| {
-                    v.reload_document(doc.doc, cx);
+                return;
+            }
+            if !explicit && (tab.dirty(cx) || tab.edit_conflict) {
+                s.reconcile_file(index, w, cx);
+                return;
+            }
+            if editor.is_composing(cx) {
+                tab.reload = FileReload::WaitingForIme {
+                    explicit: explicit.then_some((expected, ReloadMode::Published)),
+                };
+                return;
+            }
+            if patch.rev <= current {
+                return;
+            }
+            let applied = view.update(cx, |v, cx| {
+                let changed = v.apply_external_reload(patch.rev, &patch.edits, w, cx);
+                if changed || patch.edits.is_empty() {
+                    v.set_build(p.wanted, cx);
                     p.sync_lsp(
-                        lsp_panel::LspUpdate::Change(t.path.clone(), v.snapshot()),
+                        lsp_panel::LspUpdate::Change(tab.path.clone(), v.snapshot()),
                         cx,
                     );
-                    v.set_build(p.wanted, cx);
-                    t.disk = doc.disk;
-                });
-                if let Some(bib) = &t.bib {
-                    bib.update(cx, |view, cx| view.reloaded(cx));
+                    true
+                } else {
+                    false
                 }
-                view.update(cx, |v, cx| s.style_editor(v, w, cx));
-                #[cfg(feature = "desktop")]
-                s.diff_changed(w, cx);
-                s.selection(cx);
-                s.search_changed(cx);
-                s.refresh_citations(false, cx);
-                cx.notify();
             });
-        }
+            if !applied {
+                tracing::error!(?id, ?expected, target = ?patch.rev, "invalid external reload patch");
+                if explicit {
+                    s.notify_error(K::FileChanged, VfsError::Conflict, cx);
+                }
+                return;
+            }
+            tab.saved = patch.rev;
+            tab.disk = patch.stamp;
+            tab.conflict = false;
+            tab.edit_conflict = false;
+            s.layout.tab_strip.dirty(id, false);
+            if let Some(bib) = &tab.bib {
+                bib.update(cx, |view, cx| view.reloaded(cx));
+            }
+            s.selection(cx);
+            s.tab_text_changed(id, w, cx);
+        });
     }
+
     pub(super) fn close_tab(&mut self, id: FileId, discard: bool, w: &mut Window, cx: &mut Cx) {
         let Some(tab) = self.session.tabs.iter().find(|t| t.id == id) else {
             return;
@@ -963,6 +1234,7 @@ impl Workbench {
         if closing_active {
             self.select_remaining(w, cx);
         }
+        self.defer_followup_after_reload(w, cx);
         cx.notify()
     }
     pub(super) fn can_close(&mut self, w: &mut Window, cx: &mut Cx) -> bool {
@@ -1019,5 +1291,132 @@ impl Workbench {
                 }
             },
         )
+    }
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+mod reload_tests {
+    use super::*;
+    use crate::shell::tests::{WORKFLOW, project_window};
+    use gpui::EntityInputHandler;
+    use std::fs;
+
+    #[::core::prelude::v1::test]
+    fn clean_reload_waits_for_ime_cancellation() {
+        let _lane = WORKFLOW.lock();
+        let (temp, app, mut visual, shell) = project_window("原文\n");
+        let (id, vfs, editor, saved, stamp) = visual.update(|w, cx| {
+            let shell = shell.read(cx);
+            let tab = shell.active().unwrap();
+            let values = (
+                tab.id,
+                shell.session.project.as_ref().unwrap().vfs.clone(),
+                tab.view.clone(),
+                tab.saved,
+                tab.disk,
+            );
+            values.2.update(cx, |view, cx| {
+                view.replace_and_mark_text_in_range(Some(0..0), "拼", None, w, cx);
+                assert!(view.is_composing(cx));
+            });
+            values
+        });
+
+        let external = "新内容\n";
+        let states = vfs.subscribe_file_state();
+        fs::write(temp.0.join("main.typ"), external).unwrap();
+        vfs.rescan();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vfs
+            .current_clean_snapshot(id)
+            .is_none_or(|snapshot| snapshot.text != external)
+        {
+            states.recv_deadline(deadline).unwrap();
+        }
+        visual.update(|w, cx| shell.update(cx, |s, cx| s.refresh_file_state(w, cx)));
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            let tab = shell.read(cx).active().unwrap();
+            assert_eq!(tab.saved, saved);
+            assert_eq!(tab.disk, stamp);
+            assert!(!tab.dirty(cx) && !tab.conflict);
+            assert!(matches!(tab.reload, FileReload::WaitingForIme { .. }));
+            editor.update(cx, |view, cx| {
+                assert!(view.is_composing(cx));
+                assert_eq!(view.snapshot(), Rope::from("原文\n"));
+                view.replace_text_in_range(None, "", w, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let tab = shell.read(cx).active().unwrap();
+            assert_eq!(tab.view, editor);
+            assert_eq!(editor.read(cx).snapshot(), Rope::from(external));
+            assert_eq!(tab.disk, project::DiskStamp::new(external));
+            assert_eq!(vfs.revision(id), Some(tab.saved));
+            assert!(!editor.read(cx).is_composing(cx));
+            assert!(!tab.dirty(cx) && !tab.conflict);
+        });
+        app.quit();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rejected_local_edits_stay_in_the_view_until_explicit_reload() {
+        let _lane = WORKFLOW.lock();
+        let disk = "Disk text\n";
+        let (_temp, app, mut visual, shell) = project_window(disk);
+        let (id, vfs, editor, first_disk_rev) = visual.update(|w, cx| {
+            let shell = shell.read(cx);
+            let tab = shell.active().unwrap();
+            let id = tab.id;
+            let vfs = shell.session.project.as_ref().unwrap().vfs.clone();
+            let editor = tab.view.clone();
+            // Publish the disk revision before the editor receives it.
+            let disk_rev = vfs.reload_from_disk(id).unwrap().rev;
+            editor.update(cx, |view, cx| {
+                assert!(view.insert_text(Some(0..0), "A", w, cx));
+                assert!(view.insert_text(Some(1..1), "B", w, cx));
+                assert!(view.insert_text(Some(2..2), "C", w, cx));
+            });
+            (id, vfs, editor, disk_rev)
+        });
+        visual.run_until_parked();
+        let local_rev = visual.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let tab = s.active().unwrap();
+                assert!(tab.dirty(cx) && tab.conflict && tab.edit_conflict);
+                assert_eq!(editor.read(cx).snapshot(), Rope::from("ABCDisk text\n"));
+                assert_eq!(vfs.revision(id), Some(first_disk_rev));
+                assert_eq!(vfs.current_clean_snapshot(id).unwrap().text, disk);
+                let rev = editor.read(cx).revision();
+                assert!(rev > first_disk_rev);
+                s.reload_disk(id, w, cx);
+                rev
+            })
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let tab = shell.read(cx).active().unwrap();
+            assert_eq!(tab.view, editor);
+            assert_eq!(editor.read(cx).snapshot(), Rope::from(disk));
+            assert_eq!(tab.disk, project::DiskStamp::new(disk));
+            assert_eq!(tab.saved, FileRev(local_rev.0 + 1));
+            assert_eq!(vfs.revision(id), Some(tab.saved));
+            assert!(!tab.dirty(cx) && !tab.conflict && !tab.edit_conflict);
+            assert!(!vfs.is_dirty(id));
+        });
+        visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let tab = shell.read(cx).active().unwrap();
+            assert_eq!(editor.read(cx).snapshot(), Rope::from("ABCDisk text\n"));
+            assert!(tab.dirty(cx) && !tab.conflict);
+        });
+        assert_eq!(vfs.source(id).unwrap().1.text(), "ABCDisk text\n");
+        app.quit();
     }
 }

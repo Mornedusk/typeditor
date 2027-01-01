@@ -58,11 +58,11 @@
 | `ApprovalRequested` → `RespondApproval` | ACP `session/request_permission` 按对端选项 ID 回复。Codex 的命令、文件变更和权限请求分别映射到 `Command`、`FileChange`、`Permission`，权限授权范围为当前轮次。两适配器各最多 64 个未决审批。 |
 | `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项、多选标志及自定义回答。收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |
 | `InterruptRejected(AiError)` | 点击停止后进入 `Cancelling`，暂时禁用待处理请求卡的交互，保留卡片与已填内容。只有当前取消请求被拒绝才恢复 `Streaming`，重新启用卡片并显示本地化错误。普通 `CommandError` 不改变轮次状态。 |
-| `TurnCompleted`、`TurnCancelled`、`Error`、`Disconnected` | 收束本轮并使请求卡失效。取消保留可复用连接。未被接受的提交优先恢复草稿，无法恢复时标记 `unaccepted`。仅成功完成才解析积累的修改提案。 |
+| `TurnCompleted`、`TurnCancelled`、`Error`、`Disconnected` | 收束本轮并使请求卡失效。取消保留可复用连接。未被接受的提交优先恢复草稿，无法恢复时标记 `unaccepted`。轮次终止时重新扫描工作区，收集已写入磁盘的变化。 |
 
 ### 协议层事件
 
-- `ToolActivity` 按 `call_id` 合并部分更新，缺省字段沿用已有值。名称、详情、状态、输入、输出、退出码和完成标记之外，单独传递 `kind: ToolKind`（`Read`、`Edit`、`Execute`、`Search`、`Mcp`、`Web`、`Agent`、`Image`、`Other`）、`cwd: Option<String>`、`locations: Vec<ToolLocation>`（`path: String`、`line: Option<u32>`）及 `diff: Option<String>`。差异预览独立于工具输入和 `ProposedEdit`，脱敏后按 UTF-8 字符边界截断，上限 16 KiB。
+- `ToolActivity` 按 `call_id` 合并部分更新，缺省字段沿用已有值。名称、详情、状态、输入、输出、退出码和完成标记之外，单独传递 `kind: ToolKind`（`Read`、`Edit`、`Execute`、`Search`、`Mcp`、`Web`、`Agent`、`Image`、`Other`）、`cwd: Option<String>`、`locations: Vec<ToolLocation>`（`path: String`、`line: Option<u32>`）及 `diff: Option<String>`。工具差异只用于展示，脱敏后按 UTF-8 字符边界截断，上限 16 KiB。
 - `PlanUpdated(Vec<PlanStep>)` 发布本轮计划快照。ACP 在当前会话的轮次等待或流式阶段读取 `sessionUpdate: "plan"` 的 `entries`，步骤文本取 `content`，进行中状态为 `in_progress`。Codex 从匹配当前活跃轮次 ID 的 `turn/plan/updated` 读取 `plan`，步骤文本取 `step`，进行中状态为 `inProgress`。每步映射为 `content: String` 和 `status: PlanStepStatus`（`Pending`、`InProgress`、`Completed`）。空数组清除计划，畸形快照整批丢弃。
 - 无载荷的 `ThinkingCompleted` 在工具事件、正文、审批、问答或轮次终止前结束当前思考段，可供界面用本地时间计算持续时长。
 
@@ -92,23 +92,25 @@
 
 ## 聊天工作台
 
-以下为现有工作台行为，路径相对 `crates/app/src/shell/`。图片附件、追加输入和新增事件字段的工作台接入尚待实现。
+以下为工作台行为。表中路径相对 `crates/app/src/shell/`。
 
 | 入口 | 行为 |
 |---|---|
 | `assistant.rs`、`chat/prompt.rs` | 会话头、历史菜单和输入区随连接更新。`@file` 补全、拖入文件、选区与引用以原子 `InlineToken` 插入，发送时冻结为有序消息节点与可读文本。隐式选区仅在发送时捕获。 |
+| `chat/images.rs`、`chat/live.rs` | 图片预检通过后可随输入发送。支持追加输入的已确认轮次可提交追加请求，其他进行中的轮次将输入存入可编辑的后续队列。 |
 | `assistant/slash.rs` | 光标前当前词按已公布触发符筛选，名称及描述模糊匹配，前缀优先。更新后按触发符、类型与名称保持选中项。输入法预编辑、会话切换、引用令牌内部及路径式斜线输入均抑制弹层。同一位置只显示一个补全菜单。↑ / ↓ 循环选择，Enter / Tab 替换当前词，Esc 关闭。 |
 | `chat.rs`、`chat/cards.rs` | `TextViewStyle::from_theme` 驱动流式 Markdown。工具卡展开后显示脱敏快照。审批与问答卡按连接代次和请求句柄关联。 |
 | `chat/highlight.rs`、`chat/math.rs` | Syntect 5.3.0 的 `SyntaxSet::load_defaults_newlines` 提供 75 种内置语法，Typst 围栏另用 `typst_syntax`。按可见轮次解析 Markdown，排除代码区域，仅编译可见公式，`$…$`、`\(…\)` 用于行内公式，`$$…$$`、`\[…\]` 用于块级公式。美元符号内可用 `typst:` 显式指定 Typst。 |
 
-## 修改提案与行内审阅
+## 磁盘变更与行内审阅
 
 | 阶段 | 不变量与失败处理 |
 |---|---|
-| 规范化 · `crates/ai/src/adapters/protocol/edits.rs` | `applied`、`isApplied`、`alreadyApplied` 或 `truncated` 为真则忽略。状态仅接受无字符串状态或 `pending`、`in_progress`、`inProgress`、`proposed`、`unapplied`、`awaitingApproval`。须有非空 `path` 或 `file`。 |
-| 建立 `ProposedEdit` | `newText` 可附 `oldText` 及成对有序的 `startUtf8/endUtf8`。统一差异 `diff/patch` 按块核对新旧行数并保留上下文与 CRLF/LF。拒绝残缺块，行号不充当字节偏移。 |
-| 收集 · `crates/app/src/shell/chat/live.rs` | 发送时冻结目标编辑器弱引用、`FileRev`、路径与 Rope 快照。仅收集 `root.join(file) == target.path` 的提案。取消或失败时不安装。 |
-| 后台匹配 · `crates/app/src/shell/chat/proposals.rs` | `Proposal::resolve` 对同一快照校验 UTF-8 半开区间与可选原文。无坐标时要求整篇相等或非空原文唯一命中。整篇替换按字符剥离共同前后缀，过滤无变化项。 |
-| 发布与决策 · `crates/editor/src/view/diff.rs`、`crates/app/src/shell/chat/review.rs` | `resolve_proposals` 回到 UI 后复核连接代次、编辑器身份与版本，仅在无现存差异且有有效块时调用 `set_inline_diff`。编辑器按源区间排序，过滤越界、同起点、重叠、无变化或 ID 重复的块。安装数量与预期不符显示 `SkippedProposal`。原文与替换内容行内对照，可逐块或整批接受、拒绝。批注再次校验版本和块 ID。 |
+| 提交 · `chat/live.rs`、`closing.rs` | 发送前保存工作区内可写的脏标签页并等待写入完成。新轮次在后台读取工作区文本，建立磁盘检查点。发布时复核项目代次、连接、标签页身份、版本和输入法状态。保存失败、检查点超出总容量或发生无法继续的读取错误时，阻止发送并按提交恢复规则保留草稿。 |
+| 读取 · `ai_review/checkpoint.rs` | 工作区内规范化的绝对路径标识文件。每份工作区文本快照沿用 `media::TEXT_LIMIT`（256 MiB），合计文本字节与路径及条目元数据估算值。扫描跳过忽略目录、符号链接、二进制文件及单独超限的文件。 |
+| 更新 · `chat/live.rs`、`ai_review/model.rs` | 完成的 `Edit`、`Execute` 工具事件与轮次终止事件共用后台 VFS 重扫，同一项目中重叠的请求合并。文件监听也可触发审阅更新。检查点有效期间，扫描只观察磁盘内容，无法区分助手与其他进程的写入。用户保存成功后，以收到确认的保存快照识别该次写入，之后继续输入的文本仍单独跟踪。扫描以基线比较现有、新建和删除的文件，待审阅差异可跨轮次保留。 |
+| 外部变更 · `session.rs`、`crates/editor/src/view/buffer/sparse.rs` | 干净标签页在原编辑器应用增量更新，保留滚动锚点，更新可撤销。提交前复核磁盘和编辑器版本，过期结果跳过。脏标签页遇到磁盘变化时显示冲突，用户可在原标签页选择重新载入磁盘版本。 |
+| 审阅 · `ai_review/actions.rs`、`ai_review/ui.rs` | 更改面板列出文件与增删统计，编辑器审阅条和行内标记显示已写入的差异块。可逐块、逐文件或整批保留或还原。保留把选定变化纳入基线。还原使用匹配的编辑器版本或磁盘内容恢复基线，遇到冲突拒绝操作。块批注将旧文本、新文本及说明作为 `QuoteRole::Diff` 发回助手。 |
+| 红线预览 · `diff.rs` | 从同一审阅状态构建 Typst 红线文档，在当前画布显示合成结果。保留和还原会刷新红线，最后一项待审阅的 Typst 变化消失时恢复实时预览。 |
 
-回归入口为 `crates/ai/src/adapters/tests.rs` 的本地对端测试（空闲 EOF、活跃轮次退出、满队列终止事件、确认前取消、进程复用、切换拒绝、类型化诊断、凭证过滤与技能触发），以及 `crates/app/src/shell/chat/tests.rs`、`crates/app/src/shell/chat/handoff.rs`、`crates/app/src/shell/chat/proposals.rs` 中的交互和快照测试。
+回归入口为 `crates/ai/src/adapters/tests.rs` 的本地对端测试（空闲 EOF、活跃轮次退出、满队列终止事件、确认前取消、进程复用、切换拒绝、类型化诊断、凭证过滤与技能触发），以及 `crates/app/src/shell/chat/tests.rs` 的实盘重载、Custom 子进程、批注回传和红线审阅流程。

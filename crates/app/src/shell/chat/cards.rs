@@ -494,6 +494,11 @@ fn settling_the_last_request_refreshes_the_workbench_badge() {
                 .draft
                 .update(cx, |d, cx| d.insert("Hello", w, cx));
             s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             s.consume(SessionEvent::TurnStarted { turn_id: None }, w, cx);
             for request_id in ["first", "last"] {
                 s.consume(

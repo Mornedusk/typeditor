@@ -87,6 +87,10 @@ fn typing_follows_silently_and_click_beacons_without_stealing_focus() {
 
 pub(super) enum SourceJump {
     Language(LspLocation),
+    AiReview {
+        path: PathBuf,
+        turn: usize,
+    },
     Explicit {
         byte: usize,
         position: Option<PagePosition>,
@@ -626,6 +630,24 @@ impl Workbench {
             cx,
         )
     }
+
+    pub(in crate::shell) fn open_ai_file(&mut self, path: PathBuf, w: &mut Window, cx: &mut Cx) {
+        if self
+            .session
+            .ai_changes
+            .files
+            .get(&path)
+            .is_none_or(|file| file.deleted)
+        {
+            return;
+        }
+        let jump = SourceJump::AiReview {
+            path: path.clone(),
+            turn: self.session.ai_changes.turn,
+        };
+        self.navigate_target(path, Some(jump), None, w, cx);
+    }
+
     pub(super) fn navigate_lsp(&mut self, loc: &LspLocation, w: &mut Window, cx: &mut Cx) {
         self.navigate_target(
             loc.path.clone(),
@@ -663,17 +685,19 @@ impl Workbench {
             self.open(path, w, cx);
             return;
         }
+        let ai_review = matches!(jump, Some(SourceJump::AiReview { .. }));
         let build = if matches!(jump, Some(SourceJump::Language(_))) {
             p.vfs.build_id()
         } else {
             p.wanted
         };
-        if jump.is_some() && p.vfs.build_id() != build {
+        if jump.is_some() && !ai_review && p.vfs.build_id() != build {
             self.notify_error(K::WaitingForLayout, "", cx);
             return;
         }
         if let Some(tab) = self.session.tabs.iter().find(|t| t.path == path) {
             if jump.is_some()
+                && !ai_review
                 && (tab.conflict || p.vfs.revision(tab.id) != Some(tab.view.read(cx).revision()))
             {
                 self.notify_error(K::FileChanged, name(&path), cx);
@@ -708,6 +732,16 @@ impl Workbench {
             if s.nav.nav_serial != serial {
                 return;
             }
+            if let Some(SourceJump::AiReview { path, turn }) = jump.as_ref()
+                && (s.session.ai_changes.turn != *turn
+                    || s.session
+                        .ai_changes
+                        .files
+                        .get(path)
+                        .is_none_or(|file| file.deleted))
+            {
+                return;
+            }
             let Some(p) = &s.session.project else { return };
             let doc = match result {
                 Ok(project::TabContent::Document(doc)) => *doc,
@@ -720,6 +754,7 @@ impl Workbench {
                 }
             };
             if (jump.is_some()
+                && !ai_review
                 && (p.vfs.build_id() != build
                     || displayed.is_some_and(|key| {
                         #[cfg(feature = "desktop")]
@@ -735,7 +770,10 @@ impl Workbench {
             }
             let id = doc.id;
             if let Some(tab) = s.session.tabs.iter().find(|t| t.id == id) {
-                if jump.is_some() && (tab.conflict || tab.view.read(cx).revision() != doc.rev) {
+                if jump.is_some()
+                    && !ai_review
+                    && (tab.conflict || tab.view.read(cx).revision() != doc.rev)
+                {
                     s.notify_error(K::FileChanged, name(&doc.path), cx);
                     return;
                 }
@@ -760,6 +798,18 @@ impl Workbench {
 
     fn reveal_source(&mut self, target: SourceJump, w: &mut Window, cx: &mut Cx) {
         let (byte, position) = match target {
+            SourceJump::AiReview { path, turn } => {
+                if self.session.ai_changes.turn == turn
+                    && let Some(id) = self
+                        .active()
+                        .filter(|tab| tab.path == path)
+                        .map(|tab| tab.id)
+                {
+                    self.session.ai_changes.pending_jump = Some(path);
+                    self.project_ai_tab(id, w, cx);
+                }
+                return;
+            }
             SourceJump::Language(loc) => {
                 if !self
                     .editor()

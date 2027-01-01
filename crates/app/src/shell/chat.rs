@@ -9,7 +9,6 @@ mod highlight;
 pub(super) mod images;
 mod live;
 mod math;
-mod proposals;
 mod queue;
 mod review;
 mod timeline;
@@ -18,7 +17,6 @@ pub(super) use live::{Connection, Submission};
 pub(super) use review::{Comment, CommentEditor, Excerpt, Review};
 use std::collections::HashSet;
 use timeline::{ToolStep, TurnSegment};
-use typeditor_editor::view::InlineDiffHunk;
 use typeditor_theme::contracts::{MotionKind, MotionTransition};
 
 use gpui_component::text::{
@@ -153,7 +151,6 @@ pub(super) struct Conversation {
     pub(super) images: images::ImageState,
     pub(super) followups: queue::FollowUps,
     selection_segment: Option<(usize, Option<usize>)>,
-    review_source: Option<(WeakEntity<EditorView>, usize)>,
     pub(super) scroll: ListState,
 }
 impl Default for Conversation {
@@ -161,7 +158,6 @@ impl Default for Conversation {
         Self {
             messages: vec![],
             turn: Turn::Idle,
-            review_source: None,
             math: Default::default(),
             images: Default::default(),
             followups: Default::default(),
@@ -198,11 +194,7 @@ impl Turn {
 }
 
 struct Flight {
-    target: Option<proposals::Target>,
     pending_submission: Option<live::Backup>,
-    root: PathBuf,
-
-    proposals: Vec<proposals::Proposal>,
 }
 #[derive(Default)]
 struct Message<R = Vec<cards::Request>> {

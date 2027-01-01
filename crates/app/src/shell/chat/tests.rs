@@ -29,9 +29,9 @@ fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
         locations: Vec::new(),
         diff: None,
     };
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             s.consume(snapshot("a", "first", None), w, cx);
             s.consume(snapshot("b", "ok", Some(0)), w, cx);
             cx.notify();
@@ -119,9 +119,9 @@ fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
 fn thinking_uses_themed_markdown_and_its_own_code_actions() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             s.consume(
                 Ev::ThinkingDelta("**Plan**\n\n~~~rust\nlet count = 3;\n~~~".into()),
                 w,
@@ -161,9 +161,9 @@ fn interleaved_work_and_prose_keep_their_chronology_and_tool_links() {
     };
     let final_plan = vec![plan("Review findings", PlanStepStatus::Completed)];
     let diff = "-= Intro\n+= Replaced";
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             for event in [
                 Ev::ThinkingDelta("Read the ".into()),
                 Ev::ThinkingDelta("document".into()),
@@ -432,11 +432,16 @@ fn live_commands_use_advertised_prefixes_and_utf8_cursor_ranges() {
     app.quit();
 }
 
-fn completed_chat(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
-    start(s, w, cx);
-    s.consume(Ev::ThinkingDelta("private reasoning".into()), w, cx);
-    s.consume(Ev::TextDelta("Answer 世界".into()), w, cx);
-    s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+fn completed_chat(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
+    start(v, shell);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.consume(Ev::ThinkingDelta("private reasoning".into()), w, cx);
+            s.consume(Ev::TextDelta("Answer 世界".into()), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+        })
+    });
+    v.run_until_parked();
 }
 
 fn assert_centered_divider(v: &mut VisualTestContext) {
@@ -452,9 +457,9 @@ fn assert_centered_divider(v: &mut VisualTestContext) {
 fn confirmed_model_change_adds_one_divider_without_restarting_the_thread() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
+    completed_chat(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            completed_chat(s, w, cx);
             let generation = s.live.generation;
             s.choose_live(generation, "model".into(), "on".into());
             assert!(matches!(
@@ -478,11 +483,19 @@ fn confirmed_model_change_adds_one_divider_without_restarting_the_thread() {
         })
     });
     assert_centered_divider(&mut v);
-    v.update(|w, cx| shell.update(cx, |s,cx| {
-        s.assistant.draft.update(cx, |d,cx| d.insert("Follow up",w,cx));
-        s.submit_prompt(false,w,cx);
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("Follow up", w, cx));
+            s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
         assert!(matches!(s.live.test_commands.as_ref().unwrap().try_recv(), Ok(Cmd::SendPrompt{prompt,..}) if prompt == "Follow up"));
-    }));
+    });
     app.quit();
 }
 
@@ -490,9 +503,9 @@ fn confirmed_model_change_adds_one_divider_without_restarting_the_thread() {
 fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
+    completed_chat(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            completed_chat(s, w, cx);
             compose_with_comment(s, w, cx);
             let generation = s.live.generation;
             s.assistant.chat.mark_switch("Previous switch".into());
@@ -511,13 +524,24 @@ fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
         })
     });
     assert_centered_divider(&mut v);
-    v.update(|w, cx| shell.update(cx, |s,cx| {
-        for reject in [true,false] {
-            let current = if reject { "Continue" } else { "/skill Continue" };
-            if !reject {
-                s.assistant.draft.update(cx, |d,cx| d.set_value(current,w,cx));
-            }
-            s.submit_prompt(false,w,cx);
+    for reject in [true, false] {
+        let current = if reject {
+            "Continue"
+        } else {
+            "/skill Continue"
+        };
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                if !reject {
+                    s.assistant
+                        .draft
+                        .update(cx, |d, cx| d.set_value(current, w, cx));
+                }
+                s.submit_prompt(false, w, cx);
+            })
+        });
+        v.run_until_parked();
+        v.update(|w, cx| shell.update(cx, |s, cx| {
             let Cmd::SendPrompt {prompt, prior_context, quotes, ..} = s.live.test_commands.as_ref().unwrap().try_recv().unwrap() else {panic!()};
             assert_eq!(prompt, current);
             assert_eq!(prior_context.as_deref(), Some("<prior_conversation_context>\n[User]: Hello\n[Assistant]: Answer 世界\n</prior_conversation_context>"));
@@ -529,13 +553,23 @@ fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
                 assert_unsent(s,cx);
                 assert_eq!(s.assistant.chat.messages.len(), 1);
             }
-        }
-        s.consume(Ev::TextDelta("Accepted".into()), w,cx);
-        s.consume(Ev::TurnCompleted {session_id:None},w,cx);
-        s.assistant.draft.update(cx, |d,cx| d.insert("Next",w,cx));
-        s.submit_prompt(false,w,cx);
+        }));
+    }
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.consume(Ev::TextDelta("Accepted".into()), w, cx);
+            s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("Next", w, cx));
+            s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
         assert!(matches!(s.live.test_commands.as_ref().unwrap().try_recv(), Ok(Cmd::SendPrompt{prompt,prior_context: None,..}) if prompt == "Next"));
-    }));
+    });
     app.quit();
 }
 
@@ -543,9 +577,9 @@ fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
 fn switching_during_generation_preserves_inline_draft_until_explicit_new_session() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             s.consume(Ev::TextDelta("Partial".into()), w, cx);
             compose_with_comment(s, w, cx);
             s.attach_reference(w, cx);
@@ -574,10 +608,14 @@ fn switching_during_generation_preserves_inline_draft_until_explicit_new_session
             assert!(s.assistant.draft.read(cx).value().is_empty());
             s.assistant.draft.update(cx, |d, cx| d.insert("New", w, cx));
             s.submit_prompt(false, w, cx);
-            let rx = s.live.test_commands.as_ref().unwrap();
-            assert_eq!(rx.try_recv().unwrap(), Cmd::NewSession);
-            assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..}) if prompt == "New"));
         })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let rx = s.live.test_commands.as_ref().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Cmd::NewSession);
+        assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..}) if prompt == "New"));
     });
     app.quit();
 }
@@ -707,6 +745,11 @@ fn wave7_interactive_requests_review_and_vector_math() {
             s.settings.reduce = true;
             s.assistant.draft.update(cx, |d, cx| d.insert("Hi", w, cx));
             s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             let command = s.live.test_commands.as_ref().unwrap().try_recv().unwrap();
             assert!(matches!(command,Cmd::SendPrompt{prompt,..}if prompt=="Hi"));
             s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
@@ -833,9 +876,9 @@ fn comment_with_six_lines_stays_inside_short_chat_viewport() {
         } else {
             "这是一个较长的回复段落， 需要在窄面板中显示为两行， 以供用户批注并检查输入框周围的间距。 此处为第二行摘录。"
         };
+        start(&mut v, &shell);
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                start(s, w, cx);
                 s.settings.english = english;
                 s.tr = s.settings.bundle();
                 s.settings.assistant_width = Some(width);
@@ -983,6 +1026,11 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             assert!(s.live.connected());
             s.assistant.draft.update(cx, |d, cx| d.insert("One", w, cx));
             s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
             s.consume(custom_question("a"), w, cx);
             assert!(s.assistant.chat.waiting());
@@ -1054,13 +1102,17 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             assert_eq!(s.assistant.draft.read(cx).value(), "Two");
             assert_eq!(s.assistant.chat.followups.len(), 0);
             s.submit_prompt(false, w, cx);
-            let rx = s.live.test_commands.as_ref().unwrap();
-            assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="One"));
-            assert!(matches!(rx.try_recv(), Ok(Cmd::CancelTurn)));
-            assert!(matches!(rx.try_recv(), Ok(Cmd::CancelTurn)));
-            assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="Two"));
-            assert!(rx.try_recv().is_err())
         })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let rx = s.live.test_commands.as_ref().unwrap();
+        assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="One"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::CancelTurn)));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::CancelTurn)));
+        assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="Two"));
+        assert!(rx.try_recv().is_err())
     });
     app.quit()
 }
@@ -1072,32 +1124,37 @@ fn tool_at(message: &Message, index: usize) -> &ToolStep {
     tool
 }
 
-fn start(s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
-    s.assistant.open = true;
-    s.settings.assistant_width = Some(520.);
-    s.assistant
-        .draft
-        .update(cx, |d, cx| d.insert("Hello", w, cx));
-    s.submit_prompt(false, w, cx);
-    assert!(matches!(
-        s.live.test_commands.as_ref().unwrap().try_recv(),
-        Ok(Cmd::SendPrompt { prompt, images, .. }) if prompt == "Hello" && images.is_empty()
-    ));
-    s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
-    cx.notify();
+fn start(v: &mut VisualTestContext, shell: &Entity<Workbench>) {
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(520.);
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.insert("Hello", w, cx));
+            s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(matches!(
+                s.live.test_commands.as_ref().unwrap().try_recv(),
+                Ok(Cmd::SendPrompt { prompt, images, .. }) if prompt == "Hello" && images.is_empty()
+            ));
+            s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
+            cx.notify();
+        })
+    });
 }
 
 #[::core::prelude::v1::test]
 fn enter_steers_only_confirmed_turns_and_stop_keeps_the_composer_draft() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
-    v.update(|w, cx| {
-        shell.update(cx, |s, cx| {
-            s.live.snapshot.caps.supports_steer = true;
-            start(s, w, cx);
-            assert!(!s.can_steer());
-        })
-    });
+    v.update(|_, cx| shell.update(cx, |s, _| s.live.snapshot.caps.supports_steer = true));
+    start(&mut v, &shell);
+    v.update(|_, cx| assert!(!shell.read(cx).can_steer()));
     v.run_until_parked();
     assert!(v.debug_bounds("stop-chat").is_none());
     click_chat(&mut v, "send-chat");
@@ -1113,6 +1170,11 @@ fn enter_steers_only_confirmed_turns_and_stop_keeps_the_composer_draft() {
                 d.focus(w, cx);
             });
             s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             assert!(matches!(
                 s.live.test_commands.as_ref().unwrap().try_recv(),
                 Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "Start"
@@ -1225,6 +1287,11 @@ fn starting_and_nonsteer_turns_queue_editable_followups_and_drain_in_order() {
                 d.focus(w, cx);
             });
             s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        shell.update(cx, |s, cx| {
             assert!(matches!(
                 s.live.test_commands.as_ref().unwrap().try_recv(),
                 Ok(Cmd::SendPrompt { prompt, .. }) if prompt == "Start"
@@ -1271,11 +1338,15 @@ fn starting_and_nonsteer_turns_queue_editable_followups_and_drain_in_order() {
         assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
     });
     v.simulate_keystrokes("end backspace x enter");
-    v.update(|w, cx| {
-        shell.update(cx, |s, cx| {
-            assert_eq!(s.assistant.chat.followups.len(), 2);
-            for (id, expected) in [("first", "one"), ("second", "twx")] {
+    v.update(|_, cx| assert_eq!(shell.read(cx).assistant.chat.followups.len(), 2));
+    for (id, expected) in [("first", "one"), ("second", "twx")] {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
                 s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
+            })
+        });
+        v.run_until_parked();
+        v.update(|w, cx| shell.update(cx, |s, cx| {
                 let rx = s.live.test_commands.as_ref().unwrap();
                 assert!(matches!(
                     rx.try_recv(),
@@ -1283,7 +1354,10 @@ fn starting_and_nonsteer_turns_queue_editable_followups_and_drain_in_order() {
                 ));
                 assert!(rx.try_recv().is_err());
                 s.consume(Ev::TurnStarted { turn_id: Some(id.into()) }, w, cx);
-            }
+        }));
+    }
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
             assert!(!s.assistant.chat.running());
             assert_eq!(s.assistant.chat.followups.len(), 0);
@@ -1297,9 +1371,9 @@ fn starting_and_nonsteer_turns_queue_editable_followups_and_drain_in_order() {
 fn full_followup_queue_keeps_overflow_draft_and_does_not_drain_after_error() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             for n in 0..16 {
                 s.assistant
                     .draft
@@ -1362,9 +1436,9 @@ fn stop_freezes_focused_custom_answer_until_interrupt_is_rejected() {
 
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
+    start(&mut v, &shell);
     let input = v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             s.consume(custom_question("custom"), w, cx);
             s.assistant.chat.messages[0].requests[0]
                 .custom_input()
@@ -1436,9 +1510,9 @@ fn stop_freezes_focused_custom_answer_until_interrupt_is_rejected() {
 fn independent_subquestions_survive_option_failure_and_expire_on_stop() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hello");
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             s.consume(Ev::TextDelta("before".into()), w, cx);
             s.choose_live(s.live.generation, "model".into(), "on".into());
             assert!(s.live.test_commands.as_ref().unwrap().try_recv().is_err());
@@ -1513,6 +1587,7 @@ fn transport_invalidates_workbench_only_when_the_assistant_badge_changes() {
             s.rotate_assistant(&dir.0, w, cx);
             s.assistant.open = true;
             s.settings.assistant_width = Some(500.);
+            s.test_live(w, cx);
             s.attach_transport(LiveSession::new(commands, events, cancel), w, cx);
             s.assistant
                 .draft
@@ -1520,6 +1595,7 @@ fn transport_invalidates_workbench_only_when_the_assistant_badge_changes() {
             s.submit_prompt(false, w, cx);
         })
     });
+    v.run_until_parked();
     assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { .. })));
 
     let wait_for = |v: &mut VisualTestContext, condition: fn(&Workbench) -> bool, message: &str| {
@@ -1575,82 +1651,434 @@ fn transport_invalidates_workbench_only_when_the_assistant_badge_changes() {
 }
 
 #[::core::prelude::v1::test]
-fn edit_event_resolves_utf8_and_posts_review_anchor() {
+fn clean_disk_reload_preserves_selection_viewport_and_undo() {
     let _lane = WORKFLOW.lock();
-    // Use the production receiver bridge and command port, with a local
-    // protocol peer so the regression does not require a signed-in account.
-    let (tx, events) = crossbeam_channel::bounded(16);
-    let (commands, rx) = crossbeam_channel::bounded(16);
-    let (cancel, _cancel_rx) = crossbeam_channel::bounded(1);
-    let (_dir, app, mut v, shell) = project_window("Hello 世界!");
+    let source = (0..180).map(|n| format!("Line {n}\n")).collect::<String>();
+    let (dir, app, mut v, shell) = project_window(&source);
+    let path = dir.0.join("main.typ");
+    let selected = "Line 130";
+    let byte = source.find(selected).unwrap();
+    let editor = v.update(|w, cx| {
+        shell.update(cx, |s, _| s.settings.auto_save = false);
+        let editor = shell.read(cx).editor().unwrap();
+        editor.update(cx, |e, cx| {
+            e.select_range(byte..byte + selected.len(), w, cx)
+        });
+        editor
+    });
+    v.run_until_parked();
+    let before = v.update(|_, cx| editor.read(cx).selection_pill_anchor().unwrap());
+    let latest = source.replace("Line 2\n", "Latest disk line\n");
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.attach_transport(LiveSession::new(commands, events, cancel), w, cx);
-            s.assistant.open = true;
-            s.settings.assistant_width = Some(500.);
-            s.assistant
-                .draft
-                .update(cx, |d, cx| d.insert("Hello", w, cx));
-            s.submit_prompt(false, w, cx);
+            let vfs = s.session.project.as_ref().unwrap().vfs.clone();
+            for contents in [
+                source.replace("Line 2\n", "Superseded disk line\n"),
+                latest.clone(),
+            ] {
+                std::fs::write(&path, contents).unwrap();
+                vfs.rescan();
+                s.refresh_file_state(w, cx);
+            }
         })
     });
-    assert!(matches!(rx.try_recv(), Ok(Cmd::SendPrompt { .. })));
-    tx.send(Ev::TurnStarted { turn_id: None }).unwrap();
-    tx.send(Ev::ProposedEdit {
-        file: "main.typ".into(),
-        old_text: Some("世界".into()),
-        start_utf8: None,
-        end_utf8: None,
-        replacement: "World".into(),
-    })
-    .unwrap();
-    tx.send(Ev::TurnCompleted { session_id: None }).unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        v.run_until_parked();
-        if !v.update(|_, cx| shell.read(cx).assistant.chat.running()) {
-            break;
-        }
-        assert!(Instant::now() < until);
-        std::thread::yield_now();
-    }
     v.run_until_parked();
     v.update(|_, cx| {
-        let editor = shell.read(cx).editor().unwrap();
-        let hunks = editor.read(cx).inline_diff_hunks();
-        assert_eq!(hunks.len(), 1);
-        assert_eq!(hunks[0].replace_utf8, 6..12);
+        let tab = shell.read(cx).active().unwrap();
+        assert_eq!(tab.view, editor);
+        assert!(!tab.dirty(cx) && !tab.conflict);
+        let current = editor.read(cx);
+        assert_eq!(current.snapshot(), latest.as_str());
+        assert_eq!(current.selected_text().unwrap().0, selected);
+        let after = current.selection_pill_anchor().unwrap();
+        assert!((f32::from(after.first_row.top() - before.first_row.top())).abs() <= 0.5);
     });
-    click_chat(&mut v, "diff-comment-0");
-    v.simulate_keystrokes("o k enter");
-    click_chat(&mut v, "submit-review");
-    let Cmd::SendPrompt { quotes, .. } = rx.try_recv().unwrap() else {
-        panic!()
+    assert!(v.debug_bounds("reload-disk").is_none());
+    v.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let tab = shell.read(cx).active().unwrap();
+        assert_eq!(tab.view.read(cx).snapshot(), source.as_str());
+        assert!(tab.dirty(cx) && !tab.conflict);
+    });
+    assert_eq!(std::fs::read_to_string(path).unwrap(), latest);
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn reload_disk_resolves_real_conflict_without_closing_the_editor() {
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Saved");
+    let path = dir.0.join("main.typ");
+    let (editor, id, vfs) = v.update(|w, cx| {
+        shell.update(cx, |s, _| s.settings.auto_save = false);
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        let (editor, id) = (tab.view.clone(), tab.id);
+        let vfs = s.session.project.as_ref().unwrap().vfs.clone();
+        editor.update(cx, |e, cx| {
+            assert!(e.insert_text(Some(0..5), "Local edit", w, cx))
+        });
+        (editor, id, vfs)
+    });
+    v.run_until_parked();
+    assert!(vfs.is_dirty(id));
+    std::fs::write(&path, "External edit").unwrap();
+    vfs.rescan();
+    v.update(|w, cx| shell.update(cx, |s, cx| s.refresh_file_state(w, cx)));
+    v.run_until_parked();
+    assert!(vfs.has_conflict(id));
+    v.update(|_, cx| {
+        let tab = shell.read(cx).active().unwrap();
+        assert!(tab.dirty(cx) && tab.conflict);
+        assert_eq!(tab.view.read(cx).snapshot(), "Local edit");
+    });
+    click_chat(&mut v, "reload-disk");
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        assert_eq!((tab.id, &tab.view), (id, &editor));
+        assert_eq!(s.session.tabs.len(), 1);
+        assert!(s.overlay.modal.is_none());
+        assert!(!tab.dirty(cx) && !tab.conflict);
+        assert_eq!(tab.view.read(cx).snapshot(), "External edit");
+        assert_eq!(vfs.revision(id), Some(tab.saved));
+    });
+    assert!(!vfs.is_dirty(id) && !vfs.has_conflict(id));
+    assert!(v.debug_bounds("reload-disk").is_none());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "External edit");
+    app.quit();
+}
+
+fn ai_redline_text(snapshot: &typeditor_core::contracts::PreviewSnapshot) -> String {
+    use typst::layout::{Frame, FrameItem};
+    fn collect(frame: &Frame, text: &mut String) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Text(run) => text.push_str(&run.text),
+                FrameItem::Group(group) => collect(&group.frame, text),
+                _ => {}
+            }
+        }
+    }
+    let mut text = String::new();
+    for page in snapshot.doc.pages() {
+        collect(&page.frame, &mut text);
+    }
+    text
+}
+
+#[::core::prelude::v1::test]
+fn disk_agent_changes_are_live_and_reviewable_across_the_workspace() {
+    use typeditor_editor::view::ReviewHunkAction;
+
+    const BASELINE: &str = "Owner kept\n\nOldAlpha\n\nUnchanged paragraph\n\nOldOmega\n\n#include \"src/chapter.typ\"\n";
+    const APPLIED: &str = "Owner kept\n\nNewAlpha\n\nUnchanged paragraph\n\nNewOmega\n\n#include \"src/chapter.typ\"\n";
+    const PARTIAL: &str = "Owner kept\n\nNewAlpha\n\nUnchanged paragraph\n\nOldOmega\n\n#include \"src/chapter.typ\"\n";
+
+    let peer_dir = super::super::tests::Temp::new();
+    let exe = compile_chat_peer(
+        &peer_dir.0,
+        &format!(
+            r#"
+use std::{{fs, io::{{self, Read}}}};
+
+fn main() -> io::Result<()> {{
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input)?;
+    if input.trim() == "Update these sources" {{
+        assert_eq!(fs::read_to_string("main.typ")?, {BASELINE:?});
+        assert_eq!(fs::read_to_string("src/chapter.typ")?, "= Nested");
+        fs::write("main.typ", {APPLIED:?})?;
+        fs::write("src/chapter.typ", "= Updated")?;
+        fs::write("src/added.typ", "= Created")?;
+        println!("Updated sources");
+    }} else {{
+        fs::write(std::env::args_os().nth(1).expect("comment receipt path"), &input)?;
+        println!("Read review comment");
+    }}
+    Ok(())
+}}
+"#
+        ),
+    );
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window(&BASELINE.replace("Owner kept", "Owner disk"));
+    let root = project::canonical_or_clean(&dir.0).unwrap();
+    let main = root.join("main.typ");
+    let chapter = root.join("src").join("chapter.typ");
+    let added = root.join("src").join("added.typ");
+    let registry = HarnessRegistry::with_builtins();
+    let mut profile = registry.new_custom_profile("disk-fixture".into(), "Disk fixture".into());
+    profile.enabled = true;
+    profile.executable_path = Some(exe);
+    let receipt = peer_dir.0.join("comment-received.txt");
+    profile.extra_args.push(receipt.to_str().unwrap().into());
+    let peer = registry.open_session(&profile, root.clone()).unwrap();
+    let editor = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            let editor = s.editor().unwrap();
+            s.navigate(chapter.clone(), None, w, cx);
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(420.);
+            s.attach_transport(peer, w, cx);
+            cx.notify();
+            editor
+        })
+    });
+    wait_for_chat_peer(&mut v, &shell, "chapter opened and CLI connected", |s| {
+        s.live.connected()
+            && s.live.snapshot.id.is_empty()
+            && s.active().is_some_and(|t| t.path == chapter)
+    });
+    let canvas = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.settings.auto_save = false;
+            let id = s.session.tabs.iter().find(|t| t.path == main).unwrap().id;
+            s.activate(id, w, cx);
+            editor.update(cx, |e, cx| {
+                e.set_format_on_save(false, cx);
+                assert!(e.insert_text(Some(6..10), "kept", w, cx));
+            });
+            s.assistant
+                .draft
+                .update(cx, |d, cx| d.set_value("Update these sources", w, cx));
+            s.notify_assistant(cx);
+            s.session.canvas.clone().unwrap()
+        })
+    });
+    v.run_until_parked();
+    assert!(
+        std::fs::read_to_string(&main)
+            .unwrap()
+            .starts_with("Owner disk")
+    );
+    click_chat(&mut v, "send-chat");
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "terminal workspace scan published changes",
+        |s| !s.assistant.chat.running() && s.session.ai_changes.files.len() == 3,
+    );
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.active().unwrap().view, editor);
+        assert_eq!(s.session.tabs.len(), 2);
+        let vfs = &s.session.project.as_ref().unwrap().vfs;
+        let files = &s.session.ai_changes.files;
+        for (path, baseline, current, stats) in [
+            (&main, Some(BASELINE), APPLIED, (2, 2)),
+            (&chapter, Some("= Nested"), "= Updated", (1, 1)),
+            (&added, None, "= Created", (1, 0)),
+        ] {
+            let change = &files[path];
+            assert_eq!(change.baseline.as_deref(), baseline);
+            assert_eq!(&*change.current, current);
+            assert!(!change.deleted);
+            assert_eq!((change.added, change.removed), stats);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), current);
+            if let Some(tab) = s.session.tabs.iter().find(|t| &t.path == path) {
+                assert!(!tab.dirty(cx) && !tab.conflict);
+                assert!(!vfs.is_dirty(tab.id) && !vfs.has_conflict(tab.id));
+                assert_eq!(vfs.revision(tab.id), Some(tab.saved));
+                assert_eq!(tab.view.read(cx).snapshot(), current);
+                assert_eq!(
+                    tab.view.read(cx).applied_diff_hunks(),
+                    change.hunks.as_slice()
+                );
+            }
+        }
+        assert_eq!(files[&main].hunks.len(), 2);
+        assert_eq!(
+            s.assistant.chat.messages[0].text.display().trim_end(),
+            "Updated sources"
+        );
+    });
+    for selector in [
+        "ai-changes-panel",
+        "ai-review-strip",
+        "ai-preview-redline",
+        "ai-keep-all",
+        "ai-revert-all",
+        "ai-file-0",
+        "ai-file-1",
+        "ai-file-2",
+        "ai-comment-0",
+    ] {
+        assert!(v.debug_bounds(selector).is_some(), "{selector}");
+    }
+
+    click_chat(&mut v, "ai-comment-0");
+    assert!(v.debug_bounds("comment-entry").is_some());
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("comment-entry").is_none());
+
+    let review_first_hunk = |v: &mut VisualTestContext, action: fn(u64) -> ReviewHunkAction| {
+        let id = v.update(|w, cx| {
+            editor.update(cx, |e, cx| {
+                let id = e.applied_diff_hunks()[0].id;
+                assert!(e.review_hunk_action(action(id), w, cx));
+                id
+            })
+        });
+        v.run_until_parked();
+        id
     };
-    assert_eq!(quotes[0].role, QuoteRole::Diff);
-    assert_eq!(quotes[0].comment.as_deref(), Some("ok"));
-    assert!(quotes[0].excerpt.contains("世界"));
-    app.quit()
+    review_first_hunk(&mut v, ReviewHunkAction::Comment);
+    assert!(v.debug_bounds("comment-entry").is_some());
+    v.simulate_keystrokes("o k enter");
+    v.run_until_parked();
+    assert!(v.debug_bounds("pending-review").is_some());
+    v.update(|_, cx| {
+        let comments = &shell.read(cx).assistant.review.comments;
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].anchor.role, QuoteRole::Diff);
+        assert_eq!(comments[0].anchor.comment.as_deref(), Some("ok"));
+        assert!(comments[0].anchor.excerpt.contains("\n- OldAlpha\n"));
+        assert!(comments[0].anchor.excerpt.contains("\n+ NewAlpha\n"));
+    });
+    click_chat(&mut v, "submit-review");
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "review comment received and completed",
+        |s| {
+            !s.assistant.chat.running()
+                && s.assistant
+                    .chat
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.text.display().contains("Read review comment"))
+        },
+    );
+    let input = std::fs::read_to_string(receipt).unwrap();
+    for expected in [
+        "**Quote** · Diff · #0",
+        "**Comment** ok",
+        "\n- OldAlpha\n",
+        "\n+ NewAlpha\n",
+    ] {
+        assert!(input.contains(expected), "{expected}: {input}");
+    }
+
+    click_chat(&mut v, "ai-preview-redline");
+    let initial_overlay = v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert_eq!(s.session.canvas.as_ref(), Some(&canvas));
+        let snapshot = canvas
+            .read(cx)
+            .overlay_snapshot()
+            .expect("compiled AI redline");
+        let text = ai_redline_text(&snapshot);
+        for expected in [
+            "kept", "OldAlpha", "NewAlpha", "OldOmega", "NewOmega", "Nested", "Updated",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("disk"));
+        snapshot
+    });
+    assert!(v.debug_bounds("preview-overlay-banner").is_some());
+
+    let kept = review_first_hunk(&mut v, ReviewHunkAction::Keep);
+    assert!(v.debug_bounds("ai-review-strip").is_some());
+    v.executor().advance_clock(Duration::from_millis(300));
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let change = &shell.read(cx).session.ai_changes.files[&main];
+        assert_eq!(change.hunks.len(), 1);
+        assert_eq!(
+            editor.read(cx).applied_diff_hunks(),
+            change.hunks.as_slice()
+        );
+        assert_eq!(editor.read(cx).snapshot(), APPLIED);
+        let updated = canvas.read(cx).overlay_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&initial_overlay, &updated));
+        let text = ai_redline_text(&updated);
+        assert!(text.contains("NewAlpha") && !text.contains("OldAlpha"));
+        assert!(text.contains("OldOmega") && text.contains("NewOmega"));
+    });
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(!e.review_hunk_action(ReviewHunkAction::Revert(kept), w, cx));
+        })
+    });
+    review_first_hunk(&mut v, ReviewHunkAction::Revert);
+    v.executor().advance_clock(Duration::from_millis(300));
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(!s.session.ai_changes.files.contains_key(&main));
+        assert!(editor.read(cx).applied_diff_hunks().is_empty());
+        assert_eq!(editor.read(cx).snapshot(), PARTIAL);
+        let updated = canvas.read(cx).overlay_snapshot().unwrap();
+        let text = ai_redline_text(&updated);
+        assert!(text.contains("OldOmega") && !text.contains("NewOmega"));
+        assert!(text.contains("Nested") && text.contains("Updated"));
+        assert!(s.session.ai_changes.files.contains_key(&chapter));
+    });
+    assert!(v.debug_bounds("preview-overlay-banner").is_some());
+    assert!(v.debug_bounds("ai-review-strip").is_none());
+    assert!(v.debug_bounds("ai-changes-panel").is_some());
+    click_chat(&mut v, "ai-file-0");
+    wait_for_chat_peer(&mut v, &shell, "new file opened from review panel", |s| {
+        s.active().is_some_and(|tab| tab.path == added)
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let tab = s.active().unwrap();
+        let change = &s.session.ai_changes.files[&added];
+        assert_eq!(tab.view.read(cx).snapshot(), "= Created");
+        assert_eq!(
+            tab.view.read(cx).applied_diff_hunks(),
+            change.hunks.as_slice()
+        );
+        assert!(!tab.dirty(cx) && !tab.conflict);
+    });
+    assert!(v.debug_bounds("ai-review-strip").is_some());
+    click_chat(&mut v, "ai-revert-all");
+    wait_for_chat_peer(&mut v, &shell, "remaining files reverted", |s| {
+        s.session.ai_changes.files.is_empty()
+            && !added.exists()
+            && std::fs::read_to_string(&chapter)
+                .as_deref()
+                .is_ok_and(|text| text == "= Nested")
+    });
+    assert_eq!(std::fs::read_to_string(chapter).unwrap(), "= Nested");
+    assert!(!added.exists());
+    assert_eq!(std::fs::read_to_string(main).unwrap(), PARTIAL);
+    assert!(v.debug_bounds("ai-changes-panel").is_none());
+    assert!(v.debug_bounds("preview-overlay-banner").is_none());
+    app.quit();
 }
 
 #[::core::prelude::v1::test]
 fn rejected_comments_and_inline_draft_remain_editable_without_overwriting_newer_work() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
-    v.update(|w, cx| {
-        shell.update(cx, |s, cx| {
+    let comment = Comment {
+        id: 42,
+        anchor: QuoteAnchor {
+            turn_index: 0,
+            role: QuoteRole::Diff,
+            excerpt: "change".into(),
+            comment: Some("why".into()),
+        },
+    };
+    v.update(|_, cx| {
+        shell.update(cx, |s, _| {
             s.assistant.open = true;
-            let comment = Comment {
-                id: 42,
-                anchor: QuoteAnchor {
-                    turn_index: 0,
-                    role: QuoteRole::Diff,
-                    excerpt: "change".into(),
-                    comment: Some("why".into()),
-                },
-            };
             s.assistant.review.comments = Arc::new(vec![comment.clone()]);
-            for comments_only in [true, false, true] {
+        })
+    });
+    for comments_only in [true, false, true] {
+        let draft = v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
                 if !comments_only {
                     s.attach_reference(w, cx);
                     s.assistant
@@ -1659,6 +2087,12 @@ fn rejected_comments_and_inline_draft_remain_editable_without_overwriting_newer_
                 }
                 let draft = s.assistant.draft.read(cx).content();
                 s.submit_prompt(comments_only, w, cx);
+                draft
+            })
+        });
+        v.run_until_parked();
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
                 let Cmd::SendPrompt { quotes, .. } =
                     s.live.test_commands.as_ref().unwrap().try_recv().unwrap()
                 else {
@@ -1670,8 +2104,13 @@ fn rejected_comments_and_inline_draft_remain_editable_without_overwriting_newer_
                 s.consume(Ev::Error(AiError::TurnStartFailed), w, cx);
                 assert_eq!(s.assistant.draft.read(cx).content(), draft);
                 assert_eq!(s.assistant.review.comments.len(), 1);
-            }
-            s.submit_prompt(false, w, cx);
+            })
+        });
+    }
+    v.update(|w, cx| shell.update(cx, |s, cx| s.submit_prompt(false, w, cx)));
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
             s.assistant
                 .draft
@@ -1694,9 +2133,9 @@ fn quote_keeps_long_first_paragraph_and_offers_full_reply() {
     let (_dir, app, mut v, shell) = project_window("Hi");
     let paragraph = "e\u{301}".repeat(145);
     let body = format!("{paragraph}\n\nNext");
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             s.consume(Ev::TextDelta(body.clone()), w, cx);
             s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
         })
@@ -1720,9 +2159,9 @@ fn compact_footer_keeps_full_quote_available_and_code_controls_inside_header() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
     let reply = "First\n\n~~~python\nprint(42)\n~~~";
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             s.settings.english = true;
             s.tr = s.settings.bundle();
             s.settings.assistant_width = Some(260.);
@@ -1880,6 +2319,11 @@ fn racing_first_delta_does_not_accept_or_resubmit_a_cancelled_prompt() {
         shell.update(cx, |s, cx| {
             compose_with_comment(s, w, cx);
             s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             s.live.snapshot.caps.supports_cancel = false;
             assert!(!s.can_send_or_stop(cx));
             s.stop_turn(cx);
@@ -2296,6 +2740,11 @@ fn implicit_selection_is_send_only_and_deduplicated() {
         shell.update(cx, |s, cx| {
             assert!(s.assistant.draft.read(cx).tokens().is_empty());
             s.submit_prompt(false, w, cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             let Cmd::SendPrompt {
                 prompt, contexts, ..
             } = s.live.test_commands.as_ref().unwrap().try_recv().unwrap()
@@ -2320,9 +2769,9 @@ fn implicit_selection_is_send_only_and_deduplicated() {
 fn display_math_preserves_the_left_edge_and_centers_short_expressions() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
+    start(&mut v, &shell);
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            start(s, w, cx);
             let wide = "x+".repeat(44);
             let body = format!("$$x^2$$\n\n$$ {wide}x $$\n\n$$typst: frac({wide}$$");
             s.consume(Ev::TextDelta(body), w, cx);
@@ -2419,10 +2868,10 @@ fn live_mode_menu_has_a_noninteractive_heading_and_choice_descriptions() {
 fn old_tool_bodies_are_released_and_deleted_composer_tokens_drop_payloads() {
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
-    v.update(|w, cx| {
-        shell.update(cx, |s, cx| {
-            for _ in 0..5 {
-                start(s, w, cx);
+    for _ in 0..5 {
+        start(&mut v, &shell);
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
                 s.consume(
                     Ev::ToolActivity {
                         call_id: Some("tool".into()),
@@ -2443,7 +2892,12 @@ fn old_tool_bodies_are_released_and_deleted_composer_tokens_drop_payloads() {
                 );
                 s.consume(Ev::TextDelta("Answer".into()), w, cx);
                 s.consume(Ev::TurnCompleted { session_id: None }, w, cx);
-            }
+            })
+        });
+        v.run_until_parked();
+    }
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             let messages = &s.assistant.chat.messages;
             assert!(!tool_at(&messages[0], 0).has_details());
             assert!(tool_at(&messages[1], 0).has_details());

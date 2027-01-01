@@ -439,7 +439,8 @@ impl Workbench {
         let mut panel = col()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(self.ui().bg_editor));
+            .bg(rgb(self.ui().bg_editor))
+            .children(self.ai_review_strip(cx));
         if self.layout.preset != LayoutPreset::Write || self.active_media().is_some() {
             panel = panel.child(self.tabs(cx));
             if let Some(media) = self.active_media() {
@@ -458,11 +459,19 @@ impl Workbench {
                     .px_2()
                     .child(self.t(K::FileChanged))
                     .child(
-                        self.action("reload", self.t(K::ReloadDisk), false, cx, |s, w, cx| {
-                            if let Some(TabId::Text(id)) = s.session.active {
-                                s.show(Modal::Unsaved(Some(id)), w, cx)
-                            }
-                        }),
+                        self.action(
+                            "reload-disk",
+                            self.t(K::ReloadDisk),
+                            false,
+                            cx,
+                            |s, w, cx| {
+                                if let Some(TabId::Text(id)) = s.session.active {
+                                    s.reload_disk(id, w, cx);
+                                }
+                            },
+                        )
+                        .tab_index(0)
+                        .debug_selector(|| "reload-disk".into()),
                     )
                     .child(self.primary_action(
                         "copy-local",

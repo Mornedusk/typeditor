@@ -36,7 +36,7 @@ impl Render for AssistantView {
         self.owner
             .update(cx, |s, cx| {
                 s.sync_assistant_motion(w, cx);
-                s.assistant(s.layout.grid.assistant_width, cx)
+                s.assistant(s.layout.grid.assistant_width, w, cx)
             })
             .unwrap_or_else(|_| div())
     }
@@ -188,6 +188,7 @@ impl Reference {
 }
 impl Workbench {
     pub(super) fn rotate_assistant(&mut self, root: &Path, w: &mut Window, cx: &mut Cx) {
+        retire(std::mem::take(&mut self.session.ai_changes), cx);
         if self.assistant.origin.as_deref() != Some(root) {
             self.reset_chat(w, cx);
             let open = self.assistant.open;
@@ -1313,7 +1314,7 @@ impl Workbench {
                 self.motion.assistant_dock.effectively_open(),
             ))
     }
-    fn assistant(&self, width: f32, cx: &mut Cx) -> Div {
+    fn assistant(&self, width: f32, w: &mut Window, cx: &mut Cx) -> Div {
         let panel = col()
             .debug_selector(|| "assistant-panel".into())
             .relative()
@@ -1398,6 +1399,10 @@ impl Workbench {
                 })
             })
             .children(self.queued_stack(cx))
+            .children(
+                self.ai_changes_panel(w, cx)
+                    .map(|card| card.mx(px(PANEL_INSET))),
+            )
             .child(
                 self.composer(width - 2. * PANEL_INSET, cx)
                     .mx(px(PANEL_INSET)),
@@ -1491,6 +1496,11 @@ fn running_composer_keeps_send_and_stop_accessible_at_minimum_width() {
                 .draft
                 .update(cx, |d, cx| d.insert("First", w, cx));
             s.submit_prompt(false, w, cx);
+        });
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
             assert!(matches!(
                 s.live.test_commands.as_ref().unwrap().try_recv(),
                 Ok(SessionCommand::SendPrompt { prompt, .. }) if prompt == "First"

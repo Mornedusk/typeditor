@@ -1,5 +1,5 @@
-- **Scope**: 工程输入、构建发布、内存、工作区搜索、导出与 Tinymist 生命周期。
-- **Authoritative Code**: `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/lsp/`、`crates/process/`、`crates/export/src/engine/`。
+- **Scope**: 工程输入与 Universe 模板、构建发布、内存、工作区搜索、BibTeX、导出与 Tinymist 生命周期。
+- **Authoritative Code**: `crates/core/src/contracts/`、`crates/core/src/vfs/`、`crates/core/src/compiler/`、`crates/core/src/search/`、`crates/core/src/bib/`、`crates/core/src/lsp/`、`crates/process/`、`crates/export/src/engine/`。
 - **Supersedes**: 原设计文档 04 §3–4、05 §1–2、17 核心语言服务生命周期。
 
 # 02 · 工程快照、编译与输出
@@ -21,6 +21,14 @@
 | 异步保存 | `crates/core/src/vfs/save.rs` 的 `save_async` 捕获待保存版本并交给后台线程。写入前核对磁盘读取的稳定性、路径与摘要，替换前复核磁盘探测结果。保存期间的新编辑保持未保存状态 |
 
 `crates/core/src/vfs/watch.rs` 通过 `notify` 接收变更，工作线程等待 30 ms 合并事件。待处理路径数加新事件路径数 > 4,096、事件要求重扫、路径为空或监听出错时，转为重扫。目录树通知按项目相对路径过滤 `IGNORED_TREE_DIRS`，涵盖版本库、依赖、虚拟环境、缓存和构建目录。文件树刷新、已打开文件冲突与编译依赖失效分别通知。订阅者先订阅再取样，收到合并唤醒后重读状态，脏缓冲区不得被磁盘版本直接覆盖。
+
+## Typst Universe 模板
+
+`crates/core/src/vfs/universe.rs` 在后台读取 `@preview` 索引。缓存优先读取 `typeditor-preview-index.json`，读取或解析失败时尝试 `preview/index.json`。磁盘与网络索引均限 16 MiB，下载的索引解析成功后通过同目录临时文件原子替换主缓存。每个包选取带模板且版本有效的最高版本，按更新时间降序排列，同一时间按包名排序。
+
+初始化在后台工作线程执行阻塞的磁盘与网络操作。获取包前校验项目名、模板路径、入口路径、`@preview/名称:版本` 和目标目录。包数据目录与缓存目录可分别配置，缺省使用 `typst-kit` 的系统路径。`SystemPackages::obtain` 优先查数据目录，再查缓存，均未命中时从 Universe 下载。数据目录命中即跳过缓存清理，否则在 `obtain` 前仅清理缺少模板目录且通过复查的缓存版本目录，保留数据目录。
+
+模板目录与入口均按相对路径解析，跳过 `.` 段，拒绝空路径、空段、`..`、绝对路径和盘符前缀。模板目录可带一个末尾分隔符（`/` 或 `\`）。复制时拒绝源树中的符号链接与 Windows 重解析点，入口须为普通文件。目标须尚未创建或为空目录，且位于模板树之外。文件以独占方式创建，失败时尝试回滚本次创建的条目。调用方须控制源与目标目录，避免并发替换。
 
 ## 单次在途编译与发布
 
@@ -60,6 +68,14 @@
 1. `crates/core/src/search/mod.rs`、`crates/core/src/search/files.rs` 按路径归并工作台传入的未保存缓冲区，再用 `ignore::WalkParallel` 遍历未覆盖的磁盘文件。两类输入遵守同一组路径过滤。`crates/core/src/search/pattern.rs` 以 `grep-searcher` 扫描，结果保存 UTF-8 范围和完整内容的 BLAKE3 摘要。
 2. `crates/core/src/search/replace.rs` 对用户选定范围重新匹配。正则替换支持编号、命名与带括号的捕获引用及 `$$` 转义。展开后按 Preserve Case 迁移全大写、全小写或首字母大写，混合及无大小写文本保持展开结果。
 3. 校验根目录、重复路径、内容摘要和选中范围。打开文件通过 `updated_overlays` 返回，未打开文件先暂存，逐个改名前再校验路径及摘要后 `persist`。原子性限于单个文件，后续失败不会撤销已经提交的文件。
+
+## BibTeX 解析、编辑与精简导出
+
+`crates/core/src/bib/parse.rs` 按源顺序记录条目、引用键、字段、字段值与定义的半开 UTF-8 字节区间。原始值保留定界符和拼接语法，展示值折叠空白。重复键保留并附诊断，解析遇到错误后尝试从后续指令恢复。
+
+`crates/core/src/bib/edit.rs` 将新增、修改、删除、重排和标签变更表示为 `TextPatch`，即一个字节区间及其替换文本。使用已解析文档的编辑先核对源文本摘要。补丁复用原文片段，保留未编辑内容的拼写与格式。
+
+`crates/core/src/bib/query.rs` 的精简导出重解析源文本，按原顺序输出引用键集合命中的条目以及全部已解析的 `@string` 和 `@preamble` 定义。可选剥除预设的私有字段，保留其余字段原文。剥除最后一个字段后，引用键后的逗号保留。`BibSidecar` 以 `/` 分隔的相对路径为键，将每个文献文件的置顶引用键编解码为独立 JSON，由调用方负责存储。
 
 ## 导出引擎
 

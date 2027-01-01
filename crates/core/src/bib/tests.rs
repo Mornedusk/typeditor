@@ -405,6 +405,48 @@ fn replaces_final_field_in_inline_and_multiline_entries() {
 }
 
 #[test]
+fn replaces_all_fields_without_duplicating_the_key_comma() {
+    let update = BibEntryUpdate {
+        fields: vec![
+            ("file".into(), None),
+            ("owner".into(), None),
+            ("title".into(), Some("New title".into())),
+        ],
+        ..BibEntryUpdate::default()
+    };
+    for (source, expected) in [
+        (
+            "@misc{x, file={local.pdf}}",
+            "@misc{x, title = {New title}}",
+        ),
+        (
+            "@misc(x, file={local.pdf}, owner={ana},)",
+            "@misc(x, title = {New title},)",
+        ),
+        (
+            "@misc(x, % key separator\n  file={local.pdf},\n  owner={ana}\n)",
+            "@misc(x, % key separator\n  \n  title = {New title}\n)",
+        ),
+    ] {
+        let doc = parse_bibtex(source);
+        assert!(doc.diagnostics.is_empty(), "{source}");
+        let edited = apply_and_check_undo(
+            source,
+            patch_update_entry(source, &doc, 0, &update).expect("replace all fields"),
+        );
+        assert_eq!(edited, expected);
+        let reparsed = parse_bibtex(&edited);
+        assert!(reparsed.diagnostics.is_empty(), "{edited}");
+        let [entry] = reparsed.entries.as_slice() else {
+            panic!("expected one edited entry: {edited}");
+        };
+        assert_eq!(entry.key, "x");
+        assert_eq!(entry.fields.len(), 1);
+        assert_eq!(entry.title(), "New title");
+    }
+}
+
+#[test]
 fn rejects_duplicates_injection_stale_documents_and_invalid_indices() {
     let doc = parse_bibtex(LIBRARY);
     for (entry_type, key, fields) in [
@@ -681,6 +723,32 @@ fn slim_export_strips_all_private_fields_and_keeps_standard_fields_verbatim() {
         "owner",
     ] {
         assert!(mixed.field(name).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn slim_export_retains_key_comma_when_all_fields_are_private() {
+    let cited = HashSet::from(["x".into()]);
+    for (source, expected) in [
+        ("@misc{x, file={local.pdf}}", "@misc{x,}\n"),
+        ("@misc(x, file={local.pdf}, owner={ana})", "@misc(x,)\n"),
+        ("@misc(x, file={local.pdf}, owner={ana},)", "@misc(x,)\n"),
+        (
+            "@misc(x , % key separator\r\n\tfile % field comment\r\n\t= {local.pdf}, % after file\r\n\towner = {ana},\r\n  )",
+            "@misc(x , % key separator\r\n\t% field comment\r\n % after file\r\n\t\r\n  )\r\n",
+        ),
+    ] {
+        let doc = parse_bibtex(source);
+        assert!(doc.diagnostics.is_empty(), "{source}");
+        let exported = export_slim_bibtex(source, &doc, &cited, true);
+        assert_eq!(exported, expected);
+        let reparsed = parse_bibtex(&exported);
+        assert!(reparsed.diagnostics.is_empty(), "{exported}");
+        let [entry] = reparsed.entries.as_slice() else {
+            panic!("expected one cited entry: {exported}");
+        };
+        assert_eq!(entry.key, "x");
+        assert!(entry.fields.is_empty());
     }
 }
 

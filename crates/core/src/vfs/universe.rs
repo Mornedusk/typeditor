@@ -205,16 +205,22 @@ pub fn validate_project_name(name: &str) -> Result<&str, UniverseError> {
 fn relative_path(raw: &str) -> Result<PathBuf, UniverseError> {
     let mut path = PathBuf::new();
     for component in raw.split(['/', '\\']) {
+        if component == "." {
+            continue;
+        }
         if !valid_component(component) {
             return Err(UniverseError::InvalidTemplatePath(raw.to_owned()));
         }
         path.push(component);
     }
+    if path.as_os_str().is_empty() {
+        return Err(UniverseError::InvalidTemplatePath(raw.to_owned()));
+    }
     Ok(path)
 }
 
 fn template_directory(raw: &str) -> Result<PathBuf, UniverseError> {
-    relative_path(raw.strip_suffix('/').unwrap_or(raw))
+    relative_path(raw.strip_suffix(['/', '\\']).unwrap_or(raw))
         .map_err(|_| UniverseError::InvalidTemplatePath(raw.to_owned()))
 }
 
@@ -488,6 +494,121 @@ pub fn scaffold_template_from_dir(
     Ok(reported)
 }
 
+fn template_is_missing(version: &Path, template: &Path) -> Result<bool, UniverseError> {
+    match source_dir(version, template) {
+        Ok(_) => Ok(false),
+        Err(UniverseError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_retired_cache_tree(version: &Path) -> Result<(), UniverseError> {
+    // Keep one iterator per depth rather than buffering every pending directory.
+    let mut directories = vec![fs::read_dir(version)?];
+    while let Some(entries) = directories.last_mut() {
+        if let Some(entry) = entries.next() {
+            let path = entry?.path();
+            let metadata = path.symlink_metadata()?;
+            if is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+                return Err(invalid_path(&path));
+            }
+            if metadata.is_dir() {
+                directories.push(fs::read_dir(path)?);
+            }
+        } else {
+            directories.pop();
+        }
+    }
+    Ok(())
+}
+
+fn recover_cached_template(
+    store: &SystemPackages,
+    coordinates: &Path,
+    template: &Path,
+) -> Result<(), UniverseError> {
+    let Some(cache) = store.cache() else {
+        return Ok(());
+    };
+    // Resolve the configured alias, then check every existing coordinate before
+    // Typst can create directories beneath it, even for an uncached version.
+    let version = match canonical_parent(cache.path())
+        .map_err(UniverseError::from)
+        .and_then(|cache| source_dir(&cache, coordinates))
+    {
+        Ok(version) => version,
+        Err(UniverseError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let original = checked_entry(&version)?;
+    if !template_is_missing(&version, template)? {
+        return Ok(());
+    }
+    if let Some(data) = store.data() {
+        match canonical_parent(data.path()) {
+            Ok(data) if disk::key(&data).starts_with(disk::key(&version)) => {
+                return Err(invalid_path(&version));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let package = version.parent().ok_or_else(|| invalid_path(&version))?;
+    let package_original = checked_entry(package)?;
+    verify_directory(&version, &original)?;
+    let quarantine = tempfile::tempdir_in(package)?;
+    let retired = quarantine.path().join("version");
+    verify_directory(&version, &original)?;
+    // Disable automatic recursive cleanup before the rename. A peer may have
+    // replaced the version between verification and rename.
+    let quarantine = quarantine.keep();
+    if let Err(error) = fs::rename(&version, &retired) {
+        fs::remove_dir(&quarantine)?;
+        return Err(error.into());
+    }
+    let checked = (|| {
+        verify_directory(&retired, &original)?;
+        check_retired_cache_tree(&retired)?;
+        if !template_is_missing(&retired, template)? {
+            return Err(invalid_path(&retired));
+        }
+        verify_directory(&retired, &original)
+    })();
+    if let Err(cause) = checked {
+        let restored = (|| {
+            verify_directory(package, &package_original)?;
+            match version.symlink_metadata() {
+                // An occupied slot belongs to a peer. A healthy version that
+                // appears after this check is nonempty and cannot be replaced.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Err(invalid_path(&version)),
+            }
+            fs::rename(&retired, &version)?;
+            Ok(())
+        })();
+        if let Err(error) = restored {
+            return Err(io::Error::other(format!(
+                "{cause}; cache version retained at {} after restore failed: {error}",
+                retired.display()
+            ))
+            .into());
+        }
+        fs::remove_dir(quarantine)?;
+        return Err(cause);
+    }
+    fs::remove_dir_all(&retired).map_err(|error| {
+        io::Error::other(format!(
+            "could not remove retired cache version at {}: {error}",
+            retired.display()
+        ))
+    })?;
+    fs::remove_dir(quarantine)?;
+    Ok(())
+}
+
 /// Obtains and scaffolds a Universe template. Run on a blocking worker for disk and network I/O.
 pub fn init_universe_template(
     parent_dir: &Path,
@@ -498,7 +619,7 @@ pub fn init_universe_template(
 ) -> Result<PathBuf, UniverseError> {
     let name = validate_project_name(project_name)?;
     let dest = parent_dir.join(name);
-    template_directory(&template.template_path)?;
+    let template_dir = template_directory(&template.template_path)?;
     relative_path(&template.entrypoint)?;
     let spec = format!("@preview/{}:{}", template.name, template.version)
         .parse::<PackageSpec>()
@@ -519,21 +640,26 @@ pub fn init_universe_template(
             .or_else(FsPackages::system_cache),
         UniversePackages::new(downloader()),
     );
-    let root = store
-        .obtain(&spec)
-        .map_err(|error| UniverseError::Package(error.to_string()))?;
     let coordinates = Path::new(spec.namespace.as_str())
         .join(spec.name.as_str())
         .join(spec.version.to_string());
-    for base in [store.data(), store.cache()].into_iter().flatten() {
-        if root.path() == base.path().join(&coordinates) {
-            // The configured base can be an alias. Package coordinates below it cannot.
-            source_dir(&disk::canonical_root(base.path())?, &coordinates)?;
-            break;
-        }
-    }
+    let root = if let Some(root) = store.data().and_then(|data| data.obtain(&spec)) {
+        root
+    } else {
+        recover_cached_template(&store, &coordinates, &template_dir)?;
+        store
+            .obtain(&spec)
+            .map_err(|error| UniverseError::Package(error.to_string()))?
+    };
+    let base = [store.data(), store.cache()]
+        .into_iter()
+        .flatten()
+        .find(|base| root.path() == base.path().join(&coordinates))
+        .ok_or_else(|| invalid_path(root.path()))?;
+    // The configured base can be an alias. Package coordinates below it cannot.
+    let package = source_dir(&canonical_parent(base.path())?, &coordinates)?;
     scaffold_template_from_dir(
-        root.path(),
+        &package,
         &template.template_path,
         &template.entrypoint,
         &dest,
@@ -724,7 +850,8 @@ mod tests {
         make_template(&root)?;
         let dest = dir.path().join("existing");
         fs::create_dir(&dest)?;
-        let entry = scaffold_template_from_dir(&root, "src/template/", r"nested\main.typ", &dest)?;
+        let entry =
+            scaffold_template_from_dir(&root, "./src/./template/", r".\nested\.\main.typ", &dest)?;
         assert_eq!(entry, dest.join("nested").join("main.typ"));
         assert_eq!(fs::read(entry)?, b"nested");
         assert_eq!(fs::read(dest.join("main.typ"))?, b"root");
@@ -751,10 +878,10 @@ mod tests {
         for bad in [
             "",
             ".",
+            "./",
+            r".\.\",
             "..",
-            "a/./b",
             "a/../b",
-            r"a\.\b",
             r"a\..\b",
             "/a",
             r"\a",
@@ -954,15 +1081,23 @@ mod tests {
         for (base, name, payload) in [
             (&data, "local-data", b"data" as &[u8]),
             (&cache, "local-data", b"shadowed"),
+            (&data, "local-data-with-partial-cache", b"data"),
             (&cache, "local-cache", b"cache"),
         ] {
             let pkg = base.join("preview").join(name).join("1.0.0");
             make_template(&pkg)?;
             fs::write(pkg.join("src").join("template").join("main.typ"), payload)?;
         }
+        let shadowed = cache.join("preview/local-data-with-partial-cache/1.0.0");
+        fs::create_dir_all(&shadowed)?;
+        fs::write(shadowed.join("partial.typ"), b"shadowed")?;
         let mut template = parse_universe_templates(INDEX)?.remove(0);
-        template.template_path = "src/template/".into();
-        for (name, payload) in [("local-data", b"data" as &[u8]), ("local-cache", b"cache")] {
+        template.template_path = "./src/./template/".into();
+        for (name, payload) in [
+            ("local-data", b"data" as &[u8]),
+            ("local-data-with-partial-cache", b"data"),
+            ("local-cache", b"cache"),
+        ] {
             template.name = name.into();
             let entry = init_universe_template(
                 dir.path(),
@@ -974,6 +1109,173 @@ mod tests {
             assert_eq!(entry, dir.path().join(name).join("main.typ"));
             assert_eq!(fs::read(entry)?, payload);
         }
+        assert_eq!(fs::read(shadowed.join("partial.typ"))?, b"shadowed");
+        assert_eq!(
+            fs::read(cache.join("preview/local-data/1.0.0/src/template/main.typ"))?,
+            b"shadowed"
+        );
+        assert_eq!(
+            fs::read(cache.join("preview/local-cache/1.0.0/src/template/main.typ"))?,
+            b"cache"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_empty_and_partial_cache_versions_for_offline_store() -> Result<(), UniverseError> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let data = dir.path().join("data");
+        let store = SystemPackages::from_parts(
+            Some(FsPackages::new(&data)),
+            Some(FsPackages::new(&cache)),
+            UniversePackages::new(downloader()),
+        );
+        let mut template = parse_universe_templates(INDEX)?.remove(0);
+        template.template_path = "./upn-qr/".into();
+        template.entrypoint = "./main.typ".into();
+        let template_dir = template_directory(&template.template_path)?;
+        for name in ["empty", "partial"] {
+            let spec = format!("@preview/{name}:1.0.0")
+                .parse::<PackageSpec>()
+                .map_err(|error| UniverseError::Package(error.to_string()))?;
+            let coordinates = Path::new("preview").join(name).join("1.0.0");
+            let version = cache.join(&coordinates);
+            let sibling = cache.join("preview").join(name).join("2.0.0");
+            fs::create_dir_all(&version)?;
+            fs::create_dir_all(&sibling)?;
+            fs::write(sibling.join("keep.typ"), b"sibling")?;
+            if name == "partial" {
+                fs::create_dir(version.join("other"))?;
+                fs::write(version.join("other/partial.typ"), b"incomplete")?;
+            }
+            recover_cached_template(&store, &coordinates, &template_dir)?;
+            assert!(!version.try_exists()?);
+            assert_eq!(fs::read(sibling.join("keep.typ"))?, b"sibling");
+            assert_eq!(fs::read_dir(cache.join("preview").join(name))?.count(), 1);
+            FsPackages::new(&cache)
+                .store(&spec, |root| {
+                    let install = || {
+                        fs::create_dir(root.join("upn-qr"))?;
+                        fs::write(root.join("upn-qr/main.typ"), b"installed template")
+                    };
+                    install().map_err(|error| {
+                        typst::diag::PackageError::Other(Some(error.to_string().into()))
+                    })
+                })
+                .map_err(|error| UniverseError::Package(error.to_string()))?;
+            template.name = name.into();
+            let entry = init_universe_template(
+                dir.path(),
+                name,
+                &template,
+                Some(data.clone()),
+                Some(cache.clone()),
+            )?;
+            assert_eq!(entry, dir.path().join(name).join("main.typ"));
+            assert_eq!(fs::read(entry)?, b"installed template");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_metadata_leaves_partial_cache_untouched() -> Result<(), UniverseError> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        let version = cache.join("preview/early/1.0.0");
+        fs::create_dir_all(&version)?;
+        fs::write(version.join("keep.typ"), b"incomplete")?;
+        let mut template = parse_universe_templates(INDEX)?.remove(0);
+        template.entrypoint = "./../main.typ".into();
+        assert!(matches!(
+            init_universe_template(dir.path(), "new", &template, Some(data), Some(cache)),
+            Err(UniverseError::InvalidTemplatePath(_))
+        ));
+        assert_eq!(fs::read(version.join("keep.typ"))?, b"incomplete");
+        assert!(!dir.path().join("new").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_preserves_data_directory_nested_under_partial_cache() -> Result<(), UniverseError> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let data = cache.join("preview/early/1.0.0/data");
+        fs::create_dir_all(&data)?;
+        fs::write(data.join("keep.typ"), b"user data")?;
+        let template = parse_universe_templates(INDEX)?.remove(0);
+        assert!(matches!(
+            init_universe_template(
+                dir.path(),
+                "new",
+                &template,
+                Some(data.clone()),
+                Some(cache)
+            ),
+            Err(UniverseError::InvalidTemplatePath(_))
+        ));
+        assert_eq!(fs::read(data.join("keep.typ"))?, b"user data");
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn init_allows_cache_base_alias_and_refuses_links_below_it() -> Result<(), UniverseError> {
+        use super::super::tests::directory_link;
+
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        let namespace_link = dir.path().join("namespace-link");
+        let version = cache.join("preview/early/1.0.0");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        make_template(&version)?;
+        directory_link(dir.path(), Path::new("alias"), Path::new("cache"))?;
+        let mut template = parse_universe_templates(INDEX)?.remove(0);
+        template.template_path = "src/template".into();
+        let entry = init_universe_template(
+            dir.path(),
+            "alias-project",
+            &template,
+            Some(data.clone()),
+            Some(dir.path().join("alias")),
+        )?;
+        assert_eq!(fs::read(entry)?, b"root");
+
+        directory_link(&cache, Path::new("preview/linked-package"), &outside)?;
+        directory_link(&cache, Path::new("preview/early/2.0.0"), &outside)?;
+        directory_link(&version, Path::new("linked-template"), &outside)?;
+        fs::create_dir(&namespace_link)?;
+        directory_link(&namespace_link, Path::new("preview"), &outside)?;
+        for (cache, name, version, path) in [
+            (&namespace_link, "early", "1.0.0", "src/template"),
+            (&cache, "linked-package", "1.0.0", "src/template"),
+            (&cache, "early", "2.0.0", "src/template"),
+            (&cache, "early", "1.0.0", "linked-template/missing"),
+            (&cache, "early", "1.0.0", "missing"),
+        ] {
+            template.name = name.into();
+            template.version = version.into();
+            template.template_path = path.into();
+            assert!(matches!(
+                init_universe_template(
+                    dir.path(),
+                    "new",
+                    &template,
+                    Some(data.clone()),
+                    Some(cache.clone())
+                ),
+                Err(UniverseError::InvalidTemplatePath(_))
+            ));
+        }
+        assert_eq!(fs::read(version.join("src/template/main.typ"))?, b"root");
+        assert!(is_link(
+            &version.join("linked-template").symlink_metadata()?
+        ));
+        assert!(fs::read_dir(outside)?.next().is_none());
+        assert!(!dir.path().join("new").try_exists()?);
         Ok(())
     }
 }

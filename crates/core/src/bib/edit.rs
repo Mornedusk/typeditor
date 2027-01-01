@@ -179,7 +179,7 @@ pub fn patch_update_entry(
     }
     edits.extend(removal_edits(source, entry, &layout.commas, &remove));
     if !add.is_empty() {
-        add_fields(source, entry, &layout, &add, &mut edits);
+        add_fields(source, entry, &layout, &remove, &add, &mut edits);
     }
     Ok(merge_edits(source, entry.span.start, edits))
 }
@@ -520,7 +520,8 @@ fn removal_edits(
     remove: &[bool],
 ) -> Vec<TextPatch> {
     let mut edits = Vec::new();
-    // A terminal run without a trailing comma consumes the separators on its left.
+    // A terminal run without a trailing comma consumes the separators on its left,
+    // except for the comma after the citation key.
     let terminal_start = if commas.len() == remove.len() {
         remove
             .iter()
@@ -535,22 +536,25 @@ fn removal_edits(
         }
         let preceding = commas[index];
         let comma = if index >= terminal_start {
-            preceding
+            (index != 0).then_some(preceding)
         } else {
-            commas[index + 1]
+            Some(commas[index + 1])
         };
         let comments = syntax_comments(&source[field.span.clone()]);
         let mut range = field.span.clone();
         let leading = &source[preceding + 1..range.start];
-        if comments.is_empty() && leading.trim().is_empty() {
+        let trim_leading = comments.is_empty() && leading.trim().is_empty();
+        if trim_leading {
             range.start = preceding + 1;
         }
-        if comma == preceding && comments.is_empty() && leading.trim().is_empty() {
-            range.start = comma;
-        } else if comma >= range.end && source[range.end..comma].trim().is_empty() {
-            range.end = comma + 1;
-        } else {
-            edits.push(patch(comma..comma + 1, String::new()));
+        if let Some(comma) = comma {
+            if comma == preceding && trim_leading {
+                range.start = comma;
+            } else if comma >= range.end && source[range.end..comma].trim().is_empty() {
+                range.end = comma + 1;
+            } else {
+                edits.push(patch(comma..comma + 1, String::new()));
+            }
         }
         edits.push(patch(range, comments));
     }
@@ -592,6 +596,7 @@ fn add_fields(
     source: &str,
     entry: &BibEntry,
     layout: &EntryLayout,
+    remove: &[bool],
     add: &[(&String, &String)],
     edits: &mut Vec<TextPatch>,
 ) {
@@ -600,8 +605,8 @@ fn add_fields(
         .last()
         .map_or(entry.key_span.end, |field| field.span.end);
     let trailing = layout.commas.get(entry.fields.len()).copied();
-    // Removing a run of fields preserves the entry's trailing-comma style.
-    // When the last field and its comma go, the separator on its left remains.
+    // With no trailing comma, removing every field still leaves the key comma.
+    let needs_separator = trailing.is_none() && (remove.is_empty() || remove.contains(&false));
     let insertion = trailing.map_or(last_end, |comma| comma + 1);
     let close_line = line_start(source, layout.close);
     let separate_close_line =
@@ -610,7 +615,7 @@ fn add_fields(
 
     if separate_close_line {
         // Leave existing inline comments on the line where they were written.
-        if trailing.is_none() {
+        if needs_separator {
             edits.push(patch(insertion..insertion, ",".to_owned()));
         }
         let raw = &source[entry.span.clone()];
@@ -634,7 +639,7 @@ fn add_fields(
         }
         edits.push(patch(close_line..close_line, replacement));
     } else {
-        if trailing.is_none() {
+        if needs_separator {
             replacement.push(',');
         }
         for (index, (name, value)) in add.iter().enumerate() {

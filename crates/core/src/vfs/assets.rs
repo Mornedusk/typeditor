@@ -16,6 +16,10 @@ pub(super) struct Assets {
 }
 
 impl Assets {
+    pub(super) fn peek(&self, hash: Hash) -> Option<Bytes> {
+        self.entries.get(&hash).map(|(_, data)| data.clone())
+    }
+
     pub(super) fn get(&mut self, hash: Hash) -> Option<Bytes> {
         let (stamp, data) = self.entries.get_mut(&hash)?;
         self.order.remove(stamp);
@@ -56,12 +60,22 @@ impl Inner {
         if let Some(data) = self.assets.lock().get(hash) {
             return Ok(data);
         }
-        let read = DiskRead::read(self, id, &self.root(id));
+        let data = self.read_asset(id, hash, &self.root(id))?;
+        self.assets.lock().insert(hash, &data);
+        Ok(data)
+    }
+
+    pub(super) fn read_asset(
+        &self,
+        id: FileId,
+        hash: Hash,
+        root: &FileResult<PathBuf>,
+    ) -> FileResult<Bytes> {
+        let read = DiskRead::read(self, id, root);
         if read.stable
             && read.digest == Ok(hash)
             && let Some(data) = read.data
         {
-            self.assets.lock().insert(hash, &data);
             return Ok(data);
         }
         Err(FileError::Other(Some(

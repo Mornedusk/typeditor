@@ -257,6 +257,7 @@ impl DiskRead {
         inner: &Inner,
         id: FileId,
         root: &FileResult<PathBuf>,
+        assets: &Mutex<assets::Assets>,
     ) -> (Self, Option<Bytes>) {
         let mut read = Self::read(inner, id, root);
         let mut fresh = None;
@@ -264,7 +265,7 @@ impl DiskRead {
             && let Ok(hash) = read.digest
             && let Some(data) = read.data.take()
         {
-            inner.assets.lock().insert(hash, &data);
+            assets.lock().insert(hash, &data);
             fresh = Some(data);
         }
         (read, fresh)

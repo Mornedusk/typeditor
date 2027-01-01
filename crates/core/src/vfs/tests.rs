@@ -7,6 +7,8 @@ use crate::contracts::{
 };
 use std::{fs, ops::Range, time::Duration};
 use tempfile::{TempDir, tempdir};
+use typst::World;
+use typst_ide::IdeWorld;
 use typst_syntax::{RootedPath, VirtualPath, VirtualRoot};
 
 pub(super) fn project(main: &str) -> (TempDir, Vfs) {
@@ -33,6 +35,299 @@ fn freeze(vfs: &Vfs) -> Arc<dyn FrozenWorld> {
 
 fn virtual_id(root: VirtualRoot, path: &str) -> FileId {
     RootedPath::new(root, VirtualPath::new(path).unwrap()).intern()
+}
+
+fn assert_vfs_unchanged(vfs: &Vfs, work: impl FnOnce()) {
+    let builds = vfs.subscribe();
+    let files = vfs.subscribe_file_state();
+    let capture = || {
+        let state = vfs.0.state.lock();
+        (
+            state.build,
+            state.snapshot.clone(),
+            state.dependencies.clone(),
+            state.aliases.clone(),
+            state
+                .records
+                .iter()
+                .map(|(&id, record)| {
+                    (
+                        id,
+                        (
+                            Arc::as_ptr(&record.lineage),
+                            record.dirty,
+                            record.digest.clone(),
+                            record.conflict.clone(),
+                        ),
+                    )
+                })
+                .collect::<HashMap<_, _>>(),
+            state.edits.keys().copied().collect::<HashSet<_>>(),
+            state.navigation_base.clone(),
+            state
+                .snapshot
+                .discoveries
+                .slots
+                .lock()
+                .keys()
+                .copied()
+                .collect::<HashSet<_>>(),
+            state.snapshot.discoveries.packages.lock().clone(),
+        )
+    };
+    let (build, before, dependencies, aliases, records, edits, navigation, slots, packages) =
+        capture();
+    let asset_bytes = vfs.0.assets.lock().bytes;
+    let events = vfs.0.events.sequence();
+    work();
+    let (
+        new_build,
+        after,
+        new_dependencies,
+        new_aliases,
+        new_records,
+        new_edits,
+        new_navigation,
+        new_slots,
+        new_packages,
+    ) = capture();
+    assert_eq!(build, new_build);
+    assert!(Arc::ptr_eq(&before.discoveries, &after.discoveries));
+    assert_eq!(before.files.size(), after.files.size());
+    for (id, version) in before.files.iter() {
+        assert!(Arc::ptr_eq(version, &after.files[id]));
+    }
+    assert_eq!(before.overlays.size(), after.overlays.size());
+    for (path, version) in before.overlays.iter() {
+        assert!(Arc::ptr_eq(version, &after.overlays[path]));
+    }
+    assert!(before.next_rev == after.next_rev);
+    assert!(before.roots == after.roots);
+    assert_eq!(dependencies, new_dependencies);
+    assert_eq!(aliases, new_aliases);
+    assert_eq!(records, new_records);
+    assert_eq!(edits, new_edits);
+    assert!(navigation.ptr_eq(&new_navigation));
+    assert_eq!(slots, new_slots);
+    assert_eq!(packages, new_packages);
+    assert_eq!(asset_bytes, vfs.0.assets.lock().bytes);
+    assert_eq!(events, vfs.0.events.sequence());
+    assert!(builds.is_empty());
+    assert!(files.is_empty());
+}
+
+#[test]
+fn detached_world_keeps_frozen_edits_and_isolates_late_reads() {
+    let (dir, vfs) = project("disk");
+    let main = vfs.main();
+    fs::write(dir.path().join("released.typ"), "released").unwrap();
+    let released = vfs.file_id("released.typ").unwrap();
+    vfs.release_clean(released);
+    let build = vfs.apply_edit(txn(main, 0, 0..4, "first")).unwrap();
+    let world = vfs.freeze_latest();
+    let regular = freeze(&vfs);
+    let live_version = vfs.0.current(main);
+    assert_vfs_unchanged(&vfs, || {
+        assert_eq!(world.source(main).unwrap().text(), "first");
+        assert!(!live_version.parsed_only());
+    });
+    let alias = FileId::unique(main.get().clone());
+    vfs.apply_edit(txn(main, 1, 0..5, "second")).unwrap();
+    assert_eq!(vfs.source(released).unwrap().0, FileRev(1));
+    vfs.release_clean(released);
+    let chapter = virtual_id(VirtualRoot::Project, "chapter.typ");
+    let missing = virtual_id(VirtualRoot::Project, "missing.typ");
+    let binary = virtual_id(VirtualRoot::Project, "data.bin");
+    fs::write(dir.path().join("chapter.typ"), "from disk").unwrap();
+    fs::write(dir.path().join("data.bin"), [0, 1, 0xff]).unwrap();
+
+    assert_vfs_unchanged(&vfs, || {
+        assert_eq!(world.build_id(), build);
+        assert_eq!(world.source(alias).unwrap().id(), alias);
+        assert_eq!(world.source(alias).unwrap().text(), "first");
+        assert_eq!(world.source_map()[&alias].rev, FileRev(1));
+        assert_eq!(world.source(released).unwrap().text(), "released");
+        assert_eq!(world.source_map()[&released].rev, FileRev(1));
+        assert_eq!(world.source(chapter).unwrap().text(), "from disk");
+        assert_eq!(world.file(binary).unwrap().as_slice(), &[0, 1, 0xff]);
+        fs::remove_file(dir.path().join("data.bin")).unwrap();
+        assert_eq!(world.file(binary).unwrap().as_slice(), &[0, 1, 0xff]);
+        assert!(matches!(world.source(missing), Err(FileError::NotFound(_))));
+        fs::write(dir.path().join("missing.typ"), "created later").unwrap();
+        assert!(matches!(world.file(missing), Err(FileError::NotFound(_))));
+        assert!(matches!(
+            vfs.validate_read_set(&*world, Success),
+            Err(ServiceError::Stale)
+        ));
+
+        let overlay = OverlayWorld::new(regular.clone(), HashMap::new(), None);
+        assert_eq!(overlay.build_id(), build);
+        assert_eq!(overlay.source(main).unwrap().text(), "first");
+        assert_eq!(overlay.source(chapter).unwrap().text(), "from disk");
+        assert_eq!(overlay.source(missing).unwrap().text(), "created later");
+        assert!(regular.source_map().is_empty());
+    });
+    assert_eq!(vfs.source(main).unwrap().1.text(), "second");
+}
+
+#[test]
+fn overlay_world_maps_used_sources_and_selects_main() {
+    let (dir, vfs) = project("disk");
+    let main = vfs.main();
+    vfs.apply_edit(txn(main, 0, 0..4, "dirty")).unwrap();
+    let alternate = virtual_id(VirtualRoot::Project, "alternate.typ");
+    let unused = virtual_id(VirtualRoot::Project, "unused.typ");
+    let package = virtual_id(
+        VirtualRoot::Package("@local/book:1.0.0".parse().unwrap()),
+        "main.typ",
+    );
+    let base = vfs.freeze_latest();
+    let overrides = HashMap::from([
+        (main, Source::new(main, "draft".into())),
+        (alternate, Source::new(main, "新稿".into())),
+        (unused, Source::new(unused, "unused".into())),
+        (package, Source::new(package, "package draft".into())),
+    ]);
+    assert_vfs_unchanged(&vfs, || {
+        let world = OverlayWorld::new(base.clone(), overrides.clone(), Some(alternate));
+        assert_eq!(world.upcast().main(), alternate);
+        assert_eq!(
+            world.source_map()[&alternate].path,
+            dir.path()
+                .canonicalize()
+                .map(|p| disk::normal(&p))
+                .unwrap()
+                .join("alternate.typ")
+        );
+        assert_eq!(world.source(alternate).unwrap().id(), alternate);
+        assert_eq!(world.file(alternate).unwrap().as_slice(), "新稿".as_bytes());
+        assert_eq!(world.source(main).unwrap().text(), "draft");
+        assert_eq!(world.source(package).unwrap().text(), "package draft");
+        assert_eq!(world.source_map()[&main].rev, FileRev(1));
+        assert!(!world.source_map().contains_key(&unused));
+        let mut files = world.files();
+        assert_eq!(files.len(), 3);
+        assert_eq!(
+            files.drain(..).collect::<HashSet<_>>(),
+            HashSet::from([main, alternate, unused])
+        );
+
+        let world = OverlayWorld::new(base.clone(), overrides, None);
+        assert_eq!(world.upcast().main(), main);
+        assert_eq!(world.source_map()[&main].rev, FileRev(1));
+    });
+    assert_eq!(
+        fs::read_to_string(dir.path().join("main.typ")).unwrap(),
+        "disk"
+    );
+    assert!(base.source_map().is_empty());
+}
+
+#[test]
+fn detached_missing_preview_package_never_enters_download_queue() {
+    struct TrackDownloads(Sender<String>);
+
+    impl typst_kit::downloader::Downloader for TrackDownloads {
+        fn stream(
+            &self,
+            _: &dyn std::any::Any,
+            url: &str,
+        ) -> io::Result<(Option<usize>, Box<dyn io::Read>)> {
+            self.0.send(url.to_owned()).map_err(io::Error::other)?;
+            Err(io::Error::other("test package is unavailable"))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let mut config = ProjectConfig::new(dir.path(), "main.typ");
+    config.package_path = Some(dir.path().join("packages"));
+    config.package_cache_path = Some(dir.path().join("cache"));
+    let (started, calls) = bounded(2);
+    let vfs = Vfs::with_downloader(config, TrackDownloads(started)).unwrap();
+    let id = |spec: &str| virtual_id(VirtualRoot::Package(spec.parse().unwrap()), "main.typ");
+    let detached = vfs.freeze_latest();
+    assert_vfs_unchanged(&vfs, || {
+        assert!(matches!(
+            detached.source(id("@preview/detached:1.0.0")),
+            Err(FileError::Package(_))
+        ));
+    });
+    // The regular request acts as a FIFO barrier for the download worker.
+    let regular = freeze(&vfs);
+    assert!(matches!(
+        regular.source(id("@preview/regular:1.0.0")),
+        Err(FileError::Package(_))
+    ));
+    let first = calls.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(first.ends_with("/regular-1.0.0.tar.gz"), "{first}");
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn compiler_overlay_success_and_failure_leave_dirty_vfs_unchanged() {
+    let (dir, vfs) = project("disk");
+    let main = vfs.main();
+    let published = freeze(&vfs);
+    published.source(main).unwrap();
+    assert_eq!(vfs.validate_read_set(&*published, Success).unwrap(), Valid);
+    vfs.apply_edit(txn(main, 0, 0..4, "dirty")).unwrap();
+    assert_eq!(vfs.map_to_current(main, FileRev(0), FileRev(1), 4), Some(5));
+    let chapter = virtual_id(VirtualRoot::Project, "chapter.typ");
+    fs::write(dir.path().join("chapter.typ"), "= Included").unwrap();
+    let compiler = crate::compiler::Compiler::new(Arc::new(vfs.clone())).unwrap();
+    let run = |text: &str, sequence| {
+        let world = OverlayWorld::new(
+            vfs.freeze_latest(),
+            HashMap::from([(main, Source::new(main, text.into()))]),
+            None,
+        );
+        compiler.compile_overlay(Arc::new(world), sequence).unwrap()
+    };
+    assert_vfs_unchanged(&vfs, || {
+        let output = run("#include \"chapter.typ\"", 1);
+        let snapshot = output.snapshot.unwrap();
+        assert_eq!(snapshot.sequence, 1);
+        assert_eq!(snapshot.id, vfs.build_id());
+        assert_eq!(snapshot.source_map[&main].rev, FileRev(1));
+        assert!(snapshot.source_map[&chapter].path.ends_with("chapter.typ"));
+    });
+    assert_vfs_unchanged(&vfs, || {
+        let output = run("#include \"chapter.typ\"\n#include \"missing.typ\"", 2);
+        assert!(output.snapshot.is_none());
+        assert!(output.diagnostics.iter().any(|item| {
+            item.file_path
+                .as_deref()
+                .is_some_and(|path| path.ends_with("main.typ"))
+                && item.message.contains("missing.typ")
+        }));
+    });
+    assert_eq!(vfs.map_to_current(main, FileRev(0), FileRev(1), 4), Some(5));
+    assert_eq!(vfs.source(main).unwrap().1.text(), "dirty");
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn compiler_overlay_detaches_a_regular_frozen_vfs_world() {
+    let (dir, vfs) = project("on disk");
+    let main = vfs.main();
+    let chapter = virtual_id(VirtualRoot::Project, "chapter.typ");
+    fs::write(dir.path().join("chapter.typ"), "= Included").unwrap();
+    let build = vfs
+        .apply_edit(txn(main, 0, 0..7, "#include \"chapter.typ\""))
+        .unwrap();
+    let live = freeze(&vfs);
+    live.source(main).unwrap();
+    let compiler = crate::compiler::Compiler::new(Arc::new(vfs.clone())).unwrap();
+
+    assert_vfs_unchanged(&vfs, || {
+        let output = compiler.compile_overlay(live.clone(), 1).unwrap();
+        let snapshot = output.snapshot.unwrap();
+        assert_eq!(snapshot.id, build);
+        assert_eq!(snapshot.source_map[&main].rev, FileRev(1));
+        assert!(snapshot.source_map[&chapter].path.ends_with("chapter.typ"));
+        assert_eq!(live.source_map().len(), 1);
+        assert!(!live.source_map().contains_key(&chapter));
+    });
 }
 
 #[cfg(any(unix, windows))]

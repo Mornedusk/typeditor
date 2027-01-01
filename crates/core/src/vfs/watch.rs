@@ -434,7 +434,7 @@ impl Inner {
                 continue;
             }
             drop(state);
-            let (read, _) = DiskRead::for_version(self, id, &root);
+            let (read, _) = DiskRead::for_version(self, id, &root, &self.assets);
             updates.push((id, root, read));
         }
         self.apply_updates(updates)

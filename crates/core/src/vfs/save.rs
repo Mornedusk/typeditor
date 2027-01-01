@@ -66,7 +66,8 @@ impl Discard {
     fn apply(self, inner: &Inner) -> Result<BuildId, VfsError> {
         let mut replacements = Vec::with_capacity(self.versions.len());
         for old in &self.versions {
-            let (read, _) = DiskRead::for_version(inner, old.id, &inner.root(old.id));
+            let (read, _) =
+                DiskRead::for_version(inner, old.id, &inner.root(old.id), &inner.assets);
             if !read.stable {
                 return Err(VfsError::Conflict);
             }

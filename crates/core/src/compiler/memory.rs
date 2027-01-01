@@ -1,6 +1,6 @@
 //! Global cache maintenance and process memory feedback.
 use super::{Project, Published, process::Runtime, retire::Retired};
-use crate::contracts::FrozenWorld;
+use crate::contracts::{DiagnosticItem, FrozenWorld, PreviewSnapshot};
 use crossbeam_channel::Receiver;
 use std::{
     sync::{
@@ -221,6 +221,10 @@ pub(super) enum Event {
     #[cfg(test)]
     Alert(Pressure),
     Retire(Arc<Published>),
+    Overlay {
+        snapshot: Option<Arc<PreviewSnapshot>>,
+        diagnostics: Arc<[DiagnosticItem]>,
+    },
     World(Arc<dyn FrozenWorld>),
     Project(Arc<Project>),
     Release(Box<dyn Send>),
@@ -272,6 +276,15 @@ pub(super) fn maintain(runtime: Arc<Runtime>, events: Receiver<Event>) {
                 next = policy.next_check(now);
             }
             Some(Event::Retire(p)) => retired.publication(&p),
+            Some(Event::Overlay {
+                snapshot,
+                diagnostics,
+            }) => {
+                if let Some(snapshot) = &snapshot {
+                    retired.snapshot(snapshot);
+                }
+                retired.diagnostics(&diagnostics);
+            }
             Some(Event::World(world)) => retired.world(&world),
             Some(Event::Project(project)) => retired.project(&project),
             Some(Event::Release(data)) => drop(data),

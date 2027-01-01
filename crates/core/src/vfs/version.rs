@@ -67,6 +67,20 @@ pub(super) struct FileVersion {
 }
 
 impl FileVersion {
+    pub(super) fn detached(&self) -> Self {
+        // Freeze the parse state before sampling the Rope. A parse publishes
+        // its Rope before replacing the content with the parsed source.
+        let content = self.content.lock().clone();
+        Self {
+            id: self.id,
+            rev: self.rev,
+            path: self.path.clone(),
+            content: Mutex::new(content),
+            rope: self.rope.clone(),
+            parsing: Mutex::new(()),
+        }
+    }
+
     pub fn disk(id: FileId, rev: FileRev, read: &DiskRead) -> Self {
         // A missing project file still reads as missing until the first edit.
         // Use an empty baseline for explicit creation from the editor.

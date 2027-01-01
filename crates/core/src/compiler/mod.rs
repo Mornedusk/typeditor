@@ -74,12 +74,22 @@ use parking_lot::Mutex;
 use process::Runtime;
 use rayon::ThreadPool;
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, OnceLock, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use typst::diag::SourceDiagnostic;
 
 pub struct Compiler {
     entry: Arc<Entry>,
+}
+
+/// The diagnostics and optional successful snapshot from an isolated compile.
+#[derive(Debug)]
+pub struct OverlayCompileOutput {
+    pub snapshot: Option<Arc<PreviewSnapshot>>,
+    pub diagnostics: Arc<[DiagnosticItem]>,
+    pub compile_ms: f64,
 }
 
 struct Entry {
@@ -117,6 +127,95 @@ struct Unpublished<'a> {
     runtime: &'a Runtime,
     world: Option<Arc<dyn FrozenWorld>>,
     document: Option<PagedDocument>,
+}
+
+impl Unpublished<'_> {
+    fn compile(
+        &mut self,
+        id: BuildId,
+        pool: &ThreadPool,
+    ) -> (impl Iterator<Item = SourceDiagnostic> + use<>, f64) {
+        let world = self.world.as_deref().expect("frozen world");
+        let document = &mut self.document;
+        let (messages, ms) = pool.install(|| {
+            let _span = tracing::info_span!("compile", ?id).entered();
+            let start = Instant::now();
+            let result = typst::compile::<PagedDocument>(world.upcast());
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            let errors = match result.output {
+                Ok(doc) => {
+                    *document = Some(doc);
+                    Default::default()
+                }
+                Err(errors) => errors,
+            };
+            (errors.into_iter().chain(result.warnings), ms)
+        });
+        tracing::debug!(?id, compile_ms = ms, "Typst compile finished");
+        (messages, ms)
+    }
+
+    fn index(
+        &self,
+        pool: &ThreadPool,
+        messages: impl Iterator<Item = SourceDiagnostic>,
+        compile_ms: f64,
+    ) -> IndexedCompile {
+        let world = self.world.as_deref().expect("frozen world");
+        let mut diagnostics = Vec::new();
+        let pages = self
+            .document
+            .as_ref()
+            .and_then(|doc| match index::pages(doc, pool) {
+                Ok(pages) => Some(pages),
+                Err(error) => {
+                    diagnostics.push(index::project_error(error.to_string()));
+                    None
+                }
+            });
+        diagnostics.extend(messages.map(|d| index::diagnostic(world, &d)));
+        IndexedCompile {
+            pages,
+            diagnostics: diagnostics.into(),
+            compile_ms,
+        }
+    }
+}
+
+struct IndexedCompile {
+    pages: Option<PageIndex>,
+    diagnostics: Arc<[DiagnosticItem]>,
+    compile_ms: f64,
+}
+
+impl IndexedCompile {
+    fn snapshot(
+        &mut self,
+        build: &mut Unpublished<'_>,
+        id: BuildId,
+        sequence: u64,
+        source_map: Arc<SourceMap>,
+        outline: Arc<[OutlineEntry]>,
+        is_incremental: bool,
+    ) -> Option<Arc<PreviewSnapshot>> {
+        let pages = self.pages.take()?;
+        let doc = build.document.take().expect("indexed document");
+        Some(Arc::new(PreviewSnapshot {
+            id,
+            sequence,
+            compiled_at_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            doc: Arc::new(doc),
+            pages: Arc::new(pages),
+            source_map,
+            outline,
+            diagnostics: self.diagnostics.clone(),
+            compile_ms: self.compile_ms,
+            is_incremental,
+        }))
+    }
 }
 
 impl Drop for Unpublished<'_> {
@@ -249,6 +348,71 @@ impl Compiler {
         });
         runtime.register(&entry);
         Ok(Self { entry })
+    }
+
+    /// Compile a caller-supplied overlay with independent diagnostics and
+    /// indexing. Call from a worker: this blocks until Typst and indexing
+    /// finish. Native VFS worlds are detached before any reads. An overlay
+    /// admitted before shutdown can return its result.
+    pub fn compile_overlay(
+        &self,
+        world: Arc<dyn FrozenWorld>,
+        sequence: u64,
+    ) -> Result<OverlayCompileOutput, ServiceError> {
+        let runtime = &self.entry.runtime;
+        let mut build = Unpublished {
+            runtime,
+            world: Some(world),
+            document: None,
+        };
+        // Hold the project open through retirement handoff if shutdown races
+        // with the compile. No provider call or indexing uses this lease.
+        let _project = self
+            .entry
+            .state
+            .lock()
+            .project
+            .clone()
+            .ok_or(ServiceError::Stopped)?;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(feature = "vfs")]
+            {
+                let world = build.world.as_mut().expect("frozen world");
+                // The helper can replace its input Arc. Keep the original
+                // pinned here until it can be handed to maintenance.
+                let detached = crate::vfs::OverlayWorld::detached_base(world.clone());
+                if !Arc::ptr_eq(world, &detached) {
+                    runtime.send(Event::World(std::mem::replace(world, detached)));
+                }
+            }
+            let pool = &runtime.pool;
+            let id = build.world.as_deref().expect("frozen world").build_id();
+            let (messages, ms) = build.compile(id, pool);
+            let mut indexed = build.index(pool, messages, ms);
+            let snapshot = if let Some(doc) = indexed.pages.as_ref().and(build.document.as_ref()) {
+                let world = build.world.as_deref().expect("frozen world");
+                let sources = world.source_map();
+                let outline = index::SyntaxCache::default()
+                    .build(world, &sources, Some(doc))
+                    .outline;
+                indexed.snapshot(&mut build, id, sequence, sources, outline, false)
+            } else {
+                None
+            };
+            runtime.send(Event::Overlay {
+                snapshot: snapshot.clone(),
+                diagnostics: indexed.diagnostics.clone(),
+            });
+            OverlayCompileOutput {
+                snapshot,
+                diagnostics: indexed.diagnostics,
+                compile_ms: ms,
+            }
+        }));
+        drop(build);
+        // Match export's per-job trim after workers and indexing finish.
+        request_comemo_evict(1);
+        result.map_err(|_| ServiceError::Other("Typst worker panicked".into()))
     }
 
     /// Return the ticket of the work admitted or joined under the entry lock.
@@ -452,47 +616,18 @@ impl Entry {
             world: Some(project.provider.freeze(id)?),
             document: None,
         };
-        let world = transient.world.as_ref().expect("just frozen");
-        if world.build_id() != id || !self.state.lock().current(id) {
+        if transient.world.as_ref().expect("just frozen").build_id() != id
+            || !self.state.lock().current(id)
+        {
             return Err(ServiceError::Stale);
         }
         *attempted = true;
-        let (result, ms) = pool.install(|| {
-            let _span = tracing::info_span!("compile", ?id).entered();
-            let start = Instant::now();
-            let result = typst::compile::<PagedDocument>(world.upcast());
-            (result, start.elapsed().as_secs_f64() * 1000.)
-        });
-        tracing::debug!(?id, compile_ms = ms, "Typst compile finished");
-        let errors = match result.output {
-            Ok(doc) => {
-                transient.document = Some(doc);
-                Default::default()
-            }
-            Err(errors) => errors,
-        };
+        let (messages, ms) = transient.compile(id, pool);
         if !self.state.lock().current(id) {
             return Err(ServiceError::Stale);
         }
-        let mut messages = Vec::new();
-        let indexed = transient
-            .document
-            .as_ref()
-            .and_then(|doc| match index::pages(doc, pool) {
-                Ok(pages) => Some(pages),
-                Err(error) => {
-                    messages.push(index::project_error(error.to_string()));
-                    None
-                }
-            });
-        messages.extend(
-            errors
-                .iter()
-                .chain(&result.warnings)
-                .map(|d| index::diagnostic(world.as_ref(), d)),
-        );
-        let diagnostics: Arc<[DiagnosticItem]> = messages.into();
-        let outcome = if indexed.is_some() {
+        let mut indexed = transient.index(pool, messages, ms);
+        let outcome = if indexed.pages.is_some() {
             CompileOutcome::Success
         } else {
             CompileOutcome::Failure
@@ -500,21 +635,19 @@ impl Entry {
         if !self.state.lock().current(id) {
             return Err(ServiceError::Stale);
         }
+        let world = transient.world.as_deref().expect("frozen world");
         let sources = world.source_map();
         let (search, graph) = {
             let mut syntax = project.syntax.lock();
-            let document = indexed.as_ref().and(transient.document.as_ref());
-            let search = syntax.build(world.as_ref(), &sources, document);
-            let graph = dag::build(world.as_ref(), &sources, |id| syntax.dependencies(id));
+            let document = indexed.pages.as_ref().and(transient.document.as_ref());
+            let search = syntax.build(world, &sources, document);
+            let graph = dag::build(world, &sources, |id| syntax.dependencies(id));
             (Arc::new(search), Arc::new(graph))
         };
         if !self.state.lock().current(id) {
             return Err(ServiceError::Stale);
         }
-        match project
-            .provider
-            .validate_read_set(world.as_ref(), outcome)?
-        {
+        match project.provider.validate_read_set(world, outcome)? {
             ReadSetStatus::Valid => {}
             ReadSetStatus::Conflict(next) => {
                 if next <= id {
@@ -540,24 +673,14 @@ impl Entry {
         let sequence = s.sequence + 1;
         let incremental = s.timing.ewma.is_some();
         s.timing.sample(ms);
-        let lease = if let Some(pages) = indexed
-            && let Some(doc) = transient.document.take()
-        {
-            let snapshot = Arc::new(PreviewSnapshot {
-                id,
-                sequence,
-                compiled_at_unix_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-                doc: Arc::new(doc),
-                pages: Arc::new(pages),
-                source_map: sources.clone(),
-                outline: search.outline.clone(),
-                diagnostics: diagnostics.clone(),
-                compile_ms: ms,
-                is_incremental: incremental,
-            });
+        let lease = if let Some(snapshot) = indexed.snapshot(
+            &mut transient,
+            id,
+            sequence,
+            sources.clone(),
+            search.outline.clone(),
+            incremental,
+        ) {
             s.timing.pages = snapshot.pages.len();
             Some(Arc::new(NavigationLease {
                 map: OnceLock::new(),
@@ -576,7 +699,7 @@ impl Entry {
             outcome,
             last_success: lease.as_ref().map(|l| l.ide.snapshot.clone()),
             source_map: sources,
-            diagnostics,
+            diagnostics: indexed.diagnostics,
             compile_ms: ms,
         };
         self.publish(

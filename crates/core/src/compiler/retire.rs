@@ -61,6 +61,19 @@ impl Retired {
         pin(&mut self.worlds, world);
     }
 
+    pub fn diagnostics(&mut self, diagnostics: &Arc<[DiagnosticItem]>) {
+        pin(&mut self.diagnostics, diagnostics);
+    }
+
+    pub fn snapshot(&mut self, snapshot: &Arc<PreviewSnapshot>) {
+        pin(&mut self.snapshots, snapshot);
+        pin(&mut self.documents, &snapshot.doc);
+        pin(&mut self.pages, &snapshot.pages);
+        pin(&mut self.sources, &snapshot.source_map);
+        self.diagnostics(&snapshot.diagnostics);
+        pin(&mut self.outlines, &snapshot.outline);
+    }
+
     pub fn publication(&mut self, p: &Published) {
         // Flatten the graph before dropping our Arc<Published>. A reader
         // already inside ArcSwap can still clone any public field. Pinning a
@@ -73,18 +86,12 @@ impl Retired {
         pin(&mut self.edges, &p.graph.edges);
         pin(&mut self.outlines, &p.search.outline);
         pin(&mut self.sources, &p.publication.source_map);
-        pin(&mut self.diagnostics, &p.publication.diagnostics);
+        self.diagnostics(&p.publication.diagnostics);
         if let Some(navigation) = &p.lease {
             pin(&mut self.navigation, navigation);
             let lease = &navigation.ide;
             self.world(&lease.world);
-            let snapshot = &lease.snapshot;
-            pin(&mut self.snapshots, snapshot);
-            pin(&mut self.documents, &snapshot.doc);
-            pin(&mut self.pages, &snapshot.pages);
-            pin(&mut self.sources, &snapshot.source_map);
-            pin(&mut self.diagnostics, &snapshot.diagnostics);
-            pin(&mut self.outlines, &snapshot.outline);
+            self.snapshot(&lease.snapshot);
         }
     }
 

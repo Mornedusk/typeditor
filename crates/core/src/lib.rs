@@ -1,5 +1,6 @@
 pub mod bib;
 pub mod contracts;
+pub mod diff;
 pub mod lsp;
 pub mod outline;
 mod paths;

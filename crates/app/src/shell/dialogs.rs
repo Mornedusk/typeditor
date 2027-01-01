@@ -833,7 +833,7 @@ impl Workbench {
 
     fn palette_body(&self, w: &Window, cx: &mut Cx) -> Div {
         let len = self.overlay.palette.rows.len();
-        let max_height = (f32::from(w.viewport_size().height) - 240.).clamp(96., 352.);
+        let max_height = (f32::from(content_bounds(w).size.height) - 240.).clamp(96., 352.);
         let results = uniform_list("palette-list", len, cx.processor(Self::palette_rows))
             .track_scroll(&self.overlay.palette.scroll)
             .w_full()
@@ -996,12 +996,13 @@ impl Workbench {
                 .icon_hint(self.t(K::Close))
                 .child(chrome::icon("x", 14., ui.text_primary)),
             );
+        let size = content_bounds(w).size;
         let frame = col()
             .id("workbench-dialog")
             .role(Role::Dialog)
             .aria_label(title)
-            .max_w(px(f32::from(w.viewport_size().width) - 28.))
-            .max_h(px(f32::from(w.viewport_size().height) - 48.))
+            .max_w(size.width - px(28.))
+            .max_h(size.height - px(48.))
             .rounded(px(DIALOG_RADIUS))
             .border_1()
             .border_color(rgb(ui.border_strong))
@@ -1019,8 +1020,8 @@ impl Workbench {
                 })
                 .w(px(width))
                 .h(px(height))
-                .max_w(w.viewport_size().width - px(32.))
-                .max_h(w.viewport_size().height - px(32.))
+                .max_w(size.width - px(32.))
+                .max_h(size.height - px(32.))
                 .p_0()
                 .gap_0()
                 .overflow_hidden()

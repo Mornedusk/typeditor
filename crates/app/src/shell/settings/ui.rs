@@ -922,7 +922,7 @@ impl Workbench {
         let f = filter.read(cx);
         let hits = Matches::new(self, &f.query);
         let page = f.page(&self.settings, &hits);
-        let layout = SheetLayout::new(f32::from(w.viewport_size().width));
+        let layout = SheetLayout::new(f32::from(content_bounds(w).size.width));
         let compact = layout.nav == 0.;
         let root = f.root.clone();
         let sheet = f.sheet.clone();
@@ -1091,7 +1091,7 @@ impl Workbench {
                     .h(px(360.))
                     .max_w_full()
                     .max_h(px(
-                        (f32::from(w.viewport_size().height) - 132.).clamp(36., 240.)
+                        (f32::from(content_bounds(w).size.height) - 132.).clamp(36., 240.)
                     ))
                     .p(px(4.))
                     .occlude()

@@ -1158,8 +1158,9 @@ impl Workbench {
 }
 
 impl Workbench {
-    fn window_frame(&self, width: f32, cx: &mut Cx) -> Stateful<Div> {
+    fn window_frame(&self, width: f32, w: &Window, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
+        let radii = gpui_component::window_corner_radii(w, cx);
         col()
             .id("workbench")
             .capture_any_mouse_up(cx.listener(|s, e: &MouseUpEvent, w, cx| {
@@ -1183,7 +1184,11 @@ impl Workbench {
             .line_height(px(METRICS.ui_line_height))
             .text_color(rgb(ui.text_primary))
             .bg(rgb(ui.bg_window))
-            .child(self.title(width, cx))
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
+            .child(self.title(width, w, cx))
     }
     fn browse_body(
         &self,
@@ -1309,7 +1314,7 @@ impl Workbench {
                 )
                 .debug_selector(|| "index-hint".into())
                 .right(px(14.))
-                .max_w((w.viewport_size().width - px(28.)).max(px(0.)))
+                .max_w((content_bounds(w).size.width - px(28.)).max(px(0.)))
                 .p_2()
                 .child(self.t(K::Indexing)),
             )
@@ -1336,7 +1341,7 @@ impl Workbench {
                 .items_center()
                 .debug_selector(|| "notice-toast".into())
                 .right(px(12.))
-                .max_w((w.viewport_size().width - px(24.)).max(px(0.)))
+                .max_w((content_bounds(w).size.width - px(24.)).max(px(0.)))
                 .p_2()
                 .gap_2()
                 .child(div().min_w_0().child(if key == K::Error {
@@ -1381,7 +1386,7 @@ impl Render for Workbench {
         {
             self.detect_harnesses(false, w, cx);
         }
-        let size = w.viewport_size();
+        let size = content_bounds(w).size;
         self.layout.scale_factor = w.scale_factor();
         let width = f32::from(size.width);
         self.sync_chat(w, cx);
@@ -1394,7 +1399,7 @@ impl Render for Workbench {
             ..
         } = self.layout.grid;
         let mounted = self.motion.assistant_dock.mounted();
-        let mut root = self.window_frame(width, cx);
+        let mut root = self.window_frame(width, w, cx);
         if let Some(p) = &self.session.project {
             if p.missing {
                 root = root.child(
@@ -1418,7 +1423,11 @@ impl Render for Workbench {
                     })
                     .children(self.handles(cx)),
             );
-            root = root.children(self.status(width, w, cx));
+            root = root.children(self.status(width, w, cx).map(|bar| {
+                let radii = gpui_component::window_corner_radii(w, cx);
+                bar.rounded_bl(radii.bottom_left)
+                    .rounded_br(radii.bottom_right)
+            }));
         } else {
             root = self.browse_body(root, width, w, cx);
         }
@@ -1439,7 +1448,7 @@ impl Render for Workbench {
                 .hud
                 .get_or_insert_with(|| cx.new(|cx| perf_hud::PerfHudView::new(owner, cx)));
             // The animated popup is content-sized. Once settled, cache its
-            // viewport-sized host until the sampler or an interaction wakes it.
+            // full-workbench host until its bounds change or the view is notified.
             root = if self.motion.hud.is_active() {
                 root.child(surface::interactive(
                     hud.clone(),

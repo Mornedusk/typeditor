@@ -161,8 +161,9 @@ impl Workbench {
                 }
             }
             ReplayAction::Scroll { dx_px, dy_px } => {
-                let viewport = w.viewport_size();
-                let position = point(viewport.width * 0.85, viewport.height * 0.5);
+                let bounds = content_bounds(w);
+                let position =
+                    bounds.origin + point(bounds.size.width * 0.85, bounds.size.height * 0.5);
                 let event = ScrollEvent {
                     position,
                     delta: ScrollDelta::Pixels(point(px(-dx_px as f32), px(-dy_px as f32))),

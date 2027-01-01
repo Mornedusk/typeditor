@@ -1,6 +1,6 @@
 //! Solve preferred pane widths in content pixels. Each dock owns one extra gap
 //! while the center always reserves both outside gutters.
-use super::{LayoutPreset, METRICS, resize::Dock};
+use super::{LayoutPreset, METRICS, content_bounds, resize::Dock};
 use typeditor_sidebar::panels::{Placement, SidebarModel};
 use typeditor_theme::contracts::{ISLAND_GAP as GAP, ThemeProvider};
 use typeditor_theme::contracts::{PANE_PADDING_X, WORKSPACE_MIN_HEIGHT};
@@ -14,7 +14,7 @@ pub(super) const WRITE_HEADER_HEIGHT: f32 = 48.;
 pub(super) const MIN_ASSISTANT: f32 = 260.;
 
 impl Dock {
-    // Resolve preferences against the full window before applying the grid's
+    // Resolve preferences against the window content before applying the grid's
     // temporary space constraints. Only a user drag writes a pixel preference.
     fn preferred(self, settings: &super::Settings, width: f32, height: f32) -> f32 {
         match self {
@@ -417,7 +417,7 @@ impl PaneGrid {
 
 impl super::Workbench {
     pub(super) fn solve_grid(&mut self, w: &mut super::Window, cx: &mut super::Cx) {
-        let size = w.viewport_size();
+        let size = content_bounds(w).size;
         let layout = &self.layout;
         let project = self.session.project.is_some();
         let preview = project

@@ -25,7 +25,7 @@ impl RenderOnce for TextField {
     }
 }
 
-fn floating_card(theme: Theme) -> Div {
+pub(super) fn floating_card(theme: Theme) -> Div {
     typeditor_theme::tokens::popup_frame(theme.mode())
         .flex()
         .flex_col()
@@ -98,7 +98,7 @@ impl AnchorArea {
     pub fn inset(mut self, w: &Window) -> Self {
         self.bounds = self
             .bounds
-            .intersect(&Bounds::new(Default::default(), w.viewport_size()))
+            .intersect(&super::content_bounds(w))
             .inset(px(4.));
         self
     }
@@ -326,8 +326,6 @@ impl Workbench {
 }
 
 pub(super) enum PopoverOrigin {
-    Top,
-    Bottom,
     AnchoredBottom(f32),
     AnchoredTop(f32),
 }
@@ -336,8 +334,6 @@ pub(super) fn popover(theme: Theme, track: motion::Track, origin: PopoverOrigin)
     let dy = motion::offset(typeditor_theme::contracts::MotionKind::Popover, track);
     let card = floating_card(theme).opacity(track.value());
     match origin {
-        PopoverOrigin::Top => card.relative().top(px(-dy)),
-        PopoverOrigin::Bottom => card.relative().top(px(dy)),
         PopoverOrigin::AnchoredTop(top) => card.absolute().top(px(top - dy)),
         PopoverOrigin::AnchoredBottom(bottom) => card.absolute().bottom(px(bottom - dy)),
     }

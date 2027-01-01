@@ -49,20 +49,15 @@ const CHECK_SIZE: f32 = 14.;
 const LABEL_SIZE: f32 = 13.;
 const DETAIL_SIZE: f32 = 12.;
 
-// GPUI's snap margin only applies after an edge crosses the viewport.
-// Flip inside the safe rectangle first, then clamp even a near-edge anchor.
-fn menu_origin(at: Pixels, extent: Pixels, limit: Pixels, prefer_before: bool) -> Pixels {
-    let start = px(MENU_MARGIN);
-    let end = limit - start;
-    let before = at - start;
-    let after = end - at;
-    let flip = if prefer_before {
-        before >= extent || before >= after
+// Choose the side that needs less clamping, keeping the preferred side on a tie.
+fn menu_origin(preferred: Pixels, alternate: Pixels, start: Pixels, end: Pixels) -> Pixels {
+    let primary = preferred.clamp(start, end);
+    let fallback = alternate.clamp(start, end);
+    if (primary - preferred).abs() <= (fallback - alternate).abs() {
+        primary
     } else {
-        after < extent && before > after
-    };
-    let origin = if flip { at - extent } else { at };
-    origin.clamp(start, (end - extent).max(start))
+        fallback
+    }
 }
 
 fn menu_icon(glyph: &'static str, ink: u32, theme: Theme) -> Div {
@@ -421,21 +416,21 @@ impl ContextMenu {
         w: &Window,
         cx: &mut Cx,
     ) -> Deferred {
-        // Give both anchors a window-relative origin. Otherwise GPUI rounds
-        // a negative translation from the end of the workbench flex column.
         let root = div()
             .absolute()
-            .top_0()
-            .left_0()
+            .size_0()
             .child(self.card(focus, motion, theme, None, w, cx));
         let Some((flyout, index)) = self.flyout.as_deref().zip(self.selected) else {
             return deferred(root).with_priority(3);
         };
-        // Attach to the actual, scrolled row. GPUI flips the flyout to the
-        // opposite edge of this rectangle if there is more room on the left.
-        let mut target = self.scroll.bounds_for_item(index).unwrap_or_default();
-        target.origin = w.pixel_snap_point(target.origin + self.scroll.offset());
-        let child = flyout.card(focus, motion, theme, Some(target), w, cx);
+        let child = flyout.card(
+            focus,
+            motion,
+            theme,
+            Some((self.scroll.clone(), index)),
+            w,
+            cx,
+        );
         deferred(root.child(child)).with_priority(3)
     }
 
@@ -444,10 +439,21 @@ impl ContextMenu {
         focus: Option<&FocusHandle>,
         motion: motion::Track,
         theme: Theme,
-        parent: Option<Bounds<Pixels>>,
+        parent: Option<(ScrollHandle, usize)>,
         w: &Window,
         cx: &mut Cx,
-    ) -> impl IntoElement + use<> {
+    ) -> AnyElement {
+        let limits = super::content_bounds(w).inset(px(MENU_MARGIN));
+        // Keep the fit rectangle on the device grid so GPUI's snapping cannot
+        // move a clamped card into the margin.
+        let scale = w.scale_factor();
+        let start = (limits.origin * scale).map(|p| p.ceil()) / scale;
+        let end = (limits.bottom_right() * scale).map(|p| p.floor()) / scale;
+        let padding = px(2. * MENU_INSET);
+        if end.x - start.x <= padding || end.y - start.y <= padding {
+            return div().absolute().size_0().into_any_element();
+        }
+        let limits = Bounds::from_corners(start, end);
         let columns = Columns {
             icons: self.items.iter().any(|item| item.glyph.is_some()),
             checks: self.items.iter().any(|item| item.checked),
@@ -471,8 +477,7 @@ impl ContextMenu {
             })
             .sum::<f32>()
             + 2. * MENU_INSET;
-        let limit = w.viewport_size();
-        let max_height = (limit.height - px(2. * MENU_MARGIN)).max(px(0.));
+        let max_height = limits.size.height;
         let gutter = if px(height) > max_height {
             px(10.)
         } else {
@@ -503,11 +508,7 @@ impl ContextMenu {
                 .map(|item| item.measured_width(w, cx, columns) + rounding)
                 .fold(px(176.), Pixels::max)
         };
-        // Anchored popovers round their origin to logical pixels. Round the
-        // card out before clamping so its far edge retains the safe margin.
-        let width = (desired + gutter)
-            .ceil()
-            .min((limit.width - px(2. * MENU_MARGIN)).max(px(0.)));
+        let width = (desired + gutter).ceil().min(limits.size.width);
         let (ambient, contact) = match theme.mode() {
             ThemeMode::Dark => (0.32, 0.18),
             ThemeMode::Light => (0.10, 0.06),
@@ -549,80 +550,97 @@ impl ContextMenu {
                         ),
                     )
             }));
-        let position = point(
-            menu_origin(self.anchor.x, width, limit.width, false),
-            menu_origin(
-                self.anchor.y,
-                px(height).min(max_height),
-                limit.height,
-                self.corner == Anchor::BottomLeft,
-            ),
-        );
         let id = if parent.is_some() {
             "menu-flyout"
         } else {
             "workbench-menu"
         };
-        let card = surface::popover(
-            theme,
-            motion,
-            if position.y < self.anchor.y {
-                surface::PopoverOrigin::Bottom
-            } else {
-                surface::PopoverOrigin::Top
+        let card = surface::floating_card(theme)
+            .opacity(motion.value())
+            .id(id)
+            .when_some(focus.filter(|_| parent.is_none()), |d, focus| {
+                d.track_focus(focus)
+            })
+            .debug_selector(move || id.into())
+            .occlude()
+            .w(width)
+            .max_h(max_height)
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(8.), black().opacity(ambient)).blur_radius(px(24.)),
+                BoxShadow::new(px(0.), px(2.), black().opacity(contact)).blur_radius(px(6.)),
+            ])
+            .p(px(MENU_PADDING))
+            .when(focus.is_some() && parent.is_none(), |d| {
+                // Both cards share a focus handle and one outside-click policy.
+                d.on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, w, cx| {
+                    let in_child = s
+                        .overlay
+                        .menu
+                        .as_ref()
+                        .and_then(|a| a.menu.flyout.as_ref())
+                        .is_some_and(|child| {
+                            child
+                                .scroll
+                                .bounds()
+                                .dilate(px(MENU_INSET))
+                                .contains(&event.position)
+                        });
+                    if !in_child {
+                        s.dismiss_menu(w, cx)
+                    }
+                }))
+            })
+            .child(body);
+        let anchor = self.anchor;
+        let above = self.corner == Anchor::BottomLeft;
+        let mut card = surface::interactive(card, focus.is_some());
+        canvas(
+            move |_, w, cx| {
+                let available = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+                let size = card.layout_as_root(available, w, cx);
+                let left = limits.left();
+                let top = limits.top();
+                let right = (limits.right() - size.width).max(left);
+                let bottom = (limits.bottom() - size.height).max(top);
+                let (x, y) = if let Some((scroll, index)) = parent {
+                    // The parent card prepaints first. Its row bounds are already
+                    // in window coordinates and include the parent's motion.
+                    let mut row = scroll.bounds_for_item(index).unwrap_or_default();
+                    row.origin = w.pixel_snap_point(row.origin + scroll.offset());
+                    // GPUI snaps the border and padding separately in layout.
+                    let border = w.pixel_snap(px(MENU_BORDER)).max(px(1. / w.scale_factor()));
+                    let inset = border + w.pixel_snap(px(MENU_PADDING));
+                    let x = menu_origin(
+                        row.right() + inset,
+                        row.left() - inset - size.width,
+                        left,
+                        right,
+                    );
+                    (x, (row.top() - inset).clamp(top, bottom))
+                } else {
+                    let x = menu_origin(anchor.x, anchor.x - size.width, left, right);
+                    let (below, above_row) = (anchor.y, anchor.y - size.height);
+                    let (preferred, alternate) = if above {
+                        (above_row, below)
+                    } else {
+                        (below, above_row)
+                    };
+                    let y = menu_origin(preferred, alternate, top, bottom);
+                    let shift = px(motion::offset(
+                        typeditor_theme::contracts::MotionKind::Popover,
+                        motion,
+                    ));
+                    let animated = if y < anchor.y { y + shift } else { y - shift };
+                    (x, animated.clamp(top, bottom))
+                };
+                card.prepaint_at(point(x, y), w, cx);
+                card
             },
+            |_, mut card, w, cx| card.paint(w, cx),
         )
-        .id(id)
-        .when_some(focus.filter(|_| parent.is_none()), |d, focus| {
-            d.track_focus(focus)
-        })
-        .debug_selector(move || id.into())
-        .occlude()
-        .w(width)
-        .max_h(max_height)
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(8.), black().opacity(ambient)).blur_radius(px(24.)),
-            BoxShadow::new(px(0.), px(2.), black().opacity(contact)).blur_radius(px(6.)),
-        ])
-        .p(px(MENU_PADDING))
-        .when(focus.is_some() && parent.is_none(), |d| {
-            // Both cards share a focus handle and one outside-click policy.
-            d.on_mouse_down_out(cx.listener(|s, event: &MouseDownEvent, w, cx| {
-                let in_child = s
-                    .overlay
-                    .menu
-                    .as_ref()
-                    .and_then(|a| a.menu.flyout.as_ref())
-                    .is_some_and(|child| {
-                        child
-                            .scroll
-                            .bounds()
-                            .dilate(px(MENU_INSET))
-                            .contains(&event.position)
-                    });
-                if !in_child {
-                    s.dismiss_menu(w, cx)
-                }
-            }))
-        })
-        .child(body);
-        let (placement, card) = if let Some(target) = parent {
-            // Layout snaps padding and border separately. Anchored then rounds
-            // its translation to whole logical pixels before device snapping.
-            // Keep the remaining device pixels on the card itself. The parent
-            // row already includes the popover's vertical motion.
-            let inset = w.pixel_snap(px(MENU_BORDER)) + w.pixel_snap(px(MENU_PADDING));
-            let top = target.top() - inset;
-            let placement = anchored()
-                .attach(target, Anchor::TopRight)
-                .offset(point(px(MENU_INSET), -inset));
-            (placement, card.top(top - w.pixel_snap(top.round())))
-        } else {
-            (anchored().position(position), card)
-        };
-        placement
-            .snap_to_window_with_margin(px(MENU_MARGIN))
-            .child(surface::interactive(card, focus.is_some()))
+        .absolute()
+        .size_0()
+        .into_any_element()
     }
 }
 
@@ -1181,6 +1199,69 @@ mod tests {
     }
 
     #[test]
+    fn workspace_menus_fit_asymmetric_client_decoration_edges() {
+        let _lane = WORKFLOW.lock();
+        let (_dir, app, mut v, shell) = project_window("Hello");
+        let window = v.update(|w, _| w.window_handle());
+        app.simulate_window_decorations_change(
+            window,
+            Decorations::Client {
+                tiling: Tiling {
+                    top: true,
+                    left: true,
+                    ..Default::default()
+                },
+            },
+        );
+        v.run_until_parked();
+        let limits = v.update(|w, _| {
+            let content = super::super::content_bounds(w);
+            assert_eq!(content.origin, point(px(0.), px(0.)));
+            assert!(content.right() < w.viewport_size().width);
+            assert!(content.bottom() < w.viewport_size().height);
+            content.inset(px(MENU_MARGIN))
+        });
+
+        click(&mut v, "main-menu");
+        v.simulate_keystrokes("down right");
+        v.run_until_parked();
+        let root = v.debug_bounds("workbench-menu").expect("categories");
+        let child = v.debug_bounds("menu-flyout").expect("File");
+        assert_eq!(child.left(), root.right());
+
+        // The flyout would fit the outer viewport here, but miss the content margin.
+        let x = limits.right() - root.size.width - child.size.width + px(2.);
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.overlay.menu.as_mut().expect("menu").menu.anchor.x = x;
+                cx.notify();
+            });
+        });
+        v.run_until_parked();
+        let root = v.debug_bounds("workbench-menu").expect("moved categories");
+        let child = v.debug_bounds("menu-flyout").expect("flipped File");
+        assert_eq!(root.left(), x);
+        assert_eq!(child.right(), root.left());
+
+        v.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.overlay.menu.as_mut().expect("menu").menu.anchor =
+                    limits.bottom_right() + point(px(2.), px(2.));
+                cx.notify();
+            });
+        });
+        v.run_until_parked();
+        let root = v.debug_bounds("workbench-menu").expect("corner categories");
+        let child = v.debug_bounds("menu-flyout").expect("corner File");
+        assert_eq!(root.right(), limits.right());
+        assert_eq!(root.bottom(), limits.bottom());
+        assert_eq!(child.right(), root.left());
+        assert!(child.left() >= limits.left() && child.top() >= limits.top());
+        assert!(child.bottom() <= limits.bottom());
+        app.quit();
+    }
+
+    #[test]
     fn workspace_flyouts_flip_and_keyboard_navigation_preserves_focus() {
         let _lane = WORKFLOW.lock();
         let (_dir, app, mut v, shell) = project_window("Hello");
@@ -1188,7 +1269,7 @@ mod tests {
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 let menu = &mut s.overlay.menu.as_mut().expect("menu").menu;
-                menu.anchor.x = w.viewport_size().width - px(10.);
+                menu.anchor.x = super::super::content_bounds(w).right() - px(10.);
                 cx.notify();
             })
         });

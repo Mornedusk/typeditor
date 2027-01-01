@@ -547,7 +547,7 @@ impl Workbench {
             .gap_1()
             .tooltip(move |w, cx| {
                 Tooltip::new(tooltip.clone())
-                    .max_w(w.viewport_size().width.min(px(640.)) - px(32.))
+                    .max_w(content_bounds(w).size.width.min(px(640.)) - px(32.))
                     .build(w, cx)
             });
         if record.header() {

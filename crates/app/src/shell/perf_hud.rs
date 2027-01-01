@@ -523,7 +523,7 @@ impl Workbench {
         rows
     }
     fn performance(&self, w: &mut Window, cx: &mut Cx, hud: &mut HudDetails) -> Div {
-        let size = w.viewport_size();
+        let size = content_bounds(w).size;
         let width = (f32::from(size.width) - 2. * EDGE).clamp(0., 436.);
         let height = (f32::from(size.height) - BOTTOM - EDGE).max(0.);
         if hud.rows.is_empty() {

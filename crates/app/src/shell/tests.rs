@@ -466,6 +466,155 @@ fn settled_cursor_resumes_scroll_pause_and_explicit_jump_overrides_click_only() 
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
+fn granted_window_decorations_keep_chrome_and_panes_inside_the_frame() {
+    use gpui::{
+        Bounds, Decorations, Tiling, VisualTestContext, WindowDecorations, point, px, size,
+    };
+
+    let _lane = WORKFLOW.lock();
+    let (_temp, app, mut visual, shell) = project_window("= Heading");
+    let handle = visual.update(|w, cx| {
+        assert_eq!(
+            super::window_options(cx).window_decorations,
+            Some(WindowDecorations::Client)
+        );
+        w.window_handle()
+    });
+    // At 1× scale this width makes a change of two 1px borders alter the
+    // snapped automatic sidebar width while leaving room for both panes.
+    visual.simulate_scale_factor_change(1.);
+    let viewport = size(px(1604.), px(900.));
+    visual.simulate_resize(viewport);
+    visual.run_until_parked();
+
+    let partial = Tiling {
+        left: true,
+        bottom: true,
+        ..Tiling::default()
+    };
+    let client = |tiling| Decorations::Client { tiling };
+    let bounds = |visual: &mut VisualTestContext, selector| {
+        visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"))
+    };
+    let shadow = px(if cfg!(target_os = "linux") { 20. } else { 0. });
+    for (decorations, untiled) in [
+        (Decorations::Server, [false; 4]),
+        (client(Tiling::default()), [true; 4]),
+        (client(partial), [false, true, true, false]),
+        (client(Tiling::tiled()), [false; 4]),
+        (Decorations::Server, [false; 4]),
+    ] {
+        let frame = |shadow| {
+            let [left, top, right, bottom] =
+                untiled.map(|edge| if edge { shadow + px(1.) } else { px(0.) });
+            Bounds::from_corners(
+                point(left, top),
+                point(viewport.width - right, viewport.height - bottom),
+            )
+        };
+        app.simulate_window_decorations_change(handle, decorations);
+        visual.run_until_parked();
+        let content = frame(shadow);
+        let workspace_height = content.size.height - px(40.) - px(26.);
+        let title_end = content.top() + px(40.);
+        let status_start = content.bottom() - px(26.);
+        let dock_width = px((f32::from(content.size.width) * 0.165).round() + 6.);
+        let panes_left = content.left() + px(42.) + dock_width;
+
+        visual.update(|w, cx| {
+            assert_eq!(w.window_decorations(), decorations);
+            assert_eq!(w.viewport_size(), viewport);
+
+            // On Windows and macOS WindowBorder draws the 1px frame with
+            // zero shadow. Restore that inset before drawing the frame.
+            if !cfg!(target_os = "linux") {
+                w.set_client_inset(px(20.));
+                let with_shadow = super::content_bounds(w);
+                w.set_client_inset(shadow);
+                assert_eq!(with_shadow, frame(px(20.)), "{decorations:?}");
+            }
+
+            // The test platform reports the decoration mode through its
+            // appearance callback. Draw the next frame for this mode.
+            w.refresh();
+            w.draw(cx).clear(cx);
+            assert_eq!(super::content_bounds(w), content, "{decorations:?}");
+            assert_eq!(
+                shell.read(cx).layout.grid.workspace_size(),
+                (f32::from(content.size.width), f32::from(workspace_height)),
+                "{decorations:?}"
+            );
+        });
+
+        let rect =
+            |left, top, right, bottom| Bounds::from_corners(point(left, top), point(right, bottom));
+        assert_eq!(
+            bounds(&mut visual, "workspace"),
+            rect(content.left(), title_end, content.right(), status_start),
+            "{decorations:?}"
+        );
+        assert_eq!(
+            bounds(&mut visual, "status-bar"),
+            rect(
+                content.left(),
+                status_start,
+                content.right(),
+                content.bottom()
+            ),
+            "{decorations:?}"
+        );
+        assert_eq!(bounds(&mut visual, "sidebar-dock").size.width, dock_width);
+        let panes = bounds(&mut visual, "workspace-panes");
+        assert_eq!(
+            panes,
+            rect(
+                panes_left,
+                title_end + px(3.),
+                content.right(),
+                status_start - px(3.)
+            ),
+            "{decorations:?}"
+        );
+        let preview = bounds(&mut visual, "preview-slot");
+        assert_eq!(preview.right(), panes.right() - px(6.));
+        assert_eq!(preview.size.height, panes.size.height);
+        assert!(preview.size.width >= px(320.));
+
+        let drag = bounds(&mut visual, "title-drag-space");
+        assert_eq!((drag.top(), drag.bottom()), (content.top(), title_end));
+        assert!(drag.size.width >= px(32.), "{decorations:?} {drag:?}");
+        let brand = bounds(&mut visual, "title-brand-mark");
+        let project = bounds(&mut visual, "switch-project");
+        let target = bounds(&mut visual, "title-target");
+        let build = bounds(&mut visual, "build-action");
+        let assistant = bounds(&mut visual, "title-toggle-assistant");
+        // TestWindow uses the platform defaults: Windows retains three
+        // controls, macOS reserves its traffic lights on the left, and
+        // Linux shows the default right-side trio only in granted CSD.
+        let title_padding = if cfg!(target_os = "macos") { 80. } else { 12. };
+        let right_controls = if cfg!(target_os = "windows")
+            || (cfg!(target_os = "linux") && matches!(decorations, Decorations::Client { .. }))
+        {
+            3. * 34.
+        } else {
+            0.
+        };
+        assert_eq!(brand.left(), content.left() + px(title_padding));
+        assert_eq!(assistant.right(), content.right() - px(right_controls + 8.));
+        assert_eq!(project.right(), drag.left());
+        assert_eq!(drag.right(), target.left());
+        assert!(target.right() <= build.left() && build.right() <= assistant.left());
+        for control in [brand, project, target, build, assistant] {
+            assert!(control.top() >= drag.top() && control.bottom() <= drag.bottom());
+        }
+    }
+    app.quit();
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+#[test]
 fn open_project_stretches_workspace_to_window_height() {
     use gpui::{VisualTestContext, px};
     let _lane = WORKFLOW.lock();

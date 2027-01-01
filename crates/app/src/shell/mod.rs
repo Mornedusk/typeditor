@@ -112,6 +112,47 @@ pub fn run_with_replay(path: Option<PathBuf>, ready: impl FnOnce(WindowReplay) +
     run_desktop(path.map(launch::Open::Path), ready)
 }
 
+fn window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1340.), px(856.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(510.), px(400.))),
+        window_decorations: Some(WindowDecorations::Client),
+        ..TitleBar::window_options()
+    }
+}
+
+/// The workbench content area inside the shadow and frame border, in window coordinates.
+fn content_bounds(w: &Window) -> Bounds<Pixels> {
+    let viewport = w.viewport_size();
+    let mut insets = gpui_component::window_paddings(w);
+    if let Decorations::Client { tiling } = w.window_decorations() {
+        let border = px(1.);
+        if !tiling.top {
+            insets.top += border;
+        }
+        if !tiling.bottom {
+            insets.bottom += border;
+        }
+        if !tiling.left {
+            insets.left += border;
+        }
+        if !tiling.right {
+            insets.right += border;
+        }
+    }
+    Bounds::from_corners(
+        point(insets.left, insets.top),
+        point(
+            viewport.width - insets.right,
+            viewport.height - insets.bottom,
+        ),
+    )
+}
+
 fn run_desktop(path: Option<launch::Open>, ready: impl FnOnce(WindowReplay) + 'static) {
     let _ = tracing_subscriber::fmt().try_init();
     let settings = Settings::load();
@@ -129,16 +170,7 @@ fn run_desktop(path: Option<launch::Open>, ready: impl FnOnce(WindowReplay) + 's
                 }
             })
             .detach();
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1340.), px(856.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(510.), px(400.))),
-                ..TitleBar::window_options()
-            };
-            let task = cx.open_window(options, move |window, cx| {
+            let task = cx.open_window(window_options(cx), move |window, cx| {
                 window.set_window_title(bundle.text(K::AppName));
                 let shell = cx.new(|cx| Workbench::new(settings, bundle, window, cx));
                 ready(shell.read(cx).activity.replay.driver());

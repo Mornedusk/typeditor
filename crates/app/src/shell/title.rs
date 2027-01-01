@@ -422,10 +422,14 @@ impl Workbench {
         }
     }
 
-    pub(super) fn title(&self, width: f32, cx: &mut Cx) -> impl IntoElement + use<> {
+    pub(super) fn title(&self, width: f32, w: &Window, cx: &mut Cx) -> impl IntoElement + use<> {
+        let ui = self.ui();
+        let available = toolbar_available(width, w, cx);
         let bar = TitleBar::new()
             .h(px(METRICS.title_bar_height))
-            .bg(rgb(self.ui().bg_window))
+            .bg(rgb(ui.bg_window))
+            .text_color(rgb(ui.text_primary))
+            .when(cfg!(target_os = "linux"), |bar| bar.pl_0())
             .border_b_0()
             .on_close_window(cx.listener(|s, _, w, cx| {
                 if s.can_close(w, cx) {
@@ -434,12 +438,17 @@ impl Workbench {
             }));
         let tools = MainToolbar {
             shell: cx.entity(),
-            width,
+            plan: ToolbarPlan::fit(available),
         };
-        if width < MINIMAL_WIDTH + NATIVE_RESERVE {
+        if available < 0. {
             col()
                 .child(bar)
-                .child(row().h(px(40.)).pl(px(12.)).child(tools))
+                .child(
+                    row()
+                        .h(px(METRICS.title_bar_height))
+                        .when(!cfg!(target_os = "linux"), |row| row.pl(px(12.)))
+                        .child(tools),
+                )
                 .into_any_element()
         } else {
             bar.child(tools).into_any_element()
@@ -851,11 +860,14 @@ impl Workbench {
         })))
     }
 
-    fn workspace_title(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
+    fn workspace_title(&self, plan: ToolbarPlan, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
-        let plan = ToolbarPlan::fit(width, NATIVE_RESERVE);
         let mut left = row()
             .flex_shrink_0()
+            // Keep the brand clear of the left controls, including on the welcome screen.
+            .when(cfg!(target_os = "linux"), |left| {
+                left.pl(px(LINUX_TOOLBAR_PADDING))
+            })
             .gap(px(8.))
             .child(
                 div()
@@ -967,7 +979,7 @@ const BUTTON: f32 = 26.;
 const BRAND_EDGE: f32 = 24.;
 const BRAND_MENU: f32 = BRAND_EDGE + 8. + BUTTON;
 const MINIMAL_WIDTH: f32 = BRAND_MENU + 32. + BUTTON * 2. + 4. + 8.;
-const NATIVE_RESERVE: f32 = if cfg!(target_os = "macos") { 80. } else { 144. };
+const LINUX_TOOLBAR_PADDING: f32 = 12.;
 const LAYOUTS: [K; 3] = [K::LayoutSplit, K::LayoutWrite, K::LayoutReview];
 const PANELS: [MenuCommand; 4] = [
     Run(K::ToggleSidebar),
@@ -978,20 +990,64 @@ const PANELS: [MenuCommand; 4] = [
 
 fn toolbar_menu(w: &Window, rows: impl IntoIterator<Item = MenuRow>) -> ContextMenu {
     ContextMenu::new(
-        point(w.mouse_position().x, px(METRICS.title_bar_height)),
+        point(
+            w.mouse_position().x,
+            super::content_bounds(w).top() + px(METRICS.title_bar_height),
+        ),
         rows,
     )
+}
+
+fn toolbar_available(width: f32, w: &Window, _cx: &App) -> f32 {
+    // TitleBar adds 0.75rem in fullscreen, after the left controls on Linux.
+    let fullscreen_inset = if w.is_fullscreen() {
+        f32::from(rems(0.75).to_pixels(w.rem_size()))
+    } else {
+        0.
+    };
+    #[cfg(target_os = "linux")]
+    let reserve = LINUX_TOOLBAR_PADDING
+        + if matches!(w.window_decorations(), Decorations::Client { .. }) {
+            linux_controls_width(
+                _cx.button_layout()
+                    .unwrap_or_else(WindowButtonLayout::linux_default),
+                w.window_controls(),
+            )
+        } else {
+            0.
+        };
+    #[cfg(not(target_os = "linux"))]
+    let reserve = if cfg!(target_os = "macos") { 80. } else { 144. };
+
+    // The Linux reserve includes the toolbar's padding and both control groups.
+    width - MINIMAL_WIDTH - reserve - fullscreen_inset
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_controls_width(layout: WindowButtonLayout, supported: WindowControls) -> f32 {
+    let count = layout
+        .left
+        .into_iter()
+        .chain(layout.right)
+        .flatten()
+        .filter(|button| match button {
+            WindowButton::Minimize => supported.minimize,
+            WindowButton::Maximize => supported.maximize,
+            WindowButton::Close => true,
+        })
+        .count();
+    count as f32 * f32::from(gpui_component::TITLE_BAR_HEIGHT)
 }
 
 #[derive(IntoElement)]
 struct MainToolbar {
     shell: Entity<Workbench>,
-    width: f32,
+    plan: ToolbarPlan,
 }
 impl RenderOnce for MainToolbar {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         self.shell
-            .update(cx, |s, cx| s.workspace_title(self.width, w, cx))
+            .update(cx, |s, cx| s.workspace_title(self.plan, w, cx))
     }
 }
 
@@ -1005,10 +1061,9 @@ struct ToolbarPlan {
     minimal: bool,
 }
 impl ToolbarPlan {
-    fn fit(width: f32, native: f32) -> Self {
+    fn fit(available: f32) -> Self {
         // Budget both build buttons even when idle, so starting a build
         // never folds a project or a group of utility controls.
-        let available = width - native - MINIMAL_WIDTH;
         for (project, target, layout) in [(164., 140., 152.), (128., 110., 80.), (80., 80., BUTTON)]
         {
             let left = 8. + project;
@@ -1070,6 +1125,22 @@ mod tests {
     use super::{GROUPS, History, TabId, commands};
     #[test]
     fn toolbar_breakpoints_preserve_complete_groups_and_a_drag_strip() {
+        for (available, expected) in [
+            (664., (164., 140., 152.)),
+            (663., (128., 110., 80.)),
+            (526., (128., 110., 80.)),
+            (525., (80., 80., 26.)),
+            (394., (80., 80., 26.)),
+            (393., (0., 26., 0.)),
+            (130., (0., 26., 0.)),
+        ] {
+            let plan = super::ToolbarPlan::fit(available);
+            assert_eq!((plan.project, plan.target, plan.layout), expected);
+            assert!(!plan.minimal);
+        }
+        assert!(super::ToolbarPlan::fit(129.).minimal);
+
+        // The documented windowed samples use the Windows reserve of 144px.
         for (width, expected) in [
             (1320., (164., 140., 152.)),
             (900., (128., 110., 80.)),
@@ -1077,11 +1148,86 @@ mod tests {
             (680., (0., 26., 0.)),
             (428., (0., 26., 0.)),
         ] {
-            let plan = super::ToolbarPlan::fit(width, 144.);
+            let plan = super::ToolbarPlan::fit(width - 144. - 154.);
             assert_eq!((plan.project, plan.target, plan.layout), expected);
             assert!(!plan.minimal);
         }
-        assert!(super::ToolbarPlan::fit(427., 144.).minimal);
+        assert!(super::ToolbarPlan::fit(427. - 144. - 154.).minimal);
+    }
+
+    #[test]
+    fn linux_reserves_only_configured_and_supported_buttons_on_both_edges() {
+        use super::linux_controls_width;
+        use gpui::{WindowButton::*, WindowButtonLayout, WindowControls};
+
+        for (layout, expected_widths) in [
+            (
+                WindowButtonLayout {
+                    left: [None; 3],
+                    right: [Some(Minimize), Some(Maximize), Some(Close)],
+                },
+                [102., 68., 68., 34.],
+            ),
+            (
+                WindowButtonLayout {
+                    left: [Some(Close), Some(Minimize), None],
+                    right: [Some(Maximize), None, None],
+                },
+                [102., 68., 68., 34.],
+            ),
+            (
+                WindowButtonLayout {
+                    left: [Some(Close), Some(Maximize), None],
+                    right: [None; 3],
+                },
+                [68., 68., 34., 34.],
+            ),
+            (
+                WindowButtonLayout {
+                    left: [None; 3],
+                    right: [Some(Minimize), None, None],
+                },
+                [34., 0., 34., 0.],
+            ),
+            (
+                WindowButtonLayout {
+                    left: [None; 3],
+                    right: [None; 3],
+                },
+                [0.; 4],
+            ),
+        ] {
+            for ((minimize, maximize), width) in
+                [(true, true), (false, true), (true, false), (false, false)]
+                    .into_iter()
+                    .zip(expected_widths)
+            {
+                assert_eq!(
+                    linux_controls_width(
+                        layout,
+                        WindowControls {
+                            minimize,
+                            maximize,
+                            ..WindowControls::default()
+                        }
+                    ),
+                    width,
+                    "{layout:?} minimize={minimize} maximize={maximize}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn caption_control_foreground_contrasts_with_both_titlebar_backgrounds() {
+        use super::super::tests::contrast;
+        use super::{Theme, ThemeMode, ThemeProvider};
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::new(mode);
+            let ui = theme.ui();
+            assert!(contrast(ui.text_primary, ui.bg_window) >= 4.5);
+        }
     }
 
     #[test]
@@ -1105,6 +1251,16 @@ mod tests {
         use gpui::{px, size};
         let _lane = WORKFLOW.lock();
         let (_dir, app, mut v, shell) = project_window("Hello");
+        if cfg!(target_os = "linux") {
+            let handle = v.update(|w, _| w.window_handle());
+            app.simulate_window_decorations_change(
+                handle,
+                gpui::Decorations::Client {
+                    tiling: gpui::Tiling::tiled(),
+                },
+            );
+            v.run_until_parked();
+        }
         for (light, english) in [(false, false), (true, false), (false, true), (true, true)] {
             v.update(|_, cx| {
                 shell.update(cx, |s, cx| {
@@ -1120,50 +1276,90 @@ mod tests {
                 // A snapped right edge is origin + width, which can differ
                 // from the next origin by a floating-point rounding error.
                 let physical = |edge: gpui::Pixels| (f32::from(edge) * scale).round();
-                for width in [1440., 1180., 900., 680.] {
+                // The default Linux CSD reserve permits the full toolbar at 932px.
+                for width in [1440., 1180., 932., 931., 900., 850., 680.] {
                     v.simulate_resize(size(px(width), px(760.)));
                     v.run_until_parked();
-                    let plan = super::ToolbarPlan::fit(width, super::NATIVE_RESERVE);
+                    let (content, linux_client, frame_right, button_width, right_padding) = v
+                        .update(|w, _| {
+                            let content = super::super::content_bounds(w);
+                            (
+                                content,
+                                cfg!(target_os = "linux")
+                                    && matches!(
+                                        w.window_decorations(),
+                                        gpui::Decorations::Client { .. }
+                                    ),
+                                w.pixel_snap(content.right()),
+                                w.pixel_snap(gpui_component::TITLE_BAR_HEIGHT),
+                                w.pixel_snap(px(8.)),
+                            )
+                        });
+                    // The GPUI test platform has no desktop layout override and supports all buttons.
+                    let caption_left = if cfg!(target_os = "macos") { 80. } else { 12. };
+                    assert_eq!(linux_client, cfg!(target_os = "linux"));
+                    let button_count = if cfg!(target_os = "windows") || linux_client {
+                        3.
+                    } else {
+                        0.
+                    };
+                    // GPUI snaps the declared width of each button before flex layout.
+                    let edge = frame_right - button_width * button_count;
+                    let toolbar_right = physical(edge) - physical(right_padding);
+                    let content_width = f32::from(content.size.width);
+                    let reserve = if cfg!(target_os = "macos") {
+                        80.
+                    } else if cfg!(target_os = "linux") {
+                        12. + 34. * button_count
+                    } else {
+                        144.
+                    };
+                    let super::ToolbarPlan {
+                        project,
+                        target,
+                        layout,
+                        minimal,
+                    } = super::ToolbarPlan::fit(content_width - 154. - reserve);
+                    assert!(!minimal);
                     let drag = v.debug_bounds("title-drag-space").expect("drag region");
                     assert!(drag.size.width >= px(31.5), "{width} {scale} {drag:?}");
                     let brand = v.debug_bounds("title-brand-mark").expect("brand");
                     assert_eq!(brand.size, size(px(24.), px(24.)));
-                    assert_eq!(physical(brand.top()), 8. * scale);
+                    assert_eq!(physical(brand.top()), physical(content.top() + px(8.)));
+                    assert_eq!(
+                        physical(brand.left()),
+                        physical(content.left() + px(caption_left))
+                    );
                     let menu = v.debug_bounds("main-menu").expect("hamburger");
                     for extent in [menu.size.width, menu.size.height] {
                         assert!((physical(extent) - super::BUTTON * scale).abs() <= 0.5);
                     }
                     assert!((menu.left() - brand.right() - px(8.)).abs() <= px(1.));
                     assert!(physical(menu.right()) <= physical(drag.left()));
-                    if let Some(project) = v.debug_bounds("switch-project") {
-                        assert!((project.left() - menu.right() - px(8.)).abs() <= px(1.));
-                    }
+                    assert_eq!(v.debug_bounds("switch-project").is_some(), project > 0.);
                     assert!(v.debug_bounds("title-menu-strip").is_none());
                     assert!(v.debug_bounds("title-compile-mode").is_none());
                     let mut last = drag.right();
                     for (id, expected) in [
-                        ("title-target", plan.target),
+                        ("title-target", target),
                         ("build-action", 26.),
                         ("title-export", 26.),
-                        ("title-layout", plan.layout),
+                        ("title-layout", layout),
                         ("search-everywhere", 26.),
                         (
                             "title-toggle-left-panel",
-                            if plan.layout > 0. { 26. } else { 0. },
+                            if layout > 0. { 26. } else { 0. },
                         ),
                         (
                             "title-toggle-bottom-panel",
-                            if plan.layout > 0. { 26. } else { 0. },
+                            if layout > 0. { 26. } else { 0. },
                         ),
                         (
                             "title-toggle-preview-panel",
-                            if plan.layout > 0. { 26. } else { 0. },
+                            if layout > 0. { 26. } else { 0. },
                         ),
-                        (
-                            "title-toggle-assistant",
-                            if plan.layout > 0. { 26. } else { 0. },
-                        ),
-                        ("title-more", if plan.layout == 0. { 26. } else { 0. }),
+                        ("title-toggle-assistant", if layout > 0. { 26. } else { 0. }),
+                        ("title-more", if layout == 0. { 26. } else { 0. }),
                     ] {
                         let bounds = v.debug_bounds(id);
                         if expected == 0. {
@@ -1173,7 +1369,7 @@ mod tests {
                         let bounds = bounds.expect(id);
                         assert!(
                             physical(bounds.left()) >= physical(last)
-                                && physical(bounds.right()) <= physical(px(width - 8.)),
+                                && physical(bounds.right()) <= toolbar_right,
                             "{width} {id} {bounds:?} after {last:?}"
                         );
                         assert!(
@@ -1181,23 +1377,26 @@ mod tests {
                             "{width} {scale} {id} {bounds:?}"
                         );
                         assert!(
-                            (bounds.center().y - px(20.)).abs() <= px(0.5),
+                            (bounds.center().y - content.top() - px(20.)).abs() <= px(0.5),
                             "{width} {scale} {id} {bounds:?}"
                         );
                         last = bounds.right();
                     }
-                    if let Some(native) = v.debug_bounds("window-controls") {
-                        assert!(native.left() >= last + px(7.5));
-                    }
-                    if plan.project > 0. {
+                    let clearance = physical(edge) - physical(last);
+                    assert!(
+                        (clearance - 8. * scale).abs() <= 0.5,
+                        "{width} {scale}: right clearance is {clearance} device pixels"
+                    );
+                    if project > 0. {
                         let badge = v.debug_bounds("title-project-badge").expect("badge");
                         let switch = v.debug_bounds("switch-project").expect("project");
+                        assert!((switch.left() - menu.right() - px(8.)).abs() <= px(1.));
                         assert!(
                             physical(switch.right()) <= physical(drag.left())
                                 && badge.left() >= switch.left()
                         );
                         assert_eq!(badge.size, size(px(20.), px(20.)));
-                        assert!((switch.size.width - px(plan.project)).abs() <= px(1.));
+                        assert!((switch.size.width - px(project)).abs() <= px(1.));
                     }
                 }
             }

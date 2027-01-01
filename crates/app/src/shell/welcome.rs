@@ -226,7 +226,7 @@ impl Workbench {
                                 .flex_shrink_0()
                                 .pl(px(6.))
                                 .gap(px(10.))
-                                .mb(px(if w.viewport_size().height < px(400.) {
+                                .mb(px(if content_bounds(w).size.height < px(400.) {
                                     10.
                                 } else {
                                     18.

@@ -924,9 +924,10 @@ fn transport_invalidates_workbench_only_when_the_assistant_badge_changes() {
     let (tx, events) = crossbeam_channel::bounded(16);
     let (commands, rx) = crossbeam_channel::bounded(16);
     let (cancel, _cancel_rx) = crossbeam_channel::bounded(1);
-    let (_dir, app, mut v, shell) = project_window("Hello");
+    let (dir, app, mut v, shell) = assistant::test_window();
     v.update(|w, cx| {
         shell.update(cx, |s, cx| {
+            s.rotate_assistant(&dir.0, w, cx);
             s.assistant.open = true;
             s.settings.assistant_width = Some(500.);
             s.attach_transport(LiveSession::new(commands, events, cancel), w, cx);

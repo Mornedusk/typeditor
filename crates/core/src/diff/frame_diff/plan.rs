@@ -10,8 +10,8 @@ use links::HunkIndex;
 use typst_layout::PagedDocument;
 
 use super::{
-    BandHunkLink, BandSlice, DiffPagePlan, FrameDiffPlan, PageBand, RectPt, Row, SideBySidePair,
-    SourceHunkRef, SpanResolver, Token, VisualMark, VisualMarkKind,
+    BandHunkLink, BandSlice, DiffPagePlan, FrameDiffPlan, PageBand, RectPt, RetainedGlyphs, Row,
+    SideBySidePair, SourceHunkRef, SpanResolver, Token, VisualMark, VisualMarkKind,
 };
 
 const GLYPH_MIN_GAP_PT: f64 = 18.0;
@@ -27,7 +27,11 @@ pub(super) fn assemble(
     source_hunks: &[SourceHunkRef],
     before_span: SpanResolver<'_>,
     after_span: SpanResolver<'_>,
+    mut retained: RetainedGlyphs,
 ) -> FrameDiffPlan {
+    for glyphs in retained.before.iter_mut().chain(&mut retained.after) {
+        glyphs.sort_unstable_by(|a, b| center_x(*a).total_cmp(&center_x(*b)));
+    }
     let hunks = HunkIndex::new(source_hunks);
     let mut side_by_side = Vec::with_capacity(rows.len());
     let mut before_rows = vec![0; before.pages().len()];
@@ -82,16 +86,23 @@ pub(super) fn assemble(
                 }
             }
         }
-        if after_page.is_none()
+        let full_page = |page| Group {
+            page,
+            range: 0.0..dimensions.height,
+            tokens: Vec::new(),
+        };
+        if let Some(page) = after_page.filter(|_| row.added_blank) {
+            visible.push(Change {
+                before: None,
+                after: Some(full_page(page)),
+                seam: 0.0,
+            });
+        } else if after_page.is_none()
             && removed.is_empty()
             && let Some(page) = side_by_side[row_index].before_page_1based
         {
             removed.push(Change {
-                before: Some(Group {
-                    page,
-                    range: 0.0..dimensions.height,
-                    tokens: Vec::new(),
-                }),
+                before: Some(full_page(page)),
                 after: None,
                 seam: 0.0,
             });
@@ -110,8 +121,10 @@ pub(super) fn assemble(
                     .map_or(cursor.max(start), |group| group.range.end);
             }
             let links = page_links.for_change(&change);
-            let old = change.before.map(Group::into_slice);
-            let new = change.after.map(Group::into_slice);
+            let old = change
+                .before
+                .map(|group| group.into_slice(&retained.before));
+            let new = change.after.map(|group| group.into_slice(&retained.after));
             if let Some(slice) = &old {
                 deleted_marks += slice.marks.len();
                 let index = before_rows[slice.page_1based as usize - 1];
@@ -207,12 +220,12 @@ impl Group {
         self.tokens.extend(other.tokens);
     }
 
-    fn into_slice(self) -> BandSlice {
+    fn into_slice(self, retained: &[Vec<RectPt>]) -> BandSlice {
         BandSlice {
             page_1based: self.page,
             y0_pt: self.range.start,
             y1_pt: self.range.end,
-            marks: merge_marks(&self.tokens),
+            marks: merge_marks(&self.tokens, &retained[self.page as usize - 1]),
         }
     }
 }
@@ -385,7 +398,29 @@ fn union(a: RectPt, b: RectPt) -> RectPt {
     }
 }
 
-fn merge_marks(tokens: &[Token]) -> Vec<VisualMark> {
+fn center_x(rect: RectPt) -> f64 {
+    rect.x + rect.width / 2.0
+}
+
+fn same_glyph_line(a: RectPt, b: RectPt) -> bool {
+    bottom(a).min(bottom(b)) - a.y.max(b.y) >= a.height.min(b.height) / 2.0
+}
+
+fn retained_in_gap(retained: &[RectPt], left: RectPt, right_glyph: RectPt) -> bool {
+    let start = right(left);
+    let end = right_glyph.x;
+    if start >= end {
+        return false;
+    }
+    // The retained glyphs are sorted by horizontal center on this physical page.
+    let first = retained.partition_point(|&glyph| center_x(glyph) <= start);
+    retained[first..]
+        .iter()
+        .take_while(|&&glyph| center_x(glyph) < end)
+        .any(|&glyph| same_glyph_line(glyph, left) && same_glyph_line(glyph, right_glyph))
+}
+
+fn merge_marks(tokens: &[Token], retained: &[RectPt]) -> Vec<VisualMark> {
     let (mut glyphs, mut shapes, mut result) = (Vec::new(), Vec::new(), Vec::new());
     for token in tokens {
         match token.mark.kind {
@@ -394,10 +429,14 @@ fn merge_marks(tokens: &[Token]) -> Vec<VisualMark> {
             VisualMarkKind::Image => result.push(token.mark.clone()),
         }
     }
-    result.extend(merge_glyphs(glyphs).into_iter().map(|rect_pt| VisualMark {
-        kind: VisualMarkKind::Glyph,
-        rect_pt,
-    }));
+    result.extend(
+        merge_glyphs(glyphs, retained)
+            .into_iter()
+            .map(|rect_pt| VisualMark {
+                kind: VisualMarkKind::Glyph,
+                rect_pt,
+            }),
+    );
     result.extend(merge_shapes(shapes).into_iter().map(|rect_pt| VisualMark {
         kind: VisualMarkKind::Shape,
         rect_pt,
@@ -413,7 +452,7 @@ fn merge_marks(tokens: &[Token]) -> Vec<VisualMark> {
 
 // A new glyph is no taller than any member of a line. Its center must
 // therefore lie inside every member to overlap each by half its own height.
-fn merge_glyphs(mut glyphs: Vec<RectPt>) -> Vec<RectPt> {
+fn merge_glyphs(mut glyphs: Vec<RectPt>, retained: &[RectPt]) -> Vec<RectPt> {
     glyphs.sort_by(|a, b| {
         b.height
             .total_cmp(&a.height)
@@ -449,22 +488,30 @@ fn merge_glyphs(mut glyphs: Vec<RectPt>) -> Vec<RectPt> {
     let mut result = Vec::new();
     for (_, mut line) in lines {
         line.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let mut marks: Vec<RectPt> = Vec::new();
-        let mut reach = 0.0_f64;
+        let mut line = line.into_iter();
+        let Some(mut mark) = line.next() else {
+            continue;
+        };
+        let mut edge = mark;
+        let mut reach = right(mark) + GLYPH_MIN_GAP_PT.max(GLYPH_HEIGHT_GAP * mark.height);
         for glyph in line {
             let glyph_gap = GLYPH_MIN_GAP_PT.max(GLYPH_HEIGHT_GAP * glyph.height);
-            if let Some(last) = marks
-                .last_mut()
-                .filter(|last| glyph.x <= (right(**last) + glyph_gap).max(reach))
+            if glyph.x <= (right(mark) + glyph_gap).max(reach)
+                && !retained_in_gap(retained, edge, glyph)
             {
-                *last = union(*last, glyph);
+                mark = union(mark, glyph);
+                if right(glyph) > right(edge) {
+                    edge = glyph;
+                }
                 reach = reach.max(right(glyph) + glyph_gap);
             } else {
+                result.push(mark);
                 reach = right(glyph) + glyph_gap;
-                marks.push(glyph);
+                mark = glyph;
+                edge = glyph;
             }
         }
-        result.extend(marks);
+        result.push(mark);
     }
     result
 }
@@ -631,16 +678,16 @@ mod tests {
         let beyond = rect(44.001, 5.0, 4.0, 10.0);
         let other_line = rect(22.0, 5.001, 4.0, 10.0);
         assert_eq!(
-            merge_glyphs(vec![left, at_threshold]),
+            merge_glyphs(vec![left, at_threshold], &[]),
             vec![union(left, at_threshold)]
         );
-        assert_eq!(merge_glyphs(vec![left, other_line]).len(), 2);
-        assert_eq!(merge_glyphs(vec![left, at_threshold, beyond]).len(), 2);
+        assert_eq!(merge_glyphs(vec![left, other_line], &[]).len(), 2);
+        assert_eq!(merge_glyphs(vec![left, at_threshold, beyond], &[]).len(), 2);
         let branch = rect(44.0, 10.0, 4.0, 10.0);
-        assert_eq!(merge_glyphs(vec![left, at_threshold, branch]).len(), 2);
+        assert_eq!(merge_glyphs(vec![left, at_threshold, branch], &[]).len(), 2);
         let tall = rect(0.0, 0.0, 4.0, 20.0);
         assert_eq!(
-            merge_glyphs(vec![tall, rect(40.0, 0.0, 5.0, 12.0)]).len(),
+            merge_glyphs(vec![tall, rect(40.0, 0.0, 5.0, 12.0)], &[]).len(),
             1
         );
     }
@@ -657,7 +704,7 @@ mod tests {
             token(0, VisualMarkKind::Image, left),
             token(0, VisualMarkKind::Image, right),
         ];
-        let marks = merge_marks(&tokens);
+        let marks = merge_marks(&tokens, &[]);
         assert_eq!(
             marks
                 .iter()
@@ -684,7 +731,7 @@ mod tests {
             Row {
                 before: Some(0),
                 after: Some(0),
-                edits: vec![],
+                ..Row::default()
             },
             Row {
                 before: Some(1),
@@ -703,14 +750,18 @@ mod tests {
                         seam: 70.0,
                     },
                 ],
+                ..Row::default()
             },
             Row {
                 before: Some(2),
-                after: None,
-                edits: vec![],
+                ..Row::default()
             },
         ];
-        let plan = assemble(rows, &before, &after, &[], &|_| None, &|_| None);
+        let retained = RetainedGlyphs {
+            before: vec![Vec::new(); before.pages().len()],
+            after: vec![Vec::new(); after.pages().len()],
+        };
+        let plan = assemble(rows, &before, &after, &[], &|_| None, &|_| None, retained);
         assert_eq!(
             (plan.change_count, plan.deleted_marks, plan.added_marks),
             (5, 1, 4)

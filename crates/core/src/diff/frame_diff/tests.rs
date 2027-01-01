@@ -463,6 +463,56 @@ fn ctexart_show_edit_links_only_the_exact_file_and_byte_range() {
 }
 
 #[test]
+fn changed_values_link_no_indirect_definition_hunks() {
+    let project = Project::new(&[]);
+    let before = project
+        .compile("#let x = 1\n// spacer\n#let y = 3\nValue is #x\n#pagebreak()\nOther value is #y");
+    let after = project
+        .compile("#let x = 2\n// spacer\n#let y = 4\nValue is #x\n#pagebreak()\nOther value is #y");
+    let path = after.world.path_for(after.world.main()).expect("main path");
+    let hunks = [
+        SourceHunkRef {
+            path: path.clone(),
+            hunk_id: 1,
+            baseline_utf8: 0..11,
+            current_utf8: 0..11,
+        },
+        SourceHunkRef {
+            path,
+            hunk_id: 2,
+            baseline_utf8: 21..32,
+            current_utf8: 21..32,
+        },
+    ];
+    let plan = compare(&before, &after, &hunks);
+    let page_one = plan
+        .pages
+        .iter()
+        .find(|page| page.after_page_1based == Some(1))
+        .expect("current page one");
+    let mut visible_change = false;
+    for band in &page_one.bands {
+        if let PageBand::Change {
+            before,
+            after,
+            hunks,
+            ..
+        } = band
+        {
+            visible_change |= before
+                .iter()
+                .chain(after)
+                .any(|slice| !slice.marks.is_empty());
+            assert!(
+                hunks.is_empty(),
+                "indirect source links on page one: {hunks:?}"
+            );
+        }
+    }
+    assert!(visible_change, "changing x must visibly change page one");
+}
+
+#[test]
 fn naturally_wrapped_chinese_replacement_has_one_box_per_affected_line() {
     let project = Project::new(&[]);
     let sample = project.compile(&format!("{PAGE}#set text(lang: \"zh\")\n甲甲"));
@@ -547,6 +597,92 @@ fn cases_keep_separate_marks_for_each_branch_and_a_clear_gap() {
             "cases branches must leave a vertical gap"
         );
     }
+}
+
+#[test]
+fn retained_letter_keeps_deletions_and_insertions_separate() {
+    let project = Project::new(&[]);
+    let long = project.compile(&format!("{PAGE}ABCDE"));
+    let short = project.compile(&format!("{PAGE}ACE"));
+    let probes = glyphs(&long.doc.pages()[0].frame);
+    let retained = probes.iter().find(|glyph| glyph.text == "C").expect("C");
+    let center_x = retained.center().x.to_pt();
+    for (plan, old_side) in [
+        (compare(&long, &short, &[]), true),
+        (compare(&short, &long, &[]), false),
+    ] {
+        let boxes = marks(&plan, old_side);
+        assert_glyph_boxes(&boxes, &probes, |glyph| matches!(glyph.text, "B" | "D"), 2);
+        assert!(boxes.iter().all(|mark| {
+            let rect = mark.rect_pt;
+            center_x < rect.x || center_x > rect.x + rect.width
+        }));
+    }
+}
+
+#[test]
+fn retained_plus_keeps_math_operand_edits_separate_on_both_sides() {
+    let project = Project::new(&[]);
+    let before = project.compile(&format!("{PAGE}$ a + b $"));
+    let after = project.compile(&format!("{PAGE}$ c + d $"));
+    let plan = compare(&before, &after, &[]);
+    for (document, old_side, changed) in [(&before, true, ["𝑎", "𝑏"]), (&after, false, ["𝑐", "𝑑"])]
+    {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let plus = probes.iter().find(|glyph| glyph.text == "+").expect("plus");
+        let boxes = marks(&plan, old_side);
+        assert_glyph_boxes(&boxes, &probes, |glyph| changed.contains(&glyph.text), 2);
+        assert!(boxes.iter().all(|mark| !contains(mark, plus.center())));
+    }
+}
+
+#[test]
+fn retained_letter_on_another_line_does_not_split_a_same_line_edit() {
+    let project = Project::new(&[]);
+    let before = project.compile(&format!("{PAGE}#align(center)[C#linebreak()AA#h(8pt)AA]"));
+    let after = project.compile(&format!("{PAGE}#align(center)[C#linebreak()BB#h(8pt)BB]"));
+    let plan = compare(&before, &after, &[]);
+    for (document, old_side) in [(&before, true), (&after, false)] {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let [retained, _, left, right, _] = probes.as_slice() else {
+            panic!("expected one retained glyph and four changed glyphs");
+        };
+        assert!(retained.line_y < left.line_y);
+        assert!(
+            left.logical.max.x < retained.center().x && retained.center().x < right.logical.min.x
+        );
+        assert_glyph_boxes(
+            &marks(&plan, old_side),
+            &probes,
+            |glyph| glyph.text != "C",
+            1,
+        );
+    }
+}
+
+#[test]
+fn reflowed_deletions_use_retained_glyphs_from_the_original_page() {
+    let project = Project::new(&[]);
+    let before = project.compile(&format!("{PAGE}ABCDE #pagebreak() Tail"));
+    let after = project.compile(&format!("{PAGE}Start #pagebreak() ACE\n\nTail"));
+    let plan = compare(&before, &after, &[]);
+    let probes = glyphs(&before.doc.pages()[0].frame);
+    assert_glyph_boxes(
+        &marks(&plan, true),
+        &probes,
+        |glyph| matches!(glyph.text, "B" | "D"),
+        2,
+    );
+    assert_eq!(plan.side_by_side[0].before_marks.len(), 2);
+    assert!(plan.side_by_side[1].before_marks.is_empty());
+    assert!(plan.pages[1].bands.iter().any(|band| matches!(
+        band,
+        PageBand::Change {
+            before: Some(BandSlice { page_1based: 1, .. }),
+            after: None,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -740,5 +876,72 @@ fn page_insertion_deletion_and_true_zero_page_documents_are_one_sided() {
                 assert_eq!(pair.after_page_1based, (!old_side).then_some(2));
             }
         }
+    }
+}
+
+#[test]
+fn trailing_blank_page_insertion_and_deletion_are_full_height() {
+    let project = Project::new(&[]);
+    let one = project.compile("A");
+    let two = project.compile("A\n#pagebreak()");
+    assert_eq!(one.doc.pages().len(), 1);
+    let [first, blank] = two.doc.pages() else {
+        panic!("expected a content page followed by a blank page");
+    };
+    assert_untouched(&compare(&two, &two, &[]), &two.doc);
+
+    for (before, after, deleting) in [(&one, &two, false), (&two, &one, true)] {
+        let plan = compare(before, after, &[]);
+        assert_eq!(
+            (plan.change_count, plan.added_marks, plan.deleted_marks),
+            (1, 0, 0)
+        );
+        let expected_before = deleting.then_some(2);
+        let expected_after = (!deleting).then_some(2);
+        assert_eq!(
+            plan.side_by_side,
+            [
+                SideBySidePair {
+                    before_page_1based: Some(1),
+                    after_page_1based: Some(1),
+                    before_marks: Vec::new(),
+                    after_marks: Vec::new(),
+                },
+                SideBySidePair {
+                    before_page_1based: expected_before,
+                    after_page_1based: expected_after,
+                    before_marks: Vec::new(),
+                    after_marks: Vec::new(),
+                },
+            ]
+        );
+        let [unchanged, changed] = plan.pages.as_slice() else {
+            panic!("expected one untouched row and one changed row");
+        };
+        assert_eq!(
+            unchanged.bands,
+            [PageBand::Untouched {
+                after_page_1based: 1,
+                y0_pt: 0.0,
+                y1_pt: first.frame.height().to_pt(),
+            }]
+        );
+        assert_eq!(changed.after_page_1based, expected_after);
+        assert_eq!(changed.width_pt, blank.frame.width().to_pt());
+        let slice = || BandSlice {
+            page_1based: 2,
+            y0_pt: 0.0,
+            y1_pt: blank.frame.height().to_pt(),
+            marks: Vec::new(),
+        };
+        assert_eq!(
+            changed.bands,
+            [PageBand::Change {
+                band_id: 1,
+                before: deleting.then(slice),
+                after: (!deleting).then(slice),
+                hunks: Vec::new(),
+            }]
+        );
     }
 }

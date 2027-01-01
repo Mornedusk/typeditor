@@ -7,6 +7,7 @@ use std::{
 use typst_syntax::Span;
 
 use super::{BandHunkLink, Change, SourceHunkRef, SpanResolver, Token};
+
 #[derive(Clone, Copy)]
 struct Hunk<'a> {
     range: &'a Range<usize>,
@@ -78,7 +79,6 @@ impl PageLinks<'_, '_> {
 #[derive(Default)]
 struct FileHunks<'a> {
     starts: Vec<Hunk<'a>>,
-    ends: Vec<Hunk<'a>>,
     max_ends: Vec<usize>,
 }
 
@@ -86,91 +86,52 @@ impl<'a> FileHunks<'a> {
     fn index(&mut self) {
         self.starts
             .sort_by_key(|hunk| (hunk.range.start, hunk.range.end, hunk.source.hunk_id));
-        self.ends.clone_from(&self.starts);
-        self.ends
-            .sort_by_key(|hunk| (hunk.range.end, hunk.range.start, hunk.source.hunk_id));
         let leaves = self.starts.len().next_power_of_two();
         self.max_ends.resize(leaves * 2, 0);
         for (end, hunk) in self.max_ends[leaves..].iter_mut().zip(&self.starts) {
-            if !hunk.range.is_empty() {
-                *end = hunk.range.end;
-            }
+            *end = hunk.range.end;
         }
         for node in (1..leaves).rev() {
             self.max_ends[node] = self.max_ends[node * 2].max(self.max_ends[node * 2 + 1]);
         }
     }
 
-    fn visit(&self, range: &Range<usize>, mut visitor: impl FnMut(&'a SourceHunkRef)) {
-        if range.is_empty() {
-            return;
-        }
+    fn visit(&self, range: &Range<usize>, mut visitor: impl FnMut(&'a SourceHunkRef, bool)) {
         let end = self
             .starts
-            .partition_point(|hunk| hunk.range.start < range.end);
-        self.overlap(
+            .partition_point(|hunk| hunk.range.start <= range.end);
+        self.intersect(
             1,
             0,
             self.max_ends.len() / 2,
             end,
             range.start,
-            &mut visitor,
+            &mut |hunk| {
+                let overlaps = hunk.range.start.max(range.start) < hunk.range.end.min(range.end);
+                visitor(hunk.source, overlaps);
+            },
         );
     }
 
-    fn overlap(
+    fn intersect(
         &self,
         node: usize,
         start: usize,
         width: usize,
         end: usize,
         target_start: usize,
-        visitor: &mut impl FnMut(&'a SourceHunkRef),
+        visitor: &mut impl FnMut(Hunk<'a>),
     ) {
-        if start >= end || self.max_ends[node] <= target_start {
+        if start >= end || self.max_ends[node] < target_start {
             return;
         }
         if width == 1 {
-            visitor(self.starts[start].source);
+            visitor(self.starts[start]);
             return;
         }
         let half = width / 2;
-        self.overlap(node * 2, start, half, end, target_start, visitor);
-        self.overlap(node * 2 + 1, start + half, half, end, target_start, visitor);
-    }
-
-    fn nearest(&self, range: &Range<usize>) -> Option<(usize, &'a SourceHunkRef)> {
-        let left = self
-            .ends
-            .partition_point(|hunk| hunk.range.end <= range.start);
-        let right = self
-            .starts
-            .partition_point(|hunk| hunk.range.start < range.start);
-        let mut best = [
-            left.checked_sub(1).and_then(|i| self.ends.get(i)),
-            self.starts.get(right),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|hunk| {
-            let distance = range
-                .start
-                .saturating_sub(hunk.range.end)
-                .max(hunk.range.start.saturating_sub(range.end));
-            (distance, hunk.source)
-        })
-        .min_by_key(|&candidate| fallback_order(candidate));
-        if range.is_empty()
-            && let Some(end) = range.start.checked_add(1)
-        {
-            self.visit(&(range.start..end), |hunk| {
-                let candidate = (0, hunk);
-                if best.is_none_or(|old| fallback_order(candidate) < fallback_order(old)) {
-                    best = Some(candidate);
-                }
-            });
-        }
-        best
+        self.intersect(node * 2, start, half, end, target_start, visitor);
+        self.intersect(node * 2 + 1, start + half, half, end, target_start, visitor);
     }
 }
 
@@ -216,60 +177,45 @@ impl<'a, 'b> SpanLinks<'a, 'b> {
                 _ => range.clone(),
             };
 
-            let selected = links.0.entry(path).or_default();
-            hunks.visit(&target, |hunk| {
+            hunks.visit(&target, |hunk, overlaps| {
+                let selected = links.0.entry(path).or_default();
+                if !overlaps && selected.has_overlap {
+                    return;
+                }
+                if overlaps && !selected.has_overlap {
+                    selected.matches.clear();
+                    selected.has_overlap = true;
+                }
                 selected
-                    .exact
+                    .matches
                     .entry(hunk.hunk_id)
                     .and_modify(|line| *line = (*line).min(hunk.current_utf8.start))
                     .or_insert(hunk.current_utf8.start);
             });
-            if selected.exact.is_empty()
-                && let Some(candidate) = hunks.nearest(&target)
-                && selected
-                    .nearest
-                    .is_none_or(|old| fallback_order(candidate) < fallback_order(old))
-            {
-                selected.nearest = Some(candidate);
-            }
         }
     }
 }
 
-fn fallback_order((distance, hunk): (usize, &SourceHunkRef)) -> (usize, usize, u64) {
-    (distance, hunk.current_utf8.start, hunk.hunk_id)
-}
+#[derive(Default)]
+struct BandLinks<'a>(BTreeMap<&'a Path, PathLinks>);
 
 #[derive(Default)]
-struct BandLinks<'a>(BTreeMap<&'a Path, PathLinks<'a>>);
-
-#[derive(Default)]
-struct PathLinks<'a> {
-    exact: BTreeMap<u64, usize>,
-    nearest: Option<(usize, &'a SourceHunkRef)>,
+struct PathLinks {
+    matches: BTreeMap<u64, usize>,
+    has_overlap: bool,
 }
 
 impl BandLinks<'_> {
     fn finish(self) -> Vec<BandHunkLink> {
         let mut result = Vec::new();
-        for (path, mut links) in self.0 {
-            if links.exact.is_empty()
-                && let Some((_, fallback)) = links.nearest
-            {
-                links
-                    .exact
-                    .insert(fallback.hunk_id, fallback.current_utf8.start);
-            }
-            result.extend(
-                links
-                    .exact
-                    .into_iter()
-                    .map(|(hunk_id, line_hint_utf8)| BandHunkLink {
-                        path: path.to_path_buf(),
-                        hunk_id,
-                        line_hint_utf8,
-                    }),
-            );
+        for (path, links) in self.0 {
+            result.extend(links.matches.into_iter().map(|(hunk_id, line_hint_utf8)| {
+                BandHunkLink {
+                    path: path.to_path_buf(),
+                    hunk_id,
+                    line_hint_utf8,
+                }
+            }));
         }
         result
     }
@@ -282,7 +228,50 @@ mod tests {
     use typst_syntax::Source;
 
     #[test]
-    fn cluster_ranges_link_exact_half_open_hunks_and_fallback_per_file() {
+    fn source_ranges_match_only_overlaps_and_direct_touches() {
+        let path = PathBuf::from("main.typ");
+        let hunks = [
+            (0..0, 20..20),
+            (1..3, 21..23),
+            (3..3, 23..23),
+            (3..5, 23..25),
+            (usize::MAX..usize::MAX, 25..25),
+            (5..6, Range { start: 26, end: 25 }),
+            (Range { start: 7, end: 6 }, 26..27),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (baseline_utf8, current_utf8))| SourceHunkRef {
+            path: path.clone(),
+            hunk_id: id as u64,
+            baseline_utf8,
+            current_utf8,
+        })
+        .collect::<Vec<_>>();
+        let index = HunkIndex::new(&hunks);
+        let matches = |file: &FileHunks<'_>, target| {
+            let mut matches = Vec::new();
+            file.visit(&target, |hunk, overlaps| {
+                matches.push((hunk.hunk_id, overlaps));
+            });
+            matches
+        };
+        let before = &index.before[path.as_path()];
+        let after = &index.after[path.as_path()];
+        assert_eq!(matches(before, 0..0), [(0, false)]);
+        assert_eq!(matches(before, 2..2), [(1, false)]);
+        assert_eq!(matches(before, 3..3), [(1, false), (2, false), (3, false)]);
+        assert_eq!(matches(before, 2..4), [(1, true), (2, false), (3, true)]);
+        assert_eq!(matches(before, 5..5), [(3, false)]);
+        assert!(matches(before, 6..7).is_empty());
+        assert_eq!(matches(before, usize::MAX..usize::MAX), [(4, false)]);
+        assert!(matches(after, 2..4).is_empty());
+        assert_eq!(matches(after, 24..25), [(3, true), (4, false)]);
+        assert!(matches(after, 26..27).is_empty());
+    }
+
+    #[test]
+    fn cluster_ranges_prefer_half_open_overlaps_to_touches_per_file() {
         let a = PathBuf::from("a.typ");
         let b = PathBuf::from("b.typ");
         let hunks = [

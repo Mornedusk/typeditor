@@ -131,6 +131,7 @@ struct Token {
 struct Row {
     before: Option<usize>,
     after: Option<usize>,
+    added_blank: bool,
     edits: Vec<Edit>,
 }
 
@@ -138,6 +139,11 @@ struct Edit {
     before: Vec<Token>,
     after: Vec<Token>,
     seam: f64,
+}
+
+struct RetainedGlyphs {
+    before: Vec<Vec<RectPt>>,
+    after: Vec<Vec<RectPt>>,
 }
 
 /// Compare page frames and attach source review links to the resulting bands.
@@ -165,6 +171,10 @@ pub fn frame_diff(
         capture_diff_slices_deadline(Algorithm::Myers, &old_hashes, &new_hashes, Some(deadline));
     drop((old_hashes, new_hashes));
     let mut rows = Vec::with_capacity(before_pages.len().max(after_pages.len()));
+    let mut retained = RetainedGlyphs {
+        before: vec![Vec::new(); before_pages.len()],
+        after: vec![Vec::new(); after_pages.len()],
+    };
     for op in ops {
         let (old, new) = (op.old_range(), op.new_range());
         let start = rows.len();
@@ -172,7 +182,7 @@ pub fn frame_diff(
             rows.push(Row {
                 before: (i < old.len()).then_some(old.start + i),
                 after: (i < new.len()).then_some(new.start + i),
-                edits: Vec::new(),
+                ..Row::default()
             });
         }
         if op.tag() != DiffTag::Equal {
@@ -180,24 +190,32 @@ pub fn frame_diff(
                 &mut geometry,
                 before_pages,
                 after_pages,
-                old,
-                new,
+                (old, new),
                 deadline,
                 &mut rows[start..],
+                &mut retained,
             );
         }
     }
-    plan::assemble(rows, before, after, source_hunks, before_span, after_span)
+    plan::assemble(
+        rows,
+        before,
+        after,
+        source_hunks,
+        before_span,
+        after_span,
+        retained,
+    )
 }
 
 fn align_window(
     geometry: &mut GeometryCache,
     before_pages: &[Page],
     after_pages: &[Page],
-    old: Range<usize>,
-    new: Range<usize>,
+    (old, new): (Range<usize>, Range<usize>),
     deadline: Instant,
     rows: &mut [Row],
+    retained: &mut RetainedGlyphs,
 ) {
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -205,7 +223,9 @@ fn align_window(
         geometry.extract(&page.frame, old.start + index, &mut before);
     }
     for (index, page) in after_pages[new.clone()].iter().enumerate() {
+        let start = after.len();
         geometry.extract(&page.frame, new.start + index, &mut after);
+        rows[index].added_blank = rows[index].before.is_none() && after.len() == start;
     }
 
     // Match across the whole window so a reflow across page boundaries does
@@ -214,6 +234,11 @@ fn align_window(
     let new_keys: Vec<_> = after.iter().map(|token| token.key).collect();
     let ops = capture_diff_slices_deadline(Algorithm::Myers, &old_keys, &new_keys, Some(deadline));
     drop((old_keys, new_keys));
+    // Reflow can match whole pages inside this window. Only pages with
+    // multiple changed glyphs need geometry for separating marks.
+    let edits = || ops.iter().filter(|op| op.tag() != DiffTag::Equal);
+    let before_counts = changed_glyph_counts(&before, &old, edits().map(|op| op.old_range()));
+    let after_counts = changed_glyph_counts(&after, &new, edits().map(|op| op.new_range()));
     let mut before = before.into_iter();
     let mut after = after.into_iter();
     let mut preceding = None;
@@ -221,12 +246,21 @@ fn align_window(
         let mut old_left = op.old_range().len();
         let mut new_left = op.new_range().len();
         if op.tag() == DiffTag::Equal {
-            before.by_ref().take(old_left).for_each(drop);
-            preceding = after
-                .by_ref()
-                .take(new_left)
-                .last()
-                .map(|token| (token.page, token.mark.rect_pt));
+            for token in before.by_ref().take(old_left) {
+                if before_counts[token.page - old.start] >= 2
+                    && token.mark.kind == VisualMarkKind::Glyph
+                {
+                    retained.before[token.page].push(token.mark.rect_pt);
+                }
+            }
+            for token in after.by_ref().take(new_left) {
+                if after_counts[token.page - new.start] >= 2
+                    && token.mark.kind == VisualMarkKind::Glyph
+                {
+                    retained.after[token.page].push(token.mark.rect_pt);
+                }
+                preceding = Some((token.page, token.mark.rect_pt));
+            }
             continue;
         }
         let following = after
@@ -269,6 +303,22 @@ fn align_window(
             });
         }
     }
+}
+
+fn changed_glyph_counts(
+    tokens: &[Token],
+    pages: &Range<usize>,
+    edits: impl Iterator<Item = Range<usize>>,
+) -> Vec<usize> {
+    let mut counts = vec![0; pages.len()];
+    for range in edits {
+        for token in &tokens[range] {
+            if token.mark.kind == VisualMarkKind::Glyph {
+                counts[token.page - pages.start] += 1;
+            }
+        }
+    }
+    counts
 }
 
 fn take_page(tokens: &mut IntoIter<Token>, remaining: &mut usize, page: usize) -> Vec<Token> {
@@ -455,6 +505,25 @@ mod alignment_tests {
             (plan.change_count, plan.added_marks, plan.deleted_marks),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn reflow_onto_an_unpaired_nonempty_page_has_no_change_bands() {
+        let before = document(&[&[8.0, 12.0]]);
+        let after = document(&[&[8.0], &[12.0]]);
+        let plan = frame_diff(&before, &after, &[], &|_| None, &|_| None);
+        assert_eq!(
+            (plan.change_count, plan.added_marks, plan.deleted_marks),
+            (0, 0, 0)
+        );
+        assert!(matches!(
+            plan.pages[1].bands.as_slice(),
+            [PageBand::Untouched {
+                after_page_1based: 2,
+                y0_pt: 0.0,
+                y1_pt: 100.0,
+            }]
+        ));
     }
 
     #[test]

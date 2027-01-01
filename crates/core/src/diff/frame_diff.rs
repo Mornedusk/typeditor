@@ -1,0 +1,555 @@
+//! Visual comparison of two compiled Typst documents.
+
+mod geometry;
+mod plan;
+
+#[cfg(all(test, feature = "vfs", feature = "compiler"))]
+mod tests;
+
+use std::{
+    ops::Range,
+    path::PathBuf,
+    time::{Duration, Instant},
+    vec::IntoIter,
+};
+
+use geometry::GeometryCache;
+use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
+use typst_layout::{Page, PagedDocument};
+use typst_syntax::Span;
+
+/// An existing source-review hunk with half-open UTF-8 byte ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceHunkRef {
+    pub path: PathBuf,
+    pub hunk_id: u64,
+    pub baseline_utf8: Range<usize>,
+    pub current_utf8: Range<usize>,
+}
+
+/// A page-local rectangle in Typst points, with its origin at the top left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectPt {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The paint item represented by a mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualMarkKind {
+    Glyph,
+    Image,
+    Shape,
+}
+
+/// The page-local bounds of an added or deleted paint item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualMark {
+    pub rect_pt: RectPt,
+    pub kind: VisualMarkKind,
+}
+
+/// A review command target. The byte offset locates the hunk in current source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BandHunkLink {
+    pub path: PathBuf,
+    pub hunk_id: u64,
+    pub line_hint_utf8: usize,
+}
+
+/// A vertical interval in points within a one-based physical page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BandSlice {
+    pub page_1based: u32,
+    pub y0_pt: f64,
+    pub y1_pt: f64,
+    pub marks: Vec<VisualMark>,
+}
+
+/// A current-page segment or a group of neighboring visual edits.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageBand {
+    Untouched {
+        after_page_1based: u32,
+        y0_pt: f64,
+        y1_pt: f64,
+    },
+    Change {
+        band_id: u64,
+        before: Option<BandSlice>,
+        after: Option<BandSlice>,
+        hunks: Vec<BandHunkLink>,
+    },
+}
+
+/// One row of the stacked comparison, including rows for removed pages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffPagePlan {
+    pub after_page_1based: Option<u32>,
+    pub width_pt: f64,
+    pub bands: Vec<PageBand>,
+}
+
+/// Physical page pairing and page-local marks for a side-by-side comparison.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideBySidePair {
+    pub before_page_1based: Option<u32>,
+    pub after_page_1based: Option<u32>,
+    pub before_marks: Vec<VisualMark>,
+    pub after_marks: Vec<VisualMark>,
+}
+
+/// The complete comparison in physical page order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameDiffPlan {
+    pub pages: Vec<DiffPagePlan>,
+    pub side_by_side: Vec<SideBySidePair>,
+    /// Number of visual change bands, including whole-page changes.
+    pub change_count: usize,
+    /// Number of added visual marks.
+    pub added_marks: usize,
+    /// Number of deleted visual marks.
+    pub deleted_marks: usize,
+}
+
+/// Resolves the full span into a path and UTF-8 byte range for one document
+/// version. Glyph cluster offsets are relative to that range.
+pub type SpanResolver<'a> = &'a dyn Fn(Span) -> Option<(PathBuf, Range<usize>)>;
+
+#[derive(Clone, Debug)]
+struct Token {
+    key: u128,
+    page: usize,
+    mark: VisualMark,
+    span: Span,
+    cluster: Option<Range<usize>>,
+}
+
+#[derive(Default)]
+struct Row {
+    before: Option<usize>,
+    after: Option<usize>,
+    edits: Vec<Edit>,
+}
+
+struct Edit {
+    before: Vec<Token>,
+    after: Vec<Token>,
+    seam: f64,
+}
+
+/// Compare page frames and attach source review links to the resulting bands.
+pub fn frame_diff(
+    before: &PagedDocument,
+    after: &PagedDocument,
+    source_hunks: &[SourceHunkRef],
+    before_span: SpanResolver<'_>,
+    after_span: SpanResolver<'_>,
+) -> FrameDiffPlan {
+    let before_pages = before.pages();
+    let after_pages = after.pages();
+    let mut geometry = GeometryCache::default();
+    let old_hashes: Vec<_> = before_pages
+        .iter()
+        .map(|page| geometry.fingerprint(&page.frame))
+        .collect();
+    let new_hashes: Vec<_> = after_pages
+        .iter()
+        .map(|page| geometry.fingerprint(&page.frame))
+        .collect();
+    // Share the existing exact line patch search budget across all alignments.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let ops =
+        capture_diff_slices_deadline(Algorithm::Myers, &old_hashes, &new_hashes, Some(deadline));
+    drop((old_hashes, new_hashes));
+    let mut rows = Vec::with_capacity(before_pages.len().max(after_pages.len()));
+    for op in ops {
+        let (old, new) = (op.old_range(), op.new_range());
+        let start = rows.len();
+        for i in 0..old.len().max(new.len()) {
+            rows.push(Row {
+                before: (i < old.len()).then_some(old.start + i),
+                after: (i < new.len()).then_some(new.start + i),
+                edits: Vec::new(),
+            });
+        }
+        if op.tag() != DiffTag::Equal {
+            align_window(
+                &mut geometry,
+                before_pages,
+                after_pages,
+                old,
+                new,
+                deadline,
+                &mut rows[start..],
+            );
+        }
+    }
+    plan::assemble(rows, before, after, source_hunks, before_span, after_span)
+}
+
+fn align_window(
+    geometry: &mut GeometryCache,
+    before_pages: &[Page],
+    after_pages: &[Page],
+    old: Range<usize>,
+    new: Range<usize>,
+    deadline: Instant,
+    rows: &mut [Row],
+) {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for (index, page) in before_pages[old.clone()].iter().enumerate() {
+        geometry.extract(&page.frame, old.start + index, &mut before);
+    }
+    for (index, page) in after_pages[new.clone()].iter().enumerate() {
+        geometry.extract(&page.frame, new.start + index, &mut after);
+    }
+
+    // Match across the whole window so a reflow across page boundaries does
+    // not turn otherwise identical content into deletions and insertions.
+    let old_keys: Vec<_> = before.iter().map(|token| token.key).collect();
+    let new_keys: Vec<_> = after.iter().map(|token| token.key).collect();
+    let ops = capture_diff_slices_deadline(Algorithm::Myers, &old_keys, &new_keys, Some(deadline));
+    drop((old_keys, new_keys));
+    let mut before = before.into_iter();
+    let mut after = after.into_iter();
+    let mut preceding = None;
+    for op in ops {
+        let mut old_left = op.old_range().len();
+        let mut new_left = op.new_range().len();
+        if op.tag() == DiffTag::Equal {
+            before.by_ref().take(old_left).for_each(drop);
+            preceding = after
+                .by_ref()
+                .take(new_left)
+                .last()
+                .map(|token| (token.page, token.mark.rect_pt));
+            continue;
+        }
+        let following = after
+            .as_slice()
+            .get(new_left)
+            .map(|token| (token.page, token.mark.rect_pt));
+        let deletion_page = match (op.tag(), preceding, following) {
+            (DiffTag::Delete, Some((previous, _)), Some((next, _))) if previous == next => {
+                Some(next - new.start)
+            }
+            (DiffTag::Delete, Some((page, _)), None) | (DiffTag::Delete, None, Some((page, _))) => {
+                Some(page - new.start)
+            }
+            _ => None,
+        };
+        loop {
+            let old_row = (old_left != 0).then(|| before.as_slice()[0].page - old.start);
+            let new_row = (new_left != 0).then(|| after.as_slice()[0].page - new.start);
+            let Some(index) = old_row.into_iter().chain(new_row).min() else {
+                break;
+            };
+            let before_marks = take_page(&mut before, &mut old_left, old.start + index);
+            let after_marks = take_page(&mut after, &mut new_left, new.start + index);
+            // An unambiguous equal neighbor can move a deletion to its
+            // current page. Keep surplus baseline pages as separate rows.
+            let landing = if rows[index].after.is_some() {
+                deletion_page.unwrap_or(index)
+            } else {
+                index
+            };
+            let row = &mut rows[landing];
+            let seam = row.after.map_or(0.0, |page| {
+                let height = after_pages[page].frame.height().to_pt();
+                deletion_seam(page, height, preceding, following)
+            });
+            row.edits.push(Edit {
+                before: before_marks,
+                after: after_marks,
+                seam,
+            });
+        }
+    }
+}
+
+fn take_page(tokens: &mut IntoIter<Token>, remaining: &mut usize, page: usize) -> Vec<Token> {
+    let count = tokens
+        .as_slice()
+        .iter()
+        .take(*remaining)
+        .take_while(|token| token.page == page)
+        .count();
+    *remaining -= count;
+    tokens.by_ref().take(count).collect()
+}
+
+fn deletion_seam(
+    page: usize,
+    height: f64,
+    preceding: Option<(usize, RectPt)>,
+    following: Option<(usize, RectPt)>,
+) -> f64 {
+    if !height.is_finite() || height <= 0.0 {
+        return 0.0;
+    }
+    let preceding = preceding
+        .filter(|(index, _)| *index == page)
+        .map(|(_, rect)| rect);
+    let following = following
+        .filter(|(index, _)| *index == page)
+        .map(|(_, rect)| rect);
+    let y = match (preceding, following) {
+        (Some(before), Some(after)) if before.y + before.height <= after.y => {
+            (before.y + before.height).midpoint(after.y)
+        }
+        (Some(before), Some(after)) => before.y.min(after.y),
+        (Some(before), None) => before.y + before.height,
+        (None, Some(after)) => after.y,
+        (None, None) => 0.0,
+    };
+    y.clamp(0.0, height)
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+    use std::cell::Cell;
+    use typst::{
+        foundations::{Content, Smart},
+        layout::{Abs, Frame, FrameItem, Point, Size},
+        visualize::{Color, Geometry},
+    };
+    use typst_syntax::Source;
+
+    fn page(widths: &[f64], span: Span) -> Page {
+        let mut frame = Frame::hard(Size::new(Abs::pt(100.0), Abs::pt(100.0)));
+        for (index, width) in widths.iter().enumerate() {
+            let shape = Geometry::Rect(Size::new(Abs::pt(*width), Abs::pt(4.0)));
+            frame.push(
+                Point::new(Abs::pt(2.0), Abs::pt(10.0 + 10.0 * index as f64)),
+                FrameItem::Shape(shape.filled(Color::BLACK), span),
+            );
+        }
+        Page {
+            frame,
+            fill: Smart::Auto,
+            bleed: Default::default(),
+            numbering: None,
+            supplement: Content::empty(),
+            number: 1,
+        }
+    }
+
+    fn document(pages: &[&[f64]]) -> PagedDocument {
+        PagedDocument::new(
+            pages
+                .iter()
+                .map(|widths| page(widths, Span::detached()))
+                .collect(),
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn three_thousand_pages_resolve_only_the_middle_edit() {
+        let source = Source::detached("The shape");
+        let edited = source.root().span();
+        let unchanged = source.root().children().next().expect("text node").span();
+        assert_ne!(edited, unchanged);
+        let original = page(&[8.0], unchanged);
+        let before_edit = page(&[10.0], edited);
+        let after_edit = page(&[12.0], edited);
+        let make_document = |middle: &Page| {
+            PagedDocument::new(
+                (1..=3_000)
+                    .map(|page| if page == 1_500 { middle } else { &original })
+                    .cloned()
+                    .collect(),
+                Default::default(),
+            )
+        };
+        let path = PathBuf::from("main.typ");
+        let calls = Cell::new(0);
+        let resolve = |span| {
+            assert_eq!(span, edited);
+            calls.set(calls.get() + 1);
+            Some((path.clone(), 0..9))
+        };
+        let hunks = [SourceHunkRef {
+            path: path.clone(),
+            hunk_id: 1,
+            baseline_utf8: 0..9,
+            current_utf8: 0..9,
+        }];
+        let plan = frame_diff(
+            &make_document(&before_edit),
+            &make_document(&after_edit),
+            &hunks,
+            &resolve,
+            &resolve,
+        );
+        assert_eq!(plan.pages.len(), 3_000);
+        assert_eq!(plan.side_by_side.len(), 3_000);
+        assert_eq!(
+            (plan.change_count, plan.added_marks, plan.deleted_marks),
+            (1, 1, 1)
+        );
+        assert_eq!(calls.get(), 2);
+        for (index, (page, pair)) in plan.pages.iter().zip(&plan.side_by_side).enumerate() {
+            let physical = Some(index as u32 + 1);
+            assert_eq!(
+                (
+                    page.after_page_1based,
+                    pair.before_page_1based,
+                    pair.after_page_1based
+                ),
+                (physical, physical, physical)
+            );
+            let marks = usize::from(index == 1_499);
+            assert_eq!(
+                (pair.before_marks.len(), pair.after_marks.len()),
+                (marks, marks)
+            );
+        }
+    }
+
+    #[test]
+    fn inserted_and_removed_pages_keep_the_equal_suffix_paired() {
+        let shorter = document(&[&[8.0], &[12.0], &[16.0]]);
+        let longer = document(&[&[8.0], &[10.0], &[12.0], &[16.0]]);
+        let insert = frame_diff(&shorter, &longer, &[], &|_| None, &|_| None);
+        let delete = frame_diff(&longer, &shorter, &[], &|_| None, &|_| None);
+        let pairs = |plan: &FrameDiffPlan| {
+            plan.side_by_side
+                .iter()
+                .map(|pair| (pair.before_page_1based, pair.after_page_1based))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs(&insert),
+            [
+                (Some(1), Some(1)),
+                (None, Some(2)),
+                (Some(2), Some(3)),
+                (Some(3), Some(4))
+            ]
+        );
+        assert_eq!(
+            pairs(&delete),
+            [
+                (Some(1), Some(1)),
+                (Some(2), None),
+                (Some(3), Some(2)),
+                (Some(4), Some(3))
+            ]
+        );
+        assert_eq!((insert.added_marks, insert.deleted_marks), (1, 0));
+        assert_eq!((delete.added_marks, delete.deleted_marks), (0, 1));
+    }
+
+    #[test]
+    fn reflow_across_pages_keeps_equal_marks_out_of_the_diff() {
+        let before = document(&[&[8.0, 12.0], &[16.0]]);
+        let after = document(&[&[8.0], &[12.0, 16.0]]);
+        let plan = frame_diff(&before, &after, &[], &|_| None, &|_| None);
+        assert_eq!(
+            (plan.change_count, plan.added_marks, plan.deleted_marks),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_removed_empty_page_stays_explicit_without_marks() {
+        let before = document(&[&[8.0], &[]]);
+        let after = document(&[&[8.0]]);
+        let plan = frame_diff(&before, &after, &[], &|_| None, &|_| None);
+        assert_eq!(plan.pages.len(), 2);
+        let removed = &plan.side_by_side[1];
+        assert_eq!(
+            (removed.before_page_1based, removed.after_page_1based),
+            (Some(2), None)
+        );
+        assert_eq!((plan.added_marks, plan.deleted_marks), (0, 0));
+        assert_eq!(plan.change_count, 1);
+        let no_pages = document(&[]);
+        let no_changes = frame_diff(&no_pages, &no_pages, &[], &|_| None, &|_| None);
+        assert!(no_changes.pages.is_empty() && no_changes.side_by_side.is_empty());
+    }
+
+    #[test]
+    fn deletion_follows_equal_neighbors_while_keeping_its_old_page() {
+        let before = document(&[&[8.0, 12.0, 16.0], &[20.0, 24.0]]);
+        let after = document(&[&[28.0, 32.0], &[8.0, 16.0, 20.0, 24.0]]);
+        let plan = frame_diff(&before, &after, &[], &|_| None, &|_| None);
+        assert_eq!((plan.added_marks, plan.deleted_marks), (2, 1));
+        assert_eq!(plan.side_by_side[0].before_marks.len(), 1);
+        assert!(plan.side_by_side[1].before_marks.is_empty());
+        assert!(matches!(
+            plan.pages[1].bands.as_slice(),
+            [
+                PageBand::Untouched { y1_pt: 17.0, .. },
+                PageBand::Change {
+                    before: Some(BandSlice { page_1based: 1, .. }),
+                    after: None,
+                    ..
+                },
+                PageBand::Untouched { y0_pt: 17.0, .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn leading_and_trailing_deletions_follow_their_only_equal_neighbor() {
+        for (before, after, after_index, old_page, seam) in [
+            (
+                document(&[&[12.0, 8.0], &[20.0, 24.0]]),
+                document(&[&[], &[8.0, 20.0, 24.0]]),
+                1,
+                1,
+                10.0,
+            ),
+            (
+                document(&[&[8.0], &[12.0, 16.0]]),
+                document(&[&[8.0, 12.0], &[]]),
+                0,
+                2,
+                24.0,
+            ),
+        ] {
+            let plan = frame_diff(&before, &after, &[], &|_| None, &|_| None);
+            assert_eq!((plan.added_marks, plan.deleted_marks), (0, 1));
+            assert!(matches!(
+                plan.pages[after_index].bands.as_slice(),
+                [
+                    PageBand::Untouched { y1_pt, .. },
+                    PageBand::Change {
+                        before: Some(BandSlice { page_1based, .. }),
+                        after: None,
+                        ..
+                    },
+                    PageBand::Untouched { y0_pt, .. },
+                ] if *y1_pt == seam && *y0_pt == seam && *page_1based == old_page
+            ));
+        }
+    }
+
+    #[test]
+    fn deletion_seam_avoids_bisecting_retained_marks() {
+        let rect = |y| RectPt {
+            x: 2.0,
+            y,
+            width: 8.0,
+            height: 6.0,
+        };
+        let previous = Some((1, rect(10.0)));
+        assert_eq!(
+            deletion_seam(1, 40.0, previous, Some((1, rect(20.0)))),
+            18.0
+        );
+        assert_eq!(
+            deletion_seam(1, 40.0, previous, Some((1, rect(11.0)))),
+            10.0
+        );
+        assert_eq!(deletion_seam(1, 13.0, previous, None), 13.0);
+        assert_eq!(deletion_seam(1, -1.0, previous, None), 0.0);
+    }
+}

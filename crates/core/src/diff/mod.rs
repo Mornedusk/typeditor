@@ -1,9 +1,15 @@
-//! Exact text patches, independently revertible hunks, and compile-safe Typst redlines.
+//! Source patches, independently revertible hunks, Typst redlines, and visual
+//! comparison plans for compiled Typst pages.
 
 mod blocks;
+mod frame_diff;
 mod inline;
 mod patch;
 
+pub use frame_diff::{
+    BandHunkLink, BandSlice, DiffPagePlan, FrameDiffPlan, PageBand, RectPt, SideBySidePair,
+    SourceHunkRef, SpanResolver, VisualMark, VisualMarkKind, frame_diff,
+};
 #[cfg(feature = "vfs")]
 pub(crate) use patch::trim_equal_bytes;
 pub use patch::{AppliedDiffHunk, TextPatchEdit, applied_hunks, minimal_text_edits};

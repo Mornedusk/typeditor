@@ -1,0 +1,744 @@
+use super::*;
+use crate::{
+    contracts::{FrozenWorld, ProjectConfig},
+    vfs::{OverlayWorld, Vfs},
+};
+use std::{fs, ops::Range, path::PathBuf};
+use typst::{
+    World, WorldExt,
+    layout::{Frame, FrameItem, Point, Rect},
+};
+use typst_layout::PagedDocument;
+use typst_syntax::{Source, Span};
+
+const PAGE: &str = "#set page(width: 240pt, height: 180pt, margin: 20pt)\n\
+    #set text(font: \"Libertinus Serif\", fallback: false, size: 11pt)\n";
+
+struct Project {
+    vfs: Vfs,
+    _dir: tempfile::TempDir,
+}
+
+struct Compiled {
+    doc: PagedDocument,
+    world: OverlayWorld,
+}
+
+impl Project {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().expect("temporary project");
+        fs::write(dir.path().join("main.typ"), "").expect("entrypoint");
+        for (name, contents) in files {
+            fs::write(dir.path().join(name), contents).expect("fixture file");
+        }
+        let vfs = Vfs::with_system_fonts(ProjectConfig::new(dir.path(), "main.typ"), false)
+            .expect("VFS with embedded fonts");
+        Self { vfs, _dir: dir }
+    }
+
+    fn compile(&self, main: &str) -> Compiled {
+        self.compile_with(main, &[])
+    }
+
+    fn compile_with(&self, main: &str, files: &[(&str, &str)]) -> Compiled {
+        let main_id = self.vfs.main();
+        let sources = std::iter::once((main_id, Source::new(main_id, main.into())))
+            .chain(files.iter().map(|(name, input)| {
+                let id = self.vfs.file_id(*name).expect("fixture file ID");
+                (id, Source::new(id, (*input).into()))
+            }))
+            .collect();
+        let world = OverlayWorld::new(self.vfs.freeze_latest(), sources, None);
+        let doc = typst::compile::<PagedDocument>(&world)
+            .output
+            .unwrap_or_else(|diagnostics| panic!("Typst fixture failed: {diagnostics:?}"));
+        Compiled { doc, world }
+    }
+}
+
+fn resolve(world: &OverlayWorld, span: Span) -> Option<(PathBuf, Range<usize>)> {
+    Some((world.path_for(span.id()?)?, world.range(span)?))
+}
+
+fn compare(before: &Compiled, after: &Compiled, hunks: &[SourceHunkRef]) -> FrameDiffPlan {
+    let plan = frame_diff(
+        &before.doc,
+        &after.doc,
+        hunks,
+        &|span| resolve(&before.world, span),
+        &|span| resolve(&after.world, span),
+    );
+    assert_plan(&plan, &before.doc, &after.doc);
+    plan
+}
+
+fn near(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
+}
+
+fn assert_plan(plan: &FrameDiffPlan, before: &PagedDocument, after: &PagedDocument) {
+    let mut after_pages = Vec::new();
+    let mut ids = Vec::new();
+    let (mut removed, mut added) = (0, 0);
+    for page in &plan.pages {
+        let height = page.after_page_1based.map(|number| {
+            after_pages.push(number);
+            let frame = &after.pages()[number as usize - 1].frame;
+            near(page.width_pt, frame.width().to_pt());
+            frame.height().to_pt()
+        });
+        let mut next_y = 0.0;
+        for band in &page.bands {
+            match band {
+                PageBand::Untouched {
+                    after_page_1based,
+                    y0_pt,
+                    y1_pt,
+                } => {
+                    assert_eq!(Some(*after_page_1based), page.after_page_1based);
+                    assert_eq!(*y0_pt, next_y);
+                    assert!(y1_pt > y0_pt);
+                    next_y = *y1_pt;
+                }
+                PageBand::Change {
+                    band_id,
+                    before: old,
+                    after: new,
+                    ..
+                } => {
+                    ids.push(*band_id);
+                    assert!(old.is_some() || new.is_some());
+                    for (slice, document) in [(old, before), (new, after)] {
+                        if let Some(slice) = slice {
+                            let frame = &document.pages()[slice.page_1based as usize - 1].frame;
+                            assert!(slice.y0_pt >= 0.0 && slice.y1_pt <= frame.height().to_pt());
+                            assert!(slice.y0_pt <= slice.y1_pt);
+                            for mark in &slice.marks {
+                                assert!(mark.rect_pt.x.is_finite() && mark.rect_pt.y.is_finite());
+                                assert!(mark.rect_pt.width > 0.0 && mark.rect_pt.height > 0.0);
+                                assert!(mark.rect_pt.y + 0.01 >= slice.y0_pt);
+                                assert!(bottom(mark) <= slice.y1_pt + 0.01);
+                            }
+                        }
+                    }
+                    if let Some(slice) = old {
+                        removed += slice.marks.len();
+                    }
+                    if let Some(slice) = new {
+                        assert_eq!(Some(slice.page_1based), page.after_page_1based);
+                        assert_eq!(slice.y0_pt, next_y);
+                        next_y = slice.y1_pt;
+                        added += slice.marks.len();
+                    }
+                }
+            }
+        }
+        if let Some(height) = height {
+            assert_eq!(next_y, height);
+        }
+    }
+    assert_eq!(
+        after_pages,
+        (1..=after.pages().len() as u32).collect::<Vec<_>>()
+    );
+    assert_eq!(ids, (1..=ids.len() as u64).collect::<Vec<_>>());
+    assert_eq!(plan.change_count, ids.len());
+    assert_eq!((plan.deleted_marks, plan.added_marks), (removed, added));
+
+    for (document, old_side) in [(before, true), (after, false)] {
+        let mut pages = Vec::new();
+        for pair in &plan.side_by_side {
+            let (number, marks) = if old_side {
+                (pair.before_page_1based, &pair.before_marks)
+            } else {
+                (pair.after_page_1based, &pair.after_marks)
+            };
+            if let Some(number) = number {
+                pages.push(number);
+                let mut remaining = marks.iter().collect::<Vec<_>>();
+                for band in plan.pages.iter().flat_map(|page| &page.bands) {
+                    if let PageBand::Change { before, after, .. } = band {
+                        let slice = if old_side { before } else { after };
+                        if let Some(slice) =
+                            slice.as_ref().filter(|slice| slice.page_1based == number)
+                        {
+                            for mark in &slice.marks {
+                                let index = remaining
+                                    .iter()
+                                    .position(|candidate| *candidate == mark)
+                                    .expect("change-band mark is present on its side-by-side page");
+                                remaining.swap_remove(index);
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    remaining.is_empty(),
+                    "extra side-by-side marks on page {number}"
+                );
+            } else {
+                assert!(marks.is_empty());
+            }
+        }
+        assert_eq!(
+            pages,
+            (1..=document.pages().len() as u32).collect::<Vec<_>>()
+        );
+    }
+}
+
+fn marks(plan: &FrameDiffPlan, old_side: bool) -> Vec<&VisualMark> {
+    plan.side_by_side
+        .iter()
+        .flat_map(|pair| {
+            if old_side {
+                &pair.before_marks
+            } else {
+                &pair.after_marks
+            }
+        })
+        .collect()
+}
+
+fn bottom(mark: &VisualMark) -> f64 {
+    mark.rect_pt.y + mark.rect_pt.height
+}
+
+fn contains(mark: &VisualMark, point: Point) -> bool {
+    let (x, y) = (point.x.to_pt(), point.y.to_pt());
+    let rect = &mark.rect_pt;
+    rect.x <= x && x <= rect.x + rect.width && rect.y <= y && y <= bottom(mark)
+}
+
+fn assert_untouched(plan: &FrameDiffPlan, after: &PagedDocument) {
+    assert_eq!(
+        (plan.change_count, plan.added_marks, plan.deleted_marks),
+        (0, 0, 0)
+    );
+    assert_eq!(plan.pages.len(), after.pages().len());
+    for (index, page) in plan.pages.iter().enumerate() {
+        let [
+            PageBand::Untouched {
+                after_page_1based,
+                y0_pt,
+                y1_pt,
+            },
+        ] = page.bands.as_slice()
+        else {
+            panic!("page {} should have one untouched band", index + 1);
+        };
+        assert_eq!(*after_page_1based, index as u32 + 1);
+        near(*y0_pt, 0.0);
+        near(*y1_pt, after.pages()[index].frame.height().to_pt());
+        assert_eq!(
+            plan.side_by_side[index].before_page_1based,
+            Some(*after_page_1based)
+        );
+        assert_eq!(
+            plan.side_by_side[index].after_page_1based,
+            Some(*after_page_1based)
+        );
+    }
+}
+
+struct GlyphProbe<'a> {
+    text: &'a str,
+    span: (Span, u16),
+    line_y: f64,
+    ink: Rect,
+    logical: Rect,
+}
+
+impl GlyphProbe<'_> {
+    fn center(&self) -> Point {
+        (self.ink.min + self.ink.max) / 2.0
+    }
+}
+
+fn positioned<'a>(frame: &'a Frame, origin: Point, visit: &mut impl FnMut(Point, &'a FrameItem)) {
+    for (position, item) in frame.items() {
+        let position = origin + *position;
+        match item {
+            FrameItem::Group(group) => {
+                assert!(
+                    group.transform.is_identity(),
+                    "fixture must use translation-only groups"
+                );
+                positioned(&group.frame, position, visit);
+            }
+            _ => visit(position, item),
+        }
+    }
+}
+
+fn glyphs(page: &Frame) -> Vec<GlyphProbe<'_>> {
+    let mut result = Vec::new();
+    positioned(page, Point::zero(), &mut |position, item| {
+        if let FrameItem::Text(run) = item {
+            let mut pen = position;
+            let mut single = run.clone();
+            single.glyphs.clear();
+            let metrics = run.font.metrics();
+            for glyph in &run.glyphs {
+                let text = &run.text[glyph.range()];
+                if !text.chars().all(char::is_whitespace) {
+                    single.glyphs.push(glyph.clone());
+                    let ink = single.bbox();
+                    let width = single.width();
+                    single.glyphs.clear();
+                    assert!(ink.min.x.to_pt().is_finite() && ink.max.y.to_pt().is_finite());
+                    assert!(width.to_pt() > 0.0, "fixture uses advancing glyphs");
+                    let baseline =
+                        pen + Point::new(glyph.x_offset.at(run.size), -glyph.y_offset.at(run.size));
+                    result.push(GlyphProbe {
+                        text,
+                        span: glyph.span,
+                        line_y: pen.y.to_pt(),
+                        ink: Rect::new(ink.min.min(ink.max) + pen, ink.min.max(ink.max) + pen),
+                        logical: Rect::new(
+                            Point::new(baseline.x, baseline.y - metrics.ascender.at(run.size)),
+                            Point::new(
+                                baseline.x + width,
+                                baseline.y - metrics.descender.at(run.size),
+                            ),
+                        ),
+                    });
+                }
+                pen.x += glyph.x_advance.at(run.size);
+                pen.y -= glyph.y_advance.at(run.size);
+            }
+        }
+    });
+    result
+}
+
+fn assert_glyph_boxes(
+    side: &[&VisualMark],
+    probes: &[GlyphProbe<'_>],
+    changed: impl Fn(&GlyphProbe<'_>) -> bool,
+    boxes: usize,
+) {
+    assert_eq!(side.len(), boxes, "number of separate glyph rectangles");
+    for mark in side {
+        assert!(matches!(mark.kind, VisualMarkKind::Glyph));
+        let covered: Vec<_> = probes
+            .iter()
+            .filter(|g| contains(mark, g.center()))
+            .collect();
+        assert!(!covered.is_empty(), "a mark must cover visible glyph ink");
+        assert!(
+            covered.iter().all(|g| changed(g)),
+            "a mark covers an unchanged glyph"
+        );
+        let mut logical = covered[0].logical;
+        for glyph in &covered[1..] {
+            logical = Rect::new(
+                logical.min.min(glyph.logical.min),
+                logical.max.max(glyph.logical.max),
+            );
+        }
+        near(mark.rect_pt.x, logical.min.x.to_pt());
+        near(mark.rect_pt.y, logical.min.y.to_pt());
+        near(mark.rect_pt.width, (logical.max.x - logical.min.x).to_pt());
+        near(mark.rect_pt.height, (logical.max.y - logical.min.y).to_pt());
+    }
+    assert!(
+        probes.iter().any(&changed),
+        "expected glyphs exist in the fixture"
+    );
+    for glyph in probes.iter().filter(|g| changed(g)) {
+        assert_eq!(
+            side.iter().filter(|m| contains(m, glyph.center())).count(),
+            1,
+            "glyph {:?}",
+            glyph.text
+        );
+    }
+}
+
+fn byte_range(text: &str, fragment: &str) -> Range<usize> {
+    let start = text
+        .find(fragment)
+        .expect("source contains fixture fragment");
+    start..start + fragment.len()
+}
+
+#[test]
+fn identical_multipage_and_empty_documents_are_untouched() {
+    let project = Project::new(&[]);
+    for (body, pages) in [
+        ("Alpha\n#pagebreak()\nBeta\n#pagebreak()\nGamma", 3),
+        ("", 1),
+    ] {
+        let source = format!("{PAGE}{body}");
+        let before = project.compile(&source);
+        let after = project.compile(&source);
+        assert_eq!(after.doc.pages().len(), pages);
+        assert_untouched(&compare(&before, &after, &[]), &after.doc);
+    }
+}
+
+#[test]
+fn ctexart_show_edit_links_only_the_exact_file_and_byte_range() {
+    let template = r#"#let ctexart(title: [], abstract: [], body) = {
+  align(center)[#text(size: 16pt, weight: "bold")[#title]]
+  v(10pt)
+  abstract
+  v(10pt)
+  body
+}
+
+#show: ctexart.with(title: [螺旋波研究], abstract: [实验获得低密度稳定放电。])
+正文比较不同运转条件。
+"#;
+    let revised = template.replace("低密", "高压");
+    let main = format!("{PAGE}#include \"paper.typ\"");
+    let project = Project::new(&[("paper.typ", template)]);
+    let before = project.compile_with(&main, &[("paper.typ", template)]);
+    let after = project.compile_with(&main, &[("paper.typ", &revised)]);
+    let paper = project.vfs.file_id("paper.typ").expect("paper file ID");
+    let path = after.world.path_for(paper).expect("paper file path");
+    let old_range = byte_range(template, "低密");
+    let new_range = byte_range(&revised, "高压");
+    let hunks = [
+        SourceHunkRef {
+            path: after.world.path_for(after.world.main()).expect("main path"),
+            hunk_id: 12,
+            baseline_utf8: old_range.clone(),
+            current_utf8: new_range.clone(),
+        },
+        SourceHunkRef {
+            path: path.clone(),
+            hunk_id: 13,
+            baseline_utf8: byte_range(template, "度"),
+            current_utf8: byte_range(&revised, "度"),
+        },
+        SourceHunkRef {
+            path: path.clone(),
+            hunk_id: 14,
+            baseline_utf8: old_range.clone(),
+            current_utf8: new_range.clone(),
+        },
+    ];
+    let plan = compare(&before, &after, &hunks);
+    let [
+        PageBand::Untouched { .. },
+        PageBand::Change {
+            before: Some(old_slice),
+            after: Some(new_slice),
+            hunks,
+            ..
+        },
+        PageBand::Untouched { .. },
+    ] = plan.pages[0].bands.as_slice()
+    else {
+        panic!("abstract edit should remain between untouched page bands");
+    };
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].hunk_id, 14);
+    assert_eq!(hunks[0].path, path);
+    assert_eq!(hunks[0].line_hint_utf8, new_range.start);
+    for (document, slice, expected, bytes) in [
+        (&before, old_slice, "低密", old_range),
+        (&after, new_slice, "高压", new_range),
+    ] {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let selected = |glyph: &GlyphProbe<'_>| expected.contains(glyph.text);
+        let mut offsets = Vec::new();
+        for glyph in probes.iter().filter(|glyph| selected(glyph)) {
+            let (span, offset) = glyph.span;
+            let (glyph_path, range) =
+                resolve(&document.world, span).expect("real abstract source span");
+            assert_eq!(glyph_path, path);
+            offsets.push(range.start + usize::from(offset));
+        }
+        assert_eq!(offsets, [bytes.start, bytes.start + "低".len()]);
+        let [mark] = slice.marks.as_slice() else {
+            panic!("two adjacent abstract glyphs must form one mark");
+        };
+        assert_glyph_boxes(&[mark], &probes, selected, 1);
+        near(slice.y0_pt, mark.rect_pt.y - 4.0);
+        near(slice.y1_pt, bottom(mark) + 4.0);
+    }
+}
+
+#[test]
+fn naturally_wrapped_chinese_replacement_has_one_box_per_affected_line() {
+    let project = Project::new(&[]);
+    let sample = project.compile(&format!("{PAGE}#set text(lang: \"zh\")\n甲甲"));
+    let sample = glyphs(&sample.doc.pages()[0].frame);
+    let [first, second] = sample.as_slice() else {
+        panic!("expected two embedded-font glyphs");
+    };
+    let advance = (second.ink.min.x - first.ink.min.x).to_pt();
+    assert!(advance > 0.0);
+    let prefix = "实验数据表明";
+    let old = "温度变化影响表面颗粒运动速度以及气体流量还改变材料沉积速率";
+    let new = "磁场强弱决定内部离子迁移方向同时压力分布能控制装置工作状态";
+    let suffix = "这一结论经过多次复核确认";
+    assert_eq!(old.chars().count(), 29);
+    assert_eq!(new.chars().count(), 29);
+    let compile = |middle| {
+        project.compile(&format!(
+            "{PAGE}#set text(lang: \"zh\")\n#set page(width: {}pt)\n{prefix}{middle}{suffix}",
+            40.0 + advance * 12.2,
+        ))
+    };
+    let before = compile(old);
+    let after = compile(new);
+    let plan = compare(&before, &after, &[]);
+    for (document, old_side) in [(&before, true), (&after, false)] {
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let start = prefix.chars().count();
+        let changed = &probes[start..start + old.chars().count()];
+        let mut lines = vec![1];
+        for pair in changed.windows(2) {
+            if pair[1].line_y > pair[0].line_y + 0.01 {
+                lines.push(1);
+            } else {
+                *lines.last_mut().expect("current line") += 1;
+            }
+        }
+        assert_eq!(
+            lines,
+            [6, 12, 11],
+            "replacement spans a half line and two subsequent lines"
+        );
+        let selected =
+            |glyph: &GlyphProbe<'_>| changed.iter().any(|item| std::ptr::eq(item, glyph));
+        assert_glyph_boxes(&marks(&plan, old_side), &probes, selected, 3);
+    }
+}
+
+fn source_selects(glyph: &GlyphProbe<'_>, document: &Compiled, bytes: &Range<usize>) -> bool {
+    let (span, offset) = glyph.span;
+    document.world.range(span).is_some_and(|range| {
+        span.id() == Some(document.world.main())
+            && bytes.contains(&(range.start + usize::from(offset)))
+    })
+}
+
+#[test]
+fn cases_keep_separate_marks_for_each_branch_and_a_clear_gap() {
+    let project = Project::new(&[]);
+    let old = format!("{PAGE}$ f(x) = cases(x^2 \"if\" x >= 0, -x \"if\" x < 0) $");
+    let new = old.replace("x^2", "x^3").replace("-x", "-y");
+    let before = project.compile(&old);
+    let after = project.compile(&new);
+    let plan = compare(&before, &after, &[]);
+    for (document, old_side, source, exponent, argument) in [
+        (&before, true, &old, "^2", "-x"),
+        (&after, false, &new, "^3", "-y"),
+    ] {
+        let exponent = byte_range(source, exponent);
+        let exponent = exponent.start + 1..exponent.end;
+        let argument = byte_range(source, argument);
+        let variable = argument.start + 1..argument.end;
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let selected = |glyph: &GlyphProbe<'_>| {
+            source_selects(glyph, document, &exponent) || source_selects(glyph, document, &variable)
+        };
+        assert_eq!(probes.iter().filter(|g| selected(g)).count(), 2);
+        let mut boxes = marks(&plan, old_side);
+        assert_glyph_boxes(&boxes, &probes, selected, 2);
+        boxes.sort_by(|a, b| a.rect_pt.y.total_cmp(&b.rect_pt.y));
+        assert!(
+            bottom(boxes[0]) < boxes[1].rect_pt.y,
+            "cases branches must leave a vertical gap"
+        );
+    }
+}
+
+#[test]
+fn summation_marks_only_the_upper_limit() {
+    let project = Project::new(&[]);
+    let old = format!("{PAGE}$ sum_(i=1)^N i $");
+    let new = old.replace("^N", "^M");
+    let before = project.compile(&old);
+    let after = project.compile(&new);
+    let plan = compare(&before, &after, &[]);
+    for (document, old_side, source, limit) in
+        [(&before, true, &old, "^N"), (&after, false, &new, "^M")]
+    {
+        let limit = byte_range(source, limit);
+        let bytes = limit.start + 1..limit.end;
+        let probes = glyphs(&document.doc.pages()[0].frame);
+        let selected = |glyph: &GlyphProbe<'_>| source_selects(glyph, document, &bytes);
+        assert_eq!(probes.iter().filter(|g| selected(g)).count(), 1);
+        assert_glyph_boxes(&marks(&plan, old_side), &probes, selected, 1);
+    }
+}
+
+#[test]
+fn tables_and_matrices_mark_only_the_changed_cell_glyph() {
+    let project = Project::new(&[]);
+    for body in [
+        "#table(columns: (60pt, 60pt, 60pt), [Alpha], [Beta], [Gamma], [Delta], [R7Q], [Omega])",
+        "$ mat(1, 2; 7, 4) $",
+    ] {
+        let before = project.compile(&format!("{PAGE}{body}"));
+        let after = project.compile(&format!("{PAGE}{}", body.replace('7', "8")));
+        let plan = compare(&before, &after, &[]);
+        for (document, old_side, expected) in [(&before, true, "7"), (&after, false, "8")] {
+            let probes = glyphs(&document.doc.pages()[0].frame);
+            assert_glyph_boxes(&marks(&plan, old_side), &probes, |g| g.text == expected, 1);
+        }
+    }
+}
+
+const RED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="red"/></svg>"#;
+const BLUE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><circle cx="32" cy="16" r="15" fill="blue"/></svg>"#;
+
+fn image_rect(document: &Compiled) -> Rect {
+    let mut images = Vec::new();
+    positioned(
+        &document.doc.pages()[0].frame,
+        Point::zero(),
+        &mut |position, item| {
+            if let FrameItem::Image(_, size, _) = item {
+                images.push(Rect::new(position, position + Point::new(size.x, size.y)));
+            }
+        },
+    );
+    let [image] = images.as_slice() else {
+        panic!("expected one real embedded image");
+    };
+    *image
+}
+
+fn assert_image(mark: &VisualMark, image: Rect) {
+    assert!(matches!(mark.kind, VisualMarkKind::Image));
+    near(mark.rect_pt.x, image.min.x.to_pt());
+    near(mark.rect_pt.y, image.min.y.to_pt());
+    near(mark.rect_pt.width, (image.max.x - image.min.x).to_pt());
+    near(mark.rect_pt.height, (image.max.y - image.min.y).to_pt());
+}
+
+#[test]
+fn embedded_svg_replacement_and_removal_keep_exact_rectangles_and_seam() {
+    let project = Project::new(&[("red.svg", RED_SVG), ("blue.svg", BLUE_SVG)]);
+    let red = format!("{PAGE}AAAA\n\n#image(\"red.svg\", width: 64pt)\n\nZZZZ");
+    let blue = red.replace("red.svg", "blue.svg");
+    let no_image = format!("{PAGE}AAAA\n\nZZZZ");
+    let before = project.compile(&red);
+    let after = project.compile(&blue);
+    let replacement = compare(&before, &after, &[]);
+    for (document, old_side) in [(&before, true), (&after, false)] {
+        let side = marks(&replacement, old_side);
+        let [mark] = side.as_slice() else {
+            panic!("expected one image replacement mark");
+        };
+        assert_image(mark, image_rect(document));
+    }
+
+    let after = project.compile(&no_image);
+    let deletion = compare(&before, &after, &[]);
+    let [
+        PageBand::Untouched { y1_pt: upper, .. },
+        PageBand::Change {
+            before: Some(slice),
+            after: None,
+            ..
+        },
+        PageBand::Untouched { y0_pt: lower, .. },
+    ] = deletion.pages[0].bands.as_slice()
+    else {
+        panic!("expected a before-only image at the seam of untouched content");
+    };
+    let [mark] = slice.marks.as_slice() else {
+        panic!("expected one deleted image");
+    };
+    assert_image(mark, image_rect(&before));
+    assert_eq!(*upper, *lower);
+    let probes = glyphs(&after.doc.pages()[0].frame);
+    let preceding = probes
+        .iter()
+        .filter(|g| g.text == "A")
+        .map(|g| g.logical.max.y.to_pt())
+        .reduce(f64::max)
+        .expect("preceding text");
+    let following = probes
+        .iter()
+        .filter(|g| g.text == "Z")
+        .map(|g| g.logical.min.y.to_pt())
+        .reduce(f64::min)
+        .expect("following text");
+    assert!(preceding < following);
+    near(*upper, preceding.midpoint(following));
+}
+
+#[test]
+fn real_pagination_reflow_marks_only_the_inserted_paragraph() {
+    let project = Project::new(&[]);
+    let setup = format!(
+        "{PAGE}#set page(height: 100pt, margin: 10pt)\n#set block(spacing: 0pt, breakable: false)\n"
+    );
+    let old = format!(
+        "{setup}#block(height: 24pt)[AAAA]\n#block(height: 24pt)[BBBB]\n#block(height: 24pt)[CCCC]\n#block(height: 24pt)[DDDD]"
+    );
+    let new = old.replace(
+        "#block(height: 24pt)[CCCC]",
+        "#block(height: 24pt)[WWWW]\n#block(height: 24pt)[CCCC]",
+    );
+    let before = project.compile(&old);
+    let after = project.compile(&new);
+    let assert_text = |doc: &Compiled, page: usize, expected: &str| {
+        let probes = glyphs(&doc.doc.pages()[page - 1].frame);
+        assert_eq!(probes.iter().map(|g| g.text).collect::<String>(), expected);
+    };
+    assert_eq!(before.doc.pages().len(), 2);
+    assert_eq!(after.doc.pages().len(), 2);
+    assert_text(&before, 1, "AAAABBBBCCCC");
+    assert_text(&before, 2, "DDDD");
+    assert_text(&after, 1, "AAAABBBBWWWW");
+    assert_text(&after, 2, "CCCCDDDD");
+
+    let plan = compare(&before, &after, &[]);
+    assert_eq!(plan.change_count, 1);
+    assert_eq!(plan.deleted_marks, 0);
+    let probes = glyphs(&after.doc.pages()[0].frame);
+    assert_glyph_boxes(&marks(&plan, false), &probes, |g| g.text == "W", 1);
+    assert!(matches!(
+        plan.pages[1].bands.as_slice(),
+        [PageBand::Untouched { .. }]
+    ));
+}
+
+#[test]
+fn page_insertion_deletion_and_true_zero_page_documents_are_one_sided() {
+    let project = Project::new(&[]);
+    let one = project.compile(&format!("{PAGE}AAAA"));
+    let two = project.compile(&format!("{PAGE}AAAA\n#pagebreak()\nZZZZ"));
+    let empty = project.compile(PAGE);
+    let zero = Compiled {
+        doc: PagedDocument::new(Default::default(), Default::default()),
+        world: project.compile(PAGE).world,
+    };
+    assert_eq!(one.doc.pages().len(), 1);
+    assert_eq!(two.doc.pages().len(), 2);
+    assert_eq!(empty.doc.pages().len(), 1);
+    assert!(zero.doc.pages().is_empty());
+    assert_untouched(&compare(&zero, &zero, &[]), &zero.doc);
+    for (base, extended, page, expected) in [
+        (&one, &two, 2, "Z"),
+        (&empty, &one, 1, "A"),
+        (&zero, &one, 1, "A"),
+    ] {
+        let probes = glyphs(&extended.doc.pages()[page - 1].frame);
+        for (before, after, old_side) in [(base, extended, false), (extended, base, true)] {
+            let plan = compare(before, after, &[]);
+            assert_eq!(plan.change_count, 1);
+            assert!(marks(&plan, !old_side).is_empty());
+            assert_glyph_boxes(&marks(&plan, old_side), &probes, |g| g.text == expected, 1);
+            if page == 2 {
+                assert!(matches!(
+                    plan.pages[0].bands.as_slice(),
+                    [PageBand::Untouched { .. }, ..]
+                ));
+                let pair = &plan.side_by_side[1];
+                assert_eq!(pair.before_page_1based, old_side.then_some(2));
+                assert_eq!(pair.after_page_1based, (!old_side).then_some(2));
+            }
+        }
+    }
+}

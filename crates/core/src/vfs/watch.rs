@@ -8,6 +8,22 @@ pub struct WatchGuard {
     _watcher: Arc<Mutex<RecommendedWatcher>>,
 }
 
+struct WatchRoots {
+    project: PathBuf,
+    project_key: PathBuf,
+    packages: Vec<PathBuf>,
+}
+
+impl WatchRoots {
+    fn new<'a>(project: &Path, packages: impl Iterator<Item = &'a Path>) -> Self {
+        Self {
+            project: project.to_path_buf(),
+            project_key: disk::key(project),
+            packages: packages.map(disk::key).collect(),
+        }
+    }
+}
+
 /// Missing package directories can be outside the project watcher. Follow
 /// the nearest existing parent until the package root itself can be watched.
 fn watch_packages(
@@ -16,8 +32,9 @@ fn watch_packages(
     watched: &mut HashMap<PathBuf, RecursiveMode>,
 ) -> notify::Result<()> {
     let mut desired = HashMap::new();
+    let project = disk::key(&inner.config.root);
     for root in inner.packages.directories() {
-        if root.starts_with(&inner.config.root) {
+        if disk::key(root).starts_with(&project) {
             continue;
         }
         if root.is_dir() {
@@ -53,6 +70,8 @@ pub(super) struct Batch {
     tree_changed: bool,
 }
 
+const MAX_PENDING_PATHS: usize = 4096;
+
 /// Directory names excluded by project discovery and tree notifications.
 /// This list does not limit explicit compiler inputs.
 pub const IGNORED_TREE_DIRS: &[&str] = &[
@@ -73,8 +92,33 @@ pub const IGNORED_TREE_DIRS: &[&str] = &[
     "build",
 ];
 
-// Compare lexical keys because deleted paths and rename sources no longer
-// exist. Match the Workbench's directory exclusions relative to this root.
+// Paths within the known watch roots already have the right lexical identity,
+// including symlinks whose targets may have changed by the time we see them.
+fn event_key(roots: &WatchRoots, path: &Path) -> PathBuf {
+    let lexical = disk::key(path);
+    if !path.is_absolute()
+        || lexical.starts_with(&roots.project_key)
+        || roots
+            .packages
+            .iter()
+            .any(|root| lexical.starts_with(root) || root.starts_with(&lexical))
+    {
+        return lexical;
+    }
+    // A project alias can contain a symlink that has just changed. Keep its
+    // project-relative name so the index can find the old probe.
+    if let Ok(rebased) = disk::rebase_project_alias(&roots.project, path) {
+        return disk::key(&rebased);
+    }
+    // Notify can report another spelling of the watch path. Resolving the
+    // nearest existing ancestor also handles a deleted or renamed entry.
+    match disk::canonical_missing(path) {
+        Ok(real) => disk::key(&real),
+        Err(_) => lexical,
+    }
+}
+
+// Match the Workbench's directory exclusions relative to the keyed root.
 fn visible_in_tree(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|relative| {
         relative.iter().all(|part| {
@@ -113,20 +157,15 @@ impl Events {
         self.sequence() != seq && self.pending.lock().matches_since(probe, seq)
     }
 
-    fn enqueue(&self, root: &Path, event: notify::Result<Event>) -> bool {
-        let mut batch = self.pending.lock();
-        let seq = self.sequence() + 1;
-        match event {
-            Ok(event) if event.need_rescan() || event.paths.is_empty() => {
-                batch.rescan = Some(seq);
-                batch.paths.clear();
-                batch.tree_changed = true;
-            }
+    fn enqueue(&self, roots: &WatchRoots, event: notify::Result<Event>) -> bool {
+        let (paths, tree_changed, rescan) = match event {
+            Err(_) => (Vec::new(), true, true),
+            Ok(event) if event.need_rescan() || event.paths.is_empty() => (Vec::new(), true, true),
             Ok(event) if matches!(event.kind, EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write)) =>
             {
                 return false;
             }
-            Ok(event) => {
+            Ok(mut event) => {
                 let structural = matches!(
                     event.kind,
                     EventKind::Create(_)
@@ -134,30 +173,33 @@ impl Events {
                         | EventKind::Modify(ModifyKind::Name(_))
                         | EventKind::Any
                 );
-                let overflow = batch.paths.len().saturating_add(event.paths.len()) > 4096;
-                if overflow {
-                    batch.rescan = Some(seq);
-                    batch.paths.clear();
-                }
-                for path in &event.paths {
-                    if overflow && (!structural || batch.tree_changed) {
+                let overflow = event.paths.len() > MAX_PENDING_PATHS;
+                let mut tree_changed = false;
+                for path in &mut event.paths {
+                    if overflow && (!structural || tree_changed) {
                         break;
                     }
-                    let path = disk::key(path);
-                    if structural && !batch.tree_changed && visible_in_tree(root, &path) {
-                        batch.tree_changed = true;
-                    }
+                    let key = event_key(roots, path);
+                    tree_changed =
+                        tree_changed || (structural && visible_in_tree(&roots.project_key, &key));
                     if !overflow {
-                        batch.paths.insert(path, seq);
+                        *path = key;
                     }
                 }
+                (event.paths, tree_changed, overflow)
             }
-            Err(_) => {
-                batch.rescan = Some(seq);
-                batch.paths.clear();
-                batch.tree_changed = true;
-            }
+        };
+        let mut batch = self.pending.lock();
+        let seq = self.sequence() + 1;
+        if rescan || batch.paths.len().saturating_add(paths.len()) > MAX_PENDING_PATHS {
+            batch.rescan = Some(seq);
+            batch.paths.clear();
+        } else {
+            batch
+                .paths
+                .extend(paths.into_iter().map(|path| (path, seq)));
         }
+        batch.tree_changed |= tree_changed;
         self.sequence.store(seq, Ordering::Release);
         true
     }
@@ -285,11 +327,15 @@ impl Vfs {
     pub fn watch(&self) -> Result<WatchGuard, VfsError> {
         let owner = Arc::downgrade(&self.0);
         let callback = owner.clone();
-        let root = disk::key(&self.0.config.root);
+        let roots = Arc::new(WatchRoots::new(
+            &self.0.config.root,
+            self.0.packages.directories(),
+        ));
+        let event_roots = roots.clone();
         let (tx, rx) = bounded(1);
         let mut watcher = notify::recommended_watcher(move |event| {
             if let Some(inner) = callback.upgrade()
-                && inner.events.enqueue(&root, event)
+                && inner.events.enqueue(&event_roots, event)
             {
                 let _ = tx.try_send(());
             }
@@ -311,11 +357,10 @@ impl Vfs {
                         inner.events.tree.lock().notify();
                     }
                     if (batch.rescan.is_some()
-                        || inner.packages.directories().any(|root| {
-                            disk::key(root)
-                                .ancestors()
-                                .any(|p| batch.paths.contains_key(p))
-                        }))
+                        || roots
+                            .packages
+                            .iter()
+                            .any(|root| root.ancestors().any(|p| batch.paths.contains_key(p))))
                         && let Some(watcher) = weak.upgrade()
                         && let Err(error) =
                             watch_packages(&inner, &mut watcher.lock(), &mut watched)
@@ -334,10 +379,12 @@ impl Vfs {
     /// both the old and new path for a rename. Returns the latest target.
     #[cfg(test)]
     pub fn refresh_paths<P: AsRef<Path>>(&self, paths: impl IntoIterator<Item = P>) -> BuildId {
+        let root = &self.0.config.root;
+        let roots = WatchRoots::new(root, self.0.packages.directories());
         let batch = Batch {
             paths: paths
                 .into_iter()
-                .map(|p| (disk::key(&self.0.config.root.join(p)), 1))
+                .map(|p| (event_key(&roots, &root.join(p)), 1))
                 .collect(),
             ..Batch::default()
         };
@@ -684,13 +731,14 @@ mod tests {
     #[test]
     fn tree_filter_distinguishes_external_ignored_and_cross_boundary_events() {
         let events = Events::default();
-        let root = Path::new("target/project");
+        let roots = WatchRoots::new(Path::new("target/project"), std::iter::empty());
+        let root = &roots.project;
         let create = EventKind::Create(CreateKind::Any);
         let remove = EventKind::Remove(RemoveKind::Any);
         let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
         let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
         let batch = |event| {
-            assert!(events.enqueue(root, Ok(event)));
+            assert!(events.enqueue(&roots, Ok(event)));
             std::mem::take(&mut *events.pending.lock())
         };
         for name in IGNORED_TREE_DIRS {
@@ -724,11 +772,53 @@ mod tests {
         assert!(batch(Event::new(rename).add_path(hidden).add_path(visible)).tree_changed);
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn rename_aliases_and_package_ancestors_keep_their_watch_keys() -> io::Result<()> {
+        use super::super::tests::directory_link;
+
+        let dir = tempfile::tempdir()?;
+        let base = canonical_root(dir.path())?;
+        let project = base.join("project");
+        let package_parent = base.join("external");
+        let package = package_parent.join("store");
+        fs::create_dir_all(project.join("store"))?;
+        fs::write(project.join("new.typ"), "new")?;
+        let roots = WatchRoots::new(&project, std::iter::once(package.as_path()));
+        directory_link(&base, Path::new("alias"), Path::new("project"))?;
+        directory_link(&base, Path::new("external"), Path::new("project"))?;
+
+        let events = Events::default();
+        let batch = |event| {
+            assert!(events.enqueue(&roots, Ok(event)));
+            std::mem::take(&mut *events.pending.lock())
+        };
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        let changes = batch(
+            Event::new(rename)
+                .add_path(base.join("alias/old.typ"))
+                .add_path(base.join("alias/new.typ")),
+        );
+        assert!(changes.tree_changed);
+        assert_eq!(changes.paths.len(), 2);
+        for name in ["old.typ", "new.typ"] {
+            assert!(changes.paths.contains_key(&disk::key(&project.join(name))));
+        }
+        for path in [package_parent, package] {
+            let changes =
+                batch(Event::new(EventKind::Create(CreateKind::Any)).add_path(path.clone()));
+            assert!(!changes.tree_changed);
+            assert!(changes.paths.contains_key(&disk::key(&path)));
+        }
+        Ok(())
+    }
+
     #[test]
     fn non_dependency_overlap_does_not_invalidate_a_verified_main() -> Result<(), VfsError> {
         let (dir, vfs) = project("Main");
         let inner = &vfs.0;
         let root = &inner.config.root;
+        let roots = WatchRoots::new(root, inner.packages.directories());
         let notes = dir.path().join("notes.typ");
         fs::write(&notes, "old")?;
         let other = vfs.file_id(&notes)?;
@@ -745,7 +835,7 @@ mod tests {
             let write = EventKind::Modify(ModifyKind::Data(DataChange::Any));
             inner
                 .events
-                .enqueue(root, Ok(Event::new(write).add_path(path.to_owned())))
+                .enqueue(&roots, Ok(Event::new(write).add_path(path.to_owned())))
         };
         assert!(event(root));
         fs::write(&notes, "changed")?;
@@ -764,7 +854,7 @@ mod tests {
 
         // A genuinely overlapping main event is inconclusive, not a
         // transition to an error followed by a second transition to "Main".
-        let path = root.join("main.typ");
+        let path = dir.path().join("main.typ");
         let torn = DiskRead::read_with(inner, main, &inner.root(main), |probe| {
             let bytes = probe.load();
             assert!(event(&path));

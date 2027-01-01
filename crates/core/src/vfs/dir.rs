@@ -124,6 +124,8 @@ fn list(root: &Path, rel: &Path, include_ignored: bool) -> Result<Vec<DirEntryIn
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(unix, windows))]
+    use crate::vfs::tests::directory_link;
     use crate::vfs::tests::project;
 
     #[test]
@@ -184,20 +186,11 @@ mod tests {
         let outside = dir.path().join("external");
         fs::create_dir(&root)?;
         fs::create_dir_all(outside.join("sub"))?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, root.join("escape"))?;
-        #[cfg(windows)]
-        {
-            // A junction exercises real Windows redirection without requiring
-            // administrator privileges or Developer Mode for symlink creation.
-            use std::os::windows::process::CommandExt;
-            let link = std::process::Command::new("cmd.exe")
-                .current_dir(dir.path())
-                .args(["/D", "/C", "mklink", "/J", r"project\escape", "external"])
-                .creation_flags(0x0800_0000)
-                .output()?;
-            assert!(link.status.success(), "{link:?}");
-        }
+        directory_link(
+            dir.path(),
+            Path::new("project/escape"),
+            Path::new("external"),
+        )?;
         assert!(root.join("escape/sub").is_dir());
         let vfs = Vfs::with_system_fonts(
             crate::contracts::ProjectConfig::new(&root, "main.typ"),

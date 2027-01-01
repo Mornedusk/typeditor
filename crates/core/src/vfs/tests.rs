@@ -35,6 +35,30 @@ fn virtual_id(root: VirtualRoot, path: &str) -> FileId {
     RootedPath::new(root, VirtualPath::new(path).unwrap()).intern()
 }
 
+#[cfg(any(unix, windows))]
+pub(super) fn directory_link(base: &Path, link: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(base.join(target), base.join(link))
+    }
+    #[cfg(windows)]
+    {
+        // Junctions exercise redirection without requiring Developer Mode or elevation.
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("cmd.exe")
+            .current_dir(base)
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link.iter().collect::<PathBuf>())
+            .arg(target.iter().collect::<PathBuf>())
+            .creation_flags(0x0800_0000)
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!("mklink failed: {output:?}")));
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn edit_log_preserves_a_displayed_base_when_validation_is_superseded() {
     let (_dir, vfs) = project("target");
@@ -961,30 +985,191 @@ fn unrelated_edit_before_a_lazy_read_does_not_invalidate_the_build() {
 }
 
 #[test]
-fn watcher_follows_missing_external_package_parent() {
-    let dir = tempdir().unwrap();
-    let packages = tempdir().unwrap();
-    let mut config = ProjectConfig::new(dir.path(), "main.typ");
-    let root = packages.path().join("missing/packages");
-    config.package_path = Some(root.clone());
-    let vfs = Vfs::new(config).unwrap();
-    let _watch = vfs.watch().unwrap();
+fn watcher_follows_missing_external_package_parent() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let packages = tempdir()?;
+    check_external_package_watch(dir.path(), packages.path())
+}
+
+fn check_external_package_watch(
+    project_root: &Path,
+    configured_parent: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = ProjectConfig::new(project_root, "main.typ");
+    let root = Path::new("missing/packages");
+    config.package_path = Some(configured_parent.join(root));
+    let vfs = Vfs::with_system_fonts(config, false)?;
+    let root = canonical_root(configured_parent)?.join(root);
+    assert_eq!(vfs.0.packages.directories().next(), Some(root.as_path()));
+    let _watch = vfs.watch()?;
     let id = virtual_id(
-        VirtualRoot::Package("@local/sample:1.0.0".parse().unwrap()),
+        VirtualRoot::Package(
+            "@local/sample:1.0.0"
+                .parse()
+                .expect("valid test package spec"),
+        ),
         "lib.typ",
     );
     let world = freeze(&vfs);
-    assert!(world.source(id).is_err());
-    assert_eq!(
-        vfs.validate_read_set(world.as_ref(), Failure).unwrap(),
-        Valid
-    );
+    assert!(matches!(world.source(id), Err(FileError::Package(_))));
+    assert_eq!(vfs.validate_read_set(world.as_ref(), Failure)?, Valid);
     let rx = vfs.subscribe();
-    let path = root.join("local/sample/1.0.0");
-    fs::create_dir_all(&path).unwrap();
-    fs::write(path.join("lib.typ"), "created").unwrap();
-    rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(freeze(&vfs).source(id).unwrap().text(), "created");
+    let package = root.join("local/sample/1.0.0");
+    fs::create_dir_all(&package)?;
+    let source = package.join("lib.typ");
+    fs::write(&source, "created")?;
+    rx.recv_timeout(Duration::from_secs(5))?;
+    let installed = freeze(&vfs);
+    assert_eq!(installed.source(id)?.text(), "created");
+    assert_eq!(vfs.validate_read_set(installed.as_ref(), Success)?, Valid);
+
+    fs::write(&source, "updated package")?;
+    rx.recv_timeout(Duration::from_secs(5))?;
+    assert_eq!(freeze(&vfs).source(id)?.text(), "updated package");
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn project_paths_accept_an_aliased_parent() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let base = canonical_root(dir.path())?;
+    let parent = base.join("workspace");
+    fs::create_dir(&parent)?;
+    directory_link(&base, Path::new("alias"), Path::new("workspace"))?;
+    check_project_paths_through_alias(&parent, &base.join("alias"))
+}
+
+#[cfg(windows)]
+#[test]
+fn project_paths_accept_a_windows_short_parent() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::windows::process::CommandExt;
+
+    let dir = tempdir()?;
+    let base = canonical_root(dir.path())?;
+    let long_name = "TypeditorLongWorkspace";
+    let parent = base.join(long_name);
+    fs::create_dir(&parent)?;
+    let output = std::process::Command::new("cmd.exe")
+        .current_dir(&parent)
+        .args(["/D", "/C"])
+        .raw_arg("for %I in (.) do @echo %~snxI")
+        .creation_flags(0x0800_0000)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let short_name = std::str::from_utf8(&output.stdout)?.trim();
+    if short_name.eq_ignore_ascii_case(long_name) {
+        eprintln!("8.3 names are disabled for {}", parent.display());
+        return Ok(());
+    }
+    assert!(short_name.is_ascii() && (1..=8).contains(&short_name.len()));
+    let alias = base.join(short_name);
+    eprintln!(
+        "Windows 8.3 alias {} resolves to {}",
+        alias.display(),
+        parent.display()
+    );
+    check_project_paths_through_alias(&parent, &alias)
+}
+
+#[cfg(any(unix, windows))]
+fn check_project_paths_through_alias(
+    parent: &Path,
+    alias_parent: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let project = parent.join("project");
+    let aliased_project = alias_parent.join("project");
+    assert_ne!(project, aliased_project);
+    fs::create_dir_all(project.join("chapters"))?;
+    assert_eq!(canonical_root(&aliased_project)?, project);
+    fs::create_dir(parent.join("external"))?;
+    directory_link(parent, Path::new("project/escape"), Path::new("external"))?;
+    directory_link(
+        parent,
+        Path::new("project/legal"),
+        Path::new("project/chapters"),
+    )?;
+    fs::write(project.join("main.typ"), "main")?;
+    fs::write(project.join("notes.typ"), "original")?;
+    fs::write(project.join("chapters/intro.typ"), "intro")?;
+    fs::write(parent.join("external/secret.typ"), "external")?;
+    let config = ProjectConfig::new(&project, "main.typ");
+    let vfs = Vfs::with_system_fonts(config, false)?;
+
+    assert_eq!(
+        vfs.inspect_for_editor(aliased_project.join("main.typ"), 4)?,
+        FileKindCheck::Text { bytes: 4 }
+    );
+    assert_eq!(vfs.file_id(aliased_project.join("main.typ"))?, vfs.main());
+    #[cfg(windows)]
+    assert_eq!(
+        vfs.file_id(aliased_project.join("main.typ").canonicalize()?)?,
+        vfs.main()
+    );
+    for relative in [
+        "missing/nested/new.typ",
+        "legal/intro.typ",
+        "legal/missing/new.typ",
+    ] {
+        let id = virtual_id(VirtualRoot::Project, relative);
+        assert_eq!(vfs.file_id(relative)?, id);
+        assert_eq!(vfs.file_id(aliased_project.join(relative))?, id);
+    }
+    let legal = vfs.file_id(aliased_project.join("legal/intro.typ"))?;
+    assert_eq!(vfs.source(legal)?.1.text(), "intro");
+    #[cfg(unix)]
+    fs::remove_file(project.join("legal"))?;
+    #[cfg(windows)]
+    fs::remove_dir(project.join("legal"))?;
+    directory_link(parent, Path::new("project/legal"), Path::new("external"))?;
+    vfs.refresh_paths([aliased_project.join("legal")]);
+    assert!(matches!(vfs.source(legal), Err(FileError::AccessDenied)));
+    for relative in ["escape/secret.typ", "escape/missing/new.typ"] {
+        let path = aliased_project.join(relative);
+        assert!(matches!(
+            vfs.inspect_for_editor(&path, 64),
+            Err(VfsError::InvalidPath(_))
+        ));
+        assert!(matches!(vfs.file_id(&path), Err(VfsError::InvalidPath(_))));
+    }
+
+    let notes = vfs.file_id("notes.typ")?;
+    let main = vfs.main();
+    assert_eq!(vfs.source(main)?.1.text(), "main");
+    let builds = vfs.subscribe();
+    let files = vfs.subscribe_file_state();
+    let build = vfs.build_id();
+    let notes_path = project.join("notes.typ");
+    let aliased_notes = aliased_project.join("notes.typ");
+    fs::write(project.join("main.typ"), "changed dependency")?;
+    fs::write(&notes_path, "updated notes")?;
+    assert_eq!(vfs.refresh_paths([&aliased_notes]), build);
+    files.try_recv()?;
+    assert!(builds.is_empty());
+    let (rev, source) = vfs.source(notes)?;
+    assert_eq!(source.text(), "updated notes");
+    assert_eq!(vfs.source(main)?.1.text(), "main");
+
+    assert_eq!(
+        vfs.apply_edit(txn(notes, rev.0, 0..source.text().len(), "mine"))?,
+        build
+    );
+    for disk in ["external change", "updated notes"] {
+        fs::write(&notes_path, disk)?;
+        assert_eq!(vfs.refresh_paths([&aliased_notes]), build);
+        files.try_recv()?;
+        assert!(builds.is_empty());
+        assert_eq!(vfs.has_conflict(notes), disk != "updated notes");
+        assert_eq!(vfs.source(notes)?.1.text(), "mine");
+    }
+    assert_eq!(
+        vfs.refresh_paths([aliased_project.join("main.typ")]).r#gen,
+        build.r#gen + 1
+    );
+    assert_eq!(vfs.source(main)?.1.text(), "changed dependency");
+    drop(vfs);
+
+    check_external_package_watch(&project, alias_parent)
 }
 
 #[cfg(unix)]

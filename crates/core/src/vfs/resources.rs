@@ -255,6 +255,7 @@ pub(super) fn fonts(paths: &[PathBuf], scan_system_fonts: bool, reload: bool) ->
 
 pub(super) struct Packages {
     store: Arc<SystemPackages>,
+    directories: [Option<PathBuf>; 2],
     requests: Sender<PackageSpec>,
     inflight: Mutex<HashSet<PackageSpec>>,
     failed: Mutex<HashMap<PackageSpec, Instant>>,
@@ -275,11 +276,23 @@ impl Packages {
             .as_ref()
             .map(FsPackages::new)
             .or_else(FsPackages::system_cache);
+        // Share the watch paths with the index and keep store resolution live.
+        let directories = [data.as_ref(), cache.as_ref()].map(|store| {
+            let path = store?.path();
+            Some(match disk::canonical_missing(path) {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!(?path, %error, "could not canonicalize package directory");
+                    disk::normal(path)
+                }
+            })
+        });
         let universe = UniversePackages::new(downloader);
         let (requests, rx) = crossbeam_channel::bounded(64);
         (
             Self {
                 store: Arc::new(SystemPackages::from_parts(data, cache, universe)),
+                directories,
                 requests,
                 inflight: Mutex::default(),
                 failed: Mutex::default(),
@@ -289,10 +302,7 @@ impl Packages {
     }
 
     pub fn directories(&self) -> impl Iterator<Item = &Path> {
-        [self.store.data(), self.store.cache()]
-            .into_iter()
-            .flatten()
-            .map(FsPackages::path)
+        self.directories.iter().flatten().map(PathBuf::as_path)
     }
 
     // PackageSpec fields are public. Recheck manually constructed specs as

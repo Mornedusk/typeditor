@@ -17,7 +17,11 @@ pub fn canonical_root(path: &Path) -> io::Result<PathBuf> {
 /// for callers that need to inspect the file immediately.
 pub(super) fn project_id(root: &Path, path: &Path) -> Result<(FileId, PathBuf), VfsError> {
     let path = normal(path);
-    let full = root.join(path);
+    let full = if path.is_absolute() && !path.starts_with(root) {
+        rebase_project_alias(root, &path)?
+    } else {
+        root.join(path)
+    };
     let vpath =
         VirtualPath::virtualize(root, &full).map_err(|_| VfsError::InvalidPath(full.clone()))?;
     if vpath.is_root() {
@@ -28,16 +32,53 @@ pub(super) fn project_id(root: &Path, path: &Path) -> Result<(FileId, PathBuf), 
     Ok((RootedPath::new(VirtualRoot::Project, vpath).intern(), real))
 }
 
+/// Rebase an absolute alias against a canonical project root, preserving the
+/// lexical suffix. Validate the rebased path with [contained] before disk I/O.
+pub(super) fn rebase_project_alias(root: &Path, path: &Path) -> Result<PathBuf, VfsError> {
+    let invalid = || VfsError::InvalidPath(path.to_owned());
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid());
+    }
+
+    // Keep the outermost project directory before rebasing the suffix, so
+    // even an internal symlink back to the root keeps its lexical identity.
+    let mut candidate = None;
+    let mut found_root = false;
+    for ancestor in path.ancestors().skip(1) {
+        match canonical_root(ancestor) {
+            Ok(real) if real.starts_with(root) => {
+                found_root |= real == root;
+                candidate = Some((ancestor, real));
+            }
+            Ok(_) if found_root => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (ancestor, real) = candidate.ok_or_else(invalid)?;
+    let suffix = path.strip_prefix(ancestor).map_err(|_| invalid())?;
+    Ok(real.join(suffix))
+}
+
 /// Canonicalize the nearest existing ancestor too. This protects new files
 /// below a symlink, and keeps missing paths addressable for create events.
 pub(super) fn contained(root: &Path, path: &Path) -> FileResult<PathBuf> {
+    canonical_with_missing(path, Some(root))
+}
+
+/// Resolve aliases while preserving a missing suffix for disk events and roots.
+pub(super) fn canonical_missing(path: &Path) -> FileResult<PathBuf> {
+    canonical_with_missing(path, None)
+}
+
+fn canonical_with_missing(path: &Path, root: Option<&Path>) -> FileResult<PathBuf> {
     let mut prefix = path;
     let mut tail = Vec::new();
     loop {
-        match prefix.canonicalize() {
-            Ok(real) => {
-                let mut real = normal(&real);
-                if !real.starts_with(root) {
+        match canonical_root(prefix) {
+            Ok(mut real) => {
+                if root.is_some_and(|root| !real.starts_with(root)) {
                     return Err(FileError::AccessDenied);
                 }
                 for name in tail.into_iter().rev() {
@@ -47,8 +88,10 @@ pub(super) fn contained(root: &Path, path: &Path) -> FileResult<PathBuf> {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // A dangling link must never become a save target.
-                if prefix.symlink_metadata().is_ok() {
-                    return Err(FileError::AccessDenied);
+                match prefix.components().as_path().symlink_metadata() {
+                    Ok(_) => return Err(FileError::AccessDenied),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(FileError::from_io(e, prefix)),
                 }
                 if let Some(Component::Normal(name)) = prefix.components().next_back() {
                     tail.push(name);

@@ -119,7 +119,18 @@ impl Workbench {
                 if event.keystroke.modifiers.modified() || !keyboard_scroll.is_scrollable() {
                     return;
                 }
-                let first = keyboard_scroll.logical_scroll_top_index();
+                let first = {
+                    let state = keyboard_scroll.0.borrow();
+                    state
+                        .deferred_scroll_to_item
+                        .as_ref()
+                        .map(|deferred| deferred.item_index)
+                        .unwrap_or_else(|| {
+                            ((-f32::from(state.base_handle.offset().y)) / REVIEW_ROW_HEIGHT)
+                                .round()
+                                .max(0.0) as usize
+                        })
+                };
                 let target = match event.keystroke.key.as_str() {
                     "up" => first.saturating_sub(1),
                     "down" => first.saturating_add(1),

@@ -278,6 +278,7 @@ impl PreviewCanvas {
         }
         let layout = visual.index.layout(visual.mode);
         self.visual = Some(Box::new(visual));
+        // Partition both engines before either comparison snapshot can admit raster work.
         self.apply_render_settings();
         if let Some(visual) = &mut self.visual {
             self.output_wake.connect(&mut visual.before_engine);
@@ -328,21 +329,20 @@ impl PreviewCanvas {
     }
 
     pub(super) fn apply_render_budget(&mut self) {
-        let (before, after) = self.visual_budget_mib();
+        let budget = self.render_settings.budget_mib;
         if let Some(visual) = &mut self.visual {
-            visual.before_engine.set_budget(before);
-            self.engine.set_budget(after);
+            self.engine
+                .partition_budget(&mut visual.before_engine, budget);
         } else {
-            self.engine.set_budget(self.render_settings.budget_mib);
+            self.engine.set_budget(budget);
         }
     }
 
     pub(super) fn apply_render_workers(&mut self) {
         let workers = self.render_settings.workers;
         if let Some(visual) = &mut self.visual {
-            // Each engine requires a foreground slot, even with a host limit of one.
-            visual.before_engine.set_worker_count(workers / 2);
-            self.engine.set_worker_count(workers.div_ceil(2));
+            self.engine
+                .partition_workers(&mut visual.before_engine, workers);
         } else {
             self.engine.set_worker_count(workers);
         }
@@ -395,6 +395,34 @@ mod tests {
     use gpui::{px, size};
     use typeditor_core::diff::{DiffPagePlan, PageBand, SideBySidePair};
 
+    pub(super) fn comparison(before: Arc<PreviewSnapshot>) -> VisualDiffInput {
+        VisualDiffInput {
+            after: Arc::new((*before).clone()),
+            before,
+            banner: overlay_banner("Comparison", false),
+            plan: Arc::new(FrameDiffPlan {
+                pages: vec![DiffPagePlan {
+                    after_page_1based: Some(1),
+                    width_pt: 40.,
+                    bands: vec![PageBand::Untouched {
+                        after_page_1based: 1,
+                        y0_pt: 0.,
+                        y1_pt: 20.,
+                    }],
+                }],
+                side_by_side: vec![SideBySidePair {
+                    before_page_1based: Some(1),
+                    after_page_1based: Some(1),
+                    before_marks: Vec::new(),
+                    after_marks: Vec::new(),
+                }],
+                change_count: 0,
+                added_marks: 0,
+                deleted_marks: 0,
+            }),
+        }
+    }
+
     #[test]
     fn visual_fit_recalculates_and_exit_restores_live_geometry_and_host_settings() {
         let (mut app, mut visual, canvas) = pending();
@@ -422,31 +450,7 @@ mod tests {
             view.viewport()
         });
 
-        let input = VisualDiffInput {
-            before: live.clone(),
-            after: Arc::new((*live).clone()),
-            banner: overlay_banner("Comparison", false),
-            plan: Arc::new(FrameDiffPlan {
-                pages: vec![DiffPagePlan {
-                    after_page_1based: Some(1),
-                    width_pt: 40.,
-                    bands: vec![PageBand::Untouched {
-                        after_page_1based: 1,
-                        y0_pt: 0.,
-                        y1_pt: 20.,
-                    }],
-                }],
-                side_by_side: vec![SideBySidePair {
-                    before_page_1based: Some(1),
-                    after_page_1based: Some(1),
-                    before_marks: Vec::new(),
-                    after_marks: Vec::new(),
-                }],
-                change_count: 0,
-                added_marks: 0,
-                deleted_marks: 0,
-            }),
-        };
+        let input = comparison(live);
         canvas.update(&mut app, |view, cx| view.enter_visual_diff(input, cx));
         frame(&mut visual);
         frame(&mut visual);
@@ -501,6 +505,147 @@ mod tests {
             assert!(view.thumbnails());
             assert_eq!(view.strip.width(), thumbnails::WIDTH as f32);
             assert_eq!(view.viewport(), live_viewport);
+        });
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{tests::comparison, *};
+    use crate::canvas::tests::{
+        compile_status::{frame, pending},
+        snapshot,
+    };
+    use gpui::{Entity, VisualTestContext};
+    use std::time::Duration;
+
+    const LIVE_POLICY: PreviewAdmissionPolicy = PreviewAdmissionPolicy {
+        allow_prefetch: true,
+        allow_thumbnails: false,
+    };
+
+    fn has_painted_page(engine: &RenderEngine, images: &Images, window: &Window) -> bool {
+        !engine.pending()
+            && engine.unresolved_native_pages().next().is_none()
+            && engine.visible_tiles(1).any(|key| {
+                images.resident(key)
+                    && images
+                        .textures(key)
+                        .iter()
+                        .any(|image| window.has_image_atlas_entry(image))
+            })
+    }
+
+    fn wait_for_rasters(
+        visual: &mut VisualTestContext,
+        canvas: &Entity<PreviewCanvas>,
+        budget: usize,
+        workers: usize,
+        previous_counts: [u64; 2],
+    ) -> [u64; 2] {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let callbacks = frame(visual);
+            if let Some(counts) = visual.update(|window, cx| {
+                let view = canvas.read(cx);
+                let diff = view.visual.as_ref()?;
+                assert_eq!(diff.mode, DiffLayoutMode::SideBySide);
+                let before = diff.before_engine.stats();
+                let after = view.engine.stats();
+                let total = view.stats();
+                assert_eq!(before.budget, (budget / 2) << 20);
+                assert_eq!(after.budget, budget.div_ceil(2) << 20);
+                assert_eq!(total.budget, budget << 20);
+                assert!(before.active_workers <= workers);
+                assert!(after.active_workers <= workers);
+                assert!(total.active_workers <= workers);
+                assert_eq!(total.total_workers, workers);
+                assert_eq!(total.raster_count, before.raster_count + after.raster_count);
+                assert!(total.used() <= total.budget);
+                if before.raster_count <= previous_counts[0]
+                    || after.raster_count <= previous_counts[1]
+                    || !has_painted_page(&diff.before_engine, &diff.before_images, window)
+                    || !has_painted_page(&view.engine, &view.images, window)
+                {
+                    return None;
+                }
+                if workers >= 2 {
+                    assert_eq!(before.total_workers, workers / 2);
+                    assert_eq!(after.total_workers, workers.div_ceil(2));
+                }
+                Some([before.raster_count, after.raster_count])
+            }) {
+                return counts;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both sides must finish rastering at {budget} MiB with {workers} workers"
+            );
+            if callbacks == 0 {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn assert_standalone(view: &mut PreviewCanvas, budget: usize, workers: usize) {
+        assert!(!view.is_overlay_active());
+        let stats = view.stats();
+        assert_eq!(stats.budget, budget << 20);
+        assert_eq!(stats.total_workers, workers);
+        assert!(!view.engine.set_admission_policy(LIVE_POLICY));
+    }
+
+    #[test]
+    fn side_by_side_rasters_finish_and_exit_restores_each_host_limit() {
+        let (mut app, mut visual, canvas) = pending();
+        let input = comparison(snapshot());
+        for budget in [192, 193, 256, 383, 512] {
+            for workers in [1, 2, 4] {
+                let previous_after = canvas.update(&mut app, |view, cx| {
+                    view.nav.reduced = true;
+                    view.set_budget(budget);
+                    view.set_worker_count(workers);
+                    view.set_admission_policy(LIVE_POLICY, cx);
+                    assert_standalone(view, budget, workers);
+                    let previous_after = view.engine.stats().raster_count;
+                    view.enter_visual_diff(input.clone(), cx);
+                    view.set_diff_layout_mode(DiffLayoutMode::SideBySide, cx);
+                    previous_after
+                });
+                wait_for_rasters(&mut visual, &canvas, budget, workers, [0, previous_after]);
+                canvas.update(&mut app, |view, cx| {
+                    view.exit_overlay(cx);
+                    assert_standalone(view, budget, workers);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn reconfigured_comparison_rasters_finish_and_close_restores_host_limits() {
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |view, cx| {
+            view.nav.reduced = true;
+            view.set_budget(512);
+            view.set_worker_count(4);
+            view.enter_visual_diff(comparison(snapshot()), cx);
+            view.set_diff_layout_mode(DiffLayoutMode::SideBySide, cx);
+        });
+        let previous_counts = wait_for_rasters(&mut visual, &canvas, 512, 4, [0, 0]);
+        canvas.update(&mut app, |view, cx| {
+            view.set_budget(193);
+            view.set_worker_count(1);
+            view.set_admission_policy(LIVE_POLICY, cx);
+            view.command(PreviewCommand::SetPaper(PaperColorMode::DarkPaper));
+            cx.notify();
+        });
+        wait_for_rasters(&mut visual, &canvas, 193, 1, previous_counts);
+        visual.update(|window, cx| {
+            canvas.update(cx, |view, cx| {
+                view.close(window, cx);
+                assert_standalone(view, 193, 1);
+                assert!(view.book.is_none());
+            });
         });
     }
 }

@@ -586,6 +586,10 @@ impl RenderEngine {
             false
         };
         self.cancel_all();
+        #[cfg(any(feature = "canvas", test))]
+        if next.is_none() {
+            self.scheduler.clear_worker_wait(&self.wake);
+        }
         if project_changed || next.is_none() {
             self.sampling = Sampling::default();
             self.cache.retire_all();
@@ -733,7 +737,10 @@ impl RenderEngine {
 
     #[cfg(feature = "canvas")]
     pub(crate) fn needs_frame(&self) -> bool {
-        self.dirty || !self.scheduler.receiver.is_empty() || self.cache.has_events()
+        self.dirty
+            || !self.scheduler.receiver.is_empty()
+            || self.cache.has_events()
+            || (!self.scheduler.stack.is_empty() && self.cache.peer_budget_available())
     }
 
     #[cfg(feature = "canvas")]
@@ -1103,6 +1110,8 @@ impl RenderEngine {
             }
             self.dirty = true;
         }
+        #[cfg(any(feature = "canvas", test))]
+        self.scheduler.settle_worker_stats();
         self.cache.maintain();
         // Sample before rebuilding. A publication racing the scan will
         // advance progress and guarantee another pass without polling
@@ -1308,10 +1317,11 @@ impl RenderEngine {
     }
 
     pub fn stats(&self) -> RenderStats {
+        let (active_workers, total_workers) = self.scheduler.worker_stats();
         RenderStats {
-            active_workers: self.scheduler.running.len(),
-            // Include slots draining after a reduction until pump collects them.
-            total_workers: self.scheduler.limit.max(self.scheduler.running.len()),
+            budget: self.cache.reported_budget(),
+            active_workers,
+            total_workers,
             queued: self.scheduler.stack.len(),
             ..self.cache.stats
         }
@@ -1325,10 +1335,21 @@ impl RenderEngine {
     /// Change admission on the next pump without rebuilding Rayon or waiting
     /// for existing reservations. Indexing has its own fixed executor.
     pub fn set_worker_count(&mut self, workers: usize) {
-        let range = Self::worker_count_range();
-        let next = workers.clamp(*range.start(), *range.end());
-        if next != self.scheduler.limit {
-            self.scheduler.limit = next;
+        let restored = self.scheduler.restore_standalone();
+        self.apply_worker_limit(workers.clamp(1, MAX_WORKERS), restored);
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(crate) fn partition_workers(&mut self, before: &mut Self, workers: usize) {
+        let host = workers.clamp(1, MAX_WORKERS);
+        let changed = self.scheduler.partition(&mut before.scheduler, host);
+        self.apply_worker_limit(host.div_ceil(2), changed);
+        before.apply_worker_limit((host / 2).max(1), changed);
+    }
+
+    fn apply_worker_limit(&mut self, limit: usize, changed_mode: bool) {
+        if limit != self.scheduler.limit || changed_mode {
+            self.scheduler.limit = limit;
             if self.scheduler.background_limit() == 0 {
                 self.retain_tiers(Tier::foreground);
             }
@@ -1361,8 +1382,19 @@ impl RenderEngine {
 
     /// Shrink the page cache in two phases. Admissions resume after retirement.
     pub fn set_budget(&mut self, budget_mib: usize) {
-        self.walk = WarmWalk::default();
         self.cache.set_budget(budget_mib);
+        self.apply_pdf_and_warm_budget(budget_mib);
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(crate) fn partition_budget(&mut self, before: &mut Self, host_mib: usize) {
+        let (primary, before_mib) = self.cache.partition(&mut before.cache, host_mib);
+        self.apply_pdf_and_warm_budget(primary);
+        before.apply_pdf_and_warm_budget(before_mib);
+    }
+
+    fn apply_pdf_and_warm_budget(&mut self, budget_mib: usize) {
+        self.walk = WarmWalk::default();
         self.budget_mib = budget_mib;
         self.update_pdf_asset_budget();
         self.dirty = true
@@ -1395,6 +1427,8 @@ impl Drop for RenderEngine {
         for task in self.scheduler.running.values() {
             task.cancel.store(true, Relaxed);
         }
+        #[cfg(any(feature = "canvas", test))]
+        self.scheduler.clear_worker_wait(&self.wake);
         self.clear_pdf_assets();
         let doc = self.doc.take();
         let digests = std::mem::take(&mut self.digests);

@@ -10,6 +10,11 @@ use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, RenderDemand};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
 use smallvec::SmallVec;
+#[cfg(any(feature = "canvas", test))]
+use std::sync::atomic::{
+    AtomicU8, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Release},
+};
 use std::{
     collections::HashMap,
     panic::{self, AssertUnwindSafe},
@@ -179,12 +184,98 @@ pub(super) struct Admission<'a> {
     pub(super) next_raster_gate: &'a mut Option<super::tests::Gate>,
 }
 
+#[cfg(any(feature = "canvas", test))]
+struct SplitSlots {
+    host: usize,
+    waiter: AtomicU8,
+    before_reported: AtomicBool,
+}
+
+#[cfg(any(feature = "canvas", test))]
+struct WorkerPartition {
+    split: Arc<SplitSlots>,
+    before: bool,
+}
+
+#[cfg(any(feature = "canvas", test))]
+impl WorkerPartition {
+    fn side(&self) -> u8 {
+        1 + u8::from(self.before)
+    }
+}
+
+#[cfg(any(feature = "canvas", test))]
+#[derive(Default)]
+struct WorkerSlots {
+    group: Arc<AtomicUsize>,
+    active: Arc<AtomicUsize>,
+    partition: Option<WorkerPartition>,
+}
+
+#[cfg(any(feature = "canvas", test))]
+impl WorkerSlots {
+    fn clear_waiter(&self) -> bool {
+        self.partition.as_ref().is_some_and(|p| {
+            p.split
+                .waiter
+                .compare_exchange(p.side(), 0, Relaxed, Relaxed)
+                .is_ok()
+        })
+    }
+
+    fn acquire(&self, limit: usize, preempt: bool) -> Option<WorkerSlot> {
+        let host = self.partition.as_ref().map_or(limit, |p| p.split.host);
+        let single = self.partition.as_ref().filter(|p| p.split.host == 1);
+        if let Some(p) = single {
+            let waiter = p.split.waiter.load(Relaxed);
+            if waiter != 0 && waiter != p.side() {
+                return None;
+            }
+        }
+        let admitted = self.group.try_update(AcqRel, Acquire, |active| {
+            // Standalone preemption may overlap its own canceled PDF, but
+            // must wait for slots still draining from a detached comparison.
+            (active < host || (preempt && active == self.active.load(Relaxed)))
+                .then_some(active + 1)
+        });
+        if admitted.is_err() {
+            if let Some(p) = single {
+                // A waiting side gets the first chance at the next slot.
+                // Admissions run on the foreground, where the waiter clears.
+                p.split.waiter.store(p.side(), Relaxed);
+            }
+            return None;
+        }
+        self.active.fetch_add(1, Relaxed);
+        Some(WorkerSlot {
+            group: self.group.clone(),
+            active: self.active.clone(),
+        })
+    }
+}
+
+#[cfg(any(feature = "canvas", test))]
+struct WorkerSlot {
+    group: Arc<AtomicUsize>,
+    active: Arc<AtomicUsize>,
+}
+
+#[cfg(any(feature = "canvas", test))]
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Relaxed);
+        self.group.fetch_sub(1, Release);
+    }
+}
+
 pub(super) struct Scheduler {
     backend: Arc<dyn RasterBackend>,
     pub(super) pdf_assets: Arc<raster::PdfAssetCache>,
     fast_pool: ThreadPool,
     slow_pool: ThreadPool,
     pub(super) limit: usize,
+    #[cfg(any(feature = "canvas", test))]
+    slots: WorkerSlots,
     // One bounded stack for both lanes. Pop the newest eligible job, skipping
     // a saturated lane without submitting work to Rayon's internal queues.
     pub(super) stack: Vec<Job>,
@@ -214,6 +305,8 @@ impl Scheduler {
             fast_pool: pool("fast", MAX_WORKERS)?,
             slow_pool: pool("slow", SLOW_WORKERS)?,
             limit,
+            #[cfg(any(feature = "canvas", test))]
+            slots: WorkerSlots::default(),
             stack: Vec::with_capacity(QUEUE_LIMIT),
             running: HashMap::with_capacity(MAX_WORKERS),
             ready: Vec::with_capacity(READY_LIMIT),
@@ -245,6 +338,84 @@ impl Scheduler {
 
     pub(super) fn idle(&self) -> bool {
         self.stack.is_empty() && self.running.is_empty() && self.ready.is_empty()
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(super) fn partition(&mut self, before: &mut Self, host: usize) -> bool {
+        if let (Some(primary), Some(peer)) = (&self.slots.partition, &before.slots.partition)
+            && primary.split.host == host
+            && Arc::ptr_eq(&primary.split, &peer.split)
+        {
+            return false;
+        }
+        if !Arc::ptr_eq(&self.slots.group, &before.slots.group) {
+            // The new peer starts empty. Keep the primary's group so tickets
+            // from unpublished jobs and replaced peers still count.
+            debug_assert!(before.running.is_empty());
+            before.slots.group = self.slots.group.clone();
+        }
+        let split = Arc::new(SplitSlots {
+            host,
+            waiter: AtomicU8::new(0),
+            before_reported: AtomicBool::new(
+                self.slots.active.load(Relaxed) == 0 && before.slots.active.load(Relaxed) > 0,
+            ),
+        });
+        self.slots.partition = Some(WorkerPartition {
+            split: split.clone(),
+            before: false,
+        });
+        before.slots.partition = Some(WorkerPartition {
+            split,
+            before: true,
+        });
+        true
+    }
+
+    pub(super) fn restore_standalone(&mut self) -> bool {
+        #[cfg(any(feature = "canvas", test))]
+        let restored = {
+            self.slots.clear_waiter();
+            self.slots.partition.take().is_some()
+        };
+        #[cfg(not(any(feature = "canvas", test)))]
+        let restored = false;
+        restored
+    }
+
+    pub(super) fn worker_stats(&self) -> (usize, usize) {
+        #[cfg(any(feature = "canvas", test))]
+        if let Some(p) = &self.slots.partition {
+            let share = match (p.split.host, p.before) {
+                (1, side) => usize::from(side == p.split.before_reported.load(Relaxed)),
+                (host, true) => host / 2,
+                (host, false) => host.div_ceil(2),
+            };
+            return (self.slots.active.load(Relaxed), share);
+        }
+        // Include slots draining after a standalone reduction.
+        let active = self.running.len();
+        (active, self.limit.max(active))
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(super) fn clear_worker_wait(&self, wake: &Option<Arc<dyn Fn() + Send + Sync>>) {
+        if self.slots.clear_waiter()
+            && let Some(wake) = wake
+        {
+            wake();
+        }
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(super) fn settle_worker_stats(&self) {
+        if self.running.is_empty()
+            && let Some(p) = &self.slots.partition
+            && p.before
+            && p.split.host == 1
+        {
+            p.split.before_reported.store(false, Relaxed);
+        }
     }
 
     pub(super) fn reclassify(
@@ -332,6 +503,8 @@ impl Scheduler {
     }
 
     pub(super) fn admit(&mut self, cache: &mut Cache, ctx: Admission<'_>) {
+        #[cfg(any(feature = "canvas", test))]
+        cache.clear_budget_wait();
         let digests = ctx.digests;
         let mut index = self.stack.len();
         while index > 0 && self.running.len() + self.ready.len() < READY_LIMIT {
@@ -341,6 +514,10 @@ impl Scheduler {
             // scratch and reservation until pump receives the completion.
             let preempt = self.running.len() >= self.limit;
             if preempt {
+                #[cfg(any(feature = "canvas", test))]
+                if self.slots.partition.is_some() {
+                    break;
+                }
                 if self.limit != 1 || self.running.len() != 1 || !job.tier.foreground() {
                     break;
                 }
@@ -384,7 +561,16 @@ impl Scheduler {
             if !self.has_slot(slow, scratch, job.tier) {
                 continue;
             }
+            #[cfg(any(feature = "canvas", test))]
+            let Some(slot) = self.slots.acquire(self.limit, preempt) else {
+                // Keep this batch for the worker completion wake.
+                return;
+            };
             if !cache.reserve(job.charge) {
+                #[cfg(any(feature = "canvas", test))]
+                if cache.waiting_for_peer_budget() {
+                    break;
+                }
                 if job.tier == Tier::Visible {
                     for r in self.running.values().filter(|r| !r.tier.foreground()) {
                         r.cancel.store(true, Relaxed);
@@ -393,6 +579,15 @@ impl Scheduler {
                 // Retry on retirement ack, promotion, completion or new demand.
                 self.stack.clear();
                 break;
+            }
+            #[cfg(any(feature = "canvas", test))]
+            if let Some(p) = &self.slots.partition
+                && p.split.host == 1
+            {
+                self.slots.clear_waiter();
+                // Foreground ownership stays stable across the two stats reads
+                // even when a worker finishes between them.
+                p.split.before_reported.store(p.before, Relaxed);
             }
             if preempt {
                 for running in self.running.values() {
@@ -415,11 +610,15 @@ impl Scheduler {
                 thumbnail: digests.thumbnail(job.page),
                 source,
                 wake: ctx.wake.clone(),
+                #[cfg(any(feature = "canvas", test))]
+                slot,
                 #[cfg(test)]
                 gate,
             };
             self.dispatch(task, slow, scratch);
         }
+        #[cfg(any(feature = "canvas", test))]
+        self.clear_worker_wait(ctx.wake);
     }
 
     fn dispatch(&mut self, task: RasterTask, slow: bool, scratch: usize) {
@@ -429,6 +628,8 @@ impl Scheduler {
             thumbnail,
             source,
             wake,
+            #[cfg(any(feature = "canvas", test))]
+            slot,
             #[cfg(test)]
             gate,
         } = task;
@@ -484,6 +685,8 @@ impl Scheduler {
                 Failure::Transient(job.epoch)
             })
             .and_then(|result| result.ok_or(Failure::Deterministic));
+            #[cfg(any(feature = "canvas", test))]
+            drop(slot);
             // At most one result per active slot. A receiver disconnect
             // means the whole engine was dropped.
             let _ = sender.try_send(Output {
@@ -504,6 +707,8 @@ struct RasterTask {
     thumbnail: Option<raster::ThumbnailPlan>,
     source: Option<Source>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(any(feature = "canvas", test))]
+    slot: WorkerSlot,
     #[cfg(test)]
     gate: Option<super::tests::Gate>,
 }

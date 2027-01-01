@@ -2,6 +2,8 @@ use super::{digest::Digest, raster::TILE_EDGE};
 use crate::contracts::{RasterKey, TileRect};
 use lru::LruCache;
 use smallvec::SmallVec;
+#[cfg(any(feature = "canvas", test))]
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Weak},
@@ -159,6 +161,8 @@ struct Entry {
 pub(super) struct Cache {
     pub stats: RenderStats,
     target: usize,
+    #[cfg(any(feature = "canvas", test))]
+    partition: Option<BudgetPartition>,
     frame: u64,
     main: LruCache<RasterKey, Entry>,
     thumbs: LruCache<RasterKey, Entry>,
@@ -166,6 +170,14 @@ pub(super) struct Cache {
     retiring: HashMap<RasterKey, Charge>,
     notifications: VecDeque<RasterKey>,
     retiring_thumbs: usize,
+}
+
+#[cfg(any(feature = "canvas", test))]
+struct BudgetPartition {
+    used: Arc<[AtomicUsize; 2]>,
+    side: usize,
+    peer_target: usize,
+    waiting: Option<usize>,
 }
 
 pub const MAX_CACHE_MIB: u32 = 2048;
@@ -206,6 +218,8 @@ impl Cache {
                 ..Default::default()
             },
             target,
+            #[cfg(any(feature = "canvas", test))]
+            partition: None,
             frame: 1,
             main: LruCache::unbounded(),
             thumbs: LruCache::unbounded(),
@@ -414,12 +428,78 @@ impl Cache {
     }
 
     pub fn set_budget(&mut self, mib: usize) {
-        self.target = budget(mib);
+        #[cfg(any(feature = "canvas", test))]
+        {
+            self.partition = None;
+        }
+        self.set_target(budget(mib));
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(super) fn partition(&mut self, before: &mut Self, host_mib: usize) -> (usize, usize) {
+        let host = budget(host_mib) >> 20;
+        let shares = [host.div_ceil(2), host / 2];
+        let used = Arc::new([self.stats.used(), before.stats.used()].map(AtomicUsize::new));
+        for (side, cache) in [self, before].into_iter().enumerate() {
+            cache.partition = Some(BudgetPartition {
+                used: used.clone(),
+                side,
+                peer_target: shares[1 - side] << 20,
+                waiting: None,
+            });
+            cache.set_target(shares[side] << 20);
+        }
+        (shares[0], shares[1])
+    }
+
+    pub(super) fn reported_budget(&self) -> usize {
+        #[cfg(any(feature = "canvas", test))]
+        if self.partition.is_some() {
+            return self.target;
+        }
+        self.stats.budget
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    fn peer_overage(partition: &BudgetPartition) -> usize {
+        partition.used[1 - partition.side]
+            .load(Relaxed)
+            .saturating_sub(partition.peer_target)
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(super) fn clear_budget_wait(&mut self) {
+        if let Some(partition) = &mut self.partition {
+            partition.waiting = None;
+        }
+    }
+
+    #[cfg(any(feature = "canvas", test))]
+    pub(super) fn waiting_for_peer_budget(&self) -> bool {
+        self.partition.as_ref().is_some_and(|p| p.waiting.is_some())
+    }
+
+    #[cfg(feature = "canvas")]
+    pub(super) fn peer_budget_available(&self) -> bool {
+        self.partition.as_ref().is_some_and(|partition| {
+            partition.waiting.is_some_and(|extra| {
+                self.stats.used() + extra
+                    <= self.target.saturating_sub(Self::peer_overage(partition))
+            })
+        })
+    }
+
+    fn set_target(&mut self, bytes: usize) {
+        self.target = bytes;
         self.trim(0, 0);
         self.apply_target();
     }
 
     fn apply_target(&mut self) {
+        #[cfg(any(feature = "canvas", test))]
+        if let Some(partition) = &self.partition {
+            partition.used[partition.side].store(self.stats.used(), Relaxed);
+        }
         if self.stats.used() <= self.target
             && self.stats.thumbnails <= thumbnail_budget(self.target)
         {
@@ -480,6 +560,17 @@ impl Cache {
         {
             self.trim(extra, thumb);
             return false;
+        }
+        // A share never grows above its target through admission, so only
+        // charges carried into a partition can consume the peer's headroom.
+        #[cfg(any(feature = "canvas", test))]
+        if let Some(partition) = &mut self.partition {
+            let used = self.stats.used() + extra;
+            if used > self.target.saturating_sub(Self::peer_overage(partition)) {
+                partition.waiting = Some(extra);
+                return false;
+            }
+            partition.used[partition.side].store(used, Relaxed);
         }
         self.stats.reserved += extra;
         self.stats.thumbnails += thumb;

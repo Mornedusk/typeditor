@@ -6,16 +6,36 @@ use super::{
     tools::{self, ToolCalls},
 };
 use crate::{
-    ApprovalKind, ApprovalOption, ApprovalRequest, CommandKind, ConfigCategory as Cat,
-    ConfigChoice, ConfigOption, SessionCapabilities, SlashCommand,
+    AiError, ApprovalAction, ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalTitle,
+    CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName, ConfigOption,
+    SessionCapabilities, SlashCommand,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::{self, Write};
 
 type Wire<'a> = Rpc<'a, Pending>;
+const EARLY_UPDATE_LIMIT: usize = 16 * 1024 * 1024;
+
 pub(super) struct SessionKey {
     generation: u64,
     id: String,
+}
+
+struct ByteBudget(usize);
+
+impl Write for ByteBudget {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or(io::ErrorKind::WriteZero)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -26,10 +46,10 @@ struct EarlyUpdates {
 impl EarlyUpdates {
     fn push(&mut self, sid: &str, params: &Value) -> Result<()> {
         // Bound notifications accumulated before the peer identifies the session.
-        self.bytes += params.to_string().len();
-        if self.bytes > 16 * 1024 * 1024 {
-            return Err(Fault::Local("助手在会话建立前发送了过多消息。"));
-        }
+        let mut budget = ByteBudget(EARLY_UPDATE_LIMIT - self.bytes);
+        serde_json::to_writer(&mut budget, params)
+            .map_err(|_| Fault::Local(AiError::TooManyEarlyUpdates))?;
+        self.bytes = EARLY_UPDATE_LIMIT - budget.0;
         self.by_session
             .entry(sid.to_owned())
             .or_default()
@@ -93,7 +113,7 @@ impl Acp {
             if !self.caps.supports_resume_session {
                 return r
                     .ui
-                    .emit(Event::SessionSwitchFailed("助手不支持恢复会话。".into()));
+                    .emit(Event::SessionSwitchFailed(AiError::ResumeUnsupported));
             }
             params["sessionId"] = json!(sid);
             if self.load {
@@ -120,9 +140,9 @@ impl Acp {
         self.opening = None;
         self.active_session_id = previous;
         if self.active_session_id.is_none() {
-            return Err(Fault::Local("助手会话初始化失败。"));
+            return Err(Fault::Local(AiError::InitializationFailed));
         }
-        r.ui.emit(Event::SessionSwitchFailed("助手无法切换会话。".into()))
+        r.ui.emit(Event::SessionSwitchFailed(AiError::SwitchFailed))
     }
     fn session_key(&self) -> Result<SessionKey> {
         Ok(SessionKey {
@@ -137,20 +157,20 @@ impl Acp {
         }
         Ok(())
     }
-    fn options(&self) -> Vec<ConfigOption> {
-        let mut all = self.native.clone();
-        for opt in &self.extensions {
-            if !all
-                .iter()
-                .any(|o| o.category == opt.category || o.id == opt.id)
-            {
-                all.push(opt.clone())
-            }
-        }
-        all
+    fn options(&self) -> impl Iterator<Item = &ConfigOption> {
+        self.native
+            .iter()
+            .chain(self.extensions.iter().filter(|opt| {
+                !self
+                    .native
+                    .iter()
+                    .any(|o| o.category == opt.category || o.id == opt.id)
+            }))
     }
     fn configs(&self, r: &mut Wire) -> Result<()> {
-        r.ui.emit(Event::ConfigOptionsUpdated(self.options()))
+        r.ui.emit(Event::ConfigOptionsUpdated(
+            self.options().cloned().collect(),
+        ))
     }
     fn commands(&mut self, r: &mut Wire, v: &Value) -> Result<()> {
         let commands = items(v)
@@ -189,7 +209,7 @@ impl Acp {
             .filter_map(|o| {
                 Some(ApprovalOption {
                     id: o["optionId"].as_str()?.to_owned(),
-                    label: string(o, "name"),
+                    label: ApprovalAction::Peer(string(o, "name")),
                     allow: matches!(o["kind"].as_str(), Some("allow_once" | "allow_always")),
                 })
             })
@@ -205,7 +225,7 @@ impl Acp {
         r.ui.emit(Event::ApprovalRequested(ApprovalRequest {
             request_id,
             kind: ApprovalKind::Permission,
-            title: string(call, "title"),
+            title: ApprovalTitle::Peer(string(call, "title")),
             detail: string(call, "kind"),
             options,
         }))
@@ -218,13 +238,14 @@ impl Acp {
                 self.configs(r)?;
             }
             Some("current_mode_update") => {
+                let mode_id = required(u, "currentModeId")?;
                 for opt in self
                     .native
                     .iter_mut()
                     .chain(&mut self.extensions)
                     .filter(|o| o.category == Cat::Mode)
                 {
-                    opt.current_value = required(u, "currentModeId")?;
+                    opt.current_value.clone_from(&mode_id);
                 }
                 self.configs(r)?;
             }
@@ -330,6 +351,11 @@ fn cancelled(r: &Wire, id: &RpcId) -> Result<()> {
 impl Client for Acp {
     type Pending = Pending;
     const ACP: bool = true;
+
+    fn turn_active(&self) -> bool {
+        self.turn != Turn::Idle
+    }
+
     fn init(&mut self, r: &mut Wire) -> Result<()> {
         r.call("initialize",json!({"protocolVersion":1,"clientInfo":{"name":"typeditor","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),Pending::Init)
     }
@@ -354,7 +380,7 @@ impl Client for Acp {
                 option_id,
             } => {
                 let Some((id, ids)) = self.approvals.remove(&request_id) else {
-                    return r.ui.command_error(None, "审批请求已失效。");
+                    return r.ui.command_error(None, AiError::ApprovalExpired);
                 };
                 if !ids.contains(&option_id) {
                     return cancelled(r, &id);
@@ -365,19 +391,17 @@ impl Client for Acp {
                 )
             }
             Cmd::NewSession | Cmd::ResumeSession { .. }
-                if self.active_session_id.is_none() || self.turn != Turn::Idle =>
+                if self.active_session_id.is_none() || self.turn_active() =>
             {
-                r.ui.emit(Event::SessionSwitchFailed(
-                    "请等待助手空闲后再切换会话。".into(),
-                ))
+                r.ui.emit(Event::SessionSwitchFailed(AiError::SwitchBusy))
             }
-            cmd if self.active_session_id.is_none() => r.ui.rejected(cmd, "助手会话尚未就绪。"),
+            cmd if self.active_session_id.is_none() => r.ui.rejected(cmd, AiError::NotReady),
             Cmd::ListSessions if self.caps.supports_list_sessions => r.call(
                 "session/list",
                 json!({"cwd":r.cwd}),
                 Pending::List(self.session_key()?),
             ),
-            cmd if self.turn != Turn::Idle => r.ui.rejected(cmd, "请等待本轮结束。"),
+            cmd if self.turn_active() => r.ui.rejected(cmd, AiError::TurnBusy),
             Cmd::NewSession => self.open(r, None),
             Cmd::ResumeSession { session_id } => self.open(r, Some(session_id)),
             Cmd::SendPrompt {
@@ -401,8 +425,8 @@ impl Client for Acp {
                 option_id: id,
                 value,
             } => {
-                if !valid(&self.options(), &id, &value) {
-                    return r.ui.command_error(Some(id), "助手未提供此配置选项。");
+                if !valid(self.options(), &id, &value) {
+                    return r.ui.command_error(Some(id), AiError::UnknownOption);
                 }
                 let (method, params) = if self.native.iter().any(|o| o.id == id) {
                     (
@@ -422,7 +446,7 @@ impl Client for Acp {
                 };
                 r.call(method, params, Pending::Set(self.session_key()?, id, value))
             }
-            cmd => r.ui.rejected(cmd, "此助手不支持该操作。"),
+            cmd => r.ui.rejected(cmd, AiError::UnsupportedCommand),
         }
     }
     fn response(&mut self, r: &mut Wire, req: Pending, result: Option<&Value>) -> Result<()> {
@@ -448,7 +472,7 @@ impl Client for Acp {
             return if cancelled {
                 r.ui.emit(Event::TurnCancelled)
             } else if result.is_none() {
-                r.error("助手未能完成本轮请求。")
+                r.error(AiError::TurnFailed)
             } else {
                 r.ui.emit(Event::TurnCompleted {
                     session_id: self.active_session_id.clone(),
@@ -457,10 +481,10 @@ impl Client for Acp {
         }
         let Some(v) = result else {
             return match req {
-                Pending::Init => Err(Fault::Local("助手会话初始化失败。")),
+                Pending::Init => Err(Fault::Local(AiError::InitializationFailed)),
                 Pending::Open { previous, .. } => self.open_failed(r, previous),
-                Pending::Set(_, id, _) => r.ui.command_error(Some(id), "助手拒绝了配置更改。"),
-                _ => r.ui.command_error(None, "助手拒绝了协议请求。"),
+                Pending::Set(_, id, _) => r.ui.command_error(Some(id), AiError::ConfigRejected),
+                _ => r.ui.command_error(None, AiError::RequestFailed),
             };
         };
         match req {
@@ -588,8 +612,8 @@ fn publish_usage(r: &mut Wire, v: &Value) -> Result<()> {
 fn parse_options(v: &Value) -> Vec<ConfigOption> {
     items(v)
         .filter_map(|o| {
-            let id = required(o, "id").ok()?;
-            let category = match o["category"].as_str().unwrap_or(&id) {
+            let id = o["id"].as_str().filter(|id| !id.is_empty())?;
+            let category = match o["category"].as_str().unwrap_or(id) {
                 "model" => Cat::Model,
                 "mode" => Cat::Mode,
                 "thought_level" | "reasoning_effort" => Cat::ThoughtLevel,
@@ -609,8 +633,8 @@ fn parse_options(v: &Value) -> Vec<ConfigOption> {
                 }
             }
             Some(ConfigOption {
-                id,
-                name: string(o, "name"),
+                id: id.to_owned(),
+                name: ConfigName::Peer(string(o, "name")),
                 category,
                 current_value: string(o, "currentValue"),
                 choices,
@@ -628,7 +652,7 @@ fn extensions(v: &Value) -> Vec<ConfigOption> {
     [
         (
             "model",
-            "模型",
+            ConfigName::Model,
             Cat::Model,
             "models",
             "availableModels",
@@ -637,7 +661,7 @@ fn extensions(v: &Value) -> Vec<ConfigOption> {
         ),
         (
             "mode",
-            "执行模式",
+            ConfigName::Mode,
             Cat::Mode,
             "modes",
             "availableModes",
@@ -652,11 +676,92 @@ fn extensions(v: &Value) -> Vec<ConfigOption> {
             .collect();
         (!choices.is_empty()).then(|| ConfigOption {
             id: id.into(),
-            name: name.into(),
+            name,
             category,
             current_value: string(&v[section], current),
             choices,
         })
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_config_options_shadow_extensions_by_id_or_category() {
+        let mut acp = Acp::new(String::new());
+        acp.extensions = extensions(&json!({
+            "models": {"availableModels": [{"modelId": "extension-model"}]},
+            "modes": {"availableModes": [{"id": "extension-mode"}]}
+        }));
+        acp.native = parse_options(&json!([
+            {"id": "provider-model", "category": "model", "options": [{"value": "native-model"}]}
+        ]));
+        let ids = acp.options().map(|opt| opt.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["provider-model", "mode"]);
+
+        acp.native.extend(parse_options(&json!([
+            {"id": "mode", "category": "other", "options": [{"value": "native-mode"}]}
+        ])));
+        let choices = acp
+            .options()
+            .flat_map(|opt| {
+                opt.choices
+                    .iter()
+                    .map(|choice| (opt.id.as_str(), choice.value.as_str()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            choices,
+            [("provider-model", "native-model"), ("mode", "native-mode")]
+        );
+    }
+
+    #[test]
+    fn early_updates_count_json_escapes_and_utf8_bytes() {
+        let params = json!(["\"\\\n\0", "é界🦀"]);
+        let mut early = EarlyUpdates::default();
+
+        assert!(early.push("first", &params).is_ok());
+        assert_eq!(early.bytes, r#"["\"\\\n\u0000","é界🦀"]"#.len());
+        assert_eq!(early.by_session["first"], [params]);
+    }
+
+    #[test]
+    fn early_updates_enforce_cumulative_limit_across_sessions() {
+        let mut early = EarlyUpdates::default();
+        let first = Value::String("a".repeat(EARLY_UPDATE_LIMIT - 4));
+        assert!(early.push("first", &first).is_ok());
+        assert_eq!(early.bytes, EARLY_UPDATE_LIMIT - 2);
+
+        assert!(matches!(
+            early.push("second", &json!("a")),
+            Err(Fault::Local(AiError::TooManyEarlyUpdates))
+        ));
+        assert_eq!(early.bytes, EARLY_UPDATE_LIMIT - 2);
+        assert!(!early.by_session.contains_key("second"));
+
+        assert!(early.push("second", &json!("")).is_ok());
+        assert_eq!(early.bytes, EARLY_UPDATE_LIMIT);
+        assert!(matches!(
+            early.push("second", &Value::Null),
+            Err(Fault::Local(AiError::TooManyEarlyUpdates))
+        ));
+        assert_eq!(early.bytes, EARLY_UPDATE_LIMIT);
+        assert_eq!(early.by_session["second"], [json!("")]);
+    }
+
+    #[test]
+    fn acp_turn_stays_active_until_idle() {
+        let mut acp = Acp::new(String::new());
+        assert!(!acp.turn_active());
+        for turn in [Turn::Awaiting, Turn::Streaming, Turn::Cancelling] {
+            acp.turn = turn;
+            assert!(acp.turn_active());
+        }
+        acp.turn = Turn::Idle;
+        assert!(!acp.turn_active());
+    }
 }

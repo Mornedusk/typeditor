@@ -14,7 +14,9 @@ pub use codex::CodexHarness;
 pub use custom::CustomHarness;
 pub use dsh::DshHarness;
 
-use crate::{HarnessAdapter, HarnessProfile, LiveSession, ProbeReport, ThinkingEffort};
+use crate::{
+    AiError, HarnessAdapter, HarnessProfile, LiveSession, ProbeCode, ProbeReport, ThinkingEffort,
+};
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 const EFFORTS: [ThinkingEffort; 4] = [
@@ -90,11 +92,11 @@ impl HarnessRegistry {
     pub fn probe_profile(&self, profile: &HarnessProfile) -> ProbeReport {
         // Enforce the policy before dispatch, including for external adapters.
         if !profile.enabled {
-            return probe::disabled();
+            return probe::unavailable(ProbeCode::Disabled);
         }
         match self.get(&profile.adapter_id) {
             Some(adapter) => adapter.probe(profile),
-            None => probe::unavailable("未注册此助手，请检查配置。"),
+            None => probe::unavailable(ProbeCode::UnknownAdapter),
         }
     }
 
@@ -102,12 +104,12 @@ impl HarnessRegistry {
         &self,
         profile: &HarnessProfile,
         project_root: PathBuf,
-    ) -> Result<LiveSession, String> {
+    ) -> Result<LiveSession, AiError> {
         if !profile.enabled {
-            return Err("助手已禁用，未启动程序。".into());
+            return Err(AiError::Disabled);
         }
         self.get(&profile.adapter_id)
-            .ok_or("未注册此助手，请检查配置。")?
+            .ok_or(AiError::UnknownAdapter)?
             .open_session(profile, project_root)
     }
 

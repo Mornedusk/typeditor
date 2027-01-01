@@ -1,8 +1,10 @@
 //! Bounded display snapshots. Keep protocol payloads used for edit review separate.
 use super::{Event, Fault, Result, Ui};
+use crate::AiError;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 
 const LIMIT: usize = 16 * 1024;
 const REDACTED: &str = "[REDACTED]";
@@ -213,7 +215,11 @@ pub(super) fn snippet(value: &Value) -> Option<String> {
             // A fixed slice stops traversal even for a multi-megabyte result.
             let mut buf = [0; LIMIT];
             let mut writer = &mut buf[..];
-            let _ = serde_json::to_writer(&mut writer, &DisplayJson(v));
+            if let Err(error) = serde_json::to_writer(&mut writer, &DisplayJson(v))
+                && (error.io_error_kind() != Some(ErrorKind::WriteZero) || !writer.is_empty())
+            {
+                return None;
+            }
             let n = LIMIT - writer.len();
             let bytes = &buf[..n];
             let s = std::str::from_utf8(bytes).unwrap_or_else(|err| {
@@ -394,7 +400,7 @@ impl ToolCalls {
         let mut detached = Call::default();
         let call = if let Some(id) = id {
             if self.0.len() >= 64 && !self.0.contains_key(id) {
-                return Err(Fault::Local("助手同时调用的工具过多。"));
+                return Err(Fault::Local(AiError::TooManyTools));
             }
             self.0.entry(id.to_owned()).or_default()
         } else {

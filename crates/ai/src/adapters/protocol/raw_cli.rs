@@ -1,6 +1,8 @@
 //! Custom scripts alone get raw, byte-faithful UTF-8 streams.
-use super::{Cmd, Command, Event, Fault, Pipes, Result, Ui, compose, with_process};
-use crate::SessionCapabilities;
+use super::{
+    Cmd, Command, Dispatch, Event, Fault, Output, Pipes, Result, Ui, compose, with_process,
+};
+use crate::{AiError, SessionCapabilities};
 
 pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
     ui.emit(Event::Connected {
@@ -12,9 +14,8 @@ pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
         },
     })?;
     loop {
-        let command = match ui.next()? {
-            Some(c) => c,
-            None => ui.incoming.recv().map_err(|_| Fault::Stop)?,
+        let Dispatch::Command(command) = ui.step(None, false)? else {
+            continue;
         };
         match command {
             Cmd::SendPrompt {
@@ -36,36 +37,37 @@ pub(super) fn run(cmd: &mut Command, ui: &mut Ui, name: String) -> Result<()> {
                 }
             }
             Cmd::Shutdown => return Err(Fault::Stop),
-            Cmd::CancelTurn => {
-                ui.flag.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-            cmd => ui.rejected(cmd, "自定义脚本不支持此操作。")?,
+            Cmd::CancelTurn => {}
+            cmd => ui.rejected(cmd, AiError::UnsupportedCommand)?,
         }
     }
 }
 
 fn turn(mut pipes: Pipes, ui: &mut Ui, body: String) -> Result<()> {
     pipes.write(body.into_bytes())?;
-    pipes.input.take();
+    drop(pipes.input.take());
     let mut pending = Vec::new();
     loop {
-        match ui.next()? {
-            Some(Cmd::CancelTurn) => return Ok(()),
-            Some(cmd) => ui.rejected(cmd, "请等待脚本执行完成。")?,
-            None => {}
-        }
-        let Some(bytes) = pipes.read()? else {
-            ui.flush()?;
-            continue;
+        let bytes = match ui.step(Some(&mut pipes), true)? {
+            Dispatch::Command(Cmd::CancelTurn) => return Ok(()),
+            Dispatch::Command(cmd) => {
+                ui.rejected(cmd, AiError::TurnBusy)?;
+                continue;
+            }
+            Dispatch::Output(Output::Eof) => {
+                if !pending.is_empty() {
+                    return Err(Fault::Local(AiError::InvalidUtf8));
+                }
+                pipes.eof()?;
+                continue;
+            }
+            Dispatch::Output(Output::ReadFailed | Output::WriteFailed) => {
+                return Err(Fault::Local(AiError::Communication));
+            }
+            Dispatch::Output(Output::Bytes(bytes)) => bytes,
+            Dispatch::Timer => continue,
         };
-        let invalid = Fault::Local("脚本未返回有效的 UTF-8 文本。");
-        if bytes.is_empty() {
-            return Err(if pending.is_empty() {
-                pipes.closed()
-            } else {
-                invalid
-            });
-        }
+        let invalid = Fault::Local(AiError::InvalidUtf8);
         pending.extend_from_slice(&bytes);
         let n = match std::str::from_utf8(&pending) {
             Ok(text) => text.len(),

@@ -5,8 +5,9 @@ use super::{
     tools::{self, ToolCalls},
 };
 use crate::{
-    ApprovalKind, ApprovalOption, ApprovalRequest, CommandKind, ConfigCategory as Cat,
-    ConfigOption, QuestionOption, QuestionRequest, SessionCapabilities, SlashCommand,
+    AiError, ApprovalAction, ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalTitle,
+    ChoiceLabel, CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName, ConfigOption,
+    QuestionOption, QuestionRequest, SessionCapabilities, SlashCommand,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -18,10 +19,65 @@ pub(super) enum Pending {
     Skills,
     Open(String),
     List,
-    Start,
+    Start(u64),
     Policy,
-    Interrupt,
+    Interrupt(u64),
 }
+
+#[derive(Default)]
+enum CodexTurn {
+    #[default]
+    Idle,
+    Starting {
+        cancelling: bool,
+    },
+    Active {
+        id: String,
+        cancelling: bool,
+    },
+}
+
+impl CodexTurn {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    fn is_streaming(&self) -> bool {
+        matches!(
+            self,
+            Self::Starting { cancelling: false }
+                | Self::Active {
+                    cancelling: false,
+                    ..
+                }
+        )
+    }
+
+    fn turn_id(&self) -> Option<&str> {
+        match self {
+            Self::Active { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    fn confirm(&mut self, id: String) -> Option<bool> {
+        let Self::Starting { cancelling } = *self else {
+            return None;
+        };
+        *self = Self::Active { id, cancelling };
+        Some(cancelling)
+    }
+
+    fn cancel(&mut self) -> bool {
+        match self {
+            Self::Starting { cancelling } | Self::Active { cancelling, .. } => {
+                !std::mem::replace(cancelling, true)
+            }
+            Self::Idle => false,
+        }
+    }
+}
+
 struct Questions {
     handles: HashMap<String, String>,
     answers: Value,
@@ -29,16 +85,17 @@ struct Questions {
 #[derive(Default)]
 pub(super) struct Codex {
     sid: String,
-    turn: Option<String>,
-    starting: bool,
-    cancelling: bool,
+    turn: CodexTurn,
+    // A notification can finish a turn before its start or interrupt RPC replies.
+    turn_generation: u64,
+    last_turn_id: Option<String>,
     models: Vec<Value>,
     options: Vec<ConfigOption>,
     model: String,
     effort: String,
     tier: String,
     mode: String,
-    allowed_modes: Vec<crate::ConfigChoice>,
+    allowed_modes: Vec<ConfigChoice>,
     skills: HashMap<String, String>,
     commands: Option<Vec<SlashCommand>>,
     approvals: HashMap<String, (RpcId, Option<Value>)>,
@@ -61,10 +118,10 @@ impl Codex {
     }
     fn open_failed(&mut self, r: &mut Wire, previous: String) -> Result<()> {
         if previous.is_empty() {
-            return Err(Fault::Local("无法建立 Codex 会话。"));
+            return Err(Fault::Local(AiError::InitializationFailed));
         }
         self.sid = previous;
-        r.ui.emit(Event::SessionSwitchFailed("Codex 无法切换会话。".into()))
+        r.ui.emit(Event::SessionSwitchFailed(AiError::SwitchFailed))
     }
     fn skills(&self, r: &mut Wire, reload: bool) -> Result<()> {
         r.call(
@@ -135,7 +192,7 @@ impl Codex {
         if !self.models.is_empty() {
             options.push(ConfigOption {
                 id: "model".into(),
-                name: "模型".into(),
+                name: ConfigName::Model,
                 category: Cat::Model,
                 current_value: self.model.clone(),
                 choices: self
@@ -174,7 +231,7 @@ impl Codex {
             if !choices.is_empty() {
                 options.push(ConfigOption {
                     id: "effort".into(),
-                    name: "思考等级".into(),
+                    name: ConfigName::ThoughtLevel,
                     category: Cat::ThoughtLevel,
                     current_value: self.effort.clone(),
                     choices,
@@ -183,21 +240,32 @@ impl Codex {
             if let Some(fast) = fast {
                 options.push(ConfigOption {
                     id: "fast_mode".into(),
-                    name: "快速模式".into(),
+                    name: ConfigName::FastMode,
                     category: Cat::FastMode,
                     current_value: if self.tier == fast {
                         fast.clone()
                     } else {
                         "default".into()
                     },
-                    choices: vec![choice("default", "标准"), choice(&fast, "快速")],
+                    choices: [
+                        ("default".into(), ChoiceLabel::Standard),
+                        (fast, ChoiceLabel::Fast),
+                    ]
+                    .into_iter()
+                    .map(|(value, label)| ConfigChoice {
+                        value,
+                        label,
+                        group: None,
+                        description: None,
+                    })
+                    .collect(),
                 });
             }
         }
         if !self.allowed_modes.is_empty() {
             options.push(ConfigOption {
                 id: "mode".into(),
-                name: "执行模式".into(),
+                name: ConfigName::Mode,
                 category: Cat::Mode,
                 current_value: self.mode.clone(),
                 choices: self.allowed_modes.clone(),
@@ -245,7 +313,8 @@ impl Codex {
         contexts: Vec<crate::ChatContextItem>,
         quotes: Vec<crate::QuoteAnchor>,
     ) -> Result<()> {
-        self.starting = true;
+        self.turn_generation += 1;
+        self.turn = CodexTurn::Starting { cancelling: false };
         let mut input = self.skill_inputs(&prompt);
         let text = compose(prompt, prior_context, contexts, quotes);
         input.push(json!({"type":"text","text":text}));
@@ -265,39 +334,58 @@ impl Codex {
                 params[key] = json!(value)
             }
         }
-        r.call("turn/start", params, Pending::Start)
+        r.call("turn/start", params, Pending::Start(self.turn_generation))
     }
-    fn started(&mut self, r: &mut Wire, turn: &Value) -> Result<()> {
-        let id = required(turn, "id")?;
-        if self.turn.is_some() {
+    fn started(&mut self, r: &mut Wire, id: String) -> Result<()> {
+        let Some(cancelling) = self.turn.confirm(id.clone()) else {
             return Ok(());
-        }
-        self.starting = false;
-        self.turn = Some(id.clone());
+        };
         r.ui.emit(Event::TurnStarted { turn_id: Some(id) })?;
-        if self.cancelling {
+        if cancelling {
             self.interrupt(r)?;
         }
         Ok(())
     }
     fn interrupt(&self, r: &mut Wire) -> Result<()> {
-        if let Some(id) = &self.turn {
+        if let Some(id) = self.turn.turn_id() {
             r.call(
                 "turn/interrupt",
                 json!({"threadId":self.sid,"turnId":id}),
-                Pending::Interrupt,
+                Pending::Interrupt(self.turn_generation),
             )?;
         }
         Ok(())
     }
-    fn reset_turn(&mut self) {
-        self.turn = None;
-        self.starting = false;
-        self.cancelling = false;
+    fn reset_turn(&mut self, reported_id: Option<&str>) {
+        match std::mem::take(&mut self.turn) {
+            CodexTurn::Active { id, .. } => self.last_turn_id = Some(id),
+            CodexTurn::Starting { .. } if reported_id.is_some() => {
+                self.last_turn_id = reported_id.map(str::to_owned);
+            }
+            _ => {}
+        }
         self.approvals.clear();
         self.questions.clear();
         self.tools = ToolCalls::default();
         self.thinking = Thinking::default();
+    }
+    fn starting_request(&self, generation: u64) -> bool {
+        generation == self.turn_generation && matches!(self.turn, CodexTurn::Starting { .. })
+    }
+    fn reject_interrupt(&mut self, generation: u64) -> bool {
+        if generation == self.turn_generation
+            && let CodexTurn::Active { cancelling, .. } = &mut self.turn
+        {
+            return std::mem::take(cancelling);
+        }
+        false
+    }
+    fn accepts_turn_id(&self, id: Option<&str>) -> bool {
+        match &self.turn {
+            CodexTurn::Idle => false,
+            CodexTurn::Starting { .. } => id.is_none() || id != self.last_turn_id.as_deref(),
+            CodexTurn::Active { id: active, .. } => id.is_none_or(|id| id == active),
+        }
     }
     fn approval(&mut self, r: &mut Wire, id: &RpcId, p: &Value, kind: ApprovalKind) -> Result<()> {
         let request_id = r.handle();
@@ -306,9 +394,9 @@ impl Codex {
         }
         let permissions = (kind == ApprovalKind::Permission).then(|| p["permissions"].clone());
         let title = match kind {
-            ApprovalKind::Command => "执行命令",
-            ApprovalKind::FileChange => "修改文件",
-            ApprovalKind::Permission => "授予本轮权限",
+            ApprovalKind::Command => ApprovalTitle::Command,
+            ApprovalKind::FileChange => ApprovalTitle::FileChange,
+            ApprovalKind::Permission => ApprovalTitle::Permission,
         };
         let mut details = Vec::new();
         for k in ["command", "cwd", "grantRoot", "reason"] {
@@ -321,18 +409,21 @@ impl Codex {
         }
         self.approvals
             .insert(request_id.clone(), (id.clone(), permissions));
-        let options = [("accept", "允许", true), ("decline", "拒绝", false)]
-            .into_iter()
-            .map(|(id, label, allow)| ApprovalOption {
-                id: id.into(),
-                label: label.into(),
-                allow,
-            })
-            .collect();
+        let options = [
+            ("accept", ApprovalAction::Allow, true),
+            ("decline", ApprovalAction::Deny, false),
+        ]
+        .into_iter()
+        .map(|(id, label, allow)| ApprovalOption {
+            id: id.into(),
+            label,
+            allow,
+        })
+        .collect();
         r.ui.emit(Event::ApprovalRequested(ApprovalRequest {
             request_id,
             kind,
-            title: title.into(),
+            title,
             detail: details.join("\n"),
             options,
         }))
@@ -406,6 +497,9 @@ fn show_question(r: &mut Wire, request_id: String, q: &Value) -> Result<()> {
 impl Client for Codex {
     type Pending = Pending;
     const ACP: bool = false;
+    fn turn_active(&self) -> bool {
+        !self.turn.is_idle()
+    }
     fn init(&mut self, r: &mut Wire) -> Result<()> {
         r.call("initialize",json!({"clientInfo":{"name":"typeditor","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),Pending::Init)
     }
@@ -413,8 +507,7 @@ impl Client for Codex {
         match cmd {
             Cmd::Shutdown => Err(Fault::Stop),
             Cmd::CancelTurn => {
-                if !self.cancelling && (self.starting || self.turn.is_some()) {
-                    self.cancelling = true;
+                if self.turn.cancel() {
                     self.questions.clear();
                     self.approvals.clear();
                     self.interrupt(r)?;
@@ -426,7 +519,7 @@ impl Client for Codex {
                 option_id,
             } => {
                 let Some((id, permissions)) = self.approvals.remove(&request_id) else {
-                    return r.ui.command_error(None, "审批请求已失效。");
+                    return r.ui.command_error(None, AiError::ApprovalExpired);
                 };
                 let accept = option_id == "accept";
                 let result = if let Some(grants) = permissions {
@@ -444,7 +537,7 @@ impl Client for Codex {
                     let key = group.handles.remove(&request_id)?;
                     Some((id, group, key))
                 }) else {
-                    return r.ui.command_error(None, "提问已失效。");
+                    return r.ui.command_error(None, AiError::QuestionExpired);
                 };
                 group.answers[key] = json!({"answers":answers});
                 if group.handles.is_empty() {
@@ -455,20 +548,18 @@ impl Client for Codex {
                 Ok(())
             }
             Cmd::NewSession | Cmd::ResumeSession { .. }
-                if self.sid.is_empty() || self.turn.is_some() || self.starting =>
+                if self.sid.is_empty() || self.turn_active() =>
             {
-                r.ui.emit(Event::SessionSwitchFailed(
-                    "请等待助手空闲后再切换会话。".into(),
-                ))
+                r.ui.emit(Event::SessionSwitchFailed(AiError::SwitchBusy))
             }
-            cmd if self.sid.is_empty() => r.ui.rejected(cmd, "助手会话尚未就绪。"),
+            cmd if self.sid.is_empty() => r.ui.rejected(cmd, AiError::NotReady),
             Cmd::ListSessions => r.call("thread/list", json!({"cwd":r.cwd}), Pending::List),
-            cmd if self.turn.is_some() || self.starting => r.ui.rejected(cmd, "请等待本轮结束。"),
+            cmd if self.turn_active() => r.ui.rejected(cmd, AiError::TurnBusy),
             Cmd::NewSession => self.open(r, None),
             Cmd::ResumeSession { session_id } => self.open(r, Some(session_id)),
             Cmd::SetConfigOption { option_id, value } => {
                 if !valid(&self.options, &option_id, &value) {
-                    return r.ui.command_error(Some(option_id), "助手未提供此选项。");
+                    return r.ui.command_error(Some(option_id), AiError::UnknownOption);
                 }
                 match option_id.as_str() {
                     "model" => {
@@ -494,16 +585,23 @@ impl Client for Codex {
     fn response(&mut self, r: &mut Wire, req: Pending, result: Option<&Value>) -> Result<()> {
         let Some(v) = result else {
             match req {
-                Pending::Init => return Err(Fault::Local("无法建立 Codex 会话。")),
+                Pending::Init => return Err(Fault::Local(AiError::InitializationFailed)),
                 Pending::Open(previous) => return self.open_failed(r, previous),
-                Pending::Start => {
-                    self.reset_turn();
-                    return r.error("Codex 未能启动本轮请求。");
+                Pending::Start(generation) => {
+                    if !self.starting_request(generation) {
+                        return Ok(());
+                    }
+                    self.reset_turn(None);
+                    return r.error(AiError::TurnStartFailed);
                 }
-                Pending::Interrupt => self.cancelling = false,
+                Pending::Interrupt(generation) => {
+                    if !self.reject_interrupt(generation) {
+                        return Ok(());
+                    }
+                }
                 _ => {}
             }
-            return r.ui.command_error(None, "Codex 协议请求失败。");
+            return r.ui.command_error(None, AiError::RequestFailed);
         };
         match req {
             Pending::Init => {
@@ -543,6 +641,9 @@ impl Client for Codex {
                 let Ok(sid) = required(&v["thread"], "id") else {
                     return self.open_failed(r, previous);
                 };
+                if sid != previous {
+                    self.last_turn_id = None;
+                }
                 self.sid = sid;
                 self.mode = match v["sandbox"]["type"].as_str() {
                     Some("readOnly") => "read-only",
@@ -570,11 +671,13 @@ impl Client for Codex {
                 self.configs(r)?;
                 self.publish_commands(r)
             }
-            Pending::Start if self.starting => self.started(r, &v["turn"]),
+            Pending::Start(generation) if self.starting_request(generation) => {
+                self.started(r, required(&v["turn"], "id")?)
+            }
             Pending::List => {
                 r.ui.emit(Event::SessionsListed(sessions(&v["data"], "id", "name")))
             }
-            Pending::Start | Pending::Interrupt => Ok(()),
+            Pending::Start(_) | Pending::Interrupt(_) => Ok(()),
         }
     }
     fn incoming(
@@ -584,14 +687,13 @@ impl Client for Codex {
         p: &Value,
         id: Option<&RpcId>,
     ) -> Result<()> {
-        let foreign = p["threadId"].as_str().is_some_and(|s| s != self.sid)
-            || self
-                .turn
-                .as_ref()
-                .is_some_and(|id| p["turnId"].as_str().is_some_and(|s| s != id));
-        let live = self.turn.is_some() || self.starting;
+        let thread_id = p["threadId"].as_str();
+        let turn_id = p["turnId"].as_str();
+        let foreign = thread_id.is_some_and(|id| id != self.sid)
+            || (self.turn_active() && !self.accepts_turn_id(turn_id));
+        let streaming = self.turn.is_streaming();
         if let Some(id) = id {
-            if foreign || self.cancelling || self.sid.is_empty() || !live {
+            if foreign || !streaming {
                 return r.reject(id);
             }
             return match method {
@@ -614,25 +716,35 @@ impl Client for Codex {
         }
         match method {
             "skills/changed" => self.skills(r, true),
-            "turn/started" => self.started(r, &p["turn"]),
+            "turn/started" if matches!(self.turn, CodexTurn::Starting { .. }) => {
+                if let Some(id) = p["turn"]["id"].as_str().filter(|id| !id.is_empty())
+                    && self.accepts_turn_id(Some(id))
+                {
+                    self.started(r, id.to_owned())?;
+                }
+                Ok(())
+            }
             "turn/completed" => {
                 let t = &p["turn"];
-                if self.turn.as_deref() != t["id"].as_str() && !self.starting {
+                let Some(id) = t["id"].as_str().filter(|id| !id.is_empty()) else {
+                    return Ok(());
+                };
+                if !self.accepts_turn_id(Some(id)) {
                     return Ok(());
                 }
-                self.reset_turn();
+                self.reset_turn(Some(id));
                 match t["status"].as_str() {
                     Some("completed") => r.ui.emit(Event::TurnCompleted {
                         session_id: Some(self.sid.clone()),
                     }),
                     Some("interrupted" | "cancelled") => r.ui.emit(Event::TurnCancelled),
-                    _ => r.error("Codex 未能完成本轮请求。"),
+                    _ => r.error(AiError::TurnFailed),
                 }
             }
             "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta"
-                if live && !self.cancelling =>
+                if streaming =>
             {
                 if let Some(text) = p["delta"].as_str() {
                     if method == "item/agentMessage/delta" {
@@ -656,19 +768,17 @@ impl Client for Codex {
                 }
                 Ok(())
             }
-            "item/commandExecution/outputDelta" if live && !self.cancelling => {
+            "item/commandExecution/outputDelta" if streaming => {
                 let (Some(id), Some(delta)) = (p["itemId"].as_str(), p["delta"].as_str()) else {
                     return Ok(());
                 };
                 self.tools.command_delta(r.ui, id, delta)
             }
-            "item/fileChange/patchUpdated"
-                if live && !self.cancelling && super::edits::unapplied(p) =>
-            {
+            "item/fileChange/patchUpdated" if streaming && super::edits::unapplied(p) => {
                 self.tool_item(r.ui, "fileChange", p["itemId"].as_str(), p, false)?;
                 file_changes(r, p)
             }
-            "item/started" | "item/completed" if live && !self.cancelling => {
+            "item/started" | "item/completed" if streaming => {
                 let item = &p["item"];
                 let kind = item["type"].as_str().unwrap_or_default();
                 if !matches!(
@@ -711,9 +821,9 @@ impl Client for Codex {
                 }
                 Ok(())
             }
-            "error" if p["willRetry"] != true && live => {
-                self.reset_turn();
-                r.error("Codex 报告请求错误。")
+            "error" if p["willRetry"] != true && self.turn_active() => {
+                self.reset_turn(turn_id);
+                r.error(AiError::PeerError)
             }
             _ => Ok(()),
         }
@@ -810,6 +920,94 @@ fn file_changes(r: &mut Wire, payload: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_before_confirmation_only_schedules_one_interrupt() {
+        let mut codex = Codex {
+            turn: CodexTurn::Starting { cancelling: false },
+            turn_generation: 1,
+            ..Default::default()
+        };
+        assert!(codex.turn_active());
+        assert!(codex.turn.is_streaming());
+        assert!(codex.turn.cancel());
+        assert!(!codex.turn.cancel());
+        assert!(!codex.turn.is_streaming());
+        assert!(codex.turn_active());
+        assert_eq!(codex.turn.turn_id(), None);
+        assert!(codex.starting_request(1));
+
+        assert_eq!(codex.turn.confirm("current".into()), Some(true));
+        assert!(!codex.starting_request(1));
+        assert_eq!(codex.turn.confirm("current".into()), None);
+        assert_eq!(codex.turn.confirm("other".into()), None);
+        assert_eq!(codex.turn.turn_id(), Some("current"));
+        assert!(!codex.turn.cancel());
+
+        assert!(codex.reject_interrupt(1));
+        assert!(!codex.reject_interrupt(1));
+        assert!(codex.turn.is_streaming());
+        assert!(codex.turn.cancel());
+    }
+
+    #[test]
+    fn early_completion_retires_the_id_and_late_replies_leave_the_next_turn_alone() {
+        let mut codex = Codex {
+            turn: CodexTurn::Starting { cancelling: false },
+            turn_generation: 1,
+            ..Default::default()
+        };
+        assert!(codex.accepts_turn_id(None));
+        assert!(codex.accepts_turn_id(Some("first")));
+        codex.reset_turn(Some("first"));
+        assert!(!codex.turn_active());
+        assert!(!codex.accepts_turn_id(None));
+        assert!(!codex.accepts_turn_id(Some("first")));
+        assert!(!codex.starting_request(1));
+
+        codex.turn_generation = 2;
+        codex.turn = CodexTurn::Starting { cancelling: true };
+        assert!(!codex.accepts_turn_id(Some("first")));
+        assert!(codex.accepts_turn_id(Some("second")));
+        assert!(!codex.starting_request(1));
+        assert!(codex.starting_request(2));
+        assert_eq!(codex.turn.confirm("second".into()), Some(true));
+        assert!(!codex.reject_interrupt(1));
+        assert!(!codex.turn.is_streaming());
+        assert!(codex.accepts_turn_id(None));
+        assert!(!codex.accepts_turn_id(Some("first")));
+        assert!(codex.accepts_turn_id(Some("second")));
+        codex.reset_turn(None);
+        assert!(!codex.reject_interrupt(2));
+        assert_eq!(codex.last_turn_id.as_deref(), Some("second"));
+        assert_eq!(codex.turn.confirm("second".into()), None);
+        assert!(!codex.turn.cancel());
+    }
+
+    #[test]
+    fn reset_clears_turn_local_requests_and_thinking() {
+        let mut codex = Codex {
+            turn: CodexTurn::Active {
+                id: "first".into(),
+                cancelling: false,
+            },
+            approvals: HashMap::from([("approval".into(), (RpcId::Num(1), None))]),
+            questions: HashMap::from([(
+                RpcId::Num(2),
+                Questions {
+                    handles: HashMap::from([("question".into(), "peer-question".into())]),
+                    answers: json!({}),
+                },
+            )]),
+            ..Default::default()
+        };
+        codex.thinking.interrupted = true;
+        codex.reset_turn(None);
+        assert!(!codex.turn_active());
+        assert!(codex.approvals.is_empty());
+        assert!(codex.questions.is_empty());
+        assert!(!codex.thinking.interrupted);
+    }
 
     #[test]
     fn skill_mentions_are_complete_ordered_tokens_outside_paths() {

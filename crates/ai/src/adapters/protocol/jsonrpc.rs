@@ -1,12 +1,15 @@
 //! Newline-delimited JSON-RPC. Client and server IDs have independent namespaces.
-use super::{Cmd, Command, Event, Fault, INVALID, PathBuf, Pipes, Result, Ui, with_process};
-use crate::{ConfigChoice, ConfigOption, ContextUsage, SessionSummary};
+use super::{
+    Cmd, Command, Dispatch, Event, Fault, INVALID, Output, PathBuf, Pipes, Result, Ui, with_process,
+};
+use crate::{AiError, ChoiceLabel, ConfigChoice, ConfigOption, ContextUsage, SessionSummary};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub(super) trait Client {
     type Pending;
     const ACP: bool;
+    fn turn_active(&self) -> bool;
     fn init(&mut self, r: &mut Rpc<Self::Pending>) -> Result<()>;
     fn command(&mut self, r: &mut Rpc<Self::Pending>, cmd: Cmd) -> Result<()>;
     fn response(
@@ -43,7 +46,7 @@ impl<T> Rpc<'_, T> {
     }
     pub fn call(&mut self, method: &str, params: Value, state: T) -> Result<()> {
         if self.pending.len() >= 128 {
-            return Err(Fault::Local("助手未响应的请求过多。"));
+            return Err(Fault::Local(AiError::TooManyRequests));
         }
         self.next += 1;
         self.write(json!({"method":method,"id":self.next,"params":params}))?;
@@ -68,8 +71,8 @@ impl<T> Rpc<'_, T> {
     pub fn reject(&self, id: &RpcId) -> Result<()> {
         self.write(json!({"id":id,"error":{"code":-32601,"message":"Method not supported"}}))
     }
-    pub fn error(&mut self, message: &'static str) -> Result<()> {
-        self.ui.emit(Event::Error(message.into()))
+    pub fn error(&mut self, message: AiError) -> Result<()> {
+        self.ui.emit(Event::Error(message))
     }
     fn route(&mut self, c: &mut impl Client<Pending = T>, v: &Value) -> Result<()> {
         if let Some(method) = v["method"].as_str() {
@@ -105,7 +108,7 @@ pub(super) fn run<C: Client>(
 ) -> Result<()> {
     let cwd = root
         .to_str()
-        .ok_or(Fault::Local("助手要求有效的 UTF-8 项目路径。"))?;
+        .ok_or(Fault::Local(AiError::InvalidProjectEncoding))?;
     with_process(cmd, ui.pid.clone(), |pipes| {
         let mut r = Rpc {
             ui,
@@ -119,19 +122,25 @@ pub(super) fn run<C: Client>(
         client.init(&mut r)?;
         let mut line = Vec::new();
         loop {
-            if let Some(cmd) = r.ui.next()? {
-                client.command(&mut r, cmd)?;
-            }
-            let Some(bytes) = r.pipes.read()? else {
-                r.ui.flush()?;
-                continue;
+            let active = client.turn_active();
+            let bytes = match r.ui.step(Some(&mut r.pipes), active)? {
+                Dispatch::Command(cmd) => {
+                    client.command(&mut r, cmd)?;
+                    continue;
+                }
+                Dispatch::Output(Output::Eof) => {
+                    r.pipes.eof()?;
+                    continue;
+                }
+                Dispatch::Output(Output::ReadFailed | Output::WriteFailed) => {
+                    return Err(Fault::Local(AiError::Communication));
+                }
+                Dispatch::Output(Output::Bytes(bytes)) => bytes,
+                Dispatch::Timer => continue,
             };
-            if bytes.is_empty() {
-                return Err(r.pipes.closed());
-            }
             for part in bytes.split_inclusive(|&x| x == b'\n') {
                 if line.len() + part.len() > 16 * 1024 * 1024 {
-                    return Err(Fault::Local("助手协议帧过长。"));
+                    return Err(Fault::Local(AiError::FrameTooLarge));
                 }
                 line.extend_from_slice(part);
                 if part.ends_with(b"\n") {
@@ -177,14 +186,18 @@ impl RpcId {
 pub(super) fn choice(value: &str, label: &str) -> ConfigChoice {
     ConfigChoice {
         value: value.into(),
-        label: if label.is_empty() { value } else { label }.into(),
+        label: ChoiceLabel::Peer(if label.is_empty() { value } else { label }.into()),
         group: None,
         description: None,
     }
 }
-pub(super) fn valid(options: &[ConfigOption], id: &str, value: &str) -> bool {
+pub(super) fn valid<'a>(
+    options: impl IntoIterator<Item = &'a ConfigOption>,
+    id: &str,
+    value: &str,
+) -> bool {
     options
-        .iter()
+        .into_iter()
         .any(|o| o.id == id && o.choices.iter().any(|c| c.value == value))
 }
 pub(super) fn usage(used: u64, max: u64) -> Event {

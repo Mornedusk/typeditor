@@ -1,15 +1,103 @@
 //! UI-independent contracts for local AI harnesses and persistent sessions.
 
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
-    mpsc::{Receiver, SyncSender, TrySendError},
+    atomic::{AtomicU32, Ordering},
 };
 
 pub mod adapters;
 pub use adapters::HarnessRegistry;
+
+/// A local harness failure without raw process output or peer error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiError {
+    Disabled,
+    UnknownAdapter,
+    UnsupportedProtocol,
+    ExecutableNotFound,
+    InvalidProjectRoot,
+    InvalidWorkingDirectory,
+    ThreadSpawn,
+    QueueFull,
+    Disconnected,
+    Communication,
+    InvalidResponse,
+    ProcessExit(Option<i32>),
+    InputUnavailable,
+    OutputClosed,
+    ProcessSpawn,
+    TooManyRequests,
+    InvalidProjectEncoding,
+    FrameTooLarge,
+    UnsupportedCommand,
+    TurnBusy,
+    InvalidUtf8,
+    TooManyTools,
+    TooManyEarlyUpdates,
+    ResumeUnsupported,
+    InitializationFailed,
+    SwitchFailed,
+    ApprovalExpired,
+    QuestionExpired,
+    SwitchBusy,
+    NotReady,
+    UnknownOption,
+    TurnFailed,
+    ConfigRejected,
+    RequestFailed,
+    TurnStartFailed,
+    PeerError,
+}
+
+impl fmt::Display for AiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Disabled => "Harness is disabled",
+            Self::UnknownAdapter => "Unknown harness adapter",
+            Self::UnsupportedProtocol => "Unsupported harness protocol",
+            Self::ExecutableNotFound => "Harness executable not found",
+            Self::InvalidProjectRoot => "Invalid project root",
+            Self::InvalidWorkingDirectory => "Invalid working directory",
+            Self::ThreadSpawn => "Could not start the session worker",
+            Self::QueueFull => "Session command queue is full",
+            Self::Disconnected => "Session disconnected",
+            Self::Communication => "Harness communication failed",
+            Self::InvalidResponse => "Invalid harness response",
+            Self::ProcessExit(Some(code)) => return write!(f, "Harness exited with code {code}"),
+            Self::ProcessExit(None) => "Harness exited without a status code",
+            Self::InputUnavailable => "Harness input is unavailable",
+            Self::OutputClosed => "Harness output closed",
+            Self::ProcessSpawn => "Could not start the harness process",
+            Self::TooManyRequests => "Too many pending harness requests",
+            Self::InvalidProjectEncoding => "Project path is not valid UTF-8",
+            Self::FrameTooLarge => "Harness message exceeds the size limit",
+            Self::UnsupportedCommand => "Unsupported session command",
+            Self::TurnBusy => "A turn is already active",
+            Self::InvalidUtf8 => "Harness output is not valid UTF-8",
+            Self::TooManyTools => "Too many tool calls",
+            Self::TooManyEarlyUpdates => "Too many updates before session initialization",
+            Self::ResumeUnsupported => "The harness does not support resuming sessions",
+            Self::InitializationFailed => "Could not initialize the session",
+            Self::SwitchFailed => "Could not switch sessions",
+            Self::ApprovalExpired => "The approval request has expired",
+            Self::QuestionExpired => "The question has expired",
+            Self::SwitchBusy => "Wait until the session is idle before switching",
+            Self::NotReady => "Session is not ready",
+            Self::UnknownOption => "Unknown configuration option",
+            Self::TurnFailed => "Turn failed",
+            Self::ConfigRejected => "The harness rejected the configuration change",
+            Self::RequestFailed => "Harness request failed",
+            Self::TurnStartFailed => "Could not start the turn",
+            Self::PeerError => "The harness reported an error",
+        })
+    }
+}
+
+impl std::error::Error for AiError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtocolKind {
@@ -62,19 +150,78 @@ pub struct HarnessProfile {
     pub builtin: bool,
 }
 
+/// Where installation detection located a harness executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallationSource {
+    Path,
+    CommonLocation,
+}
+
+impl fmt::Display for InstallationSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Path => "PATH",
+            Self::CommonLocation => "Common install location",
+        })
+    }
+}
+
+/// A harness installation discovered on the local system.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedInstallation {
     pub executable_path: PathBuf,
     pub version: Option<String>,
-    pub source: String,
+    pub source: InstallationSource,
 }
 
+/// Outcome of checking whether a profile can launch its harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProbeCode {
+    Disabled,
+    UnknownAdapter,
+    ExecutableNotFound,
+    EmptyPath,
+    PathIsDirectory,
+    NotExecutable,
+    InvalidWorkingDirectory,
+    UnresolvedPath,
+    HelpAvailable,
+    Available,
+    Timeout,
+    PermissionDenied,
+    Io,
+    Exit(Option<i32>),
+}
+
+impl fmt::Display for ProbeCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Disabled => "Harness is disabled",
+            Self::UnknownAdapter => "Unknown harness adapter",
+            Self::ExecutableNotFound => "Harness executable not found",
+            Self::EmptyPath => "Executable path is empty",
+            Self::PathIsDirectory => "Executable path is a directory",
+            Self::NotExecutable => "File is not executable",
+            Self::InvalidWorkingDirectory => "Invalid working directory",
+            Self::UnresolvedPath => "Could not resolve the executable path",
+            Self::HelpAvailable => "Harness help is available, version unknown",
+            Self::Available => "Harness is available",
+            Self::Timeout => "Harness probe timed out",
+            Self::PermissionDenied => "Permission denied",
+            Self::Io => "Harness probe encountered an I/O error",
+            Self::Exit(Some(code)) => return write!(f, "Harness probe exited with code {code}"),
+            Self::Exit(None) => "Harness probe exited without a status code",
+        })
+    }
+}
+
+/// Availability and any installation metadata obtained during probing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeReport {
     pub available: bool,
     pub resolved_path: Option<PathBuf>,
     pub version: Option<String>,
-    pub message: String,
+    pub code: ProbeCode,
 }
 
 /// Context captured at send time. Preserve the selected text and line endings.
@@ -117,10 +264,51 @@ pub enum ConfigCategory {
     Other(String),
 }
 
+/// Built-in configuration names and verbatim names supplied by the harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigName {
+    Model,
+    ThoughtLevel,
+    FastMode,
+    Mode,
+    Peer(String),
+}
+
+impl fmt::Display for ConfigName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Model => "Model",
+            Self::ThoughtLevel => "Thinking effort",
+            Self::FastMode => "Fast mode",
+            Self::Mode => "Mode",
+            Self::Peer(name) => name,
+        })
+    }
+}
+
+/// Display label for a built-in or harness-supplied configuration choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChoiceLabel {
+    Standard,
+    Fast,
+    Peer(String),
+}
+
+impl fmt::Display for ChoiceLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Standard => "Standard",
+            Self::Fast => "Fast",
+            Self::Peer(label) => label,
+        })
+    }
+}
+
+/// Selectable configuration value, with its display label and optional metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigChoice {
     pub value: String,
-    pub label: String,
+    pub label: ChoiceLabel,
     pub group: Option<String>,
     pub description: Option<String>,
 }
@@ -129,7 +317,7 @@ pub struct ConfigChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigOption {
     pub id: String,
-    pub name: String,
+    pub name: ConfigName,
     pub category: ConfigCategory,
     pub current_value: String,
     pub choices: Vec<ConfigChoice>,
@@ -156,18 +344,58 @@ pub enum ApprovalKind {
     Permission,
 }
 
+/// Display title for an approval request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalTitle {
+    Command,
+    FileChange,
+    Permission,
+    Peer(String),
+}
+
+impl fmt::Display for ApprovalTitle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Command => "Command approval",
+            Self::FileChange => "File change approval",
+            Self::Permission => "Grant permissions for this turn",
+            Self::Peer(title) => title,
+        })
+    }
+}
+
+/// Display label for a built-in or harness-supplied approval action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalAction {
+    Allow,
+    Deny,
+    Peer(String),
+}
+
+impl fmt::Display for ApprovalAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+            Self::Peer(label) => label,
+        })
+    }
+}
+
+/// One response offered for an approval request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalOption {
     pub id: String,
-    pub label: String,
+    pub label: ApprovalAction,
     pub allow: bool,
 }
 
+/// A harness action awaiting the user's approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub request_id: String,
     pub kind: ApprovalKind,
-    pub title: String,
+    pub title: ApprovalTitle,
     pub detail: String,
     pub options: Vec<ApprovalOption>,
 }
@@ -263,15 +491,15 @@ pub enum SessionEvent {
     /// requests intact. Only a failed configuration change carries an option ID.
     CommandError {
         option_id: Option<String>,
-        message: String,
+        message: AiError,
     },
     /// The harness rejected `NewSession` or `ResumeSession`. Keep the previous
     /// session active and clear the pending switch.
-    SessionSwitchFailed(String),
-    /// Terminal turn or session failure. Adapters must sanitize errors before
-    /// publication and omit raw stderr and secrets.
-    Error(String),
-    Disconnected(Option<String>),
+    SessionSwitchFailed(AiError),
+    /// Terminal turn or session failure.
+    Error(AiError),
+    /// The connection closed, with a cause when one is known.
+    Disconnected(Option<AiError>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,27 +534,35 @@ pub enum SessionCommand {
     Shutdown,
 }
 
-/// A single consumer owns the event stream. Workers must also handle command
-/// channel closure as shutdown if the queue was full during drop.
+/// A single consumer owns the event stream. Closing either worker input
+/// channel signals shutdown, even if the command queue was full during drop.
 pub struct LiveSession {
-    commands: SyncSender<SessionCommand>,
-    pub events: Receiver<SessionEvent>,
-    cancel_flag: Arc<AtomicBool>,
+    commands: Sender<SessionCommand>,
+    events: Option<Receiver<SessionEvent>>,
+    cancel: Sender<()>,
     pid: Arc<AtomicU32>,
 }
 
 impl LiveSession {
+    /// Create a client handle with a bounded(1) overflow wakeup sender for
+    /// cancellation. The worker treats closure of either input as shutdown;
+    /// losing the event receiver ends delivery.
     pub fn new(
-        commands: SyncSender<SessionCommand>,
+        commands: Sender<SessionCommand>,
         events: Receiver<SessionEvent>,
-        cancel_flag: Arc<AtomicBool>,
+        cancel: Sender<()>,
     ) -> Self {
         Self {
             commands,
-            events,
-            cancel_flag,
+            events: Some(events),
+            cancel,
             pid: Arc::default(),
         }
+    }
+
+    /// Transfer ownership of the event receiver to its sole consumer once.
+    pub fn take_events(&mut self) -> Option<Receiver<SessionEvent>> {
+        self.events.take()
     }
 
     /// Direct child of this session, if spawned and still running. Persistent
@@ -336,23 +572,26 @@ impl LiveSession {
     }
 
     /// Enqueue without blocking the UI or leaking command contents on failure.
-    pub fn send(&self, cmd: SessionCommand) -> Result<(), String> {
+    pub fn send(&self, cmd: SessionCommand) -> Result<(), AiError> {
         self.commands.try_send(cmd).map_err(|error| match error {
-            TrySendError::Full(_) => "Session command queue is full".into(),
-            TrySendError::Disconnected(_) => "Session disconnected".into(),
+            TrySendError::Full(_) => AiError::QueueFull,
+            TrySendError::Disconnected(_) => AiError::Disconnected,
         })
     }
 
+    /// Preserve command order when possible and coalesce overflow cancellation.
     pub fn cancel_turn(&self) {
-        self.cancel_flag.store(true, Ordering::SeqCst);
-        let _ = self.commands.try_send(SessionCommand::CancelTurn);
+        if let Err(TrySendError::Full(_)) = self.commands.try_send(SessionCommand::CancelTurn) {
+            // Full means a wakeup is already pending; disconnected means the worker exited.
+            let _wake = self.cancel.try_send(());
+        }
     }
 }
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        self.cancel_flag.store(true, Ordering::SeqCst);
-        let _ = self.commands.try_send(SessionCommand::Shutdown);
+        // Closing both senders on drop also wakes a backpressured worker.
+        drop(self.commands.try_send(SessionCommand::Shutdown));
     }
 }
 
@@ -375,7 +614,7 @@ pub trait HarnessAdapter: Send + Sync {
         &self,
         profile: &HarnessProfile,
         project_root: PathBuf,
-    ) -> Result<LiveSession, String>;
+    ) -> Result<LiveSession, AiError>;
 }
 
 #[cfg(test)]
@@ -406,12 +645,12 @@ mod contracts {
     fn session_metadata_and_quotes_round_trip() -> serde_json::Result<()> {
         let option = ConfigOption {
             id: "mode".into(),
-            name: "执行模式".into(),
+            name: ConfigName::Peer("执行模式".into()),
             category: ConfigCategory::Mode,
             current_value: "review".into(),
             choices: vec![ConfigChoice {
                 value: "review".into(),
-                label: "审阅".into(),
+                label: ChoiceLabel::Peer("审阅".into()),
                 group: Some("workspace".into()),
                 description: None,
             }],
@@ -439,48 +678,155 @@ mod contracts {
     }
 
     #[test]
-    fn dropping_session_signals_shutdown() {
-        let (commands, incoming) = std::sync::mpsc::sync_channel(1);
-        let (_sender, events) = std::sync::mpsc::channel();
-        let flag = Arc::new(AtomicBool::new(false));
-        let session = LiveSession::new(commands, events, flag.clone());
-        assert!(!flag.load(Ordering::SeqCst));
+    fn approval_labels_preserve_peer_text_and_built_in_actions() -> serde_json::Result<()> {
+        let request = ApprovalRequest {
+            request_id: "request".into(),
+            kind: ApprovalKind::Command,
+            title: ApprovalTitle::Peer("运行命令".into()),
+            detail: "Review command".into(),
+            options: vec![
+                ApprovalOption {
+                    id: "once".into(),
+                    label: ApprovalAction::Peer("仅允许一次".into()),
+                    allow: true,
+                },
+                ApprovalOption {
+                    id: "deny".into(),
+                    label: ApprovalAction::Deny,
+                    allow: false,
+                },
+            ],
+        };
+        let encoded = serde_json::to_vec(&request)?;
+        assert_eq!(
+            serde_json::from_slice::<ApprovalRequest>(&encoded)?,
+            request
+        );
+        assert_eq!(request.title.to_string(), "运行命令");
+        assert_eq!(request.options[0].label.to_string(), "仅允许一次");
+        assert_eq!(request.options[1].label.to_string(), "Deny");
+        Ok(())
+    }
+
+    #[test]
+    fn typed_codes_preserve_exit_status_and_installation_source() -> serde_json::Result<()> {
+        let error = AiError::ProcessExit(Some(7));
+        let report = ProbeReport {
+            available: false,
+            resolved_path: None,
+            version: None,
+            code: ProbeCode::Exit(None),
+        };
+        let installation = DetectedInstallation {
+            executable_path: "agent".into(),
+            version: Some("1.2".into()),
+            source: InstallationSource::Path,
+        };
+        let payload = (error, report, installation);
+        let encoded = serde_json::to_vec(&payload)?;
+        assert_eq!(
+            serde_json::from_slice::<(AiError, ProbeReport, DetectedInstallation)>(&encoded)?,
+            payload
+        );
+        assert_eq!(error.to_string(), "Harness exited with code 7");
+        assert_eq!(
+            payload.1.code.to_string(),
+            "Harness probe exited without a status code"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_session_signals_shutdown_and_closes_cancel_channel() {
+        let (commands, incoming) = crossbeam_channel::bounded(1);
+        let (_sender, events) = crossbeam_channel::bounded(1);
+        let (cancel, overflow) = crossbeam_channel::bounded(1);
+        let session = LiveSession::new(commands, events, cancel);
         drop(session);
-        assert!(flag.load(Ordering::SeqCst));
         assert_eq!(incoming.try_recv(), Ok(SessionCommand::Shutdown));
+        assert_eq!(
+            overflow.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        );
     }
 
     #[test]
-    fn cancellation_keeps_the_session_available_for_later_turns() {
-        let (commands, incoming) = std::sync::mpsc::sync_channel(1);
-        let (sender, events) = std::sync::mpsc::channel();
-        let flag = Arc::new(AtomicBool::new(false));
-        let session = LiveSession::new(commands, events, flag.clone());
+    fn cancellation_keeps_normal_command_order_without_overflow_signal() {
+        let (commands, incoming) = crossbeam_channel::bounded(3);
+        let (_sender, events) = crossbeam_channel::bounded(1);
+        let (cancel, overflow) = crossbeam_channel::bounded(1);
+        let session = LiveSession::new(commands, events, cancel);
+        assert_eq!(session.send(SessionCommand::ListSessions), Ok(()));
         session.cancel_turn();
-        assert!(flag.swap(false, Ordering::SeqCst));
+        assert_eq!(session.send(SessionCommand::NewSession), Ok(()));
+        assert_eq!(incoming.try_recv(), Ok(SessionCommand::ListSessions));
         assert_eq!(incoming.try_recv(), Ok(SessionCommand::CancelTurn));
-        sender.send(SessionEvent::TurnCancelled).unwrap();
-        assert_eq!(session.events.try_recv(), Ok(SessionEvent::TurnCancelled));
-        session.send(SessionCommand::NewSession).unwrap();
         assert_eq!(incoming.try_recv(), Ok(SessionCommand::NewSession));
+        assert_eq!(
+            overflow.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
     }
 
     #[test]
-    fn full_queue_does_not_block_cancellation_or_shutdown() {
-        let (commands, incoming) = std::sync::mpsc::sync_channel(1);
-        let (_sender, events) = std::sync::mpsc::channel();
-        let flag = Arc::new(AtomicBool::new(false));
-        let session = LiveSession::new(commands, events, flag.clone());
-        session.send(SessionCommand::ListSessions).unwrap();
-        assert!(session.send(SessionCommand::NewSession).is_err());
+    fn event_receiver_can_be_taken_once() {
+        let (commands, _incoming) = crossbeam_channel::bounded(1);
+        let (sender, events) = crossbeam_channel::bounded(1);
+        let (cancel, _overflow) = crossbeam_channel::bounded(1);
+        let mut session = LiveSession::new(commands, events, cancel);
+        let events = session.take_events().expect("session event receiver");
+        assert!(session.take_events().is_none());
+        assert_eq!(
+            sender.try_send(SessionEvent::Error(AiError::TurnFailed)),
+            Ok(())
+        );
+        assert_eq!(
+            events.try_recv(),
+            Ok(SessionEvent::Error(AiError::TurnFailed))
+        );
+    }
+
+    #[test]
+    fn closed_command_queue_reports_disconnection() {
+        let (commands, incoming) = crossbeam_channel::bounded(1);
+        let (_sender, events) = crossbeam_channel::bounded(1);
+        let (cancel, overflow) = crossbeam_channel::bounded(1);
+        let session = LiveSession::new(commands, events, cancel);
+        drop(incoming);
+        assert_eq!(
+            session.send(SessionCommand::NewSession),
+            Err(AiError::Disconnected)
+        );
         session.cancel_turn();
-        assert!(flag.swap(false, Ordering::SeqCst));
+        assert_eq!(
+            overflow.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+    }
+
+    #[test]
+    fn full_queue_coalesces_overflow_cancellation_and_closes_on_drop() {
+        let (commands, incoming) = crossbeam_channel::bounded(1);
+        let (_sender, events) = crossbeam_channel::bounded(1);
+        let (cancel, overflow) = crossbeam_channel::bounded(1);
+        let session = LiveSession::new(commands, events, cancel);
+        assert_eq!(session.send(SessionCommand::ListSessions), Ok(()));
+        assert_eq!(
+            session.send(SessionCommand::NewSession),
+            Err(AiError::QueueFull)
+        );
+        session.cancel_turn();
+        session.cancel_turn();
         drop(session);
-        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(overflow.try_recv(), Ok(()));
+        assert_eq!(
+            overflow.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        );
         assert_eq!(incoming.try_recv(), Ok(SessionCommand::ListSessions));
         assert_eq!(
             incoming.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
+            Err(crossbeam_channel::TryRecvError::Disconnected)
         );
     }
 

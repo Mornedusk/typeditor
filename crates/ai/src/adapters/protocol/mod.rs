@@ -6,11 +6,12 @@ mod jsonrpc;
 mod raw_cli;
 mod tools;
 
-use super::{probe, process};
+use super::probe;
 use crate::{
-    ChatContextItem, HarnessAdapter, HarnessProfile, LiveSession, ProtocolKind, QuoteAnchor,
-    QuoteRole, SessionCommand as Cmd, SessionEvent as Event,
+    AiError, ChatContextItem, HarnessAdapter, HarnessProfile, LiveSession, ProtocolKind,
+    QuoteAnchor, QuoteRole, SessionCommand as Cmd, SessionEvent as Event,
 };
+use crossbeam_channel::{Receiver, Sender, TryRecvError, at, bounded, never, select_biased};
 use std::{
     collections::VecDeque,
     fmt::Write as _,
@@ -19,51 +20,68 @@ use std::{
     process::{Command, ExitStatus, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        atomic::{AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
-const TICK: Duration = Duration::from_millis(8);
+use typeditor_process::ProcessTree;
+
+const BATCH_INTERVAL: Duration = Duration::from_millis(8);
+// Retain the former 8 ms process check only while work or EOF is pending.
+const REAP_INTERVAL: Duration = Duration::from_millis(8);
+const EXIT_GRACE: Duration = Duration::from_millis(160);
+const COMMAND_CAPACITY: usize = 32;
 const CHUNK: usize = 8192;
 
 #[derive(Debug)]
 enum Fault {
     Stop,
     Exit(ExitStatus),
-    Local(&'static str),
+    Local(AiError),
+}
+impl Fault {
+    fn error(self) -> Option<AiError> {
+        match self {
+            Self::Stop => None,
+            Self::Local(reason) => Some(reason),
+            Self::Exit(status) => Some(AiError::ProcessExit(status.code())),
+        }
+    }
 }
 impl From<io::Error> for Fault {
     fn from(_: io::Error) -> Self {
-        Self::Local("助手通信中断。")
+        Self::Local(AiError::Communication)
     }
 }
 type Result<T> = std::result::Result<T, Fault>;
-const INVALID: Fault = Fault::Local("助手协议响应无效。");
+const INVALID: Fault = Fault::Local(AiError::InvalidResponse);
 
 pub(super) fn open(
     adapter: &dyn HarnessAdapter,
     profile: &HarnessProfile,
     root: PathBuf,
     args: &[&str],
-) -> std::result::Result<LiveSession, String> {
+) -> std::result::Result<LiveSession, AiError> {
     if !profile.enabled {
-        return Err("助手已禁用。".into());
+        return Err(AiError::Disabled);
     }
     if !adapter
         .capabilities()
         .supported_protocols
         .contains(&profile.protocol)
     {
-        return Err("此助手不支持所选协议。".into());
+        return Err(AiError::UnsupportedProtocol);
     }
-    let path = probe::resolve_executable(adapter, profile).ok_or("找不到助手程序。")?;
-    let root = std::path::absolute(&root).map_err(|_| "项目目录无效。")?;
+    let path = probe::resolve_executable(adapter, profile).ok_or(AiError::ExecutableNotFound)?;
+    let root = std::path::absolute(&root).map_err(|_| AiError::InvalidProjectRoot)?;
     let cwd = profile.working_dir.as_ref().unwrap_or(&root);
-    if !cwd.is_dir() || !root.is_dir() {
-        return Err("工作目录不存在。".into());
+    if !root.is_dir() {
+        return Err(AiError::InvalidProjectRoot);
+    }
+    if !cwd.is_dir() {
+        return Err(AiError::InvalidWorkingDirectory);
     }
     let mut cmd = Command::new(path);
     cmd.args(args)
@@ -74,18 +92,19 @@ pub(super) fn open(
         .stderr(Stdio::null());
     let kind = profile.protocol;
     let name = profile.display_name.clone();
-    let (commands, incoming) = mpsc::sync_channel(32);
-    let (events, receiver) = mpsc::sync_channel(128);
-    let flag = Arc::new(AtomicBool::new(false));
-    let session = LiveSession::new(commands, receiver, flag.clone());
+    let (commands, incoming) = bounded(COMMAND_CAPACITY);
+    let (events, receiver) = bounded(128);
+    let (overflow, cancel) = bounded(1);
+    let session = LiveSession::new(commands, receiver, overflow);
     let mut ui = Ui {
         incoming,
         events,
-        flag,
+        cancel,
         pid: session.pid.clone(),
         queued: VecDeque::new(),
         batch: None,
-        last: Instant::now(),
+        overflow_pending: false,
+        prefer_output: false,
     };
     thread::Builder::new()
         .name("harness-session".into())
@@ -97,132 +116,262 @@ pub(super) fn open(
                     jsonrpc::run(&mut cmd, &mut ui, root, codex_app_server::Codex::default())
                 }
             };
-            if let Err(fault) = result {
-                let _ = ui.report(fault);
-            }
-            let _ = ui.events.try_send(Event::Disconnected(None));
+            ui.finish(result);
         })
-        .map_err(|_| "无法启动助手会话线程。")?;
+        .map_err(|_| AiError::ThreadSpawn)?;
     Ok(session)
+}
+
+enum Dispatch {
+    Command(Cmd),
+    Output(Output),
+    Timer,
+}
+
+enum Output {
+    Bytes(Vec<u8>),
+    Eof,
+    ReadFailed,
+    WriteFailed,
+}
+
+fn timer(deadline: Option<Instant>) -> Receiver<Instant> {
+    deadline.map(at).unwrap_or_else(never)
 }
 
 struct Ui {
     incoming: Receiver<Cmd>,
-    events: SyncSender<Event>,
-    flag: Arc<AtomicBool>,
+    events: Sender<Event>,
+    cancel: Receiver<()>,
     pid: Arc<AtomicU32>,
     queued: VecDeque<Cmd>,
-    batch: Option<Event>,
-    last: Instant,
+    batch: Option<(Instant, Event)>,
+    overflow_pending: bool,
+    prefer_output: bool,
 }
 impl Ui {
-    fn command_error(&mut self, option_id: Option<String>, message: &'static str) -> Result<()> {
-        self.emit(Event::CommandError {
-            option_id,
-            message: message.into(),
-        })
+    fn command_error(&mut self, option_id: Option<String>, message: AiError) -> Result<()> {
+        self.emit(Event::CommandError { option_id, message })
     }
-    fn rejected(&mut self, cmd: Cmd, message: &'static str) -> Result<()> {
+
+    fn rejected(&mut self, cmd: Cmd, message: AiError) -> Result<()> {
         let option_id = match cmd {
             Cmd::SetConfigOption { option_id, .. } => Some(option_id),
             _ => None,
         };
         self.command_error(option_id, message)
     }
+
     fn report(&mut self, fault: Fault) -> Result<()> {
-        let message = match fault {
-            Fault::Stop => return Err(Fault::Stop),
-            Fault::Local(reason) => reason.into(),
-            Fault::Exit(exit) => match exit.code() {
-                Some(code) => format!("助手进程退出（退出码 {code}）。"),
-                None => "助手进程异常终止。".into(),
-            },
-        };
-        self.emit(Event::Error(message))
+        match fault.error() {
+            Some(error) => self.emit(Event::Error(error)),
+            None => Err(Fault::Stop),
+        }
     }
 
-    fn receive(&mut self) -> Result<Option<Cmd>> {
-        match self.incoming.try_recv() {
-            Ok(Cmd::Shutdown) | Err(TryRecvError::Disconnected) => Err(Fault::Stop),
-            Ok(Cmd::CancelTurn) => {
-                self.flag.store(false, Ordering::SeqCst);
-                Ok(Some(Cmd::CancelTurn))
-            }
-            Ok(cmd) => Ok(Some(cmd)),
-            Err(TryRecvError::Empty) => Ok(self
-                .flag
-                .swap(false, Ordering::SeqCst)
-                .then_some(Cmd::CancelTurn)),
+    fn finish(&mut self, result: Result<()>) {
+        if let Some((_, event)) = self.batch.take() {
+            self.send_terminal(event);
         }
-    }
-    fn next(&mut self) -> Result<Option<Cmd>> {
-        if let Some(cmd) = self.queued.pop_front() {
-            Ok(Some(cmd))
-        } else {
-            self.receive()
+        if let Some(error) = result.err().and_then(Fault::error) {
+            self.send_terminal(Event::Error(error));
         }
+        self.send_terminal(Event::Disconnected(None));
     }
-    // While backpressured keep polling the control plane, including explicit
-    // Shutdown. Never let UI commands grow into a second unbounded queue.
-    fn send(&mut self, mut event: Event) -> Result<()> {
+
+    fn send_terminal(&self, event: Event) {
+        // The process is already gone. Preserve FIFO delivery if the consumer
+        // resumes, and exit if LiveSession drops its command sender.
         loop {
-            match self.events.try_send(event) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Disconnected(_)) => return Err(Fault::Stop),
-                Err(TrySendError::Full(e)) => event = e,
-            }
-            if let Some(cmd) = self.receive()? {
-                if self.queued.len() >= 32 {
-                    return Err(Fault::Stop);
+            select_biased! {
+                send(self.events, event) -> result => {
+                    // A dropped event receiver ends delivery.
+                    drop(result);
+                    return;
+                },
+                recv(self.cancel) -> signal => {
+                    if signal.is_err() {
+                        return;
+                    }
+                },
+                recv(self.incoming) -> cmd => {
+                    if cmd.is_err() {
+                        return;
+                    }
                 }
-                self.queued.push_back(cmd);
             }
-            if self.queued.contains(&Cmd::CancelTurn)
-                && matches!(
-                    event,
-                    Event::TextDelta(_)
-                        | Event::ThinkingDelta(_)
-                        | Event::ToolActivity { .. }
-                        | Event::UsageUpdated(_)
-                )
-            {
+        }
+    }
+
+    fn command(
+        &mut self,
+        cmd: std::result::Result<Cmd, crossbeam_channel::RecvError>,
+    ) -> Result<Dispatch> {
+        match cmd {
+            Ok(Cmd::Shutdown) | Err(_) => Err(Fault::Stop),
+            Ok(cmd) => {
+                self.prefer_output = true;
+                Ok(Dispatch::Command(cmd))
+            }
+        }
+    }
+
+    fn step(&mut self, mut pipes: Option<&mut Pipes>, active: bool) -> Result<Dispatch> {
+        let batch = timer(self.batch.as_ref().map(|(deadline, _)| *deadline));
+        let reap = timer(pipes.as_deref_mut().and_then(|pipes| pipes.reap_at(active)));
+        if batch.try_recv().is_ok() {
+            self.flush()?;
+            return Ok(Dispatch::Timer);
+        }
+        if reap.try_recv().is_ok() {
+            if let Some(pipes) = pipes {
+                pipes.reap()?;
+            }
+            return Ok(Dispatch::Timer);
+        }
+
+        let disabled = never();
+        let output = pipes
+            .as_deref()
+            .filter(|pipes| pipes.eof_until.is_none())
+            .map_or(&disabled, |pipes| &pipes.output);
+        // Give ready output a turn between commands, including those staged
+        // while a previous event was blocked on the UI.
+        if std::mem::take(&mut self.prefer_output) {
+            match output.try_recv() {
+                Ok(message) => return Ok(Dispatch::Output(message)),
+                Err(TryRecvError::Disconnected) => {
+                    return Err(Fault::Local(AiError::OutputClosed));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if active {
+            if std::mem::take(&mut self.overflow_pending) {
+                return self.command(Ok(Cmd::CancelTurn));
+            }
+            match self.cancel.try_recv() {
+                Ok(()) => return self.command(Ok(Cmd::CancelTurn)),
+                Err(TryRecvError::Disconnected) => return Err(Fault::Stop),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(cmd) = self.queued.pop_front() {
+            return self.command(Ok(cmd));
+        }
+        match self.incoming.try_recv() {
+            Ok(cmd) => return self.command(Ok(cmd)),
+            Err(TryRecvError::Disconnected) => return Err(Fault::Stop),
+            Err(TryRecvError::Empty) => {}
+        }
+        if std::mem::take(&mut self.overflow_pending) {
+            return self.command(Ok(Cmd::CancelTurn));
+        }
+
+        // Overflow interrupts an active turn. Idle dispatch gives queued
+        // commands priority so a preceding prompt can start first.
+        let disabled_cancel = never();
+        let (active_cancel, idle_cancel) = if active {
+            (&self.cancel, &disabled_cancel)
+        } else {
+            (&disabled_cancel, &self.cancel)
+        };
+        select_biased! {
+            recv(batch) -> _ => {
+                self.flush()?;
+                Ok(Dispatch::Timer)
+            },
+            recv(reap) -> _ => {
+                if let Some(pipes) = pipes {
+                    pipes.reap()?;
+                }
+                Ok(Dispatch::Timer)
+            },
+            recv(active_cancel) -> signal => self.command(signal.map(|()| Cmd::CancelTurn)),
+            recv(self.incoming) -> cmd => self.command(cmd),
+            recv(idle_cancel) -> signal => self.command(signal.map(|()| Cmd::CancelTurn)),
+            recv(output) -> message => {
+                message.map(Dispatch::Output).map_err(|_| Fault::Local(AiError::OutputClosed))
+            },
+        }
+    }
+
+    fn send(&mut self, event: Event) -> Result<()> {
+        let streaming = matches!(
+            event,
+            Event::TextDelta(_)
+                | Event::ThinkingDelta(_)
+                | Event::ToolActivity { .. }
+                | Event::UsageUpdated(_)
+        );
+        loop {
+            if streaming && (self.overflow_pending || self.queued.contains(&Cmd::CancelTurn)) {
                 return Ok(());
             }
-            thread::sleep(TICK);
+            select_biased! {
+                send(self.events, event) -> result => return result.map_err(|_| Fault::Stop),
+                recv(self.cancel) -> signal => {
+                    signal.map_err(|_| Fault::Stop)?;
+                    self.overflow_pending = true;
+                },
+                recv(self.incoming) -> cmd => {
+                    match cmd {
+                        Ok(Cmd::Shutdown) | Err(_) => return Err(Fault::Stop),
+                        Ok(cmd) => {
+                            // Keep a slot for an ordered cancel even if all
+                            // staging slots for ordinary commands are full.
+                            let capacity = COMMAND_CAPACITY + usize::from(cmd == Cmd::CancelTurn);
+                            if self.queued.len() >= capacity {
+                                return Err(Fault::Local(AiError::QueueFull));
+                            }
+                            self.queued.push_back(cmd);
+                        }
+                    }
+                },
+            }
         }
     }
+
     fn emit(&mut self, event: Event) -> Result<()> {
         self.flush()?;
         self.send(event)
     }
+
     fn flush(&mut self) -> Result<()> {
-        if let Some(event) = self.batch.take() {
+        if let Some((_, event)) = self.batch.take() {
             self.send(event)?;
         }
-        self.last = Instant::now();
         Ok(())
     }
+
     fn delta(&mut self, mut text: &str, thinking: bool) -> Result<()> {
         while !text.is_empty() {
             let n = text.floor_char_boundary(CHUNK.min(text.len()));
             let part = &text[..n];
             match &mut self.batch {
-                Some(Event::TextDelta(s)) if !thinking && s.len() + n <= CHUNK => s.push_str(part),
-                Some(Event::ThinkingDelta(s)) if thinking && s.len() + n <= CHUNK => {
+                Some((_, Event::TextDelta(s))) if !thinking && s.len() + n <= CHUNK => {
+                    s.push_str(part)
+                }
+                Some((_, Event::ThinkingDelta(s))) if thinking && s.len() + n <= CHUNK => {
                     s.push_str(part)
                 }
                 _ => {
                     self.flush()?;
-                    self.batch = Some(if thinking {
+                    let event = if thinking {
                         Event::ThinkingDelta(part.into())
                     } else {
                         Event::TextDelta(part.into())
-                    });
+                    };
+                    self.batch = Some((Instant::now() + BATCH_INTERVAL, event));
                 }
             }
             text = &text[n..];
-            if self.last.elapsed() >= TICK {
-                self.flush()?
+            if self
+                .batch
+                .as_ref()
+                .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+            {
+                self.flush()?;
             }
         }
         Ok(())
@@ -281,87 +430,91 @@ impl Thinking {
 }
 
 struct Pipes {
-    input: Option<SyncSender<Vec<u8>>>,
-    output: Receiver<io::Result<Vec<u8>>>,
-    process: process::Process,
+    input: Option<Sender<Vec<u8>>>,
+    output: Receiver<Output>,
+    process: ProcessTree,
     pid: Arc<AtomicU32>,
+    status: Option<ExitStatus>,
+    eof_until: Option<Instant>,
+    next_reap: Option<Instant>,
 }
 impl Drop for Pipes {
     fn drop(&mut self) {
-        // Cancellation and transport errors can bypass the normal EOF path.
         self.pid.store(0, Ordering::Relaxed);
     }
 }
 impl Pipes {
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = self.process.child.try_wait()?;
-        if status.is_some() {
-            self.pid.store(0, Ordering::Relaxed);
-        }
-        Ok(status)
-    }
     fn write(&self, data: Vec<u8>) -> Result<()> {
         self.input
             .as_ref()
-            .ok_or(INVALID)?
+            .ok_or(Fault::Local(AiError::InputUnavailable))?
             .try_send(data)
-            .map_err(|_| Fault::Local("助手输入队列不可用。"))
+            .map_err(|_| Fault::Local(AiError::InputUnavailable))
     }
-    fn closed(&mut self) -> Fault {
-        // EOF may precede process exit briefly. Never wait indefinitely for a
-        // child that closed stdout but continued running.
-        self.input.take();
-        for _ in 0..20 {
-            if let Ok(Some(status)) = self.try_wait() {
-                return Fault::Exit(status);
-            }
-            thread::sleep(TICK);
+
+    fn reap_at(&mut self, active: bool) -> Option<Instant> {
+        if self.status.is_some() || (!active && self.eof_until.is_none()) {
+            self.next_reap = None;
+            return None;
         }
-        Fault::Local("助手已关闭输出。")
+        Some(*self.next_reap.get_or_insert_with(|| {
+            let next = Instant::now() + REAP_INTERVAL;
+            self.eof_until.map_or(next, |until| next.min(until))
+        }))
     }
-    fn read(&mut self) -> Result<Option<Vec<u8>>> {
-        match self.output.recv_timeout(TICK) {
-            Ok(bytes) => Ok(Some(bytes?)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(status) = self.try_wait()? {
-                    // Reap inherited pipe holders; the reader still drains buffered data.
-                    self.process.terminate_descendants();
-                    if !status.success() {
-                        return Err(Fault::Exit(status));
-                    }
-                }
-                Ok(None)
+
+    fn eof(&mut self) -> Result<()> {
+        // The child can close stdout before exiting. Close stdin and give
+        // its exit status the same bounded grace period as the old EOF loop.
+        drop(self.input.take());
+        self.eof_until = Some(Instant::now() + EXIT_GRACE);
+        self.reap()
+    }
+
+    fn reap(&mut self) -> Result<()> {
+        self.next_reap = None;
+        if self.status.is_none()
+            && let Some(status) = self.process.child.try_wait()?
+        {
+            self.process.terminate_descendants();
+            self.pid.store(0, Ordering::Relaxed);
+            self.status = Some(status);
+        }
+        if let Some(until) = self.eof_until {
+            if let Some(status) = self.status {
+                return Err(Fault::Exit(status));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(status) = self.try_wait()? {
-                    Err(Fault::Exit(status))
-                } else {
-                    Err(Fault::Local("助手已关闭输出。"))
-                }
+            if Instant::now() >= until {
+                return Err(Fault::Local(AiError::OutputClosed));
             }
         }
+        Ok(())
     }
 }
 
-// The scoped I/O workers never hold the process guard. Dropping Pipes closes
-// both queues and kills the complete tree before either worker is joined.
+// Closing both queues and terminating the tree unblocks the scoped workers
+// before the scope joins them, including inherited pipes in the process group.
 fn with_process(
     cmd: &mut Command,
     pid: Arc<AtomicU32>,
     run: impl FnOnce(Pipes) -> Result<()>,
 ) -> Result<()> {
-    let mut process = process::spawn(cmd, Instant::now() + Duration::from_secs(15))
-        .map_err(|_| Fault::Local("无法启动助手进程。"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut process =
+        ProcessTree::spawn(cmd, Some(deadline)).map_err(|_| Fault::Local(AiError::ProcessSpawn))?;
     let mut stdin = process.child.stdin.take().ok_or(INVALID)?;
     let mut stdout = process.child.stdout.take().ok_or(INVALID)?;
-    let (input, writes) = mpsc::sync_channel::<Vec<u8>>(16);
-    let (reads, output) = mpsc::sync_channel(8);
+    let (input, writes) = bounded::<Vec<u8>>(16);
+    let (reads, output) = bounded(8);
     thread::scope(move |scope| {
         let pipes = Pipes {
             input: Some(input),
             output,
             process,
             pid,
+            status: None,
+            eof_until: None,
+            next_reap: None,
         };
         pipes.pid.store(pipes.process.child.id(), Ordering::Relaxed);
         let errors = reads.clone();
@@ -369,35 +522,27 @@ fn with_process(
             .name("harness-writer".into())
             .spawn_scoped(scope, move || {
                 for data in writes {
-                    if let Err(e) = stdin.write_all(&data).and_then(|_| stdin.flush()) {
-                        let _ = errors.send(Err(e));
-                        break;
+                    if stdin.write_all(&data).and_then(|_| stdin.flush()).is_err() {
+                        return errors.send(Output::WriteFailed);
                     }
                 }
-            })?;
+                Ok(())
+            })
+            .map_err(|_| Fault::Local(AiError::ThreadSpawn))?;
         thread::Builder::new()
             .name("harness-reader".into())
             .spawn_scoped(scope, move || {
                 let mut buf = [0; CHUNK];
                 loop {
                     match stdout.read(&mut buf) {
-                        Ok(0) => {
-                            let _ = reads.send(Ok(Vec::new()));
-                            break;
-                        }
-                        Ok(n) => {
-                            if reads.send(Ok(buf[..n].to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            let _ = reads.send(Err(e));
-                            break;
-                        }
+                        Ok(0) => return reads.send(Output::Eof),
+                        Ok(n) => reads.send(Output::Bytes(buf[..n].to_vec()))?,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => return reads.send(Output::ReadFailed),
                     }
                 }
-            })?;
+            })
+            .map_err(|_| Fault::Local(AiError::ThreadSpawn))?;
         run(pipes)
     })
 }
@@ -417,31 +562,228 @@ fn compose(
         _ => prompt,
     };
     for item in contexts {
-        let _ = write!(prompt, "\n\n引用 · {}", item.label);
+        prompt.push_str("\n\n**Context** ");
+        prompt.push_str(&item.label);
         if let Some(path) = item.path {
-            let _ = write!(prompt, " · {}", path.display());
+            prompt.push_str(" · ");
+            prompt.push_str(&path.to_string_lossy());
         }
         if let Some((a, b)) = item.line_range {
-            let _ = write!(prompt, ":L{a}-{b}");
+            write!(prompt, ":L{a}-{b}").expect("writing to String cannot fail");
         }
         if !item.content.is_empty() {
-            let _ = write!(prompt, "\n「{}」", item.content);
+            prompt.push('\n');
+            prompt.push_str(&item.content);
         }
     }
     for q in quotes {
         let role = match q.role {
-            QuoteRole::User => "用户",
-            QuoteRole::Assistant => "助手",
-            QuoteRole::Diff => "修改建议",
+            QuoteRole::User => "User",
+            QuoteRole::Assistant => "Assistant",
+            QuoteRole::Diff => "Diff",
         };
-        let _ = write!(
-            prompt,
-            "\n\n引用 · {role} · #{}\n「{}」",
-            q.turn_index, q.excerpt
-        );
-        if let Some(c) = q.comment {
-            let _ = write!(prompt, "\n批注：{c}");
+        write!(prompt, "\n\n**Quote** · {role} · #{}\n", q.turn_index)
+            .expect("writing to String cannot fail");
+        prompt.push_str(&q.excerpt);
+        if let Some(comment) = q.comment {
+            prompt.push_str("\n**Comment** ");
+            prompt.push_str(&comment);
         }
     }
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(2);
+
+    fn ui() -> (Sender<Cmd>, Sender<()>, Ui, Receiver<Event>) {
+        let (commands, incoming) = bounded(COMMAND_CAPACITY);
+        let (events, receiver) = bounded(1);
+        let (overflow, cancel) = bounded(1);
+        (
+            commands,
+            overflow,
+            Ui {
+                incoming,
+                events,
+                cancel,
+                pid: Arc::default(),
+                queued: VecDeque::new(),
+                batch: None,
+                overflow_pending: false,
+                prefer_output: false,
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn idle_dispatch_disables_the_timer_and_wakes_on_command() {
+        assert_eq!(timer(None).try_recv(), Err(TryRecvError::Empty));
+        assert!(timer(Some(Instant::now())).try_recv().is_ok());
+
+        let (commands, _overflow, mut ui, _events) = ui();
+        let (done, result) = bounded(1);
+        thread::scope(move |scope| {
+            scope.spawn(move || done.send(ui.step(None, false)));
+            commands.send(Cmd::ListSessions).expect("send command");
+            assert!(matches!(
+                result.recv_timeout(WAIT),
+                Ok(Ok(Dispatch::Command(Cmd::ListSessions)))
+            ));
+        });
+    }
+
+    #[test]
+    fn full_event_queue_still_accepts_cancel_in_command_order() {
+        let (commands, _overflow, mut ui, events) = ui();
+        ui.events
+            .send(Event::TurnCancelled)
+            .expect("fill event queue");
+        commands.send(Cmd::ListSessions).expect("stage command");
+        commands.send(Cmd::CancelTurn).expect("send cancellation");
+
+        let (done, result) = bounded(1);
+        thread::scope(move |scope| {
+            scope.spawn(move || {
+                ui.send(Event::TextDelta("pending".into()))
+                    .expect("cancel blocked delta");
+                assert!(matches!(
+                    ui.step(None, true),
+                    Ok(Dispatch::Command(Cmd::ListSessions))
+                ));
+                assert!(matches!(
+                    ui.step(None, true),
+                    Ok(Dispatch::Command(Cmd::CancelTurn))
+                ));
+                done.send(()).expect("worker completed");
+            });
+            result
+                .recv_timeout(WAIT)
+                .expect("cancel woke blocked worker");
+            assert_eq!(events.try_recv(), Ok(Event::TurnCancelled));
+            assert!(events.try_recv().is_err());
+            drop(commands);
+        });
+    }
+
+    #[test]
+    fn overflow_cancel_wakes_blocked_event_send_and_preempts_active_queue() {
+        let (commands, overflow, mut ui, events) = ui();
+        for _ in 0..COMMAND_CAPACITY {
+            commands
+                .send(Cmd::ListSessions)
+                .expect("fill command queue");
+        }
+        ui.events
+            .send(Event::TurnCancelled)
+            .expect("fill event queue");
+        overflow.send(()).expect("signal overflow");
+
+        let (done, result) = bounded(1);
+        thread::scope(move |scope| {
+            scope.spawn(move || {
+                ui.send(Event::TextDelta("pending".into()))
+                    .expect("cancel blocked delta");
+                assert!(matches!(
+                    ui.step(None, true),
+                    Ok(Dispatch::Command(Cmd::CancelTurn))
+                ));
+                assert!(matches!(
+                    ui.step(None, true),
+                    Ok(Dispatch::Command(Cmd::ListSessions))
+                ));
+                done.send(()).expect("worker completed");
+            });
+            result
+                .recv_timeout(WAIT)
+                .expect("overflow woke blocked worker");
+            assert_eq!(events.try_recv(), Ok(Event::TurnCancelled));
+            drop((commands, overflow));
+        });
+    }
+
+    #[test]
+    fn idle_overflow_cancel_keeps_preceding_prompt_first() {
+        let (commands, overflow, mut ui, _events) = ui();
+        commands
+            .send(Cmd::SendPrompt {
+                prompt: String::new(),
+                prior_context: None,
+                contexts: Vec::new(),
+                quotes: Vec::new(),
+            })
+            .expect("send earlier prompt");
+        overflow.send(()).expect("signal overflow");
+        assert!(matches!(
+            ui.step(None, false),
+            Ok(Dispatch::Command(Cmd::SendPrompt { .. }))
+        ));
+        assert!(matches!(
+            ui.step(None, true),
+            Ok(Dispatch::Command(Cmd::CancelTurn))
+        ));
+    }
+
+    #[test]
+    fn pending_delta_flushes_on_its_deadline() {
+        let (_commands, _overflow, mut ui, events) = ui();
+        ui.batch = Some((Instant::now(), Event::TextDelta("batched".into())));
+        assert!(matches!(ui.step(None, false), Ok(Dispatch::Timer)));
+        assert_eq!(events.try_recv(), Ok(Event::TextDelta("batched".into())));
+        assert!(ui.batch.is_none());
+    }
+
+    #[test]
+    fn explicit_shutdown_delivers_terminal_event_after_backpressure() {
+        let (commands, _overflow, mut ui, events) = ui();
+        ui.events
+            .send(Event::TurnCancelled)
+            .expect("fill event queue");
+        ui.batch = Some((Instant::now(), Event::TextDelta("batched".into())));
+        commands.send(Cmd::Shutdown).expect("send shutdown");
+
+        let (stopped, acknowledged) = bounded(1);
+        thread::scope(move |scope| {
+            scope.spawn(move || {
+                let result = ui.send(Event::SessionsListed(Vec::new()));
+                assert!(matches!(result, Err(Fault::Stop)));
+                stopped.send(()).expect("acknowledge shutdown");
+                ui.finish(result);
+            });
+            acknowledged
+                .recv_timeout(WAIT)
+                .expect("worker received shutdown");
+            assert_eq!(events.recv_timeout(WAIT), Ok(Event::TurnCancelled));
+            assert_eq!(
+                events.recv_timeout(WAIT),
+                Ok(Event::TextDelta("batched".into()))
+            );
+            assert_eq!(events.recv_timeout(WAIT), Ok(Event::Disconnected(None)));
+            drop(commands);
+        });
+    }
+
+    #[test]
+    fn dropping_cancel_sender_unblocks_terminal_send_with_retained_event_receiver() {
+        let (_commands, overflow, mut ui, events) = ui();
+        ui.events
+            .send(Event::TurnCancelled)
+            .expect("fill event queue");
+        let (done, result) = bounded(1);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                ui.finish(Err(Fault::Stop));
+                done.send(()).expect("worker completed");
+            });
+            drop(overflow);
+            result
+                .recv_timeout(WAIT)
+                .expect("worker released full event queue");
+            assert_eq!(events.try_recv(), Ok(Event::TurnCancelled));
+        });
+    }
 }

@@ -114,6 +114,36 @@ fn spawn_failure_returns_an_io_error() -> io::Result<()> {
 }
 
 #[test]
+fn probe_reports_validation_and_deadline_codes() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let exe = env::current_exe()?;
+    let missing = dir.0.join("missing");
+    for (path, cwd, code) in [
+        (Path::new(""), None, ProbeCode::EmptyPath),
+        (dir.0.as_path(), None, ProbeCode::PathIsDirectory),
+        (missing.as_path(), None, ProbeCode::NotExecutable),
+        (
+            exe.as_path(),
+            Some(missing.as_path()),
+            ProbeCode::InvalidWorkingDirectory,
+        ),
+    ] {
+        let report = run(path, cwd, &["--version"], Duration::ZERO, Check::Version);
+        assert_eq!(report, unavailable(code));
+    }
+    assert_eq!(
+        probe_binary(&exe, &["--version"], Duration::ZERO),
+        ProbeReport {
+            available: false,
+            resolved_path: Some(exe),
+            version: None,
+            code: ProbeCode::Timeout,
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn version_is_one_printable_bounded_unicode_line() {
     assert_eq!(
         first_line(b" \r\n\x1b[32mtool 1.0\x1b[0m\x00 \nmore").as_deref(),
@@ -160,8 +190,8 @@ fn a_nonexistent_path_uses_the_first_installed_fallback() -> io::Result<()> {
     let exe = env::current_exe()?;
     let detected = detect(&[], [None, Some(env::current_dir()?), Some(exe.clone())]);
     assert_eq!(
-        detected.map(|d| (d.executable_path, d.version)),
-        Some((exe, None))
+        detected.map(|d| (d.executable_path, d.version, d.source)),
+        Some((exe, None, InstallationSource::CommonLocation))
     );
     Ok(())
 }

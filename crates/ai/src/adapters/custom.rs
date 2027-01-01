@@ -1,7 +1,7 @@
 use super::{probe, profile_for, protocol};
 use crate::{
-    DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile, LiveSession,
-    ProbeReport, ProtocolKind,
+    AiError, DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile,
+    LiveSession, ProbeReport, ProtocolKind,
 };
 use std::path::PathBuf;
 
@@ -14,7 +14,7 @@ impl HarnessAdapter for CustomHarness {
     }
 
     fn display_name(&self) -> &'static str {
-        "自定义 Harness"
+        "Custom Harness"
     }
 
     fn icon_id(&self) -> &'static str {
@@ -56,7 +56,7 @@ impl HarnessAdapter for CustomHarness {
         &self,
         profile: &HarnessProfile,
         project_root: PathBuf,
-    ) -> Result<LiveSession, String> {
+    ) -> Result<LiveSession, AiError> {
         protocol::open(self, profile, project_root, &[])
     }
 }

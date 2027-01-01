@@ -1,5 +1,8 @@
 use super::*;
-use crate::{ChatContextItem, DetectedInstallation, HarnessCapabilities, ProtocolKind};
+use crate::{
+    AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigName,
+    DetectedInstallation, HarnessCapabilities, ProbeCode, ProtocolKind,
+};
 use std::{
     env, fs, io,
     path::PathBuf,
@@ -60,11 +63,11 @@ impl HarnessAdapter for TestAdapter {
     fn detect(&self) -> Option<DetectedInstallation> {
         None
     }
-    fn open_session(&self, _: &HarnessProfile, _: PathBuf) -> Result<LiveSession, String> {
-        Err("测试适配器未连接".into())
+    fn open_session(&self, _: &HarnessProfile, _: PathBuf) -> Result<LiveSession, AiError> {
+        Err(AiError::Disconnected)
     }
     fn probe(&self, _: &HarnessProfile) -> ProbeReport {
-        probe::unavailable("测试适配器未连接")
+        probe::unavailable(ProbeCode::Io)
     }
 }
 
@@ -83,12 +86,25 @@ fn registration_dispatches_by_adapter_id_and_preserves_order() {
     let mut profile = TestAdapter.default_profile();
     assert_eq!(registry.default_profiles(), [profile.clone()]);
     profile.id = "another-instance".into();
-    assert_eq!(registry.probe_profile(&profile).message, "测试适配器未连接");
+    assert_eq!(registry.probe_profile(&profile).code, ProbeCode::Io);
+    assert!(matches!(
+        registry.open_session(&profile, PathBuf::new()),
+        Err(AiError::Disconnected)
+    ));
     profile.enabled = false;
-    assert_eq!(registry.probe_profile(&profile), probe::disabled());
+    assert_eq!(
+        registry.probe_profile(&profile),
+        probe::unavailable(ProbeCode::Disabled)
+    );
     profile.enabled = true;
     profile.adapter_id = "missing".into();
-    assert!(!registry.probe_profile(&profile).available);
+    let report = registry.probe_profile(&profile);
+    assert!(!report.available);
+    assert_eq!(report.code, ProbeCode::UnknownAdapter);
+    assert!(matches!(
+        registry.open_session(&profile, PathBuf::new()),
+        Err(AiError::UnknownAdapter)
+    ));
 }
 
 #[test]
@@ -119,20 +135,23 @@ fn disabled_profile_never_invokes_configured_executable() -> io::Result<()> {
     profile.enabled = false;
     let report = registry.probe_profile(&profile);
     assert!(!report.available && report.resolved_path.is_none() && report.version.is_none());
-    assert!(report.message.contains("已禁用"));
+    assert_eq!(report.code, ProbeCode::Disabled);
     assert_eq!(CustomHarness.probe(&profile), report);
-    assert!(registry.open_session(&profile, temp.0.clone()).is_err());
-    assert!(
-        CustomHarness
-            .open_session(&profile, temp.0.clone())
-            .is_err()
-    );
+    assert!(matches!(
+        registry.open_session(&profile, temp.0.clone()),
+        Err(AiError::Disabled)
+    ));
+    assert!(matches!(
+        CustomHarness.open_session(&profile, temp.0.clone()),
+        Err(AiError::Disabled)
+    ));
     assert!(!marker.try_exists()?);
 
     // Positive control: the same script, path and workdir must really run.
     profile.enabled = true;
     let report = registry.probe_profile(&profile);
     assert!(report.available, "{report:?}");
+    assert_eq!(report.code, ProbeCode::Available);
     assert_eq!(fs::read_to_string(&marker)?.trim(), "invoked");
     Ok(())
 }
@@ -205,23 +224,24 @@ fn invalid_explicit_paths_never_fall_back_to_path() -> std::io::Result<()> {
     let dir = env::current_dir()?;
     for adapter in registry.adapters() {
         let mut profile = adapter.default_profile();
-        for path in [
-            PathBuf::new(),
-            dir.clone(),
-            dir.join("missing-harness-9999.exe"),
+        for (path, code) in [
+            (PathBuf::new(), ProbeCode::EmptyPath),
+            (dir.clone(), ProbeCode::PathIsDirectory),
+            (
+                dir.join("missing-harness-9999.exe"),
+                ProbeCode::NotExecutable,
+            ),
         ] {
             profile.executable_path = Some(path);
             let report = registry.probe_profile(&profile);
             assert!(!report.available);
             assert!(report.version.is_none());
-            assert!(!report.message.is_empty());
+            assert_eq!(report.code, code);
         }
     }
-    assert!(
-        !registry
-            .probe_profile(&CustomHarness.default_profile())
-            .available
-    );
+    let report = registry.probe_profile(&CustomHarness.default_profile());
+    assert!(!report.available);
+    assert_eq!(report.code, ProbeCode::ExecutableNotFound);
     Ok(())
 }
 
@@ -233,10 +253,17 @@ fn real_version_probe_validates_workdir_and_ignores_session_args() -> std::io::R
     profile.executable_path = Some(rustc.clone());
     profile.extra_args = vec!["--this-private-argument-must-not-run".into()];
     profile.working_dir = Some(rustc.clone());
-    assert!(!registry.probe_profile(&profile).available);
+    let report = registry.probe_profile(&profile);
+    assert!(!report.available);
+    assert_eq!(report.code, ProbeCode::InvalidWorkingDirectory);
+    assert!(matches!(
+        registry.open_session(&profile, env::current_dir()?),
+        Err(AiError::InvalidWorkingDirectory)
+    ));
     profile.working_dir = Some(env::current_dir()?);
     let report = registry.probe_profile(&profile);
     assert!(report.available, "{report:?}");
+    assert_eq!(report.code, ProbeCode::Available);
     assert_eq!(report.resolved_path.as_ref(), Some(&rustc));
     assert!(report.version.is_some_and(|v| v.starts_with("rustc ")));
     Ok(())
@@ -247,11 +274,13 @@ fn dsh_help_fallback_is_not_reported_as_a_version() -> std::io::Result<()> {
     // libtest accepts --help but rejects --version. No user CLI or account needed.
     let mut profile = DshHarness.default_profile();
     profile.executable_path = Some(env::current_exe()?);
-    assert!(!CodexHarness.probe(&profile).available);
+    let version_only = CodexHarness.probe(&profile);
+    assert!(!version_only.available);
+    assert!(matches!(version_only.code, ProbeCode::Exit(Some(_))));
     let report = DshHarness.probe(&profile);
     assert!(report.available, "{report:?}");
     assert!(report.version.is_none());
-    assert!(report.message.contains("帮助"));
+    assert_eq!(report.code, ProbeCode::HelpAvailable);
     Ok(())
 }
 
@@ -259,7 +288,7 @@ fn dsh_help_fallback_is_not_reported_as_a_version() -> std::io::Result<()> {
 fn zero_timeout_never_starts_a_probe() -> std::io::Result<()> {
     let report = probe::probe_binary(&env::current_exe()?, &["--help"], Duration::ZERO);
     assert!(!report.available);
-    assert!(report.message.contains("超时"));
+    assert_eq!(report.code, ProbeCode::Timeout);
     Ok(())
 }
 
@@ -280,7 +309,7 @@ fn sleeping_process_is_terminated_on_deadline() -> std::io::Result<()> {
     let start = Instant::now();
     let report = probe::probe_binary(&path, args, Duration::from_millis(150));
     assert!(!report.available);
-    assert!(report.message.contains("超时"), "{report:?}");
+    assert_eq!(report.code, ProbeCode::Timeout);
     assert!(start.elapsed() < Duration::from_secs(4));
     Ok(())
 }
@@ -308,11 +337,13 @@ fn stderr_can_report_a_version_but_nonzero_exit_never_succeeds() -> std::io::Res
     };
     let version = check(success);
     assert!(version.available, "{version:?}");
+    assert_eq!(version.code, ProbeCode::Available);
     assert_eq!(version.version.as_deref(), Some("tool-2.1"));
     let error = check(failure);
     assert!(!error.available);
     assert_eq!(error.version, None);
-    assert!(!error.message.contains("private-error"));
+    assert_eq!(error.code, ProbeCode::Exit(Some(9)));
+    assert!(!format!("{error:?}").contains("private-error"));
     Ok(())
 }
 
@@ -353,9 +384,12 @@ fn send(s: &LiveSession, command: C) -> io::Result<()> {
     s.send(command).map_err(io::Error::other)
 }
 fn next(s: &LiveSession) -> io::Result<E> {
-    s.events
+    events(s)
         .recv_timeout(Duration::from_secs(5))
         .map_err(io::Error::other)
+}
+fn events(s: &LiveSession) -> &crossbeam_channel::Receiver<E> {
+    s.events.as_ref().expect("session retains its receiver")
 }
 fn prompt(text: &str) -> C {
     C::SendPrompt {
@@ -383,9 +417,17 @@ fn set(id: &str, value: &str) -> C {
 }
 fn assert_prompt(s: &Value) {
     let text = s.as_str().expect("prompt");
-    for token in ["doc.typ:L2-5", "甲\r\n乙", "quote", "review"] {
-        assert!(text.contains(token))
-    }
+    assert!(
+        text.ends_with(
+            "\n\n**Context** selection · doc.typ:L2-5\n甲\r\n乙\n\n**Quote** · Diff · #3\nquote\n**Comment** review"
+        ),
+        "{text:?}"
+    );
+    assert_eq!(text.matches(has_cjk).collect::<String>(), "甲乙");
+}
+
+fn has_cjk(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{303f}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
 }
 
 #[test]
@@ -429,21 +471,27 @@ fn main()->io::Result<()>{
         return Ok(())
     }
     fs::write("args",args.join(" "))?;
-    let mut holder=process::Command::new(env::current_exe()?).arg("holder").spawn()?;
-    while !std::path::Path::new("ready").exists(){
-        assert!(holder.try_wait()?.is_none());
-        thread::sleep(Duration::from_millis(3))
+    let steps=fs::read_to_string("steps")?;
+    if steps.lines().any(|step|step=="!no-holder") {
+        fs::write("ready",[])?;
+    } else {
+        let mut holder=process::Command::new(env::current_exe()?).arg("holder").spawn()?;
+        while !std::path::Path::new("ready").exists(){
+            assert!(holder.try_wait()?.is_none());
+            thread::sleep(Duration::from_millis(3))
+        }
     }
     let mut log=File::options().create(true).append(true).open("trace")?;
     let mut input=io::stdin().lock().lines();
     eprintln!("apiKey=FAKE_SENTINEL_WAVE7 Bearer sk-secret-123 token=xyz");
-    for step in fs::read_to_string("steps")?.lines(){
+    for step in steps.lines(){
         match step.trim(){
             ">"=>{
                 let line=input.next().expect("expected client frame")?;
                 writeln!(log,"{} {}",process::id(),line)?;
             }
-            ""=>{},
+            ""|"!no-holder"=>{},
+            "!exit"=>return Ok(()),
             line=>println!("{}",line),
         }
     }
@@ -922,7 +970,7 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
 >
 {"id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"test"},"agentCapabilities":{"sessionCapabilities":{"list":{},"resume":{}}}}}
 >
-{"id":2,"result":{"sessionId":"s","configOptions":[{"id":"model","category":"model","currentValue":"m","options":[{"group":"g","name":"group","options":[{"value":"m","name":"M"}]}]},{"id":"reasoning_effort","category":"thought_level","currentValue":"low","options":[{"value":"high","name":"High"}]}]}}
+{"id":2,"result":{"sessionId":"s","configOptions":[{"id":"model","name":"模型","category":"model","currentValue":"m","options":[{"group":"g","name":"group","options":[{"value":"m","name":"模型甲"}]}]},{"id":"reasoning_effort","category":"thought_level","currentValue":"low","options":[{"value":"high","name":"High"}]}]}}
 {"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"explain","input":{"hint":"file"}},{"name":"/check"},{"name":"！润色"}]}}}
 >
 {"id":3,"result":{}}
@@ -952,9 +1000,16 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
     assert!(
         matches!(next(&s)?,E::Connected{session_id,agent_name,..} if session_id=="s" && agent_name=="test")
     );
-    assert!(
-        matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o[0].choices[0].group.as_deref()==Some("group") && o[1].category==ConfigCategory::ThoughtLevel)
+    let E::ConfigOptionsUpdated(options) = next(&s)? else {
+        panic!("ACP configurations")
+    };
+    assert_eq!(options[0].name, ConfigName::Peer("模型".into()));
+    assert_eq!(
+        options[0].choices[0].label,
+        ChoiceLabel::Peer("模型甲".into())
     );
+    assert_eq!(options[0].choices[0].group.as_deref(), Some("group"));
+    assert_eq!(options[1].category, ConfigCategory::ThoughtLevel);
     let mut commands = next(&s)?;
     if commands == E::CommandsUpdated(vec![]) {
         commands = next(&s)?
@@ -978,6 +1033,8 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
         panic!("approval")
     };
     assert!(a.options[0].allow);
+    assert_eq!(a.title, ApprovalTitle::Peer("read".into()));
+    assert_eq!(a.options[0].label, ApprovalAction::Peer("allow".into()));
     send(
         &s,
         C::RespondApproval {
@@ -1122,9 +1179,19 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
         ("mode", "workspace-write"),
     ] {
         send(&s, set(id, value))?;
-        assert!(
-            matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o.iter().any(|c|c.id==id && c.current_value==value))
-        );
+        let E::ConfigOptionsUpdated(options) = next(&s)? else {
+            panic!("updated Codex configuration")
+        };
+        let option = options
+            .iter()
+            .find(|option| option.id == id)
+            .expect("configured option");
+        assert_eq!(option.current_value, value);
+        if id == "fast_mode" {
+            assert_eq!(option.name, ConfigName::FastMode);
+            assert_eq!(option.choices[0].label, ChoiceLabel::Standard);
+            assert_eq!(option.choices[1].label, ChoiceLabel::Fast);
+        }
     }
     send(&s, prompt("/write draft $proof-read, $write and $cite"))?;
     assert_eq!(
@@ -1136,6 +1203,9 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
     let E::ApprovalRequested(a) = next(&s)? else {
         panic!("approval")
     };
+    assert_eq!(a.title, ApprovalTitle::Command);
+    assert_eq!(a.options[0].label, ApprovalAction::Allow);
+    assert_eq!(a.options[1].label, ApprovalAction::Deny);
     let E::QuestionRequested(q) = next(&s)? else {
         panic!("question")
     };
@@ -1198,7 +1268,7 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
         next(&s)?,
         E::CommandError {
             option_id: None,
-            ..
+            message: AiError::QuestionExpired,
         }
     ));
     send(&s, C::ListSessions)?;
@@ -1225,14 +1295,15 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
     assert!(
         matches!(next(&s)?, E::ProposedEdit{file,old_text:Some(old),replacement,..} if file==std::path::Path::new("chapter.typ") && old=="甲" && replacement=="乙")
     );
-    for expected in [
-        crate::ApprovalKind::FileChange,
-        crate::ApprovalKind::Permission,
+    for (kind, title) in [
+        (crate::ApprovalKind::FileChange, ApprovalTitle::FileChange),
+        (crate::ApprovalKind::Permission, ApprovalTitle::Permission),
     ] {
         let E::ApprovalRequested(req) = next(&s)? else {
             panic!("approval")
         };
-        assert_eq!(req.kind, expected);
+        assert_eq!(req.kind, kind);
+        assert_eq!(req.title, title);
         let decline = req.options.into_iter().find(|o| !o.allow).expect("decline");
         send(
             &s,
@@ -1296,6 +1367,86 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
     assert_eq!(
         t[18],
         json!({"id":101,"result":{"permissions":{},"scope":"turn"}})
+    );
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn codex_cancel_before_confirmation_interrupts_once_and_reuses_connection() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let s = peer(
+        &dir,
+        CodexHarness.default_profile(),
+        r#"
+>
+{"id":1,"result":{}}
+>
+>
+>
+>
+>
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[]}}
+{"id":5,"result":{"requirements":{"allowedSandboxModes":[]}}}
+{"id":4,"result":{"thread":{"id":"thread"}}}
+>
+>
+{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"first"}}}
+{"id":6,"result":{"turn":{"id":"first"}}}
+>
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"first","status":"interrupted"}}}
+>
+{"id":9,"result":{"turn":{"id":"second"}}}
+{"id":8,"error":{"message":"late interrupt error"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"first","status":"interrupted"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"first","delta":"stale"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"second","delta":"新しい本文"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"second","status":"completed"}}}
+{"id":7,"result":{"data":[]}}
+"#,
+    )?;
+    assert!(matches!(next(&s)?, E::Connected { session_id, .. } if session_id == "thread"));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    let pid = s.pid().expect("live Codex peer");
+    send(&s, prompt("first"))?;
+    send(&s, C::CancelTurn)?;
+    // The peer waits for this request before confirming the start.
+    send(&s, C::ListSessions)?;
+    assert_eq!(
+        next(&s)?,
+        E::TurnStarted {
+            turn_id: Some("first".into())
+        }
+    );
+    assert_eq!(next(&s)?, E::TurnCancelled);
+    send(&s, prompt("second"))?;
+    assert_eq!(
+        next(&s)?,
+        E::TurnStarted {
+            turn_id: Some("second".into())
+        }
+    );
+    assert_eq!(next(&s)?, E::TextDelta("新しい本文".into()));
+    assert_eq!(
+        next(&s)?,
+        E::TurnCompleted {
+            session_id: Some("thread".into())
+        }
+    );
+    assert_eq!(next(&s)?, E::SessionsListed(vec![]));
+    assert_eq!(s.pid(), Some(pid));
+    let frames = trace(&dir, &s)?;
+    assert_eq!(
+        frames[6..]
+            .iter()
+            .map(|frame| frame["method"].as_str().expect("method"))
+            .collect::<Vec<_>>(),
+        ["turn/start", "thread/list", "turn/interrupt", "turn/start"]
+    );
+    assert_eq!(
+        frames[8]["params"],
+        json!({"threadId":"thread","turnId":"first"})
     );
     verify_teardown(&dir, s)
 }
@@ -1412,15 +1563,17 @@ fn diagnostics_never_echo_child_payloads() -> io::Result<()> {
     let exit = if cfg!(windows) { "exit /b 2" } else { "exit 2" };
     let mut profile = script(&dir, &format!("echo {secret} 1>&2\n{exit}"))?;
     let report = HarnessRegistry::with_builtins().probe_profile(&profile);
-    assert_eq!(report.message, "程序探测失败（退出码 2）。");
+    assert_eq!(report.code, ProbeCode::Exit(Some(2)));
     assert_eq!(report.version, None);
+    assert!(!format!("{report:?}").contains(secret));
     let s = open(&profile, &dir)?;
     assert!(matches!(next(&s)?, E::Connected { .. }));
     send(&s, prompt("hello"))?;
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
-    assert!(
-        matches!(next(&s)?,E::Error(msg) if msg=="助手进程退出（退出码 2）。" || msg=="助手通信中断。")
-    );
+    assert!(matches!(
+        next(&s)?,
+        E::Error(AiError::ProcessExit(Some(2)) | AiError::Communication)
+    ));
     drop(s);
     fs::write(
         dir.0.join("error"),
@@ -1435,11 +1588,122 @@ fn diagnostics_never_echo_child_payloads() -> io::Result<()> {
     for protocol in [ProtocolKind::Acp, ProtocolKind::AppServerJsonl] {
         profile.protocol = protocol;
         let s = open(&profile, &dir)?;
-        assert!(
-            matches!(next(&s)?,E::Error(msg) if msg=="助手会话初始化失败。" || msg=="无法建立 Codex 会话。")
-        );
+        assert_eq!(next(&s)?, E::Error(AiError::InitializationFailed));
+        let display = AiError::InitializationFailed.to_string();
+        assert!(!display.contains(secret));
+        assert!(!display.contains(has_cjk));
         assert_eq!(next(&s)?, E::Disconnected(None));
     }
+    Ok(())
+}
+
+#[test]
+fn acp_idle_peer_eof_delivers_terminal_events_and_closes_receiver() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let s = peer(
+        &dir,
+        DshHarness.default_profile(),
+        r#"
+!no-holder
+>
+{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}
+>
+{"id":2,"result":{"sessionId":"idle"}}
+>
+!exit
+"#,
+    )?;
+    assert!(matches!(next(&s)?, E::Connected { session_id, .. } if session_id == "idle"));
+    assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
+    assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
+    assert!(s.pid().is_some());
+    // The list request synchronizes EOF after connection without starting a turn.
+    send(&s, C::ListSessions)?;
+    assert_eq!(next(&s)?, E::Error(AiError::ProcessExit(Some(0))));
+    assert_eq!(next(&s)?, E::Disconnected(None));
+    assert_eq!(
+        events(&s).recv_timeout(Duration::from_secs(5)),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(s.pid(), None);
+    assert_eq!(s.send(C::ListSessions), Err(AiError::Disconnected));
+    Ok(())
+}
+
+#[test]
+fn acp_active_exit_reaps_inherited_pipes_and_delivers_terminal_events_in_order() -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    const EVENT_CAPACITY: usize = 128;
+    let dir = TempDir::new()?;
+    let mut steps = String::from(
+        r#"
+>
+{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}
+>
+{"id":2,"result":{"sessionId":"active"}}
+>
+{"method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"started"}}}}
+"#,
+    );
+    for index in 0..EVENT_CAPACITY {
+        let event = json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "active",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": format!("command{index}")}]
+                }
+            }
+        });
+        writeln!(steps, "{event}").expect("write to String");
+    }
+    steps.push_str(">\n!exit\n");
+    let s = peer(&dir, DshHarness.default_profile(), &steps)?;
+    let lease = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.0.join("lease"))?;
+    assert!(lease.try_lock().is_err());
+    begin_tool_turn(&s)?;
+    assert_eq!(next(&s)?, E::TextDelta("started".into()));
+
+    let events = events(&s);
+    assert_eq!(events.capacity(), Some(EVENT_CAPACITY));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !events.is_full() {
+        assert!(
+            Instant::now() < deadline,
+            "peer updates did not fill the event queue"
+        );
+        std::thread::yield_now();
+    }
+    // Let the launcher exit with the inherited pipes still open and the sink full.
+    send(&s, C::ListSessions)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.pid().is_some() || lease.try_lock().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "active reaping did not release the process tree"
+        );
+        std::thread::yield_now();
+    }
+    assert!(events.is_full());
+    for index in 0..EVENT_CAPACITY {
+        let E::CommandsUpdated(commands) = next(&s)? else {
+            panic!("queue lost an update before terminal delivery")
+        };
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, format!("command{index}"));
+    }
+    assert_eq!(next(&s)?, E::Error(AiError::ProcessExit(Some(0))));
+    assert_eq!(next(&s)?, E::Disconnected(None));
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(s.pid(), None);
     Ok(())
 }
 
@@ -1474,7 +1738,7 @@ fn agy_load_config_updates_and_pid_until_explicit_shutdown() -> io::Result<()> {
     assert!(matches!(next(&s)?,E::ConfigOptionsUpdated(o) if o[1].current_value=="b"));
     assert!(matches!(next(&s)?,E::UsageUpdated(u) if u.used_tokens==7));
     send(&s, prompt("fail"))?;
-    assert_eq!(next(&s)?, E::Error("助手未能完成本轮请求。".into()));
+    assert_eq!(next(&s)?, E::Error(AiError::TurnFailed));
     for (cmd, sid) in [
         (
             C::ResumeSession {
@@ -1521,7 +1785,14 @@ fn raw_cancel_with_backpressure_then_reuse() -> io::Result<()> {
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
     assert!(matches!(next(&s)?, E::TextDelta(_)));
     assert!(s.pid().is_some());
-    std::thread::sleep(Duration::from_millis(150));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !events(&s).is_full() {
+        assert!(
+            Instant::now() < deadline,
+            "raw output did not fill the event queue"
+        );
+        std::thread::yield_now();
+    }
     s.cancel_turn();
     let mut count = 0;
     loop {
@@ -1591,7 +1862,7 @@ fn acp_fences_early_updates_and_delayed_config_and_list_across_reopen() -> io::R
     assert_eq!(next(&s)?, E::ConfigOptionsUpdated(vec![]));
     assert!(matches!(next(&s)?,E::CommandsUpdated(c) if c.len()==1 && c[0].name=="reopened"));
     send(&s, prompt("rejected before acceptance"))?;
-    assert_eq!(next(&s)?, E::Error("助手未能完成本轮请求。".into()));
+    assert_eq!(next(&s)?, E::Error(AiError::TurnFailed));
     verify_teardown(&dir, s)
 }
 
@@ -1625,18 +1896,24 @@ fn acp_busy_setting_and_failed_list_leave_stream_live() -> io::Result<()> {
         next(&s)?,
         E::CommandError {
             option_id: Some("model".into()),
-            message: "助手拒绝了配置更改。".into()
+            message: AiError::ConfigRejected
         }
     );
     send(&s, prompt("stream"))?;
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
     assert_eq!(next(&s)?, E::TextDelta("before".into()));
     send(&s, set("model", "b"))?;
-    assert!(matches!(next(&s)?,E::CommandError{option_id:Some(id),..} if id=="model"));
-    send(&s, C::ListSessions)?;
     assert!(
-        matches!(next(&s)?,E::CommandError{option_id:None,message} if !message.contains("xyz"))
+        matches!(next(&s)?,E::CommandError{option_id:Some(id),message:AiError::TurnBusy} if id=="model")
     );
+    send(&s, C::ListSessions)?;
+    assert!(matches!(
+        next(&s)?,
+        E::CommandError {
+            option_id: None,
+            message: AiError::RequestFailed
+        }
+    ));
     assert!(matches!(next(&s)?, E::ToolActivity { done: true, .. }));
     assert_eq!(next(&s)?, E::TextDelta("after".into()));
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
@@ -1685,7 +1962,9 @@ fn codex_empty_catalog_typed_ids_and_unapplied_patch() -> io::Result<()> {
     };
     assert_ne!(num.request_id, string.request_id);
     send(&s, set("model", "m"))?;
-    assert!(matches!(next(&s)?,E::CommandError{option_id:Some(id),..} if id=="model"));
+    assert!(
+        matches!(next(&s)?,E::CommandError{option_id:Some(id),message:AiError::TurnBusy} if id=="model")
+    );
     for (req, value) in [(string, "decline"), (num, "accept")] {
         send(
             &s,
@@ -1742,13 +2021,16 @@ fn codex_managed_policy_is_the_only_mode_source() -> io::Result<()> {
     };
     assert_eq!(options.len(), 1);
     assert_eq!(options[0].category, ConfigCategory::Mode);
+    assert_eq!(options[0].name, ConfigName::Mode);
     assert_eq!(options[0].choices.len(), 1);
     assert_eq!(options[0].choices[0].value, "read-only");
     assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
     send(&s, set("mode", "workspace-write"))?;
-    assert!(matches!(next(&s)?,E::CommandError{option_id:Some(id),..} if id=="mode"));
+    assert!(
+        matches!(next(&s)?,E::CommandError{option_id:Some(id),message:AiError::UnknownOption} if id=="mode")
+    );
     send(&s, prompt("rejected"))?;
-    assert_eq!(next(&s)?, E::Error("Codex 未能启动本轮请求。".into()));
+    assert_eq!(next(&s)?, E::Error(AiError::TurnStartFailed));
     let t = trace(&dir, &s)?;
     assert_eq!(t[6]["params"]["sandboxPolicy"]["type"], "readOnly");
     verify_teardown(&dir, s)
@@ -1795,10 +2077,7 @@ fn acp_rejected_switches_preserve_session_despite_late_list_errors() -> io::Resu
         ),
     ] {
         send(&s, command)?;
-        assert_eq!(
-            next(&s)?,
-            E::SessionSwitchFailed("助手无法切换会话。".into())
-        );
+        assert_eq!(next(&s)?, E::SessionSwitchFailed(AiError::SwitchFailed));
         send(&s, C::ListSessions)?;
         send(&s, prompt("continue"))?;
         assert_eq!(next(&s)?, E::TurnStarted { turn_id: None });
@@ -1807,7 +2086,7 @@ fn acp_rejected_switches_preserve_session_despite_late_list_errors() -> io::Resu
             next(&s)?,
             E::CommandError {
                 option_id: None,
-                message: "助手拒绝了协议请求。".into()
+                message: AiError::RequestFailed
             }
         );
         assert_eq!(
@@ -1881,13 +2160,10 @@ fn codex_rejected_switches_preserve_thread_despite_late_list_errors() -> io::Res
             next(&s)?,
             E::CommandError {
                 option_id: None,
-                message: "Codex 协议请求失败。".into()
+                message: AiError::RequestFailed
             }
         );
-        assert_eq!(
-            next(&s)?,
-            E::SessionSwitchFailed("Codex 无法切换会话。".into())
-        );
+        assert_eq!(next(&s)?, E::SessionSwitchFailed(AiError::SwitchFailed));
         send(&s, prompt("continue"))?;
         assert_eq!(
             next(&s)?,

@@ -1,7 +1,7 @@
 use super::{probe, profile_for, protocol};
 use crate::{
-    DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile, LiveSession,
-    ProbeReport, ProtocolKind,
+    AiError, DetectedInstallation, HarnessAdapter, HarnessCapabilities, HarnessProfile,
+    LiveSession, ProbeReport, ProtocolKind,
 };
 use std::path::PathBuf;
 
@@ -68,7 +68,7 @@ impl HarnessAdapter for CodexHarness {
         &self,
         profile: &HarnessProfile,
         project_root: PathBuf,
-    ) -> Result<LiveSession, String> {
+    ) -> Result<LiveSession, AiError> {
         protocol::open(self, profile, project_root, &["app-server"])
     }
 }

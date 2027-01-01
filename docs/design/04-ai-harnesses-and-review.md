@@ -1,22 +1,20 @@
-- **Scope**: AI 本地适配器、双向会话、信任边界、聊天工作台与行内审阅。
-- **Authoritative Code**: `8213347` · `crates/ai/src/lib.rs`、`crates/ai/src/adapters/mod.rs`、`crates/app/src/shell/assistant.rs`、`crates/app/src/shell/chat.rs`。
-- **Supersedes**: 原设计文档 06、07、15。
-
 # 04 · AI 会话与审阅
 
 ## 分层及所有权
 
-`crates/ai/Cargo.toml` 仅依赖 `serde` 与 `serde_json`。纯 Rust 层拥有协议、进程与有界通道，不依赖 GPUI。工作台拥有草稿、会话投影、渲染及编辑器快照。
+`typeditor-ai` 拥有协议、进程与有界通道，依赖 `typeditor-process`、`crossbeam-channel`、`serde` 和 `serde_json`，不依赖 GPUI 或 Typst。工作台拥有草稿、会话投影、渲染及编辑器快照。
 
-`HarnessAdapter: Send + Sync` 的入口为 `open_session(&self, profile: &HarnessProfile, project_root: PathBuf) -> Result<LiveSession, String>`。成功返回会话端口，连接就绪以 `SessionEvent::Connected` 为准。`crates/ai/src/adapters/protocol/mod.rs` 的 `open` 校验启用状态、协议、可执行文件与目录，再启动 `harness-session` 线程。
+`HarnessAdapter::open_session` 校验启用状态、协议、可执行文件与目录，启动 `harness-session` 线程并返回 `Result<LiveSession, AiError>`。连接就绪以 `SessionEvent::Connected` 为准。构造签名为 `LiveSession::new(commands: Sender<SessionCommand>, events: Receiver<SessionEvent>, cancel: Sender<()>)`。
 
 | `LiveSession` 字段 | 类型与容量 | 调用约束 |
 |---|---|---|
-| `commands` | `SyncSender<SessionCommand>`，32 | 私有。`send` 使用 `try_send`，队满或断开立即返回错误。 |
-| `events` | `Receiver<SessionEvent>`，128 | 公开，单接收端。事件队满时工作线程仍轮询控制命令，最多暂存 32 条，超限停止。取消时可舍弃阻塞中的文字、思考、工具与用量增量。 |
-| `cancel_flag` | `Arc<AtomicBool>` | 私有。`cancel_turn` 先以 `SeqCst` 置位，再尝试发送 `CancelTurn`。`Drop` 同样置位并尝试发送 `Shutdown`，队满也不阻塞。 |
+| `commands` | `Sender<SessionCommand>`，32 | 私有。`send` 使用 `try_send`，队满返回 `AiError::QueueFull`，断开返回 `AiError::Disconnected`。 |
+| `events` | `Option<Receiver<SessionEvent>>`，事件队列容量 128 | 私有。`take_events(&mut self)` 一次性转移接收端。事件队满时工作线程仍处理取消和关闭，暂存的普通命令有独立上限。取消时可舍弃阻塞中的文字、思考、工具与用量增量。 |
+| `cancel` | `Sender<()>`，1 | 私有。`cancel_turn` 优先将 `CancelTurn` 加入命令 FIFO。命令队列满时改用该通道唤醒工作线程，多次待处理唤醒合并成一次。 |
 
-`crates/ai/src/adapters/process.rs` 的 `Process` 独占直接子进程和进程组。`crates/ai/src/adapters/process/windows.rs` 挂起启动，分配启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object 后恢复执行。`crates/ai/src/adapters/process/unix.rs` 以 `process_group(0)` 建组，释放时向整组发 `SIGKILL`。`Process::drop` 先释放组，再终止并等待直接子进程，覆盖启动失败及启动器提前退出的路径。
+`LiveSession::drop` 尝试发送 `Shutdown`。发送端关闭也能让等待事件队列腾出容量的工作线程退出并释放进程树。`typeditor_process::ProcessTree` 管理直接子进程和进程树。Windows 挂起启动，将进程纳入启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object 后恢复执行。Unix 以 `process_group(0)` 建组，释放时向整组发 `SIGKILL`。释放进程树会等待直接子进程退出，覆盖启动失败和启动器先退出的路径。
+
+会话线程用 crossbeam 有界通道接收命令、取消唤醒和子进程输出，通过 `select_biased!` 等待。仅在有待输出批次时设置合并截止时间，其他情况下使用 `never()`。空闲时等待输出 EOF。启动器退出后，若后代仍持有继承的 stdout，须等句柄关闭才能收到 EOF。活跃轮次主动检查启动器退出状态并清理持有继承管道的后代，确认前的提交也计入活跃轮次。收到 EOF 后在有限时间内收集退出状态，超时产生 `AiError::OutputClosed`。进程清理后按队列顺序发送终止事件，队满时等待接收方腾出容量，端口关闭时退出等待。
 
 ## 注册、配置及启动
 
@@ -31,6 +29,8 @@
 
 固定参数后逐项追加 `extra_args`。项目根转为绝对路径 `root`。子进程 `current_dir` 取 `profile.working_dir.as_ref().unwrap_or(&root)`，两个目录均须存在。协议内 `cwd` 仍为 UTF-8 项目根。进程使用管道 stdin/stdout，stderr 接空设备。工作目录本身不提供权限隔离。
 
+探测结果以 `ProbeReport.code: ProbeCode` 区分路径、超时、退出码与可用状态，`DetectedInstallation.source` 以 `InstallationSource::{Path, CommonLocation}` 标注来源。
+
 ## 消息协议与状态转移
 
 下表文件均位于 `crates/ai/src/adapters/protocol/`。ACP 和 Codex 在同一连接的各轮间复用进程与会话标识。
@@ -38,13 +38,15 @@
 | 实现 | 握手、会话管理与轮次 |
 |---|---|
 | `jsonrpc.rs` | 每帧以 LF 结束，跳过纯空白行。入站行含换行上限 16 MiB，超限或无效 JSON 终止协议处理。客户端最多 128 个未决 RPC。先按 `method` 分流请求与通知，再用本地递增 `u64` 匹配响应。服务端字符串和整数 ID 独立保存，对 UI 发独立的 `request-N` 句柄，回复时还原原始 ID。未知请求可返回 `-32601`。 |
-| `acp.rs` | `initialize` 协商 `protocolVersion = 1`，客户端文件读写与终端能力均为 false。`session/new` 创建，按能力使用 `session/list`、`session/load` 或 `session/resume`。打开期间 `EarlyUpdates` 按会话分组，累计上限 16 MiB，仅回放确认 ID 的更新。`session/prompt` 发送文本，`session/update` 推送增量，`session/cancel` 取消并清理待审批请求。正常轮次为 `Idle → Awaiting → Streaming → Idle`，等待或流式阶段均可转入 `Cancelling`。 |
-| `codex_app_server.rs` | `initialize` 后通知 `initialized`，查询 `model/list`（分页）、`skills/list`、`configRequirements/read`。`thread/start`、`thread/list`、`thread/resume` 管理会话。`turn/start` 提交，`turn/started` 确认，`turn/interrupt` 中断，`turn/completed` 结算。仅当服务端允许且能映射所选模式时发送 `sandboxPolicy`，否则继承受管策略。 |
+| `acp.rs` | `initialize` 协商 `protocolVersion = 1`，客户端文件读写与终端能力均为 false。`session/new` 创建，按能力使用 `session/list`、`session/load` 或 `session/resume`。打开期间 `EarlyUpdates` 按会话分组，以参数序列化后的实际 JSON 字节数计入 16 MiB 总限额，仅回放确认 ID 的更新。`session/prompt` 发送文本，`session/update` 推送增量，`session/cancel` 取消并清理待审批请求。正常轮次为 `Idle → Awaiting → Streaming → Idle`，等待或流式阶段均可转入 `Cancelling`。 |
+| `codex_app_server.rs` | `initialize` 后通知 `initialized`，查询 `model/list`（分页）、`skills/list`、`configRequirements/read`。`thread/start`、`thread/list`、`thread/resume` 管理会话。`CodexTurn` 依次经历 `Idle`、`Starting`、`Active`。确认前登记取消，首次确认轮次 ID 时仅发一次 `turn/interrupt`，按轮次与代次忽略迟到的事件及响应。仅当服务端允许且能映射所选模式时发送 `sandboxPolicy`，否则继承受管策略。 |
 | `raw_cli.rs` | 仅用于 Custom。每轮新建进程，写入组合文本后关闭 stdin，按 UTF-8 字符边界转发 stdout，保留原始文本。仅声明可取消，不解析协议消息。 |
 
 ### 双向消息
 
-`SessionCapabilities` 记录列举、恢复、图片和取消能力。`crates/app/src/shell/chat/live.rs` 的 `attach_transport` 通过容量 128 的异步通道将事件转交 UI，每批最多 64 个，按 `epoch` 拒绝旧连接。`consume` 收到 `Connected` 时递增 `generation` 并重建会话快照。模型、模式、思考级别、快速模式和命令以本次连接发布的有效选项为准，未公布的选项与命令不生成占位项。
+`SessionCapabilities` 记录列举、恢复、图片和取消能力。模型、模式、思考级别、快速模式和命令以本次连接发布的选项为准。以下为工作台消费事件的契约。
+
+`Error`、`SessionSwitchFailed`、`CommandError.message` 和 `Disconnected` 的可选原因使用 `AiError`。配置名称、选项标签、审批标题和操作分别使用 `ConfigName`、`ChoiceLabel`、`ApprovalTitle` 和 `ApprovalAction`。内建变体供界面本地化，对端显示文本保留在 `Peer(String)` 中。
 
 | 来源与事件 | UI 投影与返回命令 |
 |---|---|
@@ -59,7 +61,7 @@
 
 ## 输入及隐私边界
 
-`SendPrompt` 将 `prompt`、`prior_context`、`contexts: Vec<ChatContextItem>`、`quotes: Vec<QuoteAnchor>` 分开传递。`compose` 依次组合历史、当前文本、文件或选区、引用及批注。以下边界在组合前生效。
+`SendPrompt` 将 `prompt`、`prior_context`、`contexts: Vec<ChatContextItem>`、`quotes: Vec<QuoteAnchor>` 分开传递。`compose` 依次组合历史、当前文本、文件或选区、引用及批注。附加内容以 Markdown 标签 **Context**、**Quote**、**Comment** 标记，正文保留原始 Unicode。以下边界在组合前生效。
 
 1. **自动交接**。`crates/app/src/shell/chat/handoff.rs` 的 `prior_context` 只取已接受轮次的用户纯文本、助手冻结正文与用户批注，排除工具、推理、临时状态及先前的交接封装。先脱敏多行私钥、凭证赋值和已知密钥前缀，再从最近内容向前按 UTF-8 字符边界截取，恢复时间顺序。含 `<prior_conversation_context>` 首尾标记与角色行共 ≤ 24,576 B。当前显式输入和本地记录保持原文。入队不等于接受，收到实际响应或成功完成后解除交接待发送状态。
 2. **技能触发**。`crates/ai/src/adapters/protocol/codex_app_server.rs` 的 `skill_inputs` 只扫描当前 `prompt`。去除前导空白后，`/` 仅在开头匹配，`$` 可在多个合法词边界匹配。排除路径成分，要求名称对应已公布且路径非空的技能，去重后生成技能输入。历史、上下文和引文不参与扫描。ACP 与 CLI 传递组合文本，对端自行解释。
@@ -86,4 +88,4 @@
 | 后台匹配 · `crates/app/src/shell/chat/proposals.rs` | `Proposal::resolve` 对同一快照校验 UTF-8 半开区间与可选原文。无坐标时要求整篇相等或非空原文唯一命中。整篇替换按字符剥离共同前后缀，过滤无变化项。 |
 | 发布与决策 · `crates/editor/src/view/diff.rs`、`crates/app/src/shell/chat/review.rs` | `resolve_proposals` 回到 UI 后复核连接代次、编辑器身份与版本，仅在无现存差异且有有效块时调用 `set_inline_diff`。编辑器按源区间排序，过滤越界、同起点、重叠、无变化或 ID 重复的块。安装数量与预期不符显示 `SkippedProposal`。原文与替换内容行内对照，可逐块或整批接受、拒绝。批注再次校验版本和块 ID。 |
 
-回归入口为 `crates/ai/src/adapters/tests.rs` 的本地对端测试（进程复用、取消、切换拒绝、凭证过滤与技能触发），以及 `crates/app/src/shell/chat/tests.rs`、`crates/app/src/shell/chat/handoff.rs`、`crates/app/src/shell/chat/proposals.rs` 中的交互和快照测试。
+回归入口为 `crates/ai/src/adapters/tests.rs` 的本地对端测试（空闲 EOF、活跃轮次退出、满队列终止事件、确认前取消、进程复用、切换拒绝、类型化诊断、凭证过滤与技能触发），以及 `crates/app/src/shell/chat/tests.rs`、`crates/app/src/shell/chat/handoff.rs`、`crates/app/src/shell/chat/proposals.rs` 中的交互和快照测试。

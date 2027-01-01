@@ -1,8 +1,11 @@
 //! Discovery never executes a candidate. Only an explicit probe runs a
 //! trusted local program, with fixed arguments and no conversation data.
 
-use super::process::{self, platform};
-use crate::{DetectedInstallation, HarnessAdapter, HarnessProfile, ProbeReport};
+use super::process::platform;
+use crate::{
+    DetectedInstallation, HarnessAdapter, HarnessProfile, InstallationSource, ProbeCode,
+    ProbeReport,
+};
 use std::{
     env,
     io::{self, Read},
@@ -11,6 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use typeditor_process::ProcessTree;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 const CAPTURE_LIMIT: usize = 8192;
@@ -73,30 +77,26 @@ pub(super) fn detect(
     candidates: impl IntoIterator<Item = Option<PathBuf>>,
 ) -> Option<DetectedInstallation> {
     let (executable_path, source) = match find_on_path(names) {
-        Some(path) => (path, "PATH"),
+        Some(path) => (path, InstallationSource::Path),
         None => (
             candidates.into_iter().flatten().find(|p| executable(p))?,
-            "常用安装路径",
+            InstallationSource::CommonLocation,
         ),
     };
     Some(DetectedInstallation {
         executable_path,
         version: None,
-        source: source.into(),
+        source,
     })
 }
 
-pub(super) fn unavailable(message: &'static str) -> ProbeReport {
+pub(super) fn unavailable(code: ProbeCode) -> ProbeReport {
     ProbeReport {
         available: false,
         resolved_path: None,
         version: None,
-        message: message.into(),
+        code,
     }
-}
-
-pub(super) fn disabled() -> ProbeReport {
-    unavailable("助手已禁用，已跳过探测，未启动程序。")
 }
 
 #[derive(Clone, Copy)]
@@ -126,14 +126,14 @@ pub(super) fn check(
 ) -> ProbeReport {
     // Built-ins can also be invoked directly through HarnessAdapter::probe.
     if !profile.enabled {
-        return disabled();
+        return unavailable(ProbeCode::Disabled);
     }
     let Some(path) = profile
         .executable_path
         .clone()
         .or_else(|| adapter.detect().map(|i| i.executable_path))
     else {
-        return unavailable("未找到助手程序，请指定可执行文件。");
+        return unavailable(ProbeCode::ExecutableNotFound);
     };
     // Never run extra_args during discovery: some start a session or send text.
     run(
@@ -160,21 +160,21 @@ fn run(
     check: Check,
 ) -> ProbeReport {
     if path.as_os_str().is_empty() {
-        return unavailable("程序路径为空，请选择可执行文件。");
+        return unavailable(ProbeCode::EmptyPath);
     }
     if path.is_dir() {
-        return unavailable("程序路径指向目录，请选择可执行文件。");
+        return unavailable(ProbeCode::PathIsDirectory);
     }
     if !executable(path) {
-        return unavailable("找不到可执行文件，或没有执行权限。");
+        return unavailable(ProbeCode::NotExecutable);
     }
     if cwd.is_some_and(|dir| !dir.is_dir()) {
-        return unavailable("工作目录不存在或不是目录。");
+        return unavailable(ProbeCode::InvalidWorkingDirectory);
     }
     // Resolve before changing directory so a configured relative path cannot
     // be reinterpreted by the OS as a PATH lookup in the child.
     let Ok(path) = path::absolute(path) else {
-        return unavailable("无法解析程序路径。");
+        return unavailable(ProbeCode::UnresolvedPath);
     };
     let deadline = Instant::now() + timeout;
     let mut result = execute(&path, cwd, args, deadline);
@@ -188,25 +188,21 @@ fn run(
             available: true,
             resolved_path: Some(path),
             version: if retry { None } else { output },
-            message: if retry {
-                "帮助命令执行成功，版本未知。"
+            code: if retry {
+                ProbeCode::HelpAvailable
             } else {
-                "程序探测成功。"
-            }
-            .into(),
+                ProbeCode::Available
+            },
         },
         Err(failure) => ProbeReport {
             resolved_path: Some(path),
             available: false,
             version: None,
-            message: match failure {
-                Failure::Timeout => "探测超时，已终止探测。".into(),
-                Failure::Io(io::ErrorKind::PermissionDenied) => "没有启动助手的权限。".into(),
-                Failure::Io(_) => "无法启动程序或读取探测结果。".into(),
-                Failure::Exit(status) => match status.code() {
-                    Some(code) => format!("程序探测失败（退出码 {code}）。"),
-                    None => "探测进程异常终止。".into(),
-                },
+            code: match failure {
+                Failure::Timeout => ProbeCode::Timeout,
+                Failure::Io(io::ErrorKind::PermissionDenied) => ProbeCode::PermissionDenied,
+                Failure::Io(_) => ProbeCode::Io,
+                Failure::Exit(status) => ProbeCode::Exit(status.code()),
             },
         },
     }
@@ -262,8 +258,7 @@ fn run_command(command: &mut Command, deadline: Instant) -> Result<Option<String
 }
 
 fn collect(command: &mut Command, deadline: Instant) -> Result<(Vec<u8>, Vec<u8>), Failure> {
-    remaining(deadline)?;
-    let mut process = process::spawn(command, deadline)?;
+    let mut process = ProcessTree::spawn(command, Some(deadline))?;
     let mut out = Capture::new(process.child.stdout.take(), CAPTURE_LIMIT)?;
     let mut err = Capture::new(process.child.stderr.take(), CAPTURE_LIMIT)?;
     // One bounded read per pipe per iteration. Even an endless stream on
@@ -272,6 +267,7 @@ fn collect(command: &mut Command, deadline: Instant) -> Result<(Vec<u8>, Vec<u8>
     loop {
         remaining(deadline)?;
         if let Some(status) = process.child.try_wait()? {
+            process.terminate_descendants();
             if !status.success() {
                 return Err(Failure::Exit(status));
             }

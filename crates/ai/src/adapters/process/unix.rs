@@ -1,9 +1,4 @@
-use super::{Instant, Process, remaining};
-use std::{
-    io::{self, Read},
-    os::unix::process::CommandExt,
-    process::Command,
-};
+use std::io::{self, Read};
 
 pub(in crate::adapters) use std::os::fd::AsRawFd as Pipe;
 
@@ -20,28 +15,7 @@ type Nfds = std::ffi::c_ulong;
 type Nfds = u32;
 
 unsafe extern "C" {
-    fn kill(pid: i32, signal: i32) -> i32;
     fn poll(fds: *mut PollFd, count: Nfds, timeout: i32) -> i32;
-}
-
-pub(super) struct Group(i32);
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        const SIGKILL: i32 = 9;
-        // SAFETY: process_group(0) establishes a dedicated group whose
-        // positive PGID is the child's PID. ESRCH means it is already empty.
-        unsafe { kill(-self.0, SIGKILL) };
-    }
-}
-
-pub(super) fn spawn(command: &mut Command, deadline: Instant) -> io::Result<Process> {
-    remaining(deadline)?;
-    let child = command.process_group(0).spawn()?;
-    Ok(Process {
-        group: Some(Group(child.id() as i32)),
-        child,
-    })
 }
 
 pub(in crate::adapters) fn read_ready(

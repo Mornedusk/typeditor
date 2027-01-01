@@ -20,7 +20,7 @@ use lookup::Menu;
 use quickdoc::Document;
 use refactor::{Actions, Rename};
 use typeditor_core::lsp::*;
-use typeditor_theme::contracts::{MotionKind, MotionPhase, MotionTokens, MotionTrack};
+use typeditor_theme::contracts::{MotionKind, MotionTransition};
 
 #[derive(Default)]
 pub(super) struct Queries {
@@ -48,24 +48,12 @@ enum Card {
 
 /// Logical dismissal immediately releases input. Only the painted card and
 /// its last caret rectangle outlive the query, until the exit frame.
+#[derive(Default)]
 struct Popup {
     card: Option<Card>,
     open: bool,
     anchor: Option<Bounds<Pixels>>,
-    track: MotionTrack,
-    times: Option<(Instant, Instant)>,
-}
-
-impl Default for Popup {
-    fn default() -> Self {
-        Self {
-            card: None,
-            open: false,
-            anchor: None,
-            track: MotionTrack::settled(0.),
-            times: None,
-        }
-    }
+    track: MotionTransition,
 }
 
 impl Popup {
@@ -86,28 +74,9 @@ impl Popup {
     }
 
     fn sample(&mut self, now: Instant, reduced: bool) -> Pixels {
-        let phase = if self.open {
-            MotionPhase::Enter
-        } else {
-            MotionPhase::Exit
-        };
-        let spec = MotionTokens::standard().resolve(MotionKind::Popover, phase, reduced);
-        let target = f32::from(self.open);
-        if self.track.target() != target {
-            self.times = None;
-        }
-        self.track.retarget(target, spec);
-        if self.track.is_active() {
-            let (start, last) = self.times.get_or_insert((now, now));
-            let elapsed = |t| now.saturating_duration_since(t).as_secs_f32() * 1000.;
-            self.track
-                .advance_with_deadline(elapsed(*last), elapsed(*start));
-            *last = now;
-        }
-        if !self.track.is_active() {
-            self.times = None;
-        }
-        px((1. - self.track.value()) * spec.offset_px)
+        self.track
+            .sample(now, reduced, MotionKind::Popover, self.open);
+        px(self.track.offset())
     }
 }
 

@@ -906,15 +906,17 @@ impl Render for PreviewCanvas {
             self.session.notice = None;
         }
         self.schedule_overlays(now, cx);
-        let frame = motion::Frame {
+        let frame = MotionFrame {
             now: cx.background_executor().now(),
             reduced: self.nav.reduced || cx.reduce_motion(),
         };
         let old_width = self.strip.width();
-        self.session.redraw |=
-            self.strip
-                .transition
-                .sample(frame, MotionKind::Panel, self.strip.open);
+        self.session.redraw |= self.strip.transition.sample(
+            frame.now,
+            frame.reduced,
+            MotionKind::Panel,
+            self.strip.open,
+        );
         // A strip animation changes the paper geometry before captions are
         // built. Prepaint only has to request another pass for a host resize.
         if self.strip.width() != old_width && !self.area.body.is_empty() {

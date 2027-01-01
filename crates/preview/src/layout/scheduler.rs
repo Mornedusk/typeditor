@@ -55,7 +55,7 @@ impl Tier {
 
 /// Keep page arrival order across overlapping views, independently of
 /// digest publication order. Within one sample the target wins, then center.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct VisibleStack {
     newest: SmallVec<[u32; 8]>,
 }

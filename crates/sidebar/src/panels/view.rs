@@ -32,7 +32,7 @@ pub struct DraggedWorkspacePath {
 struct DragPill(String, ThemeMode);
 impl Render for DragPill {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        typeditor_theme::tokens::popup_frame_compact(self.1)
+        typeditor_theme::tokens::popup_frame(self.1)
             .px(px(8.))
             .py(px(3.))
             .max_w(px(280.))

@@ -28,7 +28,6 @@
 
 mod beacon;
 mod images;
-mod motion;
 mod navigation;
 #[cfg(test)]
 mod tests;
@@ -56,6 +55,12 @@ use typeditor_theme::{
 };
 
 pub use crate::layout::PreviewAdmissionPolicy;
+
+#[derive(Clone, Copy)]
+struct MotionFrame {
+    now: Instant,
+    reduced: bool,
+}
 
 /// User actions only. Programmatic scrolling never generates a reverse jump.
 #[derive(Clone, Debug, PartialEq)]

@@ -54,7 +54,7 @@
 | --- | --- |
 | 内容身份 | `crates/preview/src/layout/digest.rs` 以 BLAKE3 对页面绘制内容及纸张模式建立页面摘要（PageDigest，代码别名 `Digest = [u8; 32]`）。`crates/preview/src/contracts/mod.rs` 的 `RasterKey` 仅含 `page_digest`、`dpi_bucket`、`tile_rect`。滚动、拖动、构建和视口版本不参与像素身份 |
 | 显示与采样 | 纸面与反向点击共用精确布局及设备像素对齐边界，显示密度为 `p = (zoom × 96/72 × window_scale) as f32`。整页纹理按实际采样密度生成桶号与摘要，再缩至纸面。分块与 `demand_native` 使用精确设备密度。摘要包含 `typeditor/native/v1`、纸张模式对应的内容摘要及采样密度的 IEEE 位模式 |
-| 光栅后端 | `layout/raster/frame.rs` 遍历 Typst 帧，在细线分段、复杂路径和蒙版分带、图像逐行重采样时检查取消。宽描边与填充保留同一次扫描中的覆盖关系，虚线保留原始路径长度。`TypstCpuBackend` 输出直通 BGRA。`glyph_cache.rs` 为每轴使用 4 档亚像素位置，缓存预算 16 MiB |
+| 光栅后端 | `layout/raster/frame.rs` 逐项遍历 Typst 帧，分带绘制路径和裁剪蒙版，并检查取消。`stroke.rs` 分段处理细线、扩展宽描边，并在分带简化路径时检查取消。宽描边轮廓合并后统一填充，保留同一次扫描的覆盖关系。虚线按原始路径长度定位。`resample.rs` 逐行重采样位图，并检查取消。`TypstCpuBackend` 输出非预乘 BGRA。`glyph_cache.rs` 每轴使用 4 档亚像素位置，缓存预算为 16 MiB |
 | 整页与分块 | 整页像素 ≤ 32 MiB 且单边 ≤ 4,096 px 时优先一次绘制。超限，或长边 > 1,024 px 且最大嵌入图像的 `largest × p² × 12` 超过单线程暂存限额时，按纸面原点对齐的 1,024 px 网格分块。裁切请求按网格单元绘制，向纸面内的相邻区域各扩展最多 8 个设备像素，暂存预算计入扩展画布，只返回请求范围。`crates/preview/src/layout/raster/patch.rs` 裁切图像和矢量绘制窗口。预检仍超限时细分并逐次减半，`MIN_EDGE = 128 px` |
 | 并发与优先级 | `layout/scheduler.rs` 以独立线程池隔离快道（文字、公式、驻留整页缩图、所需密度的 PDF 图像全部命中缓存的页面）和慢道（冷绘含 PDF 的页面）。两道合计默认准入 `clamp(ceil(逻辑核数/2), 2, 6)`，慢道最多 3 项，给快道留出 64 MiB 暂存，总暂存 ≤ 256 MiB。可见需求按 LIFO 入栈，最多 64 项，跳过已满的通道。在途和就绪任务合计上限 8 |
 

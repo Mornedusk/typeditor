@@ -6,7 +6,7 @@ use gpui::{ContentMask, Hsla, SharedString, TextAlign, fill, point, px, quad, rg
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 use typeditor_theme::{
-    contracts::SCROLLBAR_TRACK_WIDTH,
+    contracts::{MotionTransition, SCROLLBAR_TRACK_WIDTH},
     tokens::scrollbar::{ScrollbarThumb, paint_vertical_scrollbar},
 };
 
@@ -16,7 +16,7 @@ const ROW: f64 = 146.;
 #[derive(Default)]
 pub(super) struct Strip {
     pub open: bool,
-    pub transition: motion::Transition,
+    pub transition: MotionTransition,
     offset: f64,
     backward: bool,
     scrub: Option<navigation::Scrub>,

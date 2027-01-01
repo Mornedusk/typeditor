@@ -164,11 +164,6 @@ pub fn popup_frame(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
         ])
 }
 
-#[cfg(feature = "gpui")]
-pub fn popup_frame_compact(mode: crate::contracts::ThemeMode) -> ::gpui::Div {
-    popup_frame(mode)
-}
-
 /// Style the actual frame. Input's inherent h() only configures multiline editors.
 #[cfg(feature = "gpui")]
 pub fn input_frame<T: ::gpui::Styled>(input: T) -> T {

@@ -239,6 +239,43 @@ pub(super) mod compile_status {
     }
 
     #[test]
+    fn motion_strip_reverses_from_its_current_width_and_stops_scheduling() {
+        use typeditor_theme::contracts::MAX_WALL_DEADLINE_MS;
+
+        let (mut app, mut visual, canvas) = pending();
+        canvas.update(&mut app, |view, cx| view.set_compile_deferred(true, cx));
+        idle(&mut visual, &canvas);
+
+        canvas.update(&mut app, |view, cx| {
+            view.set_thumbnails(true);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        app.executor().advance_clock(Duration::from_millis(32));
+        assert!(frame(&mut visual) > 0);
+        let opening_width = app.read(|cx| canvas.read(cx).strip.width());
+        assert!(opening_width > 0. && opening_width < thumbnails::WIDTH as f32);
+
+        canvas.update(&mut app, |view, cx| {
+            view.set_thumbnails(false);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        app.read(|cx| assert_eq!(canvas.read(cx).strip.width(), opening_width));
+
+        app.executor().advance_clock(Duration::from_millis(16));
+        assert!(frame(&mut visual) > 0);
+        let closing_width = app.read(|cx| canvas.read(cx).strip.width());
+        assert!(closing_width > 0. && closing_width < opening_width);
+
+        app.executor()
+            .advance_clock(Duration::from_millis(MAX_WALL_DEADLINE_MS as u64));
+        assert!(frame(&mut visual) > 0);
+        app.read(|cx| assert_eq!(canvas.read(cx).strip.width(), 0.));
+        assert_eq!(frame(&mut visual), 0);
+    }
+
+    #[test]
     fn paused_progress_stops_and_only_explicit_retry_emits() {
         let (mut app, mut visual, canvas) = pending();
         let mut events = app.events::<CanvasEvent, _>(&canvas);

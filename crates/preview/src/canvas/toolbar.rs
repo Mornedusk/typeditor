@@ -14,10 +14,9 @@ use gpui_component::{
 };
 use smallvec::SmallVec;
 use typeditor_theme::{
-    contracts::{MotionKind, PANE_PADDING_X, ROW_RADIUS},
+    contracts::{MotionKind, MotionTransition, PANE_PADDING_X, ROW_RADIUS},
     tokens::{
-        FOCUS_CLEARANCE, field_border, focus_ring_shadow, keyboard_focus, popup_frame,
-        popup_frame_compact, toggle_frame,
+        FOCUS_CLEARANCE, field_border, focus_ring_shadow, keyboard_focus, popup_frame, toggle_frame,
     },
 };
 /// One-shot actions never acquire a pressed shape or toggle semantics.
@@ -246,7 +245,7 @@ pub(super) struct Toolbar {
     zoom_open: bool,
     zoom_list: ZoomList,
     editing: Option<Editing>,
-    zoom: motion::Transition,
+    zoom: MotionTransition,
     zoom_origin: std::rc::Rc<std::cell::Cell<Option<gpui::Point<Pixels>>>>,
     jump: Hint,
     scrub: Hint,
@@ -258,8 +257,13 @@ impl Toolbar {
         self.editing = None;
     }
 
-    pub(super) fn advance(&mut self, frame: motion::Frame) -> bool {
-        self.zoom.sample(frame, MotionKind::Popover, self.zoom_open)
+    pub(super) fn advance(&mut self, frame: MotionFrame) -> bool {
+        self.zoom.sample(
+            frame.now,
+            frame.reduced,
+            MotionKind::Popover,
+            self.zoom_open,
+        )
     }
 }
 
@@ -267,15 +271,18 @@ impl Toolbar {
 /// of the input entity or pointer capture that owned the live hint.
 #[derive(Default)]
 struct Hint {
-    transition: motion::Transition,
+    transition: MotionTransition,
     content: Option<(SharedString, f32)>,
 }
 
 impl Hint {
-    fn sample(&mut self, frame: motion::Frame, content: Option<(SharedString, f32)>) -> bool {
-        let active = self
-            .transition
-            .sample(frame, MotionKind::Popover, content.is_some());
+    fn sample(&mut self, frame: MotionFrame, content: Option<(SharedString, f32)>) -> bool {
+        let active = self.transition.sample(
+            frame.now,
+            frame.reduced,
+            MotionKind::Popover,
+            content.is_some(),
+        );
         if content.is_some() || !active {
             self.content = content;
         }
@@ -841,7 +848,7 @@ impl PreviewCanvas {
     pub(super) fn overlays(
         &mut self,
         now: u64,
-        frame: motion::Frame,
+        frame: MotionFrame,
         cx: &Context<Self>,
     ) -> SmallVec<[AnyElement; 5]> {
         let mut items = SmallVec::new();
@@ -927,7 +934,7 @@ impl PreviewCanvas {
     }
 
     fn hint_panel(&self) -> gpui::Div {
-        popup_frame_compact(self.mode)
+        popup_frame(self.mode)
             .absolute()
             .text_size(px(12.))
             .px(px(8.))
@@ -1065,7 +1072,7 @@ impl PreviewCanvas {
 
     fn jump_hint_overlay(
         &mut self,
-        frame: motion::Frame,
+        frame: MotionFrame,
         width: f64,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {

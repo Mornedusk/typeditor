@@ -24,8 +24,7 @@ mod gpui;
 #[cfg(feature = "gpui")]
 pub use gpui::{
     FocusInputFrame, IconHint, control_hover, field_border, focus_ring, focus_ring_shadow,
-    icon_svg, input_frame, interactive_field_border, keyboard_focus, popup_frame,
-    popup_frame_compact, toggle_frame,
+    icon_svg, input_frame, interactive_field_border, keyboard_focus, popup_frame, toggle_frame,
 };
 mod locale;
 #[cfg(feature = "gpui")]

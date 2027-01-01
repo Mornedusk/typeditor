@@ -28,6 +28,7 @@ impl PreviewCanvas {
         let (Some(visual), Some(book)) = (&mut self.visual, &self.book) else {
             return FrameUpdate::default();
         };
+        let palette = DiffPalette::for_paper(self.paper);
         let after = &book.snapshot;
         let well = self.area.paper;
         let scale = window.scale_factor();
@@ -166,7 +167,7 @@ impl PreviewCanvas {
                     let done = raster.paint_native_strip(strip.page);
                     pages[side(strip)].painted(strip.page, done);
                     if let Some(meta) = snapshot.pages.page(strip.page as usize - 1) {
-                        paint_marks(window, strip, meta, scale, &self.ui, self.mode);
+                        paint_marks(window, strip, meta, scale, &palette);
                     }
                 });
             }
@@ -344,26 +345,56 @@ fn strike_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
     Bounds::new(point(bounds.left(), top), size(bounds.size.width, height))
 }
 
+struct DiffPalette {
+    removed: Hsla,
+    added: Hsla,
+    seam: Hsla,
+    strip_opacity: f32,
+    removed_glyph_opacity: f32,
+}
+
+impl DiffPalette {
+    fn for_paper(paper: PaperColorMode) -> Self {
+        let (mode, strip_opacity, removed_glyph_opacity) = match paper {
+            PaperColorMode::Standard => (ThemeMode::Light, 0.08, 0.22),
+            // A 22% red glyph fill over the 13% strip puts the strike below 4.5:1.
+            PaperColorMode::DarkPaper => (ThemeMode::Dark, 0.13, 0.16),
+        };
+        let theme = Theme::new(mode);
+        let ui = theme.ui();
+        Self {
+            removed: rgb(ui.diagnostic_error).into(),
+            added: rgb(ui.diagnostic_success).into(),
+            seam: rgb(ui.border_subtle).into(),
+            strip_opacity,
+            removed_glyph_opacity,
+        }
+    }
+
+    fn accent(&self, before: bool) -> Hsla {
+        if before { self.removed } else { self.added }
+    }
+
+    fn mark_fill(&self, before: bool, kind: VisualMarkKind) -> Hsla {
+        self.accent(before).opacity(match kind {
+            VisualMarkKind::Glyph if before => self.removed_glyph_opacity,
+            VisualMarkKind::Glyph => 0.24,
+            VisualMarkKind::Image => 0.16,
+            VisualMarkKind::Shape => 0.18,
+        })
+    }
+}
+
 fn paint_marks(
     window: &mut Window,
     strip: &Strip<'_>,
     page: PageMeta,
     scale: f32,
-    ui: &UiColorTokens,
-    mode: ThemeMode,
+    palette: &DiffPalette,
 ) {
-    let accent: Hsla = rgb(if strip.before {
-        ui.diagnostic_error
-    } else {
-        ui.diagnostic_success
-    })
-    .into();
+    let accent = palette.accent(strip.before);
     if strip.changed {
-        let alpha = match mode {
-            ThemeMode::Light => 0.08,
-            ThemeMode::Dark => 0.13,
-        };
-        window.paint_quad(fill(strip.clip, accent.opacity(alpha)));
+        window.paint_quad(fill(strip.clip, accent.opacity(palette.strip_opacity)));
         let left = strip.paper.left();
         let right = snap_pixel(f64::from(left) + 2., scale);
         let bar = Bounds::from_corners(
@@ -378,7 +409,7 @@ fn paint_marks(
         let height = snap_pixel(1., scale).max(px(1. / scale));
         window.paint_quad(fill(
             Bounds::new(strip.clip.origin, size(strip.clip.size.width, height)),
-            rgb(ui.border_subtle),
+            palette.seam,
         ));
     }
     for mark in strip.marks {
@@ -388,24 +419,24 @@ fn paint_marks(
         if bounds.intersect(&strip.clip).is_empty() {
             continue;
         }
+        let mark_fill = palette.mark_fill(strip.before, mark.kind);
         match mark.kind {
             VisualMarkKind::Glyph => {
-                let alpha = if strip.before { 0.22 } else { 0.24 };
-                window.paint_quad(fill(bounds, accent.opacity(alpha)).corner_radii(px(2.)));
+                window.paint_quad(fill(bounds, mark_fill).corner_radii(px(2.)));
                 if strip.before {
                     window.paint_quad(fill(strike_bounds(bounds, scale), accent));
                 }
             }
             VisualMarkKind::Image | VisualMarkKind::Shape => {
-                let (alpha, border) = if mark.kind == VisualMarkKind::Image {
-                    (0.16, 1.5)
+                let border = if mark.kind == VisualMarkKind::Image {
+                    1.5
                 } else {
-                    (0.18, 1.)
+                    1.
                 };
                 window.paint_quad(quad(
                     bounds,
                     px(0.),
-                    accent.opacity(alpha),
+                    mark_fill,
                     snap_pixel(border, scale).max(px(1. / scale)),
                     accent,
                     Default::default(),
@@ -418,6 +449,96 @@ fn paint_marks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Rgba;
+
+    fn srgb(color: Rgba) -> [f64; 3] {
+        [color.r, color.g, color.b].map(f64::from)
+    }
+
+    fn composite(foreground: Hsla, background: [f64; 3]) -> [f64; 3] {
+        let foreground = Rgba::from(foreground);
+        let alpha = f64::from(foreground.a);
+        let channels = srgb(foreground);
+        std::array::from_fn(|i| channels[i] * alpha + background[i] * (1. - alpha))
+    }
+
+    fn luminance(color: [f64; 3]) -> f64 {
+        let [red, green, blue] = color.map(|channel| {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * red + 0.7152 * green + 0.0722 * blue
+    }
+
+    fn contrast(accent: Hsla, background: [f64; 3]) -> f64 {
+        let foreground = luminance(srgb(accent.into()));
+        let background = luminance(background);
+        (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
+    }
+
+    #[test]
+    fn paper_diff_accents_and_strike_meet_contrast_in_both_workbench_themes() {
+        for workbench in [ThemeMode::Dark, ThemeMode::Light] {
+            for (paper, paper_theme, background, strip_opacity) in [
+                (
+                    PaperColorMode::Standard,
+                    ThemeMode::Light,
+                    Theme::new(workbench).ui().bg_paper,
+                    0.08,
+                ),
+                (
+                    PaperColorMode::DarkPaper,
+                    ThemeMode::Dark,
+                    workbench.surfaces().dark_paper_bg,
+                    0.13,
+                ),
+            ] {
+                let theme = Theme::new(paper_theme);
+                let ui = theme.ui();
+                let palette = DiffPalette::for_paper(paper);
+                assert_eq!(palette.strip_opacity, strip_opacity);
+                // The seam is a decorative separator using the paper's hairline token.
+                assert_eq!(palette.seam, Hsla::from(rgb(ui.border_subtle)));
+                let background = srgb(rgb(background));
+
+                for (before, token) in [(true, ui.diagnostic_error), (false, ui.diagnostic_success)]
+                {
+                    let accent = palette.accent(before);
+                    assert_eq!(accent, Hsla::from(rgb(token)));
+                    let strip = composite(accent.opacity(palette.strip_opacity), background);
+                    let image = palette.mark_fill(before, VisualMarkKind::Image);
+                    let shape = palette.mark_fill(before, VisualMarkKind::Shape);
+                    let glyph = palette.mark_fill(before, VisualMarkKind::Glyph);
+                    let highlighted_strip = composite(glyph, strip);
+                    for (surface, adjacent) in [
+                        ("paper", background),
+                        ("strip", strip),
+                        ("image tint", composite(image, background)),
+                        ("shape tint", composite(shape, background)),
+                        ("strip and image tint", composite(image, strip)),
+                        ("strip and shape tint", composite(shape, strip)),
+                        ("strip and glyph tint", highlighted_strip),
+                    ] {
+                        let ratio = contrast(accent, adjacent);
+                        assert!(
+                            ratio >= 3.,
+                            "{workbench:?} / {paper:?}, before={before}, {surface}: {ratio:.3}:1"
+                        );
+                    }
+                    if before {
+                        let strike_ratio = contrast(accent, highlighted_strip);
+                        assert!(
+                            strike_ratio >= 4.5,
+                            "{workbench:?} / {paper:?}, strike over strip and glyph tint: {strike_ratio:.3}:1"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn mark_edges_and_glyph_strike_snap_after_translating_the_full_paper() {

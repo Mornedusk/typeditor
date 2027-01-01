@@ -1,16 +1,21 @@
 use super::{visual::VisualDiff, visual_layout::BandHit, *};
-use gpui::{AnyElement, ClickEvent, Font, Point, Role, div, point, prelude::*, px, rgb, size};
+use gpui::{
+    AnyElement, BoxShadow, ClickEvent, Font, Point, Role, black, div, point, prelude::*, px, rgb,
+    size, transparent_black,
+};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use typeditor_core::diff::{BandHunkLink, PageBand};
 use typeditor_theme::{
-    contracts::{ROW_RADIUS, SCROLLBAR_TRACK_WIDTH},
-    tokens::{METRICS, keyboard_focus},
+    contracts::{POPOVER_RADIUS, ROW_INSET, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH, ThemeMode},
+    tokens::{FOCUS_CLEARANCE, METRICS, focus_ring_shadow},
 };
 
-const INSET: f32 = 4.;
-const BAR_HEIGHT: f32 = 24.;
 const BORDER: f32 = 1.;
+const BAR_PADDING: f32 = ROW_INSET - BORDER;
+const BUTTON_SIZE: f32 = 24.;
+const BUTTON_GAP: f32 = 2.;
+const BAR_HEIGHT: f32 = BUTTON_SIZE + 2. * (BORDER + BAR_PADDING);
 const TEXT_SIZE: f32 = 12.;
 const ACTIONS: [(BandReviewAction, TextKey, &str); 3] = [
     (BandReviewAction::Keep, TextKey::AiKeep, "preview-band-keep"),
@@ -111,8 +116,8 @@ impl ReviewState {
                 )
                 .width
                 .ceil()
-                + px(2. * (INSET + METRICS.focus_ring_width));
-            (label, width.max(px(BAR_HEIGHT)))
+                + px(2. * (ROW_INSET + METRICS.focus_ring_width));
+            (label, width.max(px(BUTTON_SIZE)))
         });
         self.labels.replace(Some(Labels {
             font,
@@ -159,7 +164,7 @@ impl PreviewCanvas {
     fn review_bar_bounds(&self, hit: BandHit, width: Pixels) -> Option<Bounds<Pixels>> {
         let well = self.review_well();
         let band = well.intersect(&hit.bounds);
-        let inset = px(INSET);
+        let inset = px(FOCUS_CLEARANCE);
         let height = px(BAR_HEIGHT);
         let min_left = well.left() + inset;
         let max_right = well.right() - inset;
@@ -255,18 +260,21 @@ impl PreviewCanvas {
         let hit = visual.review.anchor()?;
         let (band_id, _) = linked_band(visual, hit)?;
         let labels = visual.review.labels(self.tr.as_ref(), window);
-        let width = px(2. * BORDER) + labels.iter().map(|(_, width)| *width).sum::<Pixels>();
+        let width = labels.iter().map(|(_, width)| *width).sum::<Pixels>()
+            + px(2. * (BORDER + BAR_PADDING) + (ACTIONS.len() - 1) as f32 * BUTTON_GAP);
         let bounds = self.review_bar_bounds(hit, width)?;
         visual.review.drawn_bar.set(Some(bounds));
         let serial = visual.serial;
         let epoch = self.nav.epoch;
         let origin = bounds.origin - self.area.body.origin;
         let hover = Theme::new(self.mode).hover_surface(self.surfaces.popup_bg);
+        let mode = self.mode;
         let buttons = ACTIONS
             .into_iter()
             .zip(labels)
             .map(|((action, _, id), (label, width))| {
-                keyboard_focus(div().id((id, band_id)), self.mode)
+                div()
+                    .id((id, band_id))
                     .debug_selector(move || id.into())
                     .tab_index(0)
                     .role(Role::Button)
@@ -274,9 +282,17 @@ impl PreviewCanvas {
                     .cursor_pointer()
                     .w(width)
                     .flex_none()
-                    .h_full()
+                    .h(px(BUTTON_SIZE))
                     .rounded(px(ROW_RADIUS))
-                    .px(px(INSET))
+                    .border(px(METRICS.focus_ring_width))
+                    .border_color(transparent_black())
+                    .focus_visible(move |style| {
+                        // Keep the halo inside its button across the narrow inter-button gap.
+                        style
+                            .border_color(rgb(mode.surfaces().focus))
+                            .shadow(vec![focus_ring_shadow(mode).inset()])
+                    })
+                    .px(px(ROW_INSET))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -305,17 +321,29 @@ impl PreviewCanvas {
         Some(
             div()
                 .id(("preview-band-review", serial))
+                .debug_selector(|| "preview-band-review".into())
                 .absolute()
                 .top(origin.y)
                 .left(origin.x)
                 .w(bounds.size.width)
                 .h(bounds.size.height)
                 .flex()
-                .rounded(px(ROW_RADIUS))
+                .gap(px(BUTTON_GAP))
+                .p(px(BAR_PADDING))
+                .rounded(px(POPOVER_RADIUS))
                 .border(px(BORDER))
-                .border_color(rgb(self.surfaces.control_border))
+                .border_color(rgb(self.ui.border_strong))
                 .bg(rgb(self.surfaces.popup_bg))
+                .shadow(vec![
+                    BoxShadow::new(
+                        px(0.),
+                        px(2.),
+                        black().opacity(if mode == ThemeMode::Dark { 0.20 } else { 0.10 }),
+                    )
+                    .blur_radius(px(8.)),
+                ])
                 .text_size(px(TEXT_SIZE))
+                .line_height(px(16.))
                 .text_color(rgb(self.ui.text_primary))
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .children(buttons)

@@ -361,8 +361,9 @@ fn both_layouts_paint_before_and_after_in_each_theme_and_paper_mode() {
 #[cfg(debug_assertions)]
 #[test]
 fn only_linked_band_controls_and_body_emit_review_events() {
-    use gpui::{Point, point, px};
+    use gpui::{Edges, Point, point, px, rgb};
     use typeditor_core::diff::PageBand;
+    use typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH;
 
     let before = Revision::compile(1, "Copper moon", 1);
     let after = Revision::compile(2, "Violet dawn", 1);
@@ -414,6 +415,56 @@ fn only_linked_band_controls_and_body_emit_review_events() {
                 (body.y > banner.bottom() + px(8.)).then_some((body, *band_id))
             })
         });
+
+        visual.simulate_mouse_move(body, None, Default::default());
+        frame(&mut visual);
+        let bar = visual.debug_bounds("preview-band-review").unwrap();
+        let buttons = actions.map(|(selector, _)| visual.debug_bounds(selector).unwrap());
+        let paper = app.read(|cx| canvas.read(cx).area.paper);
+        let well_right = paper.right() - px(SCROLLBAR_TRACK_WIDTH);
+        let inset = px(4.);
+        let gap = px(2.);
+        assert_eq!(bar.size.height, px(32.));
+        assert_eq!(buttons[0].left() - bar.left(), inset);
+        assert_eq!(bar.right() - buttons[2].right(), inset);
+        assert!(bar.left() >= paper.left() + inset);
+        assert!(bar.right() <= well_right - inset);
+        assert!(bar.top() >= paper.top().max(banner.bottom()) + inset);
+        assert!(bar.bottom() <= paper.bottom() - inset);
+        for button in &buttons {
+            assert!(button.size.width >= px(24.));
+            assert_eq!(button.size.height, px(24.));
+            assert_eq!(button.top() - bar.top(), inset);
+            assert_eq!(bar.bottom() - button.bottom(), inset);
+        }
+        for pair in buttons.windows(2) {
+            assert_eq!(pair[1].left() - pair[0].right(), gap);
+        }
+        assert_eq!(
+            bar.size.width,
+            buttons
+                .iter()
+                .map(|button| button.size.width)
+                .sum::<Pixels>()
+                + 2. * (inset + gap)
+        );
+
+        // Frame padding and both gaps belong to the toolbar, not the diff beneath it.
+        for pos in [
+            point(buttons[0].center().x, bar.top() + inset * 0.5),
+            point(buttons[0].right() + gap * 0.5, buttons[0].center().y),
+            point(buttons[1].right() + gap * 0.5, buttons[1].center().y),
+        ] {
+            visual.simulate_mouse_move(pos, None, Default::default());
+            visual.simulate_click(pos, Default::default());
+            frame(&mut visual);
+            assert_eq!(visual.debug_bounds("preview-band-review"), Some(bar));
+            assert!(
+                events.try_recv().is_err(),
+                "toolbar whitespace emitted an event"
+            );
+        }
+
         for (selector, action) in actions {
             visual.simulate_mouse_move(point(px(2.), px(2.)), None, Default::default());
             frame(&mut visual);
@@ -457,6 +508,44 @@ fn only_linked_band_controls_and_body_emit_review_events() {
             "body click emitted a second event"
         );
 
+        // Selecting a band keeps its toolbar open when keyboard modality suppresses hover.
+        visual.simulate_keystrokes("tab");
+        let mut focus_seen = [false; 3];
+        for _ in 0..64 {
+            frame(&mut visual);
+            let borders = visual.update(|window, cx| {
+                let scale = window.scale_factor();
+                let color = rgb(canvas.read(cx).surfaces.focus).into();
+                let stroke = Edges::all(window.pixel_snap(px(1.)).scale(scale));
+                let quads = window.painted_quads();
+                buttons.map(|button| {
+                    let bounds = window.pixel_snap_bounds(button).scale(scale);
+                    quads.iter().any(|quad| {
+                        quad.bounds == bounds
+                            && quad.border_color == color
+                            && quad.border_widths == stroke
+                    })
+                })
+            });
+            assert!(
+                borders.iter().filter(|&&focused| focused).count() <= 1,
+                "multiple review buttons painted focus in {layout:?}: {borders:?}"
+            );
+            if let Some(index) = borders.iter().position(|&focused| focused) {
+                focus_seen[index] = true;
+                assert_eq!(visual.debug_bounds("preview-band-review"), Some(bar));
+                assert_eq!(
+                    actions.map(|(selector, _)| visual.debug_bounds(selector)),
+                    buttons.map(Some)
+                );
+                if focus_seen.iter().all(|&seen| seen) {
+                    break;
+                }
+            }
+            visual.update(|window, cx| window.focus_next(cx));
+        }
+        assert_eq!(focus_seen, [true; 3], "review focus borders in {layout:?}");
+
         canvas.update(&mut app, |view, cx| {
             view.enter_visual_diff(unlinked.clone(), cx);
             assert!(view.visual_diff_loading());
@@ -476,6 +565,7 @@ fn only_linked_band_controls_and_body_emit_review_events() {
             assert_eq!(view.diff_layout_mode(), layout);
             assert!(view.visual.as_ref().unwrap().review.hits.is_empty());
         });
+        assert!(visual.debug_bounds("preview-band-review").is_none());
         for (selector, _) in actions {
             assert!(
                 visual.debug_bounds(selector).is_none(),

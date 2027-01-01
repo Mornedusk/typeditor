@@ -1,8 +1,8 @@
 use super::*;
 use TextKey as K;
 use gpui::{
-    AnyElement, Entity, KeyDownEvent, Keystroke, Role, SharedString, Subscription, div, prelude::*,
-    px, rgb,
+    AnyElement, Entity, FontWeight, KeyDownEvent, Keystroke, Role, SharedString, Subscription, div,
+    prelude::*, px, rgb,
 };
 use gpui_component::{
     FocusableExt, Sizable,
@@ -16,8 +16,8 @@ use smallvec::SmallVec;
 use typeditor_theme::{
     contracts::{MotionKind, MotionTransition, PANE_PADDING_X, ROW_RADIUS, SCROLLBAR_TRACK_WIDTH},
     tokens::{
-        FOCUS_CLEARANCE, IconHint, METRICS, field_border, focus_ring_shadow, keyboard_focus,
-        popup_frame, toggle_frame,
+        FOCUS_CLEARANCE, IconHint, METRICS, SEGMENT_TRACK_PADDING, field_border, focus_ring_shadow,
+        keyboard_focus, popup_frame, toggle_frame,
     },
 };
 /// One-shot actions never acquire a pressed shape or toggle semantics.
@@ -58,8 +58,13 @@ const BANNER_GAP: f32 = FOCUS_CLEARANCE;
 const BANNER_BUTTON: f32 = 26.;
 const BANNER_ICON: f32 = 14.;
 const BANNER_TEXT: f32 = 12.;
-const BANNER_HEIGHT: f32 = BANNER_BUTTON + 2. * (FOCUS_CLEARANCE + BANNER_STROKE);
-const BANNER_STACKED_HEIGHT: f32 = BANNER_HEIGHT + BANNER_GAP + BANNER_BUTTON;
+const BANNER_INSET: f32 = FOCUS_CLEARANCE + BANNER_STROKE;
+const BANNER_HEIGHT: f32 = BANNER_BUTTON + 2. * BANNER_INSET;
+const DIFF_LAYOUT_TRACK_INSET: f32 = SEGMENT_TRACK_PADDING + BANNER_STROKE;
+const DIFF_LAYOUT_TRACK_HEIGHT: f32 = BANNER_BUTTON + 2. * DIFF_LAYOUT_TRACK_INSET;
+const DIFF_LAYOUT_SEGMENT_INSET: f32 = BANNER_GAP + METRICS.focus_ring_width;
+const BANNER_INLINE_LAYOUT_HEIGHT: f32 = DIFF_LAYOUT_TRACK_HEIGHT + 2. * BANNER_INSET;
+const BANNER_STACKED_HEIGHT: f32 = BANNER_HEIGHT + BANNER_GAP + DIFF_LAYOUT_TRACK_HEIGHT;
 static ZOOM_PRESETS: &[(&str, f64)] = &[
     ("50%", 0.5),
     ("75%", 0.75),
@@ -249,7 +254,13 @@ struct BannerWidths {
     labels: SmallVec<[SharedString; 6]>,
     font: gpui::Font,
     scale: f32,
-    total: Pixels,
+    widths: BannerLabelWidths,
+}
+
+#[derive(Clone, Copy)]
+struct BannerLabelWidths {
+    actions_and_badges: Pixels,
+    layout: [Pixels; 2],
 }
 
 #[derive(Default)]
@@ -289,15 +300,16 @@ impl Toolbar {
         banner: &DiffOverlayBanner,
         layout_labels: Option<&[SharedString; 2]>,
         window: &Window,
-    ) -> Pixels {
-        let labels = [
+    ) -> BannerLabelWidths {
+        let base_labels = [
             &banner.added_label,
             &banner.deleted_label,
             &banner.export_pdf_label,
             &banner.exit_label,
-        ]
-        .into_iter()
-        .chain(layout_labels.into_iter().flatten());
+        ];
+        let labels = base_labels
+            .into_iter()
+            .chain(layout_labels.into_iter().flatten());
         let style = window.text_style();
         let font = style.font();
         let scale = window.scale_factor();
@@ -306,30 +318,43 @@ impl Toolbar {
             && cached.font == font
             && cached.scale == scale
         {
-            return cached.total;
+            return cached.widths;
         }
-        let total = labels
-            .clone()
-            .map(|label| {
-                window
-                    .text_system()
-                    .shape_line(
-                        label.clone(),
-                        px(BANNER_TEXT),
-                        &[style.to_run(label.len())],
-                        None,
-                    )
-                    .width
-                    .ceil()
-            })
-            .sum();
+        let measure = |label: &SharedString, run: &gpui::TextRun| {
+            window
+                .text_system()
+                .shape_line(
+                    label.clone(),
+                    px(BANNER_TEXT),
+                    std::slice::from_ref(run),
+                    None,
+                )
+                .width
+                .ceil()
+        };
+        let widths = BannerLabelWidths {
+            actions_and_badges: base_labels
+                .into_iter()
+                .map(|label| measure(label, &style.to_run(label.len())))
+                .sum(),
+            layout: layout_labels.map_or([px(0.); 2], |labels| {
+                std::array::from_fn(|index| {
+                    let label = &labels[index];
+                    let mut run = style.to_run(label.len());
+                    run.font.weight = FontWeight::NORMAL;
+                    let normal = measure(label, &run);
+                    run.font.weight = FontWeight::SEMIBOLD;
+                    normal.max(measure(label, &run))
+                })
+            }),
+        };
         self.banner_widths = Some(BannerWidths {
             labels: labels.cloned().collect(),
             font,
             scale,
-            total,
+            widths,
         });
-        total
+        widths
     }
 }
 
@@ -1033,7 +1058,7 @@ impl PreviewCanvas {
         &self,
         banner: &DiffOverlayBanner,
         layout_labels: Option<[SharedString; 2]>,
-        label_width: Pixels,
+        label_widths: BannerLabelWidths,
         cx: &Context<Self>,
     ) -> (AnyElement, f32) {
         let left = self.area.strip.size.width + px(PANE_PADDING_X);
@@ -1043,28 +1068,38 @@ impl PreviewCanvas {
         let button_chrome = BANNER_ICON + BANNER_GAP + 2. * (BANNER_GAP + BANNER_STROKE);
         let badge_chrome = 2. * BANNER_GAP;
         // Leave at least two icon slots' worth of title alongside the labels.
-        let fixed_width = 2.
-            * (FOCUS_CLEARANCE + BANNER_STROKE + button_chrome + badge_chrome + BANNER_ICON)
+        let fixed_width = 2. * (BANNER_INSET + button_chrome + badge_chrome + BANNER_ICON)
             + 4. * BANNER_GAP
             + if banner.compiling {
                 BANNER_ICON + BANNER_GAP
             } else {
                 0.
             };
-        let layout_chrome = if layout_labels.is_some() {
-            4. * (BANNER_GAP + METRICS.focus_ring_width) + 2. * BANNER_GAP
+        let layout_width = if layout_labels.is_some() {
+            // The switch adds a gap between segments and another in the banner row.
+            label_widths.layout.into_iter().sum::<Pixels>()
+                + px(4. * DIFF_LAYOUT_SEGMENT_INSET
+                    + 2. * DIFF_LAYOUT_TRACK_INSET
+                    + 2. * BANNER_GAP)
         } else {
-            0.
+            px(0.)
         };
-        let show_labels = available >= px(fixed_width + layout_chrome) + label_width;
+        let show_labels =
+            available >= px(fixed_width) + label_widths.actions_and_badges + layout_width;
         let stack_layout = layout_labels.is_some() && !show_labels;
-        let height = if stack_layout {
-            BANNER_STACKED_HEIGHT
-        } else {
-            BANNER_HEIGHT
+        let height = match (layout_labels.is_some(), stack_layout) {
+            (_, true) => BANNER_STACKED_HEIGHT,
+            (true, false) => BANNER_INLINE_LAYOUT_HEIGHT,
+            (false, false) => BANNER_HEIGHT,
         };
-        let mut layout = layout_labels.map(|labels| self.diff_layout_toggle(labels, cx));
+        let mut layout =
+            layout_labels.map(|labels| self.diff_layout_toggle(labels, label_widths.layout, cx));
         let inline_layout = if stack_layout { None } else { layout.take() };
+        let content_height = if inline_layout.is_some() {
+            DIFF_LAYOUT_TRACK_HEIGHT
+        } else {
+            BANNER_BUTTON
+        };
 
         let badge = |id: &'static str, label: &SharedString, fill| {
             div()
@@ -1113,7 +1148,7 @@ impl PreviewCanvas {
         let content = div()
             .flex()
             .items_center()
-            .h(px(BANNER_BUTTON))
+            .h(px(content_height))
             .flex_none()
             .gap(px(BANNER_GAP))
             .child(
@@ -1200,6 +1235,7 @@ impl PreviewCanvas {
     fn diff_layout_toggle(
         &self,
         labels: [SharedString; 2],
+        label_widths: [Pixels; 2],
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let options = [
@@ -1208,38 +1244,52 @@ impl PreviewCanvas {
         ];
         div()
             .id("preview-diff-layout")
+            .debug_selector(|| "preview-diff-layout".into())
             .role(Role::RadioGroup)
             .aria_label(SharedString::new(self.tr.text(K::PreviewDiff)))
             .flex()
             .flex_none()
             .self_start()
+            .h(px(DIFF_LAYOUT_TRACK_HEIGHT))
             .gap(px(BANNER_GAP))
-            .rounded(px(ROW_RADIUS))
+            .p(px(SEGMENT_TRACK_PADDING))
+            .rounded(px(ROW_RADIUS + SEGMENT_TRACK_PADDING))
+            .border_1()
+            .border_color(rgb(self.surfaces.control_border))
             .bg(rgb(self.ui.bg_editor))
-            .children(options.into_iter().zip(labels).map(|((mode, id), label)| {
-                toggle_frame(
-                    div().id(id),
-                    self.mode,
-                    self.ui.bg_editor,
-                    self.diff_layout_mode() == mode,
-                )
-                .debug_selector(move || id.into())
-                .role(Role::RadioButton)
-                .aria_label(label.clone())
-                .tab_index(0)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(BANNER_BUTTON))
-                .px(px(BANNER_GAP))
-                .rounded(px(ROW_RADIUS))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_diff_layout_mode(mode, cx);
-                }))
-            }))
+            .children(options.into_iter().zip(labels).zip(label_widths).map(
+                |(((mode, id), label), width)| {
+                    let active = self.diff_layout_mode() == mode;
+                    toggle_frame(div().id(id), self.mode, self.ui.bg_editor, active)
+                        .when(active, |d| {
+                            d.border_color(rgb(self.surfaces.control_border))
+                                .text_color(rgb(self.ui.text_primary))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!active, |d| {
+                            d.text_color(rgb(self.ui.text_secondary))
+                                .font_weight(FontWeight::NORMAL)
+                        })
+                        .debug_selector(move || id.into())
+                        .role(Role::RadioButton)
+                        .aria_label(label.clone())
+                        .tab_index(0)
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .h(px(BANNER_BUTTON))
+                        .w(width + px(2. * DIFF_LAYOUT_SEGMENT_INSET))
+                        .px(px(BANNER_GAP))
+                        .rounded(px(ROW_RADIUS))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_diff_layout_mode(mode, cx);
+                        }))
+                },
+            ))
     }
 
     fn hint_panel(&self) -> gpui::Div {
@@ -1456,70 +1506,127 @@ mod tests {
             });
             frame(&mut visual);
             assert!(visual.debug_bounds("preview-thumbnails").is_none());
-            visual.simulate_resize(gpui::size(px(METRICS.preview_min_width), px(480.)));
-            frame(&mut visual);
-            frame(&mut visual);
-
             let bounds =
                 |visual: &mut gpui::VisualTestContext, id| visual.debug_bounds(id).unwrap();
-            let banner = bounds(&mut visual, "preview-overlay-banner");
-            let title = bounds(&mut visual, "preview-overlay-title");
-            let added = bounds(&mut visual, "preview-overlay-added");
-            let deleted = bounds(&mut visual, "preview-overlay-deleted");
-            let export = bounds(&mut visual, "preview-overlay-export");
-            let exit = bounds(&mut visual, "preview-overlay-exit");
-            let in_place = bounds(&mut visual, "preview-diff-in-place");
-            let side_by_side = bounds(&mut visual, "preview-diff-side-by-side");
-            assert!(title.size.width > px(0.) && title.right() <= added.left());
-            assert!(added.right() <= deleted.left() && deleted.right() <= export.left());
-            assert!(export.right() <= exit.left() && exit.right() < banner.right());
-            assert!(export.bottom() <= in_place.top() && exit.bottom() <= side_by_side.top());
-            assert!(in_place.right() <= side_by_side.left());
-            assert_eq!(banner.size.height, px(BANNER_STACKED_HEIGHT));
-            visual.update(|window, cx| {
-                let view = canvas.read(cx);
-                assert_eq!(view.diff_layout_mode(), DiffLayoutMode::InPlace);
-                assert_eq!(
-                    px(view.session.bar.review_banner_bottom()),
-                    banner.bottom() - view.area.body.top()
-                );
-                let style = window.text_style();
-                for (key, segment) in [
-                    (K::DiffLayoutInPlace, in_place),
-                    (K::DiffLayoutSideBySide, side_by_side),
-                ] {
-                    let label = SharedString::new(tr.text(key));
-                    let run = style.to_run(label.len());
-                    let width = window
-                        .text_system()
-                        .shape_line(label, px(BANNER_TEXT), &[run], None)
-                        .width;
-                    let inset = px(BANNER_GAP + METRICS.focus_ring_width);
-                    assert_eq!(segment.size.height, px(BANNER_BUTTON));
-                    assert!(segment.size.width + px(1.) >= width + 2. * inset);
-                    assert!(segment.left() > banner.left() && segment.right() < banner.right());
-                    assert!(segment.bottom() < banner.bottom());
+            for (width, stacked) in [(800., false), (METRICS.preview_min_width, true)] {
+                canvas.update(&mut app, |view, cx| {
+                    view.set_diff_layout_mode(DiffLayoutMode::InPlace, cx);
+                });
+                visual.simulate_resize(gpui::size(px(width), px(480.)));
+                frame(&mut visual);
+                frame(&mut visual);
+
+                let banner = bounds(&mut visual, "preview-overlay-banner");
+                let title = bounds(&mut visual, "preview-overlay-title");
+                let added = bounds(&mut visual, "preview-overlay-added");
+                let deleted = bounds(&mut visual, "preview-overlay-deleted");
+                let export = bounds(&mut visual, "preview-overlay-export");
+                let exit = bounds(&mut visual, "preview-overlay-exit");
+                let track = bounds(&mut visual, "preview-diff-layout");
+                let in_place = bounds(&mut visual, "preview-diff-in-place");
+                let side_by_side = bounds(&mut visual, "preview-diff-side-by-side");
+                let clearance = px(FOCUS_CLEARANCE);
+                assert!(title.size.width > px(0.) && title.right() <= added.left());
+                assert!(added.right() <= deleted.left());
+                assert!(exit.left() - export.right() >= clearance);
+                assert!(banner.right() - exit.right() >= clearance);
+                assert!(track.left() - banner.left() >= clearance);
+                assert!(banner.right() - track.right() >= clearance);
+                assert!(track.top() - banner.top() >= clearance);
+                assert!(banner.bottom() - track.bottom() >= clearance);
+                assert!(side_by_side.left() - in_place.right() >= clearance);
+                assert_eq!(track.size.height, px(DIFF_LAYOUT_TRACK_HEIGHT));
+                let track_inset = px(DIFF_LAYOUT_TRACK_INSET);
+                assert_eq!(in_place.left() - track.left(), track_inset);
+                assert_eq!(track.right() - side_by_side.right(), track_inset);
+                if stacked {
+                    assert!(deleted.right() <= export.left());
+                    assert!(track.top() - export.bottom() >= clearance);
+                    assert!(track.top() - exit.bottom() >= clearance);
+                    assert_eq!(banner.size.height, px(BANNER_STACKED_HEIGHT));
+                } else {
+                    assert!(deleted.right() <= track.left());
+                    assert!(export.left() - track.right() >= clearance);
+                    assert_eq!(export.center().y, track.center().y);
+                    assert_eq!(banner.size.height, px(BANNER_INLINE_LAYOUT_HEIGHT));
                 }
-            });
-            visual.simulate_click(side_by_side.center(), Default::default());
-            frame(&mut visual);
-            assert_eq!(bounds(&mut visual, "preview-diff-in-place"), in_place);
-            assert_eq!(
-                bounds(&mut visual, "preview-diff-side-by-side"),
-                side_by_side
-            );
-            app.read(|cx| {
+                let assert_selection = |window: &Window, mode, in_place_selected: bool| {
+                    let theme = Theme::new(mode);
+                    let fill = rgb(theme.selected_bg()).into();
+                    let border = rgb(theme.control_border()).into();
+                    let scale = window.scale_factor();
+                    let quads = window.painted_quads();
+                    for (segment, selected) in [
+                        (in_place, in_place_selected),
+                        (side_by_side, !in_place_selected),
+                    ] {
+                        let painted = window.pixel_snap_bounds(segment).scale(scale);
+                        let mut matching = quads.iter().filter(|q| q.bounds == painted);
+                        assert_eq!(
+                            matching.clone().any(|q| q.background == fill),
+                            selected,
+                            "{:?} {width}px segment {segment:?} selection fill",
+                            tr.locale()
+                        );
+                        assert_eq!(
+                            matching.any(|q| q.border_color == border),
+                            selected,
+                            "{:?} {width}px segment {segment:?} selection border",
+                            tr.locale()
+                        );
+                    }
+                };
+                visual.update(|window, cx| {
+                    let view = canvas.read(cx);
+                    assert_eq!(view.diff_layout_mode(), DiffLayoutMode::InPlace);
+                    assert_selection(window, view.mode, true);
+                    assert_eq!(
+                        px(view.session.bar.review_banner_bottom()),
+                        banner.bottom() - view.area.body.top()
+                    );
+                    let style = window.text_style();
+                    for (key, segment) in [
+                        (K::DiffLayoutInPlace, in_place),
+                        (K::DiffLayoutSideBySide, side_by_side),
+                    ] {
+                        let label = SharedString::new(tr.text(key));
+                        assert_eq!(segment.size.height, px(BANNER_BUTTON));
+                        assert_eq!(segment.top() - track.top(), track_inset);
+                        assert_eq!(track.bottom() - segment.bottom(), track_inset);
+                        for weight in [FontWeight::NORMAL, FontWeight::SEMIBOLD] {
+                            let mut run = style.to_run(label.len());
+                            run.font.weight = weight;
+                            let width = window
+                                .text_system()
+                                .shape_line(label.clone(), px(BANNER_TEXT), &[run], None)
+                                .width;
+                            let inset = px(BANNER_GAP + METRICS.focus_ring_width);
+                            assert!(segment.size.width + px(1.) >= width + 2. * inset);
+                        }
+                    }
+                });
+                visual.simulate_click(side_by_side.center(), Default::default());
+                frame(&mut visual);
+                assert_eq!(bounds(&mut visual, "preview-diff-layout"), track);
+                assert_eq!(bounds(&mut visual, "preview-diff-in-place"), in_place);
                 assert_eq!(
-                    canvas.read(cx).diff_layout_mode(),
-                    DiffLayoutMode::SideBySide
-                )
-            });
-            visual.simulate_click(export.center(), Default::default());
-            frame(&mut visual);
-            assert_eq!(events.try_recv().unwrap(), CanvasEvent::ExportOverlayPdf);
-            visual.simulate_click(exit.center(), Default::default());
-            frame(&mut visual);
-            assert_eq!(events.try_recv().unwrap(), CanvasEvent::OverlayExited);
+                    bounds(&mut visual, "preview-diff-side-by-side"),
+                    side_by_side
+                );
+                visual.update(|window, cx| {
+                    let view = canvas.read(cx);
+                    assert_eq!(view.diff_layout_mode(), DiffLayoutMode::SideBySide);
+                    assert_selection(window, view.mode, false);
+                });
+                visual.simulate_click(export.center(), Default::default());
+                frame(&mut visual);
+                assert_eq!(events.try_recv().unwrap(), CanvasEvent::ExportOverlayPdf);
+                if stacked {
+                    visual.simulate_click(exit.center(), Default::default());
+                    frame(&mut visual);
+                    assert_eq!(events.try_recv().unwrap(), CanvasEvent::OverlayExited);
+                }
+            }
         }
     }
 

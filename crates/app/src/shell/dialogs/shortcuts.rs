@@ -86,6 +86,12 @@ impl Workbench {
                 } else {
                     self.dismiss(w, cx)
                 }
+            } else if matches!(self.overlay.modal, Some(Modal::NewProject))
+                && key == "enter"
+                && k.modifiers == Modifiers::default()
+                && self.focus.is_focused(w)
+            {
+                self.confirm(w, cx);
             } else if matches!(self.overlay.modal, Some(Modal::About)) {
                 if !self.overlay.about.scroll_key(key) {
                     return;
@@ -222,6 +228,7 @@ impl Workbench {
                 self.show_workspace_search(key == K::ReplaceInFiles, w, cx)
             }
             K::NewFile => self.new_document(w, cx),
+            K::WelcomeNewProject => self.begin_new_project(w, cx),
             K::JumpToPreview => self.jump_to_preview(w, cx),
             K::SaveAs => self.save_copy(w, cx),
             K::Shortcuts => {
@@ -240,12 +247,7 @@ impl Workbench {
                     cx,
                 )
             }
-            K::OpenFile
-            | K::OpenFolder
-            | K::AcademicPaper
-            | K::Slides
-            | K::Resume
-            | K::Book3000 => self.pick(key, w, cx),
+            K::OpenFile | K::OpenFolder => self.pick(key, w, cx),
             K::Settings => self.show(Modal::Settings, w, cx),
             K::CommandPalette | K::QuickOpen | K::SwitchMainEntry => {
                 self.show(Modal::Palette, w, cx);

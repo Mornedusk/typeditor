@@ -37,6 +37,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 gpui-base.workspace = true
 gpui-component.workspace = true
+image.workspace = true
 typst.workspace = true
 typst-syntax.workspace = true
 tracing.workspace = true

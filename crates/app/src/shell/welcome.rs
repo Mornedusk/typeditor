@@ -6,14 +6,17 @@ use typeditor_sidebar::panels::styled_search_input;
 use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
 use unicode_segmentation::UnicodeSegmentation;
 
-const ACTIONS: [(K, &str); 4] = [
+const ACTIONS: [(K, &str); 3] = [
     (K::WelcomeNewProject, "new-folder"),
     (K::OpenFolder, "folder-open"),
     (K::OpenFile, "document"),
-    (K::WelcomeTemplates, "academic"),
 ];
 
-const HOME_TABS: [K; 3] = [K::WelcomeProjects, K::WelcomeTemplates, K::WelcomeCustomize];
+const HOME_TABS: [K; 3] = [
+    K::WelcomeProjects,
+    K::WelcomeNewProject,
+    K::WelcomeCustomize,
+];
 
 fn initials(name: &str) -> String {
     let mut words = name
@@ -86,8 +89,11 @@ pub(super) fn project_badge(name: &str, title: Option<&title::Width>, w: &Window
 impl Workbench {
     pub(super) fn home_action(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         match key {
-            K::WelcomeNewProject | K::WelcomeTemplates => self.home.tab = K::WelcomeTemplates,
-            K::WelcomeProjects | K::WelcomeCustomize => self.home.tab = key,
+            K::WelcomeNewProject => self.begin_new_project(w, cx),
+            K::WelcomeProjects | K::WelcomeCustomize => {
+                self.home.tab = key;
+                self.home.wizard = None;
+            }
             _ => self.command(key, w, cx),
         }
         cx.notify()
@@ -240,9 +246,10 @@ impl Workbench {
                 )
                 .child(utilities)
         };
+        let new_project = self.home.tab == K::WelcomeNewProject;
         let body =
             match self.home.tab {
-                K::WelcomeTemplates => self.templates(cx),
+                K::WelcomeNewProject => self.new_project_body(cx).size_full(),
                 K::WelcomeCustomize => col().px(px(32.)).py(px(28.)).gap(px(24.)).children(
                     [
                         (
@@ -284,7 +291,8 @@ impl Workbench {
                     .min_w_0()
                     .min_h_0()
                     .when(!compact, |d| d.h_full())
-                    .overflow_y_scroll()
+                    .when(new_project, |d| d.overflow_hidden())
+                    .when(!new_project, |d| d.overflow_y_scroll())
                     .child(body),
             )
     }
@@ -295,8 +303,8 @@ impl Workbench {
             .map(|(key, _)| surface::advance(w, &self.t(*key), 12.))
             .fold(px(96.), Pixels::max)
             .min(px(width.max(0.)));
-        let columns = if slot * 4. + px(36.) <= px(width) {
-            4
+        let columns = if slot * 3. + px(24.) <= px(width) {
+            3
         } else if slot * 2. + px(12.) <= px(width) {
             2
         } else {
@@ -323,89 +331,45 @@ impl Workbench {
                     .text_color(rgb(ui.text_secondary))
                     .child(self.t(K::WelcomeSubtitle)),
             )
-            .child(
-                col()
-                    .mt(px(28.))
-                    .gap(px(16.))
-                    .children(ACTIONS.chunks(columns).map(|group| {
-                        row()
-                            .items_start()
-                            .gap(px(12.))
-                            .children(group.iter().map(|&(key, g)| {
-                                let label = self.t(key);
-                                col()
-                                    .id(("first-launch", key as usize))
-                                    .group("home-card")
-                                    .role(Role::Button)
-                                    .tab_index(0)
-                                    .cursor_pointer()
-                                    .w(slot)
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .aria_label(label.clone())
-                                    .rounded(px(TAB_RADIUS))
-                                    .map(|d| keyboard_focus(d, self.theme.mode()))
-                                    .child(
-                                        row()
-                                            .debug_selector(move || format!("welcome-tile-{g}"))
-                                            .justify_center()
-                                            .size(px(52.))
-                                            .rounded(px(ISLAND_RADIUS))
-                                            .border_1()
-                                            .border_color(rgb(ui.border_strong))
-                                            .when(key == K::WelcomeNewProject, |d| {
-                                                d.border_2().border_color(rgb(ui.accent_brand))
-                                            })
-                                            .bg(rgb(ui.bg_elevated))
-                                            .group_hover("home-card", move |d| {
-                                                d.bg(rgb(ui.bg_editor))
-                                            })
-                                            .child(icon(g, 22., ui.text_secondary)),
-                                    )
-                                    .child(
-                                        div().text_size(px(12.)).line_height(px(18.)).child(label),
-                                    )
-                                    .on_click(
-                                        cx.listener(move |s, _, w, cx| s.home_action(key, w, cx)),
-                                    )
-                            }))
-                    })),
-            )
-    }
-    fn templates(&self, cx: &mut Cx) -> Div {
-        let ui = self.ui();
-        col()
-            .p_4()
-            .gap_2()
-            .child(self.section(K::NewFromTemplate))
-            .children(
-                [
-                    (K::AcademicPaper, "academic", K::TemplateAcademic),
-                    (K::Book3000, "review", K::TemplateBook),
-                    (K::Slides, "slides", K::TemplateSlides),
-                    (K::Resume, "resume", K::TemplateResume),
-                ]
-                .map(|(key, g, sub)| {
-                    self.action(
-                        ("template", key as usize),
-                        "",
-                        false,
-                        cx,
-                        move |s, w, cx| s.command(key, w, cx),
-                    )
-                    .aria_label(self.t(key))
-                    .h(px(54.))
-                    .rounded(px(TAB_RADIUS))
-                    .justify_start()
-                    .gap(px(12.))
-                    .child(icon(g, 24., self.theme.icon_fg()))
-                    .child(
-                        col()
-                            .child(div().text_color(rgb(ui.text_primary)).child(self.t(key)))
-                            .child(div().text_size(px(12.)).child(self.t(sub))),
-                    )
+            .child(col().mt(px(28.)).gap(px(16.)).items_center().children(
+                ACTIONS.chunks(columns).map(|group| {
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .children(group.iter().map(|&(key, g)| {
+                            let label = self.t(key);
+                            col()
+                                .id(("first-launch", key as usize))
+                                .group("home-card")
+                                .role(Role::Button)
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .w(slot)
+                                .gap(px(8.))
+                                .items_center()
+                                .aria_label(label.clone())
+                                .rounded(px(TAB_RADIUS))
+                                .map(|d| keyboard_focus(d, self.theme.mode()))
+                                .child(
+                                    row()
+                                        .debug_selector(move || format!("welcome-tile-{g}"))
+                                        .justify_center()
+                                        .size(px(52.))
+                                        .rounded(px(ISLAND_RADIUS))
+                                        .border_1()
+                                        .border_color(rgb(ui.border_strong))
+                                        .when(key == K::WelcomeNewProject, |d| {
+                                            d.border_2().border_color(rgb(ui.accent_brand))
+                                        })
+                                        .bg(rgb(ui.bg_elevated))
+                                        .group_hover("home-card", move |d| d.bg(rgb(ui.bg_editor)))
+                                        .child(icon(g, 22., ui.text_secondary)),
+                                )
+                                .child(div().text_size(px(12.)).line_height(px(18.)).child(label))
+                                .on_click(cx.listener(move |s, _, w, cx| s.home_action(key, w, cx)))
+                        }))
                 }),
-            )
+            ))
     }
     fn recents(&self, width: f32, w: &Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
@@ -680,7 +644,7 @@ mod tests {
     fn welcome_tiles_reflow_and_recent_badges_keep_the_sidebar_rail() {
         for light in [false, true] {
             let (app, mut v, shell) = welcome_window(light, light);
-            for (width, columns) in [(1200., 4), (640., 4), (560., 4), (419., 2), (203., 1)] {
+            for (width, columns) in [(1200., 3), (640., 3), (560., 3), (311., 2), (203., 1)] {
                 v.simulate_resize(size(px(width), px(720.)));
                 v.run_until_parked();
                 assert_eq!(v.debug_bounds("compact-navigation").is_some(), width < 640.);
@@ -688,7 +652,6 @@ mod tests {
                     "welcome-tile-new-folder",
                     "welcome-tile-folder-open",
                     "welcome-tile-document",
-                    "welcome-tile-academic",
                 ]
                 .map(|id| v.debug_bounds(id).expect(id));
                 for (i, tile) in tiles.iter().enumerate() {
@@ -733,13 +696,13 @@ mod tests {
                 assert_eq!(nav.size.width, px(rail));
                 let rows = [
                     "home-tab-WelcomeProjects",
-                    "home-tab-WelcomeTemplates",
+                    "home-tab-WelcomeNewProject",
                     "home-tab-WelcomeCustomize",
                 ]
                 .map(|id| v.debug_bounds(id).expect(id));
                 let labels = [
                     "home-label-WelcomeProjects",
-                    "home-label-WelcomeTemplates",
+                    "home-label-WelcomeNewProject",
                     "home-label-WelcomeCustomize",
                 ]
                 .map(|id| v.debug_bounds(id).expect(id));
@@ -753,8 +716,16 @@ mod tests {
                 for (active, target) in rows.iter().enumerate() {
                     v.simulate_click(target.center(), Default::default());
                     v.run_until_parked();
+                    let wizard = v.debug_bounds("new-project-body");
+                    if active == 1 {
+                        assert_eq!(wizard, v.debug_bounds("welcome-viewport"));
+                        assert!(wizard.is_some());
+                    } else {
+                        assert!(wizard.is_none());
+                    }
                     v.update(|w, cx| {
                         assert_eq!(shell.read(cx).home.tab, HOME_TABS[active]);
+                        assert_eq!(shell.read(cx).home.wizard.is_some(), active == 1);
                         let quads = w.painted_quads();
                         for (i, row) in rows.iter().enumerate() {
                             let selected = quads.iter().any(|q| {

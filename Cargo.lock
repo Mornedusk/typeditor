@@ -7990,6 +7990,7 @@ dependencies = [
  "gpui-base",
  "gpui-component",
  "gpui_platform",
+ "image",
  "lru",
  "markdown",
  "parking_lot",

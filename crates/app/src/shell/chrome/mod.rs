@@ -1,4 +1,6 @@
 use super::*;
+use typeditor_editor::view::{AssetDropSource, EditorAssetDrop, is_supported_image_path};
+use typeditor_sidebar::panels::DraggedWorkspacePath;
 use typeditor_theme::tokens::{ISLAND_GAP, RAIL_BUTTON_SIZE, RAIL_ICON_SIZE};
 
 use typeditor_theme::contracts::PANE_PADDING_X;
@@ -8,6 +10,10 @@ use pane_grid::{Center, PaneGrid, SWITCHER_HEIGHT, WRITE_HEADER_HEIGHT};
 mod controls;
 pub(super) use controls::command_icon;
 pub(super) use typeditor_theme::tokens::{IconHint, icon_svg as icon};
+
+fn is_workspace_image(item: &DraggedWorkspacePath) -> bool {
+    !item.is_dir && is_supported_image_path(&item.path)
+}
 
 pub(super) fn breadcrumb_segments(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.split(['/', '\\']).filter(|s| !s.is_empty())
@@ -427,7 +433,13 @@ impl Workbench {
                     )),
             )
         }
-        if let Some(editor) = self.editor() {
+        if let Some(tab) = self.active() {
+            let editor = tab.view.clone();
+            let accepts_workspace_images = project::is_typ(&tab.path);
+            let drag_editor = editor.clone();
+            let drop_editor = editor.clone();
+            let release_editor = editor.clone();
+            let exit_editor = editor.clone();
             panel = panel.child(
                 col()
                     .debug_selector(|| "editor-viewport".into())
@@ -436,6 +448,51 @@ impl Workbench {
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
+                    .on_drag_move::<DraggedWorkspacePath>(move |event, w, cx| {
+                        let position = event.event.position;
+                        let item = event.drag(cx);
+                        let label = (accepts_workspace_images
+                            && event.bounds.contains(&position)
+                            && is_workspace_image(item))
+                        .then(|| SharedString::from(item.label.as_str()));
+                        drag_editor.update(cx, |editor, cx| {
+                            if let Some(label) = label {
+                                editor.update_drop_preview(position, label, w, cx);
+                            } else {
+                                editor.clear_drop_preview(w, cx);
+                            }
+                        });
+                    })
+                    .on_drop::<DraggedWorkspacePath>(cx.listener(move |s, item, w, cx| {
+                        let position = w.mouse_position();
+                        let offset = drop_editor.update(cx, |editor, cx| {
+                            editor.clear_drop_preview(w, cx);
+                            (accepts_workspace_images
+                                && is_workspace_image(item)
+                                && !editor.is_composing(cx))
+                            .then(|| editor.drop_offset_for_point(position))
+                        });
+                        if let Some(offset) = offset {
+                            s.import_assets(
+                                &drop_editor,
+                                &EditorAssetDrop {
+                                    range: offset..offset,
+                                    source: AssetDropSource::Paths(vec![item.path.clone()]),
+                                },
+                                w,
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, move |_, w, cx| {
+                        if cx.has_active_drag() {
+                            release_editor
+                                .update(cx, |editor, cx| editor.clear_drop_preview(w, cx));
+                        }
+                    })
+                    .on_file_drop_exit(move |_, w, cx| {
+                        exit_editor.update(cx, |editor, cx| editor.clear_drop_preview(w, cx));
+                    })
                     .child(editor.cached(StyleRefinement::default().size_full()))
                     .children(self.find.clone()),
             )

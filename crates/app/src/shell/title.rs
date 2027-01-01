@@ -110,7 +110,12 @@ const GROUPS: &[(K, Sections)] = &[
     (
         K::MenuFile,
         &[
-            &[Run(K::OpenFolder), Run(K::OpenFile), Run(K::NewFile)],
+            &[
+                Run(K::WelcomeNewProject),
+                Run(K::OpenFolder),
+                Run(K::OpenFile),
+                Run(K::NewFile),
+            ],
             &[Run(K::Save), Run(K::SaveAs)],
             &[Run(K::Export)],
             &[Run(K::Settings)],
@@ -192,6 +197,7 @@ impl MenuCommand {
             Forward => "forward",
             Assistant => "assistant",
             Run(k) => match k {
+                K::WelcomeNewProject => "new-folder",
                 K::OpenFolder => "folder-open",
                 K::OpenFile => "document",
                 K::NewFile => "new-file",
@@ -287,6 +293,7 @@ impl Workbench {
                 K::OpenFolder
                 | K::OpenFile
                 | K::NewFile
+                | K::WelcomeNewProject
                 | K::Settings
                 | K::SwitchTheme
                 | K::Shortcuts
@@ -1470,7 +1477,7 @@ mod tests {
     #[test]
     fn menu_sections_and_icons_match_native_and_compact_order() {
         for ((_, groups), (len, starts)) in GROUPS.iter().zip([
-            (7, &[3, 5, 6][..]),
+            (8, &[4, 6, 7][..]),
             (4, &[2]),
             (10, &[4, 7]),
             (7, &[2, 4]),
@@ -1489,6 +1496,11 @@ mod tests {
             assert!(rows.iter().all(|(_, op)| !op.glyph().is_empty()));
         }
         use gpui::AssetSource;
+        let (file, groups) = GROUPS.first().expect("File menu");
+        assert_eq!(*file, super::K::MenuFile);
+        let first = commands(groups).next().expect("first File command");
+        assert_eq!(first, (false, super::Run(super::K::WelcomeNewProject)));
+        assert_eq!(first.1.glyph(), "new-folder");
         let (help, groups) = GROUPS.last().expect("Help menu");
         assert_eq!(*help, super::K::MenuHelp);
         assert_eq!(commands(groups).last(), Some((true, super::About)));

@@ -2,6 +2,7 @@
 //! their EditorView, while the canvas survives every layout change.
 mod about;
 mod assets;
+mod assets_import;
 mod assistant;
 mod brand_icons;
 mod build_log;
@@ -15,6 +16,7 @@ mod find_replace;
 mod lsp_panel;
 mod menus;
 mod motion;
+mod new_project;
 mod pane_grid;
 mod perf_hud;
 mod status_bar;
@@ -295,6 +297,8 @@ struct AssistantState {
 struct WelcomeState {
     tab: K,
     search: Entity<InputState>,
+    wizard: Option<new_project::Wizard>,
+    creating_project: bool,
 }
 
 struct ActivityState {
@@ -457,6 +461,8 @@ impl Workbench {
                 search: cx.new(|cx| {
                     InputState::new(w, cx).placeholder(tr.text(K::SearchProjects).to_owned())
                 }),
+                wizard: None,
+                creating_project: false,
             },
             focus: cx.focus_handle(),
             settings,

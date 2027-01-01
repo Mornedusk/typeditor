@@ -824,7 +824,7 @@ mod tests {
             let menu = &s.overlay.menu.as_ref().expect("main menu").menu;
             assert_eq!(menu.items.len(), 6);
             for (row, (name, count)) in menu.items.iter().zip([
-                ("文件", 7),
+                ("文件", 8),
                 ("编辑", 4),
                 ("查看", 10),
                 ("转到", 7),
@@ -844,14 +844,23 @@ mod tests {
         let child = v.debug_bounds("menu-flyout").expect("File flyout");
         assert_eq!(child.left(), root.right());
         assert_eq!(
-            v.debug_bounds("menu-row-0").expect("Open folder").top(),
+            v.debug_bounds("menu-row-0").expect("New Project").top(),
             file.top()
         );
         v.update(|_, cx| {
             let menu = &shell.read(cx).overlay.menu.as_ref().expect("menu").menu;
-            let first = &menu.flyout.as_ref().expect("File").items[0];
-            assert!(first.enabled && matches!(first.command, Command::Title(Run(K::OpenFolder))));
-            assert!(first.label.contains("打开文件夹"));
+            let items = &menu.flyout.as_ref().expect("File").items;
+            assert!(items[0].enabled);
+            assert!(matches!(
+                items[0].command,
+                Command::Title(Run(K::WelcomeNewProject))
+            ));
+            assert!(items[1].enabled);
+            assert!(matches!(
+                items[1].command,
+                Command::Title(Run(K::OpenFolder))
+            ));
+            assert!(items[1].label.contains("打开文件夹"));
         });
         click(&mut v, &HELP);
         v.update(|_, cx| {
@@ -991,6 +1000,23 @@ mod tests {
         assert!(v.debug_bounds("about-dialog").is_some());
         v.simulate_keystrokes("escape");
         v.run_until_parked();
+        click(&mut v, "main-menu");
+        v.simulate_keystrokes("down right enter");
+        v.run_until_parked();
+        let dialog = v.debug_bounds("new-project-dialog").expect("New Project");
+        assert_eq!(dialog.size, size(px(700.), px(560.)));
+        let header = v.debug_bounds("new-project-header").expect("dialog header");
+        let content = v.debug_bounds("new-project-body").expect("wizard");
+        assert_eq!(content.top(), header.bottom());
+        assert!(content.bottom() <= dialog.bottom());
+        v.simulate_keystrokes("escape");
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.overlay.modal.is_none());
+            assert!(s.home.wizard.is_none());
+        });
+        assert!(v.debug_bounds("new-project-body").is_none());
         click(&mut v, "main-menu");
         v.simulate_keystrokes("escape");
         v.run_until_parked();

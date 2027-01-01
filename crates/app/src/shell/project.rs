@@ -1,10 +1,7 @@
 mod resolve;
 use super::*;
 pub(super) use resolve::{Plan, Start, explicit, is_typ, resolve};
-use std::{
-    fs,
-    io::{self, Write},
-};
+use std::{fs, io};
 use typeditor_core::{
     compiler::SearchIndex,
     vfs::{WatchGuard, canonical_root},
@@ -371,74 +368,10 @@ impl Opened {
 
 /// Explicit creation only. A second launch or a concurrent project creator
 /// must never truncate an existing main.typ, even through a symlink.
-pub(super) fn create(dir: &Path, template: K, english: bool) -> io::Result<PathBuf> {
+pub(super) fn create_main(dir: &Path) -> io::Result<PathBuf> {
     let path = dir.join("main.typ");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    file.write_all(template_text(template, english).as_bytes())?;
-    file.sync_all()?;
+    fs::File::create_new(&path)?.sync_all()?;
     Ok(path)
-}
-
-fn template_text(template: K, en: bool) -> String {
-    let title = if en {
-        template.en_us()
-    } else {
-        template.zh_cn()
-    };
-    let settings = if en {
-        "#set text(lang: \"en\")\n"
-    } else {
-        "#set text(lang: \"zh\", font: (\"Libertinus Serif\", \"Microsoft YaHei\", \"SimSun\", \"PingFang SC\", \"Noto Sans CJK SC\"))\n"
-    };
-    let body = match template {
-        K::Book3000 => {
-            let chapter = if en { "Chapter" } else { "第" };
-            let mut out =
-                String::from("#set page(numbering: \"1\")\n#set heading(numbering: \"1.1\")\n");
-            use std::fmt::Write;
-            for i in 1u32..=3000 {
-                if i > 1 {
-                    out.push_str("#pagebreak()\n")
-                }
-                if (i - 1) % 10 == 0 {
-                    let _ = writeln!(
-                        out,
-                        "= {chapter} {}{} <ch-{}>",
-                        i.div_ceil(10),
-                        if en { "" } else { " 章" },
-                        i.div_ceil(10)
-                    );
-                }
-                let _ = writeln!(out, "== {title} · {i} <p-{i}>\n");
-            }
-            out
-        }
-        K::Slides => format!(
-            "#set page(width: 25.6cm, height: 14.4cm, margin: 1.5cm)\n#set text(size: 22pt)\n#align(center + horizon)[#text(36pt, weight: \"bold\")[{title}]]\n#pagebreak()\n= {}\n\n- …\n",
-            if en { "Overview" } else { "概览" }
-        ),
-        K::AcademicPaper => format!(
-            "#set page(numbering: \"1\")\n#set heading(numbering: \"1.1\")\n#align(center)[#text(20pt, weight: \"bold\")[{title}]]\n\n{}\n",
-            if en {
-                "= Abstract\n\n= Introduction\n\n= Methods\n\n= Results\n\n= Conclusion"
-            } else {
-                "= 摘要\n\n= 引言\n\n= 研究方法\n\n= 结果\n\n= 结论"
-            }
-        ),
-        K::Resume => format!(
-            "#set page(margin: 2cm)\n#show heading: set text(fill: rgb(\"#126f70\"))\n#text(22pt, weight: \"bold\")[{title}]\n#line(length: 100%)\n{}\n",
-            if en {
-                "= Education\n\n= Experience\n\n= Projects\n\n= Skills"
-            } else {
-                "= 教育背景\n\n= 工作经历\n\n= 项目经历\n\n= 专业技能"
-            }
-        ),
-        _ => return String::new(),
-    };
-    settings.to_owned() + &body
 }
 
 #[::core::prelude::v1::test]

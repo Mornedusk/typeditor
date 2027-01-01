@@ -46,24 +46,21 @@ impl Workbench {
     }
     pub(super) fn pick(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         let title = self.t(key);
-        let english = self.tr.locale() == &Locale::EnUs;
         work(
             w,
             cx,
             move || {
                 let dialog = rfd::FileDialog::new().set_title(title);
-                match key {
-                    K::OpenFile => dialog.pick_file().map(Ok),
-                    K::OpenFolder => dialog.pick_folder().map(Ok),
-                    _ => dialog
-                        .pick_folder()
-                        .map(|dir| project::create(&dir, key, english)),
+                if key == K::OpenFile {
+                    dialog.pick_file()
+                } else {
+                    dialog.pick_folder()
                 }
             },
-            |s, result, w, cx| match result {
-                Some(Ok(path)) => s.open(path, w, cx),
-                Some(Err(e)) => s.notify_error(K::OpenFailed, e, cx),
-                None => {}
+            |s, path, w, cx| {
+                if let Some(path) = path {
+                    s.open(path, w, cx);
+                }
             },
         );
     }
@@ -296,6 +293,7 @@ impl Workbench {
             }
         });
         let subs = vec![
+            cx.subscribe_in(&view, w, Self::import_assets),
             cx.subscribe_in(&view, w, Self::lsp_editor_event),
             cx.subscribe_in(&view, w, Self::workspace_history_request),
             cx.observe_in(&view, w, |s, view, w, cx| {
@@ -584,7 +582,7 @@ impl Workbench {
             self.publish(next, w, cx);
         }
     }
-    fn refresh_files(&mut self, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn refresh_files(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(p) = self.session.project.as_mut() {
             if p.scanning {
                 p.rescan = true;

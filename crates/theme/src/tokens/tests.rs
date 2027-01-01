@@ -455,7 +455,7 @@ fn openidea_translations() {
         (TextKey::InlayParameterHints, "Parameter name hints"),
         (TextKey::InlayTypeHints, "Inferred type hints"),
         (TextKey::WelcomeProjects, "Projects"),
-        (TextKey::WelcomeTemplates, "Templates"),
+        (TextKey::WelcomeNewProject, "New Project"),
         (TextKey::WelcomeCustomize, "Customize"),
         (TextKey::SearchProjects, "Search projects"),
         (TextKey::NewTypstProject, "New Typst project"),
@@ -472,6 +472,74 @@ fn openidea_translations() {
         assert_eq!(en.text(k), v);
     }
 }
+
+#[test]
+fn project_creation_and_image_import_translations() {
+    let zh = I18nBundle::builtin(Locale::ZhCn);
+    let en = I18nBundle::builtin(Locale::EnUs);
+    for (key, expected_zh, expected_en) in [
+        (TextKey::WelcomeNewProject, "新建项目", "New Project"),
+        (TextKey::ProjectName, "项目名称", "Project Name"),
+        (
+            TextKey::ProjectLocation,
+            "位置（父文件夹）",
+            "Location (Parent Folder)",
+        ),
+        (TextKey::ProjectTarget, "目标路径", "Target"),
+        (
+            TextKey::InvalidProjectName,
+            "请输入有效的项目名称",
+            "Enter a valid project name",
+        ),
+        (
+            TextKey::InvalidProjectLocation,
+            "请选择有效的父文件夹",
+            "Choose a valid parent folder",
+        ),
+        (
+            TextKey::EmptyProject,
+            "空白 Typst 项目",
+            "Empty Typst Project",
+        ),
+        (
+            TextKey::UniverseTemplates,
+            "Typst Universe 模板",
+            "Typst Universe Templates",
+        ),
+        (TextKey::SearchTemplates, "搜索模板", "Search templates"),
+        (
+            TextKey::TemplatesLoading,
+            "正在加载模板",
+            "Loading templates",
+        ),
+        (
+            TextKey::TemplatesOffline,
+            "当前离线，仍可使用已缓存的模板",
+            "Offline. Cached templates are still available.",
+        ),
+        (TextKey::CreateProject, "创建", "Create"),
+        (TextKey::CreatingProject, "正在创建项目", "Creating project"),
+        (
+            TextKey::CreateProjectFailed,
+            "无法创建项目",
+            "Could not create project",
+        ),
+        (
+            TextKey::ProjectNotEmpty,
+            "目标已存在且不是空文件夹",
+            "The target exists and is not an empty folder",
+        ),
+        (
+            TextKey::ImageImportFailed,
+            "无法导入图片",
+            "Could not import image",
+        ),
+    ] {
+        assert_eq!(zh.text(key), expected_zh, "{key:?}");
+        assert_eq!(en.text(key), expected_en, "{key:?}");
+    }
+}
+
 #[test]
 fn english_compile_states_are_actionable() {
     let en = I18nBundle::builtin(Locale::EnUs);

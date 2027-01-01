@@ -53,6 +53,7 @@ type PaletteRow = (String, String, Hit);
 fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, about: String, q: &str) {
     for k in [
         K::NewFile,
+        K::WelcomeNewProject,
         K::OpenFile,
         K::OpenFolder,
         K::Save,

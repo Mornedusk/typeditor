@@ -12,6 +12,7 @@ pub(super) enum Modal {
     About,
     Settings,
     Export,
+    NewProject,
     Number(K),
     Create(PathBuf),
     Unsaved(Option<FileId>),
@@ -27,6 +28,12 @@ impl Workbench {
         }
         self.unmount_settings(cx);
         self.motion.exiting_sheet = None;
+        self.motion.exiting_wizard = None;
+        if matches!(self.overlay.modal, Some(Modal::NewProject))
+            && !matches!(modal, Modal::NewProject)
+        {
+            self.home.wizard = None;
+        }
         if matches!(modal, Modal::About) {
             self.overlay.about = about::AboutState::default();
         }
@@ -50,6 +57,9 @@ impl Workbench {
         self.session.closing = None;
         self.unmount_settings(cx);
         if let Some(modal) = self.overlay.modal.take() {
+            if matches!(modal, Modal::NewProject) {
+                self.motion.exiting_wizard = self.home.wizard.take().map(Box::new);
+            }
             self.motion.exiting_modal = Some(modal);
         }
         self.overlay.notice = None;
@@ -65,6 +75,7 @@ impl Workbench {
         match self.overlay.modal.clone() {
             Some(Modal::Settings) => self.confirm_setting(w, cx),
             Some(Modal::Palette) => self.confirm_palette(w, cx),
+            Some(Modal::NewProject) => self.create_project(w, cx),
             Some(Modal::Number(k)) => {
                 let n = self
                     .overlay
@@ -132,7 +143,7 @@ impl Workbench {
                 work(
                     w,
                     cx,
-                    move || project::create(&dir, K::CreateMain, false),
+                    move || project::create_main(&dir),
                     |s, result, w, cx| match result {
                         Ok(path) => s.open(path, w, cx),
                         Err(e) => s.notify_error(K::SaveFailed, e, cx),
@@ -157,6 +168,7 @@ impl Workbench {
             ),
             Modal::Settings => (self.t(K::Settings), self.settings_surface(w, cx)),
             Modal::Export => (self.t(K::Export), self.export_body(cx)),
+            Modal::NewProject => (self.t(K::WelcomeNewProject), self.new_project_body(cx)),
             Modal::Unsaved(id) => {
                 let target = *id;
                 let names = self
@@ -239,6 +251,7 @@ impl Workbench {
         let panel = match modal {
             Modal::Settings => Some(("settings", 968., 688.)),
             Modal::About => Some(("about", 620., 540.)),
+            Modal::NewProject => Some(("new-project", 700., 560.)),
             _ => None,
         };
         let header = row()

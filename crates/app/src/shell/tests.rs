@@ -1693,34 +1693,90 @@ fn empty_folder_requires_explicit_creation_and_never_overwrites() {
         project::resolve(temp.0.clone(), &Default::default()).unwrap(),
         Start::Empty(_)
     ));
-    let path = project::create(&temp.0, K::CreateMain, false).unwrap();
+    let unrelated = temp.0.join("notes.txt");
+    fs::write(&unrelated, "keep").unwrap();
+    let path = project::create_main(&temp.0).unwrap();
+    assert_eq!(path, temp.0.join("main.typ"));
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
     fs::write(&path, "私人文稿").unwrap();
-    assert!(project::create(&temp.0, K::Book3000, false).is_err());
+    assert_eq!(
+        project::create_main(&temp.0).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
     assert_eq!(fs::read_to_string(path).unwrap(), "私人文稿");
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
 }
 #[test]
-fn templates_compile_to_actual_physical_pages() {
+fn new_projects_scaffold_and_compile() {
+    use typeditor_core::vfs::{UniverseError, create_empty_project, scaffold_template_from_dir};
+
     let _lane = WORKFLOW.lock();
-    for (key, pages) in [
-        (K::Resume, 1),
-        (K::AcademicPaper, 1),
-        (K::Slides, 2),
-        (K::Book3000, 3000),
-    ] {
-        let temp = Temp::new();
-        project::create(&temp.0, key, false).unwrap();
-        let project = temp.open();
+    let temp = Temp::new();
+    let empty = create_empty_project(&temp.0, "Empty project").unwrap();
+    assert_eq!(empty, temp.0.join("Empty project").join("main.typ"));
+    assert_eq!(fs::metadata(&empty).unwrap().len(), 0);
+    for name in ["", "../escape", "nested/name", "CON"] {
+        assert!(matches!(
+            create_empty_project(&temp.0, name),
+            Err(UniverseError::InvalidProjectName(invalid)) if invalid == name
+        ));
+    }
+    assert!(matches!(
+        create_empty_project(&temp.0, "Empty project"),
+        Err(UniverseError::DirectoryNotEmpty(path)) if path == empty.parent().unwrap()
+    ));
+
+    let package = temp.0.join("package");
+    let source = package.join("template");
+    let nested = source.join("chapters");
+    fs::create_dir_all(&nested).unwrap();
+    let chapter = "= Second page";
+    fs::write(nested.join("intro.typ"), chapter).unwrap();
+    fs::write(
+        source.join("main.typ"),
+        "= First page\n#pagebreak()\n#include \"chapters/intro.typ\"",
+    )
+    .unwrap();
+    let destination = temp.0.join("From template");
+    let scaffold =
+        scaffold_template_from_dir(&package, "template", "main.typ", &destination).unwrap();
+    assert_eq!(scaffold, destination.join("main.typ"));
+    assert_eq!(
+        fs::read_to_string(destination.join("chapters").join("intro.typ")).unwrap(),
+        chapter
+    );
+    let occupied = temp.0.join("Occupied");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("notes.txt"), "keep").unwrap();
+    assert!(matches!(
+        scaffold_template_from_dir(&package, "template", "main.typ", &occupied),
+        Err(UniverseError::DirectoryNotEmpty(path)) if path == occupied
+    ));
+    assert!(!occupied.join("main.typ").exists());
+    assert_eq!(
+        fs::read_to_string(occupied.join("notes.txt")).unwrap(),
+        "keep"
+    );
+
+    for (entry, pages) in [(empty, 1), (scaffold, 2)] {
+        let project = Project::open(
+            ProjectConfig::new(entry.parent().unwrap(), entry.file_name().unwrap()),
+            vec![],
+            Settings::default(),
+        )
+        .unwrap()
+        .0;
         let publication = wait(&project, project.wanted);
         assert_eq!(
             publication.outcome,
             CompileOutcome::Success,
-            "{key:?}: {:?}",
+            "{entry:?}: {:?}",
             publication.diagnostics
         );
         assert_eq!(
             publication.last_success.as_ref().unwrap().pages.len(),
             pages,
-            "{key:?}"
+            "{entry:?}"
         );
     }
 }

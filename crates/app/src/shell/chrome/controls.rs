@@ -338,10 +338,7 @@ impl Workbench {
             K::OpenFolder => "folder",
             K::OpenFile => "document",
             K::QuickOpen => "search",
-            K::AcademicPaper => "academic",
-            K::Book3000 | K::TogglePreview => "review",
-            K::Resume => "resume",
-            K::Slides => "slides",
+            K::TogglePreview => "review",
             K::CloseDrawer | K::Close => {
                 return self
                     .action(id, label, active, cx, command)
@@ -353,14 +350,6 @@ impl Workbench {
             return self.primary_action(id, label, glyph, cx, command);
         }
         self.icon_action(id, glyph, label, false, cx, command)
-    }
-    pub(in crate::shell) fn section(&self, key: K) -> Div {
-        div()
-            .mt(px(12.))
-            .mb(px(4.))
-            .text_color(rgb(self.ui().text_primary))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(self.t(key))
     }
     pub(in crate::shell) fn track(&self) -> Div {
         row()

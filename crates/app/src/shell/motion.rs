@@ -196,6 +196,7 @@ pub(super) struct WorkbenchMotion {
     pub modal: Track,
     pub exiting_modal: Option<Modal>,
     pub exiting_sheet: Option<Entity<settings::Filter>>,
+    pub exiting_wizard: Option<Box<new_project::Wizard>>,
     pub hud: Track,
     pub menu: Track,
     pub selection_pill: Track,
@@ -261,6 +262,7 @@ impl WorkbenchMotion {
             modal: HIDDEN,
             exiting_modal: None,
             exiting_sheet: None,
+            exiting_wizard: None,
             hud: HIDDEN,
             menu: HIDDEN,
             selection_pill: HIDDEN,
@@ -379,6 +381,7 @@ impl WorkbenchMotion {
         if self.modal.value() == 0. && !self.modal.is_active() {
             self.exiting_modal = None;
             self.exiting_sheet = None;
+            self.exiting_wizard = None;
         }
         if self.notice.value() == 0. && !self.notice.is_active() {
             self.notice_key = None;

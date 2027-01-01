@@ -37,8 +37,8 @@
 
 | 实现 | 握手、会话管理与轮次 |
 |---|---|
-| `jsonrpc.rs` | 每帧以 LF 结束，跳过纯空白行。入站行含换行上限 16 MiB，超限或无效 JSON 终止协议处理。客户端最多 128 个未决 RPC。先按 `method` 分流请求与通知，再用本地递增 `u64` 匹配响应。服务端字符串和整数 ID 独立保存，对 UI 发独立的 `request-N` 句柄，回复时还原原始 ID。未知请求可返回 `-32601`。 |
-| `acp.rs` | `initialize` 协商 `protocolVersion = 1`，客户端文件读写与终端能力均为 false。`session/new` 创建，按能力使用 `session/list`、`session/load` 或 `session/resume`。打开期间 `EarlyUpdates` 按会话分组，以参数序列化后的实际 JSON 字节数计入 16 MiB 总限额，仅回放确认 ID 的更新。`session/prompt` 发送内容块，`session/update` 推送增量，`session/cancel` 取消并清理待审批请求。正常轮次为 `Idle → Awaiting → Streaming → Idle`，等待或流式阶段均可转入 `Cancelling`。 |
+| `jsonrpc.rs` | 每帧以 LF 结束，跳过纯空白行。普通入站帧含换行上限 16 MiB。仅带请求 ID 的 ACP `fs/write_text_file` 可使用更大的序列化帧上限 `MAX_FILE_WRITE_FRAME_BYTES`，用于容纳 JSON 转义与封装开销。超限或无效 JSON 终止协议处理。客户端最多 128 个未决 RPC。先按 `method` 分流请求与通知，再用本地递增 `u64` 匹配响应。服务端字符串和整数 ID 独立保存，对 UI 发独立的 `request-N` 句柄，回复时还原原始 ID。未知请求可返回 `-32601`。 |
+| `acp.rs` | `initialize` 协商 `protocolVersion = 1`，客户端声明 `fs.readTextFile` 和 `fs.writeTextFile` 为 true，`terminal` 为 false。`session/new` 创建，按能力使用 `session/list`、`session/load` 或 `session/resume`。打开期间 `EarlyUpdates` 按会话分组，以参数序列化后的实际 JSON 字节数计入 16 MiB 总限额，仅回放确认 ID 的更新。`session/prompt` 发送内容块，`session/update` 推送增量，`session/cancel` 取消并清理待审批请求。正常轮次为 `Idle → Awaiting → Streaming → Idle`，等待或流式阶段均可转入 `Cancelling`。 |
 | `codex_app_server.rs` | `initialize` 后通知 `initialized`，查询 `model/list`（分页）、`skills/list`、`configRequirements/read`。`thread/start`、`thread/list`、`thread/resume` 管理会话。`CodexTurn` 依次经历 `Idle`、`Starting`、`Active`。确认前登记取消，首次确认轮次 ID 时仅发一次 `turn/interrupt`，按轮次与代次忽略迟到的事件及响应。仅当服务端允许且能映射所选模式时发送 `sandboxPolicy`，否则继承受管策略。 |
 | `raw_cli.rs` | 仅用于 Custom。每轮新建进程，写入组合文本后关闭 stdin，按 UTF-8 字符边界转发 stdout，保留原始文本。仅声明可取消，不解析协议消息。 |
 
@@ -58,16 +58,27 @@
 | `ApprovalRequested` → `RespondApproval` | ACP `session/request_permission` 按对端选项 ID 回复。Codex 的命令、文件变更和权限请求分别映射到 `Command`、`FileChange`、`Permission`，权限授权范围为当前轮次。两适配器各最多 64 个未决审批。 |
 | `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项、多选标志及自定义回答。收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |
 | `InterruptRejected(AiError)` | 点击停止后进入 `Cancelling`，暂时禁用待处理请求卡的交互，保留卡片与已填内容。只有当前取消请求被拒绝才恢复 `Streaming`，重新启用卡片并显示本地化错误。普通 `CommandError` 不改变轮次状态。 |
-| `TurnCompleted`、`TurnCancelled`、`Error`、`Disconnected` | 收束本轮并使请求卡失效。取消保留可复用连接。未被接受的提交优先恢复草稿，无法恢复时标记 `unaccepted`。轮次终止时重新扫描工作区，收集已写入磁盘的变化。 |
+| `TurnCompleted`、`TurnCancelled`、`Error`、`Disconnected` | 收束本轮并使请求卡失效。取消保留可复用连接。未被接受的提交优先恢复草稿，无法恢复时标记 `unaccepted`。 |
 
 ### 协议层事件
 
 - 成功打开会话并发布连接、配置和命令等元数据后，适配器通过一次 `HistoryLoaded(Vec<HistoryTurn>)` 交付非空历史快照。ACP 的 `session/load` 接收打开期间的历史更新；若对端在 `session/resume` 或新建期间也提供历史更新，同样只采纳确认会话 ID 的数据。Codex 从打开响应的 `thread.turns` 按轮次和条目顺序提取历史，同一轮的追加用户输入以换行拼入提示。空历史或打开失败时不发布快照。
-- 每个历史轮次包含提示和按首次出现顺序排列的思考、工具、计划及正文段。ACP 拼接同一消息的文本块，若历史从助手内容开始则生成一个空提示轮次。工具段按调用 ID 合并部分更新并保留原位置。Codex 可读取结构化计划，也可将计划文字存为一个待处理步骤。快照仅用于展示，历史工具差异不会生成编辑建议或审批请求，历史内容也不会触发实时增量或轮次事件。
-- 展示字段脱敏并按 UTF-8 边界限制为 16 KiB。每轮草稿上限为 2 MiB，最多跟踪 128 个工具调用 ID。已整理的快照保留最近至多 128 轮，总上限为 4 MiB。历史预算与 16 MiB 的入站帧上限分别计算。
+- 每个历史轮次包含提示和按首次出现顺序排列的思考、工具、计划及正文段。ACP 拼接同一消息的文本块，若历史从助手内容开始则生成一个空提示轮次。工具段按调用 ID 合并部分更新并保留原位置。Codex 可读取结构化计划，也可将计划文字存为一个待处理步骤。快照仅用于展示。历史回放不产生 `FileEdited`、审批请求、实时增量或轮次事件。
+- 展示字段脱敏并按 UTF-8 边界限制为 16 KiB。每轮草稿上限为 2 MiB，最多跟踪 128 个工具调用 ID。已整理的快照保留最近至多 128 轮，总上限为 4 MiB。历史预算与传输层帧上限分别计算。
 - `ToolActivity` 按 `call_id` 合并部分更新，缺省字段沿用已有值。名称、详情、状态、输入、输出、退出码和完成标记之外，单独传递 `kind: ToolKind`（`Read`、`Edit`、`Execute`、`Search`、`Mcp`、`Web`、`Agent`、`Image`、`Other`）、`cwd: Option<String>`、`locations: Vec<ToolLocation>`（`path: String`、`line: Option<u32>`）及 `diff: Option<String>`。工具差异只用于展示，脱敏后按 UTF-8 字符边界截断，上限 16 KiB。
 - `PlanUpdated(Vec<PlanStep>)` 发布本轮计划快照。ACP 在当前会话的轮次等待或流式阶段读取 `sessionUpdate: "plan"` 的 `entries`，步骤文本取 `content`，进行中状态为 `in_progress`。Codex 从匹配当前活跃轮次 ID 的 `turn/plan/updated` 读取 `plan`，步骤文本取 `step`，进行中状态为 `inProgress`。每步映射为 `content: String` 和 `status: PlanStepStatus`（`Pending`、`InProgress`、`Completed`）。空数组清除计划，畸形快照整批丢弃。
 - 无载荷的 `ThinkingCompleted` 在工具事件、正文、审批、问答或轮次终止前结束当前思考段，可供界面用本地时间计算持续时长。
+
+### 文件读写与变更记录
+
+ACP 处理带请求 ID 的 `fs/read_text_file` 和 `fs/write_text_file`，要求 `sessionId` 匹配当前会话，取消阶段拒绝。路径必须位于规范化的工作区根内。根下任何路径组件为符号链接或重解析点时均拒绝，即使目标仍在根内。拒绝越界路径、`..` 组件、含 NUL 的路径或文本、非普通文件及无效 UTF-8。文本上限 16 MiB。读取仅访问磁盘，支持从 1 开始的可选 `line` 和可选行数 `limit`，保留原换行符。写入支持创建缺失的父目录，在同目录写入临时文件并同步后原子替换目标，成功回复 `{}`。
+
+公开事件 `SessionEvent::FileEdited(Box<FileEditRecord>)` 记录实时文件变更。字段为 `path: String`、`old_text: Option<String>`、`new_text: Option<String>`、`unified_diff: Option<String>` 和 `created: bool`。可用时分别保留变更前后的完整原文及对端 `diff` 字段的原值。缺失字段留空，不补造基线。源记录可能包含敏感信息，不用于诊断或历史。工具卡和历史仍使用限长、脱敏的展示快照。
+
+- ACP 文件写入成功后记录规范化路径，已有目标时保留写入前的磁盘原文 `old_text`，`new_text` 为写入原文，目标原先不存在时 `created` 为 true，`unified_diff` 为 `None`。活跃轮次的 `tool_call` 和 `tool_call_update` 从 diff 内容提取记录并保留对端路径，包括已应用或已完成的更新。`path`、`oldText` 和 `newText` 各限 4 MiB。在有界去重记录内，同一调用、同一路径的内容与上次相同时跳过，变化后可再次发布。缺失 `oldText` 表示新建。
+- Codex 要求条目携带与当前活跃轮次匹配的 `threadId` 和 `turnId`，按完成的 `fileChange` 条目逐文件发布记录。保留对端路径和 `diff` 原值，两者各限 4 MiB。`diff` 存入 `unified_diff`，增删文件时也可为原始文本。`old_text` 和 `new_text` 均为 `None`。`kind.type = "add"` 或字符串形式的 `kind = "add"` 表示新建。优先使用完成条目的变更列表，仅在列表缺失或为空时使用开始条目的列表。失败或拒绝的变更、审批请求和历史回放均不发布文件记录。
+
+AI crate 仅处理请求指定的路径及协议携带的变更，不扫描目录，工作量与项目文件总数无关。工作台的磁盘检查点及重扫见下文。
 
 ## 输入及隐私边界
 
@@ -111,9 +122,9 @@
 |---|---|
 | 提交 · `chat/live.rs`、`closing.rs` | 发送前保存工作区内可写的脏标签页并等待写入完成。新轮次在后台读取工作区文本，建立磁盘检查点。发布时复核项目代次、连接、标签页身份、版本和输入法状态。保存失败、检查点超出总容量或发生无法继续的读取错误时，阻止发送并按提交恢复规则保留草稿。 |
 | 读取 · `ai_review/checkpoint.rs` | 工作区内规范化的绝对路径标识文件。每份工作区文本快照沿用 `media::TEXT_LIMIT`（256 MiB），合计文本字节与路径及条目元数据估算值。扫描跳过忽略目录、符号链接、二进制文件及单独超限的文件。 |
-| 更新 · `chat/live.rs`、`ai_review/model.rs` | 完成的 `Edit`、`Execute` 工具事件与轮次终止事件共用后台 VFS 重扫，同一项目中重叠的请求合并。文件监听也可触发审阅更新。检查点有效期间，扫描只观察磁盘内容，无法区分助手与其他进程的写入。用户保存成功后，以收到确认的保存快照识别该次写入，之后继续输入的文本仍单独跟踪。扫描以基线比较现有、新建和删除的文件，待审阅差异可跨轮次保留。 |
+| 更新 · `chat/live.rs`、`ai_review/model.rs` | 完成的 `Edit`、`Execute` 工具事件与轮次终止事件共用后台 VFS 重扫，收集已写入磁盘的变化，同一项目中重叠的请求合并。文件监听也可触发审阅更新。检查点有效期间，扫描只观察磁盘内容，无法区分助手与其他进程的写入。用户保存成功后，以收到确认的保存快照识别该次写入，之后继续输入的文本仍单独跟踪。扫描以基线比较现有、新建和删除的文件，待审阅差异可跨轮次保留。 |
 | 外部变更 · `session.rs`、`crates/editor/src/view/buffer/sparse.rs` | 干净标签页在原编辑器应用增量更新，保留滚动锚点，更新可撤销。提交前复核磁盘和编辑器版本，过期结果跳过。脏标签页遇到磁盘变化时显示冲突。在原标签页重新加载磁盘版本后，清除旧的本地审阅快照，后续编辑以重载后的文本为基准，重新定位未触及的差异块。关闭脏标签时选择「放弃更改」会移除未保存的本地覆盖，恢复基于磁盘内容的审阅。 |
 | 审阅 · `ai_review/actions.rs`、`ai_review/ui.rs` | 更改面板列出文件与增删统计，编辑器审阅条和行内标记显示已写入的差异块。可逐块、逐文件或整批保留或还原。保留把选定变化纳入基线。还原使用匹配的编辑器版本或磁盘内容恢复基线，遇到冲突拒绝操作。AI 新建的空文件仍列为待审阅项，可按文件保留或还原（删除），可导航的编辑器差异块为零。块批注将旧文本、新文本及说明作为 `QuoteRole::Diff` 发回助手。 |
 | 红线预览 · `diff.rs` | 从审阅状态在后台串行编译 Typst 红线，在当前画布显示合成结果。持续输入按 300 ms 防抖。保留或还原（逐块、逐文件或整批）、重新加载磁盘版本、关闭脏标签时放弃更改，这些操作成功后，待审阅状态同步便刷新已开启的红线，跳过防抖。最后一个待审阅的 `.typ` 文件消失时恢复实时预览。 |
 
-回归入口为 `crates/ai/src/adapters/tests.rs` 的本地对端测试（空闲 EOF、活跃轮次退出、满队列终止事件、确认前取消、进程复用、切换拒绝、类型化诊断、凭证过滤与技能触发），以及 `crates/app/src/shell/chat/tests.rs` 的实盘重载、Custom 子进程、批注回传和红线审阅流程。
+回归入口为 `crates/ai/src/adapters/tests.rs` 的本地对端测试（空闲 EOF、活跃轮次退出、满队列终止事件、确认前取消、进程复用、切换拒绝、类型化诊断、凭证过滤与技能触发），同目录下 `tests/file_system.rs` 和 `tests/file_edits.rs` 的文件读写与文件记录对端测试，以及 `crates/app/src/shell/chat/tests.rs` 的实盘重载、Custom 子进程、批注回传和红线审阅流程。

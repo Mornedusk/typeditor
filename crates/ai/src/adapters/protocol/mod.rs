@@ -10,9 +10,9 @@ mod tools;
 use super::probe;
 use crate::{
     AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigCategory,
-    ConfigName, HarnessAdapter, HarnessProfile, HistorySegment, HistoryToolCall, HistoryTurn,
-    LiveSession, PlanStep, ProtocolKind, QuoteAnchor, QuoteRole, SessionCommand as Cmd,
-    SessionEvent as Event,
+    ConfigName, FileEditRecord, HarnessAdapter, HarnessProfile, HistorySegment, HistoryToolCall,
+    HistoryTurn, LiveSession, PlanStep, ProtocolKind, QuoteAnchor, QuoteRole,
+    SessionCommand as Cmd, SessionEvent as Event,
 };
 use crossbeam_channel::{
     Receiver, Sender, TryRecvError, TrySendError, at, bounded, never, select_biased,
@@ -53,6 +53,14 @@ const DELIVERY_EVENTS: usize = jsonrpc::MAX_FRAME_BYTES
     + 2 * COMMAND_CAPACITY;
 // One full frame plus the previous delta batch with String growth.
 const DELIVERY_BYTES: usize = jsonrpc::MAX_FRAME_BYTES + 2 * CHUNK;
+// A write can contribute two full snapshots and a path from the RPC envelope.
+// Charge each file record for its heap data and queue slot independently of
+// the ordinary event count and byte limits.
+const DELIVERY_SLOT_BYTES: usize = size_of::<(Event, usize)>();
+const FILE_DELIVERY_BYTES: usize = 2 * jsonrpc::MAX_FILE_TEXT_BYTES
+    + jsonrpc::MAX_FRAME_BYTES
+    + size_of::<FileEditRecord>()
+    + DELIVERY_SLOT_BYTES;
 
 #[derive(Debug)]
 enum Fault {
@@ -355,13 +363,14 @@ impl Ui {
 
     fn deliver(&mut self, mut pipes: Option<&mut Pipes>, active: bool) -> Result<Option<Cmd>> {
         while let Some((event, bytes)) = self.delivery.events.pop_front() {
+            let file_edit = matches!(&event, Event::FileEdited(_));
             match self.events.try_send(event) {
                 Ok(()) => {
-                    self.delivery.bytes -= bytes;
+                    self.delivery.release(file_edit, bytes);
                     continue;
                 }
                 Err(TrySendError::Disconnected(_)) => {
-                    self.delivery.bytes -= bytes;
+                    self.delivery.release(file_edit, bytes);
                     return Err(Fault::Stop);
                 }
                 Err(TrySendError::Full(event)) => self.delivery.events.push_front((event, bytes)),
@@ -513,29 +522,50 @@ impl Ui {
 #[derive(Default)]
 struct Delivery {
     events: VecDeque<(Event, usize)>,
+    ordinary_count: usize,
     bytes: usize,
+    file_bytes: usize,
 }
 
 impl Delivery {
-    fn push(&mut self, event: Event) -> Result<()> {
-        let bytes = event_heap_bytes(&event);
-        if self.events.len() == DELIVERY_EVENTS || bytes > DELIVERY_BYTES - self.bytes {
-            return Err(Fault::Local(AiError::QueueFull));
+    fn release(&mut self, file_edit: bool, bytes: usize) {
+        if file_edit {
+            self.file_bytes -= bytes;
+        } else {
+            self.ordinary_count -= 1;
+            self.bytes -= bytes;
         }
-        self.bytes += bytes;
+    }
+
+    fn push(&mut self, event: Event) -> Result<()> {
+        let mut bytes = event_heap_bytes(&event);
+        if matches!(&event, Event::FileEdited(_)) {
+            bytes += DELIVERY_SLOT_BYTES;
+            if bytes > FILE_DELIVERY_BYTES - self.file_bytes {
+                return Err(Fault::Local(AiError::QueueFull));
+            }
+            self.file_bytes += bytes;
+        } else {
+            if self.ordinary_count == DELIVERY_EVENTS || bytes > DELIVERY_BYTES - self.bytes {
+                return Err(Fault::Local(AiError::QueueFull));
+            }
+            self.ordinary_count += 1;
+            self.bytes += bytes;
+        }
         self.events.push_back((event, bytes));
         Ok(())
     }
 
     fn pop_front(&mut self) -> Option<Event> {
         let (event, bytes) = self.events.pop_front()?;
-        self.bytes -= bytes;
+        self.release(matches!(&event, Event::FileEdited(_)), bytes);
         Some(event)
     }
 
     fn discard_deltas(&mut self) {
         // Keep reasoning deltas paired with their completion, including
-        // phases whose earlier chunks may already be visible.
+        // phases whose earlier chunks may already be visible. File edits
+        // survive cancellation because they record changes already made.
         self.events.retain(|(event, bytes)| {
             if matches!(
                 event,
@@ -544,6 +574,7 @@ impl Delivery {
                     | Event::UsageUpdated(_)
                     | Event::PlanUpdated(_)
             ) {
+                self.ordinary_count -= 1;
                 self.bytes -= bytes;
                 false
             } else {
@@ -658,12 +689,13 @@ fn event_heap_bytes(event: &Event) -> usize {
                 + tools::locations_heap_bytes(locations)
                 + optional(diff)
         }
-        Event::ProposedEdit {
-            file,
-            old_text,
-            replacement,
-            ..
-        } => file.capacity() + optional(old_text) + replacement.capacity(),
+        Event::FileEdited(record) => {
+            size_of::<FileEditRecord>()
+                + record.path.capacity()
+                + optional(&record.old_text)
+                + optional(&record.new_text)
+                + optional(&record.unified_diff)
+        }
         Event::ApprovalRequested(request) => {
             let title = match &request.title {
                 ApprovalTitle::Peer(title) => title.capacity(),
@@ -1125,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn full_utf8_frame_fits_but_amplified_edit_paths_hit_the_byte_cap() {
+    fn full_utf8_frame_and_previous_batch_fit() {
         let (_commands, _overflow, mut ui, _events) = ui();
         ui.events.send(Event::TurnCancelled).expect("fill sink");
         ui.delta(&"x".repeat(CHUNK), false).expect("previous batch");
@@ -1138,22 +1170,118 @@ mod tests {
             delivered += delta.len();
         }
         assert_eq!(delivered, CHUNK + text.len());
+        assert_eq!(ui.delivery.bytes, 0);
+    }
 
-        let file = PathBuf::from("x".repeat(DELIVERY_BYTES / 2));
-        let edit = || Event::ProposedEdit {
-            file: file.clone(),
-            old_text: None,
-            start_utf8: None,
-            end_utf8: None,
-            replacement: String::from("replacement"),
-        };
-        ui.send(edit()).expect("stage first edit");
+    #[test]
+    fn staged_file_bytes_are_charged_separately_at_the_exact_boundary() -> Result<()> {
+        let mut delivery = Delivery::default();
+        let edit = Event::FileEdited(Box::new(FileEditRecord {
+            path: String::with_capacity(1),
+            old_text: Some(String::with_capacity(jsonrpc::MAX_FILE_TEXT_BYTES)),
+            new_text: Some(String::with_capacity(jsonrpc::MAX_FILE_TEXT_BYTES)),
+            unified_diff: Some(String::with_capacity(jsonrpc::MAX_FRAME_BYTES - 1)),
+            created: false,
+        }));
+        assert_eq!(
+            event_heap_bytes(&edit) + DELIVERY_SLOT_BYTES,
+            FILE_DELIVERY_BYTES
+        );
+        delivery.push(edit)?;
+        delivery.push(Event::TextDelta(String::with_capacity(DELIVERY_BYTES)))?;
+        assert_eq!(delivery.file_bytes, FILE_DELIVERY_BYTES);
+        assert_eq!(delivery.bytes, DELIVERY_BYTES);
         assert!(matches!(
-            ui.send(edit()),
+            delivery.push(Event::TextDelta("x".into())),
             Err(Fault::Local(AiError::QueueFull))
         ));
-        assert_eq!(ui.delivery.pop_front(), Some(edit()));
+        delivery.discard_deltas();
+        assert_eq!(delivery.bytes, 0);
+        assert_eq!(delivery.file_bytes, FILE_DELIVERY_BYTES);
+        let Some(Event::FileEdited(mut record)) = delivery.pop_front() else {
+            panic!("expected a file edit to survive cancellation");
+        };
+        assert_eq!(delivery.file_bytes, 0);
+        record.path = String::with_capacity(2);
+        assert!(matches!(
+            delivery.push(Event::FileEdited(record)),
+            Err(Fault::Local(AiError::QueueFull))
+        ));
+        assert!(delivery.events.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn staged_file_edits_do_not_consume_ordinary_event_slots() -> Result<()> {
+        let (_commands, _overflow, mut ui, events) = ui();
+        ui.events.send(Event::TurnCancelled).expect("fill sink");
+        for _ in 0..DELIVERY_EVENTS {
+            ui.send(Event::TextDelta(String::new()))?;
+        }
+        for index in 0..=DELIVERY_EVENTS {
+            ui.send(Event::FileEdited(Box::new(FileEditRecord {
+                path: format!("doc-{index}.typ"),
+                old_text: None,
+                new_text: Some("a".into()),
+                unified_diff: None,
+                created: true,
+            })))?;
+        }
+        assert_eq!(ui.delivery.events.len(), 2 * DELIVERY_EVENTS + 1);
+        assert!(matches!(
+            ui.send(Event::TurnCancelled),
+            Err(Fault::Local(AiError::QueueFull))
+        ));
+
+        ui.delivery.discard_deltas();
+        assert_eq!(ui.delivery.ordinary_count, 0);
+        ui.send(Event::TurnCancelled)?;
+        for index in 0..=DELIVERY_EVENTS {
+            let Some(Event::FileEdited(record)) = ui.delivery.pop_front() else {
+                panic!("expected a staged file edit");
+            };
+            assert_eq!(record.path, format!("doc-{index}.typ"));
+        }
+        assert_eq!(ui.delivery.file_bytes, 0);
+        assert_eq!(events.try_recv(), Ok(Event::TurnCancelled));
+        assert_eq!(ui.deliver(None, false)?, None);
+        assert_eq!(ui.delivery.ordinary_count, 0);
+        assert_eq!(events.try_recv(), Ok(Event::TurnCancelled));
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_write_survives_cancel_and_reaches_a_backpressured_receiver() -> Result<()> {
+        let (_commands, overflow, mut ui, events) = ui();
+        ui.events.send(Event::TurnCancelled).expect("fill sink");
+        let old_text = "\0".repeat(jsonrpc::MAX_FILE_TEXT_BYTES);
+        let new_text = "𐀀".repeat(jsonrpc::MAX_FILE_TEXT_BYTES / '𐀀'.len_utf8());
+        ui.emit(Event::FileEdited(Box::new(FileEditRecord {
+            path: "doc.typ".into(),
+            old_text: Some(old_text),
+            new_text: Some(new_text),
+            unified_diff: None,
+            created: false,
+        })))?;
+        ui.emit(Event::TextDelta("staged text".into()))?;
+        overflow.send(()).expect("signal cancel");
+        assert_eq!(ui.deliver(None, true)?, Some(Cmd::CancelTurn));
         assert_eq!(ui.delivery.bytes, 0);
+        assert_eq!(events.try_recv(), Ok(Event::TurnCancelled));
+        assert_eq!(ui.deliver(None, true)?, None);
+        assert_eq!(ui.delivery.file_bytes, 0);
+        let Ok(Event::FileEdited(record)) = events.try_recv() else {
+            panic!("expected staged file edit");
+        };
+        assert_eq!(record.path, "doc.typ");
+        let old_text = record.old_text.expect("before snapshot");
+        let new_text = record.new_text.expect("after snapshot");
+        assert_eq!(old_text.len(), jsonrpc::MAX_FILE_TEXT_BYTES);
+        assert!(old_text.bytes().all(|byte| byte == 0));
+        assert_eq!(new_text.len(), jsonrpc::MAX_FILE_TEXT_BYTES);
+        assert!(new_text.chars().all(|ch| ch == '𐀀'));
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        Ok(())
     }
 
     #[test]

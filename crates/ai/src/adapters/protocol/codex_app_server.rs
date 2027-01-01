@@ -1,6 +1,6 @@
 //! Codex v2 app-server stdio. Model and skill choices come from this process.
 use super::{
-    Cmd, Event, Fault, INVALID, Result, Thinking, compose,
+    Cmd, Event, Fault, INVALID, Result, Thinking, Ui, compose,
     history::{History, TURN_BYTES, text_parts},
     jsonrpc::*,
     tools::{self, ToolCalls},
@@ -8,8 +8,8 @@ use super::{
 use crate::{
     AiError, ApprovalAction, ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalTitle,
     ChatContextItem, ChoiceLabel, CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName,
-    ConfigOption, ImageAttachment, PlanStep, PlanStepStatus, ProtocolKind, QuestionOption,
-    QuestionRequest, QuoteAnchor, SessionCapabilities, SlashCommand, ToolKind,
+    ConfigOption, FileEditRecord, ImageAttachment, PlanStep, PlanStepStatus, ProtocolKind,
+    QuestionOption, QuestionRequest, QuoteAnchor, SessionCapabilities, SlashCommand, ToolKind,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -128,6 +128,83 @@ struct Questions {
     handles: HashMap<String, String>,
     answers: Value,
 }
+
+struct StartedChanges {
+    records: Vec<FileEditRecord>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct FileChanges {
+    // Completed IDs stay in the map until reset so repeated completions cannot replay edits.
+    items: HashMap<String, Option<StartedChanges>>,
+    // Limit retained entries and source buffers to one wire frame's byte budget.
+    bytes: usize,
+}
+
+impl FileChanges {
+    fn update(&mut self, ui: &mut Ui, item: &Value, done: bool) -> Result<()> {
+        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        let prior = self.items.get(id);
+        if matches!(prior, Some(None)) || (!done && prior.is_some()) {
+            return Ok(());
+        }
+        let entry_bytes = if prior.is_none() {
+            size_of::<(String, Option<StartedChanges>)>() + id.len()
+        } else {
+            0
+        };
+        let changes = &item["changes"];
+        if !done {
+            let records: Vec<_> = items(changes).filter_map(file_edit_record).collect();
+            if records.is_empty() {
+                return Ok(());
+            }
+            let bytes = records.capacity() * size_of::<FileEditRecord>()
+                + records
+                    .iter()
+                    .map(|record| {
+                        record.path.capacity()
+                            + record.unified_diff.as_ref().map_or(0, String::capacity)
+                    })
+                    .sum::<usize>();
+            if entry_bytes + bytes > MAX_FRAME_BYTES - self.bytes {
+                return Err(Fault::Local(AiError::TooManyTools));
+            }
+            self.bytes += entry_bytes + bytes;
+            self.items
+                .insert(id.into(), Some(StartedChanges { records, bytes }));
+            return Ok(());
+        }
+        if entry_bytes > MAX_FRAME_BYTES - self.bytes {
+            return Err(Fault::Local(AiError::TooManyTools));
+        }
+        self.bytes += entry_bytes;
+        let started = self.items.insert(id.into(), None).flatten();
+        if let Some(started) = &started {
+            self.bytes -= started.bytes;
+        }
+        if item
+            .get("status")
+            .is_some_and(|status| status != "completed")
+        {
+            return Ok(());
+        }
+        if changes.is_null() || changes.as_array().is_some_and(Vec::is_empty) {
+            for record in started.into_iter().flat_map(|started| started.records) {
+                ui.emit(Event::FileEdited(Box::new(record)))?;
+            }
+        } else {
+            for record in items(changes).filter_map(file_edit_record) {
+                ui.emit(Event::FileEdited(Box::new(record)))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Codex {
     sid: String,
@@ -146,6 +223,7 @@ pub(super) struct Codex {
     approvals: HashMap<String, (RpcId, Option<Value>)>,
     questions: HashMap<RpcId, Questions>,
     tools: ToolCalls,
+    file_changes: FileChanges,
     thinking: Thinking,
 }
 
@@ -495,6 +573,7 @@ impl Codex {
         self.approvals.clear();
         self.questions.clear();
         self.tools = ToolCalls::default();
+        self.file_changes = FileChanges::default();
         self.thinking = Thinking::default();
     }
     fn finish_turn(&mut self, r: &mut Wire) {
@@ -873,7 +952,6 @@ impl Client for Codex {
                     self.approval(r, id, p, ApprovalKind::Command)
                 }
                 "item/fileChange/requestApproval" => {
-                    file_changes(r, p)?;
                     self.approval(r, id, p, ApprovalKind::FileChange)
                 }
                 "item/permissions/requestApproval" => {
@@ -934,9 +1012,8 @@ impl Client for Codex {
                 };
                 self.tools.command_delta(r.ui, id, delta)
             }
-            "item/fileChange/patchUpdated" if streaming && super::edits::unapplied(p) => {
-                self.tool_item(r.ui, "fileChange", p["itemId"].as_str(), p, false)?;
-                file_changes(r, p)
+            "item/fileChange/patchUpdated" if streaming => {
+                self.tool_item(r.ui, "fileChange", p["itemId"].as_str(), p, false)
             }
             "item/started" | "item/completed" if streaming => {
                 let item = &p["item"];
@@ -944,15 +1021,10 @@ impl Client for Codex {
                 if !is_tool_item(kind) {
                     return Ok(());
                 }
-                self.tool_item(
-                    r.ui,
-                    kind,
-                    item["id"].as_str(),
-                    item,
-                    method == "item/completed",
-                )?;
-                if method == "item/started" && kind == "fileChange" {
-                    file_changes(r, item)?;
+                let done = method == "item/completed";
+                self.tool_item(r.ui, kind, item["id"].as_str(), item, done)?;
+                if kind == "fileChange" && thread_id.is_some() && turn_id.is_some() {
+                    self.file_changes.update(r.ui, item, done)?;
                 }
                 Ok(())
             }
@@ -1083,12 +1155,18 @@ fn reasoning_history(history: &mut History, item: &Value) {
 impl Codex {
     fn tool_item(
         &mut self,
-        ui: &mut super::Ui,
+        ui: &mut Ui,
         kind: &str,
         id: Option<&str>,
         item: &Value,
         done: bool,
     ) -> Result<()> {
+        if !done
+            && kind == "fileChange"
+            && id.is_some_and(|id| matches!(self.file_changes.items.get(id), Some(None)))
+        {
+            return Ok(());
+        }
         self.tools.update(ui, id, done, |call| {
             apply_tool(call, kind, item);
             true
@@ -1187,23 +1265,199 @@ fn apply_tool(call: &mut tools::Call, kind: &str, item: &Value) {
     }
 }
 
-fn file_changes(r: &mut Wire, payload: &Value) -> Result<()> {
-    if !super::edits::unapplied(payload) {
-        return Ok(());
+fn file_edit_record(change: &Value) -> Option<FileEditRecord> {
+    use super::edits::FIELD_LIMIT;
+
+    let path = change["path"].as_str()?;
+    let diff = change["diff"].as_str()?;
+    if path.is_empty() || path.len() > FIELD_LIMIT || diff.len() > FIELD_LIMIT {
+        return None;
     }
-    if payload["changes"].is_array() {
-        for change in items(&payload["changes"]) {
-            super::edits::publish(r.ui, change)?;
-        }
-        Ok(())
-    } else {
-        super::edits::publish(r.ui, payload)
-    }
+    let kind = &change["kind"];
+    Some(FileEditRecord {
+        path: path.into(),
+        old_text: None,
+        new_text: None,
+        unified_diff: Some(diff.into()),
+        created: kind.as_str().or_else(|| kind["type"].as_str()) == Some("add"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_file_changes_win_and_emit_exact_entries_once() -> Result<()> {
+        let (_commands, _overflow, mut ui, receiver) = super::super::tests::ui();
+        let mut codex = Codex::default();
+        let started = json!({"id":"edit", "changes":[{"path":"fallback.typ", "diff":"discard"}]});
+        codex.file_changes.update(&mut ui, &started, false)?;
+        assert!(receiver.is_empty());
+
+        let diff = "-token=old\r\n+token=甲\r\n";
+        let completed = json!({
+            "id":"edit", "status":"completed", "changes":[
+                {"path":"metadata.typ", "diff":null},
+                {"path":"  圖.typ", "diff":diff, "kind":{"type":"add"}, "oldText":"ignore"},
+                {"path":"blank.typ", "diff":"", "kind":"update"},
+                {"path":"new.typ", "diff":"new", "kind":"add"},
+                {"path":"", "diff":"invalid"}
+            ]
+        });
+        codex.file_changes.update(&mut ui, &completed, true)?;
+        codex.file_changes.update(&mut ui, &completed, true)?;
+        codex.file_changes.update(&mut ui, &started, false)?;
+        for (index, (path, diff, created)) in [
+            ("  圖.typ", diff, true),
+            ("blank.typ", "", false),
+            ("new.typ", "new", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = if index == 0 {
+                receiver.try_recv().expect("first record on the channel")
+            } else {
+                ui.delivery.pop_front().expect("queued record")
+            };
+            assert_eq!(
+                event,
+                Event::FileEdited(Box::new(FileEditRecord {
+                    path: path.into(),
+                    old_text: None,
+                    new_text: None,
+                    unified_diff: Some(diff.into()),
+                    created,
+                }))
+            );
+        }
+        assert!(receiver.is_empty());
+        assert_eq!(ui.delivery.pop_front(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn started_changes_only_fill_missing_or_empty_successful_completions() -> Result<()> {
+        let (_commands, _overflow, mut ui, receiver) = super::super::tests::ui();
+        let mut codex = Codex::default();
+        let started = json!({"id":"edit", "changes":[{"path":"fallback.typ", "diff":"exact"}]});
+        for completed in [
+            json!({"id":"edit", "status":"failed"}),
+            json!({"id":"edit", "status":"declined"}),
+            json!({"id":"edit", "status":"cancelled"}),
+            json!({"id":"edit", "changes":[{"path":"invalid"}]}),
+            json!({"id":"edit", "changes":{}}),
+        ] {
+            codex.file_changes.update(&mut ui, &started, false)?;
+            codex.file_changes.update(&mut ui, &completed, true)?;
+            codex
+                .file_changes
+                .update(&mut ui, &json!({"id":"edit"}), true)?;
+            assert!(receiver.is_empty());
+            codex.reset_turn();
+        }
+        for completed in [
+            json!({"id":"edit"}),
+            json!({"id":"edit", "changes":null}),
+            json!({"id":"edit", "changes":[]}),
+        ] {
+            codex.file_changes.update(&mut ui, &started, false)?;
+            codex.file_changes.update(&mut ui, &completed, true)?;
+            let Event::FileEdited(record) = receiver.try_recv().expect("fallback edit") else {
+                panic!("expected a file edit");
+            };
+            assert_eq!(record.path, "fallback.typ");
+            assert_eq!(record.unified_diff.as_deref(), Some("exact"));
+            codex.reset_turn();
+        }
+
+        codex.file_changes.update(&mut ui, &started, false)?;
+        codex.reset_turn();
+        codex
+            .file_changes
+            .update(&mut ui, &json!({"id":"edit"}), true)?;
+        assert!(receiver.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn late_file_change_updates_do_not_reopen_tool_activity() -> Result<()> {
+        let (_commands, _overflow, mut ui, receiver) = super::super::tests::ui();
+        let mut codex = Codex::default();
+        let started = json!({"id":"edit", "type":"fileChange"});
+        let patch = json!({"itemId":"edit", "changes":[{"path":"doc.typ", "diff":"late"}]});
+        let completed = json!({"id":"edit", "type":"fileChange", "status":"completed"});
+        codex.tool_item(
+            &mut ui,
+            "fileChange",
+            started["id"].as_str(),
+            &started,
+            false,
+        )?;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ToolActivity { done: false, .. })
+        ));
+        codex.tool_item(
+            &mut ui,
+            "fileChange",
+            completed["id"].as_str(),
+            &completed,
+            true,
+        )?;
+        codex.file_changes.update(&mut ui, &completed, true)?;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ToolActivity { done: true, .. })
+        ));
+
+        codex.tool_item(
+            &mut ui,
+            "fileChange",
+            patch["itemId"].as_str(),
+            &patch,
+            false,
+        )?;
+        codex.tool_item(
+            &mut ui,
+            "fileChange",
+            started["id"].as_str(),
+            &started,
+            false,
+        )?;
+        assert!(receiver.is_empty());
+        assert_eq!(ui.delivery.pop_front(), None);
+
+        codex.reset_turn();
+        codex.tool_item(
+            &mut ui,
+            "fileChange",
+            started["id"].as_str(),
+            &started,
+            false,
+        )?;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ToolActivity { done: false, .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn file_change_fields_are_bounded_in_utf8_bytes() {
+        let limit = super::super::edits::FIELD_LIMIT;
+        let exact = "é".repeat(limit / 2);
+        let mut change = json!({"path":exact, "diff":exact});
+        let record = file_edit_record(&change).expect("both fields at the limit");
+        assert_eq!(record.path.len(), limit);
+        assert_eq!(record.unified_diff.as_ref().map(String::len), Some(limit));
+        for field in ["path", "diff"] {
+            change[field] = json!(format!("{exact}x"));
+            assert!(file_edit_record(&change).is_none());
+            change[field] = json!(exact);
+        }
+    }
 
     #[test]
     fn history_reads_mixed_blocks_and_secondary_tool_items() {

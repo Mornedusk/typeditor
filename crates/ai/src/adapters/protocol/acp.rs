@@ -1,7 +1,10 @@
 //! Standard ACP over JSON-RPC. Keep the source of each config choice so
 //! extended model/mode selectors round-trip through their original methods.
+mod files;
+
 use super::{
     Cmd, Event, Fault, INVALID, Result, Thinking, compose,
+    edits::AcpEdits,
     history::{History, TURN_BYTES, text_parts},
     jsonrpc::*,
     tools::{self, ToolCalls},
@@ -89,6 +92,7 @@ pub(super) struct Acp {
     extensions: Vec<ConfigOption>,
     approvals: HashMap<String, (RpcId, Vec<String>)>,
     tools: ToolCalls,
+    edits: AcpEdits,
     thinking: Thinking,
 }
 impl Acp {
@@ -105,6 +109,7 @@ impl Acp {
             extensions: vec![],
             approvals: HashMap::new(),
             tools: ToolCalls::default(),
+            edits: AcpEdits::default(),
             thinking: Thinking::default(),
         }
     }
@@ -127,6 +132,7 @@ impl Acp {
         };
         self.open_generation += 1;
         self.opening = Some(EarlyUpdates::default());
+        self.edits.clear();
         let previous = self.active_session_id.take();
         r.call(
             method,
@@ -300,14 +306,14 @@ impl Acp {
             }
             (Some("tool_call" | "tool_call_update"), None) if active => {
                 self.accepted(r)?;
-                self.tools
-                    .update(r.ui, u["toolCallId"].as_str(), tool_done(u), |call| {
-                        apply_tool(call, u);
-                        true
-                    })?;
-                if self.turn == Turn::Streaming && super::edits::unapplied(u) {
-                    for diff in items(&u["content"]).filter(|c| c["type"] == "diff") {
-                        super::edits::publish(r.ui, diff)?;
+                let call_id = u["toolCallId"].as_str();
+                self.tools.update(r.ui, call_id, tool_done(u), |call| {
+                    apply_tool(call, u);
+                    true
+                })?;
+                for block in items(&u["content"]) {
+                    if let Some(edit) = self.edits.record(call_id, block) {
+                        r.ui.emit(Event::FileEdited(Box::new(edit)))?;
                     }
                 }
             }
@@ -315,6 +321,27 @@ impl Acp {
             _ => {}
         }
         publish_usage(r, &u["_meta"]["turnUsage"])
+    }
+
+    fn file_request(&mut self, r: &mut Wire, id: &RpcId, p: &Value, write: bool) -> Result<()> {
+        let result = if write {
+            files::write(r.cwd, p).map(|edit| (json!({}), Some(edit)))
+        } else {
+            files::read(r.cwd, p).map(|content| (json!({"content":content}), None))
+        };
+        match result {
+            Ok((payload, edit)) => {
+                let reply = r.reply(id, payload);
+                if let Some(edit) = edit {
+                    // A transport failure cannot undo a successful disk write.
+                    self.accepted(r)?;
+                    r.ui.emit(Event::FileEdited(Box::new(edit)))?;
+                }
+                reply
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => r.reject_params(id),
+            Err(_) => r.reject_file(id),
+        }
     }
 }
 
@@ -434,7 +461,15 @@ impl Client for Acp {
     }
 
     fn init(&mut self, r: &mut Wire) -> Result<()> {
-        r.call("initialize",json!({"protocolVersion":1,"clientInfo":{"name":"typeditor","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),Pending::Init)
+        r.call(
+            "initialize",
+            json!({
+                "protocolVersion":1,
+                "clientInfo":{"name":"typeditor","version":env!("CARGO_PKG_VERSION")},
+                "clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false}
+            }),
+            Pending::Init,
+        )
     }
     fn command(&mut self, r: &mut Wire, cmd: Cmd) -> Result<()> {
         match cmd {
@@ -547,6 +582,7 @@ impl Client for Acp {
         if matches!(req, Pending::Prompt) {
             self.approvals.clear();
             self.tools = ToolCalls::default();
+            self.edits.clear();
             self.thinking = Thinking::default();
             let cancelled = self.turn == Turn::Cancelling
                 || result.is_some_and(|v| v["stopReason"] == "cancelled");
@@ -673,10 +709,16 @@ impl Client for Acp {
         let sid = p["sessionId"].as_str().filter(|s| !s.is_empty());
         let matches = sid.is_some() && sid == self.active_session_id.as_deref();
         if let Some(id) = id {
-            return if method == "session/request_permission" && matches {
-                self.permission(r, id, p)
-            } else {
-                r.reject(id)
+            return match method {
+                "session/request_permission" if matches => self.permission(r, id, p),
+                "fs/read_text_file" | "fs/write_text_file" if !matches => r.reject_params(id),
+                "fs/read_text_file" | "fs/write_text_file" if self.turn == Turn::Cancelling => {
+                    r.reject_file(id)
+                }
+                "fs/read_text_file" | "fs/write_text_file" => {
+                    self.file_request(r, id, p, method == "fs/write_text_file")
+                }
+                _ => r.reject(id),
             };
         }
         if method == "session/update"

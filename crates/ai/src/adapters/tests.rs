@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigName,
-    DetectedInstallation, HarnessCapabilities, HistorySegment, HistoryTurn, PlanStep,
-    PlanStepStatus, ProbeCode, ProtocolKind, ToolKind, ToolLocation,
+    DetectedInstallation, FileEditRecord, HarnessCapabilities, HistorySegment, HistoryTurn,
+    PlanStep, PlanStepStatus, ProbeCode, ProtocolKind, ToolKind, ToolLocation,
 };
 use std::{
     env, fs, io,
@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod file_edits;
+mod file_system;
 mod history;
 mod multimodal;
 
@@ -1070,13 +1072,32 @@ fn acp_tool_snapshots_keep_partial_updates_and_separate_edits() -> io::Result<()
         assert!(output.contains("one") && output.contains("two\nthree"));
         assert!(diff.contains("doc.typ") && diff.contains("old") && diff.contains("new"));
         if !finished {
-            assert!(matches!(next(&s)?, E::ProposedEdit {replacement, ..} if replacement == "new"));
+            assert_eq!(
+                next(&s)?,
+                E::FileEdited(Box::new(FileEditRecord {
+                    path: "doc.typ".into(),
+                    old_text: Some("old".into()),
+                    new_text: Some("new".into()),
+                    unified_diff: None,
+                    created: false,
+                }))
+            );
         }
     }
     assert!(
         matches!(next(&s)?, E::ToolActivity {kind: ToolKind::Web, output: Some(o), ..} if o == "文".repeat(16384 / 3))
     );
     assert_bounded_tool_diff(tool_snapshot(&s, "large-diff", true)?, "文");
+    assert_eq!(
+        next(&s)?,
+        E::FileEdited(Box::new(FileEditRecord {
+            path: "large.typ".into(),
+            old_text: Some("api_key=SENTINEL".into()),
+            new_text: Some("文".repeat(14000)),
+            unified_diff: None,
+            created: false,
+        }))
+    );
     assert!(
         matches!(tool_snapshot(&s, "search", true)?, E::ToolActivity {kind: ToolKind::Search, detail, ..} if detail == "heading")
     );
@@ -1176,7 +1197,32 @@ fn codex_tool_snapshots_stream_by_item_and_bound_output() -> io::Result<()> {
     assert!(
         matches!(tool("f",true)?, E::ToolActivity{kind:ToolKind::Edit,detail,locations,diff:Some(diff),output:Some(output),..} if detail=="doc.typ" && locations==[ToolLocation{path:"doc.typ".into(),line:None}] && diff.contains("+first") && output.contains("add"))
     );
+    assert_eq!(
+        next(&s)?,
+        E::FileEdited(Box::new(FileEditRecord {
+            path: "doc.typ".into(),
+            old_text: None,
+            new_text: None,
+            unified_diff: Some("+first".into()),
+            created: true,
+        }))
+    );
     assert_bounded_tool_diff(tool("large-diff", true)?, "中");
+    for (path, diff) in [
+        ("config.typ", "-api_key=SENTINEL".into()),
+        ("doc.typ", format!("+{}", "中".repeat(14000))),
+    ] {
+        assert_eq!(
+            next(&s)?,
+            E::FileEdited(Box::new(FileEditRecord {
+                path: path.into(),
+                old_text: None,
+                new_text: None,
+                unified_diff: Some(diff),
+                created: false,
+            }))
+        );
+    }
     assert!(
         matches!(tool("agent",true)?, E::ToolActivity{kind:ToolKind::Agent,name,..} if name=="spawnAgent")
     );
@@ -1291,8 +1337,15 @@ fn acp_persistent_bidirectional_session() -> io::Result<()> {
         },
     )?;
     assert!(matches!(next(&s)?,E::ToolActivity{call_id:Some(id),done:false,..} if id=="x"));
-    assert!(
-        matches!(next(&s)?,E::ProposedEdit{file,old_text:Some(old),replacement,..} if file==std::path::Path::new("doc.typ") && old=="old" && replacement=="new")
+    assert_eq!(
+        next(&s)?,
+        E::FileEdited(Box::new(FileEditRecord {
+            path: "doc.typ".into(),
+            old_text: Some("old".into()),
+            new_text: Some("new".into()),
+            unified_diff: None,
+            created: false,
+        }))
     );
     assert_eq!(next(&s)?, E::TextDelta("hello".into()));
     assert!(matches!(next(&s)?,E::UsageUpdated(u) if u.percent==Some(50.0)));
@@ -1545,9 +1598,6 @@ fn codex_persistent_bidirectional_session() -> io::Result<()> {
     );
     send(&s, prompt("approve"))?;
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
-    assert!(
-        matches!(next(&s)?, E::ProposedEdit{file,old_text:Some(old),replacement,..} if file==std::path::Path::new("chapter.typ") && old=="甲" && replacement=="乙")
-    );
     for (kind, title) in [
         (crate::ApprovalKind::FileChange, ApprovalTitle::FileChange),
         (crate::ApprovalKind::Permission, ApprovalTitle::Permission),
@@ -2845,7 +2895,7 @@ fn acp_busy_setting_and_failed_list_leave_stream_live() -> io::Result<()> {
 {"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"before"}}}}
 >
 {"id":5,"error":{"message":"token=xyz"}}
-{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"already","status":"completed","content":[{"type":"diff","path":"done.typ","newText":"applied"}]}}}
+{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"already","status":"completed","content":[{"type":"diff","path":"done.typ","applied":true,"newText":"applied"}]}}}
 {"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"after"}}}}
 {"id":4,"result":{"stopReason":"end_turn"}}
 "#,
@@ -2877,13 +2927,23 @@ fn acp_busy_setting_and_failed_list_leave_stream_live() -> io::Result<()> {
         }
     ));
     assert!(matches!(next(&s)?, E::ToolActivity { done: true, .. }));
+    assert_eq!(
+        next(&s)?,
+        E::FileEdited(Box::new(FileEditRecord {
+            path: "done.typ".into(),
+            old_text: None,
+            new_text: Some("applied".into()),
+            unified_diff: None,
+            created: true,
+        }))
+    );
     assert_eq!(next(&s)?, E::TextDelta("after".into()));
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
     verify_teardown(&dir, s)
 }
 
 #[test]
-fn codex_empty_catalog_typed_ids_and_unapplied_patch() -> io::Result<()> {
+fn codex_empty_catalog_typed_ids_and_patch_completion() -> io::Result<()> {
     let dir = TempDir::new()?;
     let s = peer(
         &dir,
@@ -2908,6 +2968,7 @@ fn codex_empty_catalog_typed_ids_and_unapplied_patch() -> io::Result<()> {
 >
 {"method":"item/fileChange/patchUpdated","params":{"threadId":"t","turnId":"a","itemId":"f","changes":[{"path":"ignore.typ","applied":true,"newText":"ignore"},{"path":"file.typ","kind":{"type":"update"},"diff":"@@ -5 +5 @@\n-old\n+new\n"}]}}
 {"method":"item/agentMessage/delta","params":{"threadId":"t","delta":"ok"}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"id":"f","type":"fileChange","status":"completed","changes":[{"path":"file.typ","kind":{"type":"update"},"diff":"@@ -5 +5 @@\n-old\n+new\n"}]}}}
 {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}
 "#,
     )?;
@@ -2936,18 +2997,22 @@ fn codex_empty_catalog_typed_ids_and_unapplied_patch() -> io::Result<()> {
             },
         )?;
     }
-    assert!(matches!(next(&s)?, E::ToolActivity { done: false, .. }));
-    assert_eq!(
-        next(&s)?,
-        E::ProposedEdit {
-            file: "file.typ".into(),
-            old_text: Some("old\n".into()),
-            replacement: "new\n".into(),
-            start_utf8: None,
-            end_utf8: None
-        }
+    let diff = "@@ -5 +5 @@\n-old\n+new\n";
+    assert!(
+        matches!(tool_snapshot(&s, "f", false)?, E::ToolActivity { diff: Some(preview), .. } if preview.contains(diff.trim_end()))
     );
     assert_eq!(next(&s)?, E::TextDelta("ok".into()));
+    tool_snapshot(&s, "f", true)?;
+    assert_eq!(
+        next(&s)?,
+        E::FileEdited(Box::new(FileEditRecord {
+            path: "file.typ".into(),
+            old_text: None,
+            new_text: None,
+            unified_diff: Some(diff.into()),
+            created: false,
+        }))
+    );
     assert!(matches!(next(&s)?, E::TurnCompleted { .. }));
     let t = trace(&dir, &s)?;
     assert_eq!(t[7], json!({"id":"7","result":{"decision":"decline"}}));

@@ -11,6 +11,12 @@ use std::collections::HashMap;
 
 pub(super) const MAX_PENDING_REQUESTS: usize = 128;
 pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_FILE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const FILE_WRITE_METHOD: &str = "fs/write_text_file";
+// A one-byte control character may arrive as six bytes of JSON escape.
+// Admit one extra decoded byte for the handler's size error and reserve the
+// ordinary frame budget for the JSON envelope, including the path and IDs.
+const MAX_FILE_WRITE_FRAME_BYTES: usize = 6 * (MAX_FILE_TEXT_BYTES + 1) + MAX_FRAME_BYTES;
 
 pub(super) trait Client {
     type Pending;
@@ -84,7 +90,16 @@ impl<T> Rpc<'_, T> {
         self.write(json!({"id":id,"result":result}))
     }
     pub fn reject(&self, id: &RpcId) -> Result<()> {
-        self.write(json!({"id":id,"error":{"code":-32601,"message":"Method not supported"}}))
+        self.reject_with(id, -32601, "Method not supported")
+    }
+    pub fn reject_params(&self, id: &RpcId) -> Result<()> {
+        self.reject_with(id, -32602, "Invalid params")
+    }
+    pub fn reject_file(&self, id: &RpcId) -> Result<()> {
+        self.reject_with(id, -32000, "File operation failed")
+    }
+    fn reject_with(&self, id: &RpcId, code: i32, message: &'static str) -> Result<()> {
+        self.write(json!({"id":id,"error":{"code":code,"message":message}}))
     }
     pub fn error(&mut self, message: AiError) -> Result<()> {
         self.ui.emit(Event::Error(message))
@@ -154,25 +169,66 @@ pub(super) fn run<C: Client>(
                 Dispatch::Timer => continue,
             };
             for part in bytes.split_inclusive(|&x| x == b'\n') {
-                if line.len() + part.len() > MAX_FRAME_BYTES {
-                    return Err(Fault::Local(AiError::FrameTooLarge));
-                }
-                line.extend_from_slice(part);
-                if part.ends_with(b"\n") {
-                    if !line.iter().all(u8::is_ascii_whitespace) {
-                        let frame = serde_json::from_slice(&line).map_err(|_| INVALID)?;
-                        r.route(&mut client, &frame)?;
-                        while let Some(cmd) =
-                            r.ui.deliver(Some(&mut r.pipes), client.turn_active())?
-                        {
-                            client.command(&mut r, cmd)?;
-                        }
+                append_frame_part(&mut line, part, C::ACP)?;
+                if part.ends_with(b"\n")
+                    && let Some(frame) = take_frame(&mut line)?
+                {
+                    r.route(&mut client, &frame)?;
+                    drop(frame);
+                    while let Some(cmd) = r.ui.deliver(Some(&mut r.pipes), client.turn_active())? {
+                        client.command(&mut r, cmd)?;
                     }
-                    line.clear();
                 }
             }
         }
     })
+}
+
+fn append_frame_part(line: &mut Vec<u8>, part: &[u8], acp: bool) -> Result<()> {
+    let len = line.len() + part.len();
+    let limit = if acp && len > MAX_FRAME_BYTES {
+        MAX_FILE_WRITE_FRAME_BYTES
+    } else {
+        MAX_FRAME_BYTES
+    };
+    if len > limit {
+        return Err(Fault::Local(AiError::FrameTooLarge));
+    }
+    if len > line.capacity() {
+        let capacity = len.max(line.capacity().saturating_mul(2)).min(limit);
+        line.reserve_exact(capacity - line.len());
+    }
+    line.extend_from_slice(part);
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct RequestHeader {
+    method: String,
+    id: Option<serde::de::IgnoredAny>,
+}
+
+fn take_frame(line: &mut Vec<u8>) -> Result<Option<Value>> {
+    if line.len() > MAX_FRAME_BYTES {
+        // Skip unrelated large frames before building a JSON value tree.
+        // The header can occur anywhere in the object, even after params.
+        let large = std::mem::take(line);
+        let header: RequestHeader =
+            serde_json::from_slice(&large).map_err(|_| Fault::Local(AiError::FrameTooLarge))?;
+        if header.method != FILE_WRITE_METHOD || header.id.is_none() {
+            return Err(Fault::Local(AiError::FrameTooLarge));
+        }
+        return serde_json::from_slice(&large)
+            .map(Some)
+            .map_err(|_| INVALID);
+    }
+    let frame = if line.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        Some(serde_json::from_slice(line).map_err(|_| INVALID)?)
+    };
+    line.clear();
+    Ok(frame)
 }
 
 pub(super) fn items(v: &Value) -> impl Iterator<Item = &Value> {
@@ -301,6 +357,68 @@ pub(super) fn sessions(v: &Value, id: &str, name: &str) -> Vec<SessionSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_frames_keep_their_exact_limit() -> Result<()> {
+        let mut line = br#"{"id":1,"method":"session/update"}"#.to_vec();
+        line.resize(MAX_FRAME_BYTES - 1, b' ');
+        append_frame_part(&mut line, b"\n", false)?;
+        assert_eq!(take_frame(&mut line)?.expect("ordinary frame")["id"], 1);
+
+        line.extend_from_slice(br#"{"id":1,"method":"session/update"}"#);
+        line.resize(MAX_FRAME_BYTES, b' ');
+        assert!(matches!(
+            append_frame_part(&mut line, b"\n", false),
+            Err(Fault::Local(AiError::FrameTooLarge))
+        ));
+        append_frame_part(&mut line, b"\n", true)?;
+        assert!(matches!(
+            take_frame(&mut line),
+            Err(Fault::Local(AiError::FrameTooLarge))
+        ));
+        assert_eq!(line.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_write_frames_decode_full_utf8_and_release_wire_storage() -> Result<()> {
+        const ESCAPES_PER_CHUNK: usize = 1024;
+        let prefix = br#"{"params":{"path":"/project/doc.typ","sessionId":"s","content":""#;
+        let suffix = b"\"},\"id\":7,\"method\":\"fs/write_text_file\",\"jsonrpc\":\"2.0\"}";
+        let escaped = br"\u0000".repeat(ESCAPES_PER_CHUNK);
+        let spaces = [b' '; 8192];
+        let padding = MAX_FRAME_BYTES - prefix.len() - suffix.len() - 1;
+        let mut line = Vec::new();
+
+        for extra in [0, 1] {
+            append_frame_part(&mut line, prefix, true)?;
+            for _ in 0..MAX_FILE_TEXT_BYTES / ESCAPES_PER_CHUNK {
+                append_frame_part(&mut line, &escaped, true)?;
+            }
+            append_frame_part(&mut line, &escaped[..6 * extra], true)?;
+            append_frame_part(&mut line, suffix, true)?;
+            for _ in 0..padding / spaces.len() {
+                append_frame_part(&mut line, &spaces, true)?;
+            }
+            append_frame_part(&mut line, &spaces[..padding % spaces.len()], true)?;
+            append_frame_part(&mut line, b"\n", true)?;
+            if extra == 1 {
+                assert_eq!(line.len(), MAX_FILE_WRITE_FRAME_BYTES);
+                assert!(matches!(
+                    append_frame_part(&mut line, b"x", true),
+                    Err(Fault::Local(AiError::FrameTooLarge))
+                ));
+            }
+            let frame = take_frame(&mut line)?.expect("ACP write");
+            let content = frame["params"]["content"].as_str().expect("file text");
+            assert_eq!(content.len(), MAX_FILE_TEXT_BYTES + extra);
+            assert!(content.bytes().all(|byte| byte == 0));
+            assert_eq!(line.capacity(), 0);
+        }
+        append_frame_part(&mut line, b"{\"id\":1}\n", true)?;
+        assert_eq!(take_frame(&mut line)?.expect("next frame")["id"], 1);
+        Ok(())
+    }
 
     #[test]
     fn plans_parse_atomically_and_only_an_explicit_empty_array_clears() {

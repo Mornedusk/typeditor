@@ -519,6 +519,22 @@ pub struct HistoryTurn {
     pub segments: Vec<HistorySegment>,
 }
 
+/// Exact source data for a recorded file change. Tool display snippets use a
+/// separate event and may be redacted or truncated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEditRecord {
+    /// Path associated with the change.
+    pub path: String,
+    /// Exact complete file before the change, when available.
+    pub old_text: Option<String>,
+    /// Exact complete file after the change, when available.
+    pub new_text: Option<String>,
+    /// Exact unified diff supplied by the harness, when available.
+    pub unified_diff: Option<String>,
+    /// The change created the file.
+    pub created: bool,
+}
+
 /// One connection may deliver many turns before disconnection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
@@ -562,15 +578,8 @@ pub enum SessionEvent {
         /// Display-only diff reported by the tool.
         diff: Option<String>,
     },
-    /// Proposed changes require review. Byte ranges are half-open UTF-8 offsets.
-    ProposedEdit {
-        file: PathBuf,
-        /// Exact pre-edit text, when supplied, for matching against the frozen revision.
-        old_text: Option<String>,
-        start_utf8: Option<usize>,
-        end_utf8: Option<usize>,
-        replacement: String,
-    },
+    /// Source data for a file change reported by the adapter.
+    FileEdited(Box<FileEditRecord>),
     ApprovalRequested(ApprovalRequest),
     QuestionRequested(QuestionRequest),
     TurnCompleted {

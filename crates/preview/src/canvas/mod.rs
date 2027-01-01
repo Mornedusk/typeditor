@@ -36,12 +36,13 @@ mod toolbar;
 mod viewport;
 
 use crate::contracts::{PaperColorMode, PreviewCommand, PreviewController, PreviewViewMode};
-use crate::layout::{LayoutIndex, RenderEngine, RenderStats, Viewport};
+use crate::layout::{Anchor, LayoutIndex, RenderEngine, RenderStats, Viewport};
 use gpui::{
-    App, AppContext, Bounds, Context, EventEmitter, FocusHandle, Focusable, Pixels, Window,
+    App, AppContext, BackgroundExecutor, Bounds, Context, EventEmitter, FocusHandle, Focusable,
+    Pixels, SharedString, Window,
 };
 use images::Images;
-use navigation::{Book, Destination, Navigation};
+use navigation::{Book, Destination, Navigation, ZoomMode};
 use std::{sync::Arc, time::Instant};
 use toolbar::Toolbar;
 use typeditor_core::contracts::{
@@ -62,7 +63,7 @@ struct MotionFrame {
     reduced: bool,
 }
 
-/// User actions only. Programmatic scrolling never generates a reverse jump.
+/// Canvas actions and overlay lifecycle events.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CanvasEvent {
     Source {
@@ -76,9 +77,23 @@ pub enum CanvasEvent {
     /// Explicit user request. The host owns admission and the build lease.
     RetryCompile,
     ExportRequested,
+    /// Export the synthetic document held by the active overlay.
+    ExportOverlayPdf,
+    /// An explicit overlay exit restored the live preview.
+    OverlayExited,
     /// True follows the cursor. False keeps only explicit clicks.
     SyncChanged(bool),
     Paper(PaperColorMode),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffOverlayBanner {
+    pub title: SharedString,
+    pub added_label: SharedString,
+    pub deleted_label: SharedString,
+    pub export_pdf_label: SharedString,
+    pub exit_label: SharedString,
+    pub compiling: bool,
 }
 
 /// Host policy outlives individual build generations. Memory pressure can
@@ -159,6 +174,15 @@ impl Publications {
         self.wanted == Some(id) && self.success == Some(id) && self.failure.is_none()
     }
 
+    fn accepts_success(&self, snapshot: &PreviewSnapshot) -> bool {
+        self.success.is_none_or(|old| {
+            snapshot.id >= old
+                && self
+                    .success_sequence
+                    .is_none_or(|seq| snapshot.sequence > seq)
+        })
+    }
+
     fn apply(&mut self, next: &BuildPublication) {
         self.sequence = Some(next.sequence);
         self.wanted = Some(next.id);
@@ -183,12 +207,33 @@ impl Publications {
 struct SessionState {
     bar: Toolbar,
     queued: Option<Arc<PreviewSnapshot>>,
+    loading: Option<Arc<PreviewSnapshot>>,
     prepared: Option<Book>,
-    restore: Option<(ViewEpoch, crate::layout::Anchor, [u8; 32])>,
+    landing: Option<Landing>,
+    restore: Option<(ViewEpoch, Anchor, [u8; 32])>,
     last_demand: Option<(ViewEpoch, bool)>,
     notice: Option<(TextKey, u64)>,
     wake: Option<(u64, gpui::Task<()>)>,
     redraw: bool,
+}
+
+struct Landing {
+    anchor: Anchor,
+    digest: Option<[u8; 32]>,
+}
+
+enum SavedLive {
+    Snapshot(Arc<PreviewSnapshot>),
+    Book(Book),
+}
+
+struct Overlay {
+    banner: DiffOverlayBanner,
+    snapshot: Arc<PreviewSnapshot>,
+    live: Option<SavedLive>,
+    live_landing: Option<Landing>,
+    live_sync: SyncLockState,
+    live_zoom: (f64, ZoomMode),
 }
 
 /// GPUI entity implementing the shell's foreground controller port.
@@ -211,6 +256,8 @@ pub struct PreviewCanvas {
     builds: Publications,
     compile: CompilePolicy,
     book: Option<Book>,
+    overlay: Option<Overlay>,
+    recycler: BackgroundExecutor,
     prepare_id: u64,
     query_id: u64,
     _outputs: gpui::Task<()>,
@@ -258,6 +305,9 @@ impl PreviewCanvas {
                     let _ = view.update(cx, |this, cx| {
                         if this.book.is_some() {
                             cx.notify();
+                        } else if this.engine.stats().active_workers > 0 {
+                            // A canceled raster can finish after the last empty frame.
+                            this.engine.pump();
                         }
                     });
                 }
@@ -266,7 +316,7 @@ impl PreviewCanvas {
             .await;
         });
         cx.on_release(|this, cx| {
-            this.release_project(cx);
+            this.release_project();
             this.images.retire(&mut this.engine, None, cx, usize::MAX);
         })
         .detach();
@@ -289,6 +339,8 @@ impl PreviewCanvas {
             builds: Publications::default(),
             compile: CompilePolicy::default(),
             book: None,
+            overlay: None,
+            recycler: cx.background_executor().clone(),
             prepare_id: 0,
             query_id: 0,
             _outputs: outputs,
@@ -334,7 +386,8 @@ impl PreviewCanvas {
     }
     fn active_build(&self) -> Option<BuildId> {
         let book = self.book.as_ref()?;
-        (self.builds.success_sequence == Some(book.snapshot.sequence)).then_some(book.snapshot.id)
+        (self.overlay.is_none() && self.builds.success_sequence == Some(book.snapshot.sequence))
+            .then_some(book.snapshot.id)
     }
     pub fn stats(&self) -> RenderStats {
         self.engine.stats()
@@ -404,10 +457,16 @@ impl PreviewCanvas {
             return;
         }
         self.switch_epoch(id);
-        if active_edit && self.nav.sync == SyncLockState::PausedByScroll {
-            self.nav.sync = SyncLockState::Following;
+        let sync = self
+            .overlay
+            .as_mut()
+            .map_or(&mut self.nav.sync, |overlay| &mut overlay.live_sync);
+        if active_edit && *sync == SyncLockState::PausedByScroll {
+            *sync = SyncLockState::Following;
         }
-        self.nav.cancel_navigation();
+        if self.overlay.is_none() {
+            self.nav.cancel_navigation();
+        }
         self.builds.wanted = Some(id);
         self.builds.pending_since.get_or_insert(self.now());
         self.builds.failure = None;
@@ -420,11 +479,15 @@ impl PreviewCanvas {
             return false;
         }
         self.switch_epoch(next.id);
-        if self.builds.wanted != Some(next.id) || next.outcome == CompileOutcome::Failure {
+        if self.overlay.is_none()
+            && (self.builds.wanted != Some(next.id) || next.outcome == CompileOutcome::Failure)
+        {
             self.nav.cancel_navigation();
         }
         self.builds.apply(next);
-        if let Some(snapshot) = &next.last_success {
+        if let Some(snapshot) = &next.last_success
+            && self.builds.accepts_success(snapshot)
+        {
             self.queue(snapshot.clone());
         }
         true
@@ -435,28 +498,167 @@ impl PreviewCanvas {
     /// Pass None to revoke an automatic follow without cancelling a deliberate
     /// jump. The shell owns cancellation of any outstanding IDE query.
     pub fn follow(&mut self, id: BuildId, target: Option<BeaconTarget>) {
-        self.nav
-            .follow(id, target, &self.builds, self.active_build(), self.now());
+        if self.overlay.is_none() {
+            self.nav
+                .follow(id, target, &self.builds, self.active_build(), self.now());
+        }
+    }
+
+    /// Show a synthetic snapshot while continuing to accept live build publications.
+    /// A repeated call replaces the synthetic snapshot and keeps the saved live state.
+    pub fn enter_overlay(
+        &mut self,
+        snapshot: Arc<PreviewSnapshot>,
+        banner: DiffOverlayBanner,
+        cx: &mut Context<Self>,
+    ) {
+        let landing = self.landing().or_else(|| self.session.landing.take());
+        if let Some(overlay) = &mut self.overlay {
+            overlay.banner = banner;
+            let old = std::mem::replace(&mut overlay.snapshot, snapshot.clone());
+            self.retire(Some(old));
+            let book = self.reset_display();
+            self.retire(book);
+            self.session.landing = landing;
+        } else {
+            let live_zoom = (self.nav.view.zoom, self.nav.zoom_mode);
+            let newest = self
+                .session
+                .prepared
+                .take()
+                .map(SavedLive::Book)
+                .or_else(|| {
+                    self.session
+                        .queued
+                        .take()
+                        .or_else(|| self.session.loading.take())
+                        .map(SavedLive::Snapshot)
+                });
+            let mut displayed = self.reset_display();
+            let live = newest.or_else(|| displayed.take().map(SavedLive::Book));
+            self.retire(displayed);
+            self.overlay = Some(Overlay {
+                banner,
+                snapshot: snapshot.clone(),
+                live,
+                live_landing: landing,
+                live_sync: self.nav.sync,
+                live_zoom,
+            });
+        }
+        self.session.queued = Some(snapshot);
+        cx.notify();
+    }
+
+    /// Update the active overlay's labels and compile state without preparing a layout.
+    pub fn update_overlay_banner(&mut self, banner: DiffOverlayBanner, cx: &mut Context<Self>) {
+        if let Some(overlay) = &mut self.overlay
+            && overlay.banner != banner
+        {
+            overlay.banner = banner;
+            cx.notify();
+        }
+    }
+
+    /// Restore the latest live snapshot and emit one exit event for the active overlay.
+    pub fn exit_overlay(&mut self, cx: &mut Context<Self>) {
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        let book = self.reset_display();
+        self.retire(book);
+        self.retire(Some(overlay.snapshot));
+        self.nav.set_sync(overlay.live_sync);
+        (self.nav.view.zoom, self.nav.zoom_mode) = overlay.live_zoom;
+        self.session.landing = overlay.live_landing;
+        match overlay.live {
+            Some(SavedLive::Snapshot(snapshot)) => self.session.queued = Some(snapshot),
+            Some(SavedLive::Book(book)) => self.install_book(book),
+            None => {}
+        }
+        cx.emit(CanvasEvent::OverlayExited);
+        cx.notify();
+    }
+
+    /// Whether the canvas is displaying or preparing a synthetic snapshot.
+    pub fn is_overlay_active(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// The requested synthetic snapshot, including while its layout is being prepared.
+    pub fn overlay_snapshot(&self) -> Option<Arc<PreviewSnapshot>> {
+        self.overlay
+            .as_ref()
+            .map(|overlay| overlay.snapshot.clone())
     }
 
     /// Cancel the project without scheduling draws on a disappearing window.
     /// Atlas retirement continues independently of the view's lifetime.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.release_project(cx);
+        self.release_project();
         self.retire_closed(window, cx);
     }
 
-    fn release_project(&mut self, cx: &mut App) {
-        // Any of these may own the final reference to a large PagedDocument.
-        let old = (
-            self.book.take(),
-            self.session.prepared.take(),
-            self.session.queued.take(),
-        );
-        self.publish(None);
-        if old.0.is_some() || old.1.is_some() || old.2.is_some() {
-            cx.background_spawn(async move { drop(old) }).detach();
+    fn release_project(&mut self) {
+        // Project teardown drops both documents. Only an explicit exit emits
+        // OverlayExited and restores the saved live document.
+        let book = self.reset_display();
+        self.retire(book);
+        let overlay = self.overlay.take();
+        if let Some(overlay) = &overlay {
+            self.nav.set_sync(overlay.live_sync);
         }
+        self.retire(overlay);
+        self.builds = Publications::default();
+        self.session = SessionState::default();
+        self.strip = thumbnails::Strip::default();
+    }
+
+    fn retire<T: Send + 'static>(&self, value: Option<T>) {
+        if let Some(value) = value {
+            self.recycler.spawn(async move { drop(value) }).detach();
+        }
+    }
+
+    fn invalidate_load(&mut self) {
+        self.prepare_id = self.prepare_id.wrapping_add(1);
+        let queued = self.session.queued.take();
+        let loading = self.session.loading.take();
+        let prepared = self.session.prepared.take();
+        if queued.is_some() || loading.is_some() || prepared.is_some() {
+            self.retire(Some((queued, loading, prepared)));
+        }
+    }
+
+    fn reset_display(&mut self) -> Option<Book> {
+        // Live and synthetic snapshots can share IDs and sequences. Clear the
+        // engine's ordering and raster state before installing either mode.
+        self.engine.publish(None);
+        self.invalidate_load();
+        self.query_id = self.query_id.wrapping_add(1);
+        self.nav.release();
+        self.nav.velocity = 0.;
+        self.nav.cancel_navigation();
+        self.nav
+            .replace(LayoutIndex::new(Default::default()), None, None);
+        self.strip.drag(0., 0, self.area.strip_height(), true);
+        self.images.clear_frame();
+        self.session.bar.dismiss();
+        self.session.landing = None;
+        self.session.restore = None;
+        self.session.last_demand = None;
+        self.session.notice = None;
+        self.session.wake = None;
+        self.session.redraw = false;
+        self.book.take()
+    }
+
+    fn landing(&self) -> Option<Landing> {
+        let anchor = self.nav.center_anchor()?;
+        Some(Landing {
+            anchor,
+            digest: self.engine.digest(anchor.page_1based),
+        })
     }
 
     fn switch_epoch(&mut self, id: BuildId) {
@@ -465,27 +667,28 @@ impl PreviewCanvas {
             .wanted
             .is_some_and(|old| old.project_epoch != id.project_epoch)
         {
-            self.publish(None);
+            if let Some(overlay) = &mut self.overlay {
+                let old = overlay.live.take();
+                overlay.live_landing = None;
+                self.retire(old);
+                self.builds = Publications::default();
+            } else {
+                self.release_project();
+            }
         }
     }
 
     fn queue(&mut self, snapshot: Arc<PreviewSnapshot>) {
-        if self.builds.success.is_some_and(|old| {
-            old > snapshot.id
-                || old == snapshot.id
-                    && self
-                        .builds
-                        .success_sequence
-                        .is_some_and(|seq| snapshot.sequence <= seq)
-        }) {
-            return;
-        }
         self.builds.success = Some(snapshot.id);
         self.builds.success_sequence = Some(snapshot.sequence);
+        if let Some(overlay) = &mut self.overlay {
+            let old = overlay.live.replace(SavedLive::Snapshot(snapshot));
+            self.retire(old);
+            return;
+        }
         self.query_id = self.query_id.wrapping_add(1);
-        self.prepare_id = self.prepare_id.wrapping_add(1);
+        self.invalidate_load();
         self.session.queued = Some(snapshot);
-        self.session.prepared = None;
         self.nav.cancel_navigation();
         self.session.restore = None;
     }
@@ -493,11 +696,14 @@ impl PreviewCanvas {
     fn prepare(&mut self, cx: &mut Context<Self>) {
         if let Some(snapshot) = self.session.queued.take() {
             let serial = self.prepare_id;
+            self.session.loading = Some(snapshot.clone());
             let task = cx.background_spawn(async move { Book::new(snapshot) });
             cx.spawn(async move |entity, cx| {
                 let mut ready = Some(task.await);
                 let _ = entity.update(cx, |this, cx| {
                     if this.prepare_id == serial {
+                        // The prepared book now holds this snapshot.
+                        this.session.loading = None;
                         this.session.prepared = ready.take();
                         cx.notify();
                     }
@@ -509,31 +715,62 @@ impl PreviewCanvas {
             .detach();
         }
         if let Some(book) = self.session.prepared.take() {
-            // The live pointer owns the landing until release. A late digest
-            // match must not pull a scrub back to its pre-build anchor.
-            let anchor = if self.nav.scrubbing() {
-                None
-            } else {
-                self.nav.center_anchor()
-            };
-            let digest = anchor.and_then(|a| self.engine.digest(a.page_1based));
-            self.nav.replace(book.layout.clone(), None, None);
-            self.session.restore = anchor.zip(digest).map(|(a, d)| (self.nav.epoch, a, d));
-            self.images.retain_thumbnails(book.snapshot.pages.len());
-            self.engine.publish(Some(book.snapshot.clone()));
-            if let Some(old) = self.book.replace(book) {
-                cx.background_spawn(async move { drop(old) }).detach();
-            }
-            if !self.nav.scrubbing() {
-                self.nav.target = self.nav.current();
-            }
-            self.apply_pending();
+            self.install_book(book);
         }
     }
 
-    fn apply_pending(&mut self) {
+    fn install_book(&mut self, book: Book) {
+        // The live pointer owns the landing until release. A late digest
+        // match must not pull a scrub back to its pre-build anchor.
+        let saved = self.session.landing.take();
+        let landing = if self.nav.scrubbing() {
+            None
+        } else {
+            saved.or_else(|| self.landing())
+        };
+        let anchor = landing
+            .as_ref()
+            .map(|landing| landing.anchor)
+            .or_else(|| self.nav.center_anchor());
         self.nav
-            .apply_pending(&self.builds, self.active_build(), self.now());
+            .replace_anchored(book.layout.clone(), None, None, anchor);
+        self.session.restore = landing.and_then(|landing| {
+            landing
+                .digest
+                .map(|digest| (self.nav.epoch, landing.anchor, digest))
+        });
+        self.images.retain_thumbnails(book.snapshot.pages.len());
+        self.engine.publish(Some(book.snapshot.clone()));
+        let old = self.book.replace(book);
+        self.retire(old);
+        if !self.nav.scrubbing() {
+            self.nav.target = self.nav.current();
+        }
+        self.apply_pending();
+    }
+
+    fn apply_pending(&mut self) {
+        if let Some(overlay) = &self.overlay {
+            self.nav
+                .apply_pending_overlay(overlay.snapshot.id, self.displayed_build(), self.now());
+        } else {
+            self.nav
+                .apply_pending(&self.builds, self.active_build(), self.now());
+        }
+    }
+
+    fn request_navigation(&mut self, destination: Destination) {
+        if let Some(overlay) = &self.overlay {
+            self.nav.request_overlay(
+                destination,
+                overlay.snapshot.id,
+                self.displayed_build(),
+                self.now(),
+            );
+        } else {
+            self.nav
+                .request(destination, &self.builds, self.active_build(), self.now());
+        }
     }
 
     fn finish_reflow(&mut self) {
@@ -583,6 +820,9 @@ impl PreviewCanvas {
     }
 
     fn click(&mut self, position: PagePosition, cx: &mut Context<Self>) {
+        if self.is_overlay_active() {
+            return;
+        }
         self.nav.focus = Some(position.page_1based);
         self.query_id = self.query_id.wrapping_add(1);
         self.nav.cancel_follow();
@@ -688,6 +928,7 @@ impl PreviewController for PreviewCanvas {
                             .sequence
                             .is_some_and(|seq| snapshot.sequence <= seq)
             }) {
+                self.retire(Some(snapshot));
                 return;
             }
             self.switch_epoch(snapshot.id);
@@ -698,25 +939,11 @@ impl PreviewController for PreviewCanvas {
             self.queue(snapshot);
             return;
         }
-        self.engine.publish(None);
-        self.prepare_id = self.prepare_id.wrapping_add(1);
-        self.query_id = self.query_id.wrapping_add(1);
-        self.nav.release();
-        self.nav.velocity = 0.;
-        self.nav
-            .replace(LayoutIndex::new(Default::default()), None, None);
-        self.nav.target = None;
-        self.images.clear_frame();
-        self.builds = Publications::default();
-        self.book = None;
-        self.nav.cancel_navigation();
-        self.session = SessionState::default();
-        self.strip = thumbnails::Strip::default();
+        self.release_project();
     }
 
     fn command(&mut self, cmd: PreviewCommand) {
         let v = self.nav.view;
-        let now = self.now();
         match cmd {
             PreviewCommand::SetMode(mode) => {
                 self.nav.mode = mode;
@@ -730,9 +957,13 @@ impl PreviewController for PreviewCanvas {
                 self.nav.invalidate();
             }
             PreviewCommand::SetSync(sync) => {
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.live_sync = sync;
+                }
                 self.nav.set_sync(sync);
             }
             PreviewCommand::Zoom(value) => self.nav.zoom(value, v.width / 2., v.height / 2.),
+            PreviewCommand::Beacon(_) if self.is_overlay_active() => {}
             PreviewCommand::Beacon(_)
                 if !self.builds.success.is_some_and(|id| {
                     self.builds.current(id) || self.active_build() == Some(id)
@@ -740,26 +971,13 @@ impl PreviewController for PreviewCanvas {
             {
                 self.waiting()
             }
-            PreviewCommand::FitWidth | PreviewCommand::FitPage => self.nav.request(
-                Destination::Fit {
+            PreviewCommand::FitWidth | PreviewCommand::FitPage => {
+                self.request_navigation(Destination::Fit {
                     whole_page: cmd == PreviewCommand::FitPage,
-                },
-                &self.builds,
-                self.active_build(),
-                now,
-            ),
-            PreviewCommand::Jump(pos) => self.nav.request(
-                Destination::Jump(pos),
-                &self.builds,
-                self.active_build(),
-                now,
-            ),
-            PreviewCommand::Beacon(mark) => self.nav.request(
-                Destination::Beacon(mark),
-                &self.builds,
-                self.active_build(),
-                now,
-            ),
+                });
+            }
+            PreviewCommand::Jump(pos) => self.request_navigation(Destination::Jump(pos)),
+            PreviewCommand::Beacon(mark) => self.request_navigation(Destination::Beacon(mark)),
         }
     }
 }

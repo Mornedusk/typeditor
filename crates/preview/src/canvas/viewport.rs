@@ -790,7 +790,11 @@ impl PreviewCanvas {
     }
 
     fn schedule_overlays(&mut self, now: u64, cx: &mut Context<Self>) {
-        let progress = self.compile.progress_at(&self.builds);
+        let progress = if self.is_overlay_active() {
+            None
+        } else {
+            self.compile.progress_at(&self.builds)
+        };
         self.session.redraw =
             self.nav.tick(now) || !self.nav.reduced && progress.is_some_and(|t| t <= now);
         if self.session.redraw {
@@ -996,7 +1000,7 @@ impl Render for PreviewCanvas {
             .text_color(rgb(self.ui.text_primary))
             .child(self.toolbar(window, cx))
             .child(body)
-            .children(self.overlays(now, frame, cx))
+            .children(self.overlays(now, frame, window, cx))
     }
 }
 

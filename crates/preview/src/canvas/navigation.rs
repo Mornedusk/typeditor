@@ -233,10 +233,37 @@ impl Navigation {
         displayed: Option<BuildId>,
         now: u64,
     ) {
+        self.request_document(
+            destination,
+            builds.success.map(|id| (id, builds.current(id))),
+            displayed,
+            now,
+            false,
+        );
+    }
+
+    pub fn request_overlay(
+        &mut self,
+        destination: Destination,
+        id: BuildId,
+        displayed: Option<BuildId>,
+        now: u64,
+    ) {
+        self.request_document(destination, Some((id, true)), displayed, now, true);
+    }
+
+    fn request_document(
+        &mut self,
+        destination: Destination,
+        document: Option<(BuildId, bool)>,
+        displayed: Option<BuildId>,
+        now: u64,
+        overlay: bool,
+    ) {
         if let Destination::Fit { whole_page } = destination {
             self.zoom_mode = ZoomMode::fit(whole_page);
         }
-        let Some(id) = builds.success else {
+        let Some((id, current)) = document else {
             return;
         };
         if self.scrubbing() {
@@ -246,9 +273,17 @@ impl Navigation {
         if displayed == Some(id) && self.view.width > 0. && self.view.height > 0. {
             // Manual page navigation remains available on the last successful
             // layout during a build failure. Never queue against that layout.
-            self.apply(destination, now, builds.current(id));
-        } else if builds.current(id) {
+            self.apply(destination, now, current && !overlay);
+        } else if current {
             self.pending = Some((id, destination));
+        }
+    }
+
+    pub fn apply_pending_overlay(&mut self, id: BuildId, displayed: Option<BuildId>, now: u64) {
+        if let Some((pending_id, destination)) = self.pending.take()
+            && pending_id == id
+        {
+            self.request_overlay(destination, id, displayed, now);
         }
     }
 
@@ -615,6 +650,16 @@ impl Navigation {
         nearest: Option<u32>,
     ) {
         let anchor = self.center_anchor();
+        self.replace_anchored(layout, source, nearest, anchor);
+    }
+
+    pub fn replace_anchored(
+        &mut self,
+        layout: LayoutIndex,
+        source: Option<PagePosition>,
+        nearest: Option<u32>,
+        anchor: Option<Anchor>,
+    ) {
         self.layout = layout;
         if self.zoom_mode != ZoomMode::Fixed {
             let whole = self.zoom_mode == ZoomMode::FitPage;

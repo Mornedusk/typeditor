@@ -300,7 +300,7 @@ impl EditorView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.composing
+        if self.ime.composing
             || (self.ide.hover.is_none() && (self.ide.popup.open || self.ide.task.is_some()))
         {
             return;
@@ -357,7 +357,9 @@ impl EditorView {
                 None
             };
             let _ = view.update(cx, |v, cx| {
-                if v.ide.hover != Some(byte) || query != v.query(v.ide.serial, byte) || v.composing
+                if v.ide.hover != Some(byte)
+                    || query != v.query(v.ide.serial, byte)
+                    || v.ime.composing
                 {
                     return;
                 }
@@ -393,7 +395,7 @@ impl EditorView {
         }));
     }
     pub(super) fn diagnostic_text(&self, row: usize) -> Option<String> {
-        let item = self.diagnostics.first(row..row + 1)?;
+        let item = self.decorations.diagnostics.first(row..row + 1)?;
         let pos = item
             .byte_range
             .as_ref()

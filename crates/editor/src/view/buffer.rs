@@ -332,7 +332,8 @@ impl Preedit {
 
 impl EditorView {
     pub(super) fn display_shift(&self) -> EditShift<'static> {
-        self.preedit
+        self.ime
+            .preedit
             .as_ref()
             .map(|p| p.shift(self.committed.len()))
             .unwrap_or_default()
@@ -384,7 +385,7 @@ impl EditorView {
         gaps: Vec<Gap>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.composing
+        if self.ime.composing
             || range.start > range.end
             || !text::valid(&self.committed, range.start)
             || !text::valid(&self.committed, range.end)
@@ -413,7 +414,7 @@ impl EditorView {
         true
     }
     pub(super) fn history_step(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composing {
+        if self.ime.composing {
             return;
         }
         if let Some(change) = self.history.step(undo) {
@@ -444,7 +445,7 @@ impl EditorView {
         {
             let editor = view.read(cx);
             if !seen.insert(view.entity_id())
-                || editor.composing
+                || editor.ime.composing
                 || editor.rev.0 == u64::MAX
                 || range.start > range.end
                 || !text::valid(&editor.committed, range.start)
@@ -534,16 +535,17 @@ impl EditorView {
         self.chrome.map.edit(&self.committed, range.clone(), &next);
         self.clusters.edit(range.clone(), inserted.len(), &next);
         self.projection.edit(&self.committed, range, &next);
-        self.folded.retain_mut(|r| edit.range(r));
-        self.spans.retain_mut(|s| edit.syntax(s));
-        self.pair = self
+        self.decorations.folded.retain_mut(|r| edit.range(r));
+        self.decorations.spans.retain_mut(|s| edit.syntax(s));
+        self.decorations.pair = self
+            .decorations
             .pair
             .take()
             .and_then(|mut pair| pair.iter_mut().all(|r| edit.range(r)).then_some(pair));
         let delta = next.lines_len() as isize - self.committed.lines_len() as isize;
-        edit.folds(&mut self.folds, &self.committed, delta);
-        self.diagnostics_serial += 1;
-        Arc::make_mut(&mut self.diagnostics).edit(&edit, delta, &next);
+        edit.folds(&mut self.decorations.folds, &self.committed, delta);
+        self.decorations.diagnostics_serial += 1;
+        Arc::make_mut(&mut self.decorations.diagnostics).edit(&edit, delta, &next);
         self.analysis.edit(&edit, cx);
         self.find.edit(&edit, &next, h);
         self.rev = tx.new_rev;
@@ -559,7 +561,7 @@ impl EditorView {
                 self.typed(window, cx);
             }
         } else {
-            self.pending_input = true;
+            self.ime.pending_input = true;
         }
     }
     pub(super) fn select(
@@ -600,7 +602,8 @@ impl EditorView {
             return;
         }
         let changed = self.ends() != (a, h) || self.selection.rev != self.rev;
-        if changed && (!self.folded.is_empty() || self.analysis.atoms.iter().len() != 0) {
+        if changed && (!self.decorations.folded.is_empty() || self.analysis.atoms.iter().len() != 0)
+        {
             self.projection.replacements_changed();
         }
         self.selection.anchor_utf8 = a;
@@ -613,12 +616,14 @@ impl EditorView {
         if let Some(window) = window {
             window.notify_text_selection_changed(&self.focus);
         } else {
-            self.pending_selection = true;
+            self.ime.pending_selection = true;
         }
-        if !self.composing {
-            let count = self.folded.len();
-            self.folded.retain(|r| !intersects(&self.selection, r));
-            if self.folded.len() != count {
+        if !self.ime.composing {
+            let count = self.decorations.folded.len();
+            self.decorations
+                .folded
+                .retain(|r| !intersects(&self.selection, r));
+            if self.decorations.folded.len() != count {
                 self.analysis.refresh();
             }
             if changed {
@@ -634,7 +639,7 @@ impl EditorView {
                         .await;
                     let _ = view.update(cx, |this, cx| {
                         if serial == this.cursor_serial
-                            && !this.composing
+                            && !this.ime.composing
                             && this.selection.head_utf8 == h
                         {
                             cx.emit(CursorSettled {
@@ -649,9 +654,9 @@ impl EditorView {
         cx.notify();
     }
     pub(super) fn cancel_preedit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.preedit.take() {
-            self.marked = None;
-            self.composing = false;
+        if let Some(p) = self.ime.preedit.take() {
+            self.ime.marked = None;
+            self.ime.composing = false;
             let (_, projected) = p.unchanged.ranges(self.committed.len(), p.text.len());
             self.projection.edit(&p.text, projected, &self.committed);
             self.select(p.original.0, p.original.1, false, w, cx);
@@ -672,13 +677,14 @@ impl EditorView {
         }
         let original = self.ends();
         let p = self
+            .ime
             .preedit
             .get_or_insert_with(|| Preedit::new(&self.committed, original));
         let old = p.text.clone();
         let Some(mark) = p.update(range.clone(), s) else {
             return;
         };
-        p.project_spans(self.committed.len(), &self.spans);
+        p.project_spans(self.committed.len(), &self.decorations.spans);
         let base = p.text.offset_to_offset_utf16(mark.start);
         let offset = |n: usize| {
             base.checked_add(n)
@@ -687,8 +693,8 @@ impl EditorView {
                 .clamp(mark.start, mark.end)
         };
         let (a, h) = selected.map_or((mark.end, mark.end), |r| (offset(r.start), offset(r.end)));
-        self.composing = true;
-        self.marked = Some(mark);
+        self.ime.composing = true;
+        self.ime.marked = Some(mark);
         self.projection.edit(&old, range, &p.text);
         self.select(a, h, false, w, cx);
         w.notify_text_input_changed(&self.focus);
@@ -700,9 +706,9 @@ impl EditorView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mut p) = self.preedit.take() {
-            self.marked = None;
-            self.composing = false;
+        if let Some(mut p) = self.ime.preedit.take() {
+            self.ime.marked = None;
+            self.ime.composing = false;
             self.selection.anchor_utf8 = p.original.0;
             self.selection.head_utf8 = p.original.1;
             let (_, projected) = p.unchanged.ranges(self.committed.len(), p.text.len());

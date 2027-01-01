@@ -193,7 +193,7 @@ impl EditorView {
         start: impl FnOnce(&LspClient, &std::path::Path) -> F + 'static,
         finish: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if self.composing {
+        if self.ime.composing {
             return;
         }
         self.ide.close_card(cx);
@@ -222,7 +222,7 @@ impl EditorView {
                     if v.ide.serial != serial
                         || v.rev != rev
                         || v.selection.head_utf8 != caret
-                        || v.composing
+                        || v.ime.composing
                     {
                         return;
                     }
@@ -245,7 +245,7 @@ impl EditorView {
         if self.ide.binding.is_none()
             || head == 0
             || !self.selected_range().is_empty()
-            || self.composing
+            || self.ime.composing
         {
             return;
         }

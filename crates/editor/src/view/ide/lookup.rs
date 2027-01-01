@@ -1,6 +1,7 @@
 use super::*;
 use edits::Acceptance;
-use gpui::{ScrollStrategy, UniformListScrollHandle, uniform_list};
+use gpui::{KeymapVersion, ScrollStrategy, UniformListScrollHandle, uniform_list};
+use std::cell::RefCell;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -10,6 +11,11 @@ struct LookupBindings;
 impl gpui::Global for LookupBindings {}
 
 const LOOKUP: &str = "TypeditorLookup";
+const QUICK_DOC_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-q"
+} else {
+    "ctrl-q"
+};
 
 pub(super) fn install_bindings(cx: &mut App) {
     if !cx.has_global::<LookupBindings>() {
@@ -45,6 +51,70 @@ fn key_label(key: &'static str) -> String {
     gpui::Keystroke::parse(key)
         .map(|k| gpui_component::kbd::Kbd::format(&k))
         .unwrap_or_else(|_| key.to_owned())
+}
+
+struct FooterLabels {
+    edit: [SharedString; 3],
+    confirm: [SharedString; 3],
+}
+
+impl FooterLabels {
+    fn new(
+        enter: Option<&str>,
+        tab: Option<&str>,
+        [insert, replace, confirm]: [&str; 3],
+        quick_doc: &str,
+        escape: &str,
+    ) -> Self {
+        let mut edit = String::new();
+        if let Some(key) = enter {
+            edit = format!("{key} {insert}");
+        }
+        if let Some(key) = tab {
+            if !edit.is_empty() {
+                edit.push_str(" · ");
+            }
+            edit.push_str(key);
+            edit.push(' ');
+            edit.push_str(replace);
+        }
+        let keys = match (enter, tab) {
+            (Some(a), Some(b)) => format!("{a} / {b}"),
+            (Some(key), None) | (None, Some(key)) => key.to_owned(),
+            (None, None) => String::new(),
+        };
+        let variants = |base: String| {
+            let with_escape = format!("{base} · {escape}");
+            let with_doc = format!("{base} · {quick_doc} · {escape}");
+            [base.into(), with_escape.into(), with_doc.into()]
+        };
+        Self {
+            edit: variants(edit),
+            confirm: variants(format!("{keys} {confirm}")),
+        }
+    }
+
+    fn label(&self, insert_range: bool, width: Pixels, has_doc: bool) -> SharedString {
+        let variants = if insert_range {
+            &self.edit
+        } else {
+            &self.confirm
+        };
+        let index = if width >= px(280.) && has_doc {
+            2
+        } else if width >= px(220.) {
+            1
+        } else {
+            0
+        };
+        variants[index].clone()
+    }
+}
+
+struct CachedFooter {
+    version: KeymapVersion,
+    strings: Arc<dyn Translator>,
+    labels: FooterLabels,
 }
 
 pub(super) enum Choices {
@@ -95,7 +165,7 @@ impl Documentation {
 pub(super) struct Menu {
     pub choices: Rc<Choices>,
     pub start: usize,
-    pub prefix: String,
+    pub prefix: SharedString,
     pub width: Pixels,
     pub selected: usize,
     pub rows: usize,
@@ -103,22 +173,41 @@ pub(super) struct Menu {
     rail: scroll::Rail,
     pub documentation: Documentation,
     pub preview: Option<Document>,
+    footer: RefCell<Option<Box<CachedFooter>>>,
+}
+
+fn scan_matches(label: &str, prefix: &str, mut hit: impl FnMut(Range<usize>)) -> bool {
+    let mut wanted = prefix.graphemes(true);
+    let Some(mut next) = wanted.next() else {
+        return false;
+    };
+    for (at, grapheme) in label.grapheme_indices(true) {
+        if grapheme.eq_ignore_ascii_case(next)
+            || grapheme
+                .chars()
+                .flat_map(char::to_lowercase)
+                .eq(next.chars().flat_map(char::to_lowercase))
+        {
+            hit(at..at + grapheme.len());
+            let Some(grapheme) = wanted.next() else {
+                return true;
+            };
+            next = grapheme;
+        }
+    }
+    false
+}
+
+fn matches_prefix(label: &str, prefix: &str) -> bool {
+    scan_matches(label, prefix, |_| {})
 }
 
 pub(super) fn matches(label: &str, prefix: &str) -> Vec<Range<usize>> {
-    let mut wanted = prefix.graphemes(true).peekable();
     let mut ranges = Vec::new();
-    for (at, g) in label.grapheme_indices(true) {
-        let Some(next) = wanted.peek() else { break };
-        if g.eq_ignore_ascii_case(next) || g.to_lowercase() == next.to_lowercase() {
-            ranges.push(at..at + g.len());
-            wanted.next();
-        }
-    }
-    if wanted.next().is_some() {
-        Vec::new()
-    } else {
+    if scan_matches(label, prefix, |range| ranges.push(range)) {
         ranges
+    } else {
+        Vec::new()
     }
 }
 
@@ -146,7 +235,7 @@ impl Menu {
             .clamp(px(280.), px(560.));
         let mut menu = Self {
             start,
-            prefix,
+            prefix: prefix.into(),
             width,
             selected: 0,
             rows: count,
@@ -159,6 +248,7 @@ impl Menu {
             },
             choices: Rc::new(choices),
             preview: None,
+            footer: RefCell::default(),
         };
         menu.select(0);
         menu
@@ -200,7 +290,7 @@ impl EditorView {
     /// GPUI's root binds Tab to focus traversal. Override it only while a
     /// visible list owns input, never for an IME or standalone QuickDoc.
     pub(in crate::view) fn lookup_events(&self, root: Div, cx: &mut Context<Self>) -> Div {
-        if self.composing
+        if self.ime.composing
             || !matches!(self.ide.current(), Some(Card::Completion(m)) if m.documentation != Documentation::Standalone)
         {
             return root;
@@ -219,7 +309,7 @@ impl EditorView {
     }
 
     pub(super) fn complete(&mut self, explicit: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.composing {
+        if self.ime.composing {
             return;
         }
         let head = self.selection.head_utf8;
@@ -261,7 +351,7 @@ impl EditorView {
                                         .text_edit
                                         .as_ref()
                                         .is_some_and(|e| e.range_utf8.start != start)
-                                    || !matches(candidate, &prefix).is_empty()
+                                    || matches_prefix(candidate, &prefix)
                             });
                             items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
                             Ok((prefix, items))
@@ -507,29 +597,38 @@ impl EditorView {
                     .child(menu.rail.render(base, ui.text_muted)),
             );
         if let Choices::Lookup(items) = &*menu.choices {
-            let enter = binding_label(w, &InsertCompletion);
-            let tab = binding_label(w, &ReplaceCompletion);
-            let mut hint = if items[selected].insert_range_utf8.is_some() {
-                [
-                    enter.map(|key| format!("{key} {}", self.localized("插入", "Insert"))),
-                    tab.map(|key| format!("{key} {}", self.localized("替换", "Replace"))),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ")
-            } else {
-                let keys = enter.into_iter().chain(tab).collect::<Vec<_>>().join(" / ");
-                format!("{keys} {}", self.strings.text(TextKey::Confirm))
-            };
-            if width >= px(280.) && menu.preview.is_some() {
-                hint.push_str(" · ");
-                hint.push_str(&key_label("ctrl-q"));
+            let version = cx.key_bindings().borrow().version();
+            let cached = &mut *menu.footer.borrow_mut();
+            // Defaults are installed when the popup opens, after the menu is constructed.
+            if cached.as_ref().is_some_and(|footer| {
+                footer.version != version || !Arc::ptr_eq(&footer.strings, &self.strings)
+            }) {
+                *cached = None;
             }
-            if width >= px(220.) {
-                hint.push_str(" · ");
-                hint.push_str(&key_label("escape"));
-            }
+            let footer = cached.get_or_insert_with(|| {
+                let enter = binding_label(w, &InsertCompletion);
+                let tab = binding_label(w, &ReplaceCompletion);
+                Box::new(CachedFooter {
+                    version,
+                    strings: self.strings.clone(),
+                    labels: FooterLabels::new(
+                        enter.as_deref(),
+                        tab.as_deref(),
+                        [
+                            self.localized("插入", "Insert"),
+                            self.localized("替换", "Replace"),
+                            self.strings.text(TextKey::Confirm),
+                        ],
+                        &key_label(QUICK_DOC_KEY),
+                        &key_label("escape"),
+                    ),
+                })
+            });
+            let hint = footer.labels.label(
+                items[selected].insert_range_utf8.is_some(),
+                width,
+                menu.preview.is_some(),
+            );
             column = column.child(
                 div()
                     .mt(px(3.))
@@ -546,5 +645,83 @@ impl EditorView {
             );
         }
         column
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_matches_share_grapheme_ranges() {
+        let dotted_i = 0..2;
+        let cases: &[(&str, &str, &[Range<usize>])] = &[
+            ("", "", &[]),
+            ("text", "", &[]),
+            ("", "t", &[]),
+            ("Te文xt", "T文x", &[0..1, 2..5, 5..6]),
+            ("Te文xt", "tw", &[]),
+            ("aA", "AAA", &[]),
+            ("ϑΣ", "ϑσ", &[0..2, 2..4]),
+            ("İ", "i\u{307}", std::slice::from_ref(&dotted_i)),
+            ("İ", "i", &[]),
+            ("E\u{301}日", "e\u{301}日", &[0..3, 3..6]),
+            ("E\u{301}", "é", &[]),
+            ("👩‍💻測", "👩‍💻測", &[0..11, 11..14]),
+            ("👩‍💻測", "👩", &[]),
+            ("x🇨🇳👍🏽", "🇨🇳👍🏽", &[1..9, 9..17]),
+            ("x🇨🇳👍🏽", "🇨👍", &[]),
+        ];
+        for &(label, prefix, expected) in cases {
+            let ranges = matches(label, prefix);
+            assert_eq!(ranges.as_slice(), expected, "{label:?} / {prefix:?}");
+            assert_eq!(
+                matches_prefix(label, prefix),
+                !ranges.is_empty(),
+                "{label:?} / {prefix:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn footer_variants_follow_width_and_selected_item() {
+        let labels = FooterLabels::new(
+            Some("Return"),
+            Some("Shift Tab"),
+            ["插入", "替换", "确认"],
+            "Quick Doc",
+            "Esc",
+        );
+        for (insert_range, base) in [
+            (true, "Return 插入 · Shift Tab 替换"),
+            (false, "Return / Shift Tab 确认"),
+        ] {
+            for (width, has_doc, suffix) in [
+                (219.5, true, ""),
+                (220., true, " · Esc"),
+                (279.5, true, " · Esc"),
+                (280., false, " · Esc"),
+                (280., true, " · Quick Doc · Esc"),
+            ] {
+                assert_eq!(
+                    labels.label(insert_range, px(width), has_doc).as_ref(),
+                    format!("{base}{suffix}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn footer_uses_only_bound_acceptance_keys() {
+        for (enter, tab, edit, confirm) in [
+            (None, Some("Tab"), "Tab Replace", "Tab Confirm"),
+            (Some("Return"), None, "Return Insert", "Return Confirm"),
+            (None, None, "", " Confirm"),
+        ] {
+            let labels =
+                FooterLabels::new(enter, tab, ["Insert", "Replace", "Confirm"], "Doc", "Esc");
+            assert_eq!(labels.label(true, px(200.), false).as_ref(), edit);
+            assert_eq!(labels.label(false, px(200.), false).as_ref(), confirm);
+        }
     }
 }

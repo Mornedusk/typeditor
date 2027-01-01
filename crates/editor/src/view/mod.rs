@@ -253,6 +253,25 @@ enum AtomVisual {
     },
 }
 
+#[derive(Default)]
+struct ImeState {
+    preedit: Option<buffer::Preedit>,
+    marked: Option<Range<usize>>,
+    composing: bool,
+    pending_input: bool,
+    pending_selection: bool,
+}
+
+#[derive(Default)]
+struct DocumentDecorationState {
+    spans: Vec<SyntaxSpan>,
+    pair: Option<[Range<usize>; 2]>,
+    folds: Vec<FoldRange>,
+    folded: Vec<Range<usize>>,
+    diagnostics: Arc<diagnostics::Index>,
+    diagnostics_serial: u64,
+}
+
 /// The single writer for an open document. All offsets are UTF-8 bytes
 /// until they cross the platform input boundary.
 pub struct EditorView {
@@ -266,11 +285,7 @@ pub struct EditorView {
     selection: EditorSelection,
     history: buffer::History,
     find: find::State,
-    pending_input: bool,
-    pending_selection: bool,
-    preedit: Option<buffer::Preedit>,
-    marked: Option<Range<usize>>,
-    composing: bool,
+    ime: ImeState,
     auto_pair: bool,
     palette: Palette,
     strings: Arc<dyn Translator>,
@@ -279,12 +294,7 @@ pub struct EditorView {
     soft_wrap: bool,
     projection: projection::SourceProjection,
     scale: f32,
-    spans: Vec<SyntaxSpan>,
-    pair: Option<[Range<usize>; 2]>,
-    folds: Vec<FoldRange>,
-    folded: Vec<Range<usize>>,
-    diagnostics: Arc<diagnostics::Index>,
-    diagnostics_serial: u64,
+    decorations: DocumentDecorationState,
     document_epoch: u64,
     parser: Option<syntax::Parser>,
     dirty: text::Unchanged,
@@ -406,20 +416,11 @@ impl EditorView {
             hint_config: Default::default(),
             history: Default::default(),
             find: Default::default(),
-            pending_input: false,
-            pending_selection: false,
-            preedit: None,
-            marked: None,
-            composing: false,
+            ime: Default::default(),
             auto_pair: true,
             projection: Default::default(),
             scale: window.scale_factor(),
-            spans: vec![],
-            pair: None,
-            folds: vec![],
-            folded: vec![],
-            diagnostics: Arc::default(),
-            diagnostics_serial: 0,
+            decorations: Default::default(),
             ide: Default::default(),
             follow: None,
             cursor_serial: 0,
@@ -464,31 +465,25 @@ impl EditorView {
             std::mem::replace(&mut self.clusters, doc.clusters),
             self.parser.take(),
             std::mem::take(&mut self.history),
-            self.preedit.take(),
+            std::mem::take(&mut self.ime),
+            std::mem::take(&mut self.decorations),
             std::mem::take(&mut self.review),
         );
         cx.background_spawn(async move { drop(retired) }).detach();
         self.parser = Some(syntax::Parser::seeded(Some(doc.source)));
         self.dirty = Default::default();
-        self.composing = false;
-        self.marked = None;
         self.follow = None;
         self.cursor_serial = self.cursor_serial.wrapping_add(1);
         self.dragging = false;
         self.goal_x = None;
-        self.pair = None;
         self.pulse = None;
         self.last_pulse = None;
-        self.spans.clear();
-        self.folds.clear();
-        self.folded.clear();
         self.chrome.reset_document(cx);
         self.find = Default::default();
         self.ide.dismiss(cx);
         self.ide.reset_document();
         self.reset_hints(cx);
         self.analysis.incomplete = Vec::new();
-        self.clear_diagnostics();
         self.set_preview_snapshot(None, cx);
         self.analysis.reset(cx);
         self.projection = Default::default();
@@ -575,7 +570,7 @@ impl EditorView {
                 self.analysis.refresh();
                 // Discard late worker results, keeping translated diagnostics
                 // until a matching publication replaces them.
-                self.diagnostics_serial += 1;
+                self.decorations.diagnostics_serial += 1;
             }
             self.build = build;
             cx.notify();
@@ -589,7 +584,7 @@ impl EditorView {
     /// Exclude the next line when the selection ends at its first byte.
     pub fn selected_text(&self) -> Option<(String, (u32, u32))> {
         let range = self.selected_range();
-        if self.composing || range.is_empty() {
+        if self.ime.composing || range.is_empty() {
             return None;
         }
         let line = |offset| u32::try_from(self.committed.offset_to_point(offset).row + 1).ok();
@@ -601,7 +596,7 @@ impl EditorView {
     }
 
     pub fn selection(&self) -> EditorSelection {
-        if let Some(preedit) = &self.preedit {
+        if let Some(preedit) = &self.ime.preedit {
             let (anchor_utf8, head_utf8) = preedit.original;
             EditorSelection {
                 anchor_utf8,
@@ -618,10 +613,13 @@ impl EditorView {
     }
 
     pub fn is_composing(&self, _: &App) -> bool {
-        self.composing
+        self.ime.composing
     }
     fn text(&self) -> &Rope {
-        self.preedit.as_ref().map_or(&self.committed, |p| &p.text)
+        self.ime
+            .preedit
+            .as_ref()
+            .map_or(&self.committed, |p| &p.text)
     }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
@@ -649,7 +647,7 @@ impl EditorView {
             cx.emit(EditorEvent::Intent(AppIntent::OpenFile(loc.path.clone())));
             return false;
         }
-        if self.composing {
+        if self.ime.composing {
             return false;
         }
         let Some(byte) = text::location(&self.committed, loc) else {
@@ -668,7 +666,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.composing {
+        if self.ime.composing {
             return;
         }
         let clamp = |byte: usize| {
@@ -686,24 +684,31 @@ impl EditorView {
     }
 
     pub fn set_folded(&mut self, line: usize, folded: bool, cx: &mut Context<Self>) -> bool {
-        if self.composing {
+        if self.ime.composing {
             return false;
         }
-        let Ok(idx) = self.folds.binary_search_by_key(&line, |f| f.start_line) else {
+        let Ok(idx) = self
+            .decorations
+            .folds
+            .binary_search_by_key(&line, |f| f.start_line)
+        else {
             return false;
         };
         let start = text::line_end(&self.committed, line);
-        let end = text::line_end(&self.committed, self.folds[idx].end_line.saturating_sub(1));
+        let end = text::line_end(
+            &self.committed,
+            self.decorations.folds[idx].end_line.saturating_sub(1),
+        );
         if start >= end {
             return false;
         }
         if folded && intersects(&self.selection, &(start..end)) {
             return false;
         }
-        self.folded.retain(|r| r.start != start);
+        self.decorations.folded.retain(|r| r.start != start);
         if folded {
-            self.folded.push(start..end);
-            self.folded.sort_unstable_by_key(|r| r.start);
+            self.decorations.folded.push(start..end);
+            self.decorations.folded.sort_unstable_by_key(|r| r.start);
         }
         self.projection.invalidate();
         self.analysis.refresh();
@@ -711,12 +716,12 @@ impl EditorView {
         true
     }
     fn fold_state(&self, line: usize) -> Option<bool> {
-        if self.folds.is_empty() {
+        if self.decorations.folds.is_empty() {
             return None;
         }
         // The gutter is indexed by displayed lines. Resolve the heading
         // back to source, including when a multiline preedit precedes it.
-        let line = if let Some(pre) = &self.preedit {
+        let line = if let Some(pre) = &self.ime.preedit {
             let at = text::line_end(&pre.text, line);
             let byte = pre.source_window(self.committed.len(), at..at).end;
             let source_line = self.committed.offset_to_point(byte).row;
@@ -728,23 +733,29 @@ impl EditorView {
             line
         };
         let idx = self
+            .decorations
             .folds
             .binary_search_by_key(&line, |f| f.start_line)
             .ok()?;
         let start = text::line_end(&self.committed, line);
-        if self.preedit.is_some() {
-            let end = text::line_end(&self.committed, self.folds[idx].end_line.saturating_sub(1));
+        if self.ime.preedit.is_some() {
+            let end = text::line_end(
+                &self.committed,
+                self.decorations.folds[idx].end_line.saturating_sub(1),
+            );
             self.display_shift().projected_range(&(start..end))?;
         }
         Some(
-            self.folded
+            self.decorations
+                .folded
                 .binary_search_by_key(&start, |f| f.start)
                 .is_ok(),
         )
     }
     fn visible_folds(&self) -> impl Iterator<Item = Range<usize>> {
         let shift = self.display_shift();
-        self.folded
+        self.decorations
+            .folded
             .iter()
             .filter_map(move |r| shift.projected_range(r))
             .filter(|r| !intersects(&self.selection, r))

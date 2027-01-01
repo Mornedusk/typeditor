@@ -51,7 +51,7 @@ impl EditorView {
     pub(super) fn call_start(&self) -> Option<usize> {
         let head = self.selection.head_utf8;
         let mut depth = 0;
-        let mut spans = self.spans.as_slice();
+        let mut spans = self.decorations.spans.as_slice();
         for (i, b) in self
             .committed
             .bytes_at(head)
@@ -86,7 +86,7 @@ impl EditorView {
         self.signature(true, cx);
     }
     pub(super) fn signature(&mut self, explicit: bool, cx: &mut Context<Self>) {
-        if self.composing || self.ide.renaming() {
+        if self.ime.composing || self.ide.renaming() {
             return;
         }
         let Some((client, path)) = self.ide.binding.clone() else {
@@ -108,7 +108,7 @@ impl EditorView {
             }
             let result = client.signature_help(&path, at).await;
             let _ = view.update(cx, |v, cx| {
-                if v.composing || serial != v.cursor_serial {
+                if v.ime.composing || serial != v.cursor_serial {
                     return;
                 }
                 v.ide.signature_task = None;

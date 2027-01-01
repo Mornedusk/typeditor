@@ -214,8 +214,8 @@ impl Index {
 
 impl EditorView {
     pub(super) fn clear_diagnostics(&mut self) {
-        self.diagnostics_serial += 1;
-        self.diagnostics = Arc::default();
+        self.decorations.diagnostics_serial += 1;
+        self.decorations.diagnostics = Arc::default();
     }
 
     /// Accept diagnostics only for the current wanted build and exact file
@@ -237,8 +237,9 @@ impl EditorView {
         {
             return false;
         }
-        self.diagnostics_serial += 1;
-        let serial = self.diagnostics_serial;
+        self.decorations.diagnostics_serial += 1;
+        let serial = self.decorations.diagnostics_serial;
+        let epoch = self.document_epoch;
         let items = publication.diagnostics.clone();
         let path = self.path.clone();
         let text = self.snapshot();
@@ -246,8 +247,10 @@ impl EditorView {
         cx.spawn(async move |view, cx| {
             let index = work.await;
             let _ = view.update(cx, |this, cx| {
-                if this.diagnostics_serial == serial {
-                    this.diagnostics = index;
+                if this.document_epoch == epoch && this.decorations.diagnostics_serial == serial {
+                    // Rows can cache the previous index while the replacement is pending.
+                    this.decorations.diagnostics_serial += 1;
+                    this.decorations.diagnostics = index;
                     cx.notify();
                 }
             });

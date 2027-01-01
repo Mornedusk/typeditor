@@ -149,7 +149,7 @@ impl EditorView {
     pub(in crate::view) fn bulb_visible(&self, w: &Window) -> bool {
         self.ide.actions.available
             && self.focus.is_focused(w)
-            && !self.composing
+            && !self.ime.composing
             && self.review.0.is_empty()
             && self.ide.actions.key.as_ref() == Some(&(self.rev, self.selected_range()))
     }
@@ -533,7 +533,7 @@ impl EditorView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.composing || !self.focus.is_focused(w) || !self.review.0.is_empty() {
+        if self.ime.composing || !self.focus.is_focused(w) || !self.review.0.is_empty() {
             return None;
         }
         let key = (self.rev, self.selected_range());
@@ -561,6 +561,7 @@ impl EditorView {
         }
         let row = self.committed.offset_to_point(self.selection.head_utf8).row;
         let warning = self
+            .decorations
             .diagnostics
             .first(row..row + 1)
             .is_some_and(|d| d.severity == typeditor_core::contracts::Severity::Warning);

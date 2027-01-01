@@ -356,22 +356,22 @@ fn edit_preserves_decorations_before_the_next_parser_result() {
                 message: "warning".into(),
                 hints: vec![],
             };
-            view.diagnostics = Arc::new(diagnostics::Index::build(
+            view.decorations.diagnostics = Arc::new(diagnostics::Index::build(
                 &view.path,
                 &view.committed,
                 &[item(at - 1), item(anchor)],
             ));
-            let spans = view.spans.clone();
+            let spans = view.decorations.spans.clone();
             hints_at(view, &[6], &[anchor + 4], cx);
             let hints = view.analysis.hints.clone();
             let images = view.analysis.images.clone();
-            let folds = view.folds.clone();
+            let folds = view.decorations.folds.clone();
             assert!(!spans.is_empty() && !folds.is_empty());
             assert!(!hints.is_empty() && !images.is_empty());
             // All assertions run within this update, before any async result.
             assert!(view.replace(at..at, "中", None, window, cx));
             view.set_build(BuildId::new(0, 1), cx);
-            assert_eq!(view.folds, folds);
+            assert_eq!(view.decorations.folds, folds);
             for mut span in spans {
                 if span.range_utf8.start >= at {
                     span.range_utf8.start += 3;
@@ -379,7 +379,7 @@ fn edit_preserves_decorations_before_the_next_parser_result() {
                 } else if span.range_utf8.end > at {
                     continue;
                 }
-                assert!(view.spans.contains(&span));
+                assert!(view.decorations.spans.contains(&span));
             }
             for mut hint in hints {
                 if hint.at >= at {
@@ -394,25 +394,25 @@ fn edit_preserves_decorations_before_the_next_parser_result() {
                         .contains(&(range.start + 3..range.end + 3, path))
                 );
             }
-            assert!(view.diagnostics.first(1..2).is_none());
+            assert!(view.decorations.diagnostics.first(1..2).is_none());
             assert_eq!(
-                view.diagnostics.first(4..5).unwrap().byte_range,
+                view.decorations.diagnostics.first(4..5).unwrap().byte_range,
                 Some(anchor + 3..anchor + 6)
             );
             assert!(view.replace(0..0, "\n", None, window, cx));
-            assert!(view.folds.contains(&FoldRange::new(
+            assert!(view.decorations.folds.contains(&FoldRange::new(
                 folds[0].start_line + 1,
                 folds[0].end_line + 1
             )));
-            assert!(view.diagnostics.first(4..5).is_none());
+            assert!(view.decorations.diagnostics.first(4..5).is_none());
             assert_eq!(
-                view.diagnostics.first(5..6).unwrap().byte_range,
+                view.decorations.diagnostics.first(5..6).unwrap().byte_range,
                 Some(anchor + 4..anchor + 7)
             );
             view.history_step(true, window, cx);
-            assert_eq!(view.folds, folds);
+            assert_eq!(view.decorations.folds, folds);
             assert_eq!(
-                view.diagnostics.first(4..5).unwrap().byte_range,
+                view.decorations.diagnostics.first(4..5).unwrap().byte_range,
                 Some(anchor + 3..anchor + 6)
             );
         });
@@ -526,7 +526,7 @@ fn multiline_preedit_projects_gutter_diagnostics_and_bracket_anchors() {
                 message: message.into(),
                 hints: vec![],
             };
-            v.diagnostics = Arc::new(diagnostics::Index::build(
+            v.decorations.diagnostics = Arc::new(diagnostics::Index::build(
                 &v.path,
                 &v.committed,
                 &[item(0..3, "touched"), item(5..8, "after")],
@@ -536,7 +536,7 @@ fn multiline_preedit_projects_gutter_diagnostics_and_bracket_anchors() {
     visual.run_until_parked();
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
-            assert!(v.pair.is_some());
+            assert!(v.decorations.pair.is_some());
             v.ime_update(1..2, "拼\n音", None, w, cx);
         })
     });
@@ -544,14 +544,15 @@ fn multiline_preedit_projects_gutter_diagnostics_and_bracket_anchors() {
     app.read(|cx| {
         let v = editor.read(cx);
         let diagnostic = |row| {
-            v.diagnostics
-                .visible(row..row + 1, &v.committed, v.preedit.as_ref())
+            v.decorations
+                .diagnostics
+                .visible(row..row + 1, &v.committed, v.ime.preedit.as_ref())
         };
         assert!(diagnostic(0).is_none() && diagnostic(1).is_none());
         assert_eq!(diagnostic(2).unwrap().message.as_str(), "after");
         assert_eq!(v.fold_state(3), Some(false));
         let shift = v.display_shift();
-        for r in v.pair.as_ref().unwrap() {
+        for r in v.decorations.pair.as_ref().unwrap() {
             assert_eq!(shift.projected_range(r), Some(r.start + 6..r.end + 6));
         }
     });
@@ -560,7 +561,12 @@ fn multiline_preedit_projects_gutter_diagnostics_and_bracket_anchors() {
     app.read(|cx| {
         let v = editor.read(cx);
         assert_eq!(
-            v.diagnostics.first(0..1).unwrap().message.as_str(),
+            v.decorations
+                .diagnostics
+                .first(0..1)
+                .unwrap()
+                .message
+                .as_str(),
             "touched"
         );
         assert_eq!(v.fold_state(2), Some(false));
@@ -684,7 +690,7 @@ fn interrupted_format_save_and_ime_rejection_abort_close() {
     assert!(ready.try_recv().is_err());
     visual.update(|w, cx| {
         editor.update(cx, |view, cx| {
-            view.composing = true;
+            view.ime.composing = true;
             assert!(!view.request_save(w, cx));
         })
     });
@@ -739,6 +745,117 @@ fn reload_moves_prepared_rope_and_clamps_selection_without_editing() {
 }
 
 #[test]
+fn reload_clears_ime_and_document_decorations() {
+    let source = "#let n = (1)\n= Heading\nbody\n";
+    let (_, mut visual, editor) = mounted(source);
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            assert!(!view.decorations.spans.is_empty());
+            assert!(!view.decorations.folds.is_empty());
+            assert!(view.set_folded(1, true, cx));
+            let parens = source.find('(').unwrap();
+            view.decorations.pair = Some([parens..parens + 1, parens + 2..parens + 3]);
+            view.decorations.diagnostics = Arc::new(diagnostics::Index::build(
+                &view.path,
+                &view.committed,
+                &[reload_diagnostic(&view.path)],
+            ));
+            assert!(view.decorations.diagnostics.first(0..1).is_some());
+            view.decorations.diagnostics_serial = 7;
+            view.ime_update(0..0, "中", None, w, cx);
+            assert!(view.ime.preedit.is_some() && view.ime.marked.is_some() && view.ime.composing);
+            view.ime.pending_input = true;
+            view.ime.pending_selection = true;
+
+            let doc = EditorDocument::from_source(
+                &view.path,
+                view.rev,
+                view.build,
+                Source::detached("replacement"),
+            );
+            view.reload_document(doc, cx);
+
+            assert!(view.ime.preedit.is_none() && view.ime.marked.is_none() && !view.ime.composing);
+            assert!(!view.ime.pending_input && !view.ime.pending_selection);
+            assert!(view.decorations.spans.is_empty());
+            assert!(view.decorations.pair.is_none());
+            assert!(view.decorations.folds.is_empty());
+            assert!(view.decorations.folded.is_empty());
+            assert!(view.decorations.diagnostics.first(0..1).is_none());
+            assert_eq!(view.decorations.diagnostics_serial, 0);
+        })
+    });
+}
+
+fn reload_diagnostic(path: &std::path::Path) -> DiagnosticItem {
+    DiagnosticItem {
+        file_path: Some(path.to_owned()),
+        severity: Severity::Warning,
+        line: None,
+        col: None,
+        byte_range: Some(0..1),
+        message: "warning".into(),
+        hints: vec![],
+    }
+}
+
+#[test]
+fn reload_rejects_pending_diagnostics_even_when_revision_and_serial_match() {
+    use typeditor_core::contracts::{BuildPublication, CompileOutcome, SourceVersion};
+
+    let (app, mut visual, editor) = mounted("original");
+    let publication = visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            let publication = BuildPublication {
+                sequence: 1,
+                request_ticket: 1,
+                id: view.build,
+                outcome: CompileOutcome::Failure,
+                last_success: None,
+                source_map: Arc::new(
+                    [(
+                        view.id,
+                        SourceVersion {
+                            path: view.path.clone(),
+                            rev: view.rev,
+                        },
+                    )]
+                    .into(),
+                ),
+                diagnostics: Arc::from([reload_diagnostic(&view.path)]),
+                compile_ms: 0.,
+            };
+            assert!(view.publish(&publication, w, cx));
+            let pending = view.decorations.diagnostics_serial;
+            let doc = EditorDocument::from_source(
+                &view.path,
+                view.rev,
+                view.build,
+                Source::detached("replacement"),
+            );
+            view.reload_document(doc, cx);
+            // Force serial reuse before driving the old publication's callback.
+            view.decorations.diagnostics_serial = pending;
+            publication
+        })
+    });
+    visual.run_until_parked();
+    let pending = visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            assert!(view.decorations.diagnostics.first(0..1).is_none());
+            assert!(view.publish(&publication, w, cx));
+            view.decorations.diagnostics_serial
+        })
+    });
+    visual.run_until_parked();
+    app.read(|cx| {
+        let view = editor.read(cx);
+        assert!(view.decorations.diagnostics.first(0..1).is_some());
+        assert_eq!(view.decorations.diagnostics_serial, pending + 1);
+    });
+}
+
+#[test]
 fn context_request_carries_window_position_and_shell_action_state() {
     let (mut app, mut visual, editor) = mounted("selected text");
     let mut requests = app.events::<EditorContextMenuRequested, _>(&editor);
@@ -786,9 +903,9 @@ fn selection_pill_tracks_active_visible_row_and_preserves_utf8_lines() {
             v.dragging = true;
             assert!(v.selection_pill_anchor().is_none());
             v.dragging = false;
-            v.composing = true;
+            v.ime.composing = true;
             assert!(v.selection_pill_anchor().is_none() && v.selected_text().is_none());
-            v.composing = false;
+            v.ime.composing = false;
             v.projection.scrub(1.);
             cx.notify();
         })

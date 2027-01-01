@@ -69,7 +69,7 @@ fn exercise(
         request,
         Default::default(),
     );
-    view.spans = a.spans;
+    view.decorations.spans = a.spans;
     layout(view, window);
     let p = &view.projection;
     assert!(p.minimap_rows() > p.rows().count());
@@ -78,7 +78,7 @@ fn exercise(
         "{} bytes, {} projected rows, {} syntax spans, n={n}\n             P50 (us)  P95 (us)  P99 (us)",
         view.committed.len(),
         p.minimap_rows(),
-        view.spans.len()
+        view.decorations.spans.len()
     );
     let ops = [
         "insert",

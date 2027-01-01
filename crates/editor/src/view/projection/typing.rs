@@ -110,16 +110,16 @@ fn chinese_composition_projects_each_frame_and_restores_on_cancel() {
         (
             v.projection.scroll_y,
             v.projection.tree.resets,
-            v.folded[0].clone(),
+            v.decorations.folded[0].clone(),
             hints(v),
-            v.spans.clone(),
+            v.decorations.spans.clone(),
         )
     });
     assert_eq!(original.len(), 5);
     let check = |len: usize, composing: bool| {
         app.read(|cx| {
             let v = editor.read(cx);
-            assert_eq!(v.composing, composing);
+            assert_eq!(v.ime.composing, composing);
             stable(v, scroll, resets);
             let shift = |b| if b > at { b - 3 + len } else { b };
             ink(v, src.find("Heading").unwrap(), SyntaxRole::Heading);
@@ -145,7 +145,7 @@ fn chinese_composition_projects_each_frame_and_restores_on_cancel() {
             );
             if composing {
                 assert_eq!(v.snapshot(), src.as_str());
-                assert_eq!(v.spans, spans);
+                assert_eq!(v.decorations.spans, spans);
             }
         })
     };
@@ -153,7 +153,7 @@ fn chinese_composition_projects_each_frame_and_restores_on_cancel() {
         for syllable in ["z", "zh", "zhong", "中"] {
             visual.update(|w, cx| {
                 editor.update(cx, |v, cx| {
-                    let range = v.marked.clone().unwrap_or(at..at + 3);
+                    let range = v.ime.marked.clone().unwrap_or(at..at + 3);
                     v.ime_update(range, syllable, None, w, cx);
                     assert!(!v.insert_text(None, "blocked", w, cx));
                     v.history_step(true, w, cx);
@@ -165,11 +165,11 @@ fn chinese_composition_projects_each_frame_and_restores_on_cancel() {
         visual.update(|w, cx| {
             editor.update(cx, |v, cx| {
                 if commit {
-                    v.ime_commit(v.marked.clone().unwrap(), "中文", w, cx);
+                    v.ime_commit(v.ime.marked.clone().unwrap(), "中文", w, cx);
                 } else {
                     v.cancel_preedit(w, cx);
                     assert_eq!(v.selected_range(), at..at + 3);
-                    assert_eq!(v.spans, spans);
+                    assert_eq!(v.decorations.spans, spans);
                 }
             })
         });
@@ -268,7 +268,7 @@ fn committed_analysis_can_finish_or_start_during_composition() {
         visual.run_until_parked();
         app.read(|cx| {
             let v = editor.read(cx);
-            assert!(v.composing);
+            assert!(v.ime.composing);
             assert_eq!(hints(v), [6, at + 10, at + 12, at + 14]);
             ink(v, at + 6, SyntaxRole::Function);
             assert_eq!(v.snapshot(), "#let n = 1\n#rgb(1,2,3)");

@@ -324,9 +324,9 @@ mod tests {
             v.select(9, 11, false, w, cx);
             v.replace_text_in_range(None, "(", w, cx);
             assert_eq!(v.selected_range(), 10..12);
-            assert_eq!(role_at(&v.spans, 10), Some(SyntaxRole::Number));
+            assert_eq!(role_at(&v.decorations.spans, 10), Some(SyntaxRole::Number));
             v.history_step(true, w, cx);
-            assert_eq!(role_at(&v.spans, 9), Some(SyntaxRole::Number));
+            assert_eq!(role_at(&v.decorations.spans, 9), Some(SyntaxRole::Number));
         });
     }
 
@@ -404,13 +404,13 @@ mod tests {
         edit("文", |v, w, cx| {
             v.select_all(w, cx);
             v.replace_and_mark_text_in_range(None, "拼", None, w, cx);
-            assert!(v.composing);
+            assert!(v.ime.composing);
             press(v, "backspace", w, cx);
             press(v, "enter", w, cx);
             assert_eq!(v.snapshot(), "文");
             v.replace_text_in_range(None, "$", w, cx);
             assert_eq!(v.snapshot(), "$");
-            assert!(!v.composing);
+            assert!(!v.ime.composing);
             v.history_step(true, w, cx);
             assert_eq!(v.snapshot(), "文");
             v.replace_text_in_range(None, "((", w, cx);

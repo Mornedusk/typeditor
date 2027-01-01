@@ -99,7 +99,7 @@ fn replacements(view: &EditorView, result: &mut Vec<Replacement>) {
             && text.is_char_boundary(r.source.end)
     });
     outermost(result);
-    if !view.composing {
+    if !view.ime.composing {
         result.retain(|r| view.review.touching(r.source.clone()).is_empty());
     }
     let shift = view.display_shift();
@@ -172,11 +172,11 @@ fn band_items<'a>(
     }
     #[cfg(test)]
     HINT_SLICES.set(HINT_SLICES.get() + 1);
-    let source = view.preedit.as_ref().map_or_else(
+    let source = view.ime.preedit.as_ref().map_or_else(
         || band.clone(),
         |p| p.source_window(view.committed.len(), band.clone()),
     );
-    let mut pending = cursor.slice(hints, source, !items.is_empty() || view.composing);
+    let mut pending = cursor.slice(hints, source, !items.is_empty() || view.ime.composing);
     if pending.is_empty() {
         return items.into();
     }
@@ -203,14 +203,14 @@ fn band_items<'a>(
             && item.source.start <= at
         {
             // Jump over the hidden body of a multiline fold.
-            let stop = view.preedit.as_ref().map_or(item.source.end, |p| {
+            let stop = view.ime.preedit.as_ref().map_or(item.source.end, |p| {
                 p.source_window(view.committed.len(), item.source.clone())
                     .end
             });
             pending = &pending[pending.partition_point(|h| h.at < stop)..];
             continue;
         }
-        if !view.composing && !view.review.touching(at..at).is_empty() {
+        if !view.ime.composing && !view.review.touching(at..at).is_empty() {
             continue;
         }
         merged.push(Replacement {
@@ -328,7 +328,7 @@ pub(super) struct Row {
     pub end_of_line: bool,
     pub labels: [OnceCell<Box<ShapedLine>>; 2],
     pub sign: OnceCell<Box<ShapedLine>>,
-    pub diagnostic: std::cell::RefCell<Option<(u64, Box<ShapedLine>)>>,
+    pub diagnostic: std::cell::RefCell<Option<Box<super::paint::DiagnosticCache>>>,
     top: f64,
 }
 

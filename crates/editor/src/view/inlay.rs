@@ -195,7 +195,7 @@ impl EditorView {
 
     pub(super) fn request_hints(&mut self, lines: Range<usize>, cx: &mut Context<Self>) {
         let config = self.hint_config;
-        if self.composing || !config.enabled || !(config.parameter_names || config.type_hints) {
+        if self.ime.composing || !config.enabled || !(config.parameter_names || config.type_hints) {
             return;
         }
         let Some((client, path)) = &self.ide.binding else {

@@ -526,7 +526,7 @@ impl EditorView {
         let src = &self.committed;
         // An edit immediately followed by preedit may still need its first
         // parse. Never send temporary bytes or projected offsets to Typst.
-        let visible = match &self.preedit {
+        let visible = match &self.ime.preedit {
             Some(p) => p.source_window(src.len(), visible),
             None => visible,
         };
@@ -536,8 +536,12 @@ impl EditorView {
         let src = &self.committed;
         let range = analysis_range(src, &visible, first..last + 1);
         let cursor = self.selection().head_utf8;
-        let request = (self.rev, range.clone(), (!self.composing).then_some(cursor));
-        let mini = if self.composing {
+        let request = (
+            self.rev,
+            range.clone(),
+            (!self.ime.composing).then_some(cursor),
+        );
+        let mini = if self.ime.composing {
             None
         } else {
             self.chrome.set_projection(&self.projection, src);
@@ -556,11 +560,11 @@ impl EditorView {
             state.cancel();
             state.desired = Some(range.clone());
         }
-        let need_visual = !self.composing
+        let need_visual = !self.ime.composing
             && state.ready.as_ref() != Some(&(range.clone(), self.scale.to_bits()))
             && state.active.is_none();
         if state.parsed.as_ref().is_some_and(|(rev, window, head)| {
-            *rev == self.rev && *window == range && (self.composing || *head == Some(cursor))
+            *rev == self.rev && *window == range && (self.ime.composing || *head == Some(cursor))
         }) && !need_visual
             && mini.is_none()
         {
@@ -573,7 +577,7 @@ impl EditorView {
         let q = syntax::Request {
             rev: self.rev,
             cursor,
-            visible: exposed(range.clone(), &self.folded),
+            visible: exposed(range.clone(), &self.decorations.folded),
         };
         let epoch = self.document_epoch;
         let id = self.id;
@@ -640,26 +644,26 @@ impl EditorView {
                         this.chrome.map.install(mini, cx);
                     }
                     if let Some(folds) = folds {
-                        this.folds = folds
+                        this.decorations.folds = folds
                     }
                     if this.analysis.desired.as_ref() == Some(&range) {
-                        preserve_incomplete(&mut result, &this.spans);
+                        preserve_incomplete(&mut result, &this.decorations.spans);
                         this.analysis.incomplete = result.incomplete;
-                        this.spans = result.spans;
-                        if let Some(pre) = &mut this.preedit {
-                            pre.project_spans(this.committed.len(), &this.spans);
+                        this.decorations.spans = result.spans;
+                        if let Some(pre) = &mut this.ime.preedit {
+                            pre.project_spans(this.committed.len(), &this.decorations.spans);
                             if let Some((_, _, head)) = &mut this.analysis.parsed {
                                 *head = None;
                             }
                         } else if this.selection.head_utf8 == result.request.cursor {
-                            this.pair = result.pair;
+                            this.decorations.pair = result.pair;
                             if this.selection.mode != result.mode {
                                 this.selection.mode = result.mode;
                                 cx.emit(EditorEvent::SyntaxModeChanged);
                             }
                         }
                         if let Some(jobs) = visual
-                            && !this.composing
+                            && !this.ime.composing
                             && this.analysis.config == config
                             && this.analysis.parsed.is_some()
                         {
@@ -768,7 +772,7 @@ impl EditorView {
                 if same(&state.provider, &current_provider) {
                     state.compiler = compiler;
                     if !stop.load(Ordering::Acquire)
-                        && !this.composing
+                        && !this.ime.composing
                         && this.rev == rev
                         && this.build == build
                         && state.desired.as_ref() == Some(&key.0)

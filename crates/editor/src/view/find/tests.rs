@@ -142,7 +142,8 @@ fn replace_all_preserves_syntax_math_and_review_between_hits() {
                     value + offset..value + offset + 5
                 );
                 assert!(
-                    view.spans
+                    view.decorations
+                        .spans
                         .iter()
                         .any(|s| s.range_utf8.contains(&(value + offset)))
                 );
@@ -308,6 +309,137 @@ fn replacement_templates_match_workspace_search() {
                 };
                 assert_eq!(v.replace_all(&opts, cx), n);
                 assert_eq!(v.committed.to_string(), workspace);
+            })
+        });
+    }
+}
+
+#[test]
+fn regex_replacement_expands_unicode_hits_on_and_across_lines() {
+    let gap = "·".repeat(1024);
+    let source = format!("prefix\n前 文1 {gap} 文2\n起🙂\n承猫\n末");
+    let (_, mut visual, editor) = mounted(&source);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            v.set_find_query(
+                Some(FindQuery {
+                    use_regex: true,
+                    ..literal(r"(文)\d|(🙂\n承)猫")
+                }),
+                cx,
+            );
+            let opts = ReplaceOptions {
+                replacement: "<$1$2/$0>".into(),
+                preserve_case: false,
+            };
+            assert_eq!(v.replace_all(&opts, cx), 3);
+            let expected = format!("prefix\n前 <文/文1> {gap} <文/文2>\n起<🙂\n承/🙂\n承猫>\n末");
+            assert_eq!(v.committed.to_string(), expected);
+            v.history_step(true, w, cx);
+            assert_eq!(v.committed.to_string(), source);
+            v.history_step(false, w, cx);
+            assert_eq!(v.committed.to_string(), expected);
+        })
+    });
+}
+
+#[test]
+fn regex_replacement_preserves_document_anchors_and_crlf_context() {
+    for (source, pattern, replacement, count, expected) in [
+        (
+            "foo\nfoo\nfoo",
+            r"(\Afoo)|(foo)",
+            "$1<$0>",
+            3,
+            "foo<foo>\n<foo>\n<foo>",
+        ),
+        (
+            "bar\nbar\nbar",
+            r"(bar\z)|(bar)",
+            "$1<$0>",
+            3,
+            "<bar>\n<bar>\nbar<bar>",
+        ),
+        (
+            "foo\nfoo\n\n!later",
+            r"(?x)(foo\n*\z)|(foo) # trailing comment",
+            "$1<$0>",
+            2,
+            "<foo>\n<foo>\n\n!later",
+        ),
+        (
+            "prefix\r\n甲\r\n乙\r\nsuffix",
+            r"(?mR)^(甲)\r\n|(乙)$",
+            "<$1|$2|$0>",
+            2,
+            "prefix\r\n<甲||甲\r\n><|乙|乙>\r\nsuffix",
+        ),
+        (
+            "prefix\r\n甲\r\n suffix",
+            r"(\r\n\b)",
+            "<$1/$0>",
+            1,
+            "prefix<\r\n/\r\n>甲\r\n suffix",
+        ),
+        ("甲\r\n乙", r"(?mR)^|$", "<$0>", 4, "<>甲<>\r\n<>乙<>"),
+    ] {
+        let (_, mut visual, editor) = mounted(source);
+        visual.update(|_, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_find_query(
+                    Some(FindQuery {
+                        use_regex: true,
+                        ..literal(pattern)
+                    }),
+                    cx,
+                );
+                let opts = ReplaceOptions {
+                    replacement: replacement.into(),
+                    preserve_case: false,
+                };
+                assert_eq!(v.replace_all(&opts, cx), count, "{pattern}");
+                assert_eq!(v.committed.to_string(), expected, "{pattern}");
+            })
+        });
+    }
+}
+
+#[test]
+fn regex_replacement_bounds_capture_retry_for_tiny_hit_in_large_document() {
+    let tail = "unrelated text ".repeat(INLINE_BYTES / 10) + "!";
+    let source = format!("foo甲\n{tail}");
+    for pattern in [
+        r"foo[^!]*\z|(f)(?P<tail>oo)",
+        r"foo[^\x00!]*\z|(f)(?P<tail>oo)",
+    ] {
+        let (_, mut visual, editor) = mounted(&source);
+        visual.update(|_, cx| {
+            editor.update(cx, |v, cx| {
+                v.set_find_query(
+                    Some(FindQuery {
+                        use_regex: true,
+                        ..literal(pattern)
+                    }),
+                    cx,
+                );
+            })
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            editor.update(cx, |v, cx| {
+                assert_eq!(v.find_status().total, 1);
+                let hit = v.find.result.matches.get(0).expect("published hit");
+                assert_eq!(hit, 0.."foo".len());
+                assert_eq!(capture_lines(&v.committed, &hit), 0.."foo甲\n".len());
+                let revision = v.revision();
+                let opts = ReplaceOptions {
+                    replacement: "<$0/$1/${tail}/$$$0/${00}/$$0>".into(),
+                    preserve_case: false,
+                };
+                assert_eq!(v.replace_all(&opts, cx), 1, "{pattern}");
+                assert_eq!(v.revision().0, revision.0 + 1);
+                let expected = format!("<foo/f/oo/$foo/foo/$0>甲\n{tail}");
+                assert_eq!(v.committed.to_string(), expected);
             })
         });
     }

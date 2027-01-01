@@ -279,7 +279,7 @@ impl<'a> Shaper<'a> {
         let size_px = view.palette.metrics.editor_font_size;
         let digit = metrics.digit;
         let digits = (text.lines_len().max(1).ilog10() + 1).max(4);
-        let review = (!view.composing && !view.review.0.is_empty()).then_some(&view.review);
+        let review = (!view.ime.composing && !view.review.0.is_empty()).then_some(&view.review);
         let gutter = px(
             (41. + (digit * digits as f32).max(16.)).max(if review.is_some() { 80. } else { 52. }),
         );
@@ -309,7 +309,11 @@ impl<'a> Shaper<'a> {
                 f32::INFINITY
             },
             colors: view.palette.syntax,
-            spans: view.preedit.as_ref().map_or(&view.spans, |p| &p.spans),
+            spans: view
+                .ime
+                .preedit
+                .as_ref()
+                .map_or(&view.decorations.spans, |p| &p.spans),
             items,
             ascent: metrics.ascent,
             descent: metrics.descent,

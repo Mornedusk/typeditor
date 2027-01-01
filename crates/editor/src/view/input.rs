@@ -7,6 +7,94 @@ use gpui::{
 use gpui_component::input as actions;
 use unicode_segmentation::GraphemeCursor;
 
+const TAB_SPACES: &str = "                ";
+
+fn enter_edit(
+    text: &Rope,
+    head: usize,
+    pair: bool,
+    tab_width: usize,
+) -> (String, Option<(usize, usize)>) {
+    let line = text.offset_to_point(head).row;
+    let start = text.line_start_offset(line);
+    let newline = if text.lines_len() > 1
+        && text.line_start_offset(1) >= 2
+        && text.byte(text.line_start_offset(1) - 2) == b'\r'
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut insert = String::from(newline);
+    insert.extend(
+        text.slice(start..head)
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t')),
+    );
+    let indent = newline.len()..insert.len();
+    let selection = if pair && matches!(autopair::empty_pair(text, head), Some(b'(' | b'[' | b'{'))
+    {
+        insert.push_str(&TAB_SPACES[..tab_width]);
+        let mid = head + insert.len();
+        insert.push_str(newline);
+        insert.extend_from_within(indent);
+        Some((mid, mid))
+    } else {
+        None
+    };
+    (insert, selection)
+}
+
+struct TabEdit {
+    range: Range<usize>,
+    text: &'static str,
+    selection: Option<(usize, usize)>,
+}
+
+fn tab_edit(text: &Rope, anchor: usize, head: usize, shift: bool, tab_width: usize) -> TabEdit {
+    let point = text.offset_to_point(head);
+    let line = text.slice_line(point.row);
+    if shift {
+        let start = text.line_start_offset(point.row);
+        let count = line
+            .chars()
+            .take(tab_width)
+            .take_while(|&c| c == ' ')
+            .count();
+        let end = start + count;
+        let adjust = |offset: usize| offset - offset.min(end).saturating_sub(start);
+        TabEdit {
+            range: start..end,
+            text: "",
+            selection: Some((adjust(anchor), adjust(head))),
+        }
+    } else {
+        let column = line.byte_to_char_idx(point.column);
+        TabEdit {
+            range: anchor.min(head)..anchor.max(head),
+            text: &TAB_SPACES[..tab_width - column % tab_width],
+            selection: None,
+        }
+    }
+}
+
+fn delete_range(
+    text: &Rope,
+    selection: Range<usize>,
+    pair_backspace: bool,
+    adjacent: impl FnOnce() -> usize,
+) -> Range<usize> {
+    if !selection.is_empty() {
+        return selection;
+    }
+    let head = selection.start;
+    if pair_backspace && autopair::empty_pair(text, head).is_some() {
+        return head - 1..head + 1;
+    }
+    let edge = adjacent();
+    head.min(edge)..head.max(edge)
+}
+
 fn boundary(text: &Rope, at: usize, forward: bool) -> usize {
     if (!forward && at == 0) || (forward && at == text.len()) {
         return at;
@@ -61,10 +149,10 @@ impl EntityInputHandler for EditorView {
         })
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        utf_range(self.text(), self.marked.clone()?)
+        utf_range(self.text(), self.ime.marked.clone()?)
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(r) = self.marked.clone() {
+        if let Some(r) = self.ime.marked.clone() {
             let value = self.text().slice(r.clone()).to_string();
             self.ime_commit(r, &value, w, cx);
         }
@@ -78,25 +166,26 @@ impl EntityInputHandler for EditorView {
     ) {
         // Windows reports IME cancellation as an empty implicit commit.
         // Never delete the selection the user had before composition.
-        if range.is_none() && s.is_empty() && self.composing {
+        if range.is_none() && s.is_empty() && self.ime.composing {
             self.cancel_preedit(w, cx);
         } else if let Some(r) = self.replacement(range) {
-            if !self.composing && r == self.selected_range() && self.commit_character(s, w, cx) {
+            if !self.ime.composing && r == self.selected_range() && self.commit_character(s, w, cx)
+            {
                 return;
             }
             // Only native typing at the current selection can pair. Preedit
             // commits and replacements elsewhere must stay byte-for-byte exact.
             if self.auto_pair
-                && !self.composing
+                && !self.ime.composing
                 && s.len() == 1
                 && r == self.selected_range()
                 && let Some(action) = autopair::typed(
                     &self.committed,
                     r.clone(),
                     s,
-                    &self.spans,
+                    &self.decorations.spans,
                     self.selection.mode,
-                    self.pair.as_ref(),
+                    self.decorations.pair.as_ref(),
                 )
             {
                 self.apply_pair(action, r, w, cx);
@@ -217,31 +306,36 @@ impl EditorView {
     fn replacement(&self, r: Option<Range<usize>>) -> Option<Range<usize>> {
         match r {
             Some(r) => byte_range(self.text(), r),
-            None => Some(self.marked.clone().unwrap_or_else(|| self.selected_range())),
+            None => Some(
+                self.ime
+                    .marked
+                    .clone()
+                    .unwrap_or_else(|| self.selected_range()),
+            ),
         }
     }
     pub fn copy(&self, cx: &mut Context<Self>) {
         let r = self.selected_range();
-        if !r.is_empty() && !self.composing {
+        if !r.is_empty() && !self.ime.composing {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.committed.slice(r).to_string(),
             ));
         }
     }
     pub fn cut(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.composing || self.selected_range().is_empty() {
+        if self.ime.composing || self.selected_range().is_empty() {
             return;
         }
         self.copy(cx);
         self.replace(self.selected_range(), "", None, w, cx);
     }
     pub fn select_all(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.composing {
+        if !self.ime.composing {
             self.select(0, self.committed.len(), true, w, cx);
         }
     }
     pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.composing {
+        if self.ime.composing {
             return;
         }
         if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
@@ -327,7 +421,7 @@ impl EditorView {
         }
         let h = self.projection.hit(e.position);
         self.focus(w, cx);
-        if self.composing {
+        if self.ime.composing {
             self.unmark_text(w, cx);
         }
         self.goal_x = None;
@@ -378,7 +472,7 @@ impl EditorView {
     }
     pub(super) fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
-        if self.composing {
+        if self.ime.composing {
             if key == "escape" {
                 self.cancel_preedit(w, cx);
             }
@@ -405,81 +499,30 @@ impl EditorView {
             "x" if cmd => self.cut(w, cx),
             "v" if cmd => self.paste(w, cx),
             "backspace" | "delete" => {
-                let r = if r.is_empty()
-                    && self.auto_pair
-                    && key == "backspace"
-                    && !cmd
-                    && !mods.alt
-                    && autopair::empty_pair(&self.committed, h).is_some()
-                {
-                    h - 1..h + 1
-                } else if r.is_empty() {
-                    let p = self.horizontal(h, key == "delete", cmd || mods.alt);
-                    h.min(p)..h.max(p)
-                } else {
-                    r
-                };
+                let pair_backspace = self.auto_pair && key == "backspace" && !cmd && !mods.alt;
+                let r = delete_range(&self.committed, r, pair_backspace, || {
+                    self.horizontal(h, key == "delete", cmd || mods.alt)
+                });
                 self.replace(r, "", None, w, cx);
             }
             "enter" if !cmd => {
-                let line = self.committed.offset_to_point(h).row;
-                let start = self.committed.line_start_offset(line);
-                let indent: String = self
-                    .committed
-                    .slice(start..h)
-                    .chars()
-                    .take_while(|c| matches!(c, ' ' | '\t'))
-                    .collect();
-                let newline = if self.committed.lines_len() > 1
-                    && self.committed.line_start_offset(1) >= 2
-                    && self.committed.byte(self.committed.line_start_offset(1) - 2) == b'\r'
-                {
-                    "\r\n"
-                } else {
-                    "\n"
-                };
-                let mut insert = format!("{newline}{indent}");
-                let mut selection = None;
-                if self.auto_pair
-                    && r.is_empty()
-                    && matches!(
-                        autopair::empty_pair(&self.committed, h),
-                        Some(b'(' | b'[' | b'{')
-                    )
-                {
-                    insert.push_str(&" ".repeat(self.tab_width()));
-                    let mid = h + insert.len();
-                    selection = Some((mid, mid));
-                    insert.push_str(newline);
-                    insert.push_str(&indent);
-                }
+                let (insert, selection) = enter_edit(
+                    &self.committed,
+                    h,
+                    self.auto_pair && r.is_empty(),
+                    self.tab_width(),
+                );
                 self.replace(r, &insert, selection, w, cx);
             }
             "tab" if !cmd => {
-                let n = self.tab_width();
-                let p = self.committed.offset_to_point(h);
-                if mods.shift {
-                    let start = self.committed.line_start_offset(p.row);
-                    let count = self
-                        .committed
-                        .slice_line(p.row)
-                        .chars()
-                        .take(n)
-                        .take_while(|&c| c == ' ')
-                        .count();
-                    let end = start + count;
-                    let adjust = |v: usize| v.saturating_sub(v.min(end).saturating_sub(start));
-                    self.replace(
-                        start..end,
-                        "",
-                        Some((adjust(self.selection.anchor_utf8), adjust(h))),
-                        w,
-                        cx,
-                    );
-                } else {
-                    let col = self.committed.slice_line(p.row).byte_to_char_idx(p.column);
-                    self.replace(r, &" ".repeat(n - col % n), None, w, cx);
-                }
+                let edit = tab_edit(
+                    &self.committed,
+                    self.selection.anchor_utf8,
+                    h,
+                    mods.shift,
+                    self.tab_width(),
+                );
+                self.replace(edit.range, edit.text, edit.selection, w, cx);
             }
             "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown" => {
                 let target = match key {
@@ -635,5 +678,138 @@ mod tests {
         }
         assert_eq!(boundary(&s, h, true), h);
         assert_eq!(byte_range(&s, 2..3), None);
+    }
+
+    #[test]
+    fn enter_keeps_crlf_and_indents_delimiter_pairs() {
+        let text = Rope::from("導\r\n \t{}");
+        let head = "導\r\n \t{".len();
+        let mid = head + "\r\n \t    ".len();
+        assert_eq!(
+            enter_edit(&text, head, true, 4),
+            ("\r\n \t    \r\n \t".into(), Some((mid, mid)))
+        );
+        assert_eq!(enter_edit(&text, head, false, 4), ("\r\n \t".into(), None));
+        assert_eq!(
+            enter_edit(&Rope::from("  \"\""), 3, true, 4),
+            ("\n  ".into(), None)
+        );
+    }
+
+    #[test]
+    fn enter_handles_the_start_and_end_of_the_document() {
+        let text = Rope::from(" \t甲");
+        assert_eq!(enter_edit(&text, 0, true, 1), ("\n".into(), None));
+        assert_eq!(
+            enter_edit(&text, text.len(), true, 16),
+            ("\n \t".into(), None)
+        );
+        assert_eq!(
+            enter_edit(&Rope::from("()"), 1, true, 16),
+            ("\n                \n".into(), Some((18, 18)))
+        );
+    }
+
+    #[test]
+    fn tab_counts_unicode_scalars_and_replaces_a_reversed_selection() {
+        let text = Rope::from("甲éz");
+        let head = "甲é".len();
+        let edit = tab_edit(&text, text.len(), head, false, 4);
+        assert_eq!(edit.range, head..text.len());
+        assert_eq!(edit.text, "  ");
+        assert_eq!(edit.selection, None);
+
+        let edit = tab_edit(&Rope::from(""), 0, 0, false, 16);
+        assert_eq!(edit.range, 0..0);
+        assert_eq!(edit.text, "                ");
+        let edit = tab_edit(&text, head, head, false, 1);
+        assert_eq!(edit.text, " ");
+    }
+
+    #[test]
+    fn shift_tab_adjusts_each_endpoint_in_selection_order() {
+        let text = Rope::from("甲\r\n    β");
+        let edit = tab_edit(&text, 0, text.len(), true, 3);
+        assert_eq!(edit.range, 5..8);
+        assert_eq!(edit.text, "");
+        assert_eq!(edit.selection, Some((0, 8)));
+
+        let edit = tab_edit(&text, text.len(), 6, true, 3);
+        assert_eq!(edit.range, 5..8);
+        assert_eq!(edit.selection, Some((8, 5)));
+
+        let edit = tab_edit(&Rope::from(" \t β"), 0, 3, true, 4);
+        assert_eq!(edit.range, 0..1);
+        assert_eq!(edit.selection, Some((0, 2)));
+    }
+
+    #[test]
+    fn deletion_resolves_selection_and_pairs_before_seeking() {
+        let text = Rope::from("甲()");
+        assert_eq!(
+            delete_range(&text, 0..3, true, || panic!("selection requires no seek")),
+            0..3
+        );
+        assert_eq!(
+            delete_range(&text, 4..4, true, || panic!("pair requires no seek")),
+            3..5
+        );
+        assert_eq!(delete_range(&text, 4..4, false, || 3), 3..4);
+        let escaped = Rope::from("\\()");
+        assert_eq!(delete_range(&escaped, 2..2, true, || 1), 1..2);
+    }
+
+    #[test]
+    fn deletion_respects_graphemes_and_document_bounds() {
+        let text = Rope::from("e\u{301}\r\n");
+        let end = text.len();
+        assert_eq!(
+            delete_range(&text, 0..0, true, || boundary(&text, 0, false)),
+            0..0
+        );
+        assert_eq!(
+            delete_range(&text, 0..0, false, || boundary(&text, 0, true)),
+            0..3
+        );
+        assert_eq!(
+            delete_range(&text, end..end, true, || boundary(&text, end, false)),
+            3..end
+        );
+        assert_eq!(
+            delete_range(&text, end..end, false, || boundary(&text, end, true)),
+            end..end
+        );
+    }
+
+    #[test]
+    fn deletion_accepts_word_and_indexed_cluster_edges() {
+        let prefix = "élan ";
+        let cluster = format!("x{}", "\u{301}".repeat(projection::shape::MAX_CLUSTER));
+        let source = format!("{prefix}{cluster}");
+        let (app, _, editor) = crate::view::tests::mounted(&source);
+        app.read(|cx| {
+            let view = editor.read(cx);
+            let text = &view.committed;
+            let from = "é".len();
+            let word_end = "élan".len();
+            assert_eq!(
+                delete_range(text, from..from, false, || view
+                    .horizontal(from, true, true)),
+                from..word_end
+            );
+            assert_eq!(
+                delete_range(text, word_end..word_end, false, || {
+                    view.horizontal(word_end, false, true)
+                }),
+                0..word_end
+            );
+            let start = prefix.len();
+            let end = source.len();
+            assert_eq!(
+                delete_range(text, start..start, false, || view
+                    .horizontal(start, true, false)),
+                start..end
+            );
+        });
     }
 }

@@ -102,7 +102,7 @@ impl EditorView {
         let text = self.text();
         let source = |row| {
             let byte = self.projection.minimap_row_start(text, row);
-            self.preedit.as_ref().map_or(byte, |p| {
+            self.ime.preedit.as_ref().map_or(byte, |p| {
                 p.source_window(self.committed.len(), byte..byte).start
             })
         };
@@ -258,7 +258,7 @@ impl EditorView {
             ui.text_muted,
             self.chrome.active(Rail::Scrollbar),
         );
-        for &(fraction, severity) in &self.diagnostics.ticks {
+        for &(fraction, severity) in &self.decorations.diagnostics.ticks {
             window.paint_quad(fill(
                 rect(
                     x,
@@ -352,7 +352,7 @@ impl EditorView {
         let Some(room) = self.ide.bounds else {
             return;
         };
-        if self.composing {
+        if self.ime.composing {
             return;
         }
         self.focus(w, cx);
@@ -381,7 +381,7 @@ impl EditorView {
         cx.notify();
     }
     pub fn request_jump_to_preview(&mut self, cx: &mut Context<Self>) {
-        if self.composing {
+        if self.ime.composing {
             return;
         }
         self.follow = None;

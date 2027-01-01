@@ -136,6 +136,85 @@ fn collect(
         .collect()
 }
 
+fn capture_lines(text: &Rope, hit: &Range<usize>) -> Range<usize> {
+    let first = text.offset_to_point(hit.start).row;
+    let last = text
+        .offset_to_point(hit.end.saturating_sub(1).max(hit.start))
+        .row;
+    let mut start = text.line_start_offset(first);
+    let mut end = text.line_start_offset(last + 1);
+    // Keep the preceding line break and the scalar after a hit that consumes
+    // its trailing LF. Assertions at either edge see the original neighbors.
+    if start > 0 {
+        start -= 1;
+        if start > 0 && text.byte(start - 1) == b'\r' {
+            start -= 1;
+        }
+    }
+    if end == hit.end && end < text.len() {
+        end = text.ceil_char_boundary(end + 1);
+    }
+    start..end
+}
+
+fn expand_exact(
+    matcher: &Regex,
+    haystack: &str,
+    hit: &Range<usize>,
+    match_end: usize,
+    template: &str,
+    expansion: &mut String,
+) -> bool {
+    let Some(captures) = matcher.captures_at(haystack, hit.start) else {
+        return false;
+    };
+    if captures
+        .get(0)
+        .is_none_or(|m| m.range() != (hit.start..match_end))
+    {
+        return false;
+    }
+    expansion.clear();
+    if match_end == hit.end {
+        captures.expand(template, expansion);
+    } else {
+        expand_without_suffix(template, &haystack[hit.clone()], expansion, |part, out| {
+            captures.expand(part, out);
+        });
+    }
+    true
+}
+
+fn expand_without_suffix(
+    mut template: &str,
+    matched: &str,
+    out: &mut String,
+    mut expand: impl FnMut(&str, &mut String),
+) {
+    // Numeric references are braced by parse_replacement_template. Delegate
+    // everything except group zero to the regex expander, including $$.
+    let mut offset = 0;
+    while let Some(dollar) = template[offset..].find('$') {
+        let start = offset + dollar;
+        let tail = &template[start + 1..];
+        offset = start + 1;
+        if tail.starts_with('$') {
+            offset += 1;
+        } else if let Some(braced) = tail.strip_prefix('{')
+            && let Some(end) = braced.find('}')
+        {
+            offset += end + 2;
+            if braced[..end].parse::<usize>() == Ok(0) {
+                expand(&template[..start], out);
+                out.push_str(matched);
+                template = &template[offset..];
+                offset = 0;
+            }
+        }
+    }
+    expand(template, out);
+}
+
 #[derive(Default)]
 pub(super) struct State {
     query: Option<FindQuery>,
@@ -475,7 +554,7 @@ impl EditorView {
     fn select_match(&mut self, cx: &mut Context<Self>) -> bool {
         let result = &self.find.result;
         let Some(i) = result.active else { return false };
-        if self.composing || self.find.pending.is_some() {
+        if self.ime.composing || self.find.pending.is_some() {
             return false;
         }
         let Some(r) = result.matches.get(i) else {
@@ -488,7 +567,7 @@ impl EditorView {
     }
 
     fn move_match(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
-        if self.composing || self.find.pending.is_some() {
+        if self.ime.composing || self.find.pending.is_some() {
             return false;
         }
         let result = &mut self.find.result;
@@ -532,7 +611,7 @@ impl EditorView {
         advance: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.composing || self.find.pending.is_some() {
+        if self.ime.composing || self.find.pending.is_some() {
             return false;
         }
         let ranges = &self.find.result.matches;
@@ -551,8 +630,14 @@ impl EditorView {
             .filter(|q| q.use_regex)
             .map(|_| parse_replacement_template(&opts.replacement));
         let replacement = template.as_deref().unwrap_or(&opts.replacement);
-        let haystack =
-            (template.is_some() && replacement.contains('$')).then(|| self.committed.to_string());
+        let capture_matcher = self
+            .find
+            .matcher
+            .as_ref()
+            .filter(|_| template.is_some() && replacement.contains('$'));
+        let mut slice_range = 0..0;
+        let mut haystack = Cow::Borrowed("");
+        let mut constrained = None;
         let mut expansion = String::new();
         for i in indices {
             let Some(r) = ranges.get(i) else { return false };
@@ -564,13 +649,46 @@ impl EditorView {
                 });
                 out.extend(self.committed.slice(at..r.start).chunks());
             }
-            let replacement = if let (Some(s), Some(re)) = (&haystack, &self.find.matcher) {
-                let Some(caps) = re.captures_at(s, r.start) else {
-                    return false;
-                };
-                expansion.clear();
-                caps.expand(replacement, &mut expansion);
-                &expansion
+            let replacement = if let Some(re) = capture_matcher {
+                let text = &self.committed;
+                if r.end >= slice_range.end && slice_range.end < text.len() {
+                    slice_range = capture_lines(text, &r);
+                    haystack = Cow::from(text.slice(slice_range.clone()));
+                }
+                let hit = r.start - slice_range.start..r.end - slice_range.start;
+                if !expand_exact(re, &haystack, &hit, hit.end, replacement, &mut expansion) {
+                    if r.end == text.len() {
+                        return false;
+                    }
+                    // Reserve one real scalar for the suffix so a competing
+                    // branch cannot win by binding at the artificial EOF.
+                    let matcher = match constrained {
+                        Some(ref matcher) => matcher,
+                        None => {
+                            let pattern = re.as_str();
+                            // A trailing extended-mode comment needs a newline
+                            // before the closing group delimiter.
+                            let Ok(matcher) = Regex::new(&format!(r"(?:{pattern})(?s:.)\z"))
+                                .or_else(|_| Regex::new(&format!("(?:{pattern}\n)(?s:.)\\z")))
+                            else {
+                                return false;
+                            };
+                            constrained.insert(matcher)
+                        }
+                    };
+                    let end = text.ceil_char_boundary(r.end + 1) - slice_range.start;
+                    if !expand_exact(
+                        matcher,
+                        &haystack[..end],
+                        &hit,
+                        end,
+                        replacement,
+                        &mut expansion,
+                    ) {
+                        return false;
+                    }
+                }
+                expansion.as_str()
             } else {
                 replacement
             };

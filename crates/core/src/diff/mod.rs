@@ -1,7 +1,12 @@
-//! Compile-safe Typst redlines with literal comparisons for structural edits.
+//! Exact text patches, independently revertible hunks, and compile-safe Typst redlines.
 
 mod blocks;
 mod inline;
+mod patch;
+
+#[cfg(feature = "vfs")]
+pub(crate) use patch::trim_equal_bytes;
+pub use patch::{AppliedDiffHunk, TextPatchEdit, applied_hunks, minimal_text_edits};
 
 #[cfg(all(test, feature = "vfs", feature = "compiler"))]
 mod integration;

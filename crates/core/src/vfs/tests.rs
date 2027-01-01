@@ -1054,6 +1054,269 @@ fn rename_both_ends_delete_and_rescan_restore_binary() {
 }
 
 #[test]
+fn clean_snapshot_pins_verified_text_without_disk_access() -> Result<(), VfsError> {
+    let (dir, vfs) = project("old");
+    let id = vfs.main();
+    let path = dir.path().join("main.typ");
+    let expected = ReloadedFile {
+        rev: FileRev(0),
+        text: "old".into(),
+        digest: *blake3::hash(b"old").as_bytes(),
+    };
+    fs::write(&path, "new")?;
+    assert_eq!(vfs.current_clean_snapshot(id), Some(expected.clone()));
+    fs::remove_file(&path)?;
+    vfs.0.state.lock().records.get_mut(&id).unwrap().stable = false;
+    assert_eq!(vfs.current_clean_snapshot(id), Some(expected));
+
+    vfs.rescan();
+    assert!(vfs.current_clean_snapshot(id).is_none());
+    fs::write(&path, [0xff])?;
+    vfs.rescan();
+    assert!(vfs.current_clean_snapshot(id).is_none());
+
+    let unopened = virtual_id(VirtualRoot::Project, "unopened.typ");
+    fs::write(dir.path().join("unopened.typ"), "on disk")?;
+    assert!(vfs.current_clean_snapshot(unopened).is_none());
+    assert!(vfs.revision(unopened).is_none());
+    Ok(())
+}
+
+#[test]
+fn rescan_recovers_same_length_missed_event_once() -> Result<(), VfsError> {
+    let (dir, vfs) = project("old");
+    let id = vfs.main();
+    let build = vfs.build_id();
+    let file_signals = vfs.subscribe_file_state();
+    let build_signals = vfs.subscribe();
+    fs::write(dir.path().join("main.typ"), "new")?;
+    let rescanned = vfs.rescan();
+    assert_eq!(rescanned.r#gen, build.r#gen + 1);
+    assert_eq!(
+        vfs.current_clean_snapshot(id),
+        Some(ReloadedFile {
+            rev: FileRev(1),
+            text: "new".into(),
+            digest: *blake3::hash(b"new").as_bytes(),
+        })
+    );
+    assert_eq!(file_signals.try_recv(), Ok(()));
+    assert_eq!(build_signals.try_recv(), Ok(()));
+    assert_eq!(vfs.rescan(), rescanned);
+    assert_eq!(vfs.revision(id), Some(FileRev(1)));
+    assert!(file_signals.is_empty());
+    assert!(build_signals.is_empty());
+    vfs.apply_edit(txn(id, 1, 0..0, "edited "))?;
+    assert!(vfs.current_clean_snapshot(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn refreshed_non_typ_text_survives_asset_eviction_and_accepts_edits() -> Result<(), VfsError> {
+    let (dir, vfs) = project("");
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "old")?;
+    let id = vfs.file_id("notes.txt")?;
+    vfs.evict_binary_assets(0);
+    assert!(vfs.current_clean_snapshot(id).is_none());
+    assert_eq!(vfs.0.assets.lock().bytes, 0);
+    assert_eq!(vfs.source(id)?.1.text(), "old");
+
+    fs::write(&path, "新")?;
+    let build = vfs.build_id();
+    let file_signals = vfs.subscribe_file_state();
+    assert_eq!(vfs.rescan(), build);
+    assert_eq!(file_signals.try_recv(), Ok(()));
+    vfs.evict_binary_assets(0);
+    fs::remove_file(path)?;
+    assert_eq!(
+        vfs.current_clean_snapshot(id),
+        Some(ReloadedFile {
+            rev: FileRev(1),
+            text: "新".into(),
+            digest: *blake3::hash("新".as_bytes()).as_bytes(),
+        })
+    );
+    assert_eq!(vfs.apply_edit(txn(id, 1, 3..3, "!"))?, build);
+    assert_eq!(vfs.source(id)?.1.text(), "新!");
+    Ok(())
+}
+
+#[test]
+fn rescan_restores_previously_open_text_after_confirmed_deletion() -> Result<(), VfsError> {
+    let (dir, vfs) = project("");
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "old")?;
+    let id = vfs.file_id("notes.txt")?;
+    assert_eq!(vfs.source(id)?.1.text(), "old");
+
+    fs::remove_file(&path)?;
+    let build = vfs.build_id();
+    assert_eq!(vfs.rescan(), build);
+    assert_eq!(vfs.revision(id), Some(FileRev(1)));
+    assert!(vfs.current_clean_snapshot(id).is_none());
+    assert!(vfs.0.current(id).was_text());
+    assert!(!vfs.0.current(id).has_text());
+
+    fs::write(&path, "restored")?;
+    assert_eq!(vfs.rescan(), build);
+    vfs.evict_binary_assets(0);
+    assert_eq!(
+        vfs.current_clean_snapshot(id),
+        Some(ReloadedFile {
+            rev: FileRev(2),
+            text: "restored".into(),
+            digest: *blake3::hash(b"restored").as_bytes(),
+        })
+    );
+    assert_eq!(vfs.apply_edit(txn(id, 2, 8..8, "!"))?, build);
+    assert_eq!(vfs.source(id)?.1.text(), "restored!");
+    Ok(())
+}
+
+#[test]
+fn rescan_caches_binary_replacing_previously_open_text_as_an_asset() -> Result<(), VfsError> {
+    let (dir, vfs) = project("");
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "old")?;
+    let id = vfs.file_id("notes.txt")?;
+    assert_eq!(vfs.source(id)?.1.text(), "old");
+    vfs.evict_binary_assets(0);
+
+    // A recognizably binary payload may still be entirely valid UTF-8.
+    let binary = b"%PDF-1.7\n";
+    fs::write(&path, binary)?;
+    vfs.rescan();
+    assert!(vfs.0.current(id).raw_asset());
+    assert!(vfs.current_clean_snapshot(id).is_none());
+    let digest = blake3::hash(binary);
+    assert_eq!(
+        vfs.0
+            .assets
+            .lock()
+            .peek(digest)
+            .as_ref()
+            .map(Bytes::as_slice),
+        Some(binary.as_slice())
+    );
+    vfs.evict_binary_assets(0);
+    assert!(vfs.0.assets.lock().peek(digest).is_none());
+    assert!(vfs.current_clean_snapshot(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn rescan_leaves_a_restored_unopened_binary_detached() -> Result<(), VfsError> {
+    let (dir, vfs) = project("");
+    let id = vfs.file_id("asset.bin")?;
+    assert!(!vfs.0.current(id).has_text());
+    assert!(!vfs.0.current(id).was_text());
+    let payload = [0xff, 0, 0xff];
+    fs::write(dir.path().join("asset.bin"), payload)?;
+    vfs.rescan();
+    assert!(vfs.0.current(id).raw_asset());
+    vfs.evict_binary_assets(0);
+    assert!(vfs.current_clean_snapshot(id).is_none());
+    assert_eq!(freeze(&vfs).file(id)?.as_slice(), &payload);
+    Ok(())
+}
+
+#[test]
+fn explicit_reload_publishes_clean_text_and_bumps_build_outside_read_set() -> Result<(), VfsError> {
+    let (dir, vfs) = project("");
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "old")?;
+    let id = vfs.file_id("notes.txt")?;
+    vfs.source(id)?;
+    let build = vfs.apply_edit(txn(id, 0, 0..3, "mine"))?;
+    fs::write(&path, "\u{feff}新\r\n")?;
+    assert_eq!(vfs.rescan(), build);
+    assert!(vfs.has_conflict(id));
+    let files = vfs.subscribe_file_state();
+    let builds = vfs.subscribe();
+    let reloaded = vfs.reload_from_disk(id)?;
+    assert_eq!(
+        reloaded,
+        ReloadedFile {
+            rev: FileRev(2),
+            text: "\u{feff}新\r\n".into(),
+            digest: *blake3::hash("\u{feff}新\r\n".as_bytes()).as_bytes(),
+        }
+    );
+    assert_eq!(vfs.current_clean_snapshot(id), Some(reloaded));
+    assert!(!vfs.is_dirty(id));
+    assert!(!vfs.has_conflict(id));
+    assert_eq!(vfs.build_id().r#gen, build.r#gen + 1);
+    assert_eq!(files.try_recv(), Ok(()));
+    assert_eq!(builds.try_recv(), Ok(()));
+    assert!(files.is_empty());
+    assert!(builds.is_empty());
+    vfs.apply_edit(txn(id, 2, 0..0, "edited "))?;
+    Ok(())
+}
+
+#[test]
+fn failed_explicit_reload_preserves_dirty_conflict_and_signals() -> Result<(), VfsError> {
+    let (dir, vfs) = project("old");
+    let id = vfs.main();
+    let path = dir.path().join("main.typ");
+    let build = vfs.apply_edit(txn(id, 0, 0..3, "mine"))?;
+    fs::remove_file(&path)?;
+    vfs.rescan();
+    let files = vfs.subscribe_file_state();
+    let builds = vfs.subscribe();
+    assert!(matches!(
+        vfs.reload_from_disk(id),
+        Err(VfsError::File(FileError::NotFound(_)))
+    ));
+    fs::write(&path, [0xff])?;
+    assert!(matches!(
+        vfs.reload_from_disk(id),
+        Err(VfsError::File(FileError::InvalidUtf8))
+    ));
+    assert!(vfs.is_dirty(id));
+    assert!(vfs.has_conflict(id));
+    assert_eq!(vfs.revision(id), Some(FileRev(1)));
+    assert_eq!(vfs.source(id)?.1.text(), "mine");
+    assert_eq!(vfs.build_id(), build);
+    assert!(files.is_empty());
+    assert!(builds.is_empty());
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn explicit_reload_rejects_retargeting_into_another_tracked_alias_group() -> Result<(), VfsError> {
+    let (dir, vfs) = project("");
+    let root = dir.path();
+    fs::create_dir(root.join("first"))?;
+    fs::create_dir(root.join("second"))?;
+    fs::write(root.join("first/notes.typ"), "old")?;
+    fs::write(root.join("second/notes.typ"), "new")?;
+    directory_link(root, Path::new("alias"), Path::new("first"))?;
+    let id = vfs.file_id("alias/notes.typ")?;
+    let target = vfs.file_id("second/notes.typ")?;
+    vfs.apply_edit(txn(id, 0, 0..3, "keep first"))?;
+    let build = vfs.apply_edit(txn(target, 0, 0..3, "keep second"))?;
+    let files = vfs.subscribe_file_state();
+    #[cfg(unix)]
+    fs::remove_file(root.join("alias"))?;
+    #[cfg(windows)]
+    fs::remove_dir(root.join("alias"))?;
+    directory_link(root, Path::new("alias"), Path::new("second"))?;
+    assert!(matches!(vfs.reload_from_disk(id), Err(VfsError::Conflict)));
+    assert_eq!(vfs.build_id(), build);
+    assert_eq!(vfs.revision(id), Some(FileRev(1)));
+    assert_eq!(vfs.revision(target), Some(FileRev(1)));
+    assert_eq!(vfs.source(id)?.1.text(), "keep first");
+    assert_eq!(vfs.source(target)?.1.text(), "keep second");
+    assert!(vfs.is_dirty(id));
+    assert!(vfs.is_dirty(target));
+    assert!(files.is_empty());
+    Ok(())
+}
+
+#[test]
 fn dirty_disk_conflict_blocks_save_and_discard_restores_disk() {
     let (dir, vfs) = project("old");
     let id = vfs.main();

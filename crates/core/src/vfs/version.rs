@@ -61,6 +61,7 @@ pub(super) struct FileVersion {
     pub path: PathBuf,
     content: Mutex<Content>,
     rope: OnceLock<Rope>,
+    text_history: bool,
     // Only workers take this lock. Foreground edits can copy the replay
     // plan under the short content lock even during a large parse.
     parsing: Mutex<()>,
@@ -77,6 +78,7 @@ impl FileVersion {
             path: self.path.clone(),
             content: Mutex::new(content),
             rope: self.rope.clone(),
+            text_history: self.text_history,
             parsing: Mutex::new(()),
         }
     }
@@ -100,8 +102,15 @@ impl FileVersion {
             path: read.probe.path.clone(),
             content: Mutex::new(content),
             rope,
+            text_history: false,
             parsing: Mutex::new(()),
         }
+    }
+
+    pub(super) fn refreshed(&self, rev: FileRev, read: &DiskRead) -> Self {
+        let mut next = Self::disk(self.id, rev, read);
+        next.text_history = self.was_text();
+        next
     }
 
     fn overlay(id: FileId, rev: FileRev, path: PathBuf, rope: Rope, pending: Pending) -> Self {
@@ -111,6 +120,7 @@ impl FileVersion {
             path,
             content: Mutex::new(Content::Overlay(pending)),
             rope: OnceLock::from(rope),
+            text_history: false,
             parsing: Mutex::new(()),
         }
     }
@@ -124,6 +134,19 @@ impl FileVersion {
     /// An asset with no editor or parsed source attached.
     pub(super) fn raw_asset(&self) -> bool {
         self.rope.get().is_none() && matches!(*self.content.lock(), Content::Asset(_))
+    }
+
+    /// A Rope or raw text candidate is available without an asset load.
+    pub(super) fn has_text(&self) -> bool {
+        matches!(
+            *self.content.lock(),
+            Content::Raw(Ok(_)) | Content::Overlay(_) | Content::Parsed(_)
+        )
+    }
+
+    /// Keep text refresh eligibility through disk errors or detached replacements.
+    pub(super) fn was_text(&self) -> bool {
+        self.text_history || self.has_text()
     }
 
     pub fn bytes(&self, load: impl FnOnce(blake3::Hash) -> FileResult<Bytes>) -> FileResult<Bytes> {
@@ -292,26 +315,11 @@ impl FileVersion {
     }
 }
 
-// Compare scalars, not partial UTF-8 suffix bytes. Distinct codepoints
-// can share continuation bytes, e.g. U+4E00 and U+4E40.
 fn recover(base: &mut Source, rope: &Rope) -> Range<usize> {
     let new = rope.to_string();
-    let old = base.text();
-    let prefix: usize = old
-        .chars()
-        .zip(new.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
-    if prefix == old.len() && prefix == new.len() {
+    let (old, replacement) = crate::diff::trim_equal_bytes(base.text(), &new);
+    if old.is_empty() && replacement.is_empty() {
         return 0..0;
     }
-    let suffix: usize = old[prefix..]
-        .chars()
-        .rev()
-        .zip(new[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
-    base.edit(prefix..old.len() - suffix, &new[prefix..new.len() - suffix])
+    base.edit(old, &new[replacement])
 }

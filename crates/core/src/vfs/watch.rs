@@ -1,11 +1,19 @@
 use super::*;
+use crossbeam_channel::{after, never, select_biased};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Dropping this guard unregisters the native watcher. No worker join on UI.
 pub struct WatchGuard {
-    _watcher: Arc<Mutex<RecommendedWatcher>>,
+    _registration: Arc<WatchRegistration>,
+}
+
+struct WatchRegistration {
+    _stop: Sender<()>,
+    watcher: Mutex<RecommendedWatcher>,
+    wake: Sender<()>,
+    retries: Arc<Mutex<HashMap<FileId, Retry>>>,
 }
 
 struct WatchRoots {
@@ -21,6 +29,11 @@ impl WatchRoots {
             project_key: disk::key(project),
             packages: packages.map(disk::key).collect(),
         }
+    }
+
+    fn outside_ancestor(&self, path: &Path) -> bool {
+        let roots = || std::iter::once(&self.project_key).chain(&self.packages);
+        !roots().any(|root| path.starts_with(root)) && roots().any(|root| root.starts_with(path))
     }
 }
 
@@ -65,12 +78,27 @@ fn watch_packages(
 pub(super) struct Batch {
     // The latest event for each path. A global sequence alone cannot tell
     // whether an older ancestor notification overlaps a later read.
-    paths: HashMap<PathBuf, u64>,
+    paths: HashMap<PathBuf, PathEvent>,
     rescan: Option<u64>,
     tree_changed: bool,
 }
 
+struct PathEvent {
+    sequence: u64,
+    structural_sequence: Option<u64>,
+    retry_missing: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Retry {
+    due: Instant,
+    remaining: u8,
+    retry_missing: bool,
+}
+
 const MAX_PENDING_PATHS: usize = 4096;
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+const WATCH_RETRIES: u8 = 3;
 
 /// Directory names excluded by project discovery and tree notifications.
 /// This list does not limit explicit compiler inputs.
@@ -131,13 +159,28 @@ fn visible_in_tree(root: &Path, path: &Path) -> bool {
 impl Batch {
     pub(super) fn matches_since(&self, probe: &Probe, sequence: u64) -> bool {
         self.rescan.is_some_and(|last| last > sequence)
-            || [&probe.path, &probe.real].into_iter().any(|path| {
-                disk::key(path).ancestors().any(|ancestor| {
-                    self.paths
-                        .get(ancestor)
-                        .is_some_and(|&last| last > sequence)
-                })
+            || self.matches_path(probe, |path| {
+                self.paths
+                    .get(path)
+                    .is_some_and(|event| event.sequence > sequence)
+                    || path.ancestors().skip(1).any(|ancestor| {
+                        self.paths.get(ancestor).is_some_and(|event| {
+                            event
+                                .structural_sequence
+                                .is_some_and(|last| last > sequence)
+                        })
+                    })
             })
+    }
+
+    fn matches_exact(&self, probe: &Probe, predicate: impl Fn(&PathEvent) -> bool) -> bool {
+        self.matches_path(probe, |path| self.paths.get(path).is_some_and(&predicate))
+    }
+
+    fn matches_path(&self, probe: &Probe, predicate: impl Fn(&Path) -> bool) -> bool {
+        !self.paths.is_empty()
+            && (predicate(&disk::key(&probe.path))
+                || (probe.real != probe.path && predicate(&disk::key(&probe.real))))
     }
 }
 
@@ -145,6 +188,7 @@ impl Batch {
 pub(super) struct Events {
     sequence: AtomicU64,
     pub(super) pending: Mutex<Batch>,
+    registration: Mutex<std::sync::Weak<WatchRegistration>>,
     tree: Mutex<Subscribers>,
 }
 
@@ -158,9 +202,11 @@ impl Events {
     }
 
     fn enqueue(&self, roots: &WatchRoots, event: notify::Result<Event>) -> bool {
-        let (paths, tree_changed, rescan) = match event {
-            Err(_) => (Vec::new(), true, true),
-            Ok(event) if event.need_rescan() || event.paths.is_empty() => (Vec::new(), true, true),
+        let (paths, tree_changed, rescan, structural, retry_missing) = match event {
+            Err(_) => (Vec::new(), true, true, false, false),
+            Ok(event) if event.need_rescan() || event.paths.is_empty() => {
+                (Vec::new(), true, true, false, false)
+            }
             Ok(event) if matches!(event.kind, EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write)) =>
             {
                 return false;
@@ -175,18 +221,41 @@ impl Events {
                 );
                 let overflow = event.paths.len() > MAX_PENDING_PATHS;
                 let mut tree_changed = false;
-                for path in &mut event.paths {
-                    if overflow && (!structural || tree_changed) {
-                        break;
-                    }
-                    let key = event_key(roots, path);
-                    tree_changed =
-                        tree_changed || (structural && visible_in_tree(&roots.project_key, &key));
-                    if !overflow {
+                if overflow {
+                    tree_changed = structural
+                        && event.paths.iter().any(|path| {
+                            visible_in_tree(&roots.project_key, &event_key(roots, path))
+                        });
+                } else {
+                    event.paths.retain_mut(|path| {
+                        let key = event_key(roots, path);
+                        // Non-recursive package watches on a missing root's parent
+                        // also hear ordinary metadata updates to sibling trees.
+                        if !structural
+                            && matches!(event.kind, EventKind::Modify(_))
+                            && roots.outside_ancestor(&key)
+                        {
+                            return false;
+                        }
+                        tree_changed |= structural && visible_in_tree(&roots.project_key, &key);
                         *path = key;
+                        true
+                    });
+                    if event.paths.is_empty() {
+                        return false;
                     }
                 }
-                (event.paths, tree_changed, overflow)
+                let retry_missing = matches!(
+                    event.kind,
+                    EventKind::Modify(_) | EventKind::Access(AccessKind::Close(AccessMode::Write))
+                );
+                (
+                    event.paths,
+                    tree_changed,
+                    overflow,
+                    structural,
+                    retry_missing,
+                )
             }
         };
         let mut batch = self.pending.lock();
@@ -195,9 +264,18 @@ impl Events {
             batch.rescan = Some(seq);
             batch.paths.clear();
         } else {
-            batch
-                .paths
-                .extend(paths.into_iter().map(|path| (path, seq)));
+            for path in paths {
+                let event = batch.paths.entry(path).or_insert(PathEvent {
+                    sequence: seq,
+                    structural_sequence: None,
+                    retry_missing: false,
+                });
+                event.sequence = seq;
+                if structural {
+                    event.structural_sequence = Some(seq);
+                }
+                event.retry_missing |= retry_missing;
+            }
         }
         batch.tree_changed |= tree_changed;
         self.sequence.store(seq, Ordering::Release);
@@ -216,6 +294,12 @@ impl Vfs {
 
     /// Worker-only setup. Handles rename pairs, missing parents and overflow.
     pub fn watch(&self) -> Result<WatchGuard, VfsError> {
+        let mut registration = self.0.events.registration.lock();
+        if let Some(active) = registration.upgrade() {
+            return Ok(WatchGuard {
+                _registration: active,
+            });
+        }
         let owner = Arc::downgrade(&self.0);
         let callback = owner.clone();
         let roots = Arc::new(WatchRoots::new(
@@ -224,6 +308,8 @@ impl Vfs {
         ));
         let event_roots = roots.clone();
         let (tx, rx) = bounded(1);
+        let (stop, stopped) = bounded::<()>(0);
+        let wake = tx.clone();
         let mut watcher = notify::recommended_watcher(move |event| {
             if let Some(inner) = callback.upgrade()
                 && inner.events.enqueue(&event_roots, event)
@@ -234,15 +320,39 @@ impl Vfs {
         watcher.watch(&self.0.config.root, RecursiveMode::Recursive)?;
         let mut watched = HashMap::new();
         watch_packages(&self.0, &mut watcher, &mut watched)?;
-        let watcher = Arc::new(Mutex::new(watcher));
-        let weak = Arc::downgrade(&watcher);
+        let retries = Arc::new(Mutex::new(HashMap::new()));
+        let active = Arc::new(WatchRegistration {
+            _stop: stop,
+            watcher: Mutex::new(watcher),
+            wake,
+            retries: retries.clone(),
+        });
+        let weak = Arc::downgrade(&active);
         std::thread::Builder::new()
             .name("typeditor-watch".into())
             .spawn(move || {
-                while rx.recv().is_ok() {
-                    std::thread::sleep(Duration::from_millis(30));
+                let mut deadline: Option<Instant> = None;
+                loop {
+                    let timer = deadline
+                        .map(|due| after(due.saturating_duration_since(Instant::now())))
+                        .unwrap_or_else(never);
+                    select_biased! {
+                        recv(stopped) -> _ => break,
+                        recv(timer) -> _ => {},
+                        recv(rx) -> wake => {
+                            if wake.is_err()
+                                || stopped.recv_timeout(Duration::from_millis(30))
+                                    != Err(crossbeam_channel::RecvTimeoutError::Timeout)
+                            {
+                                break;
+                            }
+                        }
+                    }
                     let Some(inner) = owner.upgrade() else { break };
                     let _serial = inner.io.lock();
+                    if stopped.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected) {
+                        break;
+                    }
                     let batch = std::mem::take(&mut *inner.events.pending.lock());
                     if batch.tree_changed {
                         inner.events.tree.lock().notify();
@@ -252,18 +362,22 @@ impl Vfs {
                             .packages
                             .iter()
                             .any(|root| root.ancestors().any(|p| batch.paths.contains_key(p))))
-                        && let Some(watcher) = weak.upgrade()
+                        && let Some(active) = weak.upgrade()
                         && let Err(error) =
-                            watch_packages(&inner, &mut watcher.lock(), &mut watched)
+                            watch_packages(&inner, &mut active.watcher.lock(), &mut watched)
                     {
                         tracing::warn!(%error, "could not refresh package watches");
                     }
-                    inner.refresh_batch(&batch);
+                    deadline = inner.refresh_watch(&batch, &retries, Instant::now());
                 }
             })?;
+        *registration = Arc::downgrade(&active);
+        drop(registration);
         // Close the gap between opening the project and subscribing.
         self.rescan();
-        Ok(WatchGuard { _watcher: watcher })
+        Ok(WatchGuard {
+            _registration: active,
+        })
     }
 
     /// Worker-only, deterministic equivalent of a debounced batch. Pass
@@ -275,7 +389,16 @@ impl Vfs {
         let batch = Batch {
             paths: paths
                 .into_iter()
-                .map(|p| (event_key(&roots, &root.join(p)), 1))
+                .map(|p| {
+                    (
+                        event_key(&roots, &root.join(p)),
+                        PathEvent {
+                            sequence: 1,
+                            structural_sequence: None,
+                            retry_missing: false,
+                        },
+                    )
+                })
                 .collect(),
             ..Batch::default()
         };
@@ -286,10 +409,9 @@ impl Vfs {
     /// Recheck all known files, including failed reads and dirty buffers.
     pub fn rescan(&self) -> BuildId {
         let _serial = self.0.io.lock();
-        self.0.refresh_batch(&Batch {
-            rescan: Some(1),
-            ..Batch::default()
-        })
+        let ids: Vec<_> = self.0.state.lock().records.keys().copied().collect();
+        self.0
+            .refresh_disk(ids, Refresh::Force, UpdateSource::Explicit)
     }
 }
 
@@ -397,51 +519,215 @@ impl PathIndex {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateSource {
+    Internal,
+    Explicit,
+    Watch,
+}
+
 impl Inner {
-    fn refresh_batch(&self, batch: &Batch) -> BuildId {
+    fn affected(&self, batch: &Batch) -> HashSet<FileId> {
         let state = self.state.lock();
-        let ids = if batch.rescan.is_some() {
+        if batch.rescan.is_some() {
             state.records.keys().copied().collect()
         } else {
             state.watched.affected(batch.paths.keys())
+        }
+    }
+
+    #[cfg(test)]
+    fn refresh_batch(&self, batch: &Batch) -> BuildId {
+        self.refresh_disk(self.affected(batch), Refresh::Force, UpdateSource::Explicit)
+    }
+
+    fn refresh_watch(
+        &self,
+        batch: &Batch,
+        retries: &Mutex<HashMap<FileId, Retry>>,
+        now: Instant,
+    ) -> Option<Instant> {
+        self.refresh_watch_with(batch, retries, now, |id, root, retry_missing| {
+            self.read_update(id, root, Some(retry_missing))
+        })
+    }
+
+    fn refresh_watch_with(
+        &self,
+        batch: &Batch,
+        retries: &Mutex<HashMap<FileId, Retry>>,
+        now: Instant,
+        mut read: impl FnMut(FileId, &FileResult<PathBuf>, bool) -> DiskRead,
+    ) -> Option<Instant> {
+        let fresh = self.affected(batch);
+        let mut scheduled = HashMap::new();
+        {
+            let state = self.state.lock();
+            let mut retries = retries.lock();
+            retries.retain(|id, _| state.records.contains_key(id));
+            for (&id, &retry) in retries.iter() {
+                if retry.due <= now {
+                    scheduled.insert(id, retry);
+                }
+            }
+            for id in fresh {
+                let Some(record) = state.records.get(&id) else {
+                    continue;
+                };
+                let retry = retries.get(&id);
+                if retry.is_some() && !batch.matches_since(&record.probe, 0) {
+                    continue;
+                }
+                // Directory events can select many tracked descendants. Only
+                // an exact file event can put a missing read into backoff.
+                let retry_missing = record.digest.is_ok()
+                    && batch.matches_exact(&record.probe, |event| {
+                        event.retry_missing || retry.is_some_and(|retry| retry.retry_missing)
+                    });
+                scheduled.insert(
+                    id,
+                    Retry {
+                        due: now,
+                        remaining: WATCH_RETRIES,
+                        retry_missing,
+                    },
+                );
+            }
+        }
+        let updates = scheduled
+            .iter()
+            .map(|(&id, retry)| {
+                let root = self.root(id);
+                let read = read(id, &root, retry.retry_missing && retry.remaining > 0);
+                (id, root, read)
+            })
+            .collect();
+        let (_, unsettled) = self.apply_updates(updates, UpdateSource::Watch, None);
+        let mut retries = retries.lock();
+        for (id, retry) in scheduled {
+            if unsettled.contains_key(&id) && retry.remaining > 0 {
+                retries.insert(
+                    id,
+                    Retry {
+                        due: Instant::now() + RETRY_DELAY,
+                        remaining: retry.remaining - 1,
+                        retry_missing: retry.retry_missing,
+                    },
+                );
+            } else {
+                retries.remove(&id);
+            }
+        }
+        retries.values().map(|retry| retry.due).min()
+    }
+
+    fn read_update(&self, id: FileId, root: &FileResult<PathBuf>, watch: Option<bool>) -> DiskRead {
+        let known_text = self
+            .state
+            .lock()
+            .snapshot
+            .files
+            .get(&id)
+            .is_some_and(|version| version.was_text());
+        let mut read = match watch {
+            Some(retry_missing) => DiskRead::read_watch(self, id, root, retry_missing),
+            None => DiskRead::read(self, id, root),
         };
-        drop(state);
-        self.refresh(ids, Refresh::Force)
+        if id.vpath().extension() != Some("typ") && !(known_text && read.is_text_payload()) {
+            read.detach_asset(id, &self.assets);
+        }
+        read
     }
 
     // The caller holds io, not state. Inspect metadata before opening a file
     // for read-set validation. Native events and explicit rescans force a
     // content digest check even on filesystems with coarse timestamp ticks.
     pub(super) fn refresh(&self, ids: impl IntoIterator<Item = FileId>, mode: Refresh) -> BuildId {
+        self.refresh_disk(ids, mode, UpdateSource::Internal)
+    }
+
+    fn refresh_disk(
+        &self,
+        ids: impl IntoIterator<Item = FileId>,
+        mode: Refresh,
+        source: UpdateSource,
+    ) -> BuildId {
+        let recovery = self
+            .events
+            .registration
+            .lock()
+            .upgrade()
+            .map(|active| (active.retries.clone(), active.wake.clone()));
         let mut updates = Vec::new();
         for id in ids {
             let root = self.root(id);
-            let probe = Probe::new(id, &root);
-            let state = self.state.lock();
-            let Some(record) = state.records.get(&id) else {
-                continue;
-            };
-            if mode == Refresh::Validate
-                && record.stable
-                && probe == record.probe
-                && !self.events.pending.lock().matches_since(&probe, 0)
-            {
-                if probe.missing_package()
-                    && let Some(spec) = package(id)
+            if mode == Refresh::Validate {
+                let probe = Probe::new(id, &root);
+                let state = self.state.lock();
+                let Some(record) = state.records.get(&id) else {
+                    continue;
+                };
+                if record.stable
+                    && probe == record.probe
+                    && !self.events.pending.lock().matches_since(&probe, 0)
                 {
-                    self.packages.request(spec);
+                    drop(state);
+                    if probe.missing_package()
+                        && let Some(spec) = package(id)
+                    {
+                        self.packages.request(spec);
+                    }
+                    continue;
                 }
-                continue;
             }
-            drop(state);
-            let (read, _) = DiskRead::for_version(self, id, &root, &self.assets);
+            let watch = (source == UpdateSource::Explicit && recovery.is_some()).then_some(false);
+            let read = self.read_update(id, &root, watch);
             updates.push((id, root, read));
         }
-        self.apply_updates(updates)
+        let retries = recovery.as_ref().map(|(retries, _)| retries.as_ref());
+        let (build, unsettled) = self.apply_updates(updates, source, retries);
+        if source == UpdateSource::Explicit
+            && !unsettled.is_empty()
+            && let Some((retries, wake)) = recovery
+        {
+            let due = Instant::now() + RETRY_DELAY;
+            {
+                let mut retries = retries.lock();
+                for (id, retry_missing) in unsettled {
+                    retries
+                        .entry(id)
+                        .and_modify(|retry| retry.retry_missing |= retry_missing)
+                        .or_insert(Retry {
+                            due,
+                            remaining: WATCH_RETRIES - 1,
+                            retry_missing,
+                        });
+                }
+            }
+            match wake.try_send(()) {
+                Ok(()) | Err(crossbeam_channel::TrySendError::Full(())) => {}
+                Err(crossbeam_channel::TrySendError::Disconnected(())) => {
+                    tracing::debug!("watch worker disconnected before scheduling rescan retry");
+                }
+            }
+        }
+        build
     }
 
-    fn apply_updates(&self, updates: Vec<(FileId, FileResult<PathBuf>, DiskRead)>) -> BuildId {
+    fn apply_updates(
+        &self,
+        updates: Vec<(FileId, FileResult<PathBuf>, DiskRead)>,
+        source: UpdateSource,
+        retries: Option<&Mutex<HashMap<FileId, Retry>>>,
+    ) -> (BuildId, HashMap<FileId, bool>) {
         let mut state = self.state.lock();
+        let mut unsettled = HashMap::new();
+        if updates.is_empty() {
+            return (state.build, unsettled);
+        }
+        let pending = self.events.pending.lock();
+        let latest = self.events.sequence();
+        let mut retries = retries.map(Mutex::lock);
         let mut rebuild = false;
         let mut changed = false;
         for (id, root, read) in updates {
@@ -454,9 +740,31 @@ impl Inner {
             // Exhausted attempts are not an observed file transition. Keep
             // the last verified bytes and force validation to retry, even
             // if the next metadata stamp happens to equal the old one.
-            record.stable = read.stable;
-            if !read.stable {
+            let overlapped = latest > read.sequence
+                && (pending.matches_since(&read.probe, read.sequence)
+                    || pending.matches_since(&record.probe, read.sequence));
+            let retry = retries.as_ref().and_then(|retries| retries.get(&id));
+            let missing_in_replacement = source != UpdateSource::Watch
+                && record.digest.is_ok()
+                && matches!(read.digest, Err(FileError::NotFound(_)))
+                && (retry.is_some_and(|retry| retry.retry_missing)
+                    || pending.matches_exact(&read.probe, |event| event.retry_missing)
+                    || pending.matches_exact(&record.probe, |event| event.retry_missing));
+            let transient_in_watch = source == UpdateSource::Internal
+                && read.exhausted
+                && (retry.is_some()
+                    || pending.matches_since(&read.probe, 0)
+                    || pending.matches_since(&record.probe, 0));
+            record.stable =
+                read.stable && !overlapped && !missing_in_replacement && !transient_in_watch;
+            if !record.stable {
+                if source != UpdateSource::Internal {
+                    unsettled.insert(id, missing_in_replacement);
+                }
                 continue;
+            }
+            if let Some(retries) = &mut retries {
+                retries.remove(&id);
             }
             let same = record.digest == read.digest && record.probe.real == read.probe.real;
             if record.dirty {
@@ -471,7 +779,7 @@ impl Inner {
                 record.probe = read.probe;
                 continue;
             }
-            let next = FileVersion::disk(id, FileRev(old.rev.0.saturating_add(1)), &read);
+            let next = old.refreshed(FileRev(old.rev.0.saturating_add(1)), &read);
             state.snapshot.files.insert_mut(id, Arc::new(next));
             if let Some(spec) = package(id) {
                 state.snapshot.roots.insert_mut(spec.clone(), root);
@@ -480,21 +788,265 @@ impl Inner {
             changed = true;
             state.record(id, read);
         }
-        if changed {
+        let build = if changed {
             state.file_signals.notify();
             state.commit(rebuild)
         } else {
             state.build
-        }
+        };
+        (build, unsettled)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::project;
+    use super::super::tests::{project, txn};
     use super::*;
     use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
     use std::fs;
+    use std::io::Write;
+
+    fn modified(inner: &Inner, path: &Path) -> Batch {
+        let roots = WatchRoots::new(&inner.config.root, inner.packages.directories());
+        let kind = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        assert!(
+            inner
+                .events
+                .enqueue(&roots, Ok(Event::new(kind).add_path(path.to_owned())))
+        );
+        std::mem::take(&mut *inner.events.pending.lock())
+    }
+
+    #[test]
+    fn directory_rename_confirms_missing_descendants_without_file_backoff() -> Result<(), VfsError>
+    {
+        let (dir, vfs) = project("main");
+        let inner = &vfs.0;
+        let folder = dir.path().join("chapters");
+        let moved = dir.path().join("moved");
+        let chapter = folder.join("intro.typ");
+        fs::create_dir(&folder)?;
+        fs::write(&chapter, "intro")?;
+        let id = vfs.file_id(&chapter)?;
+        let retries = Mutex::new(HashMap::new());
+
+        fs::remove_file(&chapter)?;
+        let exact = modified(inner, &chapter);
+        let now = Instant::now();
+        let due = inner
+            .refresh_watch_with(&exact, &retries, now, |file, root, retry_missing| {
+                assert_eq!(file, id);
+                assert!(retry_missing);
+                inner.read_update(file, root, Some(retry_missing))
+            })
+            .ok_or(VfsError::NotOpen)?;
+        let parent_modify = modified(inner, &folder);
+        assert!(!parent_modify.matches_since(&inner.state.lock().records[&id].probe, 0));
+        assert_eq!(
+            inner.refresh_watch_with(&parent_modify, &retries, now, |_, _, _| {
+                panic!("metadata on a directory must not restart a file retry")
+            }),
+            Some(due)
+        );
+        assert_eq!(vfs.source(id)?.1.text(), "intro");
+
+        fs::rename(&folder, &moved)?;
+        let roots = WatchRoots::new(&inner.config.root, inner.packages.directories());
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(folder)
+            .add_path(moved);
+        assert!(inner.events.enqueue(&roots, Ok(rename)));
+        let batch = std::mem::take(&mut *inner.events.pending.lock());
+        assert!(batch.matches_since(&inner.state.lock().records[&id].probe, 0));
+        assert!(
+            inner
+                .refresh_watch_with(&batch, &retries, now, |file, root, retry_missing| {
+                    assert_eq!(file, id);
+                    assert!(!retry_missing);
+                    inner.read_update(file, root, Some(retry_missing))
+                })
+                .is_none()
+        );
+        assert!(matches!(vfs.source(id), Err(FileError::NotFound(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn native_watcher_publishes_the_final_atomic_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, vfs) = project("initial");
+        let guard = vfs.watch()?;
+        let surviving_guard = vfs.watch()?;
+        drop(guard);
+        let id = vfs.main();
+        let original = vfs.revision(id).ok_or(VfsError::NotOpen)?;
+        let signals = vfs.subscribe_file_state();
+        let path = dir.path().join("main.typ");
+        for text in ["first write", "second write", "final write"] {
+            let mut replacement = tempfile::NamedTempFile::new_in(dir.path())?;
+            replacement.write_all(text.as_bytes())?;
+            replacement.persist(&path)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            signals.recv_deadline(deadline)?;
+            let (rev, source) = vfs.source(id)?;
+            if source.text() == "final write" {
+                assert!(rev.0 > original.0);
+                assert!(!vfs.has_conflict(id));
+                break;
+            }
+        }
+        drop(surviving_guard);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_run_without_a_new_event_and_stop_at_the_cap() -> Result<(), VfsError> {
+        let (dir, vfs) = project("original");
+        let inner = &vfs.0;
+        let id = vfs.main();
+        let path = dir.path().join("main.typ");
+        let retries = Mutex::new(HashMap::new());
+        let batch = modified(inner, &path);
+        let signals = vfs.subscribe_file_state();
+        let empty = Batch::default();
+        let mut write_count = 0;
+        let mut next = Some(Instant::now());
+        for attempt in 0..=WATCH_RETRIES {
+            let due = next.ok_or(VfsError::NotOpen)?;
+            next = inner.refresh_watch_with(
+                if attempt == 0 { &batch } else { &empty },
+                &retries,
+                due,
+                |id, root, retry_missing| {
+                    DiskRead::read_with(inner, id, root, Some(retry_missing), |probe| {
+                        let bytes = probe.load();
+                        write_count += 1;
+                        fs::write(&path, "x".repeat(write_count))
+                            .expect("test file can be rewritten");
+                        bytes
+                    })
+                },
+            );
+            assert_eq!(vfs.source(id)?.1.text(), "original");
+            assert!(signals.is_empty());
+        }
+        assert_eq!(write_count, 3 * (usize::from(WATCH_RETRIES) + 1));
+        assert!(next.is_none() && retries.lock().is_empty());
+
+        // A new native input resets the cap. A final unstable read still
+        // recovers from its own deadline after the system goes quiet.
+        let mut changed_during_read = 0;
+        let deadline = inner
+            .refresh_watch_with(
+                &modified(inner, &path),
+                &retries,
+                Instant::now(),
+                |id, root, retry_missing| {
+                    DiskRead::read_with(inner, id, root, Some(retry_missing), |probe| {
+                        let bytes = probe.load();
+                        changed_during_read += 1;
+                        fs::write(&path, "settled ".repeat(changed_during_read))
+                            .expect("test file can be rewritten");
+                        bytes
+                    })
+                },
+            )
+            .ok_or(VfsError::NotOpen)?;
+        assert!(signals.is_empty());
+        let unrelated = modified(inner, &path.with_file_name("untracked.typ"));
+        assert!(
+            inner
+                .refresh_watch(&unrelated, &retries, deadline)
+                .is_none()
+        );
+        assert!(signals.try_recv().is_ok());
+        assert_eq!(vfs.source(id)?.1.text(), "settled settled settled ");
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_gap_preserves_dirty_baseline_then_confirms_real_deletion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, vfs) = project("baseline");
+        let inner = &vfs.0;
+        let id = vfs.main();
+        let path = dir.path().join("main.typ");
+        let signals = vfs.subscribe_file_state();
+        let retries = Mutex::new(HashMap::new());
+        let empty = Batch::default();
+        vfs.apply_edit(txn(id, 0, 0..0, "editor "))?;
+        while signals.try_recv().is_ok() {}
+        fs::remove_file(&path)?;
+        let mut next = inner.refresh_watch(&modified(inner, &path), &retries, Instant::now());
+        assert!(next.is_some());
+        assert!(signals.is_empty() && !vfs.has_conflict(id));
+        // Read-set validation can run after the batch has been drained.
+        for source in [UpdateSource::Internal, UpdateSource::Explicit] {
+            let root = inner.root(id);
+            let missing = DiskRead::read(inner, id, &root);
+            let (_, unsettled) =
+                inner.apply_updates(vec![(id, root, missing)], source, Some(&retries));
+            if source == UpdateSource::Explicit {
+                assert_eq!(unsettled.get(&id), Some(&true));
+            }
+            assert!(signals.is_empty() && !vfs.has_conflict(id));
+        }
+
+        fs::write(&path, "baseline")?;
+        assert!(
+            inner
+                .refresh_watch(&empty, &retries, next.ok_or(VfsError::NotOpen)?)
+                .is_none()
+        );
+        assert!(signals.is_empty() && !vfs.has_conflict(id));
+        assert_eq!(vfs.source(id)?.1.text(), "editor baseline");
+
+        fs::remove_file(&path)?;
+        next = inner.refresh_watch(&modified(inner, &path), &retries, Instant::now());
+        for retry in 0..WATCH_RETRIES {
+            assert!(signals.is_empty() && !vfs.has_conflict(id));
+            next = inner.refresh_watch(&empty, &retries, next.ok_or(VfsError::NotOpen)?);
+            assert_eq!(next.is_none(), retry + 1 == WATCH_RETRIES);
+        }
+        assert!(vfs.has_conflict(id));
+        assert!(signals.try_recv().is_ok());
+        fs::write(&path, "baseline")?;
+        vfs.rescan();
+        assert!(!vfs.has_conflict(id));
+        assert!(signals.try_recv().is_ok());
+        fs::remove_file(&path)?;
+        vfs.rescan();
+        assert!(vfs.has_conflict(id));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violation_recovers_on_the_watch_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (dir, vfs) = project("original");
+        let id = vfs.main();
+        let path = dir.path().join("main.typ");
+        let signals = vfs.subscribe_file_state();
+        fs::write(&path, "replacement")?;
+        let exclusive = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)?;
+        // Initial rescan encounters a real sharing violation. The write
+        // predates native registration, so only the retry can see its bytes.
+        let _guard = vfs.watch()?;
+        assert_eq!(vfs.source(id)?.1.text(), "original");
+        assert!(signals.is_empty());
+        drop(exclusive);
+        signals.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(vfs.source(id)?.1.text(), "replacement");
+        Ok(())
+    }
 
     #[test]
     fn native_tree_wakes_for_untracked_changes_even_with_a_full_subscriber()
@@ -565,6 +1117,42 @@ mod tests {
         assert!(batch(Event::new(rename).add_path(hidden).add_path(visible)).tree_changed);
     }
 
+    #[test]
+    fn shared_parent_metadata_churn_cannot_dirty_watched_inputs() {
+        let events = Events::default();
+        let project = Path::new("target/shared/busy/project");
+        let package = Path::new("target/shared/missing/cache");
+        let roots = WatchRoots::new(project, std::iter::once(package));
+        let ancestor = PathBuf::from("target/shared/busy");
+        let package_parent = PathBuf::from("target/shared/missing");
+        let plain = EventKind::Modify(ModifyKind::Any);
+        let before = events.sequence();
+        for path in [&ancestor, &package_parent] {
+            assert!(!events.enqueue(&roots, Ok(Event::new(plain).add_path(path.clone()))));
+        }
+        assert_eq!(events.sequence(), before);
+        let root = project.to_owned();
+        let child = project.join("notes.typ");
+        for path in [&root, &child] {
+            assert!(events.enqueue(&roots, Ok(Event::new(plain).add_path(path.clone()))));
+        }
+        for kind in [
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            EventKind::Remove(RemoveKind::Folder),
+        ] {
+            assert!(events.enqueue(
+                &roots,
+                Ok(Event::new(kind).add_path(package_parent.clone()))
+            ));
+        }
+        let pending = events.pending.lock();
+        assert!(!pending.paths.contains_key(&disk::key(&ancestor)));
+        for path in [root, child, package_parent] {
+            assert!(pending.paths.contains_key(&disk::key(&path)));
+        }
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn rename_aliases_and_package_ancestors_keep_their_watch_keys() -> io::Result<()> {
@@ -632,13 +1220,17 @@ mod tests {
         };
         assert!(event(root));
         fs::write(&notes, "changed")?;
-        let read = DiskRead::read_with(inner, main, &inner.root(main), |probe| {
+        let read = DiskRead::read_with(inner, main, &inner.root(main), None, |probe| {
             let bytes = probe.load();
             assert!(event(&notes));
             bytes
         });
         let verified = read.stable;
-        inner.apply_updates(vec![(main, inner.root(main), read)]);
+        inner.apply_updates(
+            vec![(main, inner.root(main), read)],
+            UpdateSource::Watch,
+            None,
+        );
         let batch = std::mem::take(&mut *inner.events.pending.lock());
         assert_eq!(inner.refresh_batch(&batch), build);
         assert!(verified);
@@ -648,13 +1240,17 @@ mod tests {
         // A genuinely overlapping main event is inconclusive, not a
         // transition to an error followed by a second transition to "Main".
         let path = dir.path().join("main.typ");
-        let torn = DiskRead::read_with(inner, main, &inner.root(main), |probe| {
+        let torn = DiskRead::read_with(inner, main, &inner.root(main), None, |probe| {
             let bytes = probe.load();
             assert!(event(&path));
             bytes
         });
         assert!(!torn.stable);
-        inner.apply_updates(vec![(main, inner.root(main), torn)]);
+        inner.apply_updates(
+            vec![(main, inner.root(main), torn)],
+            UpdateSource::Watch,
+            None,
+        );
         let batch = std::mem::take(&mut *inner.events.pending.lock());
         assert_eq!(inner.refresh_batch(&batch), build);
         assert!(Arc::ptr_eq(&original, &inner.current(main)));

@@ -2,7 +2,7 @@ use super::*;
 use std::fs;
 use std::io::Read;
 use std::path::Component;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use typst::diag::PackageError;
 use typst_syntax::{RootedPath, VirtualPath, VirtualRoot};
 
@@ -64,22 +64,22 @@ pub(super) fn rebase_project_alias(root: &Path, path: &Path) -> Result<PathBuf, 
 /// Canonicalize the nearest existing ancestor too. This protects new files
 /// below a symlink, and keeps missing paths addressable for create events.
 pub(super) fn contained(root: &Path, path: &Path) -> FileResult<PathBuf> {
-    canonical_with_missing(path, Some(root))
+    canonical_with_missing(path, Some(root)).map_err(|failure| failure.error)
 }
 
 /// Resolve aliases while preserving a missing suffix for disk events and roots.
 pub(super) fn canonical_missing(path: &Path) -> FileResult<PathBuf> {
-    canonical_with_missing(path, None)
+    canonical_with_missing(path, None).map_err(|failure| failure.error)
 }
 
-fn canonical_with_missing(path: &Path, root: Option<&Path>) -> FileResult<PathBuf> {
+fn canonical_with_missing(path: &Path, root: Option<&Path>) -> DiskResult<PathBuf> {
     let mut prefix = path;
     let mut tail = Vec::new();
     loop {
         match canonical_root(prefix) {
             Ok(mut real) => {
                 if root.is_some_and(|root| !real.starts_with(root)) {
-                    return Err(FileError::AccessDenied);
+                    return Err(FileError::AccessDenied.into());
                 }
                 for name in tail.into_iter().rev() {
                     real.push(name);
@@ -89,18 +89,65 @@ fn canonical_with_missing(path: &Path, root: Option<&Path>) -> FileResult<PathBu
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // A dangling link must never become a save target.
                 match prefix.components().as_path().symlink_metadata() {
-                    Ok(_) => return Err(FileError::AccessDenied),
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(FileError::AccessDenied.into());
+                    }
+                    // A normal entry appeared between the two probes.
+                    Ok(_) => return Err(DiskFailure::io(e, prefix)),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(FileError::from_io(e, prefix)),
+                    Err(e) => return Err(DiskFailure::io(e, prefix)),
                 }
                 if let Some(Component::Normal(name)) = prefix.components().next_back() {
                     tail.push(name);
                 } else {
-                    return Err(FileError::NotFound(path.to_owned()));
+                    return Err(DiskFailure::io(e, path));
                 }
                 prefix = prefix.parent().ok_or(FileError::AccessDenied)?;
             }
-            Err(e) => return Err(FileError::from_io(e, prefix)),
+            Err(e) => return Err(DiskFailure::io(e, prefix)),
+        }
+    }
+}
+
+type DiskResult<T> = Result<T, DiskFailure>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RetryKind {
+    Never,
+    Transient,
+    Missing,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct DiskFailure {
+    error: FileError,
+    retry: RetryKind,
+}
+
+impl DiskFailure {
+    fn io(error: io::Error, path: &Path) -> Self {
+        #[cfg(windows)]
+        let sharing_violation = matches!(error.raw_os_error(), Some(32 | 33));
+        #[cfg(not(windows))]
+        let sharing_violation = false;
+        let retry = match error.kind() {
+            io::ErrorKind::NotFound => RetryKind::Missing,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock => RetryKind::Transient,
+            _ if sharing_violation => RetryKind::Transient,
+            _ => RetryKind::Never,
+        };
+        Self {
+            error: FileError::from_io(error, path),
+            retry,
+        }
+    }
+}
+
+impl From<FileError> for DiskFailure {
+    fn from(error: FileError) -> Self {
+        Self {
+            error,
+            retry: RetryKind::Never,
         }
     }
 }
@@ -132,7 +179,7 @@ impl Stamp {
 pub(super) struct Probe {
     pub path: PathBuf,
     pub real: PathBuf,
-    stamp: FileResult<Stamp>,
+    stamp: DiskResult<Stamp>,
 }
 
 impl Probe {
@@ -141,14 +188,14 @@ impl Probe {
         let mut real = PathBuf::new();
         let stamp = (|| {
             let root = root.as_ref().map_err(Clone::clone)?;
-            path = id.vpath().realize(root)?;
-            real = contained(root, &path)?;
-            let meta = fs::metadata(&real).map_err(|e| FileError::from_io(e, &path))?;
+            path = id.vpath().realize(root).map_err(FileError::from)?;
+            real = canonical_with_missing(&path, Some(root))?;
+            let meta = fs::metadata(&real).map_err(|e| DiskFailure::io(e, &path))?;
             if meta.is_dir() {
-                return Err(FileError::IsDirectory);
+                return Err(FileError::IsDirectory.into());
             }
             if !meta.is_file() {
-                return Err(FileError::AccessDenied);
+                return Err(FileError::AccessDenied.into());
             }
             Ok(Stamp::new(&meta))
         })();
@@ -158,15 +205,18 @@ impl Probe {
     pub fn missing_package(&self) -> bool {
         matches!(
             self.stamp,
-            Err(FileError::Package(PackageError::NotFound(_)))
+            Err(DiskFailure {
+                error: FileError::Package(PackageError::NotFound(_)),
+                ..
+            })
         )
     }
 
-    pub fn load(&self) -> FileResult<Bytes> {
+    pub fn load(&self) -> DiskResult<Bytes> {
         self.stamp.as_ref().map_err(Clone::clone)?;
         fs::read(&self.real)
             .map(Bytes::new)
-            .map_err(|e| FileError::from_io(e, &self.path))
+            .map_err(|e| DiskFailure::io(e, &self.path))
     }
 }
 
@@ -247,6 +297,8 @@ pub(super) struct DiskRead {
     pub data: Option<Bytes>,
     pub digest: FileResult<blake3::Hash>,
     pub stable: bool,
+    pub sequence: u64,
+    pub exhausted: bool,
 }
 
 impl DiskRead {
@@ -260,54 +312,108 @@ impl DiskRead {
         assets: &Mutex<assets::Assets>,
     ) -> (Self, Option<Bytes>) {
         let mut read = Self::read(inner, id, root);
+        let fresh = read.detach_asset(id, assets);
+        (read, fresh)
+    }
+
+    pub fn detach_asset(&mut self, id: FileId, assets: &Mutex<assets::Assets>) -> Option<Bytes> {
         let mut fresh = None;
         if id.vpath().extension() != Some("typ")
-            && let Ok(hash) = read.digest
-            && let Some(data) = read.data.take()
+            && let Ok(hash) = self.digest
+            && let Some(data) = self.data.take()
         {
             assets.lock().insert(hash, &data);
             fresh = Some(data);
         }
-        (read, fresh)
+        fresh
+    }
+
+    pub fn is_text_payload(&self) -> bool {
+        self.data.as_ref().is_some_and(|data| {
+            let bytes = data.as_slice();
+            let mut sample = bytes;
+            !bytes.contains(&0)
+                && std::str::from_utf8(bytes).is_ok()
+                && matches!(
+                    inspect_prefix(&mut sample, bytes.len() as u64, u64::MAX),
+                    Ok(FileKindCheck::Text { .. })
+                )
+        })
     }
 
     pub fn read(inner: &Inner, id: FileId, root: &FileResult<PathBuf>) -> Self {
-        Self::read_with(inner, id, root, Probe::load)
+        Self::read_with(inner, id, root, None, Probe::load)
+    }
+
+    pub fn read_watch(
+        inner: &Inner,
+        id: FileId,
+        root: &FileResult<PathBuf>,
+        retry_missing: bool,
+    ) -> Self {
+        Self::read_with(inner, id, root, Some(retry_missing), Probe::load)
     }
 
     pub(super) fn read_with(
         inner: &Inner,
         id: FileId,
         root: &FileResult<PathBuf>,
-        mut load: impl FnMut(&Probe) -> FileResult<Bytes>,
+        watch: Option<bool>,
+        mut load: impl FnMut(&Probe) -> DiskResult<Bytes>,
     ) -> Self {
-        let mut probe = Probe::new(id, root);
-        // A file may be replaced while the handle is open. Do not publish a
-        // torn version. A continuously changing file forces another build.
-        for _ in 0..3 {
+        let mut delays = [10, 25, 50, 100].into_iter();
+        let mut unstable = 0;
+        let (probe, error, sequence, stable, exhausted) = loop {
             let seq = inner.events.sequence();
+            let probe = Probe::new(id, root);
             let data = load(&probe);
             let after = Probe::new(id, root);
+            let retry = [data.as_ref().err(), after.stamp.as_ref().err()]
+                .into_iter()
+                .flatten()
+                .find(|failure| {
+                    failure.retry == RetryKind::Transient
+                        || (watch == Some(true) && failure.retry == RetryKind::Missing)
+                });
+            if let Some(failure) = retry {
+                if let Some(delay) = delays.next() {
+                    std::thread::sleep(Duration::from_millis(delay));
+                    continue;
+                }
+                let error = failure.error.clone();
+                let stable =
+                    watch.is_none() && probe == after && !inner.events.changed_since(seq, &probe);
+                break (after, error, seq, stable, true);
+            }
+            // A file can be replaced while the handle is open. Recheck both
+            // its metadata and native events before accepting the payload.
             if probe == after && !inner.events.changed_since(seq, &probe) {
                 let digest = data
                     .as_ref()
                     .map(|bytes| blake3::hash(bytes.as_slice()))
-                    .map_err(Clone::clone);
+                    .map_err(|failure| failure.error.clone());
                 return Self {
                     probe,
                     data: data.ok(),
                     digest,
                     stable: true,
+                    sequence: seq,
+                    exhausted: false,
                 };
             }
-            probe = after;
-        }
-        let err = FileError::Other(Some("file changed during read".into()));
+            unstable += 1;
+            if unstable == 3 {
+                let error = FileError::Other(Some("file changed during read".into()));
+                break (after, error, seq, false, false);
+            }
+        };
         Self {
             probe,
             data: None,
-            digest: Err(err),
-            stable: false,
+            digest: Err(error),
+            stable,
+            sequence,
+            exhausted,
         }
     }
 }
@@ -333,5 +439,75 @@ impl Record {
             dirty: false,
             conflict: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::tests::project;
+
+    #[test]
+    fn retry_classification_preserves_io_and_logical_errors() {
+        let path = Path::new("file.typ");
+        for (kind, expected) in [
+            (io::ErrorKind::PermissionDenied, RetryKind::Transient),
+            (io::ErrorKind::WouldBlock, RetryKind::Transient),
+            (io::ErrorKind::NotFound, RetryKind::Missing),
+            (io::ErrorKind::InvalidData, RetryKind::Never),
+            (io::ErrorKind::Interrupted, RetryKind::Never),
+        ] {
+            assert_eq!(DiskFailure::io(kind.into(), path).retry, expected);
+        }
+        assert_eq!(
+            DiskFailure::from(FileError::AccessDenied).retry,
+            RetryKind::Never
+        );
+        #[cfg(windows)]
+        for code in [32, 33] {
+            assert_eq!(
+                DiskFailure::io(io::Error::from_raw_os_error(code), path).retry,
+                RetryKind::Transient,
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_retries_transient_errors_through_the_cap_but_skips_ordinary_missing() {
+        let (_dir, vfs) = project("main");
+        let id = vfs.main();
+        let inner = &vfs.0;
+        let root = inner.root(id);
+        let mut calls = 0;
+        let read = DiskRead::read_with(inner, id, &root, Some(false), |probe| {
+            calls += 1;
+            Err(DiskFailure::io(
+                io::ErrorKind::WouldBlock.into(),
+                &probe.path,
+            ))
+        });
+        assert_eq!(calls, 5);
+        assert!(read.exhausted && !read.stable);
+
+        calls = 0;
+        let read = DiskRead::read_with(inner, id, &root, None, |probe| {
+            calls += 1;
+            Err(DiskFailure::io(
+                io::ErrorKind::PermissionDenied.into(),
+                &probe.path,
+            ))
+        });
+        assert_eq!(calls, 5);
+        assert!(read.exhausted && read.stable);
+        assert_eq!(read.digest, Err(FileError::AccessDenied));
+
+        calls = 0;
+        let read = DiskRead::read_with(inner, id, &root, None, |probe| {
+            calls += 1;
+            Err(DiskFailure::io(io::ErrorKind::NotFound.into(), &probe.path))
+        });
+        assert_eq!(calls, 1);
+        assert!(read.stable);
+        assert!(matches!(read.digest, Err(FileError::NotFound(_))));
     }
 }

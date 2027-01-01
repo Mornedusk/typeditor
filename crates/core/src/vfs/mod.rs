@@ -76,6 +76,15 @@ pub enum FileKindCheck {
     Binary { bytes: u64 },
 }
 
+/// Clean text from one file revision and its validated disk digest.
+/// Together, `text.len()` and `digest` form the complete workbench disk stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadedFile {
+    pub rev: FileRev,
+    pub text: String,
+    pub digest: [u8; 32],
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum VfsError {
     #[error("invalid or uncontained project path: {0}")]
@@ -390,6 +399,30 @@ impl Vfs {
     pub fn source(&self, id: FileId) -> FileResult<(FileRev, Source)> {
         let version = self.0.current(id);
         Ok((version.rev, version.source(|hash| self.0.asset(id, hash))?))
+    }
+
+    /// Return a validated clean revision from memory without consulting the disk.
+    /// Materializing a refreshed source and copying its text can take time.
+    pub fn current_clean_snapshot(&self, id: FileId) -> Option<ReloadedFile> {
+        let (version, digest) = {
+            let state = self.0.state.lock();
+            let record = state.records.get(&id)?;
+            if record.dirty || record.conflict.is_some() {
+                return None;
+            }
+            // An unstable refresh leaves the preceding verified version intact.
+            let digest = *record.digest.as_ref().ok()?.as_bytes();
+            (state.snapshot.files.get(&id)?.clone(), digest)
+        };
+        if !version.has_text() {
+            return None;
+        }
+        let source = version.source(|_| Err(FileError::NotSource)).ok()?;
+        Some(ReloadedFile {
+            rev: version.rev,
+            text: source.text().to_owned(),
+            digest,
+        })
     }
 
     pub fn revision(&self, id: FileId) -> Option<FileRev> {

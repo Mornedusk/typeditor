@@ -6,7 +6,7 @@ output outside the project. Give heavy builds enough --settle-ms, then check
 the visible page numbers and surfaces before accepting the manifest.
 
 Windows uses Win32. macOS needs Accessibility and Screen Recording permission.
-Linux needs X11 (or Xvfb with Openbox), xdotool and ImageMagick import or scrot with -w.
+Linux needs X11 (or Xvfb with xfwm4), xdotool, xprop and ImageMagick import or scrot with -w.
 Window size is in logical pixels. Set GPUI_X11_SCALE_FACTOR for scaled X11 runs.
 Run the portable unit tests with python -m doctest scripts/capture_release_shots.py.
 """
@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import stat
@@ -39,6 +40,9 @@ DEFAULT_STATES = ("main", "thumbs_bottom", "settings")
 STATES = ("main", "page", "thumbs_bottom", "settings")
 PNG = b"\x89PNG\r\n\x1a\n"
 TIMEOUT = 30  # seconds, per desktop operation
+# PaneGrid's rail, split minimum and three gaps.
+PREVIEW_MIN_WIDTH = 42 + 400 + 320 + 3 * 6
+NO_FRAME_INSETS = (0, 0, 0, 0)
 
 
 def executable(name, system):
@@ -52,6 +56,10 @@ def parse_args(argv=None):
     >>> args = parse_args("--out-dir out --project a.typ --states settings page --target-page 13".split())
     >>> args.target_page, args.states, args.width, args.height, args.settle_ms
     (13, ('page', 'settings'), 1440, 900, 1800)
+    >>> args.require_x11_csd
+    False
+    >>> parse_args("--out-dir out --dry-run --require-x11-csd".split()).require_x11_csd
+    True
     """
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -66,6 +74,8 @@ def parse_args(argv=None):
     parser.add_argument("--width", type=int, default=1440)
     parser.add_argument("--height", type=int, default=900)
     parser.add_argument("--settle-ms", type=int, default=1800)
+    parser.add_argument("--require-x11-csd", action="store_true",
+                        help="wait for nonzero X11 client-side decoration insets")
     parser.add_argument("--dry-run", action="store_true", help="print a JSON plan without launching the app")
     args = parser.parse_args(argv)
     if not args.project and not args.dry_run:
@@ -77,7 +87,7 @@ def parse_args(argv=None):
     if args.target_page is not None and not 1 <= args.target_page <= 0xffffffff:
         parser.error("--target-page must be a positive u32")
     # Workbench window minimum, and PaneGrid's rail + split minimum for preview input.
-    minimum = 42 + 400 + 320 + 3 * 6 if {"page", "thumbs_bottom"}.intersection(args.states) else 510
+    minimum = PREVIEW_MIN_WIDTH if {"page", "thumbs_bottom"}.intersection(args.states) else 510
     if not (minimum <= args.width <= 32767 and 400 <= args.height <= 32767):
         parser.error(f"window must fit between {minimum}x400 and signed 16-bit desktop coordinates")
     if not 0 <= args.settle_ms <= 0x7fffffff:
@@ -191,7 +201,7 @@ def encode_png(width, height, bgra):
             + png_chunk(b"IEND", b""))
 
 
-def verify_x11_png(data, expected):
+def verify_x11_png(data, expected, frame_edges=(0, 0)):
     r"""Check ImageMagick PNG24 or scrot RGB(A)8 output before publishing it.
 
     >>> data = encode_png(2, 1, bytes.fromhex("0000ff00 ff0000ff"))
@@ -202,6 +212,11 @@ def verify_x11_png(data, expected):
     ValueError: blank X11 capture
     >>> border = bytes.fromhex("ffffffff") * 8
     >>> verify_x11_png(encode_png(32, 1, border + bytes(64) + border), (32, 1))
+    Traceback (most recent call last):
+    ...
+    ValueError: blank X11 capture
+    >>> shadow = bytes.fromhex("444444ff") * 12
+    >>> verify_x11_png(encode_png(48, 1, shadow + bytes(96) + shadow), (48, 1), (12, 12))
     Traceback (most recent call last):
     ...
     ValueError: blank X11 capture
@@ -285,9 +300,15 @@ def verify_x11_png(data, expected):
             or len(rows) != height * stride or max(rows[::stride]) > 4):
         raise ValueError("invalid PNG scanlines")
 
-    # Undo PNG filters only until we find visible contrast. Ignore the same
-    # eight-pixel border as on Windows, plus the title and status bar regions.
-    edge = min(8, width // 4)
+    # Undo PNG filters only until we find visible contrast. Skip the client
+    # frame, the eight-pixel edge margin and the title and status bar regions.
+    frame_left, frame_right = frame_edges
+    inner_width = width - frame_left - frame_right
+    if inner_width <= 0:
+        raise ValueError("X11 frame insets leave no visible capture width")
+    edge = min(8, inner_width // 4)
+    start_column = (frame_left + edge) * channels
+    end_column = (width - frame_right - edge) * channels
     above = bytes(stride - 1)
     first = None
     for y in range(height - height // 4):
@@ -312,7 +333,7 @@ def verify_x11_png(data, expected):
                 row[i] = (value + predictor) & 255
         above = row
         if y >= height // 4:
-            for i in range(edge * channels, (width - edge) * channels, channels):
+            for i in range(start_column, end_column, channels):
                 if channels == 4 and not row[i + 3]:
                     continue
                 if first is None:
@@ -356,6 +377,50 @@ def unix_process(command, env):
                         raise
         finally:
             proc.wait(timeout=TIMEOUT)
+
+
+def x11_frame_insets(output, scale):
+    """Return logical left, right, top and bottom insets from xprop output.
+
+    >>> x11_frame_insets("", 1)
+    (0, 0, 0, 0)
+    >>> for missing in ("not found", "no such atom on any window"):
+    ...     for suffix in ("", "."):
+    ...         assert x11_frame_insets(f"_GTK_FRAME_EXTENTS:  {missing}{suffix}", 1) == (0, 0, 0, 0)
+    >>> prop = "_GTK_FRAME_EXTENTS(CARDINAL) = "
+    >>> x11_frame_insets(prop + "0, 0, 0, 0", 2)
+    (0, 0, 0, 0)
+    >>> x11_frame_insets(prop + "20, 20, 20, 20", 1)
+    (21.0, 21.0, 21.0, 21.0)
+    >>> x11_frame_insets(prop + "20, 20, 20, 20", 2)
+    (11.0, 11.0, 11.0, 11.0)
+    >>> x11_frame_insets(prop + "40, 40, 40, 40", 2)
+    (21.0, 21.0, 21.0, 21.0)
+    >>> x11_frame_insets(prop + "20, 0, 12, 8", 2)
+    (11.0, 0, 7.0, 5.0)
+    >>> for malformed in (prop + "20, 20, 20", prop + "-1, 0, 0, 0",
+    ...                   prop + "4294967296, 0, 0, 0", prop + "0, 0, 0, 0, 0",
+    ...                   prop + "20px, 0, 0, 0", "_GTK_FRAME_EXTENTS(INTEGER) = 0, 0, 0, 0"):
+    ...     try:
+    ...         x11_frame_insets(malformed, 1)
+    ...     except ValueError as error:
+    ...         assert "invalid _GTK_FRAME_EXTENTS" in str(error)
+    ...     else:
+    ...         raise AssertionError(malformed)
+    """
+    output = output.strip()
+    if not output or re.fullmatch(r"_GTK_FRAME_EXTENTS:\s*(?:not found|no such atom on any window)\.?", output):
+        return NO_FRAME_INSETS
+    name, _, values = output.partition("=")
+    values = [value.strip() for value in values.split(",")]
+    if (name.strip() != "_GTK_FRAME_EXTENTS(CARDINAL)" or len(values) != 4
+            or any(not re.fullmatch(r"[0-9]+", value) for value in values)):
+        raise ValueError(f"invalid _GTK_FRAME_EXTENTS: {output!r}")
+    pixels = tuple(map(int, values))
+    if max(pixels) > 0xffffffff:
+        raise ValueError(f"invalid _GTK_FRAME_EXTENTS: {output!r}")
+    # WindowBorder adds one logical pixel of border to each untiled shadow edge.
+    return tuple(value / scale + 1 if value else 0 for value in pixels)
 
 
 def valid_x11_click(window, target, size, loc, root_point, screen, client_point, path):
@@ -407,8 +472,8 @@ class X11:
     process = staticmethod(unix_process)
 
     def __init__(self, env):
-        if not env.get("DISPLAY") or not shutil.which("xdotool"):
-            raise RuntimeError("Linux capture needs DISPLAY (X11/Xvfb) and xdotool")
+        if not env.get("DISPLAY") or not shutil.which("xdotool") or not shutil.which("xprop"):
+            raise RuntimeError("Linux capture needs DISPLAY (X11/Xvfb), xdotool and xprop")
         self.tool = shutil.which("import") or shutil.which("scrot")
         if not self.tool:
             raise RuntimeError("install ImageMagick import or scrot with window support")
@@ -517,12 +582,7 @@ class X11:
             return max(sizes, key=sizes.get, default=None)
 
         self.window = wait_for(find, f"no mapped X11 workbench for PID {pid}")
-        run("xdotool", "windowsize", self.window, str(w), str(h),
-            "windowmove", self.window, "0", "0", "windowraise", self.window)
-        # Ask the EWMH window manager first. Bare Xvfb needs XSetInputFocus.
-        if sp.run(["xdotool", "windowactivate", self.window], timeout=TIMEOUT).returncode:
-            run("xdotool", "windowfocus", self.window)
-        _, self.screen = wait_for(self._ready, f"X11 workbench did not receive focus at {w}x{h}")
+        _, self.screen = self._geometry(self.window)
         with self._display() as (xlib, display):
             screen_count = bind(xlib, "XScreenCount", ct.c_int, ct.c_void_p)
             root_window = bind(xlib, "XRootWindow", ct.c_ulong, ct.c_void_p, ct.c_int)
@@ -532,13 +592,21 @@ class X11:
             if not 0 <= self.screen < screen_count(display):
                 raise RuntimeError(f"invalid X11 screen {self.screen} for client {self.window}")
             self.root = root_window(display, self.screen)
+            (screen_w, screen_h), _ = self._geometry(str(self.root))
+            # A reparenting WM can place the shadow outside the root if moved to (0, 0).
+            run("xdotool", "windowsize", self.window, str(w), str(h), "windowmove", self.window,
+                str(max(0, (screen_w - w) // 2)), str(max(0, (screen_h - h) // 2)),
+                "windowraise", self.window)
+            # Ask the EWMH window manager first. Bare Xvfb needs XSetInputFocus.
+            if sp.run(["xdotool", "windowactivate", self.window], timeout=TIMEOUT).returncode:
+                run("xdotool", "windowfocus", self.window)
+            wait_for(self._ready, f"X11 workbench did not receive focus at {w}x{h}")
             x, y, child = ct.c_int(), ct.c_int(), ct.c_ulong()
             # Translate the client origin directly, even if the pointer is on another screen.
             if not translate(display, int(self.window), self.root, 0, 0,
                              ct.byref(x), ct.byref(y), ct.byref(child)):
                 raise RuntimeError(f"could not translate X11 client {self.window} to root {self.root}")
             left, top = x.value, y.value
-        (screen_w, screen_h), _ = self._geometry(str(self.root))
         if not (0 <= left <= screen_w - w and 0 <= top <= screen_h - h):
             raise RuntimeError(f"X11 client {self.window} at ({left}, {top}) size {self.expected} "
                                f"does not fit root {self.root} size {(screen_w, screen_h)}")
@@ -554,6 +622,20 @@ class X11:
     def check(self):
         if not self._ready():
             raise RuntimeError("Typeditor lost X11 focus, changed owner or resized")
+
+    def frame_insets(self, required):
+        def probe():
+            self.check()
+            insets = x11_frame_insets(run("xprop", "-id", self.window, "_GTK_FRAME_EXTENTS"), self.scale)
+            return insets if not required or any(insets) else None
+
+        if required:
+            w, h = self.expected
+            self.insets = wait_for(probe, f"--require-x11-csd: X11 client {self.window} at {w}x{h} "
+                                          "did not publish nonzero _GTK_FRAME_EXTENTS")
+        else:
+            self.insets = probe()
+        return self.insets
 
     def click(self, x, y):
         px, py = round(x * self.scale), round(y * self.scale)
@@ -598,7 +680,8 @@ class X11:
                 "png24:" + str(path))
         else:
             run(self.tool, "-w", self.window, str(path))
-        verify_x11_png(path.read_bytes(), self.expected)
+        frame_edges = tuple(round(value * self.scale) for value in self.insets[:2])
+        verify_x11_png(path.read_bytes(), self.expected, frame_edges)
 
 
 class Mac:
@@ -894,7 +977,6 @@ def preview_toolbar(width, scale):
     def snap(value):
         return math.floor(value * scale + 0.5) / scale  # PaneGrid::snap_edges
 
-    width = round(width * scale) / scale  # actual client width after attach()
     # shell/pane_grid.rs: 42 rail, pinned sidebar if it fits and three 6px gaps.
     available = width - 42 - 3 * 6
     room = available - 400 - 320 - 6
@@ -951,25 +1033,73 @@ def page_field(width, scale=1):
     return x + (left + right) / 2, y
 
 
-def transition(desktop, args, state):
+def preview_targets(width, height, scale, insets):
+    """Return logical client coordinates for the page field, toggle and scrollbar.
+
+    >>> preview_targets(1440, 900, 1, NO_FRAME_INSETS)
+    ((939.0, 63.0), (887.0, 63.0), (1423.0, 861))
+    >>> preview_targets(1440, 900, 1, (21, 21, 21, 21))
+    ((939.0, 84.0), (887.0, 84.0), (1402.0, 840.0))
+    >>> preview_targets(1440, 900, 2, (11, 0, 7, 5))
+    ((944.5, 70.0), (892.5, 70.0), (1423.0, 856.0))
+    >>> preview_targets(822, 900, 1, (21, 21, 21, 21))  # inner width 780
+    ((521.0, 84.0), (495.0, 84.0), (784.0, 840.0))
+    >>> preview_targets(1011, 900, 1, (21, 21, 21, 21))  # inner width 969
+    ((601.0, 84.0), (549.0, 84.0), (973.0, 840.0))
+    >>> preview_targets(1012, 900, 1, (21, 21, 21, 21))  # inner width 970 fits the dock
+    ((711.0, 84.0), (685.0, 84.0), (974.0, 840.0))
+    >>> preview_targets(821, 900, 1, (21, 21, 21, 21))
+    Traceback (most recent call last):
+    ...
+    ValueError: X11 CSD leaves 779px of inner width, below the 780px preview minimum
+    >>> preview_targets(1440, 900, 1, (0, 0, 0, 875))
+    Traceback (most recent call last):
+    ...
+    ValueError: 25px of inner height cannot fit the preview controls
+    >>> preview_targets(1440, 900, 1, (0, 0, 0, 800))
+    Traceback (most recent call last):
+    ...
+    ValueError: 100px of inner height cannot fit the preview controls
+    """
+    left, right, top, bottom = insets
+    inner_width = round(width * scale) / scale - left - right
+    if any(insets):
+        if inner_width < PREVIEW_MIN_WIDTH:
+            raise ValueError(f"X11 CSD leaves {inner_width:g}px of inner width, "
+                             f"below the {PREVIEW_MIN_WIDTH}px preview minimum")
+        width = inner_width
+        height = round(height * scale) / scale - top - bottom
+
+    page_x, page_y = page_field(inner_width, scale)
+    toggle_x, toggle_y = preview_toggle(inner_width, scale)
+    # viewport.rs insets the paper one gap inside the preview island. Hit just
+    # inside the track bottom, within half the minimum 28px thumb.
+    track_x = width - 2 * 6 - 10 / 2
+    track_y = height - 26 - 3 - 6 - 4
+    if track_y <= page_y:
+        raise ValueError(f"{height:g}px of inner height cannot fit the preview controls")
+    return ((left + page_x, top + page_y), (left + toggle_x, top + toggle_y),
+            (left + track_x, top + track_y))
+
+
+def transition(desktop, args, state, insets):
+    if state == "settings":
+        desktop.key("settings")
+        return
+    page, toggle, bottom = preview_targets(args.width, args.height, desktop.scale or 1, insets)
     if state == "page":
         # PreviewCanvas::edit focuses the new InputState and selects all digits.
-        desktop.click(*page_field(args.width, desktop.scale or 1))
+        desktop.click(*page)
         time.sleep(0.16)  # one full UI transition before typing into the new input
         for digit in str(args.target_page):
             desktop.key(digit)
         desktop.key("Return")
-    elif state == "thumbs_bottom":
-        desktop.click(*preview_toggle(args.width, desktop.scale or 1))
+    else:
+        desktop.click(*toggle)
         time.sleep(0.16)
         desktop.key("End")  # top of the last page, not necessarily bottom
         time.sleep(0.16)
-        # viewport.rs: paper is inset one more gap inside the preview island.
-        track = args.width - 2 * 6 - 10 / 2
-        # Just inside the track bottom, within half the minimum 28px thumb.
-        desktop.click(track, args.height - 26 - 3 - 6 - 4)
-    elif state == "settings":
-        desktop.key("settings")
+        desktop.click(*bottom)
 
 
 def launch_command(args):
@@ -1036,8 +1166,10 @@ def capture_theme(args, system, theme, shots):
             time.sleep(args.settle_ms / 1000)
             for shot in shots:
                 state = shot["state"]
+                # Read after settling because GPUI publishes frame extents while rendering.
+                insets = desktop.frame_insets(args.require_x11_csd) if system == "Linux" else NO_FRAME_INSETS
                 if state != "main":
-                    transition(desktop, args, state)
+                    transition(desktop, args, state, insets)
                     time.sleep(args.settle_ms / 1000)
                 path = root / shot["file"]
                 desktop.capture(path)
@@ -1069,6 +1201,8 @@ def audit(args):
     system = platform.system()
     if system not in ("Windows", "Linux", "Darwin"):
         raise ValueError(f"unsupported OS: {system}")
+    if args.require_x11_csd and system != "Linux":
+        raise ValueError("--require-x11-csd is supported only on Linux")
     args.binary = args.binary.expanduser().resolve(strict=True)
     name = executable("tinymist", system)
     sidecar = args.binary.with_name(name)

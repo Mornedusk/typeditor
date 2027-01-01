@@ -102,7 +102,8 @@ jobs:
             libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libfontconfig1-dev libvulkan-dev pkg-config libssl-dev \
             libgtk-3-dev xvfb xauth mesa-vulkan-drivers vulkan-tools \
-            openbox x11-utils xdotool imagemagick fonts-dejavu-core fonts-noto-cjk
+            xfwm4 dbus-daemon python3-xlib x11-utils xdotool imagemagick \
+            fonts-dejavu-core fonts-noto-cjk
       - name: Build bundled Tinymist and Typeditor
         run: |
           sh scripts/build-tinymist.sh --out-dir target/release
@@ -136,21 +137,53 @@ jobs:
       - name: Capture both themes on X11
         shell: bash
         run: |
-          xvfb-run -a -s "-screen 0 1920x1080x24" bash -euo pipefail <<'BASH'
+          xvfb-run -a -s "-screen 0 1920x1080x24" dbus-run-session -- bash -euo pipefail <<'BASH'
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
           mkdir -m 700 "$XDG_RUNTIME_DIR"
-          openbox --sm-disable &
+          xfwm4 --compositor=on --vblank=off &
           wm=$!
-          trap 'kill "$wm"; wait "$wm"' EXIT
-          # Use the same readiness deadline and poll interval as the capture script.
-          until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id #'; do
-            kill -0 "$wm"
-            if (( SECONDS >= 30 )); then
-              echo "::error::Openbox did not register with Xvfb"
-              exit 1
-            fi
-            sleep 0.05
-          done
+          trap 'kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true' EXIT
+          if ! /usr/bin/python3 -B - "$wm" <<'PY'
+          import os
+          import sys
+
+          from Xlib import Xatom, display
+          from scripts.capture_release_shots import TIMEOUT, wait_for
+
+          wm_pid = int(sys.argv[1])
+          connection = display.Display()
+          root = connection.screen().root
+          wm_check_atom = connection.intern_atom("_NET_SUPPORTING_WM_CHECK")
+          supported_atom = connection.intern_atom("_NET_SUPPORTED")
+          gtk_extents_atom = connection.intern_atom("_GTK_FRAME_EXTENTS")
+          compositor_atom = connection.intern_atom("_NET_WM_CM_S0")
+
+          def ready():
+              try:
+                  os.kill(wm_pid, 0)
+              except ProcessLookupError:
+                  sys.exit("::error::xfwm4 exited before X11 CSD was ready")
+
+              wm_check = root.get_full_property(wm_check_atom, Xatom.WINDOW)
+              supported = root.get_full_property(supported_atom, Xatom.ATOM)
+              owner = connection.get_selection_owner(compositor_atom)
+              if (wm_check and wm_check.format == 32 and len(wm_check.value) == 1
+                      and wm_check.value[0] and supported and supported.format == 32
+                      and gtk_extents_atom in supported.value and owner):
+                  return wm_check.value[0], owner.id
+
+          try:
+              wm_xid, compositor_xid = wait_for(ready, "xfwm4 did not provide X11 CSD")
+          except TimeoutError as exc:
+              owner = connection.get_selection_owner(compositor_atom)
+              sys.exit(f"::error::{exc} within {TIMEOUT} s (_NET_WM_CM_S0 owner={owner.id if owner else 0:#x})")
+          print(f"X11 CSD ready: _NET_SUPPORTING_WM_CHECK={wm_xid:#x}, "
+                f"_GTK_FRAME_EXTENTS supported, _NET_WM_CM_S0 owner={compositor_xid:#x}")
+          PY
+          then
+            xprop -root _NET_SUPPORTING_WM_CHECK _NET_SUPPORTED || true
+            exit 1
+          fi
 
           if ! vulkaninfo --summary | grep -E 'deviceType.*(DISCRETE|INTEGRATED|VIRTUAL)_GPU'; then
             lvp=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
@@ -163,7 +196,7 @@ jobs:
           python3 -B scripts/capture_release_shots.py \
             --project "$RUNNER_TEMP/ci-fixture/main.typ" --out-dir "$RUNNER_TEMP/linux-ui-shots" \
             --themes dark light --states main page thumbs_bottom settings \
-            --target-page 6 --width 1440 --height 900 --settle-ms 4000
+            --target-page 6 --width 1440 --height 900 --settle-ms 4000 --require-x11-csd
           BASH
 
           cd "$RUNNER_TEMP/linux-ui-shots"

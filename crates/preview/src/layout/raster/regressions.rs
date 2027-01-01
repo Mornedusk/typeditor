@@ -137,7 +137,7 @@ fn row_resampling_matches_full_image_filters_and_alpha() {
         (41, 59, FilterType::Lanczos3),
     ] {
         let nearest = matches!(filter, FilterType::Nearest);
-        let actual = frame::resize(&source, w, h, nearest, &false.into()).unwrap();
+        let actual = resample::resize(&source, w, h, nearest, &false.into()).unwrap();
         let reference = source.resize_exact(w, h, filter).into_rgba8();
         for (pixel, expected) in actual.pixels().iter().zip(reference.pixels()) {
             let [r, g, b, a] = expected.0;
@@ -147,7 +147,7 @@ fn row_resampling_matches_full_image_filters_and_alpha() {
                 "{filter:?}"
             );
         }
-        assert!(frame::resize(&source, w, h, nearest, &true.into()).is_none());
+        assert!(resample::resize(&source, w, h, nearest, &true.into()).is_none());
     }
 }
 
@@ -367,7 +367,7 @@ fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
         };
         let cancel = AtomicBool::new(false);
         let (started, observed) = crossbeam_channel::bounded(0);
-        frame::STROKE_STARTED.set(Some(started));
+        stroke::STROKE_STARTED.set(Some(started));
         std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
                 observed.recv_timeout(Duration::from_secs(5)).unwrap();

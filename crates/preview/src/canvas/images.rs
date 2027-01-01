@@ -1,11 +1,11 @@
 use super::*;
 use crate::contracts::{BgraBuffer, RasterKey, TileRect};
-use crate::layout::{PixelSource, UPLOAD_LIMIT};
+use crate::layout::{PixelSource, UPLOAD_LIMIT, overlaps, scaled_rect};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 pub(super) const UPLOAD_CUTOFF: Duration = Duration::from_micros(1200);
 const PROMOTE_LIMIT: usize = 8 << 20;
@@ -147,24 +147,139 @@ impl Drawn {
 #[derive(Default)]
 pub(super) struct Images {
     resident: FxHashMap<RasterKey, Resident>,
-    pub shown: FxHashMap<u32, Drawn>,
+    shown: FxHashMap<u32, Drawn>,
     // Keys only. The strip never extends the lifetime of a retired image.
-    pub strip: FxHashMap<u32, RasterKey>,
-    pub superseded: Vec<RasterKey>,
-    pub retiring: Vec<RasterKey>,
+    strip: FxHashMap<u32, RasterKey>,
+    superseded: Vec<RasterKey>,
+    retiring: Vec<RasterKey>,
     frame: u64,
     upload_time: Duration,
-    pub uploaded: usize,
-    pub deferred: bool,
-    pub low: bool,
+    uploaded: usize,
+    deferred: bool,
+    low: bool,
 }
 
 impl Images {
     pub fn clear_frame(&mut self) {
         self.shown.clear();
-        self.strip.clear();
+        self.clear_thumbnails();
         self.low = false;
         self.deferred = false;
+    }
+
+    pub fn page_draw(&self, page: u32) -> Option<&Drawn> {
+        self.shown.get(&page)
+    }
+
+    pub fn take_page_draw(&mut self, page: u32) -> Option<Drawn> {
+        self.shown.remove(&page)
+    }
+
+    pub fn record_page_draw(&mut self, page: u32, drawn: Drawn) {
+        if !drawn.keys.is_empty() {
+            self.shown.insert(page, drawn);
+        }
+    }
+
+    /// Pin compatible backing intersecting the viewport before pump can admit
+    /// work for the new publication.
+    pub fn retain_shown(
+        &mut self,
+        engine: &mut RenderEngine,
+        nav: &Navigation,
+        visible: &Range<usize>,
+        origin: (f64, f64),
+        paper: PaperColorMode,
+    ) {
+        let view = nav.view;
+        let scale = nav.scale;
+        let density = (view.scale() * scale) as f32;
+        self.shown.retain(|&page, drawn| {
+            let index = page as usize - 1;
+            if !visible.contains(&index) {
+                return false;
+            }
+            let Some(device) = nav.layout.device_page(index, view, scale, origin) else {
+                return false;
+            };
+            if !drawn.compatible(density, paper, device.full) {
+                return false;
+            }
+            let Some(region) = device.intersection(view, scale) else {
+                return false;
+            };
+            let mut kept = SmallVec::new();
+            for &key in &drawn.keys {
+                let rect = scaled_rect(key.tile_rect, drawn.source(key), device.full);
+                if overlaps(rect, region) && !engine.is_thumbnail(key) && engine.pin(key) {
+                    kept.push(key);
+                }
+            }
+            drawn.keys = kept;
+            !drawn.keys.is_empty()
+        });
+    }
+
+    pub fn mark_superseded(&mut self, keys: impl IntoIterator<Item = RasterKey>) {
+        self.superseded.extend(keys);
+    }
+
+    pub fn thumbnail(&self, page: u32) -> Option<RasterKey> {
+        self.strip.get(&page).copied()
+    }
+
+    pub fn take_thumbnail(&mut self, page: u32) -> Option<RasterKey> {
+        self.strip.remove(&page)
+    }
+
+    pub fn record_thumbnail(
+        &mut self,
+        page: u32,
+        previous: Option<RasterKey>,
+        key: RasterKey,
+        engine: &RenderEngine,
+    ) {
+        self.strip.insert(page, key);
+        if let Some(old) = previous
+            && old != key
+            && engine.is_thumbnail(old)
+        {
+            self.mark_superseded([old]);
+        }
+    }
+
+    pub fn retain_thumbnails(&mut self, pages: usize) {
+        self.strip.retain(|&page, _| page as usize <= pages);
+    }
+
+    pub fn clear_thumbnails(&mut self) {
+        self.strip.clear();
+    }
+
+    pub fn uploaded(&self) -> usize {
+        self.uploaded
+    }
+
+    pub fn deferred(&self) -> bool {
+        self.deferred
+    }
+
+    pub fn low(&self) -> bool {
+        self.low
+    }
+
+    pub fn mark_low(&mut self) {
+        self.low = true;
+    }
+
+    #[cfg(test)]
+    pub fn retiring(&self) -> &[RasterKey] {
+        &self.retiring
+    }
+
+    #[cfg(test)]
+    pub fn thumbnail_pages(&self) -> impl Iterator<Item = u32> + '_ {
+        self.strip.keys().copied()
     }
 
     #[cfg(test)]

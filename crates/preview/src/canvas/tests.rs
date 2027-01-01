@@ -126,12 +126,64 @@ pub(super) mod compile_status {
         frame(visual);
         visual.update(|_, cx| {
             let view = canvas.read(cx);
-            assert!(!view.redraw && view.wake.is_none());
+            assert!(!view.session.redraw && view.session.wake.is_none());
             assert_eq!(view.compile.progress_at(&view.builds), None);
         });
         for _ in 0..240 {
             assert_eq!(frame(visual), 0);
         }
+    }
+
+    #[test]
+    fn clearing_publication_resets_the_session_and_invalidates_work() {
+        let (mut app, _visual, canvas) = pending();
+        canvas.update(&mut app, |view, cx| {
+            let snapshot = snapshot();
+            view.queue(snapshot.clone());
+            let book = Book::new(snapshot);
+            let area = Viewport {
+                width: 400.,
+                height: 300.,
+                ..Default::default()
+            };
+            let anchor = book.layout.anchor(area, 35., 45.).unwrap();
+            view.session.prepared = Some(Book::new(book.snapshot.clone()));
+            view.session.restore = Some((view.nav.epoch, anchor, [3; 32]));
+            view.session.last_demand = Some((view.nav.epoch, true));
+            view.session.redraw = true;
+            view.waiting();
+            view.set_compile_deferred(true, cx);
+            view.session.wake = Some((
+                u64::MAX,
+                cx.spawn(async |_, _| std::future::pending::<()>().await),
+            ));
+            view.nav.replace(book.layout.clone(), None, None);
+            view.book = Some(book);
+            view.set_thumbnails(true);
+            view.command(PreviewCommand::SetPaper(PaperColorMode::DarkPaper));
+            assert_eq!(view.current_page(), Some(1));
+            let prepare_id = view.prepare_id;
+            let query_id = view.query_id;
+
+            view.publish(None);
+
+            assert!(view.session.queued.is_none());
+            assert!(view.session.prepared.is_none());
+            assert!(view.session.restore.is_none());
+            assert!(view.session.last_demand.is_none());
+            assert!(view.session.notice.is_none());
+            assert!(view.session.wake.is_none());
+            assert!(!view.session.redraw);
+            assert_eq!(view.prepare_id, prepare_id.wrapping_add(1));
+            assert_eq!(view.query_id, query_id.wrapping_add(1));
+            assert_eq!(view.displayed_build(), None);
+            assert_eq!(view.builds.wanted, None);
+            assert_eq!(view.builds.success, None);
+            assert_eq!(view.current_page(), None);
+            assert!(!view.thumbnails());
+            assert_eq!(view.paper(), PaperColorMode::DarkPaper);
+            assert!(view.compile.deferred);
+        });
     }
 
     #[test]
@@ -272,13 +324,13 @@ pub(super) mod compile_status {
                 view.close(window, cx);
                 assert_eq!(view.stats().resident_cpu, 0);
                 assert!(view.stats().retiring > 0);
-                assert!(view.images.retiring.is_empty());
+                assert!(view.images.retiring().is_empty());
             });
         });
         idle(&mut visual, &canvas);
         app.executor().advance_clock(Duration::from_millis(10));
         visual.run_until_parked();
-        visual.update(|_, cx| assert_eq!(canvas.read(cx).images.retiring.len(), count));
+        visual.update(|_, cx| assert_eq!(canvas.read(cx).images.retiring().len(), count));
         assert_eq!(frame(&mut visual), 0);
     }
 
@@ -332,7 +384,7 @@ pub(super) mod compile_status {
         });
         let point = app.read(|cx| {
             let v = canvas.read(cx);
-            assert!(v.images.shown[&1].inherited);
+            assert!(v.images.page_draw(1).unwrap().inherited);
             assert_eq!(v.images.shown_pixel(1), Some([225, 100, 25, 255]));
             let origin = v.area.paper.origin;
             let page = v
@@ -439,7 +491,7 @@ pub(super) mod compile_status {
             view.ide = Arc::new(TestIde {
                 click: Some((recovery.id, recovery.sequence, location.clone())),
             });
-            let drawn = &view.images.shown[&1];
+            let drawn = view.images.page_draw(1).unwrap();
             assert!(drawn.keys[0].tile_rect.width > drawn.full.width);
             let origin = view.area.paper.origin;
             let page = view
@@ -491,7 +543,7 @@ pub(super) mod compile_status {
         });
         frame(&mut visual);
         canvas.update(&mut app, |view, cx| {
-            assert!(view.images.shown[&1].inherited);
+            assert!(view.images.page_draw(1).unwrap().inherited);
             assert!(!view.builds.current(recovery.id));
             view.click(
                 PagePosition {
@@ -506,7 +558,7 @@ pub(super) mod compile_status {
         });
         wait_for(&mut visual, &canvas, |view| {
             view.nav.beacon.is_some_and(|b| {
-                view.images.shown[&1].inherited
+                view.images.page_draw(1).unwrap().inherited
                     && view.nav.next_wake(b.started_at_ms) == Some(b.started_at_ms + 950)
             })
         });
@@ -524,7 +576,10 @@ pub(super) mod compile_status {
         canvas.update(&mut app, |view, cx| {
             view.command(PreviewCommand::Beacon(mark(1)));
             assert!(!view.beacon_active());
-            assert!(matches!(view.notice, Some((TextKey::WaitingForLayout, _))));
+            assert!(matches!(
+                view.session.notice,
+                Some((TextKey::WaitingForLayout, _))
+            ));
             view.publish(Some(doc.clone()));
             cx.notify();
         });
@@ -620,7 +675,7 @@ pub(super) mod compile_status {
             cx.notify();
         });
         wait_for(&mut visual, &canvas, |v| {
-            v.images.shown.contains_key(&1) && !v.engine.pending()
+            v.images.page_draw(1).is_some() && !v.engine.pending()
         });
         let (thumb, bottom, before) = app.read(|cx| {
             let v = canvas.read(cx);
@@ -653,12 +708,12 @@ pub(super) mod compile_status {
             assert!(textures.len() > uploaded);
             assert!(textures.iter().all(|img| window.has_image_atlas_entry(img)));
             assert_eq!(v.images.pixel(key), Some([225, 100, 25, 255]));
-            assert_eq!(v.images.deferred, !v.images.warm(key));
+            assert_eq!(v.images.deferred(), !v.images.warm(key));
             if warm {
                 assert_eq!(v.last_upload_bytes(), 0);
             }
             uploaded = textures.len();
-            v.images.deferred
+            v.images.deferred()
         }) {
             assert!(frame(&mut visual) > 0);
         }
@@ -666,14 +721,14 @@ pub(super) mod compile_status {
             let v = canvas.read(cx);
             assert!(v.nav.scrubbing());
             assert_eq!(v.current_page(), Some(7));
-            assert_eq!(v.images.shown[&7].keys.len(), 1);
+            assert_eq!(v.images.page_draw(7).unwrap().keys.len(), 1);
             assert_eq!(v.images.shown_pixel(7), Some([225, 100, 25, 255]));
             assert_eq!(v.stats().raster_count, before + u64::from(!warm));
-            assert!(!v.images.deferred);
+            assert!(!v.images.deferred());
             if warm {
                 assert_eq!(v.last_upload_bytes(), 0);
             } else {
-                let page = &v.images.shown[&7];
+                let page = v.images.page_draw(7).unwrap();
                 assert_eq!(page.keys[0].tile_rect, page.full);
             }
         });
@@ -684,7 +739,7 @@ pub(super) mod compile_status {
         app.read(|cx| {
             let v = canvas.read(cx);
             assert_eq!(v.stats().raster_count, 7 + u64::from(!warm));
-            let page = &v.images.shown[&7];
+            let page = v.images.page_draw(7).unwrap();
             assert!(page.keys[0].tile_rect.width > page.full.width);
         });
     }
@@ -707,20 +762,20 @@ pub(super) mod compile_status {
             cx.notify();
         });
         wait_for(&mut visual, &canvas, |v| {
-            v.images.shown.get(&1).is_some_and(|d| !d.inherited) && !v.engine.pending()
+            v.images.page_draw(1).is_some_and(|d| !d.inherited) && !v.engine.pending()
         });
         // Keep strong handles so automatic dead-image reaping cannot hide
         // an omitted drop_image call, even for bands outside the viewport.
         let textures = visual.update(|window, cx| {
             canvas.update(cx, |v, cx| {
-                let key = v.images.shown[&1].keys[0];
+                let key = v.images.page_draw(1).unwrap().keys[0];
                 let textures = v.images.textures(key);
                 assert!(textures.len() > 1);
                 assert!(textures.iter().all(|img| window.has_image_atlas_entry(img)));
                 assert!(v.engine.evict(key));
                 v.images.retire(&mut v.engine, Some(window), cx, 1);
                 assert!(!v.images.resident(key));
-                assert_eq!(v.images.retiring, [key]);
+                assert_eq!(v.images.retiring(), [key]);
                 v.publish(None);
                 cx.notify();
                 textures
@@ -749,7 +804,7 @@ pub(super) mod compile_status {
         // GPUI's test window uses 1x. Select the equivalent physical density
         // of 100% at 1.5x and 2x, and 150% at 2x.
         for scale in [1.5, 2., 3.] {
-            let previous = app.read(|cx| canvas.read(cx).images.shown[&1].keys[0]);
+            let previous = app.read(|cx| canvas.read(cx).images.page_draw(1).unwrap().keys[0]);
             let hold = canvas.update(&mut app, |v, cx| {
                 let hold = v.engine.park_rasters();
                 v.command(PreviewCommand::Zoom(scale / v.nav.scale));
@@ -761,22 +816,22 @@ pub(super) mod compile_status {
                 let v = canvas.read(cx);
                 assert!(!v.engine.is_tiled(1));
                 assert_eq!(v.engine.visible_tiles(1).count(), 1);
-                assert_eq!(v.images.shown[&1].keys.as_slice(), &[previous]);
+                assert_eq!(v.images.page_draw(1).unwrap().keys.as_slice(), &[previous]);
                 assert!(v.images.shown_pixel(1).is_some());
                 let changed = v.engine.visible_tiles(1).next() != Some(previous);
-                assert_eq!(v.images.shown[&1].inherited, changed);
+                assert_eq!(v.images.page_draw(1).unwrap().inherited, changed);
                 if changed {
                     assert!(v.stats().active_workers > 0);
                 }
             });
             drop(hold);
             wait_for(&mut visual, &canvas, |v| {
-                v.images.shown.get(&1).is_some_and(|d| !d.inherited)
+                v.images.page_draw(1).is_some_and(|d| !d.inherited)
             });
             canvas.update(&mut app, |v, cx| {
-                let key = v.images.shown[&1].keys[0];
+                let key = v.images.page_draw(1).unwrap().keys[0];
                 let density = (scale * 4. / 3.) as f32;
-                let drawn = &v.images.shown[&1];
+                let drawn = v.images.page_draw(1).unwrap();
                 assert_eq!(drawn.full.width, (595. * density).round() as u32);
                 assert_eq!(drawn.full.height, (842. * density).round() as u32);
                 assert_eq!(drawn.source(key), key.tile_rect);
@@ -784,16 +839,16 @@ pub(super) mod compile_status {
                     key.tile_rect.width >= drawn.full.width
                         && key.tile_rect.height >= drawn.full.height
                 );
-                assert!(!v.images.deferred);
+                assert!(!v.images.deferred());
                 cx.notify();
             });
             frame(&mut visual);
             app.read(|cx| {
                 let v = canvas.read(cx);
-                assert_eq!(v.last_demand, Some((v.nav.epoch, false)));
+                assert_eq!(v.session.last_demand, Some((v.nav.epoch, false)));
                 assert!(v.images.shown_pixel(1).is_some());
-                assert_eq!(v.images.uploaded, 0);
-                assert!(!v.images.deferred);
+                assert_eq!(v.images.uploaded(), 0);
+                assert!(!v.images.deferred());
             });
         }
     }
@@ -813,7 +868,7 @@ pub(super) mod compile_status {
             cx.notify();
             (
                 view.viewport().zoom,
-                view.images.shown[&1].keys[0],
+                view.images.page_draw(1).unwrap().keys[0],
                 view.stats().raster_count,
             )
         });
@@ -824,9 +879,9 @@ pub(super) mod compile_status {
             app.read(|cx| {
                 let v = canvas.read(cx);
                 assert!(v.viewport().zoom < before);
-                assert_eq!(v.last_demand, Some((v.nav.epoch, false)));
-                assert!(!v.images.low);
-                assert_eq!(v.images.shown[&1].keys.as_slice(), &[key]);
+                assert_eq!(v.session.last_demand, Some((v.nav.epoch, false)));
+                assert!(!v.images.low());
+                assert_eq!(v.images.page_draw(1).unwrap().keys.as_slice(), &[key]);
                 assert_eq!(v.stats().raster_count, count);
             });
         }
@@ -845,7 +900,7 @@ pub(super) mod compile_status {
             !v.engine.pending() && v.images.shown_pixel(1).is_some()
         });
         let (whole, paused) = canvas.update(&mut app, |v, cx| {
-            let whole = v.images.shown[&1].keys[0];
+            let whole = v.images.page_draw(1).unwrap().keys[0];
             let paused = v.engine.park_rasters();
             v.command(PreviewCommand::Zoom(4.));
             // Straddle the 1024px cell boundary on both axes.
@@ -869,10 +924,12 @@ pub(super) mod compile_status {
             std::thread::yield_now();
         }
         let paused = app.read(|cx| canvas.read(cx).engine.park_rasters());
-        wait_for(&mut visual, &canvas, |v| v.images.shown[&1].keys.len() == 2);
+        wait_for(&mut visual, &canvas, |v| {
+            v.images.page_draw(1).unwrap().keys.len() == 2
+        });
         app.read(|cx| {
             let v = canvas.read(cx);
-            let drawn = &v.images.shown[&1];
+            let drawn = v.images.page_draw(1).unwrap();
             assert!(drawn.inherited);
             assert_eq!(drawn.keys[0], whole);
             assert_eq!(v.engine.visible_tiles(1).count(), 4);
@@ -882,11 +939,11 @@ pub(super) mod compile_status {
         wait_for(&mut visual, &canvas, |v| {
             v.engine.is_tiled(1)
                 && !v.engine.pending()
-                && !v.images.deferred
-                && v.images.shown[&1].keys.len() == 4
+                && !v.images.deferred()
+                && v.images.page_draw(1).unwrap().keys.len() == 4
         });
         let (old, hold) = canvas.update(&mut app, |v, cx| {
-            let old = v.images.shown[&1].keys.clone();
+            let old = v.images.page_draw(1).unwrap().keys.clone();
             let hold = v.engine.park_rasters();
             let mut next = colored_snapshot(&page, 2, 71);
             Arc::get_mut(&mut next).unwrap().id = BuildId::new(4, 2);
@@ -899,7 +956,7 @@ pub(super) mod compile_status {
             v.displayed_build() == Some(next) && v.stats().active_workers == 1
         });
         let verify = |v: &PreviewCanvas, fresh: usize| {
-            let drawn = &v.images.shown[&1];
+            let drawn = v.images.page_draw(1).unwrap();
             assert_eq!(drawn.keys.len(), 4);
             assert_eq!(v.images.matches(1, next, Some(2)), fresh == 4);
             assert_eq!(
@@ -948,7 +1005,7 @@ pub(super) mod compile_status {
         // A 1024-square tile has two bands. If the first uses the entire
         // budget, the masked replacement must leave all four old tiles live.
         frame(&mut visual);
-        if app.read(|cx| canvas.read(cx).images.deferred) {
+        if app.read(|cx| canvas.read(cx).images.deferred()) {
             app.read(|cx| verify(canvas.read(cx), 0));
             assert!(frame(&mut visual) > 0);
         }
@@ -984,7 +1041,7 @@ pub(super) mod compile_status {
         // First publication centers the paper. Position the four-cell seam
         // only after that layout has been installed.
         wait_for(&mut visual, &canvas, |v| {
-            !v.engine.pending() && v.images.shown.contains_key(&1)
+            !v.engine.pending() && v.images.page_draw(1).is_some()
         });
         canvas.update(&mut app, |v, cx| {
             v.command(PreviewCommand::Zoom(4.));
@@ -994,11 +1051,11 @@ pub(super) mod compile_status {
             cx.notify();
         });
         wait_for(&mut visual, &canvas, |v| {
-            !v.engine.pending() && v.images.shown.get(&1).is_some_and(|d| d.keys.len() == 4)
+            !v.engine.pending() && v.images.page_draw(1).is_some_and(|d| d.keys.len() == 4)
         });
         let (old, hold) = canvas.update(&mut app, |v, cx| {
             // Return to this part of the page with no retained draw list.
-            let old = v.images.shown.remove(&1).unwrap().keys;
+            let old = v.images.take_page_draw(1).unwrap().keys;
             let hold = v.engine.park_rasters();
             v.command(PreviewCommand::Zoom(8.));
             v.nav.view.scroll_x = 1800.;
@@ -1010,7 +1067,7 @@ pub(super) mod compile_status {
         wait_for(&mut visual, &canvas, |v| v.stats().active_workers == 1);
         app.read(|cx| {
             let v = canvas.read(cx);
-            let d = &v.images.shown[&1];
+            let d = v.images.page_draw(1).unwrap();
             assert!(d.inherited);
             assert_eq!(d.keys.len(), 4);
             assert!(old.iter().all(|k| d.keys.contains(k)));
@@ -1029,7 +1086,9 @@ pub(super) mod compile_status {
         });
         drop(hold);
         wait_for(&mut visual, &canvas, |v| {
-            !v.engine.pending() && v.stats().retiring == 0 && !v.images.shown[&1].inherited
+            !v.engine.pending()
+                && v.stats().retiring == 0
+                && !v.images.page_draw(1).unwrap().inherited
         });
         app.read(|cx| {
             let v = canvas.read(cx);
@@ -1099,7 +1158,7 @@ pub(super) mod compile_status {
                 canvas.update(&mut app, |v, cx| {
                     v.builds.failure = Some(Failure {
                         count: 1,
-                        message: Some(message),
+                        message: Some(message.into()),
                     });
                     cx.notify();
                 });
@@ -1217,7 +1276,7 @@ pub(super) mod compile_status {
             cx.notify();
         });
         wait_for(&mut visual, &canvas, |v| {
-            v.images.shown.contains_key(&1) && !v.engine.pending()
+            v.images.page_draw(1).is_some() && !v.engine.pending()
         });
         let hold = canvas.update(&mut app, |v, cx| {
             let thumbnail = v.engine.lookup(2, 0, true).unwrap().key;
@@ -1233,13 +1292,16 @@ pub(super) mod compile_status {
         });
         canvas.update(&mut app, |v, _| {
             assert!(v.engine.page_backing(2).is_none());
-            assert!(!v.images.shown.contains_key(&2));
+            assert!(v.images.page_draw(2).is_none());
         });
         drop(hold);
-        wait_for(&mut visual, &canvas, |v| v.images.shown.contains_key(&2));
+        wait_for(&mut visual, &canvas, |v| v.images.page_draw(2).is_some());
         app.read(|cx| {
             let v = canvas.read(cx);
-            assert!(!v.engine.is_thumbnail(v.images.shown[&2].keys[0]));
+            assert!(
+                !v.engine
+                    .is_thumbnail(v.images.page_draw(2).unwrap().keys[0])
+            );
         });
     }
 
@@ -1257,7 +1319,7 @@ pub(super) mod compile_status {
             cx.notify();
         });
         wait_for(&mut visual, &canvas, |v| {
-            v.images.shown.contains_key(&1) && !v.engine.pending()
+            v.images.page_draw(1).is_some() && !v.engine.pending()
         });
         canvas.update(&mut app, |v, _| {
             assert!(!v.strip.open);
@@ -1289,7 +1351,7 @@ pub(super) mod compile_status {
             cx.notify();
         });
         wait_for(&mut visual, &canvas, |v| {
-            v.images.shown.contains_key(&1) && !v.engine.pending()
+            v.images.page_draw(1).is_some() && !v.engine.pending()
         });
         canvas.update(&mut app, |v, cx| {
             assert_eq!(v.stats().thumbnails, 0);
@@ -1303,11 +1365,11 @@ pub(super) mod compile_status {
             v.strip
                 .begin_scrub(thumb, thumb.top + thumb.height / 2., 3000, h);
             v.strip.drag(h as f32 / 2., 3000, h, false);
-            v.last_demand = None;
+            v.session.last_demand = None;
             cx.notify();
         });
         wait_for(&mut visual, &canvas, |v| {
-            !v.engine.pending() && v.images.strip.keys().any(|&p| p > 1400)
+            !v.engine.pending() && v.images.thumbnail_pages().any(|p| p > 1400)
         });
         canvas.update(&mut app, |v, _| {
             assert!(v.strip.scrubbing());
@@ -1334,12 +1396,12 @@ pub(super) mod compile_status {
             cx.notify();
         });
         wait_for(&mut visual, &canvas, |v| {
-            v.images.strip.len() == 2 && !v.engine.pending()
+            v.images.thumbnail_pages().count() == 2 && !v.engine.pending()
         });
         let next = BuildId::new(4, 2);
         let (old, hold) = canvas.update(&mut app, |v, cx| {
             let hold = v.engine.park_rasters();
-            let old = v.images.strip[&2];
+            let old = v.images.thumbnail(2).unwrap();
             assert!(v.engine.is_thumbnail(old));
             let mut doc = colored_snapshot(&pages, 2, 71);
             Arc::get_mut(&mut doc).unwrap().id = next;
@@ -1352,17 +1414,17 @@ pub(super) mod compile_status {
         });
         canvas.update(&mut app, |v, _| {
             assert!(v.engine.lookup(2, 0, true).is_none());
-            assert_eq!(v.images.strip[&2], old);
+            assert_eq!(v.images.thumbnail(2).unwrap(), old);
             assert_eq!(v.images.pixel(old), Some([225, 100, 25, 255]));
         });
         drop(hold);
         wait_for(&mut visual, &canvas, |v| {
-            !v.engine.pending() && v.images.strip.get(&2).is_some_and(|&k| k != old)
+            !v.engine.pending() && v.images.thumbnail(2).is_some_and(|k| k != old)
         });
         app.read(|cx| {
             let v = canvas.read(cx);
             assert_eq!(
-                v.images.pixel(v.images.strip[&2]),
+                v.images.pixel(v.images.thumbnail(2).unwrap()),
                 Some([225, 100, 71, 255])
             );
             assert!(!v.images.resident(old));
@@ -2185,7 +2247,7 @@ fn large_page_uploads_visible_bands_first_and_preserves_source_and_shared_edges(
         assert_eq!(painted.len(), count);
         assert!(!painted[0].0.intersect(&clip).is_empty());
         assert_eq!(images.warm(key), complete);
-        assert_eq!(images.deferred, !complete);
+        assert_eq!(images.deferred(), !complete);
         if complete {
             assert!(count >= 2381_usize.div_ceil(512));
             painted.sort_by_key(|(b, _)| b.top());
@@ -2229,7 +2291,7 @@ fn large_page_uploads_visible_bands_first_and_preserves_source_and_shared_edges(
         || panic!("warm draw timed"),
         |_, _| true
     ));
-    assert!(!images.deferred);
+    assert!(!images.deferred());
 
     let thumbnail = |engine: &mut RenderEngine| {
         demand(engine, &[1]);
@@ -2296,13 +2358,13 @@ fn full_budget_page_promotes_atomically_and_the_next_waits_one_frame() {
     let mut images = Images::default();
     images.begin();
     images.promote(&mut engine, snapshot.id, epoch);
-    assert_eq!(images.uploaded, 32 << 20);
-    assert!(images.deferred);
+    assert_eq!(images.uploaded(), 32 << 20);
+    assert!(images.deferred());
     assert_eq!(engine.unresolved_native_pages().collect::<Vec<_>>(), [2]);
     images.begin();
     images.promote(&mut engine, snapshot.id, epoch);
-    assert_eq!(images.uploaded, 40 * 40 * 4);
-    assert!(!images.deferred);
+    assert_eq!(images.uploaded(), 40 * 40 * 4);
+    assert!(!images.deferred());
     assert!(engine.unresolved_native_pages().next().is_none());
 }
 
@@ -2357,7 +2419,7 @@ fn extreme_pages_promote_native_tiles_within_each_frame_budget() {
                 uploaded.insert(key);
             }
         }
-        assert!(images.uploaded <= 8 << 20);
+        assert!(images.uploaded() <= 8 << 20);
         assert!(engine.stats().used() <= 256 << 20);
         if !engine.pending() && !missing {
             break;
@@ -2449,7 +2511,7 @@ fn real_layout_release_defers_accounting_until_after_last_draw() {
         [225, 100, 25, 255]
     );
     drop(released);
-    assert_eq!(images.retiring, vec![key]);
+    assert_eq!(images.retiring(), [key]);
     assert_eq!(engine.stats().used(), used);
     engine.ack_retired(key);
     assert_eq!(engine.stats().used(), 0);
@@ -2502,7 +2564,7 @@ fn latest_click_tracks_the_displayed_success_independently_of_pending_builds() {
             height: 1,
         },
     };
-    images.shown.insert(
+    images.record_page_draw(
         42,
         images::Drawn {
             id: old,
@@ -2518,7 +2580,7 @@ fn latest_click_tracks_the_displayed_success_independently_of_pending_builds() {
     );
     assert!(!images.matches(42, build, Some(1)));
     assert!(images.matches(42, old, Some(1)));
-    let drawn = &images.shown[&42];
+    let drawn = images.page_draw(42).unwrap();
     assert!(drawn.compatible(1., PaperColorMode::Standard, key.tile_rect));
     assert!(drawn.compatible(1.01, PaperColorMode::Standard, key.tile_rect));
     assert!(!drawn.compatible(1., PaperColorMode::DarkPaper, key.tile_rect));

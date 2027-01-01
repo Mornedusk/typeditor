@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     contracts::{RenderDemand, TileRect},
-    layout::dpi_bucket,
+    layout::{dpi_bucket, overlaps, scaled_edge, scaled_rect, uncovered},
 };
 use gpui::{
     BoxShadow, ClickEvent, ContentMask, Element, ElementId, GlobalElementId, Hsla,
@@ -89,7 +89,7 @@ impl Element for PaperViewport {
         let area = self
             .0
             .update(cx, |canvas, _| {
-                canvas.redraw |= canvas.resize_pane(bounds, window.scale_factor());
+                canvas.session.redraw |= canvas.resize_pane(bounds, window.scale_factor());
                 canvas.area
             })
             .unwrap_or_default();
@@ -209,60 +209,6 @@ fn beacon_bounds(
     (!band.is_empty()).then_some(band)
 }
 
-fn overlaps(a: TileRect, b: TileRect) -> bool {
-    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-}
-
-// Split an uncovered rectangle around a successfully painted sub-region.
-fn uncovered(rect: TileRect, clip: TileRect, out: &mut SmallVec<[TileRect; 4]>) {
-    let right = clip.x + clip.width;
-    let bottom = clip.y + clip.height;
-    for piece in [
-        TileRect {
-            height: clip.y - rect.y,
-            ..rect
-        },
-        TileRect {
-            y: bottom,
-            height: rect.y + rect.height - bottom,
-            ..rect
-        },
-        TileRect {
-            x: rect.x,
-            width: clip.x - rect.x,
-            ..clip
-        },
-        TileRect {
-            x: right,
-            width: rect.x + rect.width - right,
-            ..clip
-        },
-    ] {
-        if piece.width > 0 && piece.height > 0 {
-            out.push(piece);
-        }
-    }
-}
-
-fn scaled_edge(v: u32, to: u32, from: u32) -> u32 {
-    ((u64::from(v) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
-}
-
-fn scaled_rect(rect: TileRect, source: TileRect, full: TileRect) -> TileRect {
-    if source == full {
-        return rect;
-    }
-    // Round common edges once, including at fractional device scales.
-    let x = scaled_edge(rect.x, full.width, source.width);
-    let y = scaled_edge(rect.y, full.height, source.height);
-    TileRect {
-        x,
-        y,
-        width: scaled_edge(rect.x + rect.width, full.width, source.width) - x,
-        height: scaled_edge(rect.y + rect.height, full.height, source.height) - y,
-    }
-}
-
 pub(super) fn band_bounds(
     paper: Bounds<Pixels>,
     scale: f32,
@@ -323,7 +269,7 @@ impl PreviewCanvas {
         if self.strip.open && self.area.strip.contains(&event.position) {
             self.strip
                 .scroll(-dy, self.total_pages(), self.area.strip_height());
-            self.last_demand = None;
+            self.session.last_demand = None;
         } else if !self.area.paper.contains(&event.position) {
             return;
         } else if event.modifiers.secondary(cx) || event.modifiers.control {
@@ -354,7 +300,7 @@ impl PreviewCanvas {
                 self.area.strip_height(),
                 release,
             );
-            self.last_demand = None;
+            self.session.last_demand = None;
         } else {
             let (_, y) = self.local(pos);
             self.nav.drag(y, self.now());
@@ -379,7 +325,7 @@ impl PreviewCanvas {
 
     fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self.bar.dismiss();
+        self.session.bar.dismiss();
         let (x, y) = self.local(e.position);
         if let Some(thumb) = self.strip_track(e.position) {
             self.strip.begin_scrub(
@@ -388,7 +334,7 @@ impl PreviewCanvas {
                 self.total_pages(),
                 self.area.strip_height(),
             );
-            self.last_demand = None;
+            self.session.last_demand = None;
             cx.stop_propagation();
         } else if self.area.paper.contains(&e.position)
             && x >= self.nav.view.width - f64::from(TRACK)
@@ -406,7 +352,7 @@ impl PreviewCanvas {
         let changed = self.area != area;
         if changed {
             self.area = area;
-            self.last_demand = None;
+            self.session.last_demand = None;
         }
         let resized = self.nav.resize(
             f64::from(area.paper.size.width),
@@ -429,7 +375,7 @@ impl PreviewCanvas {
     fn issue_demand(&mut self, id: BuildId, bucket: i16) {
         let interactive = self.nav.scrubbing();
         let demand = (self.nav.epoch, interactive);
-        if self.last_demand == Some(demand) {
+        if self.session.last_demand == Some(demand) {
             return;
         }
         let density = (self.nav.view.scale() * self.nav.scale) as f32;
@@ -457,7 +403,7 @@ impl PreviewCanvas {
             density,
             interactive,
         );
-        self.last_demand = Some(demand);
+        self.session.last_demand = Some(demand);
     }
 
     fn paint(
@@ -469,7 +415,7 @@ impl PreviewCanvas {
         let now = self.now();
         let v = self.nav.view;
         let bucket = dpi_bucket(v.zoom, self.nav.scale);
-        let old_low = self.images.low;
+        let old_low = self.images.low();
         self.images.begin();
         self.engine.begin_frame();
         let well = self.area.paper;
@@ -487,35 +433,8 @@ impl PreviewCanvas {
             let visible = self.nav.layout.device_candidates(v);
             let origin = self.window_origin();
             let scale = self.nav.scale;
-            // Pin only compatible backing that still intersects this frame.
-            // This happens before pump can admit work for the new publication.
-            self.images.shown.retain(|page, drawn| {
-                let i = *page as usize - 1;
-                if !visible.contains(&i) {
-                    return false;
-                }
-                let Some(device) = self.nav.layout.device_page(i, v, scale, origin) else {
-                    return false;
-                };
-                if !drawn.compatible((v.scale() * scale) as f32, self.paper, device.full) {
-                    return false;
-                }
-                let Some(region) = device.intersection(v, scale) else {
-                    return false;
-                };
-                let mut kept = SmallVec::new();
-                for &key in &drawn.keys {
-                    let rect = scaled_rect(key.tile_rect, drawn.source(key), device.full);
-                    if overlaps(rect, region)
-                        && !self.engine.is_thumbnail(key)
-                        && self.engine.pin(key)
-                    {
-                        kept.push(key);
-                    }
-                }
-                drawn.keys = kept;
-                !drawn.keys.is_empty()
-            });
+            self.images
+                .retain_shown(&mut self.engine, &self.nav, &visible, origin, self.paper);
             if self.strip.open {
                 self.strip.track(
                     self.current_page(),
@@ -527,7 +446,7 @@ impl PreviewCanvas {
                 .strip
                 .rows(self.total_pages(), self.area.strip_height(), false)
             {
-                if let Some(&key) = self.images.strip.get(&(i + 1)) {
+                if let Some(key) = self.images.thumbnail(i + 1) {
                     self.engine.pin(key);
                 }
             }
@@ -591,7 +510,7 @@ impl PreviewCanvas {
                 && !self.engine.pending()
                 && self.engine.unresolved_native_pages().next().is_some()
             {
-                self.images.low = true;
+                self.images.mark_low();
             }
         } else {
             // Collect cancelled completions even while the project is closed.
@@ -613,11 +532,11 @@ impl PreviewCanvas {
             self.schedule_wake(now, now + (delay.as_millis() as u64).max(1), cx);
         }
         // Worker completion and indexing have their own event-driven wake.
-        if std::mem::take(&mut self.redraw)
+        if std::mem::take(&mut self.session.redraw)
             || self.engine.needs_frame()
-            || self.images.deferred
-            || old_low != self.images.low
-            || self.restore.is_some() && self.engine.indexed()
+            || self.images.deferred()
+            || old_low != self.images.low()
+            || self.session.restore.is_some() && self.engine.indexed()
         {
             window.request_animation_frame();
         }
@@ -738,8 +657,7 @@ impl PreviewCanvas {
         }
         if let Some(old) = previous {
             self.images
-                .superseded
-                .extend(old.keys.into_iter().filter(|key| !drawn.keys.contains(key)));
+                .mark_superseded(old.keys.into_iter().filter(|key| !drawn.keys.contains(key)));
         }
     }
 
@@ -782,7 +700,7 @@ impl PreviewCanvas {
             coverage: SmallVec::new(),
             inherited: false,
         };
-        let previous = self.images.shown.remove(&page);
+        let previous = self.images.take_page_draw(page);
         self.paint_backing(window, page, bounds, region, previous, &mut drawn);
         let mut backing_count = drawn.keys.len();
         let backing_regions = drawn.coverage.len();
@@ -839,8 +757,7 @@ impl PreviewCanvas {
         if complete && drawn.keys.len() > backing_count {
             self.engine.confirm_page(page);
             self.images
-                .superseded
-                .extend(drawn.keys.drain(..backing_count));
+                .mark_superseded(drawn.keys.drain(..backing_count));
             drawn.scaled.clear();
             if let Some(source) = whole
                 && source != full
@@ -859,16 +776,14 @@ impl PreviewCanvas {
                         .any(|k| k.tile_rect == tile)
                     {
                         backing_count -= 1;
-                        self.images.superseded.push(drawn.keys.remove(i));
+                        self.images.mark_superseded([drawn.keys.remove(i)]);
                         drawn.scaled.retain(|(key, _)| *key != old);
                     }
                 }
             }
             drawn.inherited = true;
         }
-        if !drawn.keys.is_empty() {
-            self.images.shown.insert(page, drawn);
-        }
+        self.images.record_page_draw(page, drawn);
         window.paint_quad(
             outline(bounds, gpui::black().opacity(0.09), Default::default()).corner_radii(px(2.)),
         );
@@ -876,14 +791,15 @@ impl PreviewCanvas {
 
     fn schedule_overlays(&mut self, now: u64, cx: &mut Context<Self>) {
         let progress = self.compile.progress_at(&self.builds);
-        self.redraw = self.nav.tick(now) || !self.nav.reduced && progress.is_some_and(|t| t <= now);
-        if self.redraw {
-            self.wake = None;
+        self.session.redraw =
+            self.nav.tick(now) || !self.nav.reduced && progress.is_some_and(|t| t <= now);
+        if self.session.redraw {
+            self.session.wake = None;
             return;
         }
         let until = [
             self.nav.next_wake(now),
-            self.notice.map(|(_, until)| until),
+            self.session.notice.map(|(_, until)| until),
             progress,
         ]
         .into_iter()
@@ -891,7 +807,7 @@ impl PreviewCanvas {
         .filter(|&t| t > now)
         .min();
         let Some(until) = until else {
-            self.wake = None;
+            self.session.wake = None;
             return;
         };
         self.schedule_wake(now, until, cx);
@@ -901,6 +817,7 @@ impl PreviewCanvas {
         // Input events can extend a hold every frame. Reuse an already
         // scheduled earlier wake instead of replacing a task per event.
         if self
+            .session
             .wake
             .as_ref()
             .is_some_and(|(t, _)| now < *t && *t <= until)
@@ -910,12 +827,12 @@ impl PreviewCanvas {
         let timer = cx
             .background_executor()
             .timer(Duration::from_millis(until - now));
-        self.wake = Some((
+        self.session.wake = Some((
             until,
             cx.spawn(async move |view, cx| {
                 timer.await;
                 let _ = view.update(cx, |this, cx| {
-                    this.wake = None;
+                    this.session.wake = None;
                     cx.notify();
                 });
             }),
@@ -958,7 +875,7 @@ impl PreviewCanvas {
                     self.schedule_wake(now, until, cx);
                 }
             } else {
-                self.redraw = true;
+                self.session.redraw = true;
             }
         }
         let color: Hsla = rgb(self.surfaces.jump_beacon).into();
@@ -985,8 +902,8 @@ impl Render for PreviewCanvas {
         self.prepare_beacon(cx);
         self.finish_reflow();
         let now = self.now();
-        if self.notice.is_some_and(|(_, until)| until <= now) {
-            self.notice = None;
+        if self.session.notice.is_some_and(|(_, until)| until <= now) {
+            self.session.notice = None;
         }
         self.schedule_overlays(now, cx);
         let frame = motion::Frame {
@@ -994,16 +911,16 @@ impl Render for PreviewCanvas {
             reduced: self.nav.reduced || cx.reduce_motion(),
         };
         let old_width = self.strip.width();
-        self.redraw |= self
-            .strip
-            .transition
-            .sample(frame, MotionKind::Panel, self.strip.open);
+        self.session.redraw |=
+            self.strip
+                .transition
+                .sample(frame, MotionKind::Panel, self.strip.open);
         // A strip animation changes the paper geometry before captions are
         // built. Prepaint only has to request another pass for a host resize.
         if self.strip.width() != old_width && !self.area.body.is_empty() {
             self.resize_pane(self.area.body, window.scale_factor());
         }
-        self.redraw |= self.bar.advance(frame);
+        self.session.redraw |= self.session.bar.advance(frame);
         self.captions.update(
             self.current_page().unwrap_or(0),
             self.total_pages(),

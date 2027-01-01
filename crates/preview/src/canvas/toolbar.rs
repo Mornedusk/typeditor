@@ -52,6 +52,16 @@ fn control_ink(key: K, page: u32, total: u32, ui: UiColorTokens) -> (bool, u32) 
 
 const HEIGHT: f32 = 40.;
 const ZOOM_WIDTH: f32 = 52.;
+static ZOOM_PRESETS: &[(&str, f64)] = &[
+    ("50%", 0.5),
+    ("75%", 0.75),
+    ("100%", 1.),
+    ("125%", 1.25),
+    ("150%", 1.5),
+    ("200%", 2.),
+    ("300%", 3.),
+    ("400%", 4.),
+];
 
 fn zoom_presets(
     tr: &dyn Translator,
@@ -76,16 +86,96 @@ fn zoom_presets(
     ]
     .into_iter()
     .chain(
-        [50, 75, 100, 125, 150, 200, 300, 400]
-            .into_iter()
-            .map(|percent| {
-                (
-                    format!("{percent}%").into(),
-                    PreviewCommand::Zoom(f64::from(percent) / 100.),
-                )
-            }),
+        ZOOM_PRESETS
+            .iter()
+            .map(|&(label, scale)| (SharedString::new_static(label), PreviewCommand::Zoom(scale))),
     )
 }
+
+const JUMP_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "cmd-g"
+} else {
+    "ctrl-g"
+};
+const RETRY_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "cmd-enter"
+} else {
+    "ctrl-enter"
+};
+
+struct ControlSpec {
+    selector: Option<&'static str>,
+    hint: Option<K>,
+    shortcut: Option<&'static str>,
+}
+
+impl ControlSpec {
+    const DEFAULT: Self = Self {
+        selector: None,
+        hint: None,
+        shortcut: None,
+    };
+
+    const fn entry(
+        key: K,
+        selector: Option<&'static str>,
+        hint: Option<K>,
+        shortcut: Option<&'static str>,
+    ) -> (K, Self) {
+        (
+            key,
+            Self {
+                selector,
+                hint,
+                shortcut,
+            },
+        )
+    }
+
+    fn for_key(key: K) -> &'static Self {
+        CONTROL_SPECS
+            .iter()
+            .find(|(entry, _)| *entry == key)
+            .map_or(&Self::DEFAULT, |(_, spec)| spec)
+    }
+}
+
+static CONTROL_SPECS: &[(K, ControlSpec)] = &[
+    ControlSpec::entry(K::JumpToPage, None, None, Some(JUMP_SHORTCUT)),
+    ControlSpec::entry(K::PreviousPage, None, None, Some("pageup")),
+    ControlSpec::entry(K::NextPage, Some("preview-next"), None, Some("pagedown")),
+    ControlSpec::entry(
+        K::RetryCompile,
+        Some("preview-retry"),
+        None,
+        Some(RETRY_SHORTCUT),
+    ),
+    ControlSpec::entry(K::ViewProblems, Some("preview-problems"), None, None),
+    ControlSpec::entry(K::Zoom, Some("preview-zoom"), None, None),
+    ControlSpec::entry(
+        K::Export,
+        Some("preview-export"),
+        Some(K::TooltipExport),
+        None,
+    ),
+    ControlSpec::entry(
+        K::FollowCursor,
+        Some("preview-sync"),
+        Some(K::TooltipSync),
+        None,
+    ),
+    ControlSpec::entry(K::ResumeFollowing, Some("preview-sync"), None, None),
+    ControlSpec::entry(K::ClickOnly, Some("preview-sync"), None, None),
+    ControlSpec::entry(
+        K::DarkPaper,
+        Some("preview-dark"),
+        Some(K::TooltipDarkPaper),
+        None,
+    ),
+    ControlSpec::entry(K::Thumbnails, Some("preview-thumbnails"), None, None),
+    ControlSpec::entry(K::FitWidth, Some("preview-fit-width"), None, None),
+    ControlSpec::entry(K::FitPage, Some("preview-fit-page"), None, None),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Field {
@@ -298,12 +388,12 @@ impl PreviewCanvas {
                     InputEvent::PressEnter { .. } => {
                         if let Some(cmd) = field.parse(&input.read(cx).value(), this.total_pages())
                         {
-                            this.bar.editing = None;
+                            this.session.bar.editing = None;
                             this.command(cmd);
                             window.focus(&this.focus, cx);
                         }
                     }
-                    InputEvent::Blur => this.bar.editing = None,
+                    InputEvent::Blur => this.session.bar.editing = None,
                     _ => {}
                 }
                 cx.notify();
@@ -313,8 +403,8 @@ impl PreviewCanvas {
             state.focus(window, cx);
             state.select_all(window, cx);
         });
-        self.bar.zoom_open = false;
-        self.bar.editing = Some(Editing {
+        self.session.bar.zoom_open = false;
+        self.session.bar.editing = Some(Editing {
             field,
             input,
             _events: events,
@@ -323,12 +413,12 @@ impl PreviewCanvas {
 
     pub(super) fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
-        if key == "escape" && (self.bar.zoom_open || self.bar.editing.is_some()) {
-            self.bar.dismiss();
+        if key == "escape" && (self.session.bar.zoom_open || self.session.bar.editing.is_some()) {
+            self.session.bar.dismiss();
             window.focus(&self.focus, cx);
         } else if e.keystroke.modifiers.secondary(cx) && key == "g" {
             self.edit(Field::Page, window, cx);
-        } else if self.bar.editing.is_none() {
+        } else if self.session.bar.editing.is_none() {
             match key {
                 "pageup" => self.action(K::PreviousPage, window, cx),
                 "pagedown" => self.action(K::NextPage, window, cx),
@@ -344,7 +434,7 @@ impl PreviewCanvas {
     }
 
     fn action(&mut self, key: K, window: &mut Window, cx: &mut Context<Self>) {
-        self.bar.zoom_open = false;
+        self.session.bar.zoom_open = false;
         let page = self.current_page().unwrap_or(1);
         let zoom = self.nav.view.zoom;
         window.focus(&self.focus, cx);
@@ -392,9 +482,6 @@ impl PreviewCanvas {
         }
     }
 
-    fn button(&self, key: K, caption: Option<SharedString>, cx: &Context<Self>) -> AnyElement {
-        self.control(key, caption, None, cx)
-    }
     fn control(
         &self,
         key: K,
@@ -409,62 +496,33 @@ impl PreviewCanvas {
             self.strip.open,
             self.paper == PaperColorMode::DarkPaper,
         );
-        let popup = matches!(key, K::RetryCompile | K::ViewProblems);
-        let hover = if popup { ui.bg_editor } else { ui.bg_elevated };
+        let spec = ControlSpec::for_key(key);
+        let hover = if matches!(key, K::RetryCompile | K::ViewProblems) {
+            ui.bg_editor
+        } else {
+            ui.bg_elevated
+        };
         let page = self.captions.current;
         let total = self.total_pages();
         let (disabled, tint) = control_ink(key, page, total, ui);
-        let hint = match key {
-            K::DarkPaper => K::TooltipDarkPaper,
-            K::Export => K::TooltipExport,
-            K::FollowCursor => K::TooltipSync,
-            _ => key,
-        };
+        let hint = spec.hint.unwrap_or(key);
         let tr = self.tr.clone();
-        let label = SharedString::new(self.tr.text(key));
-        let shortcut = match key {
-            K::JumpToPage if cfg!(target_os = "macos") => Some("cmd-g"),
-            K::JumpToPage => Some("ctrl-g"),
-            K::PreviousPage => Some("pageup"),
-            K::NextPage => Some("pagedown"),
-            K::RetryCompile => Some("ctrl-enter"),
-            _ => None,
-        };
+        let label = SharedString::new(tr.text(key));
         div()
             .id(("preview-control", key as usize))
-            .when(key == K::ViewProblems, |d| {
-                d.debug_selector(|| "preview-problems".into())
-                    .flex_shrink_0()
+            .when_some(spec.selector, |d, selector| {
+                d.debug_selector(move || selector.into())
             })
-            .when(key == K::RetryCompile, |d| {
-                d.debug_selector(|| "preview-retry".into()).flex_none()
-            })
+            .when(key == K::ViewProblems, |d| d.flex_shrink_0())
+            .when(key == K::RetryCompile, |d| d.flex_none())
             .role(Role::Button)
             .aria_label(label.clone())
             .h(px(24.))
             .rounded(px(ROW_RADIUS))
             .when(icon.is_some(), |d| d.w(px(24.)).flex_none())
-            .when(icon.is_some(), |d| match key {
-                K::NextPage => d.debug_selector(|| "preview-next".into()),
-                K::Export => d.debug_selector(|| "preview-export".into()),
-                K::FollowCursor | K::ResumeFollowing | K::ClickOnly => {
-                    d.debug_selector(|| "preview-sync".into())
-                }
-                K::DarkPaper => d.debug_selector(|| "preview-dark".into()),
-                K::Thumbnails => d.debug_selector(|| "preview-thumbnails".into()),
-                K::FitWidth => d.debug_selector(|| "preview-fit-width".into()),
-                K::FitPage => d.debug_selector(|| "preview-fit-page".into()),
-                _ => d,
-            })
             .when(icon.is_none(), |d| d.px(px(5.)))
-            .when(matches!(key, K::Zoom | K::JumpToPage), |d| {
-                d.h(px(28.)).rounded(px(ROW_RADIUS))
-            })
-            .when(key == K::Zoom, |d| {
-                d.debug_selector(|| "preview-zoom".into())
-                    .w_full()
-                    .justify_end()
-            })
+            .when(matches!(key, K::Zoom | K::JumpToPage), |d| d.h(px(28.)))
+            .when(key == K::Zoom, |d| d.w_full().justify_end())
             .when(key == K::JumpToPage, |d| d.flex_none().w_full())
             .flex()
             .items_center()
@@ -498,11 +556,9 @@ impl PreviewCanvas {
                 } else {
                     SharedString::new(tr.text(hint))
                 })
-                .key_binding(
-                    shortcut
-                        .and_then(|s| Keystroke::parse(s).ok())
-                        .map(Kbd::new),
-                )
+                .key_binding(spec.shortcut.map(|shortcut| {
+                    Kbd::new(Keystroke::parse(shortcut).expect("invalid preview toolbar shortcut"))
+                }))
                 .build(window, cx)
             })
             .child(match icon {
@@ -521,7 +577,7 @@ impl PreviewCanvas {
             Field::Page => self.captions.page_width(),
             Field::Zoom => ZOOM_WIDTH,
         };
-        let control = if let Some(edit) = &self.bar.editing
+        let control = if let Some(edit) = &self.session.bar.editing
             && edit.field == field
         {
             Input::new(&edit.input)
@@ -563,7 +619,7 @@ impl PreviewCanvas {
 
     fn zoom_trigger(&self) -> Button {
         let ui = self.ui;
-        let open = self.bar.zoom_open;
+        let open = self.session.bar.zoom_open;
         let label = SharedString::new(self.tr.text(K::Zoom));
         Button::new("preview-zoom-trigger")
             .debug_selector(|| "preview-zoom-trigger".into())
@@ -594,10 +650,10 @@ impl PreviewCanvas {
     }
 
     fn zoom_menu(&mut self, window: &Window, cx: &Context<Self>) -> Popover {
-        let open = self.bar.zoom_open;
+        let open = self.session.bar.zoom_open;
         if open {
             let clearance = self.zoom_clearance();
-            let list = &mut self.bar.zoom_list;
+            let list = &mut self.session.bar.zoom_list;
             if list.stops.is_empty() {
                 list.stops = zoom_presets(self.tr.as_ref())
                     .map(|_| cx.focus_handle().tab_stop(true))
@@ -605,22 +661,26 @@ impl PreviewCanvas {
             }
             list.reveal(window, clearance);
         } else {
-            self.bar.zoom_list.focused = None;
+            self.session.bar.zoom_list.focused = None;
         }
         Popover::new("preview-zoom-presets")
             .trigger(self.zoom_trigger())
             .open(open)
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                this.bar.zoom_open = *open;
+                this.session.bar.zoom_open = *open;
                 if *open {
-                    this.bar.editing = None;
-                    this.bar.zoom_list.scroll.set_offset(Default::default());
+                    this.session.bar.editing = None;
+                    this.session
+                        .bar
+                        .zoom_list
+                        .scroll
+                        .set_offset(Default::default());
                 }
                 cx.notify();
             }))
             .appearance(false)
             .when(open, |menu| {
-                let origin = self.bar.zoom_origin.clone();
+                let origin = self.session.bar.zoom_origin.clone();
                 menu.child(
                     div()
                         .relative()
@@ -639,7 +699,7 @@ impl PreviewCanvas {
 
     fn zoom_surface(&self, cx: &Context<Self>) -> gpui::Div {
         let ui = self.ui;
-        let open = self.bar.zoom_open;
+        let open = self.session.bar.zoom_open;
         let rows = zoom_presets(self.tr.as_ref())
             .enumerate()
             .map(|(i, (label, cmd))| {
@@ -668,13 +728,13 @@ impl PreviewCanvas {
                     })
                     .when(open, |d| {
                         d.role(Role::Button)
-                            .track_focus(&self.bar.zoom_list.stops[i])
+                            .track_focus(&self.session.bar.zoom_list.stops[i])
                             .aria_label(label.clone())
                             .cursor_pointer()
                             .aria_selected(selected)
                             .when(!selected, |d| d.hover(move |s| s.bg(rgb(ui.bg_editor))))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.bar.zoom_open = false;
+                                this.session.bar.zoom_open = false;
                                 this.command(cmd);
                                 window.focus(&this.focus, cx);
                                 cx.notify();
@@ -693,8 +753,8 @@ impl PreviewCanvas {
         popup_frame(self.mode)
             .debug_selector(|| "preview-zoom-surface".into())
             .relative()
-            .top(px(-self.bar.zoom.offset()))
-            .opacity(self.bar.zoom.value())
+            .top(px(-self.session.bar.zoom.offset()))
+            .opacity(self.session.bar.zoom.value())
             .w(px(164.))
             .text_color(rgb(ui.text_primary))
             .text_size(px(12.))
@@ -702,7 +762,7 @@ impl PreviewCanvas {
                 div()
                     .id("preview-zoom-list")
                     .debug_selector(|| "preview-zoom-list".into())
-                    .track_scroll(&self.bar.zoom_list.scroll)
+                    .track_scroll(&self.session.bar.zoom_list.scroll)
                     .p(self.zoom_clearance())
                     .max_h((self.area.paper.size.height - px(16.)).max(px(50.)))
                     .when(open, |d| d.overflow_y_scroll())
@@ -785,35 +845,15 @@ impl PreviewCanvas {
         cx: &Context<Self>,
     ) -> SmallVec<[AnyElement; 5]> {
         let mut items = SmallVec::new();
-        let ui = self.ui;
         let total = self.captions.total;
         let current = self.captions.current;
         let width = f64::from(self.area.body.size.width);
-        let text = |key| SharedString::new(self.tr.text(key));
-        let panel = || {
-            popup_frame_compact(self.mode)
-                .absolute()
-                .text_size(px(12.))
-                .px(px(8.))
-                .py(px(4.))
-        };
-        let hint = |page| {
-            let pages = if current == page {
-                self.captions.pages.clone()
-            } else {
-                self.tr.fmt_pages(page, total).into()
-            };
-            if let Some(title) = self.book.as_ref().and_then(|b| b.chapter(page)) {
-                format!("{pages} · {title}").into()
-            } else {
-                pages
-            }
-        };
+
         // Release the component popover and its focus immediately. Only a
         // non-interactive copy at its last window anchor fades out.
-        if !self.bar.zoom_open
-            && self.bar.zoom.value() > 0.
-            && let Some(origin) = self.bar.zoom_origin.get()
+        if !self.session.bar.zoom_open
+            && self.session.bar.zoom.value() > 0.
+            && let Some(origin) = self.session.bar.zoom_origin.get()
         {
             items.push(
                 gpui::deferred(
@@ -828,85 +868,145 @@ impl PreviewCanvas {
             .nav
             .thumb()
             .filter(|_| self.nav.scrubbing())
-            .map(|thumb| (hint(current), HEIGHT + thumb.top + thumb.height / 2. - 14.));
-        self.redraw |= self.bar.scrub.sample(frame, scrub);
-        if self.bar.scrub.content.is_some() {
+            .map(|thumb| {
+                (
+                    self.page_hint(current),
+                    HEIGHT + thumb.top + thumb.height / 2. - 14.,
+                )
+            });
+        self.session.redraw |= self.session.bar.scrub.sample(frame, scrub);
+        if self.session.bar.scrub.content.is_some() {
             items.extend(
-                self.bar.scrub.draw(
-                    panel()
+                self.session.bar.scrub.draw(
+                    self.hint_panel()
                         .right(px(18.))
                         .max_w(px((width - 30.).max(0.) as f32))
                         .truncate(),
                 ),
             );
         }
-        let deferred_prompt = self.compile.deferred && total == 0 && self.builds.failure.is_none();
-        if self.compile.pause.is_some() || deferred_prompt {
-            let message = match self.compile.pause {
-                Some(MemoryPause {
-                    gib_tenths: Some(n),
-                }) => format!("{} · {}.{} GiB", text(K::MemoryPaused), n / 10, n % 10).into(),
-                Some(_) => text(K::MemoryPaused),
-                None => text(K::CompileDeferred),
-            };
-            let stacked = total == 0 || width < 490.;
-            let top = if total == 0 {
-                (f64::from(HEIGHT) + self.nav.view.height * 0.45 - 30.).max(47.)
-            } else {
-                47.
-            };
-            let retry = format!("{} (Ctrl+Enter)", text(K::RetryCompile));
+
+        if let Some(notice) = self
+            .compile_notice_overlay(width, cx)
+            .or_else(|| self.compile_failure_overlay(cx))
+        {
+            items.push(notice);
+        } else if total == 0 {
             items.push(
                 div()
                     .absolute()
-                    .top(px(top as f32))
-                    .left(px(8.))
-                    .right(px(8.))
+                    .top(px((f64::from(HEIGHT) + self.nav.view.height * 0.48) as f32))
+                    .w_full()
                     .flex()
                     .justify_center()
-                    .child(
-                        popup_frame(self.mode)
-                            .id("preview-compile-notice")
-                            .occlude()
-                            .flex()
-                            .when(stacked, |d| d.flex_col())
-                            .max_w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .p(px(6.))
-                            .text_size(px(12.))
-                            .when(total > 0, |d| {
-                                d.child(
-                                    div()
-                                        .debug_selector(|| "preview-last-success".into())
-                                        .child(text(K::LastSuccess)),
-                                )
-                            })
-                            .child(div().px(px(4.)).child(message))
-                            .child(self.button(K::RetryCompile, Some(retry.into()), cx)),
-                    )
+                    .text_color(rgb(self.ui.text_secondary))
+                    .child(SharedString::new(self.tr.text(K::Typesetting)))
                     .into_any_element(),
             );
-        } else if total == 0
-            && let Some(failure) = &self.builds.failure
-        {
-            let mut banner = panel()
-                .debug_selector(|| "preview-failure".into())
-                .top(px(HEIGHT + 6.))
-                .left(px(10.))
-                .right(px(15.))
+        }
+        items.extend(self.progress_bar_overlay(now, width));
+
+        let notice = self
+            .session
+            .notice
+            .map(|(key, _)| key)
+            .or_else(|| self.images.low().then_some(K::LowResolution));
+        if let Some(key) = notice {
+            items.push(
+                self.hint_panel()
+                    .bottom(px(12.))
+                    .left(px(12.))
+                    .max_w(px((width - 24.).max(0.) as f32))
+                    .truncate()
+                    .child(SharedString::new(self.tr.text(key)))
+                    .into_any_element(),
+            );
+        }
+        items.extend(self.jump_hint_overlay(frame, width, cx));
+        items
+    }
+
+    fn hint_panel(&self) -> gpui::Div {
+        popup_frame_compact(self.mode)
+            .absolute()
+            .text_size(px(12.))
+            .px(px(8.))
+            .py(px(4.))
+    }
+
+    fn page_hint(&self, page: u32) -> SharedString {
+        let pages = if self.captions.current == page {
+            self.captions.pages.clone()
+        } else {
+            self.tr.fmt_pages(page, self.captions.total).into()
+        };
+        if let Some(title) = self.book.as_ref().and_then(|book| book.chapter(page)) {
+            format!("{pages} · {title}").into()
+        } else {
+            pages
+        }
+    }
+
+    fn compile_notice_overlay(&self, width: f64, cx: &Context<Self>) -> Option<AnyElement> {
+        let total = self.captions.total;
+        let deferred_prompt = self.compile.deferred && total == 0 && self.builds.failure.is_none();
+        let text = |key| SharedString::new(self.tr.text(key));
+        let message = match self.compile.pause {
+            Some(MemoryPause {
+                gib_tenths: Some(n),
+            }) => format!("{} · {}.{} GiB", text(K::MemoryPaused), n / 10, n % 10).into(),
+            Some(_) => text(K::MemoryPaused),
+            None if deferred_prompt => text(K::CompileDeferred),
+            None => return None,
+        };
+        let stacked = total == 0 || width < 490.;
+        let top = if total == 0 {
+            (f64::from(HEIGHT) + self.nav.view.height * 0.45 - 30.).max(47.)
+        } else {
+            47.
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(top as f32))
+                .left(px(8.))
+                .right(px(8.))
                 .flex()
-                .items_center()
-                .gap(px(6.))
+                .justify_center()
                 .child(
-                    div()
-                        .text_color(rgb(ui.diagnostic_error))
-                        .child(text(K::CompileFailed)),
+                    popup_frame(self.mode)
+                        .id("preview-compile-notice")
+                        .occlude()
+                        .flex()
+                        .when(stacked, |d| d.flex_col())
+                        .max_w_full()
+                        .items_center()
+                        .gap(px(6.))
+                        .p(px(6.))
+                        .text_size(px(12.))
+                        .when(total > 0, |d| {
+                            d.child(
+                                div()
+                                    .debug_selector(|| "preview-last-success".into())
+                                    .child(text(K::LastSuccess)),
+                            )
+                        })
+                        .child(div().px(px(4.)).child(message))
+                        .child(self.control(K::RetryCompile, None, None, cx)),
                 )
-                .child(self.tr.fmt_errors(failure.count));
-            let slot = div().flex_1().min_w_0();
-            banner = banner.child(if let Some(message) = &failure.message {
-                let full = SharedString::from(message.clone());
+                .into_any_element(),
+        )
+    }
+
+    fn compile_failure_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.captions.total != 0 {
+            return None;
+        }
+        let failure = self.builds.failure.as_ref()?;
+        let slot = div()
+            .flex_1()
+            .min_w_0()
+            .when_some(failure.message.clone(), |slot, full| {
                 let label = gpui::StyledText::new(full.clone());
                 let layout = label.layout().clone();
                 slot.truncate()
@@ -919,87 +1019,78 @@ impl PreviewCanvas {
                             },
                         ),
                     )
-            } else {
-                slot
             });
-            items.push(
-                banner
-                    .child(self.button(K::ViewProblems, None, cx))
-                    .occlude()
-                    .into_any_element(),
-            );
-        } else if total == 0 {
-            items.push(
-                div()
-                    .absolute()
-                    .top(px((f64::from(HEIGHT) + self.nav.view.height * 0.48) as f32))
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .text_color(rgb(ui.text_secondary))
-                    .child(text(K::Typesetting))
-                    .into_any_element(),
-            );
+        Some(
+            self.hint_panel()
+                .debug_selector(|| "preview-failure".into())
+                .top(px(HEIGHT + 6.))
+                .left(px(10.))
+                .right(px(15.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_color(rgb(self.ui.diagnostic_error))
+                        .child(SharedString::new(self.tr.text(K::CompileFailed))),
+                )
+                .child(self.tr.fmt_errors(failure.count))
+                .child(slot)
+                .child(self.control(K::ViewProblems, None, None, cx))
+                .occlude()
+                .into_any_element(),
+        )
+    }
+
+    fn progress_bar_overlay(&self, now: u64, width: f64) -> Option<AnyElement> {
+        if now < self.compile.progress_at(&self.builds)? {
+            return None;
         }
-        if let Some(due) = self.compile.progress_at(&self.builds)
-            && now >= due
-        {
-            let x = if self.nav.reduced {
-                0.
-            } else {
-                (now % 1200) as f64 / 1200. * width * 0.75
-            };
-            items.push(
-                div()
-                    .absolute()
-                    .top(px(HEIGHT))
-                    .left(px(x as f32))
-                    .w(px((width / 4.) as f32))
-                    .h(px(2.))
-                    .bg(rgb(ui.accent_brand))
-                    .into_any_element(),
-            );
-        }
-        let notice = self
-            .notice
-            .map(|(key, _)| key)
-            .or_else(|| self.images.low.then_some(K::LowResolution));
-        if let Some(key) = notice {
-            items.push(
-                panel()
-                    .bottom(px(12.))
-                    .left(px(12.))
-                    .max_w(px((width - 24.).max(0.) as f32))
-                    .truncate()
-                    .child(text(key))
-                    .into_any_element(),
-            );
-        }
-        let jump = self.bar.editing.as_ref().and_then(|edit| {
+        let x = if self.nav.reduced {
+            0.
+        } else {
+            (now % 1200) as f64 / 1200. * width * 0.75
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(HEIGHT))
+                .left(px(x as f32))
+                .w(px((width / 4.) as f32))
+                .h(px(2.))
+                .bg(rgb(self.ui.accent_brand))
+                .into_any_element(),
+        )
+    }
+
+    fn jump_hint_overlay(
+        &mut self,
+        frame: motion::Frame,
+        width: f64,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let total = self.captions.total;
+        let jump = self.session.bar.editing.as_ref().and_then(|edit| {
             let value = edit.input.read(cx).value();
             let message = match edit.field.parse(&value, total) {
-                Some(PreviewCommand::Jump(pos)) => Some(hint(pos.page_1based)),
+                Some(PreviewCommand::Jump(pos)) => Some(self.page_hint(pos.page_1based)),
                 None if edit.field == Field::Page => {
-                    Some(format!("{} · 1–{total}", text(K::InvalidPage)).into())
+                    Some(format!("{} · 1–{total}", self.tr.text(K::InvalidPage)).into())
                 }
-                None => Some(format!("{} · 1–6400%", text(K::InvalidRange)).into()),
+                None => Some(format!("{} · 1–6400%", self.tr.text(K::InvalidRange)).into()),
                 _ => None,
             };
             message.map(|message| (message, HEIGHT + 4.))
         });
-        self.redraw |= self.bar.jump.sample(frame, jump);
-        if self.bar.jump.content.is_some() {
-            items.extend(
-                self.bar.jump.draw(
-                    panel()
-                        .debug_selector(|| "preview-page-hint".into())
-                        .left(px(16.))
-                        .max_w(px((width - 32.).max(0.) as f32))
-                        .truncate(),
-                ),
-            );
-        }
-        items
+        self.session.redraw |= self.session.bar.jump.sample(frame, jump);
+        self.session.bar.jump.content.as_ref()?;
+        self.session.bar.jump.draw(
+            self.hint_panel()
+                .debug_selector(|| "preview-page-hint".into())
+                .left(px(16.))
+                .max_w(px((width - 32.).max(0.) as f32))
+                .truncate(),
+        )
     }
 }
 
@@ -1048,7 +1139,7 @@ mod tests {
                     v.simulate_keystrokes(key);
                     v.run_until_parked();
                     v.update(|window, cx| {
-                        let list = &canvas.read(cx).bar.zoom_list;
+                        let list = &canvas.read(cx).session.bar.zoom_list;
                         assert!(
                             list.stops[i].is_focused(window),
                             "{mode:?} {height} {key} {i}"
@@ -1123,10 +1214,10 @@ mod tests {
                 visual.update(|window, cx| {
                     canvas.update(cx, |view, cx| {
                         if !open {
-                            view.bar.dismiss();
+                            view.session.bar.dismiss();
                             window.focus(&view.focus, cx);
                         } else if zoom {
-                            view.bar.zoom_open = true;
+                            view.session.bar.zoom_open = true;
                         } else {
                             view.edit(Field::Page, window, cx);
                         }
@@ -1137,7 +1228,7 @@ mod tests {
                 app.executor().advance_clock(Duration::from_millis(16));
                 assert!(frame(&mut visual) > 0);
                 app.read(|cx| {
-                    let bar = &canvas.read(cx).bar;
+                    let bar = &canvas.read(cx).session.bar;
                     let motion = if zoom {
                         &bar.zoom
                     } else {
@@ -1161,7 +1252,7 @@ mod tests {
                     let actual = visual.debug_bounds(surface).unwrap().top();
                     app.read(|cx| {
                         let view = canvas.read(cx);
-                        let bar = &view.bar;
+                        let bar = &view.session.bar;
                         let expected = if zoom {
                             bar.zoom_origin.get().unwrap().y - px(bar.zoom.offset())
                         } else {
@@ -1178,7 +1269,7 @@ mod tests {
                 app.executor().advance_clock(Duration::from_millis(185));
                 frame(&mut visual);
                 app.read(|cx| {
-                    let bar = &canvas.read(cx).bar;
+                    let bar = &canvas.read(cx).session.bar;
                     assert_eq!(
                         if zoom {
                             bar.zoom.value()
@@ -1194,19 +1285,19 @@ mod tests {
         }
         canvas.update(&mut app, |view, cx| {
             cx.set_reduce_motion(true);
-            view.bar.zoom_open = true;
+            view.session.bar.zoom_open = true;
             cx.notify();
         });
         visual.run_until_parked();
-        app.read(|cx| assert_eq!(canvas.read(cx).bar.zoom.value(), 1.));
+        app.read(|cx| assert_eq!(canvas.read(cx).session.bar.zoom.value(), 1.));
         frame(&mut visual);
         assert_eq!(frame(&mut visual), 0);
         canvas.update(&mut app, |view, cx| {
-            view.bar.dismiss();
+            view.session.bar.dismiss();
             cx.notify();
         });
         visual.run_until_parked();
-        app.read(|cx| assert_eq!(canvas.read(cx).bar.zoom.value(), 0.));
+        app.read(|cx| assert_eq!(canvas.read(cx).session.bar.zoom.value(), 0.));
         assert_eq!(frame(&mut visual), 0);
     }
 
@@ -1247,6 +1338,46 @@ mod tests {
     }
 
     #[test]
+    fn control_metadata_preserves_tooltip_hints_and_fallback() {
+        for (key, hint) in [
+            (K::Export, K::TooltipExport),
+            (K::FollowCursor, K::TooltipSync),
+            (K::DarkPaper, K::TooltipDarkPaper),
+        ] {
+            assert_eq!(ControlSpec::for_key(key).hint, Some(hint));
+        }
+        for key in [K::ClickOnly, K::ResumeFollowing] {
+            let spec = ControlSpec::for_key(key);
+            assert_eq!(spec.hint, None);
+            assert_eq!(
+                spec.selector,
+                ControlSpec::for_key(K::FollowCursor).selector
+            );
+        }
+        let fallback = ControlSpec::for_key(K::ZoomIn);
+        assert_eq!(fallback.selector, None);
+        assert_eq!(fallback.hint, None);
+        assert_eq!(fallback.shortcut, None);
+    }
+
+    #[test]
+    fn control_shortcuts_use_the_platform_modifier() {
+        for (key, keystroke) in [(K::JumpToPage, "g"), (K::RetryCompile, "enter")] {
+            let binding = Keystroke::parse(ControlSpec::for_key(key).shortcut.unwrap()).unwrap();
+            assert_eq!(binding.key, keystroke);
+            assert_eq!(binding.modifiers.platform, cfg!(target_os = "macos"));
+            assert_eq!(binding.modifiers.control, !cfg!(target_os = "macos"));
+            assert!(!binding.modifiers.shift && !binding.modifiers.alt);
+        }
+        assert_eq!(
+            ControlSpec::for_key(K::PreviousPage).shortcut,
+            Some("pageup")
+        );
+        assert_eq!(ControlSpec::for_key(K::NextPage).shortcut, Some("pagedown"));
+        assert_eq!(ControlSpec::for_key(K::Export).shortcut, None);
+    }
+
+    #[test]
     fn zoom_menu_preserves_translations_and_dispatches_each_scale() {
         let options = zoom_presets(&I18nBundle::default()).collect::<Vec<_>>();
         assert_eq!(options.len(), 11);
@@ -1269,6 +1400,15 @@ mod tests {
         assert_eq!(labels.next().unwrap().as_ref(), "Actual Size (100%)");
         assert_eq!(labels.next().unwrap().as_ref(), "Fit Width");
         assert_eq!(labels.next().unwrap().as_ref(), "Fit Page");
+
+        let custom = I18nBundle::with_overrides(
+            Locale::ZhCn,
+            r#"{"FitWidth":"页面宽度","FitPage":"整个页面"}"#,
+        )
+        .unwrap();
+        let mut labels = zoom_presets(&custom).skip(1).map(|(label, _)| label);
+        assert_eq!(labels.next().unwrap().as_ref(), "页面宽度");
+        assert_eq!(labels.next().unwrap().as_ref(), "整个页面");
     }
 
     #[test]

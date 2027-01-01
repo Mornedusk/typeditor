@@ -46,6 +46,8 @@ use digest::visual_digest;
 pub use engine::{CacheHit, PreviewAdmissionPolicy, RenderEngine};
 pub use geometry::{Anchor, LayoutIndex, PaperRect, Viewport, dpi_bucket};
 #[cfg(feature = "canvas")]
+pub(crate) use geometry::{overlaps, scaled_edge, scaled_rect, uncovered};
+#[cfg(feature = "canvas")]
 pub(crate) use {cache::PixelSource, engine::ThumbnailDemand, raster::UPLOAD_LIMIT};
 
 #[cfg(test)]

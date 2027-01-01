@@ -3,6 +3,8 @@ mod frame;
 mod glyph_cache;
 mod patch;
 mod pdf_assets;
+mod resample;
+mod stroke;
 pub(super) use backend::{RasterBackend, RasterRequest, RasterTarget, TypstCpuBackend};
 pub(super) use pdf_assets::PdfAssetCache;
 mod thumbnail;
@@ -489,9 +491,8 @@ impl Preflight<'_> {
                         // PDF is sampled directly from the capped LRU surface.
                         ImageKind::Pdf(_) if width.min(height) >= f64::from(MAX_EDGE) => 0.,
                         ImageKind::Pdf(_) => w.min(MAX_EDGE.into()) * h.min(MAX_EDGE.into()) * 4.,
-                        ImageKind::Raster(src) => {
-                            (w * h * 12.).max(w * h * 4. + frame::resize_scratch(src.dynamic(), w))
-                        }
+                        ImageKind::Raster(src) => (w * h * 12.)
+                            .max(w * h * 4. + resample::resize_scratch(src.dynamic(), w)),
                         ImageKind::Svg(_) => w * h * 12.,
                     };
                     if bytes > available as f64 {

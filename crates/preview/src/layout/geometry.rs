@@ -1,4 +1,6 @@
 use crate::contracts::{PreviewViewMode, TileRect, VisiblePage};
+#[cfg(any(feature = "canvas", test))]
+use smallvec::SmallVec;
 use std::{ops::Range, sync::Arc};
 use typeditor_core::contracts::{PageIndex, PagePosition};
 
@@ -453,5 +455,161 @@ impl DevicePage {
             width,
             height,
         })
+    }
+}
+
+#[cfg(any(feature = "canvas", test))]
+pub(crate) fn overlaps(a: TileRect, b: TileRect) -> bool {
+    a.x.max(b.x) < (a.x + a.width).min(b.x + b.width)
+        && a.y.max(b.y) < (a.y + a.height).min(b.y + b.height)
+}
+
+/// Append the nonempty pieces of `rect` outside `clip`, which lies inside `rect`.
+#[cfg(any(feature = "canvas", test))]
+pub(crate) fn uncovered(rect: TileRect, clip: TileRect, out: &mut SmallVec<[TileRect; 4]>) {
+    let right = clip.x + clip.width;
+    let bottom = clip.y + clip.height;
+    for piece in [
+        TileRect {
+            height: clip.y - rect.y,
+            ..rect
+        },
+        TileRect {
+            y: bottom,
+            height: rect.y + rect.height - bottom,
+            ..rect
+        },
+        TileRect {
+            x: rect.x,
+            width: clip.x - rect.x,
+            ..clip
+        },
+        TileRect {
+            x: right,
+            width: rect.x + rect.width - right,
+            ..clip
+        },
+    ] {
+        if piece.width > 0 && piece.height > 0 {
+            out.push(piece);
+        }
+    }
+}
+
+#[cfg(any(feature = "canvas", test))]
+pub(crate) fn scaled_edge(v: u32, to: u32, from: u32) -> u32 {
+    ((u64::from(v) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
+}
+
+#[cfg(any(feature = "canvas", test))]
+pub(crate) fn scaled_rect(rect: TileRect, source: TileRect, full: TileRect) -> TileRect {
+    if source == full {
+        return rect;
+    }
+    // Round common edges once, including at fractional device scales.
+    let x = scaled_edge(rect.x, full.width, source.width);
+    let y = scaled_edge(rect.y, full.height, source.height);
+    TileRect {
+        x,
+        y,
+        width: scaled_edge(rect.x + rect.width, full.width, source.width) - x,
+        height: scaled_edge(rect.y + rect.height, full.height, source.height) - y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tile(x: u32, y: u32, width: u32, height: u32) -> TileRect {
+        TileRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn occlusion_partitions_the_unpainted_area_without_overlap() {
+        let rect = tile(8, 11, 5, 4);
+        let area = |r: TileRect| r.width * r.height;
+        for x in rect.x..rect.x + rect.width {
+            for y in rect.y..rect.y + rect.height {
+                for right in x + 1..=rect.x + rect.width {
+                    for bottom in y + 1..=rect.y + rect.height {
+                        let clip = tile(x, y, right - x, bottom - y);
+                        let mut pieces = SmallVec::new();
+                        uncovered(rect, clip, &mut pieces);
+                        assert_eq!(
+                            pieces.iter().copied().map(area).sum::<u32>() + area(clip),
+                            area(rect),
+                            "{clip:?}",
+                        );
+                        for (index, &piece) in pieces.iter().enumerate() {
+                            assert!(piece.width > 0 && piece.height > 0);
+                            assert!(
+                                rect.x <= piece.x && piece.x + piece.width <= rect.x + rect.width
+                            );
+                            assert!(
+                                rect.y <= piece.y && piece.y + piece.height <= rect.y + rect.height
+                            );
+                            assert!(!overlaps(piece, clip));
+                            assert!(pieces[..index].iter().all(|&other| !overlaps(piece, other)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(overlaps(rect, tile(12, 14, 2, 2)));
+        assert!(!overlaps(rect, tile(13, 14, 2, 2)));
+        assert!(!overlaps(rect, tile(12, 15, 2, 2)));
+    }
+
+    #[test]
+    fn adjacent_tiles_share_rounded_edges_at_half_pixel_ties() {
+        let source = tile(0, 0, 4, 2);
+        let full = tile(0, 0, 7, 5);
+        let upper_left = scaled_rect(tile(0, 0, 2, 1), source, full);
+        let upper_right = scaled_rect(tile(2, 0, 2, 1), source, full);
+        let lower_left = scaled_rect(tile(0, 1, 2, 1), source, full);
+        let lower_right = scaled_rect(tile(2, 1, 2, 1), source, full);
+        assert_eq!(upper_left, tile(0, 0, 4, 3));
+        assert_eq!(upper_right, tile(4, 0, 3, 3));
+        assert_eq!(lower_left, tile(0, 3, 4, 2));
+        assert_eq!(lower_right, tile(4, 3, 3, 2));
+        assert_eq!(scaled_rect(lower_right, full, full), lower_right);
+    }
+
+    #[test]
+    fn tiles_that_collapse_when_scaled_do_not_overlap() {
+        let source = tile(0, 0, 51_200, 51_200);
+        let full = tile(0, 0, 8, 8);
+        for (x, y, width, height) in [
+            (4096, 9216, 0, 1),
+            (9216, 4096, 1, 0),
+            (4096, 4096, 0, 0),
+            (9216, 9216, 1, 1),
+        ] {
+            let scaled = scaled_rect(tile(x, y, 1024, 1024), source, full);
+            assert_eq!(scaled, tile(1, 1, width, height));
+            let has_area = width > 0 && height > 0;
+            assert_eq!(overlaps(scaled, full), has_area);
+            assert_eq!(overlaps(full, scaled), has_area);
+        }
+    }
+
+    #[test]
+    fn scaling_keeps_last_pixel_and_extent_at_u32_limits() {
+        let max = u32::MAX;
+        let source = tile(0, 0, max - 1, max);
+        let full = tile(0, 0, max, max - 1);
+        let last = tile(max - 2, max - 1, 1, 1);
+        assert_eq!(scaled_rect(source, source, full), full);
+        assert_eq!(
+            scaled_rect(last, source, full),
+            tile(max - 1, max - 2, 1, 1)
+        );
+        assert_eq!(scaled_edge(max, max, max), max);
     }
 }

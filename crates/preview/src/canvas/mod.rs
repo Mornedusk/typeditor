@@ -111,7 +111,7 @@ struct Publications {
 
 struct Failure {
     count: usize,
-    message: Option<String>,
+    message: Option<gpui::SharedString>,
 }
 
 impl Publications {
@@ -163,13 +163,27 @@ impl Publications {
                 .diagnostics
                 .iter()
                 .filter(|d| d.severity == Severity::Error);
-            let message = errors.next().map(|d| d.message.clone());
+            let message = errors
+                .next()
+                .map(|d| gpui::SharedString::from(d.message.as_str()));
             Failure {
                 count: usize::from(message.is_some()) + errors.count(),
                 message,
             }
         });
     }
+}
+
+#[derive(Default)]
+struct SessionState {
+    bar: Toolbar,
+    queued: Option<Arc<PreviewSnapshot>>,
+    prepared: Option<Book>,
+    restore: Option<(ViewEpoch, crate::layout::Anchor, [u8; 32])>,
+    last_demand: Option<(ViewEpoch, bool)>,
+    notice: Option<(TextKey, u64)>,
+    wake: Option<(u64, gpui::Task<()>)>,
+    redraw: bool,
 }
 
 /// GPUI entity implementing the shell's foreground controller port.
@@ -184,7 +198,7 @@ pub struct PreviewCanvas {
     tr: Arc<dyn Translator>,
     nav: Navigation,
     images: Images,
-    bar: Toolbar,
+    session: SessionState,
     captions: toolbar::Captions,
     strip: thumbnails::Strip,
     area: viewport::PaneBounds,
@@ -192,15 +206,8 @@ pub struct PreviewCanvas {
     builds: Publications,
     compile: CompilePolicy,
     book: Option<Book>,
-    queued: Option<Arc<PreviewSnapshot>>,
-    prepared: Option<Book>,
     prepare_id: u64,
-    restore: Option<(ViewEpoch, crate::layout::Anchor, [u8; 32])>,
-    last_demand: Option<(ViewEpoch, bool)>,
     query_id: u64,
-    notice: Option<(TextKey, u64)>,
-    wake: Option<(u64, gpui::Task<()>)>,
-    redraw: bool,
     _outputs: gpui::Task<()>,
 }
 
@@ -269,7 +276,7 @@ impl PreviewCanvas {
             tr: Arc::new(I18nBundle::default()),
             nav: Navigation::default(),
             images: Images::default(),
-            bar: Toolbar::default(),
+            session: SessionState::default(),
             captions: toolbar::Captions::default(),
             strip: thumbnails::Strip::default(),
             area: Default::default(),
@@ -277,15 +284,8 @@ impl PreviewCanvas {
             builds: Publications::default(),
             compile: CompilePolicy::default(),
             book: None,
-            queued: None,
-            prepared: None,
             prepare_id: 0,
-            restore: None,
-            last_demand: None,
             query_id: 0,
-            notice: None,
-            wake: None,
-            redraw: false,
             _outputs: outputs,
         }
     }
@@ -335,7 +335,7 @@ impl PreviewCanvas {
         self.engine.stats()
     }
     pub fn last_upload_bytes(&self) -> usize {
-        self.images.uploaded
+        self.images.uploaded()
     }
     pub fn set_budget(&mut self, mib: usize) {
         self.engine.set_budget(mib);
@@ -369,7 +369,7 @@ impl PreviewCanvas {
         });
         if self.compile.pause != pause {
             self.compile.pause = pause;
-            self.wake = None;
+            self.session.wake = None;
             cx.notify();
         }
     }
@@ -378,7 +378,7 @@ impl PreviewCanvas {
     pub fn set_compile_deferred(&mut self, deferred: bool, cx: &mut Context<Self>) {
         if self.compile.deferred != deferred {
             self.compile.deferred = deferred;
-            self.wake = None;
+            self.session.wake = None;
             cx.notify();
         }
     }
@@ -443,7 +443,11 @@ impl PreviewCanvas {
 
     fn release_project(&mut self, cx: &mut App) {
         // Any of these may own the final reference to a large PagedDocument.
-        let old = (self.book.take(), self.prepared.take(), self.queued.take());
+        let old = (
+            self.book.take(),
+            self.session.prepared.take(),
+            self.session.queued.take(),
+        );
         self.publish(None);
         if old.0.is_some() || old.1.is_some() || old.2.is_some() {
             cx.background_spawn(async move { drop(old) }).detach();
@@ -475,21 +479,21 @@ impl PreviewCanvas {
         self.builds.success_sequence = Some(snapshot.sequence);
         self.query_id = self.query_id.wrapping_add(1);
         self.prepare_id = self.prepare_id.wrapping_add(1);
-        self.queued = Some(snapshot);
-        self.prepared = None;
+        self.session.queued = Some(snapshot);
+        self.session.prepared = None;
         self.nav.cancel_navigation();
-        self.restore = None;
+        self.session.restore = None;
     }
 
     fn prepare(&mut self, cx: &mut Context<Self>) {
-        if let Some(snapshot) = self.queued.take() {
+        if let Some(snapshot) = self.session.queued.take() {
             let serial = self.prepare_id;
             let task = cx.background_spawn(async move { Book::new(snapshot) });
             cx.spawn(async move |entity, cx| {
                 let mut ready = Some(task.await);
                 let _ = entity.update(cx, |this, cx| {
                     if this.prepare_id == serial {
-                        this.prepared = ready.take();
+                        this.session.prepared = ready.take();
                         cx.notify();
                     }
                 });
@@ -499,7 +503,7 @@ impl PreviewCanvas {
             })
             .detach();
         }
-        if let Some(book) = self.prepared.take() {
+        if let Some(book) = self.session.prepared.take() {
             // The live pointer owns the landing until release. A late digest
             // match must not pull a scrub back to its pre-build anchor.
             let anchor = if self.nav.scrubbing() {
@@ -509,10 +513,8 @@ impl PreviewCanvas {
             };
             let digest = anchor.and_then(|a| self.engine.digest(a.page_1based));
             self.nav.replace(book.layout.clone(), None, None);
-            self.restore = anchor.zip(digest).map(|(a, d)| (self.nav.epoch, a, d));
-            self.images
-                .strip
-                .retain(|&page, _| page as usize <= book.snapshot.pages.len());
+            self.session.restore = anchor.zip(digest).map(|(a, d)| (self.nav.epoch, a, d));
+            self.images.retain_thumbnails(book.snapshot.pages.len());
             self.engine.publish(Some(book.snapshot.clone()));
             if let Some(old) = self.book.replace(book) {
                 cx.background_spawn(async move { drop(old) }).detach();
@@ -531,7 +533,7 @@ impl PreviewCanvas {
 
     fn finish_reflow(&mut self) {
         if self.engine.indexed()
-            && let Some((epoch, anchor, digest)) = self.restore.take()
+            && let Some((epoch, anchor, digest)) = self.session.restore.take()
             && self.nav.epoch == epoch
             && let Some(page) = self.engine.nearest(digest, anchor.page_1based)
             && page != anchor.page_1based
@@ -546,7 +548,7 @@ impl PreviewCanvas {
     }
 
     fn waiting(&mut self) {
-        self.notice = Some((TextKey::WaitingForLayout, self.now() + 1500));
+        self.session.notice = Some((TextKey::WaitingForLayout, self.now() + 1500));
     }
 
     /// Invert hit_device's page-space conversion against the painted extent.
@@ -555,7 +557,7 @@ impl PreviewCanvas {
         let page = position.page_1based;
         let id = self.active_build()?;
         let sequence = self.builds.success_sequence?;
-        let drawn = self.images.shown.get(&page)?;
+        let drawn = self.images.page_draw(page)?;
         if self.builds.success != Some(id)
             || (drawn.id, drawn.sequence) != (id, sequence)
             || drawn.paper != self.paper
@@ -702,15 +704,8 @@ impl PreviewController for PreviewCanvas {
         self.images.clear_frame();
         self.builds = Publications::default();
         self.book = None;
-        self.prepared = None;
-        self.queued = None;
-        self.restore = None;
         self.nav.cancel_navigation();
-        self.notice = None;
-        self.wake = None;
-        self.redraw = false;
-        self.last_demand = None;
-        self.bar = Toolbar::default();
+        self.session = SessionState::default();
         self.strip = thumbnails::Strip::default();
     }
 
@@ -724,7 +719,7 @@ impl PreviewController for PreviewCanvas {
             }
             PreviewCommand::SetPaper(paper) => {
                 if self.paper != paper {
-                    self.images.strip.clear();
+                    self.images.clear_thumbnails();
                     self.paper = paper;
                 }
                 self.nav.invalidate();

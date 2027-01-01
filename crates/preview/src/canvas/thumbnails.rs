@@ -279,7 +279,7 @@ impl PreviewCanvas {
                 };
                 window.paint_quad(fill(rect, rgb(bg)));
                 let number = i + 1;
-                let previous = self.images.strip.remove(&number);
+                let previous = self.images.take_thumbnail(number);
                 let painted = self
                     .paint_current_thumbnail(number, bucket, rect, window)
                     .or_else(|| {
@@ -289,13 +289,8 @@ impl PreviewCanvas {
                         })
                     });
                 if let Some(key) = painted {
-                    self.images.strip.insert(number, key);
-                    if let Some(old) = previous
-                        && old != key
-                        && self.engine.is_thumbnail(old)
-                    {
-                        self.images.superseded.push(old);
-                    }
+                    self.images
+                        .record_thumbnail(number, previous, key, &self.engine);
                 }
                 if active {
                     window.paint_quad(quad(

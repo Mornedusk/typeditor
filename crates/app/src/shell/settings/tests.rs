@@ -1,4 +1,6 @@
-use super::{AppSettings, Category, CompileMode, EditField, Standard, Zoom};
+use super::{
+    AppSettings, BibFields, BibSort, BibView, Category, CompileMode, EditField, Standard, Zoom,
+};
 use crate::shell::tests::Temp;
 use std::fs;
 use typeditor_core::{
@@ -110,6 +112,64 @@ fn custom_font_and_delay_edits_validate_before_changing_live_values() {
     assert_eq!(prefs.debounce_ms, None);
     assert!(prefs.accept("160"));
     assert_eq!(prefs.debounce_ms, Some(160));
+}
+
+#[test]
+fn bibliography_preferences_default_and_round_trip() -> serde_json::Result<()> {
+    let mut settings: AppSettings = serde_json::from_str(r#"{"font_size_px":18}"#)?;
+    let fields = BibFields {
+        show_authors: true,
+        show_venue_year: true,
+        show_tags: true,
+        show_doi_url: true,
+        show_abstract: false,
+        show_cited_badge: true,
+    };
+    assert_eq!(settings.bib_view, BibView::Entries);
+    assert_eq!(settings.bib_sort, BibSort::Source);
+    assert_eq!(settings.bib_fields, fields);
+    assert!(settings.bib_strip_private_fields);
+    assert!(settings.bib_tag_presets.is_empty());
+    assert_eq!(
+        serde_json::from_str::<AppSettings>(r#"{"bib_fields":{"show_tags":false}}"#)?.bib_fields,
+        BibFields {
+            show_tags: false,
+            ..fields
+        }
+    );
+
+    settings.bib_view = BibView::Source;
+    settings.bib_sort = BibSort::Citations;
+    settings.bib_fields = BibFields {
+        show_authors: false,
+        show_venue_year: false,
+        show_tags: false,
+        show_doi_url: false,
+        show_abstract: true,
+        show_cited_badge: false,
+    };
+    settings.bib_strip_private_fields = false;
+    settings.dialog.editing = EditField::BibTagPresets;
+    assert!(settings.accept("  方法学, review, 深度学习  "));
+    assert_eq!(settings.bib_tag_presets, "方法学, review, 深度学习");
+    assert_eq!(settings.dialog.editing, EditField::None);
+    let mut restored: AppSettings = serde_json::from_value(serde_json::to_value(&settings)?)?;
+    assert_eq!(restored.bib_view, settings.bib_view);
+    assert_eq!(restored.bib_sort, settings.bib_sort);
+    assert_eq!(restored.bib_fields, settings.bib_fields);
+    assert_eq!(
+        restored.bib_strip_private_fields,
+        settings.bib_strip_private_fields
+    );
+    assert_eq!(restored.bib_tag_presets, settings.bib_tag_presets);
+
+    restored.dialog.editing = EditField::BibTagPresets;
+    assert!(!restored.accept("one\ntwo"));
+    assert_eq!(restored.bib_tag_presets, settings.bib_tag_presets);
+    assert!(restored.accept(""));
+    assert!(restored.bib_tag_presets.is_empty());
+    assert_eq!(restored.font_size_px, 18);
+    Ok(())
 }
 
 #[test]
@@ -714,6 +774,7 @@ fn sheet_breakpoints_reserve_one_value_rail_and_keep_the_scroll_gutter() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 mod sheet {
+    use super::{BibFields, BibSort, BibView};
     use crate::shell::{
         Modal,
         tests::{WORKFLOW, project_window},
@@ -1045,7 +1106,7 @@ mod sheet {
     }
 
     #[test]
-    fn ten_pages_share_the_sheet_and_all_booleans_are_square() {
+    fn settings_pages_share_the_sheet_and_all_booleans_are_square() {
         use super::super::catalog::Field;
         let _lane = WORKFLOW.lock();
         let (_tmp, app, mut v, shell) = project_window("Hello");
@@ -1057,7 +1118,7 @@ mod sheet {
                         .iter()
                         .filter(|r| matches!(r.field, Field::Check(_)))
                         .count(),
-                    20
+                    27
                 );
             })
         });
@@ -1135,6 +1196,18 @@ mod sheet {
                 &["square-Harness", "square-Selection"][..],
             ),
             ("settings-tab-9", &[][..]),
+            (
+                "settings-tab-10",
+                &[
+                    "square-BibAuthors",
+                    "square-BibVenueYear",
+                    "square-BibTags",
+                    "square-BibDoiUrl",
+                    "square-BibAbstract",
+                    "square-BibCitedBadge",
+                    "square-BibStripPrivateFields",
+                ][..],
+            ),
         ] {
             click(&mut v, tab);
             for id in checks {
@@ -1157,7 +1230,12 @@ mod sheet {
                 squares += 1;
             }
         }
-        assert_eq!(squares, 20);
+        assert_eq!(squares, 27);
+        for id in ["bib-default-view", "bib-default-sort", "bib-tag-presets"] {
+            let control = bounds(&mut v, id);
+            assert_eq!(control.left(), value, "{id}");
+            assert_eq!(control.size.height, px(26.), "{id}");
+        }
         click(&mut v, "settings-tab-3");
         let size_field = bounds(&mut v, "font-size");
         let leading = bounds(&mut v, "line-height");
@@ -1189,6 +1267,57 @@ mod sheet {
         assert_eq!(bounds(&mut v, "protocol").left(), value);
         assert!(bounds(&mut v, "harness-profiles").size.width <= px(160.));
         assert_eq!(bounds(&mut v, "harness-profile-0").size.height, px(24.));
+        app.quit();
+    }
+
+    #[test]
+    fn bibliography_presets_commit_with_done_and_survive_reopening() {
+        let _lane = WORKFLOW.lock();
+        let (_tmp, app, mut v, shell) = project_window("Hello");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.change_settings(w, cx, |cfg| {
+                    cfg.bib_view = BibView::Source;
+                    cfg.bib_sort = BibSort::Author;
+                    cfg.bib_strip_private_fields = false;
+                    cfg.font_size_px = 18;
+                });
+                s.show(Modal::Settings, w, cx);
+            })
+        });
+        v.run_until_parked();
+        click(&mut v, "settings-tab-10");
+        assert!(v.debug_bounds("breadcrumb-Bibliography").is_some());
+        click(&mut v, "check-BibAbstract");
+        click(&mut v, "bib-tag-presets");
+        assert!(v.debug_bounds("bib-tag-presets-editor").is_some());
+        v.simulate_input("方法学, review");
+        v.run_until_parked();
+        click(&mut v, "settings-done");
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(s.settings.bib_tag_presets, "方法学, review");
+                assert!(s.settings.bib_fields.show_abstract);
+                s.show(Modal::Settings, w, cx);
+            })
+        });
+        v.run_until_parked();
+        click(&mut v, "bib-tag-presets");
+        v.update(|_, cx| {
+            let input = &shell.read(cx).overlay.input;
+            assert_eq!(input.read(cx).value().as_str(), "方法学, review");
+        });
+        click(&mut v, "reset-settings");
+        v.update(|_, cx| {
+            let cfg = &shell.read(cx).settings;
+            assert!(cfg.bib_tag_presets.is_empty());
+            assert_eq!(cfg.bib_view, BibView::Entries);
+            assert_eq!(cfg.bib_sort, BibSort::Source);
+            assert_eq!(cfg.bib_fields, BibFields::default());
+            assert!(cfg.bib_strip_private_fields);
+            assert_eq!(cfg.font_size_px, 18);
+        });
+        assert!(v.debug_bounds("bib-tag-presets").is_some());
         app.quit();
     }
 

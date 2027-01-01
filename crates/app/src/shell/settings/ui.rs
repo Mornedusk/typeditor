@@ -7,11 +7,21 @@ use Category::*;
 const GROUPS: [(K, &[Category]); 4] = [
     (K::GeneralAppearance, &[General, Interface]),
     (K::EditorFonts, &[Editor, Typography, Hints]),
-    (K::TypstEngine, &[Compiler, Sources, Preview]),
+    (K::TypstEngine, &[Compiler, Sources, Preview, Bibliography]),
     (K::AgentGroup, &[Agent]),
 ];
-const PAGES: [Category; 10] = [
-    General, Interface, Editor, Typography, Hints, Compiler, Sources, Preview, Agent, Shortcuts,
+const PAGES: [Category; 11] = [
+    General,
+    Interface,
+    Editor,
+    Typography,
+    Hints,
+    Compiler,
+    Sources,
+    Preview,
+    Agent,
+    Shortcuts,
+    Bibliography,
 ];
 
 impl Category {
@@ -33,6 +43,7 @@ impl Category {
             Preview => K::Output,
             Agent => K::ConfigureAgent,
             Shortcuts => K::Shortcuts,
+            Bibliography => K::BibSettings,
         }
     }
 }
@@ -1405,6 +1416,7 @@ impl Workbench {
                         }
                         Category::Preview => self.preview_control(field, cx),
                         Category::Agent => self.harness_control(entry, cx),
+                        Category::Bibliography => self.bib_control(field, cx),
                         Category::Shortcuts => unreachable!(),
                     };
                     self.property_row(layout, entry, control)
@@ -1430,6 +1442,70 @@ impl Workbench {
             sheet
         }
     }
+    fn bib_control(&self, field: Field, cx: &mut Cx) -> Div {
+        let c = &self.settings;
+        match field {
+            Field::BibView => self.select(
+                "bib-default-view",
+                c.bib_view,
+                [
+                    (BibView::Entries, self.t(K::BibEntries)),
+                    (BibView::Source, self.t(K::BibSource)),
+                ],
+                cx,
+                |c, view| c.bib_view = view,
+            ),
+            Field::BibSort => self.select(
+                "bib-default-sort",
+                c.bib_sort,
+                [
+                    BibSort::Source,
+                    BibSort::Year,
+                    BibSort::Author,
+                    BibSort::Title,
+                    BibSort::Citations,
+                ]
+                .map(|sort| (sort, self.t(sort.label()))),
+                cx,
+                |c, sort| c.bib_sort = sort,
+            ),
+            Field::BibTagPresets if c.dialog.editing == EditField::BibTagPresets => self
+                .edit_control(cx)
+                .debug_selector(|| "bib-tag-presets-editor".into()),
+            Field::BibTagPresets => {
+                let mode = self.theme.mode();
+                let label = if c.bib_tag_presets.is_empty() {
+                    self.t(K::BibNoTagPresets)
+                } else {
+                    c.bib_tag_presets.clone()
+                };
+                let tip = label.clone();
+                div().child(
+                    row()
+                        .id("bib-tag-presets")
+                        .debug_selector(|| "bib-tag-presets".into())
+                        .role(Role::Button)
+                        .aria_label(self.t(K::BibTagPresets))
+                        .tab_index(0)
+                        .cursor_text()
+                        .map(|d| controls::property_frame(d, mode, mode.surfaces().input_bg))
+                        .map(|d| control_hover(d, mode))
+                        .focus_visible(move |d| focus_ring(d, mode))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(
+                            cx.listener(|s, _, w, cx| {
+                                s.start_edit(EditField::BibTagPresets, w, cx)
+                            }),
+                        )
+                        .px(px(7.))
+                        .text_size(px(12.))
+                        .child(div().min_w_0().truncate().child(label)),
+                )
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn appearance_control(&self, field: Field, cx: &mut Cx) -> Div {
         let c = &self.settings;
         match field {
@@ -1655,6 +1731,86 @@ fn focus_slot(
         .id(key)
         .key_context(context)
         .track_focus(&focus)
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn bibliography_catalog_finds_each_preference_in_both_languages() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|_, cx| {
+        shell.update(cx, |s, _| {
+            let cases = [
+                (Field::BibView, K::BibDisplay, "source", "源码"),
+                (Field::BibSort, K::BibDisplay, "order", "排序"),
+                (
+                    Field::Check(Check::BibAuthors),
+                    K::BibDisplay,
+                    "authors",
+                    "作者",
+                ),
+                (
+                    Field::Check(Check::BibVenueYear),
+                    K::BibDisplay,
+                    "journal",
+                    "期刊",
+                ),
+                (
+                    Field::Check(Check::BibTags),
+                    K::BibDisplay,
+                    "keywords",
+                    "关键词",
+                ),
+                (Field::Check(Check::BibDoiUrl), K::BibDisplay, "doi", "链接"),
+                (
+                    Field::Check(Check::BibAbstract),
+                    K::BibDisplay,
+                    "abstract",
+                    "摘要",
+                ),
+                (
+                    Field::Check(Check::BibCitedBadge),
+                    K::BibDisplay,
+                    "badge",
+                    "徽标",
+                ),
+                (Field::BibTagPresets, K::BibEditing, "presets", "预设"),
+                (
+                    Field::Check(Check::BibStripPrivateFields),
+                    K::BibExportSlim,
+                    "private fields",
+                    "私有字段",
+                ),
+            ];
+            let group = Bibliography.parent().expect("bibliography group");
+            assert_eq!(GROUPS[group].0, K::TypstEngine);
+            for english in [false, true] {
+                s.settings.use_builtin_locale(english);
+                s.tr = s.settings.bundle();
+                let title = s.t(K::BibSettings);
+                let matches = Matches::new(s, &title);
+                assert_eq!(matches.count, cases.len());
+                assert_eq!(matches.pages, [Bibliography]);
+                for (row, (field, section, en, zh)) in matches.rows.iter().zip(cases) {
+                    assert_eq!(row.field, field);
+                    assert_eq!(row.section, Some(section));
+                    for term in [row.title.as_str(), if english { en } else { zh }] {
+                        let query = format!("{title} {term}");
+                        assert!(
+                            Matches::new(s, &query)
+                                .rows
+                                .iter()
+                                .any(|r| r.field == field),
+                            "{query}"
+                        );
+                    }
+                }
+            }
+        })
+    });
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]

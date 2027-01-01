@@ -340,6 +340,7 @@ impl Workbench {
                 .get(i)
                 .map_or_else(String::new, |p| p.display().to_string()),
             EditField::Delay => self.settings.debounce_ms.unwrap_or(100).to_string(),
+            EditField::BibTagPresets => self.settings.bib_tag_presets.clone(),
             _ => String::new(),
         };
         self.overlay.input.update(cx, |i, cx| {
@@ -359,7 +360,13 @@ impl Workbench {
                         &self.overlay.input,
                         self.theme.mode(),
                         cx,
-                        std::convert::identity,
+                        |input| {
+                            if self.settings.dialog.editing == EditField::BibTagPresets {
+                                input.aria_label(self.t(K::BibTagPresets))
+                            } else {
+                                input
+                            }
+                        },
                     )))
                     .child(self.form_button(
                         "setting-commit",

@@ -54,6 +54,7 @@ enum Category {
     Preview,
     Agent,
     Shortcuts,
+    Bibliography,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -73,6 +74,62 @@ enum EditField {
     Tinymist,
     Cache,
     FontPath(usize),
+    BibTagPresets,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BibView {
+    #[default]
+    Entries,
+    Source,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BibSort {
+    #[default]
+    Source,
+    Year,
+    Author,
+    Title,
+    Citations,
+}
+
+impl BibSort {
+    pub(super) fn label(self) -> K {
+        match self {
+            Self::Source => K::BibSourceOrder,
+            Self::Year => K::BibYear,
+            Self::Author => K::BibAuthor,
+            Self::Title => K::BibTitle,
+            Self::Citations => K::BibCitations,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct BibFields {
+    pub show_authors: bool,
+    pub show_venue_year: bool,
+    pub show_tags: bool,
+    pub show_doi_url: bool,
+    pub show_abstract: bool,
+    pub show_cited_badge: bool,
+}
+
+impl Default for BibFields {
+    fn default() -> Self {
+        Self {
+            show_authors: true,
+            show_venue_year: true,
+            show_tags: true,
+            show_doi_url: true,
+            show_abstract: false,
+            show_cited_badge: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -199,6 +256,11 @@ pub(super) struct AppSettings {
     pub budget: usize,
     render_workers: Option<usize>,
     pub hud_details: bool,
+    pub bib_view: BibView,
+    pub bib_sort: BibSort,
+    pub bib_fields: BibFields,
+    pub bib_strip_private_fields: bool,
+    pub bib_tag_presets: String,
     pub recent: Vec<PathBuf>,
     pub workspace_mains: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
@@ -267,6 +329,11 @@ impl Default for AppSettings {
             budget: default_cache_mib_for_ram(total_ram_bytes()) as usize,
             render_workers: None,
             hud_details: true,
+            bib_view: BibView::default(),
+            bib_sort: BibSort::default(),
+            bib_fields: BibFields::default(),
+            bib_strip_private_fields: true,
+            bib_tag_presets: String::new(),
             recent: vec![],
             workspace_mains: Default::default(),
             dialog: SettingsDialogState::default(),
@@ -346,6 +413,9 @@ impl AppSettings {
                     return false;
                 };
                 self.debounce_ms = Some(ms)
+            }
+            EditField::BibTagPresets if !value.chars().any(char::is_control) => {
+                self.bib_tag_presets = value.into();
             }
             field => {
                 if !self.agent.edit_field(field, value) {
@@ -636,6 +706,13 @@ impl Check {
             Self::Paper => c.paper() == PaperColorMode::DarkPaper,
             Self::Hud => c.hud_details,
             Self::Selection => c.agent.implicit_selection,
+            Self::BibAuthors => c.bib_fields.show_authors,
+            Self::BibVenueYear => c.bib_fields.show_venue_year,
+            Self::BibTags => c.bib_fields.show_tags,
+            Self::BibDoiUrl => c.bib_fields.show_doi_url,
+            Self::BibAbstract => c.bib_fields.show_abstract,
+            Self::BibCitedBadge => c.bib_fields.show_cited_badge,
+            Self::BibStripPrivateFields => c.bib_strip_private_fields,
         }
     }
     fn enabled(self, c: &AppSettings) -> bool {
@@ -681,6 +758,13 @@ impl Check {
             Self::Paper => c.dark_paper = next,
             Self::Hud => c.hud_details = next,
             Self::Selection => c.agent.implicit_selection = next,
+            Self::BibAuthors => c.bib_fields.show_authors = next,
+            Self::BibVenueYear => c.bib_fields.show_venue_year = next,
+            Self::BibTags => c.bib_fields.show_tags = next,
+            Self::BibDoiUrl => c.bib_fields.show_doi_url = next,
+            Self::BibAbstract => c.bib_fields.show_abstract = next,
+            Self::BibCitedBadge => c.bib_fields.show_cited_badge = next,
+            Self::BibStripPrivateFields => c.bib_strip_private_fields = next,
         }
     }
 }

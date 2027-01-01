@@ -32,6 +32,14 @@ WindowFrame
 
 `navigation.rs` 统一切换活动标签。切换至媒体、移除文本标签或关闭工程时，先停用原编辑器，释放其缩略图栏纹理。`project.rs` 用 `DiskStamp` 保存上次确认的磁盘长度和 BLAKE3 摘要。重新绑定工程时校验基线，仅传递本地修改，避免为磁盘版本再保留一份 Rope。
 
+### 参考文献条目视图
+
+`.bib` 标签的面包屑提供 26 px 高、R4 的「条目 | 源码」分段按钮，Write 布局同样保留该入口。源码显示纯文本编辑器，条目显示按需创建的 `BibManagerView`。两者的编辑与撤销契约见 [03 · BibTeX 源码与条目](03-editor-preview-and-lsp-ux.md#bibtex-源码与条目)。
+
+紧凑条目卡片以标题和引用键为主，按设置显示其他字段。列表支持文本搜索，按引用状态、条目类型或标签筛选，以及按源码顺序、年份、作者、标题或引用次数排序。操作包括添加、编辑、删除、复制引用键、置顶与取消置顶。标签保存在 `keywords`，置顶状态由 `BibSidecar` 按工程相对路径存入 `.typeditor/bib-meta.json`。仅在按源码顺序排列且未应用搜索或筛选时可拖动重排。卡片通过 `MotionTransition` 仅以位移过渡，减少动态效果时直接定位。
+
+精简导出按源码顺序保留有引用的条目及字符串、前导定义，可按设置移除私有字段。引用状态取自[工程源码引文统计](03-editor-preview-and-lsp-ux.md#实时引文补全与悬停)。
+
 ### 四个调整边界
 
 `pane_grid.rs` 中 `Dock::preferred` 按内容区内宽 W、内高 H 计算自动值。`PaneGrid::solve` 约束可用空间，`Workbench::solve_grid` 将结果与当前动效槽位合并。窗口暂时缩小不会覆盖用户尺寸偏好。
@@ -115,11 +123,13 @@ Typst Universe 模板列表先读取本地索引供搜索，并提供「刷新�
 | 实现 | 约束与交互 |
 |---|---|
 | `settings/ui.rs` · `SheetLayout::new` | 设计尺寸 968×688。外宽 `D = min(W − 32, 968)`。当 D ≥ 680，导航宽 `clamp(round(0.24D), 220, 240)`，否则改为搜索框旁的分类菜单。 |
-| `settings/ui.rs` · 导航树 | 4 个可折叠分组，共 10 个页面（含独立快捷键页）。顶部搜索过滤条目，行高 24，子级增加 14 缩进。选中底色用 [`tree_selected_bg`](05-design-system-tokens-and-motion.md#材质文字与状态)。编译器、来源及预览页尾部显示 12 px 齿轮。助手配置与快捷键显示实际条目计数，徽标字号 11，启用 `tnum`。 |
+| `settings/ui.rs` · 导航树 | 4 个可折叠分组，共 11 个页面（含独立快捷键页）。顶部搜索过滤条目，行高 24，子级增加 14 缩进。选中底色用 [`tree_selected_bg`](05-design-system-tokens-and-motion.md#材质文字与状态)。编译器、来源及预览页尾部显示 12 px 齿轮。助手配置与快捷键显示实际条目计数，徽标字号 11，启用 `tnum`。 |
 | `settings/ui.rs`、`settings/controls.rs` · 属性表 | 内容宽 `max(0, D − 2 − 导航宽 − 50)`，标签宽 136，间隔 10，控件占余宽。可用表宽 < 352 时上下排列。主从列表在内容宽 < 560 时改为纵向。 |
 | `settings/controls.rs` · 字段 | 输入框、组合框和路径字段共用 26 高 R4 外框。设置搜索和可编辑字段通过 `input_frame` 使用 `FocusInputFrame`。文字输入取 `input_bg`，选择器取 `combo_bg`。浏览、来源和下拉后缀置于同一外框，内部不另加分隔边线。左置 14×14 R3 方形复选框，依赖项缩进 22。 |
 | `settings/toolchains.rs`、`settings/harnesses.rs` | 内置工具版本来自锁定依赖。Tinymist 提供路径、探测与重启，服务禁用、无状态或启动中时限制重启。助手配置按适配器能力提供协议、程序路径、工作目录与逐项参数。 |
 | `settings/ui.rs` · 页脚 | 左侧 26 高 R4 次级重置键恢复当前页，使用 `combo_bg` 与 `control_border`。右侧同高 Done 主按钮按静止、悬停、按下三态取色。 |
+
+「构建、编译与语言服务 → 参考文献与 BibTeX」默认打开条目视图并按源码排序。六项卡片显示偏好中，作者、刊会与年份、标签、DOI 与网址、引用徽标默认开启，摘要默认关闭。标签预设以逗号分隔，默认为空。精简导出默认移除私有字段。
 
 `settings/mod.rs` 按物理 RAM 选择新配置的 `preview_cache_mib`。未知或 ≤ 6 GiB 取 256 MiB，超过 6 至 10 GiB 取 384 MiB，超过 10 至 20 GiB 取 512 MiB，超过 20 GiB 取 1,024 MiB。`render_workers: Option<usize>` 默认 Auto（JSON `null`），按可用逻辑核数的一半向上取整并限制到 2–6，手动选择为 1–6。
 

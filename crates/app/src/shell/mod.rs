@@ -4,6 +4,7 @@ mod about;
 mod assets;
 mod assets_import;
 mod assistant;
+mod bib;
 mod brand_icons;
 mod build_log;
 mod chat;
@@ -211,6 +212,9 @@ struct Tab {
     id: FileId,
     path: PathBuf,
     view: Editor,
+    bib_view: settings::BibView,
+    bib: Option<Entity<bib::BibManagerView>>,
+    bib_focus: Option<FocusHandle>,
     disk: project::DiskStamp,
     auto_save: closing::AutoSave,
     saved: FileRev,
@@ -231,6 +235,7 @@ struct WorkspaceSession {
     project: Option<Project>,
     folder: Option<explorer::Explorer>,
     tabs: Vec<Tab>,
+    citations: bib::Catalog,
     media: Vec<media::MediaTab>,
     active: Option<TabId>,
     close_queue: VecDeque<TabId>,
@@ -362,6 +367,7 @@ impl WorkspaceSession {
             project: None,
             folder: None,
             tabs: vec![],
+            citations: bib::Catalog::default(),
             media: vec![],
             active: None,
             close_queue: VecDeque::new(),
@@ -427,6 +433,7 @@ impl Workbench {
                 typeditor_core::compiler::register_child_pid(None);
             }
             s.set_active_tab(None, cx);
+            s.clear_citations(cx);
             s.assistant.chat.math.retire(None, cx);
             for tab in s.session.media.drain(..) {
                 tab.retire_image(None, cx);
@@ -474,6 +481,24 @@ impl Workbench {
             _subscriptions: vec![],
         };
         shell._subscriptions = shell.bind_inputs(w, cx);
+        let mut had_project = false;
+        shell._subscriptions.push(cx.observe_self(move |s, cx| {
+            // Browsing a folder retires the project and notifies the workbench.
+            let previous = std::mem::replace(&mut had_project, s.session.project.is_some());
+            if previous && s.session.project.is_none() {
+                s.clear_citations(cx);
+            }
+            if s.find.is_some()
+                && let Some(TabId::Text(id)) = s.session.active
+                && let Some(tab) = s.session.tabs.iter_mut().find(|tab| tab.id == id)
+                && tab.bib_entries().is_some()
+            {
+                // Find has already focused its input. Mount it without moving focus.
+                tab.bib_view = settings::BibView::Source;
+                cx.notify();
+            }
+        }));
+        Self::bind_bib_history(cx);
         shell.install_menus(cx);
         shell
     }
@@ -567,8 +592,14 @@ impl Workbench {
         self.active().map(|t| t.view.clone())
     }
     fn focus_editor(&self, w: &mut Window, cx: &mut Cx) {
-        if let Some(view) = self.editor() {
-            w.focus(&view.focus_handle(cx), cx)
+        if let Some(tab) = self.active() {
+            if tab.bib_entries().is_some()
+                && let Some(focus) = &tab.bib_focus
+            {
+                w.focus(focus, cx);
+            } else {
+                w.focus(&tab.view.focus_handle(cx), cx);
+            }
         } else {
             w.focus(&self.focus, cx)
         }

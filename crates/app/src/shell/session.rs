@@ -216,6 +216,7 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        self.clear_citations(cx);
         self.overlay.notice = None;
         self.session.close_queue.clear();
         self.session.closing = None;
@@ -238,9 +239,16 @@ impl Workbench {
             self.session.tabs.clear();
             self.clear_media(w, cx);
         }
+        let root_changed = self
+            .session
+            .project
+            .as_ref()
+            .is_some_and(|previous| previous.root() != p.root());
         for t in &mut self.session.tabs {
+            let rebase = p.rebased.remove(&t.id);
+            let reloaded = rebase.is_some();
             t.view.update(cx, |v, cx| {
-                if let Some((rev, doc)) = p.rebased.remove(&t.id) {
+                if let Some((rev, doc)) = rebase {
                     v.reload_document(doc, cx);
                     t.saved = rev;
                 }
@@ -248,7 +256,20 @@ impl Workbench {
                 v.set_world_provider(Some(Arc::new(p.vfs.clone())), cx);
                 v.set_build(p.wanted, cx);
                 p.bind_lsp(v, &t.path, self.settings.lsp_enabled, cx);
-            })
+            });
+            if let Some(bib) = &t.bib {
+                if root_changed {
+                    t.bib = Some(t.make_bib_manager(
+                        p.root(),
+                        &self.settings,
+                        self.session.citations.counts(),
+                        w,
+                        cx,
+                    ));
+                } else if reloaded {
+                    bib.update(cx, |view, cx| view.reloaded(cx));
+                }
+            }
         }
         self.session.folder = None;
         self.settings.remember_main(p.root(), p.main());
@@ -275,6 +296,7 @@ impl Workbench {
         self.search_changed(cx);
         self.listen_project(w, cx);
         self.refresh_file_state(w, cx);
+        self.refresh_citations(true, cx);
         cx.notify()
     }
     pub(super) fn add_tab(&mut self, doc: Opened, w: &mut Window, cx: &mut Cx) {
@@ -292,12 +314,16 @@ impl Workbench {
                 v.publish(publication, w, cx);
             }
         });
-        let subs = vec![
+        let is_bib = Tab::is_bib(&doc.path);
+        let mut subs = vec![
             cx.subscribe_in(&view, w, Self::import_assets),
             cx.subscribe_in(&view, w, Self::lsp_editor_event),
             cx.subscribe_in(&view, w, Self::workspace_history_request),
-            cx.observe_in(&view, w, |s, view, w, cx| {
+            cx.observe_in(&view, w, move |s, view, w, cx| {
                 s.resume_auto_save(&view, w, cx);
+                if is_bib {
+                    s.restore_bib_focus(&view.focus_handle(cx), w, cx);
+                }
                 if s.editor().as_ref() == Some(&view) && !s.find_input_focused(&view, w, cx) {
                     let sel = view.read(cx).selection();
                     if sel.anchor_utf8 != sel.head_utf8 || s.motion.selection_anchor.is_some() {
@@ -376,6 +402,11 @@ impl Workbench {
             s.queue_source(p.wanted, doc.source, doc.path.clone(), cx)
         });
         self.layout.tab_strip.invalidate();
+        let bib_focus = is_bib.then(|| cx.focus_handle());
+        if bib_focus.is_some() {
+            subs.push(Self::guard_bib_editor_focus(&view, w, cx));
+        }
+        let id = doc.id;
         self.session.tabs.push(Tab {
             id: doc.id,
             path: doc.path,
@@ -383,9 +414,14 @@ impl Workbench {
             auto_save: Default::default(),
             saved: doc.rev,
             view,
+            bib_view: self.settings.bib_view,
+            bib: None,
+            bib_focus,
             conflict: false,
             _subscriptions: subs,
         });
+        self.attach_bib_manager(id, w, cx);
+        self.refresh_citations(false, cx);
         self.search_tab_changed(cx);
     }
 
@@ -420,6 +456,7 @@ impl Workbench {
         #[cfg(feature = "desktop")]
         self.diff_changed(w, cx);
         self.search_changed(cx);
+        self.refresh_citations(false, cx);
         cx.notify()
     }
 
@@ -541,8 +578,14 @@ impl Workbench {
                             s.refresh_project(w, cx);
                             s.sample(cx);
                         }
-                        project::Signal::Tree => s.refresh_files(w, cx),
-                        project::Signal::FileState => s.refresh_file_state(w, cx),
+                        project::Signal::Tree => {
+                            s.refresh_files(w, cx);
+                            s.refresh_citations(true, cx);
+                        }
+                        project::Signal::FileState => {
+                            s.refresh_file_state(w, cx);
+                            s.refresh_citations(true, cx);
+                        }
                     }
                     true
                 });
@@ -831,11 +874,15 @@ impl Workbench {
                     v.set_build(p.wanted, cx);
                     t.disk = doc.disk;
                 });
+                if let Some(bib) = &t.bib {
+                    bib.update(cx, |view, cx| view.reloaded(cx));
+                }
                 view.update(cx, |v, cx| s.style_editor(v, w, cx));
                 #[cfg(feature = "desktop")]
                 s.diff_changed(w, cx);
                 s.selection(cx);
                 s.search_changed(cx);
+                s.refresh_citations(false, cx);
                 cx.notify();
             });
         }
@@ -887,7 +934,22 @@ impl Workbench {
                 tab.view
                     .update(cx, |v, cx| v.set_lsp_client(None, None, cx));
             }
-            p.tab_task(cx, move |vfs| vfs.release_clean(id)).detach();
+            let epoch = p.wanted.project_epoch;
+            let release = p.tab_task(cx, move |vfs| vfs.release_clean(id));
+            deliver(w, cx, release, move |s, (), _, cx| {
+                if s.session
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| project.wanted.project_epoch == epoch)
+                {
+                    s.refresh_citations(true, cx);
+                }
+            });
+        }
+        if let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id)
+            && project::is_typ(&tab.path)
+        {
+            tab.view.update(cx, |v, _| v.set_citations(Arc::from([])));
         }
         self.nav.history.remove(TabId::Text(id));
         let closing_active = self.session.active == Some(TabId::Text(id));
@@ -896,6 +958,7 @@ impl Workbench {
         }
         self.layout.tab_strip.invalidate();
         self.session.tabs.retain(|t| t.id != id);
+        self.refresh_citations(false, cx);
         self.search_changed(cx);
         if closing_active {
             self.select_remaining(w, cx);
@@ -921,6 +984,7 @@ impl Workbench {
         }
         self.close_canvas(w, cx);
         self.clear_media(w, cx);
+        self.clear_citations(cx);
         true
     }
 }

@@ -25,6 +25,13 @@ pub(super) enum Check {
     Paper,
     Hud,
     Selection,
+    BibAuthors,
+    BibVenueYear,
+    BibTags,
+    BibDoiUrl,
+    BibAbstract,
+    BibCitedBadge,
+    BibStripPrivateFields,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
@@ -62,6 +69,9 @@ pub(super) enum Field {
     Live(usize),
     Check(Check),
     Shortcut(usize),
+    BibView,
+    BibSort,
+    BibTagPresets,
 }
 impl Field {
     pub(super) fn parent(self) -> Option<Check> {
@@ -324,6 +334,80 @@ impl Workbench {
                 ),
                 (F::Cache, t(K::PackageCache), K::CacheHint, "package cache"),
             ],
+        );
+        group(
+            Bibliography,
+            K::BibDisplay,
+            &[
+                (
+                    F::BibView,
+                    t(K::BibDefaultView),
+                    K::BibViewHint,
+                    "bibtex entries source 条目 源码",
+                ),
+                (
+                    F::BibSort,
+                    t(K::BibDefaultSort),
+                    K::BibSortHint,
+                    "sort order year author title citations 排序 年份 作者 标题 引用",
+                ),
+                (
+                    F::Check(Check::BibAuthors),
+                    t(K::BibAuthors),
+                    K::BibAuthorsHint,
+                    "authors 作者",
+                ),
+                (
+                    F::Check(Check::BibVenueYear),
+                    t(K::BibVenueYear),
+                    K::BibVenueYearHint,
+                    "venue journal conference year 期刊 会议 年份",
+                ),
+                (
+                    F::Check(Check::BibTags),
+                    t(K::BibTags),
+                    K::BibTagsHint,
+                    "tags keywords 标签 关键词",
+                ),
+                (
+                    F::Check(Check::BibDoiUrl),
+                    t(K::BibDoiUrl),
+                    K::BibDoiUrlHint,
+                    "doi url links 链接",
+                ),
+                (
+                    F::Check(Check::BibAbstract),
+                    t(K::BibAbstract),
+                    K::BibAbstractHint,
+                    "abstract 摘要",
+                ),
+                (
+                    F::Check(Check::BibCitedBadge),
+                    t(K::BibCitedBadge),
+                    K::BibCitedBadgeHint,
+                    "cited badge count 引用次数 徽标",
+                ),
+            ],
+        );
+        group(
+            Bibliography,
+            K::BibEditing,
+            &[(
+                F::BibTagPresets,
+                t(K::BibTagPresets),
+                K::BibTagPresetsHint,
+                "tags presets keywords 标签 预设 关键词",
+            )],
+        );
+        group(
+            Bibliography,
+            K::BibExportSlim,
+            &[(
+                F::Check(Check::BibStripPrivateFields),
+                t(K::BibStripPrivateFields),
+                K::BibStripPrivateFieldsHint,
+                "export strip private fields 导出 移除 私有字段",
+            )],
         );
         group(
             Preview,

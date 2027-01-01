@@ -1,4 +1,4 @@
-- **Scope**: 编辑投影、公式与语义替换、预览画布、双向同步及语言服务浮层。
+- **Scope**: 编辑投影、BibTeX 源码编辑、公式与语义替换、预览画布、双向同步及语言服务浮层。
 - **Authoritative Code**: `crates/editor/src/view/`、`crates/preview/src/layout/`、`crates/preview/src/canvas/`、`crates/app/src/shell/navigation.rs`。
 - **Supersedes**: 原设计文档 02、05 §3–4、09、17 §1–6。
 
@@ -24,6 +24,10 @@
 
 1. 遇到屏障发出 `WorkspaceHistoryRequest`，`crates/app/src/shell/lsp/mod.rs` 核对工作区栈顶事务，按撤销或重做发起回放。同目录的 `workspace_edit.rs` 核对目标文件，暂存时验证打开缓冲区和未打开文件的基线摘要。工作区历史保存各文件前后摘要及 UTF-8 差量，剔除未改动的前后缀。撤销与重做移动同一记录，最多保留 32 项、8 MiB。
 2. `EditorView::apply_workspace_edits` 先检查重复视图、合成状态、版本上限及 UTF-8 边界，准备所有新 Rope。全部成功后才在同一轮提交并移动匹配的历史屏障。打开缓冲区成组提交。未打开文件预先暂存新内容及备份，逐文件复核路径和内容后改名发布。事务失败时，`DiskEdit` 仅在磁盘仍等于本次写入内容时尝试恢复备份。
+
+### BibTeX 源码与条目
+
+`.bib` 标签始终持有纯文本 `EditorView`。首次进入条目视图时，工作台为同一缓冲区创建 `BibManagerView`，在后台解析源码快照，按修订和重载代际接纳结果。新增、编辑、删除、改标签和重排由 `crates/core/src/bib/` 的 `patch_*` 生成 UTF-8 字节范围与替换文本。管理器校验快照后交给编辑器提交，两种视图共用撤销、重做与保存。源码编辑、撤销或重做后，条目视图从新快照同步。标签写入 BibTeX 的 `keywords` 字段。视图切换与操作入口见[工作台参考文献条目视图](06-workbench-shell-and-controls.md#参考文献条目视图)。
 
 ### 图片导入与智能粘贴
 
@@ -128,6 +132,12 @@ thumbnails ≤ min(max(64 MiB, 15% × budget), budget / 3, 256 MiB)
 | Parameter Info | Ctrl+Shift+Space 立即查询，自动触发等待 85 ms。避让已占用浮层，突出活动参数，宽度不足时优先保留该参数 | `crates/editor/src/view/ide/param_info.rs` |
 | Inlay Hints | 按修订、请求范围与配置校验，编辑防抖 180 ms。忙碌或取消时从 110 ms 倍增等待，每种请求最多尝试 4 次。过滤非法偏移与多行标签，语法不完整时保留受影响区间内已平移且未被替换的提示。缓存上限 4,096 项 | `crates/editor/src/view/inlay.rs` |
 | 导航与重构 | F12 转到定义，Shift+F12 查找引用，F2 重命名，Alt+Enter 打开代码操作。工作区修改遵守基线摘要和事务屏障。Esc 依次关闭附属文档、主卡片、参数提示 | `crates/editor/src/view/ide/mod.rs`、`crates/editor/src/view/ide/refactor.rs` |
+
+### 实时引文补全与悬停
+
+`crates/app/src/shell/bib/catalog.rs` 在后台索引工程中的 `.bib` 与 `.typ`，打开的编辑器快照覆盖同路径磁盘版本，包括未保存的修改。引用次数来自匹配已知文献键的 Typst 语法出现位置，包括 `@key`、`#cite(<key>)` 与 `#cite(label("key"))`。字符串、原始文本和注释不计入。统计以源码为准，供条目筛选、排序与精简导出共用。
+
+工作台通过 `EditorView::set_citations` 将目录发布到打开的 `.typ` 编辑器。`citation_context.rs` 根据 Typst 语法上下文识别 `@` 补全位置和引文悬停范围，`quickdoc.rs` 从目录显示条目元数据。关闭工程时清空已发布的目录与计数，丢弃旧工程的在途结果。
 
 ### 行内提示请求与合并
 

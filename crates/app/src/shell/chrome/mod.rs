@@ -375,12 +375,19 @@ impl Workbench {
             );
         }
         row()
-            .h(px(METRICS.breadcrumb_height))
+            .h(px(if tab.bib_focus.is_some() {
+                METRICS.breadcrumb_height.max(30.)
+            } else {
+                METRICS.breadcrumb_height
+            }))
             .px(px(PANE_PADDING_X))
             .flex_shrink_0()
             .text_size(px(12.))
             .text_color(rgb(self.ui().text_muted))
             .child(trail)
+            .when(tab.bib_focus.is_some(), |row| {
+                row.child(self.bib_toggle(tab, cx))
+            })
             .when(project::is_typ(path) && path != p.main(), |row| {
                 let entry = tab.path.clone();
                 row.child(
@@ -397,6 +404,37 @@ impl Workbench {
                 )
             })
     }
+    fn bib_toggle(&self, tab: &Tab, cx: &mut Cx) -> Div {
+        use settings::BibView;
+
+        row()
+            .debug_selector(|| "bib-view-switch".into())
+            .flex_shrink_0()
+            .p(px(SEGMENT_TRACK_PADDING))
+            .rounded(px(SEGMENT_TRACK_RADIUS))
+            .bg(rgb(self.ui().bg_window))
+            .children(
+                [
+                    (BibView::Entries, K::BibEntries, "bib-entries"),
+                    (BibView::Source, K::BibSource, "bib-source"),
+                ]
+                .map(|(mode, label, id)| {
+                    self.action(
+                        id,
+                        self.t(label),
+                        tab.bib_view == mode,
+                        cx,
+                        move |s, w, cx| s.set_bib_view(mode, w, cx),
+                    )
+                    .debug_selector(move || id.into())
+                    .role(Role::Tab)
+                    .aria_selected(tab.bib_view == mode)
+                    .tab_index(0)
+                    .h(px(26.))
+                }),
+            )
+    }
+
     fn source_content(&self, cx: &mut Cx) -> Div {
         let mut panel = col()
             .size_full()
@@ -407,9 +445,11 @@ impl Workbench {
             if let Some(media) = self.active_media() {
                 return panel.child(self.media_body(media, cx));
             }
-            if let (Some(p), Some(tab)) = (&self.session.project, self.active()) {
-                panel = panel.child(self.breadcrumb(p, tab, cx));
-            }
+        }
+        if let (Some(p), Some(tab)) = (&self.session.project, self.active())
+            && (self.layout.preset != LayoutPreset::Write || tab.bib_focus.is_some())
+        {
+            panel = panel.child(self.breadcrumb(p, tab, cx));
         }
         if self.active().is_some_and(|t| t.conflict) {
             panel = panel.child(
@@ -434,6 +474,7 @@ impl Workbench {
             )
         }
         if let Some(tab) = self.active() {
+            let manager = tab.bib_entries().zip(tab.bib_focus.as_ref());
             let editor = tab.view.clone();
             let accepts_workspace_images = project::is_typ(&tab.path);
             let drag_editor = editor.clone();
@@ -494,8 +535,27 @@ impl Workbench {
                         exit_editor.update(cx, |editor, cx| editor.clear_drop_preview(w, cx));
                     })
                     .child(editor.cached(StyleRefinement::default().size_full()))
-                    .children(self.find.clone()),
-            )
+                    .when(manager.is_none(), |viewport| {
+                        viewport.children(self.find.clone())
+                    })
+                    .when_some(manager, |viewport, (manager, focus)| {
+                        viewport.child(
+                            div()
+                                .id("bib-manager-viewport")
+                                .debug_selector(|| "bib-manager-viewport".into())
+                                .absolute()
+                                .inset_0()
+                                .overflow_hidden()
+                                .bg(rgb(self.ui().bg_editor))
+                                .track_focus(focus)
+                                .occlude()
+                                .child(manager.clone()),
+                        )
+                    }),
+            );
+            if manager.is_some() {
+                panel = tab.bib_history_scope(panel, cx);
+            }
         } else {
             panel = panel.child(
                 col()

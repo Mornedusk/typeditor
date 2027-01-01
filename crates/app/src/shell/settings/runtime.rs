@@ -192,6 +192,7 @@ impl Workbench {
                 cx.notify()
             })
         }
+        self.refresh_bib_settings(w, cx);
         self.settings.persist(cx);
         cx.notify()
     }
@@ -320,6 +321,18 @@ impl Workbench {
         } else if reschedule {
             self.compile_now(w, cx);
         }
+        if old.bib_view != self.settings.bib_view
+            || old.bib_sort != self.settings.bib_sort
+            || old.bib_fields != self.settings.bib_fields
+            || old.bib_strip_private_fields != self.settings.bib_strip_private_fields
+            || old.bib_tag_presets != self.settings.bib_tag_presets
+            || old.light != self.settings.light
+            || old.english != self.settings.english
+            || old.json != self.settings.json
+            || old.reduce != self.settings.reduce
+        {
+            self.refresh_bib_settings(w, cx);
+        }
         self.settings.persist(cx);
         cx.notify()
     }
@@ -442,6 +455,13 @@ impl AppSettings {
             }
             Category::Agent => self.agent = d.agent,
             Category::Shortcuts => {}
+            Category::Bibliography => {
+                self.bib_view = d.bib_view;
+                self.bib_sort = d.bib_sort;
+                self.bib_fields = d.bib_fields;
+                self.bib_strip_private_fields = d.bib_strip_private_fields;
+                self.bib_tag_presets.clear();
+            }
         }
     }
 }

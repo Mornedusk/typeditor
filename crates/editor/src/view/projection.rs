@@ -660,30 +660,53 @@ impl SourceProjection {
 
     pub fn bounds(&self, offset: usize) -> Option<Bounds<Pixels>> {
         let (row, y) = self.locate(offset)?;
-        Some(Bounds::new(
+        Some(self.caret_bounds(row, y, offset))
+    }
+
+    fn caret_bounds(&self, row: &Row, y: f64, offset: usize) -> Bounds<Pixels> {
+        Bounds::new(
             point(
                 self.origin_x() + px(row.caret(offset)),
                 self.viewport.top() + px(y as f32),
             ),
             size(px(1.), px(row.height)),
-        ))
+        )
     }
 
-    pub fn hit(&self, p: Point<Pixels>) -> usize {
+    fn hit_row(&self, p: Point<Pixels>) -> Option<(&Row, usize, f64)> {
         let y = f64::from(f32::from(p.y - self.viewport.top())) + self.scroll_y;
         let i = self.tops.partition_point(|&top| top <= y).saturating_sub(1);
-        let Some(g) = self.frame.get(i) else {
-            return self.caret.min(self.tree.total().bytes);
-        };
+        let g = self.frame.get(i)?;
         let y = y - self.tops[i];
         let index = g.rows.partition_point(|r| r.top <= y).saturating_sub(1);
         let row = &g.rows[index];
         let byte = row.hit(f32::from(p.x - self.origin_x()), (y - row.top) as f32);
+        Some((row, byte, self.tops[i] + row.top - self.scroll_y))
+    }
+
+    pub fn hit(&self, p: Point<Pixels>) -> usize {
+        let Some((row, byte, _)) = self.hit_row(p) else {
+            return self.caret.min(self.tree.total().bytes);
+        };
         self.last_hit.set(
             (row.kind == RowKind::Source && byte == row.source.end && !row.end_of_line)
                 .then_some(byte),
         );
         byte
+    }
+
+    pub(super) fn drop_hit(&self, p: Point<Pixels>) -> (usize, Option<Bounds<Pixels>>) {
+        let Some((row, byte, y)) = self.hit_row(p) else {
+            return (self.caret.min(self.tree.total().bytes), None);
+        };
+        // The pointer determines which side of a soft-wrap boundary owns the
+        // preview. Review rows only refer to a committed source anchor.
+        let bounds = if row.kind == RowKind::Source {
+            Some(self.caret_bounds(row, y, byte))
+        } else {
+            self.bounds(byte)
+        };
+        (byte, bounds)
     }
 
     fn lock(&self, caret: usize) -> Option<(usize, f64)> {

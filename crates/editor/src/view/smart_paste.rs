@@ -1,0 +1,606 @@
+//! Convert whole clipboard formulas into native Typst math.
+mod table;
+pub use table::convert_table;
+
+use super::math::{Compiler, MAX_FORMULA};
+use super::math_service::{MAX_LATEX_DEPTH, convert_latex_body, known_latex_command};
+use std::borrow::Cow;
+use typst::foundations::Repr;
+use typst_syntax::{SyntaxKind, SyntaxNode, parse_math};
+
+/// Return a native Typst formula or preserve clipboard text through ordinary paste.
+pub fn convert_latex_math(raw: &str, in_math_mode: bool) -> Option<String> {
+    if raw.len() > MAX_FORMULA {
+        return None;
+    }
+    let raw = raw.trim();
+    let wrapper = [
+        ("$$", "$$", true),
+        ("$", "$", false),
+        (r"\[", r"\]", true),
+        (r"\(", r"\)", false),
+    ]
+    .into_iter()
+    .find_map(|(left, right, display)| raw.strip_prefix(left).map(|rest| (rest, right, display)));
+    let (body, display, whole_env) = if let Some((rest, right, display)) = wrapper {
+        (rest.strip_suffix(right)?.trim(), display, false)
+    } else if let Some(name) = raw
+        .strip_prefix(r"\begin")
+        .and_then(|rest| rest.trim_start().strip_prefix('{'))
+        .and_then(|rest| rest.split_once('}').map(|(name, _)| name))
+    {
+        if !matches!(
+            name,
+            "align"
+                | "align*"
+                | "aligned"
+                | "equation"
+                | "equation*"
+                | "gather"
+                | "gather*"
+                | "multline"
+                | "multline*"
+                | "split"
+                | "cases"
+                | "pmatrix"
+                | "bmatrix"
+                | "Bmatrix"
+                | "vmatrix"
+                | "Vmatrix"
+                | "smallmatrix"
+        ) {
+            return None;
+        }
+        (raw, true, true)
+    } else if in_math_mode {
+        (raw, false, false)
+    } else {
+        return None;
+    };
+    if !clipboard_body(body, whole_env, wrapper.is_some() || whole_env) {
+        return None;
+    }
+    let emitted = convert_latex_body(body)?;
+    let emitted = quote_text(&emitted)?;
+    let syntax = parse_math(&emitted);
+    if syntax.diagnosis().errors {
+        return None;
+    }
+    let mut native = String::with_capacity(emitted.len());
+    rewrite(&syntax, &emitted, &mut native, true, 0)?;
+    let native = native.trim();
+    if native.is_empty() || native.len() > MAX_FORMULA || parse_math(native).diagnosis().errors {
+        return None;
+    }
+    Some(if in_math_mode {
+        native.to_owned()
+    } else if display {
+        format!("$ {native} $")
+    } else {
+        format!("${native}$")
+    })
+}
+
+fn clipboard_body(mut body: &str, whole_env: bool, mut known: bool) -> bool {
+    let mut envs = 0usize;
+    while let Some(ch) = body.chars().next() {
+        body = &body[ch.len_utf8()..];
+        match ch {
+            '$' => return false,
+            '\\' => {
+                let len = body.bytes().take_while(u8::is_ascii_alphabetic).count();
+                if len == 0 {
+                    let Some(symbol) = body.chars().next() else {
+                        return false;
+                    };
+                    if matches!(symbol, '(' | ')' | '[' | ']') {
+                        return false;
+                    }
+                    body = &body[symbol.len_utf8()..];
+                    continue;
+                }
+                let (command, rest) = body.split_at(len);
+                body = rest;
+                match command {
+                    "text" => {
+                        // MiTeX emits math aliases for control symbols inside
+                        // text, so only quote contents it preserves literally.
+                        let Some((literal, tail)) = body
+                            .trim_start()
+                            .strip_prefix('{')
+                            .and_then(|rest| rest.split_once('}'))
+                        else {
+                            return false;
+                        };
+                        if literal.contains(['\\', '{', '$', '#', '%']) {
+                            return false;
+                        }
+                        known = true;
+                        body = tail;
+                    }
+                    "begin" => envs += 1,
+                    "end" => {
+                        let Some(depth) = envs.checked_sub(1) else {
+                            return false;
+                        };
+                        envs = depth;
+                        if whole_env && depth == 0 {
+                            return body
+                                .trim_start()
+                                .strip_prefix('{')
+                                .and_then(|rest| rest.split_once('}'))
+                                .is_some_and(|(_, tail)| tail.trim().is_empty());
+                        }
+                    }
+                    _ if !known => known = known_latex_command(command),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    known && !whole_env && envs == 0
+}
+
+// Decode MiTeX's markup escapes before quoting plain text as a math literal.
+fn quote_text(mut emitted: &str) -> Option<Cow<'_, str>> {
+    if !emitted.contains('#') {
+        return Some(Cow::Borrowed(emitted));
+    }
+    let mut output = String::with_capacity(emitted.len());
+    while let Some((prefix, tail)) = emitted.split_once('#') {
+        output.push_str(prefix);
+        if prefix
+            .bytes()
+            .rev()
+            .take_while(|&byte| byte == b'\\')
+            .count()
+            % 2
+            != 0
+        {
+            output.push('#');
+            emitted = tail;
+            continue;
+        }
+        let tail = tail.strip_prefix("textmath[")?;
+        let mut literal = String::new();
+        let mut chars = tail.chars();
+        loop {
+            match chars.next()? {
+                ']' => break,
+                '[' | '#' | '$' => return None,
+                '\\' => literal.push(chars.next()?),
+                ch => literal.push(ch),
+            }
+        }
+        emitted = chars.as_str().strip_prefix(';')?;
+        output.push_str(&literal.repr());
+    }
+    output.push_str(emitted);
+    Some(Cow::Owned(output))
+}
+
+fn children<'a>(
+    node: &'a SyntaxNode,
+    source: &'a str,
+) -> impl Iterator<Item = (&'a SyntaxNode, &'a str)> + Clone {
+    let mut rest = source;
+    node.children().as_slice().iter().map(move |child| {
+        let (text, tail) = rest.split_at(child.len());
+        rest = tail;
+        (child, text)
+    })
+}
+
+fn rewrite(
+    node: &SyntaxNode,
+    source: &str,
+    out: &mut String,
+    outer: bool,
+    depth: usize,
+) -> Option<()> {
+    // One TeX level can become several Typst nodes (a call, its arguments,
+    // and a math group). Budget for those wrappers while bounding traversal.
+    if depth > MAX_LATEX_DEPTH * 4 || node.diagnosis().errors {
+        return None;
+    }
+    match node.kind() {
+        SyntaxKind::MathCall => {
+            let mut parts = children(node, source);
+            let (_, name) = parts.next()?;
+            let (args, text) = parts.next()?;
+            rewrite_call(name, args, text, out, outer, depth)?;
+        }
+        SyntaxKind::MathIdent => {
+            let name = if source == "diff" { "partial" } else { source };
+            Compiler::native_math_value(name)?;
+            out.push_str(name);
+        }
+        SyntaxKind::MathFieldAccess => {
+            Compiler::native_math_value(source)?;
+            out.push_str(source);
+        }
+        SyntaxKind::Space => {
+            if !out.is_empty()
+                && !out.ends_with(char::is_whitespace)
+                && !out.ends_with(['(', '^', '_'])
+            {
+                out.push(' ');
+            }
+        }
+        SyntaxKind::Hat | SyntaxKind::Underscore | SyntaxKind::RightParen => {
+            trim_math_space(out);
+            out.push_str(source);
+        }
+        SyntaxKind::Hash | SyntaxKind::Spread | SyntaxKind::Named => return None,
+        SyntaxKind::MathAttach if source.ends_with("^()") || source.ends_with("_()") => {
+            return None;
+        }
+        _ if node.children().as_slice().is_empty() => out.push_str(source),
+        _ => {
+            let sole = outer
+                && node
+                    .children()
+                    .as_slice()
+                    .iter()
+                    .filter(|child| child.kind() != SyntaxKind::Space)
+                    .count()
+                    == 1;
+            for (child, text) in children(node, source) {
+                rewrite(child, text, out, sole, depth + 1)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn trim_math_space(out: &mut String) {
+    let trimmed = out.trim_end();
+    if trimmed
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == b'\\')
+        .count()
+        % 2
+        == 0
+    {
+        out.truncate(trimmed.len());
+    }
+}
+
+fn rewrite_call(
+    name: &str,
+    args: &SyntaxNode,
+    source: &str,
+    out: &mut String,
+    outer: bool,
+    depth: usize,
+) -> Option<()> {
+    let mut inside = children(args, source)
+        .skip(1)
+        .filter(|(child, _)| !matches!(child.kind(), SyntaxKind::RightParen | SyntaxKind::Space))
+        .peekable();
+    inside.peek()?;
+    let (prefix, suffix) = match name {
+        "aligned" if outer => ("", ""),
+        "substack" => ("", ""),
+        "aligned" | "mitexdisplay" => ("display(", ")"),
+        "mitexinline" => ("inline(", ")"),
+        "mitexscript" => ("script(", ")"),
+        "mitexsscript" => ("sscript(", ")"),
+        "mitexupright" => ("upright(", ")"),
+        "mitexitalic" => ("italic(", ")"),
+        "mitexsans" => ("sans(", ")"),
+        "mitexfrak" => ("frak(", ")"),
+        "mitexmono" => ("mono(", ")"),
+        "mitexcal" => ("cal(", ")"),
+        "mitexmathbf" | "mitexbold" => ("bold(upright(", "))"),
+        "mitexoverbrace" => ("limits(overbrace(", "))"),
+        "mitexunderbrace" => ("limits(underbrace(", "))"),
+        "mitexoverbracket" => ("limits(overbracket(", "))"),
+        "mitexunderbracket" => ("limits(underbracket(", "))"),
+        "mitexnot" => ("cancel(", ")"),
+        "operatorname" => ("op(upright(", "))"),
+        "operatornamewithlimits" => ("limits(op(upright(", ")))"),
+        "frac" | "dfrac" | "tfrac" | "cfrac" => {
+            if inside
+                .clone()
+                .filter(|(child, _)| child.kind() == SyntaxKind::Comma)
+                .count()
+                != 1
+            {
+                return None;
+            }
+            match name {
+                "dfrac" | "cfrac" => ("display(frac(", "))"),
+                "tfrac" => ("inline(frac(", "))"),
+                _ => ("frac(", ")"),
+            }
+        }
+        "mitexsqrt" => {
+            let first = inside.peek()?.1.trim();
+            if let Some(degree) = first
+                .strip_prefix(r"\[")
+                .and_then(|text| text.strip_suffix(r"\]"))
+            {
+                let degree = degree.trim();
+                if degree.is_empty() {
+                    return None;
+                }
+                inside.next()?;
+                if inside.next()?.0.kind() != SyntaxKind::Comma || inside.peek().is_none() {
+                    return None;
+                }
+                out.push_str("root(");
+                rewrite(&parse_math(degree), degree, out, false, depth + 1)?;
+                out.push_str(", ");
+                ("", ")")
+            } else {
+                if first.is_empty()
+                    || inside
+                        .clone()
+                        .any(|(child, _)| child.kind() == SyntaxKind::Comma)
+                {
+                    return None;
+                }
+                ("sqrt(", ")")
+            }
+        }
+        "matrix" => ("mat(delim: #none, ", ")"),
+        "smallmatrix" => ("inline(mat(delim: #none, ", "))"),
+        "pmatrix" => (r#"mat(delim: "(", "#, ")"),
+        "bmatrix" => (r#"mat(delim: "[", "#, ")"),
+        "Bmatrix" => (r#"mat(delim: "{", "#, ")"),
+        "vmatrix" => (r#"mat(delim: "|", "#, ")"),
+        "Vmatrix" => (r#"mat(delim: "‖", "#, ")"),
+        _ => {
+            Compiler::native_math_value(name)?;
+            out.push_str(name);
+            ("(", ")")
+        }
+    };
+    let matrix = prefix.contains("mat(delim:");
+    out.push_str(prefix);
+    let mut cell_start = out.len();
+    let mut trailing_separator = None;
+    for (child, text) in inside {
+        let separator = matches!(child.kind(), SyntaxKind::Comma | SyntaxKind::Semicolon);
+        if separator {
+            if matrix
+                && let Some(body) = out[cell_start..].trim_end().strip_suffix("zws")
+                && !body.trim().is_empty()
+            {
+                out.truncate(cell_start + body.len());
+            }
+            trim_math_space(out);
+            trailing_separator = Some((child.kind(), out.len()));
+            out.push_str(text);
+            out.push(' ');
+            cell_start = out.len();
+        } else {
+            rewrite(child, text, out, outer && prefix.is_empty(), depth + 1)?;
+            trailing_separator = None;
+        }
+    }
+    if matrix && let Some((kind, offset)) = trailing_separator {
+        if kind == SyntaxKind::Semicolon {
+            out.truncate(offset);
+        } else {
+            out.push_str("zws");
+        }
+    }
+    trim_math_space(out);
+    out.push_str(suffix);
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::math::FormulaRequest;
+    use typst_syntax::Source;
+
+    #[test]
+    fn terminal_matrix_break_does_not_add_a_row() {
+        for (latex, expected) in [
+            (
+                r"\begin{bmatrix}a&b\\c&d\\\end{bmatrix}",
+                r#"$ mat(delim: "[", a, b; c, d) $"#,
+            ),
+            (
+                r"\begin{bmatrix}a&&b\\c&\\\end{bmatrix}",
+                r#"$ mat(delim: "[", a, zws, b; c, zws) $"#,
+            ),
+        ] {
+            assert_eq!(convert_latex_math(latex, false).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn whole_formulas_and_math_mode() {
+        for (src, expected) in [
+            (r"$\frac{1}{2}$", "$frac(1, 2)$"),
+            (r"$$\sqrt{x}$$", "$ sqrt(x) $"),
+            (r"\(x^2\)", "$x^(2)$"),
+            (r"\[\alpha\]", "$ alpha $"),
+        ] {
+            assert_eq!(
+                convert_latex_math(src, false).as_deref(),
+                Some(expected),
+                "{src}"
+            );
+            assert!(convert_latex_math(src, true).is_some_and(|expr| !expr.contains('$')));
+        }
+        for src in [
+            r"\alpha",
+            r"\frac12",
+            r"\sum_{i=1}^n",
+            r"\int_0^1",
+            r"\sqrt{x}",
+            r"\mathbb{R}",
+            r"\text{hello}",
+        ] {
+            assert!(convert_latex_math(src, true).is_some(), "{src}");
+            assert_eq!(convert_latex_math(src, false), None, "{src}");
+        }
+    }
+
+    #[test]
+    fn native_aliases_and_literal_text() {
+        for (src, expected) in [
+            (r"\partial", "partial"),
+            (r"\partial  t", "partial t"),
+            (r"\mathbf{x}+\bf{y}", "bold(upright(x))+ bold(upright(y))"),
+            (r"\sqrt[3]{x}", "root(3, x)"),
+            (r"\sqrt[\frac{1}{2}]{x}", "root(frac(1, 2), x)"),
+            (
+                r"\dfrac{1}{2}+\tfrac{3}{4}",
+                "display(frac(1, 2))+ inline(frac(3, 4))",
+            ),
+            (
+                r#"\text{diff, mitexsqrt [x] "hi"}"#,
+                r#""diff, mitexsqrt [x] \"hi\"""#,
+            ),
+        ] {
+            assert_eq!(
+                convert_latex_math(src, true).as_deref(),
+                Some(expected),
+                "{src}"
+            );
+        }
+        for (src, function) in [
+            (r"\displaystyle{x}", "display"),
+            (r"\textstyle{x}", "inline"),
+            (r"\scriptstyle{x}", "script"),
+            (r"\scriptscriptstyle{x}", "sscript"),
+            (r"\rm{x}", "upright"),
+            (r"\it{x}", "italic"),
+            (r"\sf{x}", "sans"),
+            (r"\frak{x}", "frak"),
+            (r"\tt{x}", "mono"),
+            (r"\cal{x}", "cal"),
+            (r"\overbrace{x}", "overbrace"),
+            (r"\underbrace{x}", "underbrace"),
+            (r"\not\in", "cancel"),
+        ] {
+            let result = convert_latex_math(src, true).unwrap_or_else(|| panic!("{src}"));
+            assert!(result.contains(&format!("{function}(")), "{src}: {result}");
+            assert!(!result.contains("mitex"));
+        }
+    }
+
+    #[test]
+    fn environments_are_native_and_compile_without_imports() {
+        assert_eq!(
+            convert_latex_math(r"\begin{align*}a&=b\\c&=d\end{align*}", false).as_deref(),
+            Some(r"$ a &= b \ c &= d $"),
+        );
+        let mut compiler = Compiler::default();
+        let environments = [
+            ("align", "a &"),
+            ("align*", "a &"),
+            ("aligned", "a &"),
+            ("equation", "a &"),
+            ("equation*", "a &"),
+            ("gather", "a &"),
+            ("gather*", "a &"),
+            ("multline", "a &"),
+            ("multline*", "a &"),
+            ("split", "a &"),
+            ("cases", "cases("),
+            ("pmatrix", r#"mat(delim: "(", a, b; c, d)"#),
+            ("bmatrix", r#"mat(delim: "[", a, b; c, d)"#),
+            ("Bmatrix", r#"mat(delim: "{", a, b; c, d)"#),
+            ("vmatrix", r#"mat(delim: "|", a, b; c, d)"#),
+            ("Vmatrix", r#"mat(delim: "‖", a, b; c, d)"#),
+            ("smallmatrix", "inline(mat(delim: #none, a, b; c, d))"),
+        ];
+        for (latex, expected) in environments.map(|(name, expected)| {
+            (format!(r"\begin{{{name}}}a&b\\c&d\end{{{name}}}"), expected)
+        }).into_iter().chain([
+            (r"$$\mathbf{x}+\sqrt[3]{y}+\dfrac{\partial f}{\partial y}$$".into(), "root(3, y)"),
+            (r"$$\begin{equation}\begin{aligned}\alpha&=\text{one}\\\beta&=\text{two}\end{aligned}\end{equation}$$".into(), "alpha &"),
+            (r"\begin{pmatrix}&b\\c&\end{pmatrix}".into(), r#"mat(delim: "(", zws, b; c, zws)"#),
+            (r"\begin{Vmatrix}\frac{a}{b}&\sqrt{x}\\1&\mathbf{E}\end{Vmatrix}".into(), r#"mat(delim: "‖", frac(a, b), sqrt(x); 1, bold(upright(E)))"#),
+        ]) {
+            let output = convert_latex_math(&latex, false).unwrap_or_else(|| panic!("{latex}"));
+            assert!(
+                output.starts_with("$ ") && output.ends_with(" $"),
+                "{output}"
+            );
+            assert!(!output.contains("aligned(") && output.contains(expected), "{output}");
+            let source = Source::detached(output);
+            assert!(
+                compiler
+                    .compile(FormulaRequest {
+                        source: &source,
+                        range: 0..source.text().len(),
+                        display: true,
+                        provider: None,
+                        build: Default::default(),
+                        size: 16.,
+                        fg: 0,
+                        scale: 1.,
+                    })
+                    .is_some(),
+                "{latex}: {}",
+                source.text()
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_malformed_and_unsafe_input_falls_back() {
+        for src in [
+            "",
+            "x+1",
+            "$10",
+            "$5.00",
+            "Pay $5",
+            "$x$ $y$",
+            "$$x$$ $$y$$",
+            r"\(x\) \(y\)",
+            r"\\[x\\]",
+            r"$\frac{1}$",
+            r"$\mathbf$",
+            r"$\mathbb$",
+            r"$\mathrm$",
+            r"\begin{pmatrix}\end{pmatrix}",
+            r"$x^$",
+            r"$\sqrt[]{x}$",
+            r"$\sqrt[2]$",
+            r"$\frac{1}{2$",
+            r"\begin{align}x\end{equation}",
+            r"\begin{align}{x\end{align}}",
+            r"\begin{align}x\end{align}\begin{align}y\end{align}",
+            r"$\newcommand{\a}{\a}\a$",
+            r"$\edef\x{x}$",
+            r"$\renewenvironment{eq}{}{}$",
+            r"$\iftypst #read(x)\fi$",
+            r"$\includegraphics{x.png}$",
+            r"$\hspace{2em}$",
+            r"$\text{a \& b}$",
+        ] {
+            assert_eq!(convert_latex_math(src, false), None, "{src}");
+            assert_eq!(convert_latex_math(src, true), None, "{src}");
+        }
+    }
+
+    #[test]
+    fn recursion_guards_preserve_flat_math() {
+        assert!(convert_latex_math(&format!("$ {} $", "x_i + ".repeat(64)), false).is_some());
+        for raw in [
+            "x".repeat(MAX_FORMULA + 1),
+            format!("{}x{}", "{".repeat(49), "}".repeat(49)),
+            format!("{}x", r"\frac1".repeat(300)),
+            format!("{}x", r"\operatorname*".repeat(150)),
+            format!("{}x", "\\sqrt% degree follows\n[2]".repeat(150)),
+            format!("x{}1", "^".repeat(300)),
+            format!("{}x{}", r"\left(".repeat(49), r"\right)".repeat(49)),
+            format!("{}x{}", r"\(".repeat(50), r"\)".repeat(50)),
+        ] {
+            assert_eq!(convert_latex_math(&format!("$ {raw} $"), true), None);
+            assert_eq!(convert_latex_body(&raw), None);
+        }
+    }
+}

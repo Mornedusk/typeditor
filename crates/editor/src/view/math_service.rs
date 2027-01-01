@@ -1,7 +1,12 @@
 //! Standalone, offline math for callers without an editor document.
 use super::{math, vector};
-use gpui::{AnyElement, App, IntoElement, Pixels, Point, Styled, Window, canvas, point, px};
-use std::sync::{Arc, LazyLock};
+use gpui::{
+    AnyElement, App, AppContext, IntoElement, Pixels, Point, Styled, Window, canvas, point, px,
+};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{Arc, LazyLock, Once},
+};
 use typst::foundations::Repr;
 use typst_syntax::{
     FileId, RootedPath, Source, SyntaxKind, SyntaxNode, VirtualPath, VirtualRoot, ast,
@@ -75,6 +80,16 @@ static COMMANDS: LazyLock<Option<mitex::CommandSpec>> = LazyLock::new(|| {
     Some(spec.into())
 });
 
+pub(super) fn warm_latex_commands(cx: &App) {
+    static WARM: Once = Once::new();
+    WARM.call_once(|| {
+        cx.background_spawn(async {
+            LazyLock::force(&COMMANDS);
+        })
+        .detach();
+    });
+}
+
 pub(super) fn embedded_source(id: FileId) -> Option<Source> {
     static MODULES: LazyLock<[Source; 3]> = LazyLock::new(|| {
         [
@@ -106,55 +121,202 @@ fn strip_delimiters(input: &str) -> &str {
     input
 }
 
-// MiTeX recovers incomplete groups. Require complete groups in a streaming
-// chat snippet and bound recursion before entering the converter.
-fn latex(input: &str) -> Option<String> {
+pub(super) const MAX_LATEX_DEPTH: usize = 48;
+
+pub(super) fn known_latex_command(name: &str) -> bool {
+    COMMANDS
+        .as_ref()
+        .is_some_and(|spec| spec.get_cmd(name).is_some())
+}
+
+#[derive(PartialEq, Eq)]
+enum Group<'a> {
+    Brace,
+    Bracket,
+    Environment(&'a str),
+    Delimiter,
+    Formula(char),
+}
+
+#[derive(Default)]
+struct Terms {
+    // A zero marks a greedy argument, which stays open until the scope ends.
+    pending: Vec<u8>,
+    attachments: usize,
+}
+
+impl Terms {
+    fn depth(&self) -> usize {
+        self.pending.len() + self.attachments
+    }
+
+    fn finish(&mut self) {
+        if self.pending.last().is_none_or(|&remaining| remaining == 0) {
+            self.attachments = 0;
+        }
+        while let Some(remaining) = self.pending.last_mut() {
+            if *remaining != 1 {
+                *remaining = remaining.saturating_sub(1);
+                break;
+            }
+            self.pending.pop();
+        }
+    }
+
+    fn command(&mut self, shape: &mitex::ArgShape, rest: &str) {
+        use mitex::{ArgPattern, ArgShape};
+        match shape {
+            ArgShape::Right {
+                pattern: ArgPattern::None | ArgPattern::FixedLenTerm { len: 0 },
+            } => self.finish(),
+            ArgShape::Right {
+                pattern: ArgPattern::FixedLenTerm { len },
+            } => self.pending.push(*len),
+            ArgShape::Right {
+                pattern: ArgPattern::RangeLenTerm { max, .. },
+            } => self.pending.push(*max),
+            ArgShape::Right {
+                pattern: ArgPattern::Glob { pattern },
+            } => {
+                let rest = trim_tex_trivia(rest);
+                let pattern = pattern.0.as_ref();
+                let count = pattern.bytes().filter(|&b| b == b't').count()
+                    + usize::from(pattern.contains('b') && rest.starts_with('['));
+                if count == 0 {
+                    self.finish();
+                } else {
+                    self.pending.push(count as u8);
+                }
+            }
+            ArgShape::Left1 => self.attachments += 1,
+            ArgShape::Right {
+                pattern: ArgPattern::Greedy,
+            }
+            | ArgShape::InfixGreedy => self.pending.push(0),
+        }
+    }
+}
+
+fn trim_tex_trivia(mut input: &str) -> &str {
+    loop {
+        input = input.trim_start();
+        if !input.starts_with('%') {
+            return input;
+        }
+        input = input.split_once(['\r', '\n']).map_or("", |(_, tail)| tail);
+    }
+}
+
+// MiTeX recovers incomplete groups and recurses through unbraced arguments.
+// Bound both before entering its parser and keep the original order of groups.
+pub(super) fn convert_latex_body(input: &str) -> Option<String> {
+    if input.is_empty() || input.len() > math::MAX_FORMULA {
+        return None;
+    }
     let spec = COMMANDS.as_ref()?;
-    let mut depth = 0usize;
+    let mut groups = Vec::new();
+    let mut parents = Vec::new();
+    let mut terms = Terms::default();
+    let mut parent_depth = 0;
     let mut chars = input.chars();
-    let mut environments = Vec::new();
     let mut normalized = String::new();
     let mut start = 0;
     while let Some(ch) = chars.next() {
-        match ch {
+        let group = match ch {
             '\\' => {
-                let command = chars
-                    .as_str()
-                    .split(|ch: char| !ch.is_ascii_alphabetic())
+                let token = chars.as_str();
+                let command = token
+                    .split(|ch: char| !ch.is_ascii_alphabetic() && ch != '@')
                     .next()?;
                 if matches!(
                     command,
                     "def"
+                        | "edef"
+                        | "gdef"
+                        | "xdef"
+                        | "let"
+                        | "futurelet"
                         | "newcommand"
                         | "renewcommand"
                         | "providecommand"
                         | "DeclareRobustCommand"
+                        | "DeclareTextCommand"
+                        | "DeclareTextCommandDefault"
+                        | "ProvideTextCommand"
+                        | "ProvideTextCommandDefault"
+                        | "DeclareMathOperator"
                         | "newenvironment"
                         | "renewenvironment"
+                        | "provideenvironment"
+                        | "NewDocumentCommand"
+                        | "RenewDocumentCommand"
+                        | "ProvideDocumentCommand"
+                        | "DeclareDocumentCommand"
+                        | "NewDocumentEnvironment"
+                        | "RenewDocumentEnvironment"
+                        | "ProvideDocumentEnvironment"
+                        | "DeclareDocumentEnvironment"
+                        | "AtEndOfClass"
+                        | "AtEndOfPackage"
+                        | "AtBeginDocument"
+                        | "AtEndDocument"
+                        | "if"
+                        | "iftypst"
+                        | "iffalse"
+                        | "iftrue"
+                        | "ifcase"
+                        | "ifnum"
+                        | "ifcat"
+                        | "ifx"
+                        | "ifvoid"
+                        | "ifhbox"
+                        | "ifvbox"
+                        | "ifhmode"
+                        | "ifmmode"
+                        | "ifvmode"
+                        | "ifinner"
+                        | "ifdim"
+                        | "ifeof"
+                        | "@ifstar"
+                        | "else"
+                        | "fi"
                 ) {
                     return None;
                 }
                 // A control symbol consumes one scalar, including a second
                 // backslash or an escaped brace. A word leaves its arguments.
                 if command.is_empty() {
-                    chars.next()?;
+                    match chars.next()? {
+                        '(' => Some((Group::Formula(')'), true)),
+                        '[' => Some((Group::Formula(']'), true)),
+                        delimiter @ (')' | ']') => Some((Group::Formula(delimiter), false)),
+                        '\\' if terms.pending.last() == Some(&0)
+                            && matches!(groups.last(), Some(Group::Environment(_))) =>
+                        {
+                            while terms.pending.last() == Some(&0) {
+                                terms.pending.pop();
+                                terms.finish();
+                            }
+                            None
+                        }
+                        _ => {
+                            terms.finish();
+                            None
+                        }
+                    }
                 } else {
-                    chars = chars.as_str()[command.len()..].chars();
+                    chars = token[command.len()..].chars();
                     // The converter parses with our spec but emits with its
                     // bundled table. Canonicalize equivalent environments
                     // through the official aliases before both stages.
                     if matches!(command, "begin" | "end") {
                         let rest = chars.as_str().trim_start().strip_prefix('{')?;
                         let (name, tail) = rest.split_once('}')?;
-                        if command == "begin" {
-                            if environments.len() >= 48 {
-                                return None;
-                            }
-                            environments.push(name);
-                        } else if environments.pop() != Some(name) {
-                            return None;
-                        }
-                        if let Some(alias) = spec.get_env(name)?.alias.as_deref()
+                        let alias = match name {
+                            "multline" | "multline*" => Some("aligned"),
+                            _ => spec.get_env(name)?.alias.as_deref(),
+                        };
+                        if let Some(alias) = alias
                             && alias != name
                             && spec.get_env(alias).is_some()
                         {
@@ -164,17 +326,92 @@ fn latex(input: &str) -> Option<String> {
                             start = at + name.len();
                         }
                         chars = tail.chars();
+                        Some((Group::Environment(name), command == "begin"))
+                    } else if matches!(command, "left" | "right") {
+                        let delim = trim_tex_trivia(chars.as_str());
+                        let mut rest = delim.chars();
+                        if rest.next()? == '\\' {
+                            rest = delim.chars();
+                        }
+                        chars = rest;
+                        Some((Group::Delimiter, command == "left"))
+                    } else {
+                        let command = if chars.as_str().starts_with('*')
+                            && let Some(starred) = spec.get_cmd(&token[..command.len() + 1])
+                        {
+                            chars.next();
+                            Some(starred)
+                        } else {
+                            spec.get_cmd(command)
+                        };
+                        if let Some(spec) = command {
+                            terms.command(&spec.args, chars.as_str());
+                        } else {
+                            terms.finish();
+                        }
+                        None
                     }
                 }
             }
             '#' => return None,
-            '{' if depth >= 48 => return None,
-            '{' => depth += 1,
-            '}' => depth = depth.checked_sub(1)?,
-            _ => {}
+            '%' => {
+                chars = chars
+                    .as_str()
+                    .split_once(['\r', '\n'])
+                    .map_or("", |(_, tail)| tail)
+                    .chars();
+                None
+            }
+            '$' => {
+                let display = chars.as_str().starts_with('$');
+                if display {
+                    chars.next();
+                }
+                let group = Group::Formula(if display { '$' } else { 's' });
+                let opens = groups.last() != Some(&group);
+                Some((group, opens))
+            }
+            '{' => Some((Group::Brace, true)),
+            '}' => Some((Group::Brace, false)),
+            '[' if !terms.pending.is_empty() => Some((Group::Bracket, true)),
+            ']' if groups.last() == Some(&Group::Bracket) => Some((Group::Bracket, false)),
+            '^' | '_' => {
+                terms.attachments += 1;
+                terms.pending.push(1);
+                None
+            }
+            '\'' => {
+                terms.attachments += 1;
+                None
+            }
+            '&' => {
+                terms = Terms::default();
+                None
+            }
+            _ if ch.is_whitespace() => None,
+            _ => {
+                terms.finish();
+                None
+            }
+        };
+        if let Some((group, opens)) = group {
+            if opens {
+                groups.push(group);
+                parent_depth += terms.depth();
+                parents.push(std::mem::take(&mut terms));
+            } else if groups.pop() == Some(group) {
+                terms = parents.pop()?;
+                parent_depth -= terms.depth();
+                terms.finish();
+            } else {
+                return None;
+            }
+        }
+        if groups.len() + parent_depth + terms.depth() > MAX_LATEX_DEPTH {
+            return None;
         }
     }
-    if depth != 0 || !environments.is_empty() {
+    if !groups.is_empty() {
         return None;
     }
     let input = if start == 0 {
@@ -183,14 +420,22 @@ fn latex(input: &str) -> Option<String> {
         normalized.push_str(&input[start..]);
         &normalized
     };
-    let output = std::panic::catch_unwind(|| mitex::convert_math(input, Some(spec.clone())))
-        .ok()?
-        .ok()?;
-    let expr = output.trim();
-    if expr.is_empty()
-        || expr.len() > math::MAX_FORMULA
-        || !safe_math(&typst_syntax::parse_math(expr))
-    {
+    let mut output = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        mitex::convert_math(input, Some(spec.clone()))
+    }))
+    .ok()?
+    .ok()?;
+    output.truncate(output.trim_end().len());
+    if output.is_empty() || output.len() > math::MAX_FORMULA {
+        return None;
+    }
+    output.drain(..output.len() - output.trim_start().len());
+    Some(output)
+}
+
+fn latex(input: &str) -> Option<String> {
+    let expr = convert_latex_body(input)?;
+    if !safe_math(&typst_syntax::parse_math(&expr)) {
         return None;
     }
     Some(format!("#mitex({})", expr.repr()))

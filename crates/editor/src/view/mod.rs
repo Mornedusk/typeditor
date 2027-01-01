@@ -22,6 +22,7 @@ mod buffer;
 mod chrome;
 mod diagnostics;
 mod diff;
+mod drop_preview;
 mod find;
 mod format;
 mod ide;
@@ -33,6 +34,7 @@ mod minimap;
 mod paint;
 mod projection;
 mod semantic;
+pub mod smart_paste;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -309,6 +311,7 @@ pub struct EditorView {
     last_pulse: Option<u64>,
     reduced: bool,
     chrome: chrome::Chrome,
+    drop_preview: drop_preview::DropPreview,
     dragging: bool,
     goal_x: Option<gpui::Pixels>,
     _subscriptions: Vec<Subscription>,
@@ -329,6 +332,41 @@ impl EventEmitter<LspEditorEvent> for EditorView {}
 impl EventEmitter<EditorEvent> for EditorView {}
 impl EventEmitter<JumpToPreview> for EditorView {}
 impl EventEmitter<CursorSettled> for EditorView {}
+
+/// Image data from the clipboard or a file drop.
+#[derive(Clone)]
+pub enum AssetDropSource {
+    Paths(Vec<PathBuf>),
+    Image {
+        format: gpui::ImageFormat,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Requests an asset import. The editor changes the document only when the
+/// recipient inserts the prepared snippet with [EditorView::insert_figure_snippet].
+#[derive(Clone)]
+pub struct EditorAssetDrop {
+    /// Destination range measured in UTF-8 bytes in the committed document.
+    pub range: Range<usize>,
+    pub source: AssetDropSource,
+}
+
+impl EventEmitter<EditorAssetDrop> for EditorView {}
+
+/// Checks the final extension against the supported image formats without I/O.
+pub fn is_supported_image_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            [
+                "png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "tif", "tiff",
+            ]
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EditorContextMenuRequested {
     pub position: gpui::Point<gpui::Pixels>,
@@ -361,12 +399,14 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let palette = Palette::new(theme);
+        math_service::warm_latex_commands(cx);
 
         let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.on_blur(&focus, window, |this, window, cx| {
                 this.dragging = false;
                 this.chrome.dismiss();
+                this.drop_preview = Default::default();
                 this.cancel_preedit(window, cx);
                 if !this.ide.renaming() {
                     this.ide.dismiss(cx);
@@ -429,6 +469,7 @@ impl EditorView {
             last_pulse: None,
             reduced: false,
             chrome: chrome::Chrome::default(),
+            drop_preview: Default::default(),
             dragging: false,
             goal_x: None,
             _subscriptions: subscriptions,
@@ -479,6 +520,7 @@ impl EditorView {
         self.pulse = None;
         self.last_pulse = None;
         self.chrome.reset_document(cx);
+        self.drop_preview = Default::default();
         self.find = Default::default();
         self.ide.dismiss(cx);
         self.ide.reset_document();

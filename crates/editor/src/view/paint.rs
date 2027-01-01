@@ -5,9 +5,10 @@ use super::{
     projection::{Ink, Row, RowKind},
 };
 use gpui::{
-    App, Bounds, ContentMask, Context, Element, ElementId, ElementInputHandler, Entity, Font,
-    GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, ShapedLine, Style, TextAlign,
-    UnderlineStyle, Window, div, fill, outline, point, prelude::*, px, relative, rgb, size,
+    App, Bounds, ContentMask, Context, Element, ElementId, ElementInputHandler, Entity,
+    ExternalPaths, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, ShapedLine,
+    Style, TextAlign, UnderlineStyle, Window, div, fill, outline, point, prelude::*, px, relative,
+    rgb, size,
 };
 use gpui_component::ActiveTheme;
 use std::{ops::Range, time::Duration};
@@ -110,6 +111,17 @@ impl Element for EditorElement {
                 });
             }
         });
+        let owner = self.view.downgrade();
+        // A platform submit can jump outside the editor without a final move.
+        window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, window, cx| {
+            if phase.capture()
+                && e.button == gpui::MouseButton::Left
+                && let Some(view) = owner.upgrade()
+                && view.read(cx).has_drop_preview()
+            {
+                view.update(cx, |view, cx| view.clear_drop_preview(window, cx));
+            }
+        });
         self.view.update(cx, |view, cx| {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 view.paint_viewport(view.text_room(bounds), &self.font, window, cx);
@@ -139,7 +151,13 @@ fn pulse_alpha(elapsed: Duration, reduced: bool) -> Option<f32> {
     }
 }
 
-fn paint_text(line: &ShapedLine, x: Pixels, baseline: Pixels, window: &mut Window, cx: &mut App) {
+pub(super) fn paint_text(
+    line: &ShapedLine,
+    x: Pixels,
+    baseline: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
     // Passing the natural height makes GPUI's half-leading exactly zero.
     let _ = line.paint(
         point(x, baseline - line.ascent),
@@ -192,7 +210,7 @@ fn cached_diagnostic<'a>(
         .as_ref()
 }
 
-fn fit_diagnostic(
+pub(super) fn fit_diagnostic(
     line: &ShapedLine,
     room: Pixels,
     shape: impl Fn(String) -> ShapedLine,
@@ -399,6 +417,7 @@ impl EditorView {
             {
                 self.paint_caret(caret, pulse, window);
             }
+            self.paint_drop_preview(window, cx);
         });
     }
 
@@ -989,8 +1008,21 @@ impl Render for EditorView {
             });
         let popups = self.popups(window, cx);
         let root = self.events(root, cx);
+        let drop_owner = cx.entity().downgrade();
         let editor = self
             .lookup_events(root, cx)
+            .on_drag_move::<ExternalPaths>(cx.listener(Self::move_file_drop))
+            .can_drop(move |data, _, cx| {
+                data.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
+                    drop_owner
+                        .upgrade()
+                        .is_some_and(|editor| editor.read(cx).allows_file_drop(paths))
+                })
+            })
+            .on_drop::<ExternalPaths>(cx.listener(Self::submit_file_drop))
+            .on_file_drop_exit(cx.listener(|this, _, window, cx| {
+                this.clear_drop_preview(window, cx);
+            }))
             .id("typst-editor")
             .track_focus(&self.focus)
             .on_hover(cx.listener(|this, inside: &bool, _, cx| {

@@ -364,6 +364,29 @@ impl EditorView {
         }
         ok
     }
+    /// Insert a prepared figure in one undoable edit and focus its caret.
+    /// The range and snippet-relative caret both use UTF-8 byte offsets.
+    pub fn insert_figure_snippet(
+        &mut self,
+        range: Range<usize>,
+        snippet: &str,
+        caret_in_snippet: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !snippet.is_char_boundary(caret_in_snippet)
+            || range.start.checked_add(snippet.len()).is_none()
+        {
+            return false;
+        }
+        let caret = range.start + caret_in_snippet;
+        // The shared replacement path validates both document boundaries.
+        let ok = self.replace(range, snippet, Some((caret, caret)), window, cx);
+        if ok {
+            self.focus(window, cx);
+        }
+        ok
+    }
     pub(super) fn replace(
         &mut self,
         range: Range<usize>,

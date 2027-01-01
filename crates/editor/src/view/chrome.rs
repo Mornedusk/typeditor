@@ -151,6 +151,7 @@ impl EditorView {
         }
         self.chrome.inactive = !active;
         if !active {
+            self.drop_preview = Default::default();
             self.chrome.map.reset(cx);
             self.chrome.dismiss();
             self.ide.leave(cx);
@@ -364,8 +365,7 @@ impl EditorView {
         self.ide.dismiss(cx);
         let can_paste = cx
             .read_from_clipboard()
-            .and_then(|item| item.text())
-            .is_some_and(|s| !s.is_empty());
+            .is_some_and(|item| input::has_paste_content(&item));
         cx.emit(EditorContextMenuRequested {
             position: e.position,
             has_selection: !self.selected_range().is_empty(),

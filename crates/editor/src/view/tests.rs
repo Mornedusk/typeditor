@@ -1,4 +1,5 @@
 use super::*;
+use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat, point, px};
 use gpui_component::input::FoldRange;
 use typeditor_core::contracts::{DiagnosticItem, Severity};
 
@@ -874,6 +875,293 @@ fn context_request_carries_window_position_and_shell_action_state() {
     assert!(event.has_selection && event.can_paste && event.inline_math && event.minimap);
     assert!(!event.has_cursor_jump);
     assert!(requests.try_recv().is_err());
+
+    for (entry, can_paste) in [
+        (clipboard_paths(&["notes.typ"]), false),
+        (clipboard_paths(&["image.PNG"]), true),
+        (
+            ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, vec![1])),
+            true,
+        ),
+    ] {
+        visual.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![entry],
+            })
+        });
+        visual.simulate_mouse_down(position, gpui::MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        assert_eq!(requests.try_recv().unwrap().can_paste, can_paste);
+    }
+}
+
+#[test]
+fn figure_snippet_preserves_utf8_selection_across_one_undo_and_redo() {
+    let (app, mut visual, editor) = mounted("甲猫尾");
+    let snippet = r#"#figure(image("图🙂.png"), caption: [])"#;
+    let local_caret = snippet.find("[]").unwrap() + 1;
+    let caret = "甲".len() + local_caret;
+    let expected = format!("甲{snippet}尾");
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.select(6, 3, false, window, cx);
+            assert!(view.insert_figure_snippet(3..6, snippet, local_caret, window, cx));
+            assert_eq!(view.snapshot(), expected.as_str());
+            assert_eq!(view.selected_range(), caret..caret);
+            assert_eq!(view.revision(), FileRev(2));
+            view.history_step(true, window, cx);
+            assert_eq!(view.snapshot(), "甲猫尾");
+            assert_eq!(view.selection.anchor_utf8, 6);
+            assert_eq!(view.selection.head_utf8, 3);
+            view.history_step(false, window, cx);
+            assert_eq!(view.snapshot(), expected.as_str());
+            assert_eq!(view.selected_range(), caret..caret);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(editor.read(cx).focus.is_focused(window));
+    });
+    app.read(|cx| assert_eq!(editor.read(cx).revision(), FileRev(4)));
+}
+
+#[test]
+fn figure_snippet_rejects_invalid_document_and_snippet_offsets() {
+    let (_, mut visual, editor) = mounted("甲🙂");
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.select(0, 3, false, window, cx);
+            for (range, caret) in [
+                (1..3, 0),
+                (3..4, 0),
+                (Range { start: 3, end: 0 }, 0),
+                (3..8, 0),
+                (usize::MAX..usize::MAX, 3),
+                (0..3, 1),
+                (0..3, 4),
+                (0..3, usize::MAX),
+            ] {
+                assert!(!view.insert_figure_snippet(range, "图", caret, window, cx));
+                assert_eq!(view.snapshot(), "甲🙂");
+                assert_eq!(view.selected_range(), 0..3);
+                assert_eq!(view.revision(), FileRev(1));
+            }
+        });
+    });
+}
+
+#[test]
+fn smart_and_raw_paste_shortcuts_choose_conversion_or_verbatim_text() {
+    let (app, mut visual, editor) = mounted("旧");
+    let raw = r"$\frac{1}{2}$";
+    let converted = smart_paste::convert_latex_math(raw, false).unwrap();
+    assert_ne!(converted, raw);
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.focus(window, cx);
+            view.select_all(window, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(raw.into()));
+        });
+    });
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    });
+    app.read(|cx| {
+        let view = editor.read(cx);
+        assert_eq!(view.snapshot(), converted.as_str());
+        assert_eq!(view.revision(), FileRev(2));
+    });
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.history_step(true, window, cx);
+            assert_eq!(view.snapshot(), "旧");
+            assert_eq!(view.selected_range(), 0.."旧".len());
+        });
+    });
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-shift-v"
+    } else {
+        "ctrl-shift-v"
+    });
+    app.read(|cx| assert_eq!(editor.read(cx).snapshot(), raw));
+}
+
+#[test]
+fn smart_paste_uses_math_context_and_falls_back_to_table_then_text() {
+    let (_, mut visual, editor) = mounted("旧");
+    let math = r"$\frac{1}{2}$";
+    let table = "Name\tValue\nalpha\t10";
+    let math_content = smart_paste::convert_latex_math(math, true).unwrap();
+    assert_ne!(
+        Some(math_content.clone()),
+        smart_paste::convert_latex_math(math, false)
+    );
+    let table_content = smart_paste::convert_table(table).unwrap();
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            for (raw, expected, mode) in [
+                (math, math_content.as_str(), SyntaxMode::Math),
+                (table, table_content.as_str(), SyntaxMode::Markup),
+                ("普通文本", "普通文本", SyntaxMode::Markup),
+            ] {
+                view.select_all(window, cx);
+                view.selection.mode = mode;
+                cx.write_to_clipboard(ClipboardItem::new_string(raw.into()));
+                view.paste(window, cx);
+                assert_eq!(view.snapshot(), expected);
+            }
+        });
+    });
+}
+
+#[test]
+fn paste_prefers_all_supported_paths_then_the_first_image() {
+    let (mut app, mut visual, editor) = mounted("旧文");
+    let mut drops = app.events::<EditorAssetDrop, _>(&editor);
+    let image = ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, vec![1, 2]));
+    let other_image = ClipboardEntry::Image(Image::from_bytes(ImageFormat::Jpeg, vec![3]));
+    let non_image = clipboard_paths(&["notes.typ"]);
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.select(3, 0, false, window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![
+                    "clipboard text".to_owned().into(),
+                    image.clone(),
+                    clipboard_paths(&["figure.PNG", "notes.typ"]),
+                    clipboard_paths(&["next.sVg"]),
+                ],
+            });
+            view.paste(window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec!["caption".to_owned().into(), non_image, image, other_image],
+            });
+            view.paste(window, cx);
+            assert_eq!(view.snapshot(), "旧文");
+            assert_eq!(view.revision(), FileRev(1));
+            assert_eq!(view.selected_range(), 0..3);
+            view.paste_raw(window, cx);
+            assert_eq!(view.snapshot(), "caption文");
+        });
+    });
+    let event = drops.try_recv().unwrap();
+    assert_eq!(event.range, 0..3);
+    assert!(matches!(
+        event.source,
+        AssetDropSource::Paths(paths) if paths == [PathBuf::from("figure.PNG"), PathBuf::from("next.sVg")]
+    ));
+    let event = drops.try_recv().unwrap();
+    assert_eq!(event.range, 0..3);
+    assert!(matches!(
+        event.source,
+        AssetDropSource::Image { format: ImageFormat::Png, bytes } if bytes == [1, 2]
+    ));
+    assert!(drops.try_recv().is_err());
+}
+
+fn clipboard_paths(paths: &[&str]) -> ClipboardEntry {
+    ClipboardEntry::ExternalPaths(ExternalPaths(paths.iter().map(PathBuf::from).collect()))
+}
+
+#[test]
+fn paste_ignores_empty_text_unsupported_paths_and_active_ime() {
+    let (mut app, mut visual, editor) = mounted("旧");
+    let mut drops = app.events::<EditorAssetDrop, _>(&editor);
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.select_all(window, cx);
+            for entries in [
+                vec!["".to_owned().into()],
+                vec![clipboard_paths(&["notes.typ"])],
+            ] {
+                let item = ClipboardItem { entries };
+                assert!(!input::has_paste_content(&item));
+                cx.write_to_clipboard(item);
+                view.paste(window, cx);
+                view.paste_raw(window, cx);
+                assert_eq!(view.snapshot(), "旧");
+                assert_eq!(view.selected_range(), 0..3);
+            }
+            view.ime_update(0..3, "新", None, window, cx);
+            let mark = view.ime.marked.clone();
+            let item = ClipboardItem {
+                entries: vec![
+                    clipboard_paths(&["figure.png"]),
+                    "replacement".to_owned().into(),
+                ],
+            };
+            assert!(input::has_paste_content(&item));
+            assert!(input::has_paste_content(&ClipboardItem::new_image(
+                &Image::from_bytes(ImageFormat::Png, vec![1])
+            )));
+            cx.write_to_clipboard(item);
+            view.paste(window, cx);
+            view.paste_raw(window, cx);
+            assert!(!view.insert_figure_snippet(0..3, "图", 0, window, cx));
+            assert!(view.ime.composing);
+            assert_eq!(view.ime.marked, mark);
+            assert_eq!(view.snapshot(), "旧");
+            assert_eq!(view.revision(), FileRev(1));
+        });
+    });
+    assert!(drops.try_recv().is_err());
+}
+
+#[test]
+fn image_path_classification_matches_only_supported_final_extensions() {
+    for name in [
+        "A.PNG", "a.jPg", "a.JPEG", "a.WEBP", "a.Gif", "a.svg", "a.bMp", "a.tIF", "a.TIFF",
+    ] {
+        assert!(
+            is_supported_image_path(std::path::Path::new(name)),
+            "{name}"
+        );
+    }
+    for name in [
+        "",
+        ".png",
+        "gif",
+        "image.png.txt",
+        "image.pngx",
+        "image.avif",
+        "image.png.",
+    ] {
+        assert!(
+            !is_supported_image_path(std::path::Path::new(name)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn drop_preview_uses_the_mounted_projection_with_reduced_motion() {
+    let (_, mut visual, editor) = mounted("甲\nsecond");
+    let position = visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.set_reduce_motion(true);
+            let (_, row_top) = view.projection.rows().nth(1).unwrap();
+            let position = point(view.projection.origin_x() + px(1.), row_top + px(2.));
+            assert_eq!(view.projection.hit(position), "甲\n".len());
+            assert_eq!(view.drop_offset_for_point(position), "甲\n".len());
+            view.update_drop_preview(position, "figure.png".into(), window, cx);
+            position
+        })
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            assert!(view.has_drop_preview());
+            assert_eq!(view.drop_offset_for_point(position), "甲\n".len());
+            let outside = view.drop_offset_for_point(point(px(-1.), px(-1.)));
+            assert!(text::valid(&view.committed, outside));
+            view.clear_drop_preview(window, cx);
+            assert!(!view.has_drop_preview());
+            assert_eq!(view.snapshot(), "甲\nsecond");
+            assert_eq!(view.revision(), FileRev(1));
+        });
+    });
 }
 
 #[test]

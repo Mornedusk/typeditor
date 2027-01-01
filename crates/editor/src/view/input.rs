@@ -1,13 +1,33 @@
 //! Native keyboard, mouse, accessibility and composition all address source.
 use super::*;
 use gpui::{
-    Bounds, ClipboardItem, Div, EntityInputHandler, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, ScrollEvent, UTF16Selection, point, px,
+    Bounds, ClipboardEntry, ClipboardItem, Div, EntityInputHandler, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, UTF16Selection, point, px,
 };
 use gpui_component::input as actions;
 use unicode_segmentation::GraphemeCursor;
 
 const TAB_SPACES: &str = "                ";
+
+pub(super) fn has_paste_content(item: &ClipboardItem) -> bool {
+    item.entries().iter().any(|entry| match entry {
+        ClipboardEntry::ExternalPaths(paths) => paths
+            .paths()
+            .iter()
+            .any(|path| is_supported_image_path(path)),
+        ClipboardEntry::Image(_) => true,
+        ClipboardEntry::String(text) => !text.text().is_empty(),
+    })
+}
+
+fn plain_text(entries: impl Iterator<Item = ClipboardEntry>) -> String {
+    entries
+        .filter_map(|entry| match entry {
+            ClipboardEntry::String(text) => Some(text.into_text()),
+            _ => None,
+        })
+        .collect()
+}
 
 fn enter_edit(
     text: &Rope,
@@ -334,12 +354,65 @@ impl EditorView {
             self.select(0, self.committed.len(), true, w, cx);
         }
     }
+    /// Paste converted text or emit an asset import request for clipboard images.
     pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.ime.composing {
             return;
         }
-        if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
-            self.replace(self.selected_range(), &s, None, w, cx);
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let mut paths = Vec::new();
+        let mut first_image = None;
+        for (index, entry) in item.entries().iter().enumerate() {
+            match entry {
+                ClipboardEntry::ExternalPaths(files) => paths.extend(
+                    files
+                        .paths()
+                        .iter()
+                        .filter(|path| is_supported_image_path(path))
+                        .cloned(),
+                ),
+                ClipboardEntry::Image(_) if first_image.is_none() => first_image = Some(index),
+                _ => {}
+            }
+        }
+        let range = self.selected_range();
+        if !paths.is_empty() {
+            cx.emit(EditorAssetDrop {
+                range,
+                source: AssetDropSource::Paths(paths),
+            });
+        } else if let Some(index) = first_image {
+            if let Some(ClipboardEntry::Image(image)) = item.into_entries().nth(index) {
+                cx.emit(EditorAssetDrop {
+                    range,
+                    source: AssetDropSource::Image {
+                        format: image.format,
+                        bytes: image.bytes,
+                    },
+                });
+            }
+        } else {
+            let raw = plain_text(item.into_entries());
+            if !raw.is_empty() {
+                let converted =
+                    smart_paste::convert_latex_math(&raw, self.selection.mode == SyntaxMode::Math)
+                        .or_else(|| smart_paste::convert_table(&raw));
+                self.replace(range, converted.as_deref().unwrap_or(&raw), None, w, cx);
+            }
+        }
+    }
+    /// Replace the selection with the clipboard's plain text verbatim.
+    pub fn paste_raw(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.ime.composing {
+            return;
+        }
+        if let Some(item) = cx.read_from_clipboard() {
+            let raw = plain_text(item.into_entries());
+            if !raw.is_empty() {
+                self.replace(self.selected_range(), &raw, None, w, cx);
+            }
         }
     }
     pub(super) fn events(&self, root: Div, cx: &mut Context<Self>) -> Div {
@@ -497,6 +570,7 @@ impl EditorView {
             "a" if cmd => self.select_all(w, cx),
             "c" if cmd => self.copy(cx),
             "x" if cmd => self.cut(w, cx),
+            "v" if cmd && mods.shift => self.paste_raw(w, cx),
             "v" if cmd => self.paste(w, cx),
             "backspace" | "delete" => {
                 let pair_backspace = self.auto_pair && key == "backspace" && !cmd && !mods.alt;

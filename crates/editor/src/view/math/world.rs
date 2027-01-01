@@ -7,13 +7,24 @@ use typeditor_core::vfs::shared_font_store;
 use typst::{
     Library, LibraryExt, World,
     diag::{FileError, FileResult},
-    foundations::{Bytes, Datetime, Duration},
+    foundations::{Bytes, Datetime, Duration, Value},
     text::{Font, FontBook},
     utils::{LazyHash, hash128},
 };
 use typst_syntax::{FileId, Source};
 
 static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| Library::default().into());
+
+impl super::Compiler {
+    pub(in crate::view) fn native_math_value(path: &str) -> Option<Value> {
+        let mut names = path.split('.');
+        let mut value = LIBRARY.math.scope().get(names.next()?)?.read().clone();
+        for name in names {
+            value = value.field(name, ()).ok()?;
+        }
+        Some(value)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Verification {

@@ -418,13 +418,21 @@ impl Codex {
         self.tools = ToolCalls::default();
         self.thinking = Thinking::default();
     }
-    fn reject_interrupt(&mut self, generation: u64) -> bool {
-        if generation == self.turn_generation
-            && let CodexTurn::Active { cancelling, .. } = &mut self.turn
-        {
-            return std::mem::take(cancelling);
+    fn interrupt_response(&mut self, generation: u64, result: Option<&Value>) -> Option<AiError> {
+        let CodexTurn::Active { cancelling, .. } = &mut self.turn else {
+            return None;
+        };
+        if generation != self.turn_generation || !*cancelling {
+            return None;
         }
-        false
+        if result.is_some() {
+            self.approvals.clear();
+            self.questions.clear();
+            None
+        } else {
+            *cancelling = false;
+            Some(AiError::RequestFailed)
+        }
     }
     fn approval(&mut self, r: &mut Wire, id: &RpcId, p: &Value, kind: ApprovalKind) -> Result<()> {
         let request_id = r.handle();
@@ -547,8 +555,6 @@ impl Client for Codex {
             Cmd::Shutdown => Err(Fault::Stop),
             Cmd::CancelTurn => {
                 if self.turn.cancel() {
-                    self.questions.clear();
-                    self.approvals.clear();
                     if let CodexTurn::Starting { early, .. } = &mut self.turn {
                         early.discard(r, true)?;
                     } else {
@@ -630,7 +636,13 @@ impl Client for Codex {
             (Pending::Start, result) => self.start_response(r, result),
             (Pending::Init, None) => Err(Fault::Local(AiError::InitializationFailed)),
             (Pending::Open(previous), None) => self.open_failed(r, previous),
-            (Pending::Interrupt(generation), None) if !self.reject_interrupt(generation) => Ok(()),
+            (Pending::Interrupt(generation), result) => {
+                if let Some(error) = self.interrupt_response(generation, result) {
+                    r.ui.command_error(None, error)
+                } else {
+                    Ok(())
+                }
+            }
             (_, None) => r.ui.command_error(None, AiError::RequestFailed),
             (Pending::Init, Some(_)) => {
                 r.notify("initialized", Value::Null)?;
@@ -699,7 +711,6 @@ impl Client for Codex {
             (Pending::List, Some(v)) => {
                 r.ui.emit(Event::SessionsListed(sessions(&v["data"], "id", "name")))
             }
-            (Pending::Interrupt(_), Some(_)) => Ok(()),
         }
     }
     fn incoming(
@@ -976,23 +987,60 @@ mod tests {
     }
 
     #[test]
-    fn late_interrupt_errors_leave_the_current_cancellation_latched() {
+    fn interrupt_responses_only_affect_the_current_cancellation() {
+        let question_id = RpcId::Num(2);
+        let answers = json!({"first":{"answers":["yes"]}});
         let mut codex = Codex {
             turn: CodexTurn::Active {
                 id: "second".into(),
                 cancelling: false,
             },
             turn_generation: 2,
+            approvals: HashMap::from([("approval".into(), (RpcId::Num(1), None))]),
+            questions: HashMap::from([(
+                question_id.clone(),
+                Questions {
+                    handles: HashMap::from([("question".into(), "second".into())]),
+                    answers: answers.clone(),
+                },
+            )]),
             ..Default::default()
         };
+        let assert_pending = |codex: &Codex| {
+            assert_eq!(
+                codex.approvals.get("approval"),
+                Some(&(RpcId::Num(1), None))
+            );
+            let group = &codex.questions[&question_id];
+            assert_eq!(
+                group.handles.get("question").map(String::as_str),
+                Some("second")
+            );
+            assert_eq!(group.answers, answers);
+        };
+        let success = Some(&Value::Null);
+
         assert!(codex.turn.cancel());
-        assert!(!codex.reject_interrupt(1));
+        assert_eq!(codex.interrupt_response(1, None), None);
+        assert_eq!(codex.interrupt_response(1, success), None);
         assert!(!codex.turn.cancel());
-        assert!(codex.reject_interrupt(2));
-        assert!(!codex.reject_interrupt(2));
+        assert_pending(&codex);
+
+        assert_eq!(
+            codex.interrupt_response(2, None),
+            Some(AiError::RequestFailed)
+        );
+        assert_eq!(codex.interrupt_response(2, None), None);
+        assert_eq!(codex.interrupt_response(2, success), None);
+        assert_pending(&codex);
+
         assert!(codex.turn.cancel());
+        assert_eq!(codex.interrupt_response(2, success), None);
+        assert!(codex.approvals.is_empty());
+        assert!(codex.questions.is_empty());
+        assert!(!codex.turn.cancel());
         codex.reset_turn();
-        assert!(!codex.reject_interrupt(2));
+        assert_eq!(codex.interrupt_response(2, None), None);
         assert!(!codex.turn.cancel());
     }
 

@@ -1535,6 +1535,353 @@ fn assert_rpc_methods(frames: &[Value], expected: &[&str]) {
     }
 }
 
+fn audit_command_approval(id: Value, turn: &str) -> Value {
+    json!({
+        "id": id,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread", "turnId": turn, "command": "check"}
+    })
+}
+
+fn audit_finish_steps(id: u64, turn: &str) -> String {
+    format!(
+        r#">
+{{"id":{id},"result":{{"turn":{{"id":"{turn}"}}}}}}
+{{"method":"item/agentMessage/delta","params":{{"threadId":"thread","turnId":"{turn}","delta":"real {turn}"}}}}
+{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"{turn}","status":"completed"}}}}}}
+"#
+    )
+}
+
+fn audit_finish_turn(s: &LiveSession, turn: &str) -> io::Result<()> {
+    send(s, prompt(turn))?;
+    audit_started(s, turn)?;
+    assert_eq!(next(s)?, E::TextDelta(format!("real {turn}")));
+    audit_completed(s)
+}
+
+fn audit_list_steps(id: u64) -> String {
+    format!(">\n{{\"id\":{id},\"result\":{{\"data\":[]}}}}\n")
+}
+
+enum EarlyApprovalPath {
+    FailedStart,
+    CancelStarting,
+    StaleReplay,
+}
+
+fn audit_early_approval_rejections(path: EarlyApprovalPath) -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    for count in [17, 128] {
+        let stale = matches!(path, EarlyApprovalPath::StaleReplay);
+        let duplex = stale && count == 128;
+        let cancel = matches!(path, EarlyApprovalPath::CancelStarting);
+        let mut steps = String::from(CODEX_AUDIT_THREAD);
+        if stale {
+            steps.push_str(&audit_finish_steps(6, "old"));
+        }
+        let start_id = 6 + u64::from(stale);
+        steps.push_str(">\n");
+        let padding = if duplex {
+            "x".repeat(16 * 1024)
+        } else {
+            String::new()
+        };
+        let turn = if stale { "old" } else { "current" };
+        let rejections: Vec<_> = (0..count)
+            .map(|index| {
+                let id = if duplex || index % 2 == 0 {
+                    json!(format!("{index}-{padding}"))
+                } else {
+                    json!(index)
+                };
+                writeln!(steps, "{}", audit_command_approval(id.clone(), turn))
+                    .expect("write to String");
+                audit_rejection(id)
+            })
+            .collect();
+        steps.push_str(&audit_list_steps(start_id + 1));
+        let confirm = json!({"id":start_id,"result":{"turn":{"id":"current"}}});
+        if stale {
+            writeln!(steps, "{confirm}").expect("write to String");
+        } else if !cancel {
+            let error = json!({"id":start_id,"error":{"code":-32603,"message":"start failed"}});
+            writeln!(steps, "{error}").expect("write to String");
+        }
+        if duplex {
+            // A synchronous 1 MiB frame exceeds the reader queue and OS pipe.
+            // The peer cannot read the ~2 MiB of replies until this write finishes.
+            let usage = json!({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "thread", "turnId": "current",
+                    "tokenUsage": {"last": {"totalTokens": 71}},
+                    "padding": "y".repeat(1024 * 1024)
+                }
+            });
+            writeln!(steps, "{usage}").expect("write to String");
+        }
+        steps.push_str(&">\n".repeat(count));
+        if cancel {
+            // Keep turn/start pending until the peer has read every rejection.
+            writeln!(steps, "{confirm}\n>").expect("write to String");
+        }
+        if stale || cancel {
+            let status = if cancel { "interrupted" } else { "completed" };
+            let terminal = json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thread", "turn": {"id": "current", "status": status}}
+            });
+            writeln!(steps, "{terminal}").expect("write to String");
+        }
+        let followup_id = start_id + 2 + u64::from(cancel);
+        steps.push_str(&audit_finish_steps(followup_id, "next"));
+        steps.push_str(&audit_list_steps(followup_id + 1));
+
+        let dir = TempDir::new()?;
+        let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+        audit_connected(&s, "thread")?;
+        let pid = s.pid().expect("live Codex peer");
+        if stale {
+            audit_finish_turn(&s, "old")?;
+        }
+        send(&s, prompt("current"))?;
+        // The list response follows every early request on the wire.
+        audit_list(&s)?;
+        match path {
+            EarlyApprovalPath::FailedStart => {
+                assert_eq!(next(&s)?, E::Error(AiError::TurnStartFailed));
+            }
+            EarlyApprovalPath::CancelStarting => {
+                send(&s, C::CancelTurn)?;
+                audit_started(&s, "current")?;
+                assert_eq!(next(&s)?, E::TurnCancelled);
+            }
+            EarlyApprovalPath::StaleReplay => {
+                audit_started(&s, "current")?;
+                if duplex {
+                    assert_eq!(
+                        next(&s)?,
+                        E::UsageUpdated(crate::ContextUsage {
+                            used_tokens: 71,
+                            max_tokens: 0,
+                            percent: None,
+                        })
+                    );
+                }
+                audit_completed(&s)?;
+            }
+        }
+        audit_finish_turn(&s, "next")?;
+        audit_list(&s)?;
+        assert_eq!(s.pid(), Some(pid));
+        let frames = trace(&dir, &s)?;
+        let (prefix, replies) = frames[6..].split_at(if stale { 3 } else { 2 });
+        assert_rpc_methods(
+            prefix,
+            if stale {
+                &["turn/start", "turn/start", "thread/list"]
+            } else {
+                &["turn/start", "thread/list"]
+            },
+        );
+        let (actual, tail) = replies.split_at(count);
+        assert_eq!(actual, rejections);
+        let tail = if cancel {
+            assert_rpc_methods(&tail[..1], &["turn/interrupt"]);
+            assert_eq!(
+                tail[0]["params"],
+                json!({"threadId":"thread","turnId":"current"})
+            );
+            &tail[1..]
+        } else {
+            tail
+        };
+        assert_rpc_methods(tail, &["turn/start", "thread/list"]);
+        verify_teardown(&dir, s)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_rejects_all_early_approvals_on_failed_start() -> io::Result<()> {
+    audit_early_approval_rejections(EarlyApprovalPath::FailedStart)
+}
+
+#[test]
+fn codex_rejects_all_early_approvals_on_cancel_before_start_response() -> io::Result<()> {
+    audit_early_approval_rejections(EarlyApprovalPath::CancelStarting)
+}
+
+#[test]
+fn codex_rejects_all_stale_early_approvals_under_duplex_pressure() -> io::Result<()> {
+    audit_early_approval_rejections(EarlyApprovalPath::StaleReplay)
+}
+
+#[test]
+fn codex_rejection_backpressure_disconnects_and_reaps_nonreading_peer() -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    let dir = TempDir::new()?;
+    let mut steps = format!(
+        r#"{CODEX_AUDIT_THREAD}>
+{{"id":6,"result":{{"turn":{{"id":"current"}}}}}}
+"#
+    );
+    // No stdin reads after turn/start. The 8 MiB of replies saturate both
+    // the OS pipe and the 16-slot writer queue even with an enlarged pipe.
+    let padding = "x".repeat(64 * 1024);
+    for index in 0..128 {
+        let id = json!(format!("{index}-{padding}"));
+        writeln!(steps, "{}", audit_command_approval(id, "stale")).expect("write to String");
+    }
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
+    assert!(s.pid().is_some());
+    let lease = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.0.join("lease"))?;
+    assert!(matches!(
+        lease.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    send(&s, prompt("current"))?;
+    audit_started(&s, "current")?;
+    assert_eq!(next(&s)?, E::Error(AiError::InputUnavailable));
+    assert_eq!(next(&s)?, E::Disconnected(None));
+    assert_eq!(s.pid(), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match lease.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                assert!(Instant::now() < deadline, "descendant still holds lease");
+                std::thread::yield_now();
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    assert_eq!(
+        events(&s).recv_timeout(Duration::from_secs(5)),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    Ok(())
+}
+
+fn audit_active_approval_steps() -> String {
+    let approval = audit_command_approval(json!("approval"), "current");
+    format!(
+        r#"{CODEX_AUDIT_THREAD}>
+{{"id":6,"result":{{"turn":{{"id":"current"}}}}}}
+{approval}
+>
+"#
+    )
+}
+
+fn audit_cancel_active_approval(s: &LiveSession) -> io::Result<C> {
+    send(s, prompt("current"))?;
+    audit_started(s, "current")?;
+    let E::ApprovalRequested(request) = next(s)? else {
+        panic!("expected active approval");
+    };
+    assert_eq!(request.detail, "check");
+    send(s, C::CancelTurn)?;
+    Ok(C::RespondApproval {
+        request_id: request.request_id,
+        option_id: "accept".into(),
+    })
+}
+
+#[test]
+fn codex_failed_interrupt_preserves_active_approval_and_resumes_streaming() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let mut steps = audit_active_approval_steps();
+    steps.push_str(
+        r#"{"id":7,"error":{"code":-32603,"message":"interrupt failed"}}
+>
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"current","delta":"resumed"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"current","status":"completed"}}}
+"#,
+    );
+    steps.push_str(&audit_finish_steps(8, "next"));
+    steps.push_str(&audit_list_steps(9));
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
+    let accept = audit_cancel_active_approval(&s)?;
+    assert_eq!(
+        next(&s)?,
+        E::CommandError {
+            option_id: None,
+            message: AiError::RequestFailed,
+        }
+    );
+    send(&s, accept)?;
+    assert_eq!(next(&s)?, E::TextDelta("resumed".into()));
+    audit_completed(&s)?;
+    audit_finish_turn(&s, "next")?;
+    audit_list(&s)?;
+    let frames = trace(&dir, &s)?;
+    assert_rpc_methods(&frames[6..8], &["turn/start", "turn/interrupt"]);
+    assert_eq!(
+        frames[7]["params"],
+        json!({"threadId":"thread","turnId":"current"})
+    );
+    assert_eq!(
+        frames[8],
+        json!({"id":"approval","result":{"decision":"accept"}})
+    );
+    assert_rpc_methods(&frames[9..], &["turn/start", "thread/list"]);
+    verify_teardown(&dir, s)
+}
+
+#[test]
+fn codex_accepted_interrupt_expires_active_approval_before_completion() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let mut steps = audit_active_approval_steps();
+    steps.push_str("{\"id\":7,\"result\":{}}\n");
+    steps.push_str(&audit_list_steps(8));
+    steps.push_str(&audit_list_steps(9));
+    steps.push_str(
+        r#"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"current","status":"interrupted"}}}
+"#,
+    );
+    steps.push_str(&audit_finish_steps(10, "next"));
+    steps.push_str(&audit_list_steps(11));
+    let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
+    audit_connected(&s, "thread")?;
+    let accept = audit_cancel_active_approval(&s)?;
+    // The first list follows the interrupt acknowledgement, with the turn still active.
+    audit_list(&s)?;
+    let expired = E::CommandError {
+        option_id: None,
+        message: AiError::ApprovalExpired,
+    };
+    send(&s, accept.clone())?;
+    assert_eq!(next(&s)?, expired);
+    audit_list(&s)?;
+    assert_eq!(next(&s)?, E::TurnCancelled);
+    send(&s, accept)?;
+    assert_eq!(next(&s)?, expired);
+    audit_finish_turn(&s, "next")?;
+    audit_list(&s)?;
+    let frames = trace(&dir, &s)?;
+    assert_rpc_methods(
+        &frames[6..],
+        &[
+            "turn/start",
+            "turn/interrupt",
+            "thread/list",
+            "thread/list",
+            "turn/start",
+            "thread/list",
+        ],
+    );
+    verify_teardown(&dir, s)
+}
+
 fn audit_approval_steps(id: u64, turn: &str, stale: &str) -> String {
     format!(
         r#">

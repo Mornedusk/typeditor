@@ -16,6 +16,7 @@ use crossbeam_channel::{
     Receiver, Sender, TryRecvError, TrySendError, at, bounded, never, select_biased,
 };
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     fmt::Write as _,
     io::{self, Read, Write},
@@ -35,8 +36,13 @@ const BATCH_INTERVAL: Duration = Duration::from_millis(8);
 // Retain the former 8 ms process check only while work or EOF is pending.
 const REAP_INTERVAL: Duration = Duration::from_millis(8);
 const EXIT_GRACE: Duration = Duration::from_millis(160);
+// Match the local-peer responsiveness budget in adapters/probe.rs. The
+// deadline covers one full-queue write and stays fixed as stdout arrives:
+// readable stdout alone does not prove the peer has resumed reading stdin.
+const INPUT_STALL_LIMIT: Duration = Duration::from_secs(2);
 const COMMAND_CAPACITY: usize = 32;
 const CHUNK: usize = 8192;
+const SPILL_CHUNKS: usize = jsonrpc::MAX_FRAME_BYTES / CHUNK;
 // A full UTF-8 frame, the previous batch, separator, start and usage
 // events, and up to two command-channel batches during one stall.
 const DELIVERY_EVENTS: usize = jsonrpc::MAX_FRAME_BYTES
@@ -252,13 +258,15 @@ impl Ui {
         }
 
         let disabled = never();
-        let output = pipes
-            .as_deref()
-            .filter(|pipes| pipes.eof_until.is_none())
-            .map_or(&disabled, |pipes| &pipes.output);
+        let readable = pipes.as_deref().filter(|pipes| pipes.eof_until.is_none());
+        let output = readable.map_or(&disabled, |pipes| &pipes.output);
+        let pop_spill = || readable.and_then(|pipes| pipes.spill.borrow_mut().pop());
         // Give ready output a turn between commands, including those staged
         // while a previous event was blocked on the UI.
         if std::mem::take(&mut self.prefer_output) {
+            if let Some(message) = pop_spill() {
+                return Ok(Dispatch::Output(message));
+            }
             match output.try_recv() {
                 Ok(message) => return Ok(Dispatch::Output(message)),
                 Err(TryRecvError::Disconnected) => {
@@ -287,6 +295,9 @@ impl Ui {
         }
         if std::mem::take(&mut self.overflow_pending) {
             return self.command(Ok(Cmd::CancelTurn));
+        }
+        if let Some(message) = pop_spill() {
+            return Ok(Dispatch::Output(message));
         }
 
         // Overflow interrupts an active turn. Idle dispatch gives queued
@@ -661,6 +672,7 @@ impl Thinking {
 struct Pipes {
     input: Option<Sender<Vec<u8>>>,
     output: Receiver<Output>,
+    spill: RefCell<OutputSpill>,
     process: ProcessTree,
     pid: Arc<AtomicU32>,
     status: Option<ExitStatus>,
@@ -674,11 +686,34 @@ impl Drop for Pipes {
 }
 impl Pipes {
     fn write(&self, data: Vec<u8>) -> Result<()> {
-        self.input
-            .as_ref()
-            .ok_or(Fault::Local(AiError::InputUnavailable))?
-            .try_send(data)
-            .map_err(|_| Fault::Local(AiError::InputUnavailable))
+        let unavailable = || Fault::Local(AiError::InputUnavailable);
+        let input = self.input.as_ref().ok_or_else(unavailable)?;
+        let data = match input.try_send(data) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(_)) => return Err(unavailable()),
+            Err(TrySendError::Full(data)) => data,
+        };
+
+        let deadline = at(Instant::now() + INPUT_STALL_LIMIT);
+        let disabled = never();
+        let mut spill = self.spill.borrow_mut();
+        loop {
+            // A peer can finish writing a frame before it reads our queued
+            // replies. Reserve room for a whole read so Ui::step can dispatch
+            // those bytes in order once this handler returns.
+            let output = if spill.terminal.is_none() && spill.chunks.len() < SPILL_CHUNKS {
+                &self.output
+            } else {
+                &disabled
+            };
+            select_biased! {
+                recv(deadline) -> _ => return Err(unavailable()),
+                send(input, data) -> result => return result.map_err(|_| unavailable()),
+                recv(output) -> message => {
+                    spill.push(message.map_err(|_| Fault::Local(AiError::OutputClosed))?);
+                },
+            }
+        }
     }
 
     fn reap_at(&mut self, active: bool) -> Option<Instant> {
@@ -721,6 +756,45 @@ impl Pipes {
     }
 }
 
+#[derive(Default)]
+struct OutputSpill {
+    chunks: VecDeque<Vec<u8>>,
+    terminal: Option<Output>,
+}
+
+impl OutputSpill {
+    fn push(&mut self, message: Output) {
+        match message {
+            Output::Bytes(bytes) => {
+                let mut tail = bytes.as_slice();
+                if let Some(last) = self.chunks.back_mut() {
+                    let n = (CHUNK - last.len()).min(tail.len());
+                    last.extend_from_slice(&tail[..n]);
+                    tail = &tail[n..];
+                }
+                if tail.len() == CHUNK {
+                    self.chunks.push_back(bytes);
+                } else if !tail.is_empty() {
+                    let mut chunk = Vec::with_capacity(CHUNK);
+                    chunk.extend_from_slice(tail);
+                    self.chunks.push_back(chunk);
+                }
+            }
+            terminal => self.terminal = Some(terminal),
+        }
+    }
+
+    fn pop(&mut self) -> Option<Output> {
+        if let Some(bytes) = self.chunks.pop_front() {
+            if self.chunks.is_empty() {
+                self.chunks = VecDeque::new();
+            }
+            return Some(Output::Bytes(bytes));
+        }
+        self.terminal.take()
+    }
+}
+
 // Closing both queues and terminating the tree unblocks the scoped workers
 // before the scope joins them, including inherited pipes in the process group.
 fn with_process(
@@ -739,6 +813,7 @@ fn with_process(
         let pipes = Pipes {
             input: Some(input),
             output,
+            spill: RefCell::default(),
             process,
             pid,
             status: None,
@@ -827,6 +902,25 @@ mod tests {
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn stdout_spill_preserves_bytes_and_releases_its_drained_queue() {
+        let mut spill = OutputSpill::default();
+        let mut expected = Vec::new();
+        for (value, len) in [(1, CHUNK), (2, 3), (3, CHUNK - 1), (4, CHUNK)] {
+            let bytes = vec![value; len];
+            expected.extend_from_slice(&bytes);
+            spill.push(Output::Bytes(bytes));
+        }
+        spill.push(Output::Eof);
+
+        for expected in expected.chunks(CHUNK) {
+            assert!(matches!(spill.pop(), Some(Output::Bytes(bytes)) if bytes == expected));
+        }
+        assert_eq!(spill.chunks.capacity(), 0);
+        assert!(matches!(spill.pop(), Some(Output::Eof)));
+        assert!(spill.pop().is_none());
+    }
 
     fn ui() -> (Sender<Cmd>, Sender<()>, Ui, Receiver<Event>) {
         let (commands, incoming) = bounded(COMMAND_CAPACITY);

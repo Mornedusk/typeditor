@@ -714,7 +714,7 @@ mod tests {
     #[test]
     fn committed_edit_shifts_scope_and_notifies_child_with_isolated_editor() {
         let _lane = WORKFLOW.lock();
-        let (_dir, app, mut v, shell) = project_window("red");
+        let (_dir, app, mut v, shell) = crate::shell::assistant::test_window();
         let (bar, editor) = v.update(|w, cx| {
             let s = shell.read(cx);
             let theme = s.settings.editor_theme();

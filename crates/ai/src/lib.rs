@@ -496,6 +496,8 @@ pub enum SessionEvent {
     /// The harness rejected `NewSession` or `ResumeSession`. Keep the previous
     /// session active and clear the pending switch.
     SessionSwitchFailed(AiError),
+    /// The harness rejected an interrupt and the active turn can continue.
+    InterruptRejected(AiError),
     /// Terminal turn or session failure.
     Error(AiError),
     /// The connection closed, with a cause when one is known.

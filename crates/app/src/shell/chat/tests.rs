@@ -795,17 +795,48 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             assert!(s.assistant.chat.waiting());
             assert!(s.assistant.chat.messages[0].requests[0].has_custom());
             s.stop_turn(cx);
-            assert!(!s.assistant.chat.messages[0].requests[0].has_custom());
+            assert!(s.assistant.chat.messages[0].requests[0].has_custom());
             s.stop_turn(cx);
             assert!(s.assistant.chat.cancelling() && !s.assistant.chat.waiting());
             s.assistant.draft.update(cx, |d, cx| d.insert("Two", w, cx));
             s.submit_prompt(false, w, cx);
             s.consume(Ev::TextDelta("late".into()), w, cx);
             assert!(s.assistant.chat.messages[0].text.is_empty());
+            s.consume(question("queued"), w, cx);
+            s.consume(
+                Ev::CommandError {
+                    option_id: None,
+                    message: AiError::RequestFailed,
+                },
+                w,
+                cx,
+            );
+            assert!(s.assistant.chat.cancelling() && !s.assistant.chat.waiting());
+            assert!(s.assistant.chat.messages[0].requests[0].open());
+            s.consume(Ev::InterruptRejected(AiError::RequestFailed), w, cx);
+            assert!(s.assistant.chat.streaming() && s.assistant.chat.waiting());
+            let requests = &s.assistant.chat.messages[0].requests;
+            assert_eq!(requests.len(), 2);
+            assert!(requests.iter().all(cards::Request::open));
+            assert!(requests[0].has_custom());
+            s.stop_turn(cx);
+            assert!(s.assistant.chat.cancelling());
+            assert!(s.assistant.chat.messages[0].requests[0].has_custom());
             s.consume(Ev::TurnCancelled, w, cx);
+            assert!(
+                s.assistant.chat.messages[0]
+                    .requests
+                    .iter()
+                    .all(|r| !r.open() && !r.has_custom())
+            );
+            s.live.error = None;
+            s.consume(Ev::InterruptRejected(AiError::RequestFailed), w, cx);
+            assert!(!s.assistant.chat.running());
+            assert!(s.live.error.is_none());
             s.submit_prompt(false, w, cx);
             let rx = s.live.test_commands.as_ref().unwrap();
             assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="One"));
+            assert!(matches!(rx.try_recv(), Ok(Cmd::CancelTurn)));
             assert!(matches!(rx.try_recv(), Ok(Cmd::CancelTurn)));
             assert!(matches!(rx.try_recv(),Ok(Cmd::SendPrompt{prompt,..})if prompt=="Two"));
             assert!(rx.try_recv().is_err())
@@ -1322,12 +1353,46 @@ fn racing_first_delta_does_not_accept_or_resubmit_a_cancelled_prompt() {
     app.quit();
 }
 
+fn compile_chat_peer(root: &Path, script: &str) -> PathBuf {
+    let src = root.join("peer.rs");
+    let exe = root.join(format!("peer{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&src, script).unwrap();
+    assert!(
+        std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(src)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    exe
+}
+
+fn wait_for_chat_peer(
+    v: &mut VisualTestContext,
+    shell: &Entity<Workbench>,
+    phase: &str,
+    ready: impl Fn(&Workbench) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        v.run_until_parked();
+        if v.update(|_, cx| ready(shell.read(cx))) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Chat peer timed out: {phase}");
+        std::thread::yield_now();
+    }
+}
+
 // Exercise the actual ACP wire. Withhold the first response until a cancel
 // arrives, then gate its acknowledgement so the test can click Stop twice.
 fn silent_peer(root: &Path) -> LiveSession {
-    let src = root.join("silent_peer.rs");
-    let exe = root.join(format!("silent_peer{}", std::env::consts::EXE_SUFFIX));
-    let script = r##"
+    let exe = compile_chat_peer(
+        root,
+        r##"
 use std::{fs, io::{self, BufRead, Write}, path::Path, time::Duration};
 fn main() -> io::Result<()> {
     let mut trace = fs::File::create("trace")?;
@@ -1356,17 +1421,7 @@ fn main() -> io::Result<()> {
     }
     Ok(())
 }
-"##;
-    std::fs::write(&src, script).unwrap();
-    assert!(
-        std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(src)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap()
-            .success()
+"##,
     );
     let registry = HarnessRegistry::with_builtins();
     let mut profile = registry.new_custom_profile("silent".into(), "Silent".into());
@@ -1382,19 +1437,10 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
     let peer = silent_peer(&peer_dir.0);
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
-    let wait = |v: &mut VisualTestContext, ready: &dyn Fn(&Workbench) -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            v.run_until_parked();
-            if v.update(|_, cx| ready(shell.read(cx))) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "ACP peer timed out");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    };
     v.update(|w, cx| shell.update(cx, |s, cx| s.attach_transport(peer, w, cx)));
-    wait(&mut v, &|s| s.live.snapshot.id == "silent");
+    wait_for_chat_peer(&mut v, &shell, "ACP connected", |s| {
+        s.live.snapshot.id == "silent"
+    });
     v.update(|w, cx| shell.update(cx, |s, cx| compose_with_comment(s, w, cx)));
     click_chat(&mut v, "send-chat");
     let bubble = v.debug_bounds("user-bubble-0").unwrap();
@@ -1408,7 +1454,9 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
             && strip.bottom() <= v.debug_bounds("assistant-composer").unwrap().top()
     );
     assert!(v.debug_bounds("sent-quote-0-0").is_some());
-    wait(&mut v, &|_| peer_dir.0.join("waiting").exists());
+    wait_for_chat_peer(&mut v, &shell, "ACP prompt received", |_| {
+        peer_dir.0.join("waiting").exists()
+    });
     v.executor().advance_clock(Duration::from_millis(240));
     v.update(|w, cx| {
         w.simulate_next_frame(cx);
@@ -1418,7 +1466,9 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
         assert_pending(s, cx);
     });
     click_chat(&mut v, "send-chat");
-    wait(&mut v, &|_| peer_dir.0.join("cancelled").exists());
+    wait_for_chat_peer(&mut v, &shell, "ACP cancel received", |_| {
+        peer_dir.0.join("cancelled").exists()
+    });
     v.update(|_, cx| {
         let s = shell.read(cx);
         assert!(s.assistant.chat.cancelling() && !s.can_send_or_stop(cx));
@@ -1426,7 +1476,9 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
     });
     click_chat(&mut v, "send-chat");
     std::fs::write(peer_dir.0.join("ack"), []).unwrap();
-    wait(&mut v, &|s| !s.assistant.chat.running());
+    wait_for_chat_peer(&mut v, &shell, "ACP turn cancelled", |s| {
+        !s.assistant.chat.running()
+    });
     v.update(|_, cx| {
         shell.update(cx, |s, cx| {
             assert_unsent(s, cx);
@@ -1434,10 +1486,12 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
             assert!(s.live.send(Cmd::ListSessions, &s.tr));
         })
     });
-    wait(&mut v, &|s| s.live.snapshot.history.is_some());
+    wait_for_chat_peer(&mut v, &shell, "ACP session listed", |s| {
+        s.live.snapshot.history.is_some()
+    });
     // Wait for process teardown before dropping the temporary executable on Windows.
     v.update(|_, cx| shell.update(cx, |s, _| assert!(s.live.send(Cmd::Shutdown, &s.tr))));
-    wait(&mut v, &|s| !s.live.connected());
+    wait_for_chat_peer(&mut v, &shell, "ACP disconnected", |s| !s.live.connected());
     let frames = std::fs::read_to_string(peer_dir.0.join("trace")).unwrap();
     let methods = frames
         .lines()
@@ -1458,6 +1512,209 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
             "session/list"
         ]
     );
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn rejected_interrupt_restores_streaming_and_pending_requests() {
+    use serde_json::{Value, json};
+    use std::fs;
+    use typeditor_ai::adapters::CodexHarness;
+
+    let peer_dir = super::super::tests::Temp::new();
+    let root = &peer_dir.0;
+    fs::write(
+        root.join("steps"),
+        r#"
+>initialize
+{"id":1,"result":{}}
+>initialized
+>model/list
+>skills/list
+>thread/start
+>configRequirements/read
+{"id":2,"result":{"data":[]}}
+{"id":3,"result":{"data":[]}}
+{"id":5,"result":{"requirements":{"allowedSandboxModes":[]}}}
+{"id":4,"result":{"thread":{"id":"thread"}}}
+>turn/start
+{"id":6,"result":{"turn":{"id":"current"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"current","delta":"Before"}}
+{"id":"approval","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"current","command":"check"}}
+{"id":"ask","method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"current","questions":[{"id":"title","question":"Title?","isOther":true,"options":[{"label":"Book"}]}]}}
+>turn/interrupt
+>thread/list
+{"id":7,"error":{"code":-32603,"message":"interrupt failed"}}
+{"id":8,"result":{"data":[]}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"current","delta":" and after"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread","turnId":"current","itemId":"r","summaryIndex":0,"delta":"Resumed thinking"}}
+>
+>
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"current","status":"completed"}}}
+>turn/start
+{"id":9,"result":{"turn":{"id":"next"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"next","delta":"Next response"}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"next","status":"completed"}}}
+"#,
+    )
+    .unwrap();
+    // A leading > consumes one client frame. A named method must match before
+    // the script advances, so thread/list can release the interrupt reply.
+    let exe = compile_chat_peer(
+        root,
+        r#"
+use std::{fs::File, io::{self, BufRead, Write}};
+fn main() -> io::Result<()> {
+    let mut trace = File::create("trace")?;
+    let mut input = io::stdin().lock().lines();
+    for step in include_str!("steps").lines().filter(|line| !line.is_empty()) {
+        if let Some(method) = step.strip_prefix('>') {
+            let frame = input.next().expect("expected client frame")?;
+            assert!(method.is_empty() || frame.contains(&format!("\"method\":\"{method}\"")));
+            writeln!(trace, "{frame}")?;
+        } else {
+            println!("{step}");
+        }
+    }
+    assert!(input.next().is_none());
+    Ok(())
+}
+"#,
+    );
+    let mut profile = CodexHarness.default_profile();
+    profile.executable_path = Some(exe);
+    let peer = CodexHarness
+        .open_session(&profile, root.to_owned())
+        .unwrap();
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hi");
+    let send_prompt = |v: &mut VisualTestContext, prompt: &str| {
+        v.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.assistant
+                    .draft
+                    .update(cx, |d, cx| d.set_value(prompt, w, cx));
+                s.notify_assistant(cx);
+            })
+        });
+        click_chat(v, "send-chat");
+    };
+    let send_control = |v: &mut VisualTestContext, command: Cmd| {
+        v.update(|_, cx| shell.update(cx, |s, _| assert!(s.live.send(command, &s.tr))));
+    };
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.assistant.open = true;
+            s.settings.assistant_width = Some(520.);
+            s.attach_transport(peer, w, cx);
+            cx.notify();
+        })
+    });
+    wait_for_chat_peer(&mut v, &shell, "Codex connected", |s| {
+        s.live.connected() && s.live.snapshot.id == "thread"
+    });
+    let pid = v.update(|_, cx| shell.read(cx).live.pid().unwrap());
+
+    send_prompt(&mut v, "Check the input");
+    wait_for_chat_peer(&mut v, &shell, "Codex approval and question", |s| {
+        s.assistant.chat.waiting() && s.assistant.chat.messages[0].requests.len() == 2
+    });
+    let approval = "request-0-0-0";
+    let option = "request-0-1-0";
+    let submit = "request-0-1-submit";
+    let assert_open = |s: &Workbench| {
+        let requests = &s.assistant.chat.messages[0].requests;
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(cards::Request::open));
+        assert!(requests[1].has_custom());
+    };
+    // Give Confirm an answer it could send if it were enabled during Stop.
+    click_chat(&mut v, option);
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.can_send_or_stop(cx) && s.assistant.chat.waiting());
+        assert_open(s);
+    });
+    click_chat(&mut v, "send-chat");
+    for selector in ["send-chat", approval, submit] {
+        click_chat(&mut v, selector);
+    }
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.assistant.chat.cancelling());
+        assert!(!s.can_send_or_stop(cx) && !s.assistant.chat.waiting());
+        assert_open(s);
+    });
+
+    send_control(&mut v, Cmd::ListSessions);
+    wait_for_chat_peer(&mut v, &shell, "Codex streaming resumed", |s| {
+        let message = &s.assistant.chat.messages[0];
+        s.assistant.chat.streaming()
+            && message.text.display() == "Before and after"
+            && message.summary.display() == "Resumed thinking"
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        assert!(s.can_send_or_stop(cx) && s.assistant.chat.waiting());
+        assert_open(s);
+    });
+    click_chat(&mut v, approval);
+    v.update(|_, cx| {
+        let chat = &shell.read(cx).assistant.chat;
+        assert!(chat.waiting());
+        assert!(!chat.messages[0].requests[0].open() && chat.messages[0].requests[1].open());
+    });
+    click_chat(&mut v, submit);
+    wait_for_chat_peer(&mut v, &shell, "Codex first turn completed", |s| {
+        !s.assistant.chat.running()
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let message = &s.assistant.chat.messages[0];
+        assert!(message.error.is_none());
+        assert!(message.requests.iter().all(|request| !request.open()));
+        assert_eq!(s.live.pid(), Some(pid));
+    });
+
+    send_prompt(&mut v, "Check again");
+    wait_for_chat_peer(&mut v, &shell, "Codex next turn completed", |s| {
+        !s.assistant.chat.running() && s.assistant.chat.messages.len() == 2
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let message = &s.assistant.chat.messages[1];
+        assert_eq!(message.text.display(), "Next response");
+        assert!(message.error.is_none());
+        assert_eq!(s.live.snapshot.id, "thread");
+        assert_eq!(s.live.pid(), Some(pid));
+    });
+
+    send_control(&mut v, Cmd::Shutdown);
+    wait_for_chat_peer(&mut v, &shell, "Codex disconnected", |s| {
+        !s.live.connected() && s.live.pid().is_none()
+    });
+    let trace = fs::read_to_string(root.join("trace")).unwrap();
+    let frames = trace
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect::<Vec<Value>>();
+    assert_eq!(frames.len(), 12);
+    assert_eq!(
+        frames[7]["params"],
+        json!({"threadId":"thread","turnId":"current"})
+    );
+    assert_eq!(
+        frames[9],
+        json!({"id":"approval","result":{"decision":"accept"}})
+    );
+    assert_eq!(
+        frames[10],
+        json!({"id":"ask","result":{"answers":{"title":{"answers":["Book"]}}}})
+    );
+    for (frame, prompt) in [(6, "Check the input"), (11, "Check again")] {
+        assert_eq!(frames[frame]["params"]["threadId"], "thread");
+        assert_eq!(frames[frame]["params"]["input"][0]["text"], prompt);
+    }
     app.quit();
 }
 

@@ -613,6 +613,7 @@ fn event_heap_bytes(event: &Event) -> usize {
         Event::UsageUpdated(_)
         | Event::TurnCancelled
         | Event::SessionSwitchFailed(_)
+        | Event::InterruptRejected(_)
         | Event::Error(_)
         | Event::Disconnected(_) => 0,
     }

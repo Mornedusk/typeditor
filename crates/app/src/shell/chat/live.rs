@@ -513,6 +513,15 @@ impl Workbench {
                 self.live.switching = false;
                 self.live.error = Some(ai_text::error(&self.tr, message).into_owned());
             }
+            Ev::InterruptRejected(error) => {
+                let turn = &mut self.assistant.chat.turn;
+                if matches!(turn, Turn::Cancelling(_))
+                    && let Some(flight) = turn.take()
+                {
+                    *turn = Turn::Streaming(flight);
+                    self.live.error = Some(ai_text::error(&self.tr, error).into_owned());
+                }
+            }
             Ev::Error(e) => {
                 self.live.snapshot.pending.clear();
                 let message = ai_text::error(&self.tr, e).into_owned();
@@ -569,18 +578,20 @@ impl Workbench {
     fn turn_event(&mut self, event: Ev, w: &mut Window, cx: &mut Cx) {
         let chat = &mut self.assistant.chat;
         let turn = chat.messages.len().saturating_sub(1);
-        let (Turn::Streaming(f), Some(m)) = (&mut chat.turn, chat.messages.last_mut()) else {
+        let is_request = matches!(&event, Ev::ApprovalRequested(_) | Ev::QuestionRequested(_));
+        let f = match &mut chat.turn {
+            Turn::Streaming(f) => f,
+            // Requests already in the FIFO can reach the UI after Stop.
+            Turn::Cancelling(f) if is_request => f,
+            _ => return,
+        };
+        let Some(m) = chat.messages.last_mut() else {
             return;
         };
         let prior_cards = m.requests.len();
-        if matches!(&event, Ev::TextDelta(s)|Ev::ThinkingDelta(s) if !s.is_empty())
-            || matches!(
-                &event,
-                Ev::ToolActivity { .. }
-                    | Ev::ProposedEdit { .. }
-                    | Ev::ApprovalRequested(_)
-                    | Ev::QuestionRequested(_)
-            )
+        if is_request
+            || matches!(&event, Ev::TextDelta(s)|Ev::ThinkingDelta(s) if !s.is_empty())
+            || matches!(&event, Ev::ToolActivity { .. } | Ev::ProposedEdit { .. })
         {
             f.pending_submission = None;
             self.live.handoff_pending = false;
@@ -733,9 +744,6 @@ impl Workbench {
         let Some(flight) = chat.turn.take() else {
             return;
         };
-        if let Some(m) = chat.messages.last_mut() {
-            m.requests.iter_mut().for_each(cards::Request::expire);
-        }
         chat.turn = Turn::Cancelling(flight);
         port.cancel_turn();
         self.notify_chat_change(before, cx);

@@ -638,7 +638,7 @@ impl Client for Codex {
             (Pending::Open(previous), None) => self.open_failed(r, previous),
             (Pending::Interrupt(generation), result) => {
                 if let Some(error) = self.interrupt_response(generation, result) {
-                    r.ui.command_error(None, error)
+                    r.ui.emit(Event::InterruptRejected(error))
                 } else {
                     Ok(())
                 }

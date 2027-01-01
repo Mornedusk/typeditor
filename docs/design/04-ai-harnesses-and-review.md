@@ -46,7 +46,7 @@
 
 `SessionCapabilities` 记录列举、恢复、图片和取消能力。模型、模式、思考级别、快速模式和命令以本次连接发布的选项为准。以下为工作台消费事件的契约。
 
-`Error`、`SessionSwitchFailed`、`CommandError.message` 和 `Disconnected` 的可选原因使用 `AiError`。配置名称、选项标签、审批标题和操作分别使用 `ConfigName`、`ChoiceLabel`、`ApprovalTitle` 和 `ApprovalAction`。内建变体供界面本地化，对端显示文本保留在 `Peer(String)` 中。
+`Error`、`SessionSwitchFailed`、`InterruptRejected`、`CommandError.message` 和 `Disconnected` 的可选原因使用 `AiError`。配置名称、选项标签、审批标题和操作分别使用 `ConfigName`、`ChoiceLabel`、`ApprovalTitle` 和 `ApprovalAction`。内建变体供界面本地化，对端显示文本保留在 `Peer(String)` 中。
 
 | 来源与事件 | UI 投影与返回命令 |
 |---|---|
@@ -57,6 +57,7 @@
 | `TurnStarted`、`ThinkingDelta`、`TextDelta`、`ToolActivity` | 分别维护轮次、思考摘要、回复与工具步骤。按 `call_id` 合并工具更新，保留名称、详情、状态、输入、输出、退出码和完成标记。 |
 | `ApprovalRequested` → `RespondApproval` | ACP `session/request_permission` 按对端选项 ID 回复。Codex 的命令、文件变更和权限请求分别映射到 `Command`、`FileChange`、`Permission`，权限授权范围为当前轮次。两适配器各最多 64 个未决审批。 |
 | `QuestionRequested` → `RespondQuestion` | Codex `item/tool/requestUserInput` 按问题拆分 UI 句柄，支持选项、多选标志及自定义回答。收齐同组答案后按原问题 ID 一次回复。最多 64 组，拒绝秘密问题、空组及无效或重复的问题 ID。 |
+| `InterruptRejected(AiError)` | 点击停止后进入 `Cancelling`，暂时禁用待处理请求卡的交互，保留卡片与已填内容。只有当前取消请求被拒绝才恢复 `Streaming`，重新启用卡片并显示本地化错误。普通 `CommandError` 不改变轮次状态。 |
 | `TurnCompleted`、`TurnCancelled`、`Error`、`Disconnected` | 收束本轮并使请求卡失效。取消保留可复用连接。未被接受的提交优先恢复草稿，无法恢复时标记 `unaccepted`。仅成功完成才解析积累的修改提案。 |
 
 ## 输入及隐私边界

@@ -1811,13 +1811,7 @@ fn codex_failed_interrupt_preserves_active_approval_and_resumes_streaming() -> i
     let s = peer(&dir, CodexHarness.default_profile(), &steps)?;
     audit_connected(&s, "thread")?;
     let accept = audit_cancel_active_approval(&s)?;
-    assert_eq!(
-        next(&s)?,
-        E::CommandError {
-            option_id: None,
-            message: AiError::RequestFailed,
-        }
-    );
+    assert_eq!(next(&s)?, E::InterruptRejected(AiError::RequestFailed));
     send(&s, accept)?;
     assert_eq!(next(&s)?, E::TextDelta("resumed".into()));
     audit_completed(&s)?;

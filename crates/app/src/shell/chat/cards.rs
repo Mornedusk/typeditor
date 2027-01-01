@@ -124,7 +124,7 @@ impl Workbench {
         let (generation, turn, id) = identity;
         if generation != self.live.generation
             || self.live.switching
-            || !matches!(self.assistant.chat.turn, Turn::Streaming(_))
+            || !self.assistant.chat.streaming()
             || turn + 1 != self.assistant.chat.messages.len()
         {
             return;
@@ -416,12 +416,13 @@ impl Workbench {
                             .child(button(None, self.t(K::Confirm), true, cx)),
                     ),
             };
+            let interactive = r.open() && self.assistant.chat.streaming();
             if p >= 1. {
-                frame.child(surface::interactive(body, r.open()))
+                frame.child(surface::interactive(body, interactive))
             } else {
                 // Measure at the same column width used by the settled card.
                 // Only the moving window clips; the controls keep their full size.
-                let mut content = surface::interactive(body.opacity(p), r.open());
+                let mut content = surface::interactive(body.opacity(p), interactive);
                 let width = (self.chat_width() - px(2.)).max(px(0.));
                 let full = content.layout_as_root(
                     size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),

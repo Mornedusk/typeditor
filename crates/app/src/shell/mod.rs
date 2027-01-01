@@ -11,6 +11,7 @@ use chrome::IconHint;
 mod dialogs;
 mod drawer;
 mod find_replace;
+#[path = "lsp/mod.rs"]
 mod lsp_panel;
 mod menus;
 mod motion;

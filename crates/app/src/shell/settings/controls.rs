@@ -223,60 +223,6 @@ pub(super) fn choices() -> Div {
     hbox().flex_wrap().items_center().gap(px(6.))
 }
 
-impl AppSettings {
-    pub fn reset_input(&mut self) {
-        self.dialog.editing = EditField::None;
-        self.dialog.invalid = false
-    }
-
-    pub(super) fn accept(&mut self, value: &str) -> bool {
-        let value = if matches!(self.dialog.editing, EditField::AgentArg(_)) {
-            value
-        } else {
-            value.trim()
-        };
-        match self.dialog.editing {
-            EditField::Primary if valid_font(value) => self.primary_font = value.into(),
-            EditField::Fallback
-                if valid_font(value) && !self.primary_font.eq_ignore_ascii_case(value) =>
-            {
-                self.fallback_fonts.insert(0, value.into());
-            }
-            EditField::Tinymist | EditField::Cache | EditField::FontPath(_) => {
-                if !value.is_empty() && !Path::new(value).is_absolute() {
-                    return false;
-                }
-                let path = (!value.is_empty()).then(|| PathBuf::from(value));
-                match self.dialog.editing {
-                    EditField::Tinymist => self.lsp_override_path = path,
-                    EditField::Cache => self.package_cache_path = path,
-                    EditField::FontPath(i) => {
-                        let Some(path) = path else { return false };
-                        if !self.replace_font_dir(i, path) {
-                            return false;
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            EditField::Delay => {
-                let Ok(ms @ 0..=400) = value.parse::<u64>() else {
-                    return false;
-                };
-                self.debounce_ms = Some(ms)
-            }
-            field => {
-                if !self.agent.edit_field(field, value) {
-                    return false;
-                }
-            }
-        }
-        self.normalize();
-        self.reset_input();
-        true
-    }
-}
-
 impl Workbench {
     pub(super) fn dropdown<T: Clone + Eq + 'static>(
         &self,
@@ -364,6 +310,12 @@ impl Workbench {
         })
     }
 
+    fn notify_settings_sheet(&self, cx: &mut App) {
+        if let Some(sheet) = &self.overlay.settings {
+            gpui::App::notify(cx, sheet.entity_id());
+        }
+    }
+
     pub(super) fn start_edit(&mut self, which: EditField, w: &mut Window, cx: &mut Cx) {
         if !self.commit_pending(w, cx) {
             return;
@@ -396,7 +348,7 @@ impl Workbench {
             i.focus(w, cx);
             i.select_all(w, cx)
         });
-        cx.notify()
+        self.notify_settings_sheet(cx);
     }
 
     pub(super) fn edit_control(&self, cx: &mut Cx) -> Div {
@@ -427,7 +379,7 @@ impl Workbench {
                         |s, w, cx| {
                             s.settings.reset_input();
                             w.focus(&s.focus, cx);
-                            cx.notify()
+                            s.notify_settings_sheet(cx);
                         },
                     )),
             )
@@ -445,14 +397,16 @@ impl Workbench {
             return;
         }
         let value = self.overlay.input.read(cx).value().to_string();
-        self.change_settings(w, cx, |c| c.dialog.invalid = !c.accept(&value));
+        self.change_settings(w, cx, |c| {
+            c.accept(&value);
+        });
         if !self.settings.dialog.invalid {
             w.focus(&self.focus, cx)
         }
     }
 }
 
-use catalog::{Check, Entry, Field};
+use catalog::Entry;
 use typeditor_theme::contracts::CHECKBOX_RADIUS;
 use ui::SheetLayout;
 
@@ -460,86 +414,19 @@ const INDENT: f32 = 22.;
 const CHECK_MARK:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13" width="13" height="13"><path d="M2 6.5 5 9.5 11 3.5" fill="none" stroke="black" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>"#;
 const RESTORE:&[u8]=br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="M2 3v4h4M2 7a6 6 0 1 1 1 5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
-impl Check {
-    pub(super) fn value(self, c: &AppSettings) -> bool {
-        match self {
-            Self::Motion => c.reduce,
-            Self::Ligatures => c.ligatures,
-            Self::Wrap => c.soft_wrap,
-            Self::Pair => c.auto_pair,
-            Self::Service => c.lsp_enabled,
-            Self::Harness => c.agent.detail().is_some_and(|p| p.enabled),
-            Self::FontPath => c
-                .font_paths
-                .get(c.dialog.font_index)
-                .is_some_and(|p| !c.disabled_font_paths.contains(p)),
-            Self::Minimap => c.minimap_enabled,
-            Self::Inlay => c.inlay,
-            Self::Parameters => c.parameters,
-            Self::Types => c.inlay_type_hints,
-            Self::AutoSave => c.auto_save,
-            Self::Format => c.format,
-            Self::References => c.inline_refs_citations,
-            Self::Footnotes => c.inline_footnotes,
-            Self::Images => c.image_hover_preview,
-            Self::SystemFonts => c.scan_system_fonts,
-            Self::Spread => c.spread,
-            Self::Paper => c.dark_paper,
-            Self::Hud => c.hud_details,
-            Self::Selection => c.agent.implicit_selection,
-        }
-    }
-    pub(super) fn enabled(self, c: &AppSettings) -> bool {
-        if matches!(self, Self::Inlay | Self::Parameters | Self::Types) && !c.lsp_enabled {
-            return false;
-        }
-        Field::Check(self)
-            .parent()
-            .is_none_or(|parent| parent.value(c))
-    }
-    fn change(self, s: &mut Workbench, w: &mut Window, cx: &mut Cx) {
-        if !self.enabled(&s.settings) || !s.commit_pending(w, cx) {
+impl Workbench {
+    fn change_check(&mut self, check: Check, w: &mut Window, cx: &mut Cx) {
+        if !check.enabled(&self.settings) || !self.commit_pending(w, cx) {
             return;
         }
-        let next = !self.value(&s.settings);
-        match self {
-            Self::Motion => s.command(K::ReduceMotion, w, cx),
-            Self::Format => s.command(K::FormatOnSave, w, cx),
-            Self::Paper => s.command(K::ToggleDarkPaper, w, cx),
-            _ => s.change_settings(w, cx, |c| match self {
-                Self::Ligatures => c.ligatures = next,
-                Self::Wrap => c.soft_wrap = next,
-                Self::Pair => c.auto_pair = next,
-                Self::Service => c.lsp_enabled = next,
-                Self::Harness => c.agent.toggle_detail(),
-                Self::FontPath => {
-                    if let Some(path) = c.font_paths.get(c.dialog.font_index) {
-                        if next {
-                            c.disabled_font_paths.retain(|p| p != path)
-                        } else {
-                            c.disabled_font_paths.push(path.clone())
-                        }
-                    }
-                }
-                Self::Minimap => c.minimap_enabled = next,
-                Self::Inlay => c.inlay = next,
-                Self::Parameters => c.parameters = next,
-                Self::Types => c.inlay_type_hints = next,
-                Self::AutoSave => c.auto_save = next,
-                Self::References => c.inline_refs_citations = next,
-                Self::Footnotes => c.inline_footnotes = next,
-                Self::Images => c.image_hover_preview = next,
-                Self::SystemFonts => c.scan_system_fonts = next,
-                Self::Spread => c.spread = next,
-                Self::Hud => c.hud_details = next,
-                Self::Selection => c.agent.implicit_selection = next,
-                Self::Motion | Self::Format | Self::Paper => unreachable!(),
-            }),
+        match check {
+            Check::Motion => self.command(K::ReduceMotion, w, cx),
+            Check::Format => self.command(K::FormatOnSave, w, cx),
+            Check::Paper => self.command(K::ToggleDarkPaper, w, cx),
+            _ => self.change_settings(w, cx, |c| check.change(c)),
         }
     }
-}
 
-impl Workbench {
     // A disabled control never acquires the live action's hover, click or focus
     // listeners. GPUI exposes AccessKit's disabled flag through synthetic nodes.
     pub(super) fn disabled_control(
@@ -737,7 +624,7 @@ impl Workbench {
                 .cursor_pointer()
                 .text_color(rgb(ui.text_primary))
                 .hover(move |d| d.bg(rgb(ui.bg_elevated)))
-                .on_click(cx.listener(move |s, _, w, cx| check.change(s, w, cx)))
+                .on_click(cx.listener(move |s, _, w, cx| s.change_check(check, w, cx)))
         } else {
             let reason = if !self.settings.lsp_enabled
                 && matches!(check, Check::Inlay | Check::Types | Check::Parameters)
@@ -1013,7 +900,7 @@ impl Workbench {
                     move |s, _, cx| {
                         let menu = &mut s.settings.dialog.source_menu;
                         *menu = (*menu != Some(field)).then_some(field);
-                        cx.notify()
+                        s.notify_settings_sheet(cx);
                     },
                 )
                 .debug_selector(move || format!("sources-{field:?}"))

@@ -15,8 +15,8 @@ mod ui;
 pub(super) use ui::{Filter, SettingsModalView};
 
 use super::*;
-use catalog::Catalog;
 pub(super) use catalog::Label;
+use catalog::{Catalog, Check, Field};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -296,6 +296,69 @@ fn valid_font(name: &str) -> bool {
 }
 
 impl AppSettings {
+    pub(super) fn reset_input(&mut self) {
+        self.dialog.editing = EditField::None;
+        self.dialog.invalid = false
+    }
+
+    pub(in crate::shell) fn toggle_setting_command(&mut self, key: K) {
+        let check = match key {
+            K::ReduceMotion => Check::Motion,
+            K::FormatOnSave => Check::Format,
+            K::ToggleDarkPaper => Check::Paper,
+            _ => return,
+        };
+        check.change(self);
+    }
+
+    fn accept(&mut self, value: &str) -> bool {
+        self.dialog.invalid = true;
+        let value = if matches!(self.dialog.editing, EditField::AgentArg(_)) {
+            value
+        } else {
+            value.trim()
+        };
+        match self.dialog.editing {
+            EditField::Primary if valid_font(value) => self.primary_font = value.into(),
+            EditField::Fallback
+                if valid_font(value) && !self.primary_font.eq_ignore_ascii_case(value) =>
+            {
+                self.fallback_fonts.insert(0, value.into());
+            }
+            EditField::Tinymist | EditField::Cache | EditField::FontPath(_) => {
+                if !value.is_empty() && !Path::new(value).is_absolute() {
+                    return false;
+                }
+                let path = (!value.is_empty()).then(|| PathBuf::from(value));
+                match self.dialog.editing {
+                    EditField::Tinymist => self.lsp_override_path = path,
+                    EditField::Cache => self.package_cache_path = path,
+                    EditField::FontPath(i) => {
+                        let Some(path) = path else { return false };
+                        if !self.replace_font_dir(i, path) {
+                            return false;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            EditField::Delay => {
+                let Ok(ms @ 0..=400) = value.parse::<u64>() else {
+                    return false;
+                };
+                self.debounce_ms = Some(ms)
+            }
+            field => {
+                if !self.agent.edit_field(field, value) {
+                    return false;
+                }
+            }
+        }
+        self.normalize();
+        self.reset_input();
+        true
+    }
+
     pub fn remember_main(&mut self, root: &Path, main: &Path) {
         // VFS has canonicalized the root and verified main is relative.
         if project::is_typ(main)
@@ -542,6 +605,82 @@ impl AppSettings {
         }
     }
 }
+impl Check {
+    fn value(self, c: &AppSettings) -> bool {
+        match self {
+            Self::Motion => c.reduce,
+            Self::Ligatures => c.ligatures,
+            Self::Wrap => c.soft_wrap,
+            Self::Pair => c.auto_pair,
+            Self::Service => c.lsp_enabled,
+            Self::Harness => c.agent.detail().is_some_and(|p| p.enabled),
+            Self::FontPath => c
+                .font_paths
+                .get(c.dialog.font_index)
+                .is_some_and(|p| !c.disabled_font_paths.contains(p)),
+            Self::Minimap => c.minimap_enabled,
+            Self::Inlay => c.inlay,
+            Self::Parameters => c.parameters,
+            Self::Types => c.inlay_type_hints,
+            Self::AutoSave => c.auto_save,
+            Self::Format => c.format,
+            Self::References => c.inline_refs_citations,
+            Self::Footnotes => c.inline_footnotes,
+            Self::Images => c.image_hover_preview,
+            Self::SystemFonts => c.scan_system_fonts,
+            Self::Spread => c.spread,
+            Self::Paper => c.paper() == PaperColorMode::DarkPaper,
+            Self::Hud => c.hud_details,
+            Self::Selection => c.agent.implicit_selection,
+        }
+    }
+    fn enabled(self, c: &AppSettings) -> bool {
+        if matches!(self, Self::Inlay | Self::Parameters | Self::Types) && !c.lsp_enabled {
+            return false;
+        }
+        Field::Check(self)
+            .parent()
+            .is_none_or(|parent| parent.value(c))
+    }
+    fn change(self, c: &mut AppSettings) {
+        if !self.enabled(c) {
+            return;
+        }
+        let next = !self.value(c);
+        match self {
+            Self::Motion => c.reduce = next,
+            Self::Ligatures => c.ligatures = next,
+            Self::Wrap => c.soft_wrap = next,
+            Self::Pair => c.auto_pair = next,
+            Self::Service => c.lsp_enabled = next,
+            Self::Harness => c.agent.toggle_detail(),
+            Self::FontPath => {
+                if let Some(path) = c.font_paths.get(c.dialog.font_index) {
+                    if next {
+                        c.disabled_font_paths.retain(|p| p != path)
+                    } else {
+                        c.disabled_font_paths.push(path.clone())
+                    }
+                }
+            }
+            Self::Minimap => c.minimap_enabled = next,
+            Self::Inlay => c.inlay = next,
+            Self::Parameters => c.parameters = next,
+            Self::Types => c.inlay_type_hints = next,
+            Self::AutoSave => c.auto_save = next,
+            Self::Format => c.format = next,
+            Self::References => c.inline_refs_citations = next,
+            Self::Footnotes => c.inline_footnotes = next,
+            Self::Images => c.image_hover_preview = next,
+            Self::SystemFonts => c.scan_system_fonts = next,
+            Self::Spread => c.spread = next,
+            Self::Paper => c.dark_paper = next,
+            Self::Hud => c.hud_details = next,
+            Self::Selection => c.agent.implicit_selection = next,
+        }
+    }
+}
+
 pub(super) struct EditorTheme(Theme, LayoutMetrics);
 impl ThemeProvider for EditorTheme {
     fn mode(&self) -> ThemeMode {
@@ -584,6 +723,123 @@ fn default_cache_mib_for_ram(total_ram_bytes: u64) -> u32 {
         512
     } else {
         1024
+    }
+}
+
+#[cfg(test)]
+mod control_model_tests {
+    use super::{AppSettings, Check, EditField, K, PaperColorMode};
+
+    #[test]
+    fn shell_setting_commands_toggle_only_their_preferences() {
+        let mut settings = AppSettings::default();
+        for (command, check) in [
+            (K::ReduceMotion, Check::Motion),
+            (K::FormatOnSave, Check::Format),
+            (K::ToggleDarkPaper, Check::Paper),
+        ] {
+            let checks = [Check::Motion, Check::Format, Check::Paper];
+            let before = checks.map(|other| other.value(&settings));
+            settings.toggle_setting_command(command);
+            for (other, value) in checks.into_iter().zip(before) {
+                assert_eq!(other.value(&settings), value ^ (other == check));
+            }
+            if check == Check::Paper {
+                assert!(settings.paper() == PaperColorMode::DarkPaper);
+            }
+            settings.toggle_setting_command(command);
+            assert_eq!(checks.map(|other| other.value(&settings)), before);
+        }
+        assert!(settings.paper() == PaperColorMode::Standard);
+    }
+
+    #[test]
+    fn lsp_checks_keep_their_values_when_disabled() {
+        let mut settings = AppSettings::default();
+        let hints = [Check::Inlay, Check::Parameters, Check::Types];
+        Check::Service.change(&mut settings);
+        for check in hints {
+            assert!(check.value(&settings));
+            assert!(!check.enabled(&settings));
+            check.change(&mut settings);
+            assert!(check.value(&settings));
+        }
+
+        Check::Service.change(&mut settings);
+        for check in hints {
+            assert!(check.enabled(&settings));
+        }
+        Check::Parameters.change(&mut settings);
+        Check::Inlay.change(&mut settings);
+        for (check, value) in [(Check::Parameters, false), (Check::Types, true)] {
+            assert!(!check.enabled(&settings));
+            check.change(&mut settings);
+            assert_eq!(check.value(&settings), value);
+        }
+        Check::Inlay.change(&mut settings);
+        assert!(Check::Parameters.enabled(&settings));
+        assert!(Check::Types.enabled(&settings));
+        assert!(!Check::Parameters.value(&settings));
+        assert!(Check::Types.value(&settings));
+    }
+
+    #[test]
+    fn font_check_toggles_only_the_selected_path() {
+        let base = std::env::temp_dir();
+        let first = base.join("first-fonts");
+        let second = base.join("second-fonts");
+        let mut settings = AppSettings {
+            font_paths: vec![first.clone(), second.clone()],
+            disabled_font_paths: vec![first.clone()],
+            ..AppSettings::default()
+        };
+        let check = Check::FontPath;
+        settings.dialog.font_index = 1;
+        assert!(check.enabled(&settings));
+        assert!(check.value(&settings));
+        check.change(&mut settings);
+        assert!(!check.value(&settings));
+        assert_eq!(settings.disabled_font_paths, [first.clone(), second]);
+        check.change(&mut settings);
+        assert!(check.value(&settings));
+        assert_eq!(
+            settings.disabled_font_paths.as_slice(),
+            std::slice::from_ref(&first)
+        );
+
+        settings.dialog.font_index = settings.font_paths.len();
+        assert!(!check.value(&settings));
+        check.change(&mut settings);
+        assert_eq!(settings.disabled_font_paths, [first]);
+    }
+
+    #[test]
+    fn harness_check_toggles_the_detail_profile() {
+        let mut settings = AppSettings::default();
+        let check = Check::Harness;
+        let detail = settings.agent.detail_id().to_owned();
+        let enabled = check.value(&settings);
+        assert!(settings.agent.detail().is_some());
+        for expected in [!enabled, enabled] {
+            check.change(&mut settings);
+            assert_eq!(settings.agent.detail_id(), detail);
+            assert_eq!(check.value(&settings), expected);
+        }
+    }
+
+    #[test]
+    fn rejected_input_keeps_the_edit_available_for_correction() {
+        let mut settings = AppSettings::default();
+        settings.dialog.editing = EditField::Delay;
+        assert!(!settings.accept("401"));
+        assert_eq!(settings.debounce_ms, None);
+        assert_eq!(settings.dialog.editing, EditField::Delay);
+        assert!(settings.dialog.invalid);
+
+        assert!(settings.accept(" 160 "));
+        assert_eq!(settings.debounce_ms, Some(160));
+        assert_eq!(settings.dialog.editing, EditField::None);
+        assert!(!settings.dialog.invalid);
     }
 }
 

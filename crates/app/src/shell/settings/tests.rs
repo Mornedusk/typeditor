@@ -1295,7 +1295,7 @@ mod sheet {
         while client.status() != LspStatus::Stopped {
             events.recv_deadline(until)?;
         }
-        assert!(client.process_id().is_none());
+        assert!(client.pid().is_none());
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.change_settings(w, cx, |cfg| {
@@ -1318,7 +1318,7 @@ mod sheet {
             while !matches!(client.status(), LspStatus::Ready { .. }) {
                 events.recv_deadline(until)?;
             }
-            let pid = client.process_id().expect("live PID");
+            let pid = client.pid().expect("live PID");
             let last = client.logs_since(0).last().expect("initialize").id;
             v.update(|w, cx| {
                 shell.update(cx, |s, cx| {
@@ -1336,10 +1336,10 @@ mod sheet {
             {
                 events.recv_deadline(until)?;
             }
-            assert_eq!(client.process_id(), Some(pid));
+            assert_eq!(client.pid(), Some(pid));
             click(&mut v, "settings-tab-5");
             click(&mut v, "settings-restart-lsp");
-            while client.process_id().is_none_or(|p| p == pid)
+            while client.pid().is_none_or(|p| p == pid)
                 || !matches!(client.status(), LspStatus::Ready { .. })
             {
                 events.recv_deadline(until)?;

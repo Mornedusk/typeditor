@@ -1,32 +1,5 @@
-//! Native menu commands and tab operations share one floating menu.
-//! Commands are typed values, so dispatch never holds a stale view or file path.
-use super::*;
-use typeditor_editor::contracts::EditorSelection;
-use typeditor_sidebar::{
-    contracts::RowId,
-    panels::{Command as FileCommand, FileKind, FileScope},
-};
-
-#[derive(Clone)]
-pub(super) enum Command {
-    Editor(EntityId, EditorSelection, EditorAction),
-    MainEntry(PathBuf, PathBuf),
-    Welcome(K),
-    File(RowId, FileCommand),
-    Recent(PathBuf),
-    Scope(FileScope),
-    LocateCurrent,
-    CollapseFiles,
-    Create(PathBuf, bool),
-    CopyPath(PathBuf),
-    Category(settings::Label, Vec<MenuRow>),
-    Title(title::MenuCommand),
-    Tab(TabId, K),
-    Harness(settings::HarnessChoice),
-    Attach(FileId, PathBuf),
-    PinSelection(motion::SelectionKey),
-    Toolbar(surface::RunAction),
-}
+use super::Command;
+use crate::shell::*;
 
 #[derive(Clone, Copy)]
 struct Columns {
@@ -74,7 +47,7 @@ fn menu_icon(glyph: &'static str, ink: u32, theme: Theme) -> Div {
 }
 
 #[derive(Clone)]
-pub(super) struct MenuRow {
+pub(in crate::shell) struct MenuRow {
     label: String,
     description: Option<String>,
     disabled_hint: Option<String>,
@@ -104,12 +77,16 @@ impl MenuRow {
             checked: false,
         }
     }
-    pub(super) fn shortcut(mut self, key: &str) -> Self {
+    pub(in crate::shell) fn shortcut(mut self, key: &str) -> Self {
         self.shortcut = Some(dialogs::keys(key));
         self
     }
     pub fn description(mut self, description: Option<String>) -> Self {
         self.description = description;
+        self
+    }
+    pub(super) fn disabled_hint(mut self, hint: Option<String>) -> Self {
+        self.disabled_hint = hint;
         self
     }
     pub fn enabled(mut self, yes: bool) -> Self {
@@ -357,7 +334,7 @@ impl MenuRow {
     }
 }
 
-pub(super) struct ContextMenu {
+pub(in crate::shell) struct ContextMenu {
     anchor: Point<Pixels>,
     corner: Anchor,
     items: Vec<MenuRow>,
@@ -385,6 +362,10 @@ impl ContextMenu {
     }
     pub fn above(mut self) -> Self {
         self.corner = Anchor::BottomLeft;
+        self
+    }
+    pub(super) fn select_first_enabled(mut self) -> Self {
+        self.selected = self.items.iter().position(|row| row.enabled);
         self
     }
     fn leaf_mut(&mut self) -> &mut Self {
@@ -443,7 +424,7 @@ impl ContextMenu {
         w: &Window,
         cx: &mut Cx,
     ) -> AnyElement {
-        let limits = super::content_bounds(w).inset(px(MENU_MARGIN));
+        let limits = content_bounds(w).inset(px(MENU_MARGIN));
         // Keep the fit rectangle on the device grid so GPUI's snapping cannot
         // move a clamped card into the margin.
         let scale = w.scale_factor();
@@ -644,7 +625,7 @@ impl ContextMenu {
     }
 }
 
-pub(super) struct ActiveMenu {
+pub(in crate::shell) struct ActiveMenu {
     menu: ContextMenu,
     focus: FocusHandle,
     restore: Option<WeakFocusHandle>,
@@ -656,36 +637,6 @@ impl ActiveMenu {
 }
 
 impl Workbench {
-    pub(super) fn scope_menu(
-        &mut self,
-        at: Point<Pixels>,
-        scope: FileScope,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
-        let items = [
-            (FileScope::MainDag, K::ScopeMainDag),
-            (FileScope::ProjectFiles, K::ScopeProjectFiles),
-        ]
-        .map(|(next, key)| {
-            MenuRow::new(self.t(key), None, Command::Scope(next)).checked(scope == next)
-        });
-        let mut actions = Vec::from(items);
-        actions.push(
-            MenuRow::new(
-                self.t(K::LocateCurrentFile),
-                Some("locate-current"),
-                Command::LocateCurrent,
-            )
-            .divider(true),
-        );
-        actions.push(MenuRow::new(
-            self.t(K::CollapseAll),
-            Some("collapse-all"),
-            Command::CollapseFiles,
-        ));
-        self.open_menu(ContextMenu::new(at, actions), w, cx);
-    }
     fn open_category(&mut self, index: usize, cx: &mut Cx) {
         let Some(active) = self.overlay.menu.as_mut() else {
             return;
@@ -716,18 +667,7 @@ impl Workbench {
                 .disabled_hint
                 .take()
                 .or_else(|| item.description.clone())
-                .unwrap_or_else(|| match item.command {
-                    Command::Title(title::MenuCommand::Run(K::StopCompile)) => {
-                        self.t(K::WaitingForBuild)
-                    }
-                    Command::Title(title::MenuCommand::Run(_))
-                        if self.session.project.is_none() || self.active().is_none() =>
-                    {
-                        self.t(K::OpenFile)
-                    }
-                    Command::Editor(_, _, EditorAction::Preview) => self.t(K::WaitingForLayout),
-                    _ => self.t(K::Disabled),
-                });
+                .unwrap_or_else(|| self.t(item.command.disabled_reason(self)));
             item.disabled_hint = Some(if reason == self.t(K::Disabled) {
                 reason
             } else {
@@ -736,7 +676,12 @@ impl Workbench {
         }
     }
 
-    pub(super) fn open_menu(&mut self, mut menu: ContextMenu, w: &mut Window, cx: &mut Cx) {
+    pub(in crate::shell) fn open_menu(
+        &mut self,
+        mut menu: ContextMenu,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         self.prepare_items(&mut menu.items);
         let scope = menu
             .items
@@ -759,7 +704,7 @@ impl Workbench {
         });
         cx.notify();
     }
-    pub(super) fn dismiss_menu(&mut self, w: &mut Window, cx: &mut Cx) {
+    pub(in crate::shell) fn dismiss_menu(&mut self, w: &mut Window, cx: &mut Cx) {
         let Some(active) = self.overlay.menu.take() else {
             return;
         };
@@ -778,53 +723,7 @@ impl Workbench {
         }
         cx.notify();
     }
-    fn finish_menu(&mut self, action: Option<Command>, w: &mut Window, cx: &mut Cx) {
-        self.dismiss_menu(w, cx);
-        match action {
-            Some(Command::File(id, cmd)) => self
-                .session
-                .sidebar
-                .update(cx, |s, cx| s.file_command(id, cmd, w, cx)),
-            Some(Command::CopyPath(path)) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()))
-            }
-            Some(Command::Recent(path)) => self.open(path, w, cx),
-            Some(Command::Scope(scope)) => self.change_scope(scope, cx),
-            Some(Command::LocateCurrent) => self.locate_current(w, cx),
-            Some(Command::CollapseFiles) => self
-                .session
-                .sidebar
-                .update(cx, |s, cx| s.update_model(cx, |m| m.collapse_files())),
-            Some(Command::Create(dir, folder)) => self.new_item(dir, folder, w, cx),
-            Some(Command::Editor(id, selection, action)) => {
-                self.editor_action(id, selection, action, w, cx)
-            }
-            Some(Command::Welcome(key)) => self.home_action(key, w, cx),
-            Some(Command::MainEntry(root, path)) => {
-                if self
-                    .session
-                    .project
-                    .as_ref()
-                    .is_some_and(|p| p.root() == root && root.join(p.main()) != path)
-                {
-                    self.intent(AppIntent::SetMainEntry(path), w, cx);
-                }
-            }
-            Some(Command::Category(..)) => unreachable!("categories open in place"),
-            Some(Command::Title(op)) => self.menu_command(&op, w, cx),
-            Some(Command::Harness(choice)) => self.select_harness(choice, w, cx),
-            Some(Command::Attach(id, path)) => self.attach_file(id, path, w, cx),
-            Some(Command::Toolbar(run)) => run(self, w, cx),
-            Some(Command::PinSelection(key)) => {
-                if self.selection_key(cx) == Some(key) {
-                    self.add_to_chat(w, cx)
-                }
-            }
-            Some(Command::Tab(id, key)) => self.tab_action(id, key, w, cx),
-            None => {}
-        }
-    }
-    pub(super) fn menu_key(&mut self, key: &str, w: &mut Window, cx: &mut Cx) -> bool {
+    pub(in crate::shell) fn menu_key(&mut self, key: &str, w: &mut Window, cx: &mut Cx) -> bool {
         let Some(active) = self.overlay.menu.as_mut() else {
             return false;
         };
@@ -866,202 +765,6 @@ impl Workbench {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EditorAction {
-    Context,
-    Cut,
-    Copy,
-    Paste,
-    Definition,
-    References,
-    Preview,
-    Rename,
-    Format,
-    Chat,
-}
-
-impl EditorAction {
-    const GROUPS: [&'static [Self]; 5] = [
-        &[Self::Context],
-        &[Self::Cut, Self::Copy, Self::Paste],
-        &[Self::Definition, Self::References, Self::Preview],
-        &[Self::Rename, Self::Format],
-        &[Self::Chat],
-    ];
-
-    fn row(
-        self,
-        s: &Workbench,
-        editor: EntityId,
-        selection: EditorSelection,
-        event: &EditorContextMenuRequested,
-    ) -> MenuRow {
-        let localized = |zh: &str, en: &str| {
-            if s.settings.english {
-                en.to_owned()
-            } else {
-                zh.to_owned()
-            }
-        };
-        let (label, icon, keys) = match self {
-            Self::Context => (
-                localized("显示快速修复", "Show Context Actions"),
-                "lightbulb",
-                "Alt+Enter",
-            ),
-            Self::Cut => (s.t(K::Cut), "cut", "Ctrl+X"),
-            Self::Copy => (s.t(K::Copy), "copy", "Ctrl+C"),
-            Self::Paste => (s.t(K::Paste), "paste", "Ctrl+V"),
-            Self::Definition => (localized("转到定义", "Go to Definition"), "external", "F12"),
-            Self::References => (
-                localized("查找引用", "Find References"),
-                "link",
-                "Shift+F12",
-            ),
-            Self::Preview => (
-                localized("跳转到预览", "Jump to Preview"),
-                "locate-current",
-                "F4",
-            ),
-            Self::Rename => (localized("重命名符号", "Rename Symbol"), "write", "F2"),
-            Self::Format => (s.t(K::FormatDocument), "format", "Alt+Shift+F"),
-            Self::Chat => (s.t(K::AddToChat), "agent", "Ctrl+L"),
-        };
-        let reason = match self {
-            Self::Cut | Self::Copy if !event.has_selection => {
-                Some(localized("请先选择文本", "Select text first"))
-            }
-            Self::Paste if !event.can_paste => {
-                Some(localized("剪贴板中没有可粘贴的文本", "No text to paste"))
-            }
-            Self::Preview if !event.has_cursor_jump => Some(s.t(K::WaitingForLayout)),
-            Self::Format | Self::Cut | Self::Paste | Self::Rename | Self::Context
-                if s.session.closing.is_some() =>
-            {
-                Some(localized("文档正在关闭", "Document is closing"))
-            }
-            _ => None,
-        };
-        let mut row = MenuRow::new(label, Some(icon), Command::Editor(editor, selection, self))
-            .shortcut(keys)
-            .enabled(reason.is_none());
-        row.disabled_hint = reason;
-        row
-    }
-}
-
-impl Workbench {
-    pub(super) fn editor_menu(
-        &mut self,
-        editor: &Editor,
-        e: &EditorContextMenuRequested,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
-        let selection = editor.read(cx).selection();
-        let items = EditorAction::GROUPS.into_iter().flat_map(|group| {
-            group.iter().enumerate().map(|(i, action)| {
-                action
-                    .row(self, editor.entity_id(), selection, e)
-                    .divider(i == 0)
-            })
-        });
-        let mut menu = ContextMenu::new(e.position, items);
-        menu.selected = menu.items.iter().position(|row| row.enabled);
-        self.open_menu(menu, w, cx)
-    }
-
-    fn editor_action(
-        &mut self,
-        id: EntityId,
-        selection: EditorSelection,
-        action: EditorAction,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
-        let Some(editor) = self
-            .editor()
-            .filter(|e| e.entity_id() == id && e.read(cx).selection() == selection)
-        else {
-            return;
-        };
-        if self.session.closing.is_some() || editor.read(cx).is_composing(cx) {
-            return;
-        }
-        // EditorView owns the live LSP binding and its unavailable-service notice.
-        match action {
-            EditorAction::Chat => self.add_to_chat(w, cx),
-            EditorAction::Context => editor.update(cx, |v, cx| v.trigger_code_actions(w, cx)),
-            EditorAction::Copy => editor.update(cx, |v, cx| v.copy(cx)),
-            EditorAction::Cut => editor.update(cx, |v, cx| v.cut(w, cx)),
-            EditorAction::Paste => editor.update(cx, |v, cx| v.paste(w, cx)),
-            EditorAction::Definition => editor.update(cx, |v, cx| v.goto_definition(w, cx)),
-            EditorAction::References => editor.update(cx, |v, cx| v.find_references(w, cx)),
-            EditorAction::Preview => editor.update(cx, |v, cx| v.request_jump_to_preview(cx)),
-            EditorAction::Rename => editor.update(cx, |v, cx| v.start_rename(w, cx)),
-            EditorAction::Format => editor.update(cx, |v, cx| {
-                v.format_document(w, cx);
-            }),
-        }
-    }
-    fn creation_rows(&self, dir: &Path, divider: bool) -> [MenuRow; 2] {
-        [
-            (K::NewFile, "new-file", false),
-            (K::NewFolder, "new-folder", true),
-        ]
-        .map(|(key, icon, folder)| {
-            MenuRow::new(
-                self.t(key),
-                Some(icon),
-                Command::Create(dir.to_owned(), folder),
-            )
-            .divider(divider && !folder)
-        })
-    }
-
-    pub(super) fn create_menu(&mut self, position: Point<Pixels>, w: &mut Window, cx: &mut Cx) {
-        if let Some(tree) = self.explorer() {
-            let rows = self.creation_rows(&tree.root, false);
-            self.open_menu(ContextMenu::new(position, rows), w, cx);
-        }
-    }
-
-    pub(super) fn file_menu(
-        &mut self,
-        position: Point<Pixels>,
-        id: RowId,
-        kind: FileKind,
-        path: &Path,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
-        let folder = kind == FileKind::Folder;
-        let dir = if folder {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
-        let row = |key, glyph, cmd| MenuRow::new(self.t(key), Some(glyph), cmd);
-        let file = |key, glyph, cmd| row(key, glyph, Command::File(id, cmd));
-        let mut items = vec![if folder {
-            file(K::ToggleFolder, "expand-selected", FileCommand::Enter)
-        } else {
-            file(K::Open, "external", FileCommand::Enter)
-        }];
-        if kind == FileKind::Typst {
-            items.push(file(K::SetMainEntry, "pin", FileCommand::SetMain));
-        }
-        items.extend(self.creation_rows(dir, true));
-        items.extend([
-            row(K::CopyPath, "copy", Command::CopyPath(path.to_owned())).divider(true),
-            file(K::CopyRelativePath, "copy", FileCommand::Copy),
-            file(K::RevealInFileManager, "external", FileCommand::Reveal),
-            file(K::CollapseAll, "collapse-all", FileCommand::CollapseAll).divider(true),
-        ]);
-        self.open_menu(ContextMenu::new(position, items), w, cx)
-    }
-}
-
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn menu_commands_never_inherit_title_or_file_colors() {
@@ -1089,8 +792,8 @@ fn menu_commands_never_inherit_title_or_file_colors() {
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 mod tests {
-    use super::super::tests::{WORKFLOW, project_window};
     use super::*;
+    use crate::shell::tests::{WORKFLOW, project_window, welcome_window};
     use std::prelude::v1::test;
     use typeditor_editor::contracts::LspEditorEvent;
 
@@ -1111,8 +814,7 @@ mod tests {
         let _lane = WORKFLOW.lock();
         let mut settings = Settings::default();
         settings.reduce = true;
-        let (app, mut v, shell) =
-            super::super::tests::welcome_window(settings, size(px(1024.), px(680.)));
+        let (app, mut v, shell) = welcome_window(settings, size(px(1024.), px(680.)));
         click(&mut v, "main-menu");
         let root = v.debug_bounds("workbench-menu").expect("categories");
         let file = v.debug_bounds(&FILE).expect("File");
@@ -1174,8 +876,7 @@ mod tests {
         let _lane = WORKFLOW.lock();
         let mut settings = Settings::default();
         settings.reduce = true;
-        let (app, mut v, _) =
-            super::super::tests::welcome_window(settings, size(px(1024.), px(680.)));
+        let (app, mut v, _) = welcome_window(settings, size(px(1024.), px(680.)));
         for scale in [1., 1.25, 1.5] {
             v.simulate_scale_factor_change(scale);
             v.run_until_parked();
@@ -1215,7 +916,7 @@ mod tests {
         );
         v.run_until_parked();
         let limits = v.update(|w, _| {
-            let content = super::super::content_bounds(w);
+            let content = content_bounds(w);
             assert_eq!(content.origin, point(px(0.), px(0.)));
             assert!(content.right() < w.viewport_size().width);
             assert!(content.bottom() < w.viewport_size().height);
@@ -1269,7 +970,7 @@ mod tests {
         v.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 let menu = &mut s.overlay.menu.as_mut().expect("menu").menu;
-                menu.anchor.x = super::super::content_bounds(w).right() - px(10.);
+                menu.anchor.x = content_bounds(w).right() - px(10.);
                 cx.notify();
             })
         });

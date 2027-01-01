@@ -2,6 +2,7 @@
 use super::*;
 use Label as L;
 use catalog::{Check, Entry, Field};
+use std::{cell::RefCell, rc::Rc, sync::Weak};
 
 use Category::*;
 const GROUPS: [(L, &[Category]); 4] = [
@@ -43,6 +44,18 @@ impl AppSettings {
 enum Node {
     Group(usize),
     Page(Category),
+}
+
+#[derive(Clone, Copy)]
+enum KeyAction<'a> {
+    Find,
+    CloseSource,
+    Clear,
+    CloseMenu,
+    Dismiss,
+    History(bool),
+    Tree(&'a str),
+    Tab(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +156,104 @@ impl Matches {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentRows {
+    Basic,
+    Saved,
+    Live,
+}
+
+impl AgentRows {
+    fn current(s: &Workbench) -> Self {
+        let agent = &s.settings.agent;
+        if agent.detail().and_then(harnesses::capabilities).is_none() {
+            Self::Basic
+        } else if s.live.connected() && agent.detail_id() == agent.active {
+            Self::Live
+        } else {
+            Self::Saved
+        }
+    }
+
+    fn options(self, s: &Workbench) -> impl Iterator<Item = (usize, &str, &str)> {
+        (self == Self::Live)
+            .then_some(s.live.snapshot.options.as_slice())
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, option)| !option.choices.is_empty())
+            .map(|(i, option)| (i, option.name.as_str(), option.id.as_str()))
+    }
+}
+
+#[derive(Default)]
+struct MatchesCache {
+    entry: Option<CachedMatches>,
+}
+
+struct CachedMatches {
+    query: String,
+    english: bool,
+    locale_tag: String,
+    catalog: Option<Weak<(Catalog, I18nBundle)>>,
+    profile_names: Vec<String>,
+    agent_rows: AgentRows,
+    live_options: Vec<(usize, String, String)>,
+    hits: Matches,
+}
+
+impl MatchesCache {
+    fn get(&mut self, s: &Workbench, query: &str) -> &Matches {
+        // Catalog rows depend on option indices, names and IDs, and on whether
+        // an option has choices. Controls read the choice contents live.
+        let settings = &s.settings;
+        let locale_tag = s.tr.locale().tag();
+        let catalog = settings.json.as_ref().and(settings.translations.as_ref());
+        let profiles = settings.profiles();
+        let agent_rows = AgentRows::current(s);
+
+        let valid = self.entry.as_ref().is_some_and(|entry| {
+            entry.query == query
+                && entry.english == settings.english
+                && entry.locale_tag == locale_tag
+                && match (&entry.catalog, catalog) {
+                    (Some(cached), Some(current)) => {
+                        std::ptr::eq(cached.as_ptr(), Arc::as_ptr(current))
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+                && entry.profile_names.len() == profiles.len()
+                && entry
+                    .profile_names
+                    .iter()
+                    .zip(profiles)
+                    .all(|(name, profile)| name == &profile.display_name)
+                && entry.agent_rows == agent_rows
+                && agent_rows.options(s).eq(entry
+                    .live_options
+                    .iter()
+                    .map(|(i, name, id)| (*i, name.as_str(), id.as_str())))
+        });
+        if !valid {
+            self.entry = Some(CachedMatches {
+                query: query.into(),
+                english: settings.english,
+                locale_tag: locale_tag.into(),
+                catalog: catalog.map(Arc::downgrade),
+                profile_names: profiles.iter().map(|p| p.display_name.clone()).collect(),
+                agent_rows,
+                live_options: agent_rows
+                    .options(s)
+                    .map(|(i, name, id)| (i, name.into(), id.into()))
+                    .collect(),
+                hits: Matches::new(s, query),
+            });
+        }
+        &self.entry.as_ref().expect("settings matches cached").hits
+    }
+}
+
 /// Only the mounted sheet owns input handlers and async font enumeration.
 /// The shell keeps its regular palette field and regains it on dismissal.
 pub(in crate::shell) struct SettingsModalView {
@@ -151,6 +262,7 @@ pub(in crate::shell) struct SettingsModalView {
     search: Entity<InputState>,
     palette: Entity<InputState>,
     system_fonts: Arc<Vec<String>>,
+    matches: MatchesCache,
     _events: Subscription,
     _keys: Subscription,
     _draft_events: Subscription,
@@ -168,7 +280,8 @@ impl Render for SettingsModalView {
                         .update(cx, |i, cx| i.set_placeholder(label.clone(), w, cx));
                     self.filter.update(cx, |f, _| f.placeholder = label);
                 }
-                s.settings_body(self.filter.clone(), w, cx)
+                let hits = self.matches.get(s, &self.filter.read(cx).query);
+                s.settings_body(self.filter.clone(), hits, w, cx)
             })
             .unwrap_or_else(|_| div())
     }
@@ -178,6 +291,7 @@ impl Render for SettingsModalView {
 // scroll positions. It cannot retain an input, subscription or font catalog.
 pub(in crate::shell) struct Filter {
     input: WeakEntity<InputState>,
+    exiting_matches: Option<Rc<RefCell<MatchesCache>>>,
     query: String,
     selected: Option<Category>,
     restore: Option<FocusHandle>,
@@ -232,17 +346,46 @@ impl SettingsModalView {
                     _ => {}
                 },
             );
-        let weak = filter.downgrade();
+        let weak = cx.weak_entity();
         let shell = owner.clone();
         let keys = cx.intercept_keystrokes(move |e, w, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                let _ = shell.update(cx, |s, cx| {
-                    if matches!(s.overlay.modal, Some(Modal::Settings))
-                        && (s.focus.contains_focused(w, cx) || s.focus.is_focused(w))
-                    {
-                        this.key(s, e, w, cx);
-                    }
-                });
+            let _ = shell.update(cx, |s, cx| {
+                if !matches!(s.overlay.modal, Some(Modal::Settings))
+                    || !(s.focus.contains_focused(w, cx) || s.focus.is_focused(w))
+                {
+                    return;
+                }
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                let Some(action) = view.read(cx).filter.read(cx).key_action(s, e, w, cx) else {
+                    return;
+                };
+                let handled = if matches!(action, KeyAction::Dismiss) {
+                    // Dismissal takes the sheet's cache during unmount.
+                    s.finish_settings(w, cx);
+                    true
+                } else if matches!(
+                    action,
+                    KeyAction::Find | KeyAction::History(_) | KeyAction::Tree("enter")
+                ) && !s.commit_pending(w, cx)
+                {
+                    false
+                } else {
+                    view.update(cx, |view, cx| {
+                        view.filter.update(cx, |f, cx| {
+                            let handled = f.key(s, &mut view.matches, action, w, cx);
+                            if handled {
+                                cx.notify();
+                            }
+                            handled
+                        })
+                    })
+                };
+                if handled {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                }
             });
         });
         let invalidate = cx.observe(&filter, |_, _, cx| cx.notify());
@@ -273,6 +416,7 @@ impl SettingsModalView {
             search,
             palette,
             system_fonts: Arc::default(),
+            matches: MatchesCache::default(),
             _events: events,
             _keys: keys,
             _draft_events: draft_events,
@@ -283,6 +427,27 @@ impl SettingsModalView {
 }
 
 impl Workbench {
+    fn navigate_settings(
+        &mut self,
+        filter: &Entity<Filter>,
+        w: &mut Window,
+        cx: &mut Cx,
+        navigate: impl FnOnce(&mut Filter, &mut Self, &mut MatchesCache, &mut Window, &mut App),
+    ) {
+        let Some(sheet) = self.overlay.settings.clone() else {
+            return;
+        };
+        if sheet.read(cx).filter != *filter || !self.commit_pending(w, cx) {
+            return;
+        }
+        sheet.update(cx, |view, cx| {
+            filter.update(cx, |f, cx| {
+                navigate(f, self, &mut view.matches, w, cx);
+                cx.notify();
+            });
+        });
+    }
+
     pub(in crate::shell) fn mount_settings(&mut self, w: &mut Window, cx: &mut Cx) {
         let owner = cx.weak_entity();
         let placeholder = self.settings.label(L::SearchSettings);
@@ -294,9 +459,18 @@ impl Workbench {
 
     pub(in crate::shell) fn unmount_settings(&mut self, cx: &mut Cx) {
         if let Some(sheet) = self.overlay.settings.take() {
-            let sheet = sheet.read(cx);
-            self.overlay.input = sheet.palette.clone();
-            self.motion.exiting_sheet = Some(sheet.filter.clone());
+            let (palette, filter, matches) = sheet.update(cx, |view, _| {
+                (
+                    view.palette.clone(),
+                    view.filter.clone(),
+                    std::mem::take(&mut view.matches),
+                )
+            });
+            self.overlay.input = palette;
+            filter.update(cx, |f, _| {
+                f.exiting_matches = Some(Rc::new(RefCell::new(matches)))
+            });
+            self.motion.exiting_sheet = Some(filter);
             let dialog = &mut self.settings.dialog;
             dialog.system_fonts = Default::default();
             dialog.tools.invalidate();
@@ -317,8 +491,12 @@ impl Workbench {
                 .flex()
                 .flex_col()
                 .child(view.clone())
-        } else if let Some(filter) = &self.motion.exiting_sheet {
-            self.settings_body(filter.clone(), w, cx)
+        } else if let Some(filter) = &self.motion.exiting_sheet
+            && let Some(cache) = filter.read(cx).exiting_matches.clone()
+        {
+            let mut cache = cache.borrow_mut();
+            let hits = cache.get(self, &filter.read(cx).query);
+            self.settings_body(filter.clone(), hits, w, cx)
         } else {
             div()
         }
@@ -329,6 +507,7 @@ impl Filter {
     fn new(input: WeakEntity<InputState>, placeholder: String, cx: &mut Context<Self>) -> Self {
         Self {
             input,
+            exiting_matches: None,
             query: String::new(),
             selected: None,
             restore: None,
@@ -423,7 +602,14 @@ impl Filter {
             self.results.set_offset(Default::default());
         }
     }
-    fn history(&mut self, s: &mut Workbench, forward: bool, w: &mut Window, cx: &mut App) {
+    fn history(
+        &mut self,
+        s: &mut Workbench,
+        cache: &mut MatchesCache,
+        forward: bool,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
         self.remember(&s.settings, w);
         let (from, to) = if forward {
             (&mut self.forward, &mut self.back)
@@ -438,31 +624,31 @@ impl Filter {
             self.open(&mut s.settings, page);
             self.remount.set(self.slots[page as usize].clone());
             w.focus(&self.root, cx);
-            self.reveal(s, Node::Page(page));
+            self.reveal(cache.get(s, &self.query), Node::Page(page));
         }
     }
-    fn reveal(&self, s: &Workbench, node: Node) {
-        if let Some(i) = self
-            .nodes(&Matches::new(s, &self.query))
-            .iter()
-            .position(|n| *n == node)
-        {
+    fn reveal(&self, hits: &Matches, node: Node) {
+        if let Some(i) = self.nodes(hits).iter().position(|n| *n == node) {
             self.scroll().scroll_to_item(i)
         }
     }
-    fn activate(&mut self, s: &mut Workbench, node: Node, w: &mut Window, cx: &mut App) {
-        self.remember(&s.settings, w);
+    fn activate(
+        &mut self,
+        settings: &mut AppSettings,
+        hits: &Matches,
+        node: Node,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        self.remember(settings, w);
         let target = match node {
             Node::Page(p) => Some(p),
-            Node::Group(i) => {
-                let hits = Matches::new(s, &self.query);
-                self.last[i]
-                    .filter(|p| hits.pages.contains(p))
-                    .or_else(|| GROUPS[i].1.iter().find(|p| hits.pages.contains(p)).copied())
-            }
+            Node::Group(i) => self.last[i]
+                .filter(|p| hits.pages.contains(p))
+                .or_else(|| GROUPS[i].1.iter().find(|p| hits.pages.contains(p)).copied()),
         };
         if let Some(p) = target {
-            self.choose(&mut s.settings, p);
+            self.choose(settings, p);
             w.focus(&self.root, cx);
         }
     }
@@ -510,27 +696,54 @@ impl Filter {
         input.update(cx, |i, cx| i.set_value("", w, cx));
         // GPUI deliberately suppresses Change during a programmatic write.
         self.refresh_query(w, cx);
-        w.refresh();
     }
-    fn key(&mut self, s: &mut Workbench, e: &KeystrokeEvent, w: &mut Window, cx: &mut Cx) {
+    fn key_action<'a>(
+        &self,
+        s: &Workbench,
+        e: &'a KeystrokeEvent,
+        w: &Window,
+        cx: &App,
+    ) -> Option<KeyAction<'a>> {
         let k = &e.keystroke;
-        let Some(input) = self.input.upgrade() else {
-            return;
-        };
+        let input = self.input.upgrade()?;
         let search = input.focus_handle(cx).is_focused(w);
         if input.read(cx).is_composing() || e.context_stack.iter().any(|c| c.contains("List")) {
-            return;
+            return None;
         }
         let navigation = s.focus.is_focused(w)
             || search
             || self.menu
             || self.root.is_focused(w)
             || e.context_stack.iter().any(|c| c.contains("SettingsTree"));
-        match k.key.as_str() {
-            "f" if k.modifiers.secondary(cx) && !k.modifiers.alt => {
-                if !s.commit_pending(w, cx) {
-                    return;
-                }
+        Some(match k.key.as_str() {
+            "f" if k.modifiers.secondary(cx) && !k.modifiers.alt => KeyAction::Find,
+            "escape" if s.settings.dialog.source_menu.is_some() => KeyAction::CloseSource,
+            "escape" if !self.query.is_empty() => KeyAction::Clear,
+            "escape" if self.menu => KeyAction::CloseMenu,
+            "escape" if self.root.contains_focused(w, cx) || self.root.is_focused(w) => {
+                KeyAction::Dismiss
+            }
+            "left" | "right" if k.modifiers.alt => KeyAction::History(k.key == "right"),
+            "left" | "right" if search => return None,
+            "up" | "down" | "left" | "right" | "enter" if navigation => KeyAction::Tree(&k.key),
+            "tab" => KeyAction::Tab(k.modifiers.shift),
+            _ => return None,
+        })
+    }
+
+    fn key(
+        &mut self,
+        s: &mut Workbench,
+        cache: &mut MatchesCache,
+        action: KeyAction<'_>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(input) = self.input.upgrade() else {
+            return false;
+        };
+        match action {
+            KeyAction::Find => {
                 self.bookmark(w, cx);
                 self.menu = false;
                 input.update(cx, |i, cx| {
@@ -538,33 +751,25 @@ impl Filter {
                     i.select_all(w, cx)
                 });
             }
-            "escape" if s.settings.dialog.source_menu.take().is_some() => {}
-            "escape" if !self.query.is_empty() => self.clear(w, cx),
-            "escape" if self.menu => {
+            KeyAction::CloseSource => s.settings.dialog.source_menu = None,
+            KeyAction::Clear => self.clear(w, cx),
+            KeyAction::CloseMenu => {
                 self.menu = false;
                 w.focus(&self.root, cx);
             }
-            "escape" if self.root.contains_focused(w, cx) || self.root.is_focused(w) => {
-                s.finish_settings(w, cx)
-            }
-            "left" | "right" if k.modifiers.alt && s.commit_pending(w, cx) => {
-                self.history(s, k.key == "right", w, cx)
-            }
-            "up" | "down" | "left" | "right" | "enter" if navigation => {
-                if search && matches!(k.key.as_str(), "left" | "right") {
-                    return;
-                }
-                let hits = Matches::new(s, &self.query);
-                let nodes = self.nodes(&hits);
+            KeyAction::History(forward) => self.history(s, cache, forward, w, cx),
+            KeyAction::Tree(key) => {
+                let hits = cache.get(s, &self.query);
+                let nodes = self.nodes(hits);
                 if nodes.is_empty() {
-                    return;
+                    return false;
                 }
                 let current = self
                     .cursor
-                    .unwrap_or(Node::Page(self.page(&s.settings, &hits)));
+                    .unwrap_or(Node::Page(self.page(&s.settings, hits)));
                 let index = nodes.iter().position(|n| *n == current).unwrap_or(0);
                 let current = nodes[index];
-                let next = match (k.key.as_str(), current) {
+                let next = match (key, current) {
                     ("up", _) => nodes[index.saturating_sub(1)],
                     ("down", _) => nodes[(index + 1).min(nodes.len() - 1)],
                     ("left", Node::Page(p)) => p.parent().map(Node::Group).unwrap_or(current),
@@ -580,10 +785,7 @@ impl Filter {
                     }
                     ("right", Node::Group(_)) => nodes[(index + 1).min(nodes.len() - 1)],
                     ("enter", _) => {
-                        if !s.commit_pending(w, cx) {
-                            return;
-                        }
-                        self.activate(s, current, w, cx);
+                        self.activate(&mut s.settings, hits, current, w, cx);
                         if !s.settings.dialog.invalid {
                             w.focus(&self.sheet, cx);
                             w.focus_next(cx);
@@ -593,10 +795,10 @@ impl Filter {
                     _ => current,
                 };
                 self.cursor = Some(next);
-                self.reveal(s, next);
+                self.reveal(hits, next);
             }
-            "tab" => {
-                if k.modifiers.shift {
+            KeyAction::Tab(backward) => {
+                if backward {
                     w.focus_prev(cx)
                 } else {
                     w.focus_next(cx)
@@ -605,11 +807,9 @@ impl Filter {
                     w.focus(&input.focus_handle(cx), cx);
                 }
             }
-            _ => return,
+            KeyAction::Dismiss => unreachable!("handled before updating the sheet"),
         }
-        cx.notify();
-        cx.stop_propagation();
-        w.prevent_default();
+        true
     }
 }
 
@@ -656,7 +856,12 @@ impl Workbench {
                                         self.t(K::ClearSearch),
                                         false,
                                         cx,
-                                        move |_, w, cx| clear.update(cx, |f, cx| f.clear(w, cx)),
+                                        move |_, w, cx| {
+                                            clear.update(cx, |f, cx| {
+                                                f.clear(w, cx);
+                                                cx.notify();
+                                            })
+                                        },
                                     )
                                     .debug_selector(|| "clear-settings".into())
                                     .size(px(18.)),
@@ -770,14 +975,10 @@ impl Workbench {
                             .when(!active, |d| d.hover(move |d| d.bg(rgb(ui.bg_elevated))))
                             .when(selected && !active, |d| d.bg(rgb(ui.bg_elevated)))
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                if !s.commit_pending(w, cx) {
-                                    return;
-                                }
-                                state.update(cx, |f, cx| {
-                                    f.activate(s, node, w, cx);
-                                    cx.notify()
+                                s.navigate_settings(&state, w, cx, |f, s, cache, w, cx| {
+                                    let hits = cache.get(s, &f.query);
+                                    f.activate(&mut s.settings, hits, node, w, cx);
                                 });
-                                cx.notify()
                             }));
                         let item = if let Node::Group(i) = node {
                             let state = filter.clone();
@@ -800,7 +1001,7 @@ impl Workbench {
                                             12.,
                                             ui.text_secondary,
                                         ))
-                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                        .on_click(move |_, w, cx| {
                                             cx.stop_propagation();
                                             state.update(cx, |f, cx| {
                                                 if !filtered {
@@ -810,8 +1011,7 @@ impl Workbench {
                                                 w.focus(&f.root, cx);
                                                 cx.notify()
                                             });
-                                            cx.notify()
-                                        })),
+                                        }),
                                 )
                         } else {
                             item
@@ -855,13 +1055,9 @@ impl Workbench {
             (!enabled).then_some(L::NoHistory),
             cx,
             move |s, w, cx| {
-                if s.commit_pending(w, cx) {
-                    state.update(cx, |f, cx| {
-                        f.history(s, forward, w, cx);
-                        cx.notify()
-                    });
-                    cx.notify()
-                }
+                s.navigate_settings(&state, w, cx, |f, s, cache, w, cx| {
+                    f.history(s, cache, forward, w, cx)
+                });
             },
         )
         .debug_selector(move || id.into())
@@ -918,10 +1114,15 @@ impl Workbench {
             .child(spacer())
             .child(self.settings_done(cx))
     }
-    fn settings_body(&self, filter: Entity<Filter>, w: &mut Window, cx: &mut Cx) -> Div {
+    fn settings_body(
+        &self,
+        filter: Entity<Filter>,
+        hits: &Matches,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Div {
         let f = filter.read(cx);
-        let hits = Matches::new(self, &f.query);
-        let page = f.page(&self.settings, &hits);
+        let page = f.page(&self.settings, hits);
         let layout = SheetLayout::new(f32::from(content_bounds(w).size.width));
         let compact = layout.nav == 0.;
         let root = f.root.clone();
@@ -975,7 +1176,7 @@ impl Workbench {
                     .border_r_1()
                     .border_color(rgb(ui.border_subtle))
                     .child(row().flex_shrink_0().p(px(8.)).child(search))
-                    .child(self.category_tree(&filter, &hits, page, cx)),
+                    .child(self.category_tree(&filter, hits, page, cx)),
             )
         };
         let count = hits.count;
@@ -992,12 +1193,17 @@ impl Workbench {
                         self.t(K::ClearSearch),
                         true,
                         cx,
-                        move |_, w, cx| state.update(cx, |f, cx| f.clear(w, cx)),
+                        move |_, w, cx| {
+                            state.update(cx, |f, cx| {
+                                f.clear(w, cx);
+                                cx.notify();
+                            })
+                        },
                     )
                     .debug_selector(|| "clear-empty".into()),
                 )
         } else {
-            self.property_sheet(layout, page, &hits, &filter, w, cx)
+            self.property_sheet(layout, page, hits, &filter, w, cx)
         };
         let path = row()
             .debug_selector(|| "settings-breadcrumb".into())
@@ -1101,7 +1307,7 @@ impl Workbench {
                             cx.notify()
                         })
                     })
-                    .child(self.category_tree(&filter, &hits, page, cx)),
+                    .child(self.category_tree(&filter, hits, page, cx)),
             );
         }
         div().flex_1().min_h_0().w_full().child(
@@ -1212,7 +1418,7 @@ impl Workbench {
                 6.
             };
             sheet = sheet.child(
-                focus_slot(entry.field, &scroll, remount.as_ref(), w, cx)
+                focus_slot(entry.field, &scroll, remount.as_ref(), filter, w, cx)
                     .mt(px(gap))
                     .child(content),
             );
@@ -1395,6 +1601,7 @@ fn focus_slot(
     field: Field,
     scroll: &ScrollHandle,
     remount: Option<&SharedString>,
+    filter: &Entity<Filter>,
     w: &mut Window,
     cx: &mut Cx,
 ) -> Stateful<Div> {
@@ -1420,10 +1627,11 @@ fn focus_slot(
         });
     }
 
-    let scroll = scroll.clone();
     div()
         .flex_shrink_0()
         .when(reveal, |d| {
+            let scroll = scroll.clone();
+            let filter = filter.downgrade();
             d.on_children_prepainted(move |boxes, w, cx| {
                 let Some(bounds) = boxes.first() else {
                     return;
@@ -1438,12 +1646,177 @@ fn focus_slot(
                     return;
                 };
                 scroll.set_offset(scroll.offset() + point(px(0.), delta));
-                w.defer(cx, |w, _| w.refresh());
+                let filter = filter.clone();
+                w.defer(cx, move |_, cx| {
+                    if let Some(filter) = filter.upgrade() {
+                        filter.update(cx, |_, cx| cx.notify());
+                    }
+                });
             })
         })
         .id(key)
         .key_context(context)
         .track_focus(&focus)
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn matches_cache_reuses_rows_and_tracks_catalog_dependencies() {
+    use crate::shell::tests::{WORKFLOW, project_window};
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    v.update(|_, cx| {
+        shell.update(cx, |s, _| {
+            let mut cache = MatchesCache::default();
+            let rows = cache.get(s, "").rows.as_ptr();
+            s.settings.light = !s.settings.light;
+            assert_eq!(cache.get(s, "").rows.as_ptr(), rows);
+            assert_eq!(cache.get(s, "somemissingterm").count, 0);
+            let rows = cache.get(s, "").rows.as_ptr();
+
+            s.settings.english = true;
+            s.tr = s.settings.bundle();
+            assert_ne!(cache.get(s, "").rows.as_ptr(), rows);
+            let query = "uniquehint";
+            assert_eq!(cache.get(s, query).count, 0);
+            s.settings
+                .install_locale(r#"{"ThemeHint":"uniquehint"}"#.into())
+                .unwrap();
+            s.tr = s.settings.bundle();
+            let tag = s.tr.locale().tag().to_owned();
+            assert_eq!(cache.get(s, query).count, 1);
+            s.settings
+                .install_locale(r#"{"ThemeHint":"replacementhint"}"#.into())
+                .unwrap();
+            s.tr = s.settings.bundle();
+            assert_eq!(s.tr.locale().tag(), tag);
+            assert_eq!(cache.get(s, query).count, 0);
+
+            let query = "uniqueprofilename";
+            assert_eq!(cache.get(s, query).count, 0);
+            let profile_count = s.settings.profiles().len();
+            s.settings.dialog.editing = EditField::AgentName;
+            assert!(s.settings.accept(query));
+            assert_eq!(s.settings.profiles().len(), profile_count);
+            assert_eq!(cache.get(s, query).count, 1);
+
+            assert!(s.live.connected());
+            let rows = cache.get(s, "").rows.as_ptr();
+            s.live.snapshot.options[0].choices[0].label = "different label".into();
+            assert_eq!(cache.get(s, "").rows.as_ptr(), rows);
+            let query = "uniqueliveterm";
+            assert_eq!(cache.get(s, query).count, 0);
+            s.live.snapshot.options[0].name = query.into();
+            assert_eq!(cache.get(s, query).count, 1);
+            let query = "uniqueliveid";
+            assert_eq!(cache.get(s, query).count, 0);
+            s.live.snapshot.options[0].id = query.into();
+            assert_eq!(cache.get(s, query).count, 1);
+            let choices = std::mem::take(&mut s.live.snapshot.options[0].choices);
+            assert_eq!(cache.get(s, query).count, 0);
+            s.live.snapshot.options[0].choices = choices;
+            assert_eq!(cache.get(s, query).count, 1);
+            s.live.connecting = true;
+            assert_eq!(cache.get(s, query).count, 0);
+            assert!(
+                cache
+                    .get(s, "")
+                    .rows
+                    .iter()
+                    .any(|r| r.field == Field::Model)
+            );
+            s.live.connecting = false;
+            assert_eq!(cache.get(s, query).count, 1);
+            s.settings.agent.active = "missing-profile".into();
+            assert_eq!(cache.get(s, query).count, 0);
+            assert!(
+                !cache
+                    .get(s, "")
+                    .rows
+                    .iter()
+                    .any(|r| r.field == Field::Model)
+            );
+        })
+    });
+    app.quit();
+}
+
+#[cfg(all(test, feature = "desktop", debug_assertions))]
+#[::core::prelude::v1::test]
+fn navigation_notifies_the_sheet_without_notifying_workbench() {
+    use crate::shell::tests::{WORKFLOW, welcome_window};
+    use gpui::size;
+    use std::cell::Cell;
+
+    let _lane = WORKFLOW.lock();
+    // A loaded project's background events can notify the shell independently.
+    let mut settings = AppSettings {
+        reduce: true,
+        ..AppSettings::default()
+    };
+    settings.set_probe_state(false, true);
+    let (app, mut v, shell) = welcome_window(settings, size(px(1440.), px(900.)));
+    v.update(|w, cx| shell.update(cx, |s, cx| s.show(Modal::Settings, w, cx)));
+    v.run_until_parked();
+
+    let shell_notifications = Rc::new(Cell::new(0));
+    let sheet_notifications = Rc::new(Cell::new(0));
+    let observers = v.update(|_, cx| {
+        let sheet = shell.read(cx).overlay.settings.clone().expect("open sheet");
+        let shell_notifications = shell_notifications.clone();
+        let sheet_notifications = sheet_notifications.clone();
+        [
+            cx.observe(&shell, move |_, _| {
+                shell_notifications.set(shell_notifications.get() + 1);
+            }),
+            cx.observe(&sheet, move |_, _| {
+                sheet_notifications.set(sheet_notifications.get() + 1);
+            }),
+        ]
+    });
+    for (id, page) in [
+        ("settings-tab-3", Typography),
+        ("settings-toggle-1", Typography),
+        ("settings-tab-5", Compiler),
+        ("settings-back", Typography),
+        ("settings-forward", Compiler),
+    ] {
+        let bounds = v.debug_bounds(id).expect(id);
+        v.simulate_click(bounds.center(), Default::default());
+        v.run_until_parked();
+        v.update(|_, cx| assert_eq!(shell.read(cx).settings.dialog.category, page));
+        assert_eq!(shell_notifications.get(), 0, "{id}");
+        assert!(sheet_notifications.replace(0) > 0, "{id}");
+    }
+
+    v.simulate_keystrokes("left left");
+    v.run_until_parked();
+    assert!(v.debug_bounds("settings-tab-5").is_none());
+    assert_eq!(shell_notifications.get(), 0);
+    assert!(sheet_notifications.replace(0) > 0);
+    v.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    });
+    v.simulate_input("missingquery");
+    v.run_until_parked();
+    assert!(v.debug_bounds("clear-empty").is_some());
+    assert_eq!(shell_notifications.get(), 0);
+    assert!(sheet_notifications.replace(0) > 0);
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("clear-empty").is_none());
+    assert_eq!(shell_notifications.get(), 0);
+    assert!(sheet_notifications.replace(0) > 0);
+
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.debug_bounds("settings-dialog").is_none());
+    assert!(shell_notifications.get() > 0);
+    drop(observers);
+    app.quit();
 }
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
@@ -1464,13 +1837,30 @@ fn dismiss_releases_settings_and_draft_even_during_exit_motion() {
         shell.update(cx, |s, cx| {
             let sheet = s.overlay.settings.as_ref().unwrap();
             let modal = sheet.downgrade();
-            let search = sheet.read(cx).search.downgrade();
+            let view = sheet.read(cx);
+            let search = view.search.downgrade();
+            let matches = view
+                .matches
+                .entry
+                .as_ref()
+                .expect("rendered sheet")
+                .hits
+                .rows
+                .as_ptr();
             let draft = s.overlay.input.downgrade();
             let fonts = s.settings.dialog.system_fonts.clone();
             assert!(fonts.upgrade().is_some());
             s.dismiss(w, cx);
             assert!(s.overlay.settings.is_none());
             assert!(s.settings.dialog.system_fonts.upgrade().is_none());
+            let exit = s.motion.exiting_sheet.as_ref().expect("exiting sheet");
+            let filter = exit.read(cx);
+            let mut cache = filter
+                .exiting_matches
+                .as_ref()
+                .expect("exiting matches")
+                .borrow_mut();
+            assert_eq!(cache.get(s, &filter.query).rows.as_ptr(), matches);
             (modal, search, draft, fonts)
         })
     });

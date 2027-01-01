@@ -25,6 +25,7 @@ compiler = [
 ]
 
 [dependencies]
+typeditor-process.workspace = true
 typst.workspace = true
 typst-syntax.workspace = true
 typst-layout.workspace = true

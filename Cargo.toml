@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/process",
     "crates/theme",
     "crates/core",
     "crates/preview",
@@ -19,6 +20,7 @@ license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
+typeditor-process = { path = "crates/process" }
 typeditor-theme = { path = "crates/theme", default-features = false }
 typeditor-core = { path = "crates/core", default-features = false }
 typeditor-preview = { path = "crates/preview", default-features = false }

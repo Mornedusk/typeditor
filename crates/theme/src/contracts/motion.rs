@@ -1,7 +1,8 @@
-//! Clock-free motion in logical pixels and milliseconds. Feed both tracks
-//! the elapsed time since the last frame from the same foreground clock.
+//! Motion in logical pixels and milliseconds. Supply elapsed time to tracks
+//! or sample transitions with timestamps from a monotonic frame clock.
 
 use std::f32::consts::TAU;
+use std::time::Instant;
 
 /// Maximum wall time since the last target change for a finite transition.
 pub const MAX_WALL_DEADLINE_MS: f32 = 180.0;
@@ -213,6 +214,66 @@ impl MotionTrack {
     }
 }
 
+/// An open/close transition sampled from the caller's monotonic frame clock.
+pub struct MotionTransition {
+    track: MotionTrack,
+    times: Option<(Instant, Instant)>,
+    offset: f32,
+}
+
+impl Default for MotionTransition {
+    fn default() -> Self {
+        Self {
+            track: MotionTrack::settled(0.0),
+            times: None,
+            offset: 0.0,
+        }
+    }
+}
+
+impl MotionTransition {
+    /// Updates the value and offset. Returns true if another frame is needed.
+    pub fn sample(&mut self, now: Instant, reduced: bool, kind: MotionKind, open: bool) -> bool {
+        let phase = if open {
+            MotionPhase::Enter
+        } else {
+            MotionPhase::Exit
+        };
+        let spec = MotionTokens::standard().resolve(kind, phase, reduced);
+        let target = f32::from(open);
+        if self.track.target() != target {
+            self.times = None;
+        }
+        self.track.retarget(target, spec);
+        if self.track.is_active() {
+            let (start, last) = self.times.get_or_insert((now, now));
+            let elapsed_ms = |time| now.saturating_duration_since(time).as_secs_f32() * 1000.0;
+            self.track
+                .advance_with_deadline(elapsed_ms(*last), elapsed_ms(*start));
+            *last = now;
+        }
+        if !self.track.is_active() {
+            self.times = None;
+        }
+        self.offset = (1.0 - self.value()) * spec.offset_px;
+        self.is_active()
+    }
+
+    /// Returns the current openness, from 0 (closed) to 1 (open).
+    pub fn value(&self) -> f32 {
+        self.track.value()
+    }
+
+    /// Returns the current offset magnitude in logical pixels.
+    pub fn offset(&self) -> f32 {
+        self.offset
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.track.is_active()
+    }
+}
+
 /// One repeating phase drives all decorations for a busy indicator.
 /// Repeated starts preserve phase. Stopping restores static, legible text.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -280,6 +341,7 @@ impl CycleTrack {
 #[cfg(test)]
 mod tests {
     use super::{MotionCurve::*, MotionKind::*, MotionPhase::*, *};
+    use std::time::Duration;
 
     const TOKENS: MotionTokens = MotionTokens::standard();
     const MICRO: MotionSpec = TOKENS.resolve(Micro, Enter, false);
@@ -438,6 +500,111 @@ mod tests {
         track.retarget(0.0, TOKENS.resolve(Panel, Exit, false));
         assert!(track.advance_with_deadline(500.0, 500.0));
         assert_eq!(track, MotionTrack::settled(0.0));
+    }
+
+    #[test]
+    fn transition_samples_elapsed_time_and_stops_at_both_targets() {
+        let mut transition = MotionTransition::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let enter = TOKENS.resolve(Popover, Enter, false);
+        let exit = TOKENS.resolve(Popover, Exit, false);
+
+        assert_eq!((transition.value(), transition.offset()), (0.0, 0.0));
+        assert!(!transition.is_active());
+        assert!(!transition.sample(at(0), false, Popover, false));
+        assert_eq!(transition.offset(), exit.offset_px);
+
+        assert!(transition.sample(at(25), false, Popover, true));
+        assert!(transition.is_active());
+        assert_eq!(
+            (transition.value(), transition.offset()),
+            (0.0, enter.offset_px)
+        );
+        assert!(transition.sample(at(50), false, Popover, true));
+        let expected = enter.curve.sample(25.0 / f32::from(enter.duration_ms));
+        assert!((transition.value() - expected).abs() < 1e-6);
+        assert_eq!(
+            transition.offset(),
+            (1.0 - transition.value()) * enter.offset_px
+        );
+        for ms in [75, 100, 125] {
+            assert!(transition.sample(at(ms), false, Popover, true));
+        }
+        assert!(!transition.sample(at(150), false, Popover, true));
+        assert_eq!((transition.value(), transition.offset()), (1.0, 0.0));
+        assert!(!transition.is_active());
+        assert!(!transition.sample(at(175), false, Popover, true));
+
+        assert!(transition.sample(at(200), false, Popover, false));
+        assert_eq!((transition.value(), transition.offset()), (1.0, 0.0));
+        for ms in [221, 242, 263] {
+            assert!(transition.sample(at(ms), false, Popover, false));
+        }
+        assert!((0.0..1.0).contains(&transition.value()));
+        assert_eq!(
+            transition.offset(),
+            (1.0 - transition.value()) * exit.offset_px
+        );
+        assert!(!transition.sample(at(284), false, Popover, false));
+        assert_eq!(
+            (transition.value(), transition.offset()),
+            (0.0, exit.offset_px)
+        );
+        assert!(!transition.is_active());
+        assert!(!transition.sample(at(305), false, Popover, false));
+    }
+
+    #[test]
+    fn transition_reversal_preserves_value_and_restarts_the_wall_deadline() {
+        let mut transition = MotionTransition::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let enter = TOKENS.resolve(Panel, Enter, false);
+
+        assert!(transition.sample(at(0), false, Panel, true));
+        assert!(transition.sample(at(170), false, Panel, true));
+        let before = transition.value();
+        assert_eq!(
+            before,
+            enter.curve.sample(32.0 / f32::from(enter.duration_ms))
+        );
+        assert!(transition.sample(at(170), false, Panel, false));
+        assert_eq!(transition.value(), before);
+
+        assert!(transition.sample(at(180), false, Panel, false));
+        assert!(transition.value() > 0.0 && transition.value() < before);
+        assert!(transition.sample(at(349), false, Panel, false));
+        assert!(!transition.sample(at(350), false, Panel, false));
+        assert_eq!(transition.value(), 0.0);
+    }
+
+    #[test]
+    fn transition_finishes_on_the_first_frame_after_a_stall() {
+        let mut transition = MotionTransition::default();
+        let start = Instant::now();
+
+        assert!(transition.sample(start, false, Panel, true));
+        assert!(!transition.sample(start + Duration::from_millis(500), false, Panel, true));
+        assert_eq!((transition.value(), transition.offset()), (1.0, 0.0));
+        assert!(!transition.is_active());
+    }
+
+    #[test]
+    fn transition_snaps_an_active_target_when_reduced_motion_is_enabled() {
+        let mut transition = MotionTransition::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        assert!(transition.sample(at(0), false, Modal, true));
+        assert!(transition.sample(at(16), false, Modal, true));
+        assert!(transition.offset() > 0.0);
+        assert!(!transition.sample(at(16), true, Modal, true));
+        assert_eq!((transition.value(), transition.offset()), (1.0, 0.0));
+        assert!(!transition.is_active());
+        assert!(!transition.sample(at(32), true, Modal, false));
+        assert_eq!((transition.value(), transition.offset()), (0.0, 0.0));
+        assert!(!transition.sample(at(48), true, Modal, false));
     }
 
     #[test]

@@ -10,23 +10,26 @@
 
 | 层 | 包 → 工作区依赖 | 职责与边界 |
 | --- | --- | --- |
-| 0 | `core` → ∅ | 文档契约、VFS、编译、搜索、定位与 LSP |
+| 0 | `process` → ∅ | 仅使用标准库，管理启动进程和子进程树的生命周期 |
+| 0 | `core` → `process` | 文档契约、VFS、编译、搜索、定位与 LSP |
 | 0 | `theme` → ∅ | 主题契约、令牌与本地化。`gpui` 显式启用界面适配 |
 | 1 | `editor` → `core`, `theme` | `view` 管理编辑、投影和语义交互 |
 | 1 | `preview` → `core`, 可选 `theme` | `layout` 负责几何与光栅化，`canvas` 负责呈现并启用 `core/compiler` 的后台回收 |
 | 1 | `sidebar` → `core`, `theme` | `panels` 提供工作区面板 |
 | 1 | `export` → `core` | `engine` 从成功快照编码并发布文件 |
-| 1 | `ai` → ∅ | 独立协议适配器与子进程管理 |
-| 2 | `app` → 以上全部七包 | `shell` 装配会话与工作台，`desktop` 启用预览画布 |
+| 1 | `ai` → `process` | 独立协议适配器与子进程管理 |
+| 2 | `app` → `ai`, `core`, `editor`, `export`, `preview`, `sidebar`, `theme` | `shell` 装配会话与工作台，`desktop` 启用预览画布 |
 | 3 | `bench` → `core`, `preview`, `export` | `headless` 直接驱动引擎和基准工程 |
 
-工作区内依赖使用路径，第三方 Rust 包来自 crates.io，按 `Cargo.lock` 锁定。核心排版与光栅化采用纯 Rust 实现，禁止本地补丁覆盖上游包。锁定版本为 GPUI 0.3.0、gpui-component 1.2.0、Typst 0.15.1。`core`、`export`、`ai` 及关闭默认特性的 `theme` 的依赖闭包均不得含 GPUI。分包验证，避免界面特性合并影响判读。
+工作区内依赖使用路径，第三方 Rust 包来自 crates.io，按 `Cargo.lock` 锁定。核心排版与光栅化采用纯 Rust 实现，禁止本地补丁覆盖上游包。锁定版本为 GPUI 0.3.0、gpui-component 1.2.0、Typst 0.15.1。`process`、`core`、`export`、`ai`、关闭默认特性的 `theme` 以及仅启用 `layout` 的 `preview` 的普通依赖与构建依赖闭包均不得含 GPUI。分包验证，避免界面特性合并影响判读。
 
 ```sh
-cargo tree --locked -p typeditor-core --all-features
-cargo tree --locked -p typeditor-export --all-features
-cargo tree --locked -p typeditor-ai --all-features
-cargo tree --locked -p typeditor-theme --no-default-features
+cargo tree --locked -e normal,build -p typeditor-process
+cargo tree --locked -e normal,build -p typeditor-core --all-features
+cargo tree --locked -e normal,build -p typeditor-export --all-features
+cargo tree --locked -e normal,build -p typeditor-ai --all-features
+cargo tree --locked -e normal,build -p typeditor-theme --no-default-features
+cargo tree --locked -e normal,build -p typeditor-preview --no-default-features --features layout
 ```
 
 ## 进程、线程与所有权

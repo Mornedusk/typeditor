@@ -20,12 +20,12 @@
 //! `typeditor_theme::sync_gpui_theme!(cx, &theme, &strings)` from the app.
 
 mod chrome;
-mod english;
 mod gpui;
 #[cfg(feature = "gpui")]
 pub use gpui::{
-    control_hover, field_border, focus_ring, focus_ring_shadow, input_frame,
-    interactive_field_border, keyboard_focus, popup_frame, popup_frame_compact, toggle_frame,
+    FocusInputFrame, IconHint, control_hover, field_border, focus_ring, focus_ring_shadow,
+    icon_svg, input_frame, interactive_field_border, keyboard_focus, popup_frame,
+    popup_frame_compact, toggle_frame,
 };
 mod locale;
 #[cfg(feature = "gpui")]

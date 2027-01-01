@@ -8,10 +8,11 @@ publish.workspace = true
 [features]
 default = []
 tokens = []
-gpui = ["tokens", "dep:gpui"]
+gpui = ["tokens", "dep:gpui", "dep:gpui-component"]
 
 [dependencies]
 gpui = { workspace = true, optional = true }
+gpui-component = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -1,7 +1,48 @@
 #[cfg(feature = "gpui")]
 use crate::contracts::ThemeMode;
 #[cfg(feature = "gpui")]
-use ::gpui::{BoxShadow, Div, EntityId, Stateful, prelude::*, px, rgb, rgba, transparent_black};
+use ::gpui::{
+    AnyElement, App, BoxShadow, Div, EntityId, FocusHandle, Role, SharedString, Stateful, Window,
+    div, prelude::*, px, rgb, rgba, svg, transparent_black,
+};
+#[cfg(feature = "gpui")]
+use gpui_component::tooltip::Tooltip;
+#[cfg(feature = "gpui")]
+use std::time::Duration;
+
+#[cfg(feature = "gpui")]
+pub fn icon_svg(id: &'static str, size: f32, color: u32) -> ::gpui::Svg {
+    svg()
+        .path(format!("icons/{id}.svg"))
+        .size(px(size))
+        .text_color(rgb(color))
+}
+
+/// Icon-only actions expose the same localized name to screen readers and hover.
+#[cfg(feature = "gpui")]
+pub trait IconHint {
+    fn icon_hint(self, label: impl Into<SharedString>) -> Self;
+}
+
+#[cfg(feature = "gpui")]
+impl IconHint for Stateful<Div> {
+    fn icon_hint(self, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        self.role(Role::Button)
+            .aria_label(label.clone())
+            .tooltip(move |window, cx| {
+                let text = label.clone();
+                Tooltip::element(move |_, _| {
+                    let hint = text.clone();
+                    div()
+                        .debug_selector(move || format!("icon-hint-{hint}"))
+                        .child(text.clone())
+                })
+                .build(window, cx)
+            })
+            .tooltip_show_delay(Duration::ZERO)
+    }
+}
 
 /// Shared zero-offset cobalt falloff, painted behind the one-pixel core.
 #[cfg(feature = "gpui")]
@@ -49,6 +90,35 @@ pub fn interactive_field_border(
         frame
     } else {
         control_hover(frame, mode)
+    }
+}
+
+/// Apply the field border at layout time to a caller-styled frame.
+#[cfg(feature = "gpui")]
+#[derive(IntoElement)]
+pub struct FocusInputFrame {
+    pub field: EntityId,
+    pub focus: FocusHandle,
+    pub mode: ThemeMode,
+    pub frame: Div,
+}
+
+#[cfg(feature = "gpui")]
+impl ParentElement for FocusInputFrame {
+    fn extend(&mut self, children: impl IntoIterator<Item = AnyElement>) {
+        self.frame.extend(children);
+    }
+}
+
+#[cfg(feature = "gpui")]
+impl RenderOnce for FocusInputFrame {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        interactive_field_border(
+            self.frame,
+            self.field,
+            self.mode,
+            self.focus.is_focused(window),
+        )
     }
 }
 

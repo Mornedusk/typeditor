@@ -7972,8 +7972,10 @@ checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
 name = "typeditor-ai"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "serde",
  "serde_json",
+ "typeditor-process",
 ]
 
 [[package]]
@@ -8040,6 +8042,7 @@ dependencies = [
  "thiserror 2.0.27",
  "time",
  "tracing",
+ "typeditor-process",
  "typst",
  "typst-ide",
  "typst-kit",
@@ -8123,6 +8126,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "typeditor-process"
+version = "0.1.0"
+
+[[package]]
 name = "typeditor-sidebar"
 version = "0.1.0"
 dependencies = [
@@ -8143,6 +8150,7 @@ name = "typeditor-theme"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "gpui-component",
  "serde",
  "serde_json",
  "thiserror 2.0.27",

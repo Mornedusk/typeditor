@@ -218,13 +218,24 @@ impl Workbench {
         callback: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
         let label = label.into();
-        let frame = self.action_frame(id, label.clone(), false, None, cx, Some(callback));
-        let button =
-            control_hover(frame, self.theme.mode()).border_color(rgb(self.theme.control_border()));
+        let button = self.outlined_frame(id, label.clone(), cx, Some(callback));
         match glyph {
             Some(glyph) => icon_caption(button, glyph, label, self.ui().text_secondary),
             None => button.child(label),
         }
+    }
+
+    pub(in crate::shell) fn outlined_frame(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        cx: &mut Cx,
+        callback: Option<impl Fn(&mut Self, &mut Window, &mut Cx) + 'static>,
+    ) -> Stateful<Div> {
+        let enabled = callback.is_some();
+        self.action_frame(id, label, false, None, cx, callback)
+            .border_color(rgb(self.theme.control_border()))
+            .when(enabled, |d| control_hover(d, self.theme.mode()))
     }
 
     pub(in crate::shell) fn icon_button(
@@ -305,6 +316,10 @@ impl Workbench {
                             ])
                         })
                     })
+            })
+            .when(!enabled, |d| {
+                d.border_color(rgb(s.control_border))
+                    .bg(rgb(self.ui().bg_canvas))
             })
     }
 

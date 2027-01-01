@@ -416,7 +416,7 @@ fn settings_catalog_is_complete_and_overrides_are_atomic() {
         r#"{"Copied":"New","Enabled":"A","Enabled":"B"}"#,
         r#"{"Copied":"A","Copied":"B"}"#,
         r#"{"Copied":"Changed","Enabled":"{unexpected}"}"#,
-        r#"{"Unknown":"X"}"#,
+        r#"{"Unknown":42}"#,
         r#"{"Pages":"{current}"}"#,
         r#"{"EditorFonts":"{x}"}"#,
     ] {
@@ -442,6 +442,41 @@ fn settings_catalog_is_complete_and_overrides_are_atomic() {
     ] {
         assert_eq!(cfg.bundle().text(key), value);
     }
+}
+
+#[test]
+fn saved_locale_keeps_known_overrides_alongside_retired_and_future_keys() {
+    let dir = Temp::new();
+    let path = dir.0.join("settings.json");
+    let overrides = r#"{
+        "WelcomeTemplates": "Templates",
+        "Settings": "Preferences",
+        "NewFromTemplate": "New from Template",
+        "AcademicPaper": "Academic Paper",
+        "Book3000": "3,000-Page Book",
+        "Resume": "Résumé",
+        "Slides": "Slides",
+        "TemplateAcademic": "Sections, figures and references",
+        "TemplateBook": "Long document with 3,000 pages",
+        "TemplateSlides": "Widescreen presentation",
+        "TemplateResume": "Profile and project experience",
+        "BuildLog": "Compiler output",
+        "FutureWizardLabel": "{new_param}",
+        "DropImagesCount": "Dropping {count} images"
+    }"#;
+    let saved = serde_json::json!({"english": true, "locale_json": overrides});
+    fs::write(&path, saved.to_string()).unwrap();
+
+    let loaded = AppSettings::load_from(path);
+    let bundle = loaded.bundle();
+    assert_eq!(loaded.json.as_deref(), Some(overrides));
+    assert_eq!(bundle.text(K::Settings), "Preferences");
+    assert_eq!(bundle.text(K::DrawerBuildLog), "Compiler output");
+    assert_eq!(bundle.text(K::DropImagesCount), "Dropping {count} images");
+    assert_eq!(
+        bundle.text(K::UniverseTemplates),
+        "Typst Universe Templates"
+    );
 }
 
 #[test]

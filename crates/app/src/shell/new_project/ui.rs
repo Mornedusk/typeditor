@@ -1,7 +1,7 @@
 use super::*;
 use typeditor_theme::tokens::FocusInputFrame;
 
-const FIELD_HEIGHT: f32 = 28.;
+const FIELD_HEIGHT: f32 = 26.;
 const PROPERTY_WIDTH: f32 = 148.;
 const TEMPLATE_HEIGHT: f32 = 44.;
 
@@ -133,25 +133,20 @@ impl Workbench {
             .target(cx)
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "—".into());
-        let browse_label = self.t(K::Browse);
         let browse_disabled = creating || wizard.picking_location;
-        let browse = if browse_disabled {
-            row()
-                .id("project-browse-disabled")
-                .role(Role::Button)
-                .aria_label(browse_label.clone())
-                .aria_description(self.t(K::Disabled))
-                .child(browse_label)
-        } else {
-            self.outlined_action(
+        let browse_label = SharedString::from(self.t(K::Browse));
+        let browse = self
+            .outlined_frame(
                 "project-browse",
-                None,
-                browse_label,
+                browse_label.clone(),
                 cx,
-                Self::browse_project_location,
+                (!browse_disabled).then_some(Self::browse_project_location),
             )
-            .tab_index(0)
-        };
+            .debug_selector(|| "project-browse".into())
+            .when(!browse_disabled, |d| d.tab_index(0))
+            .h(px(FIELD_HEIGHT))
+            .px_2()
+            .child(browse_label);
         let refresh_label = self.t(K::Refresh);
         let refresh = if creating || wizard.loading {
             row()
@@ -235,18 +230,7 @@ impl Workbench {
                         creating,
                         cx,
                     )))
-                    .child(
-                        browse
-                            .h(px(FIELD_HEIGHT))
-                            .flex_shrink_0()
-                            .justify_center()
-                            .px_2()
-                            .text_color(rgb(if browse_disabled {
-                                ui.text_muted
-                            } else {
-                                ui.text_secondary
-                            })),
-                    ),
+                    .child(browse),
             ))
             .child(property(
                 self.t(K::ProjectTarget),
@@ -356,6 +340,7 @@ impl Workbench {
                     )
                     .debug_selector(|| "project-create".into())
                     .when(can_create, |d| d.tab_index(0))
+                    .h(px(FIELD_HEIGHT))
                     .px(px(12.))
                     .child(create_label),
                 ),
@@ -525,7 +510,8 @@ impl Workbench {
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 mod tests {
     use super::*;
-    use crate::shell::tests::{WORKFLOW, project_window, welcome_window};
+    use crate::shell::tests::{WORKFLOW, contrast, project_window, welcome_window};
+    use gpui::{Corners, Edges};
 
     fn seed_templates(shell: &Entity<Workbench>, v: &mut VisualTestContext) {
         v.update(|w, cx| {
@@ -554,10 +540,14 @@ mod tests {
         v.run_until_parked();
     }
 
-    fn assert_wizard_geometry(v: &mut VisualTestContext, host: Bounds<Pixels>) {
+    fn assert_wizard_geometry(
+        v: &mut VisualTestContext,
+        host: Bounds<Pixels>,
+    ) -> (Bounds<Pixels>, Bounds<Pixels>) {
         let [
             name,
             location,
+            browse,
             target,
             validation,
             empty,
@@ -567,6 +557,7 @@ mod tests {
         ] = [
             "project-name-field",
             "project-location-field",
+            "project-browse",
             "project-target-path",
             "project-validation",
             "project-empty-template",
@@ -575,9 +566,11 @@ mod tests {
             "project-create",
         ]
         .map(|selector| v.debug_bounds(selector).expect(selector));
-        for field in [name, location, search, create] {
-            assert_eq!(field.size.height, px(FIELD_HEIGHT));
+        for control in [name, location, browse, empty, search, create] {
+            assert_eq!(control.size.height, px(26.), "{control:?}");
         }
+        assert_eq!(location.top(), browse.top());
+        assert!(location.right() < browse.left() && browse.right() <= host.right());
         for pair in [
             name, location, target, validation, empty, search, list, create,
         ]
@@ -590,6 +583,7 @@ mod tests {
         assert!(host.left() <= search.left() && search.right() <= host.right());
         assert!(v.debug_bounds("project-template-row-0").is_some());
         assert!(v.debug_bounds("project-template-row-79").is_none());
+        (location, browse)
     }
 
     #[::core::prelude::v1::test]
@@ -608,7 +602,50 @@ mod tests {
             let host = v
                 .debug_bounds("welcome-viewport")
                 .expect("Welcome viewport");
-            assert_wizard_geometry(&mut v, host);
+            let resting = assert_wizard_geometry(&mut v, host);
+            for (picking, creating) in [(true, false), (false, true), (false, false)] {
+                // Render the pending states without opening the native picker or
+                // starting a filesystem operation.
+                v.update(|_, cx| {
+                    shell.update(cx, |s, cx| {
+                        let wizard = s.home.wizard.as_mut().expect("project wizard");
+                        wizard.picking_location = picking;
+                        wizard.creating = creating;
+                        cx.notify();
+                    });
+                });
+                v.run_until_parked();
+                let (location, browse) = assert_wizard_geometry(&mut v, host);
+                assert_eq!((location, browse), resting);
+                let create = v.debug_bounds("project-create").expect("Create button");
+                v.update(|w, cx| {
+                    let workbench = shell.read(cx);
+                    let ui = workbench.ui();
+                    let border = workbench.theme.control_border();
+                    assert!(contrast(ui.text_muted, ui.bg_canvas) >= 4.5);
+                    assert!(contrast(ui.text_muted, ui.bg_editor) >= 4.5);
+                    let scale = w.scale_factor();
+                    let quads = w.painted_quads();
+                    for frame in [browse, create] {
+                        let rect = w.pixel_snap_bounds(frame).scale(scale);
+                        assert!(
+                            quads.iter().any(|q| {
+                                q.bounds == rect
+                                    && q.border_color == rgb(border).into()
+                                    && q.border_widths == Edges::all(px(1.).scale(scale))
+                                    && q.corner_radii == Corners::all(px(4.).scale(scale))
+                            }),
+                            "wrong button paint at {rect:?} (light={light}, picking={picking}, creating={creating})"
+                        );
+                    }
+                    let rect = w.pixel_snap_bounds(create).scale(scale);
+                    assert!(
+                        quads.iter().any(|q| q.bounds == rect
+                            && q.background == rgb(ui.bg_canvas).into()),
+                        "wrong disabled Create fill (light={light})"
+                    );
+                });
+            }
 
             v.update(|w, cx| {
                 let search = shell

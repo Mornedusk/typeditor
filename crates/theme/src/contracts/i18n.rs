@@ -1,5 +1,6 @@
 //! A locale file is a flat JSON object keyed by canonical `TextKey` variant names.
 //! The former names `BuildLog` and `RevealPreview` are accepted on input.
+//! Unknown keys with string values are ignored.
 //! UI code holds a Translator. Replacing the bundle requires no UI changes.
 
 use serde::{
@@ -30,14 +31,22 @@ impl Locale {
 // A missing translation is a compile error. The tokens module can extend
 // locale discovery and load user overrides without managing a parallel key list.
 macro_rules! catalog {
-    ($($(#[$attr:meta])* $key:ident => ($zh:literal, $en:literal),)+) => {
+    ($($(#[serde(alias = $alias:literal)])? $key:ident => ($zh:literal, $en:literal),)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         pub enum TextKey {
-            $($(#[$attr])* $key,)+
+            $($(#[serde(alias = $alias)])? $key,)+
         }
 
         impl TextKey {
             pub const ALL: &'static [Self] = &[$(Self::$key,)+];
+
+            fn from_catalog_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($key) $(| $alias)? => Some(Self::$key),)+
+                    _ => None,
+                }
+            }
+
             pub const fn zh_cn(self) -> &'static str {
                 match self { $(Self::$key => $zh,)+ }
             }
@@ -104,6 +113,7 @@ catalog! {
     ExecutionMode => ("执行模式", "Execution mode"),
     AddToChat => ("添加到对话", "Add to chat"),
     DropFilesToReference => ("拖入文件以引用", "Drop files to reference"),
+    DropImagesCount => ("{count} 张图片", "{count} images"),
     Send => ("发送", "Send"),
     StopGenerating => ("停止", "Stop generating"),
     AiDisabled => ("AI 助手已停用", "Harness is disabled"),
@@ -819,7 +829,6 @@ fn slots(text: &str) -> Option<Vec<&str>> {
     (!rest.contains('}')).then_some(names)
 }
 
-// Check duplicates after Serde resolves both canonical names and aliases to TextKey.
 struct Translations;
 
 impl<'de> Visitor<'de> for Translations {
@@ -831,7 +840,10 @@ impl<'de> Visitor<'de> for Translations {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut entries = HashMap::new();
-        while let Some((key, value)) = map.next_entry()? {
+        while let Some((name, value)) = map.next_entry::<String, String>()? {
+            let Some(key) = TextKey::from_catalog_name(&name) else {
+                continue;
+            };
             if entries.insert(key, value).is_some() {
                 return Err(A::Error::custom(format!(
                     "duplicate translation for {key:?}"
@@ -845,8 +857,9 @@ impl<'de> Visitor<'de> for Translations {
 impl I18nBundle {
     /// Create a bundle from a flat JSON object of translation overrides.
     /// Missing keys use English for `Locale::EnUs` and Simplified Chinese otherwise.
-    /// Duplicate keys (including aliases), unknown keys, trailing input, empty
-    /// translations and mismatched placeholders are errors.
+    /// All values must be strings. Entries for unknown keys are ignored.
+    /// Duplicate known keys (including aliases), trailing input, empty known
+    /// translations and mismatched placeholders in known translations are errors.
     pub fn from_json(locale: Locale, json: &str) -> Result<Self, CatalogError> {
         let mut parser = serde_json::Deserializer::from_str(json);
         let overrides = parser.deserialize_map(Translations)?;
@@ -1022,13 +1035,32 @@ mod tests {
     fn invalid_maps_are_rejected() {
         for json in [
             "{} {}",
-            r#"{"Missing":"Hello"}"#,
+            "[]",
+            r#"{"FutureKey":null}"#,
+            r#"{"WelcomeTemplates":[]}"#,
+            r#"{"Save":true}"#,
+            r#"{"FutureKey":"bad\q"}"#,
+            r#"{"FutureKey":"unfinished"#,
             r#"{"Pages":"{total}"}"#,
             r#"{"Errors":"{number}"}"#,
             r#"{"FootnoteMarker":"[Note]"}"#,
             r#"{"Save":" "}"#,
         ] {
             assert!(I18nBundle::from_json(Locale::EnUs, json).is_err());
+        }
+    }
+
+    #[test]
+    fn catalog_ignores_unrecognized_strings_but_text_key_deserialization_stays_strict() {
+        let bundle = I18nBundle::from_json(
+            Locale::EnUs,
+            r#"{"FutureKey":" ","Save":"Save document","FutureKey":"{unfinished"}"#,
+        )
+        .unwrap();
+        assert_eq!(bundle.text(TextKey::Save), "Save document");
+        assert_eq!(bundle.text(TextKey::OpenFile), "Open File");
+        for name in [r#""FutureKey""#, r#""WelcomeTemplates""#] {
+            assert!(serde_json::from_str::<TextKey>(name).is_err());
         }
     }
 
@@ -1048,10 +1080,19 @@ mod tests {
         .unwrap();
         assert_eq!(bundle.text(TextKey::DrawerBuildLog), "Compile log");
         assert_eq!(bundle.text(TextKey::JumpToPreview), "Locate in preview");
-        for (key, name) in [
-            (TextKey::DrawerBuildLog, r#""DrawerBuildLog""#),
-            (TextKey::JumpToPreview, r#""JumpToPreview""#),
+        for (key, name, alias) in [
+            (
+                TextKey::DrawerBuildLog,
+                r#""DrawerBuildLog""#,
+                r#""BuildLog""#,
+            ),
+            (
+                TextKey::JumpToPreview,
+                r#""JumpToPreview""#,
+                r#""RevealPreview""#,
+            ),
         ] {
+            assert_eq!(serde_json::from_str::<TextKey>(alias).unwrap(), key);
             assert_eq!(serde_json::to_string(&key).unwrap(), name);
         }
     }

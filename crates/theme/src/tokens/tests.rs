@@ -625,7 +625,7 @@ fn invalid_overrides_never_replace_a_live_bundle() {
         "{",
         "[]",
         "{} {}",
-        r#"{"Bogus":"value"}"#,
+        r#"{"Bogus":false}"#,
         r#"{"Save":42}"#,
         r#"{"Save":"  "}"#,
         r#"{"Save":"a","Save":"b"}"#,
@@ -639,6 +639,15 @@ fn invalid_overrides_never_replace_a_live_bundle() {
         assert_eq!(bundle.locale(), &Locale::EnUs);
         assert_eq!(bundle.text(TextKey::Save), "Save");
     }
+    bundle
+        .switch(
+            Locale::ZhCn,
+            Some(r#"{"Save":"存盘","FutureKey":"Future translation"}"#),
+        )
+        .unwrap();
+    assert_eq!(bundle.locale(), &Locale::ZhCn);
+    assert_eq!(bundle.text(TextKey::Save), "存盘");
+    assert_eq!(bundle.text(TextKey::OpenFile), "打开文件");
 }
 
 #[test]

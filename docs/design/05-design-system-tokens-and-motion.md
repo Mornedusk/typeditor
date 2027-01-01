@@ -8,7 +8,7 @@
 
 ## 界面文案
 
-Layer 0 的 `TextKey` 统一定义设置和其他界面的文案键及内置中英文。各界面通过 `Translator::text` 从 `I18nBundle` 查找文案。设置导入的语言包是以 `TextKey` 变体名为键的扁平 JSON 对象。`I18nBundle::from_json` 校验整个语言包，拒绝未知键、重复键、空白译文和占位符不匹配。缺项继承当前内置语言，自定义语言回退到简体中文。
+Layer 0 的 `TextKey` 统一定义设置和其他界面的文案键及内置中英文。各界面通过 `Translator::text` 从 `I18nBundle` 查找文案。设置导入的语言包是以 `TextKey` 名称为键的扁平 JSON 对象，所有值必须是字符串。`I18nBundle::from_json` 忽略已退役或未识别的键，拒绝已识别键的重复项（含规范名与别名重复）、空白译文和占位符不匹配的译文。缺项继承当前内置语言，自定义语言回退到简体中文。
 
 Serde 仅在导入时接受旧键 `BuildLog` 和 `RevealPreview`，分别解析为规范键 `DrawerBuildLog` 和 `JumpToPreview`。序列化使用规范键。同一 JSON 同时提供规范键与对应旧键时，按重复键拒绝整个语言包。
 

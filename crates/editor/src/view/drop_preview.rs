@@ -4,7 +4,7 @@ use gpui::{
     SharedString, Window, black, fill, point, px, quad, rgb, size,
 };
 use std::{ffi::OsString, path::Path, time::Instant};
-use typeditor_theme::contracts::{CARD_RADIUS, Locale, MotionKind, MotionPhase, MotionTokens};
+use typeditor_theme::contracts::{CARD_RADIUS, MotionKind, MotionPhase, MotionTokens, TextKey};
 
 #[derive(Default)]
 pub(super) struct DropPreview {
@@ -19,7 +19,7 @@ pub(super) struct DropPreview {
 
 enum ExternalLabel {
     Name(OsString),
-    Count(usize, bool),
+    Count(usize, String),
 }
 
 struct LabelCache {
@@ -90,8 +90,9 @@ impl ExternalLabel {
     fn text(&self) -> SharedString {
         match self {
             Self::Name(name) => name.to_string_lossy().replace(['\r', '\n'], " ").into(),
-            Self::Count(count, true) => format!("{count} 张图片").into(),
-            Self::Count(count, false) => format!("{count} images").into(),
+            Self::Count(count, translation) => {
+                translation.replace("{count}", &count.to_string()).into()
+            }
         }
     }
 }
@@ -163,20 +164,19 @@ impl EditorView {
             return;
         };
         let count = images.count() + 1;
-        let chinese = self.strings.locale() != &Locale::EnUs;
+        let translation = (count > 1).then(|| self.strings.text(TextKey::DropImagesCount));
         let cache = &mut self.drop_preview.external_label;
-        let changed = match cache {
-            Some(ExternalLabel::Name(previous)) => count != 1 || previous != name,
-            Some(ExternalLabel::Count(previous, was_chinese)) => {
-                *previous != count || *was_chinese != chinese
+        let changed = match (cache.as_ref(), translation) {
+            (Some(ExternalLabel::Name(previous)), None) => previous != name,
+            (Some(ExternalLabel::Count(previous, previous_translation)), Some(translation)) => {
+                *previous != count || previous_translation != translation
             }
-            None => true,
+            _ => true,
         };
         let label = if changed {
-            let entry = if count == 1 {
-                ExternalLabel::Name(name.to_owned())
-            } else {
-                ExternalLabel::Count(count, chinese)
+            let entry = match translation {
+                Some(translation) => ExternalLabel::Count(count, translation.to_owned()),
+                None => ExternalLabel::Name(name.to_owned()),
             };
             let text = entry.text();
             *cache = Some(entry);
@@ -463,7 +463,8 @@ impl DropPreview {
 mod tests {
     use super::*;
     use gpui::{FileDropEvent, VisualTestContext};
-    use std::{path::PathBuf, time::Duration};
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use typeditor_theme::contracts::{I18nBundle, Locale};
 
     fn at(x: f32, y: f32) -> Point<Pixels> {
         point(px(x), px(y))
@@ -705,6 +706,40 @@ mod tests {
             [PathBuf::from("photo.PNG"), PathBuf::from("diagram.svg")]
         );
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn drop_preview_updates_image_count_when_same_locale_override_changes() {
+        let (app, mut visual, editor) = crate::view::tests::mounted("source");
+        let locale = Locale::Custom("test".into());
+        let set_translator = |visual: &mut VisualTestContext, json| {
+            let bundle = I18nBundle::from_json(locale.clone(), json).unwrap();
+            visual.update(|_, cx| {
+                editor.update(cx, |view, cx| {
+                    view.set_reduce_motion(true);
+                    view.set_translator(Arc::new(bundle), cx);
+                });
+            });
+        };
+        let position = app.read(|cx| editor.read(cx).projection.viewport.center());
+        set_translator(&mut visual, r#"{"DropImagesCount":"Images: {count}"}"#);
+        visual.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(["photo.png", "diagram.svg"].map(PathBuf::from).into()),
+        });
+        app.read(|cx| {
+            let preview = &editor.read(cx).drop_preview;
+            assert_eq!(&*preview.label, "Images: 2");
+            assert!(preview.position.is_some());
+        });
+
+        set_translator(&mut visual, r#"{"DropImagesCount":"{count} files ready"}"#);
+        visual.simulate_event(FileDropEvent::Pending { position });
+        app.read(|cx| {
+            let preview = &editor.read(cx).drop_preview;
+            assert_eq!(&*preview.label, "2 files ready");
+            assert!(preview.position.is_some());
+        });
     }
 
     #[test]

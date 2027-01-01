@@ -95,28 +95,39 @@ fn archive_path(root: &Path, path: &Path, wrote_files: &mut bool) -> io::Result<
             "image must be a regular file",
         ));
     }
-    if real.starts_with(root) {
-        return virtual_path(root, &real);
-    }
-
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid image filename"))?;
-    let extension = path
+    let in_project = real.starts_with(root);
+    let format_path = if in_project && real.extension() != path.extension() {
+        if !is_supported_image_path(&real) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "unsupported image target",
+            ));
+        }
+        real.as_path()
+    } else {
+        path
+    };
+    let extension = format_path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default();
-    let input = File::open(real)?;
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid image filename"));
     let archived = match ImageFormat::from_extension(extension) {
         Some(format @ (ImageFormat::Bmp | ImageFormat::Tiff)) => {
+            let stem = stem?;
+            let input = File::open(&real)?;
             let decoded = ImageReader::with_format(BufReader::new(input), format)
                 .decode()
                 .map_err(image_error)?;
             write_asset(root, stem, "png", |file| write_png(&decoded, file))
         }
+        _ if in_project => return virtual_path(root, &real),
         _ => {
-            let mut input = input;
+            let stem = stem?;
+            let mut input = File::open(&real)?;
             write_asset(root, stem, extension, |file| {
                 io::copy(&mut input, file).map(|_| ())
             })
@@ -380,6 +391,10 @@ mod tests {
     use super::*;
     use crate::shell::tests::Temp;
     use image::{Rgb, RgbImage};
+    use typeditor_core::{
+        contracts::{PagedDocument, ProjectConfig, WorldProvider},
+        vfs::Vfs,
+    };
 
     fn fixture() -> DynamicImage {
         RgbImage::from_pixel(2, 3, Rgb([20, 40, 60])).into()
@@ -422,23 +437,21 @@ mod tests {
     fn project_images_keep_native_paths_and_first_caption_byte_offset() {
         let project = Temp::new();
         let document = project.0.join("main.typ");
-        let bmp = project.0.join("图.bmp");
-        let tiff = project.0.join("另.tiff");
-        fixture().save_with_format(&bmp, ImageFormat::Bmp).unwrap();
-        fixture()
-            .save_with_format(&tiff, ImageFormat::Tiff)
-            .unwrap();
+        let png = project.0.join("图.png");
+        let jpg = project.0.join("另.jpg");
+        fixture().save_with_format(&png, ImageFormat::Png).unwrap();
+        fixture().save_with_format(&jpg, ImageFormat::Jpeg).unwrap();
 
         let archived = archive(
             &project.0,
             &document,
-            AssetDropSource::Paths(vec![bmp, tiff]),
+            AssetDropSource::Paths(vec![png, jpg]),
         )
         .unwrap();
         assert_eq!(
             archived.snippet,
-            "#figure(\n  image(\"图.bmp\"),\n  caption: [],\n) <fig:image>\n\n\
-             #figure(\n  image(\"另.tiff\"),\n  caption: [],\n) <fig:image-2>"
+            "#figure(\n  image(\"图.png\"),\n  caption: [],\n) <fig:image>\n\n\
+             #figure(\n  image(\"另.jpg\"),\n  caption: [],\n) <fig:image-2>"
         );
         assert_eq!(
             archived.caret_in_snippet,
@@ -446,6 +459,67 @@ mod tests {
         );
         assert!(!archived.wrote_files);
         assert!(!project.0.join("assets").exists());
+    }
+
+    #[test]
+    fn project_bitmaps_and_tiffs_archive_as_pngs_and_compile_with_native_images() {
+        let project = Temp::new();
+        let chapters = project.0.join("chapters");
+        let assets = project.0.join("assets");
+        fs::create_dir(&chapters).unwrap();
+        fs::create_dir(&assets).unwrap();
+        let document = chapters.join("main.typ");
+        let native = assets.join("图.png");
+        fixture()
+            .save_with_format(&native, ImageFormat::Png)
+            .unwrap();
+        let original_native = fs::read(&native).unwrap();
+        let mut paths = Vec::new();
+        let mut expected = Vec::new();
+        for (source, format, name, color) in [
+            ("图.bmp", ImageFormat::Bmp, "图-2.png", [20, 40, 60]),
+            ("图.TiF", ImageFormat::Tiff, "图-3.png", [60, 40, 20]),
+            ("图.tiff", ImageFormat::Tiff, "图-4.png", [40, 60, 20]),
+        ] {
+            let source = chapters.join(source);
+            let pixels = RgbImage::from_pixel(2, 3, Rgb(color));
+            pixels.save_with_format(&source, format).unwrap();
+            let encoded_source = fs::read(&source).unwrap();
+            paths.push(source.clone());
+            expected.push((source, encoded_source, name, pixels));
+        }
+        paths.push(native.clone());
+
+        let archived = archive(&project.0, &document, AssetDropSource::Paths(paths)).unwrap();
+        assert!(archived.wrote_files);
+        assert_eq!(
+            archived.snippet,
+            "#figure(\n  image(\"../assets/图-2.png\"),\n  caption: [],\n) <fig:2>\n\n\
+             #figure(\n  image(\"../assets/图-3.png\"),\n  caption: [],\n) <fig:3>\n\n\
+             #figure(\n  image(\"../assets/图-4.png\"),\n  caption: [],\n) <fig:4>\n\n\
+             #figure(\n  image(\"../assets/图.png\"),\n  caption: [],\n) <fig:image>"
+        );
+        assert_eq!(
+            archived.caret_in_snippet,
+            archived.snippet.find("[]").unwrap() + 1
+        );
+        assert_eq!(fs::read(native).unwrap(), original_native);
+        assert_eq!(fs::read_dir(&assets).unwrap().count(), 4);
+        for (source, encoded_source, name, pixels) in expected {
+            assert_eq!(fs::read(source).unwrap(), encoded_source);
+            let encoded_png = fs::read(assets.join(name)).unwrap();
+            let decoded = image::load_from_memory_with_format(&encoded_png, ImageFormat::Png)
+                .expect("archived file is encoded as PNG");
+            assert_eq!(decoded.to_rgb8(), pixels);
+        }
+
+        fs::write(&document, archived.snippet).unwrap();
+        let config = ProjectConfig::new(&project.0, Path::new("chapters").join("main.typ"));
+        let vfs = Vfs::with_system_fonts(config, false).unwrap();
+        let world = vfs.freeze(vfs.build_id()).unwrap();
+        typst::compile::<PagedDocument>(world.upcast())
+            .output
+            .expect("generated figures compile with Typst");
     }
 
     #[test]
@@ -545,19 +619,32 @@ mod tests {
         let external = Temp::new();
         let good = external.0.join("good.png");
         fixture().save_with_format(&good, ImageFormat::Png).unwrap();
+        let malformed_project = project.0.join("broken.BMP");
+        fs::write(&malformed_project, b"invalid bitmap").unwrap();
+        let assets = project.0.join("assets");
+        let mut wrote_files = false;
+        let error = archive_path(&project.0, &malformed_project, &mut wrote_files).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(fs::read(malformed_project).unwrap(), b"invalid bitmap");
+        assert!(!wrote_files);
+        assert!(!assets.exists());
+
         let malformed = external.0.join("broken.BMP");
         fs::write(&malformed, b"invalid bitmap").unwrap();
         let error = archive(
             &project.0,
             &project.0.join("main.typ"),
-            AssetDropSource::Paths(vec![good.clone(), malformed]),
+            AssetDropSource::Paths(vec![good.clone(), malformed.clone()]),
         )
         .unwrap_err();
         assert!(matches!(
             error.kind(),
             ErrorKind::InvalidData | ErrorKind::UnexpectedEof
         ));
-        let assets = project.0.join("assets");
+        assert_eq!(fs::read(malformed).unwrap(), b"invalid bitmap");
         assert_eq!(
             fs::read(assets.join("good.png")).unwrap(),
             fs::read(good).unwrap()
@@ -571,6 +658,51 @@ mod tests {
         .unwrap_err();
         assert_eq!(write_error.to_string(), "injected write failure");
         assert!(!assets.join("partial.png").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_alias_uses_the_canonical_format_and_submitted_stem() {
+        use std::os::unix::fs::symlink;
+
+        let project = Temp::new();
+        let png = project.0.join("native.png");
+        let bmp = project.0.join("bitmap.bmp");
+        let raw = project.0.join("native.bin");
+        fixture().save_with_format(&png, ImageFormat::Png).unwrap();
+        fixture().save_with_format(&bmp, ImageFormat::Bmp).unwrap();
+        fs::copy(&png, &raw).unwrap();
+
+        let native_alias = project.0.join("alias.png");
+        let raw_alias = project.0.join("raw.png");
+        let bmp_alias = project.0.join("scan.png");
+        symlink(&png, &native_alias).unwrap();
+        symlink(raw, &raw_alias).unwrap();
+        symlink(bmp, &bmp_alias).unwrap();
+
+        let mut wrote_files = false;
+        assert_eq!(
+            archive_path(&project.0, &native_alias, &mut wrote_files).unwrap(),
+            virtual_path(&project.0, &png).unwrap()
+        );
+        assert_eq!(
+            archive_path(&project.0, &raw_alias, &mut wrote_files)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(!wrote_files);
+        assert!(!project.0.join("assets").exists());
+
+        let output = project.0.join("assets").join("scan.png");
+        assert_eq!(
+            archive_path(&project.0, &bmp_alias, &mut wrote_files).unwrap(),
+            virtual_path(&project.0, &output).unwrap()
+        );
+        assert!(wrote_files);
+        let encoded = fs::read(output).unwrap();
+        let decoded = image::load_from_memory_with_format(&encoded, ImageFormat::Png).unwrap();
+        assert_eq!(decoded.to_rgb8(), fixture().to_rgb8());
     }
 
     #[cfg(any(unix, windows))]

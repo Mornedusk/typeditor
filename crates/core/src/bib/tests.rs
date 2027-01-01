@@ -249,6 +249,20 @@ fn creates_an_entry_without_rewriting_existing_bytes() {
 }
 
 #[test]
+fn creates_a_zero_field_entry_with_a_key_comma() {
+    let patch = patch_create_entry(
+        "",
+        &NewBibEntry {
+            entry_type: "misc".into(),
+            key: "empty".into(),
+            fields: Vec::new(),
+        },
+    )
+    .expect("create fieldless entry");
+    assert_eq!(apply_and_check_undo("", patch), "@misc{empty,}\n");
+}
+
+#[test]
 fn edits_and_exports_cr_only_bibliography() {
     const SOURCE: &str = "% library\r@string{j = \"Journal\"}\r@misc{x,\r  title = {Existing}\r}\r";
     let created = apply_and_check_undo(
@@ -731,15 +745,28 @@ fn slim_export_retains_key_comma_when_all_fields_are_private() {
     let cited = HashSet::from(["x".into()]);
     for (source, expected) in [
         ("@misc{x, file={local.pdf}}", "@misc{x,}\n"),
-        ("@misc(x, file={local.pdf}, owner={ana})", "@misc(x,)\n"),
-        ("@misc(x, file={local.pdf}, owner={ana},)", "@misc(x,)\n"),
+        ("@misc{x}", "@misc{x,}\n"),
+        ("@misc(x)", "@misc{x,}\n"),
+        ("@misc(x,)", "@misc{x,}\n"),
+        ("@misc(x, file={local.pdf})", "@misc{x,}\n"),
+        ("@misc(x, file={local.pdf}, owner={ana})", "@misc{x,}\n"),
+        ("@misc(x, file={local.pdf}, owner={ana},)", "@misc{x,}\n"),
         (
             "@misc(x , % key separator\r\n\tfile % field comment\r\n\t= {local.pdf}, % after file\r\n\towner = {ana},\r\n  )",
-            "@misc(x , % key separator\r\n\t% field comment\r\n % after file\r\n\t\r\n  )\r\n",
+            "@misc{x , % key separator\r\n\t% field comment\r\n % after file\r\n\t\r\n  }\r\n",
         ),
     ] {
         let doc = parse_bibtex(source);
         assert!(doc.diagnostics.is_empty(), "{source}");
+        let eol = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        assert_eq!(
+            export_slim_bibtex(source, &doc, &cited, false),
+            format!("{source}{eol}")
+        );
         let exported = export_slim_bibtex(source, &doc, &cited, true);
         assert_eq!(exported, expected);
         let reparsed = parse_bibtex(&exported);
@@ -750,6 +777,47 @@ fn slim_export_retains_key_comma_when_all_fields_are_private() {
         assert_eq!(entry.key, "x");
         assert!(entry.fields.is_empty());
     }
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn typst_compiles_citations_to_created_and_stripped_entries() {
+    use crate::contracts::{PagedDocument, ProjectConfig, WorldProvider};
+    use crate::vfs::Vfs;
+    use std::fs;
+
+    let source = "@misc(x, file={local.pdf})\n@misc(y, title={Keep (me)}, file={local.pdf})";
+    let exported = export_slim_bibtex(
+        source,
+        &parse_bibtex(source),
+        &HashSet::from(["x".into(), "y".into()]),
+        true,
+    );
+    assert_eq!(exported, "@misc{x,}\n\n@misc{y, title={Keep (me)}}\n");
+    let patch = patch_create_entry(
+        &exported,
+        &NewBibEntry {
+            entry_type: "misc".into(),
+            key: "empty".into(),
+            fields: Vec::new(),
+        },
+    )
+    .expect("append fieldless entry");
+    let bibliography = apply_and_check_undo(&exported, patch);
+
+    let dir = tempfile::tempdir().expect("create Typst project directory");
+    fs::write(
+        dir.path().join("main.typ"),
+        "@x, @y and @empty\n\n#bibliography(\"refs.bib\")",
+    )
+    .expect("write Typst source");
+    fs::write(dir.path().join("refs.bib"), bibliography).expect("write produced bibliography");
+    let vfs = Vfs::with_system_fonts(ProjectConfig::new(dir.path(), "main.typ"), false)
+        .expect("open project");
+    let world = vfs.freeze(vfs.build_id()).expect("freeze project");
+    typst::compile::<PagedDocument>(world.upcast())
+        .output
+        .expect("Typst should resolve all three citations");
 }
 
 #[test]

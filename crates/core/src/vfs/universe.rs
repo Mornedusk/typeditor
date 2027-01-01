@@ -494,10 +494,21 @@ pub fn scaffold_template_from_dir(
     Ok(reported)
 }
 
-fn template_is_missing(version: &Path, template: &Path) -> Result<bool, UniverseError> {
-    match source_dir(version, template) {
-        Ok(_) => Ok(false),
-        Err(UniverseError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+fn template_is_missing(
+    version: &Path,
+    template: &Path,
+    entrypoint: &Path,
+) -> Result<bool, UniverseError> {
+    let source = match source_dir(version, template) {
+        Ok(source) => source,
+        Err(UniverseError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    match check_entrypoint(&source, entrypoint, &source.join(entrypoint)) {
+        Ok(()) => Ok(false),
+        Err(UniverseError::EntrypointMissing(_)) => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -526,6 +537,7 @@ fn recover_cached_template(
     store: &SystemPackages,
     coordinates: &Path,
     template: &Path,
+    entrypoint: &Path,
 ) -> Result<(), UniverseError> {
     let Some(cache) = store.cache() else {
         return Ok(());
@@ -541,7 +553,7 @@ fn recover_cached_template(
         Err(error) => return Err(error),
     };
     let original = checked_entry(&version)?;
-    if !template_is_missing(&version, template)? {
+    if !template_is_missing(&version, template, entrypoint)? {
         return Ok(());
     }
     if let Some(data) = store.data() {
@@ -571,7 +583,7 @@ fn recover_cached_template(
     let checked = (|| {
         verify_directory(&retired, &original)?;
         check_retired_cache_tree(&retired)?;
-        if !template_is_missing(&retired, template)? {
+        if !template_is_missing(&retired, template, entrypoint)? {
             return Err(invalid_path(&retired));
         }
         verify_directory(&retired, &original)
@@ -620,7 +632,7 @@ pub fn init_universe_template(
     let name = validate_project_name(project_name)?;
     let dest = parent_dir.join(name);
     let template_dir = template_directory(&template.template_path)?;
-    relative_path(&template.entrypoint)?;
+    let entrypoint = relative_path(&template.entrypoint)?;
     let spec = format!("@preview/{}:{}", template.name, template.version)
         .parse::<PackageSpec>()
         .map_err(|error| UniverseError::Package(error.to_string()))?;
@@ -646,7 +658,7 @@ pub fn init_universe_template(
     let root = if let Some(root) = store.data().and_then(|data| data.obtain(&spec)) {
         root
     } else {
-        recover_cached_template(&store, &coordinates, &template_dir)?;
+        recover_cached_template(&store, &coordinates, &template_dir, &entrypoint)?;
         store
             .obtain(&spec)
             .map_err(|error| UniverseError::Package(error.to_string()))?
@@ -1135,7 +1147,13 @@ mod tests {
         template.template_path = "./upn-qr/".into();
         template.entrypoint = "./main.typ".into();
         let template_dir = template_directory(&template.template_path)?;
-        for name in ["empty", "partial"] {
+        let entrypoint = relative_path(&template.entrypoint)?;
+        for name in [
+            "empty",
+            "partial",
+            "missing-entrypoint",
+            "directory-entrypoint",
+        ] {
             let spec = format!("@preview/{name}:1.0.0")
                 .parse::<PackageSpec>()
                 .map_err(|error| UniverseError::Package(error.to_string()))?;
@@ -1149,7 +1167,14 @@ mod tests {
                 fs::create_dir(version.join("other"))?;
                 fs::write(version.join("other/partial.typ"), b"incomplete")?;
             }
-            recover_cached_template(&store, &coordinates, &template_dir)?;
+            if name == "missing-entrypoint" {
+                fs::create_dir(version.join(&template_dir))?;
+                fs::write(version.join(&template_dir).join("keep.typ"), b"incomplete")?;
+            }
+            if name == "directory-entrypoint" {
+                fs::create_dir_all(version.join(&template_dir).join(&entrypoint))?;
+            }
+            recover_cached_template(&store, &coordinates, &template_dir, &entrypoint)?;
             assert!(!version.try_exists()?);
             assert_eq!(fs::read(sibling.join("keep.typ"))?, b"sibling");
             assert_eq!(fs::read_dir(cache.join("preview").join(name))?.count(), 1);
@@ -1270,11 +1295,40 @@ mod tests {
                 Err(UniverseError::InvalidTemplatePath(_))
             ));
         }
+        assert!(fs::read_dir(&outside)?.next().is_none());
+        let linked_entry_dir = version.join("src/template/linked-entry");
+        fs::write(outside.join("main.typ"), b"outside")?;
+        directory_link(&version, Path::new("src/template/linked-entry"), &outside)?;
+        template.template_path = "./src/template/".into();
+        template.entrypoint = "./linked-entry/main.typ".into();
+        let store = SystemPackages::from_parts(
+            Some(FsPackages::new(&data)),
+            Some(FsPackages::new(&cache)),
+            UniversePackages::new(downloader()),
+        );
+        assert!(matches!(
+            recover_cached_template(
+                &store,
+                Path::new("preview/early/1.0.0"),
+                &template_directory(&template.template_path)?,
+                &relative_path(&template.entrypoint)?,
+            ),
+            Err(UniverseError::InvalidTemplatePath(path)) if path.ends_with("linked-entry")
+        ));
+        assert!(matches!(
+            init_universe_template(dir.path(), "new", &template, Some(data), Some(cache)),
+            Err(UniverseError::InvalidTemplatePath(path)) if path.ends_with("linked-entry")
+        ));
+        assert!(is_link(&linked_entry_dir.symlink_metadata()?));
+        assert_eq!(fs::read(outside.join("main.typ"))?, b"outside");
+        assert_eq!(
+            fs::read_dir(version.parent().expect("package directory"))?.count(),
+            2
+        );
         assert_eq!(fs::read(version.join("src/template/main.typ"))?, b"root");
         assert!(is_link(
             &version.join("linked-template").symlink_metadata()?
         ));
-        assert!(fs::read_dir(outside)?.next().is_none());
         assert!(!dir.path().join("new").try_exists()?);
         Ok(())
     }

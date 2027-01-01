@@ -92,7 +92,9 @@ pub fn patch_create_entry(source: &str, spec: &NewBibEntry) -> Result<TextPatch,
         replacement.push_str("  ");
         push_field(&mut replacement, name, value);
     }
-    if !spec.fields.is_empty() {
+    if spec.fields.is_empty() {
+        replacement.push(',');
+    } else {
         replacement.push_str(eol);
     }
     replacement.push('}');
@@ -294,11 +296,19 @@ pub(super) fn remove_fields(
         .iter()
         .map(|field| remove(&field.name))
         .collect();
-    let edit = merge_edits(
-        source,
-        entry.span.start,
-        removal_edits(source, entry, &layout.commas, &remove),
-    );
+    let mut edits = removal_edits(source, entry, &layout.commas, &remove);
+    // Typst's BibTeX reader requires braces and a comma after the key.
+    if source.as_bytes()[layout.open] == b'(' {
+        edits.push(patch(layout.open..layout.open + 1, "{".to_owned()));
+        edits.push(patch(layout.close..layout.close + 1, "}".to_owned()));
+    }
+    if layout.commas.is_empty() {
+        edits.push(patch(
+            entry.key_span.end..entry.key_span.end,
+            ",".to_owned(),
+        ));
+    }
+    let edit = merge_edits(source, entry.span.start, edits);
     let mut result = String::new();
     result.push_str(&source[entry.span.start..edit.range.start]);
     result.push_str(&edit.replacement);
@@ -427,6 +437,7 @@ fn entry_at<'a>(
 
 struct EntryLayout {
     entry_type: Range<usize>,
+    open: usize,
     close: usize,
     // One comma before each field, followed by the optional trailing comma.
     commas: Vec<usize>,
@@ -448,11 +459,12 @@ impl EntryLayout {
             Some(b'(') => ')',
             _ => return Err(BibEditError::MalformedDocument),
         };
+        let open = entry.span.end - tail.len();
         let close = entry.span.end - 1;
         let start = entry.span.end - header.len();
         let entry_type = start..start + kind.len();
         if !tail.ends_with(close_delimiter)
-            || entry.span.end - tail.len() >= entry.key_span.start
+            || open >= entry.key_span.start
             || entry.key_span.end > close
             || source.get(entry.key_span.clone()) != Some(entry.key.as_str())
             || !kind.eq_ignore_ascii_case(&entry.entry_type)
@@ -478,6 +490,7 @@ impl EntryLayout {
         commas.extend(trivia_comma(source, previous_end..close)?);
         Ok(Self {
             entry_type,
+            open,
             close,
             commas,
         })

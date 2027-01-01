@@ -781,28 +781,31 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             s.assistant.draft.update(cx, |d, cx| d.insert("One", w, cx));
             s.submit_prompt(false, w, cx);
             s.consume(Ev::TurnStarted { turn_id: None }, w, cx);
-            s.consume(
-                Ev::QuestionRequested(QuestionRequest {
-                    request_id: "a".into(),
-                    prompt: "Name?".into(),
-                    options: Vec::new(),
-                    multi_select: false,
-                    allow_custom: true,
-                }),
-                w,
-                cx,
-            );
+            s.consume(custom_question("a"), w, cx);
             assert!(s.assistant.chat.waiting());
             assert!(s.assistant.chat.messages[0].requests[0].has_custom());
             s.stop_turn(cx);
-            assert!(s.assistant.chat.messages[0].requests[0].has_custom());
+            assert!(
+                !s.assistant.chat.messages[0].requests[0]
+                    .custom_input()
+                    .unwrap()
+                    .read(cx)
+                    .is_editable()
+            );
             s.stop_turn(cx);
             assert!(s.assistant.chat.cancelling() && !s.assistant.chat.waiting());
             s.assistant.draft.update(cx, |d, cx| d.insert("Two", w, cx));
             s.submit_prompt(false, w, cx);
             s.consume(Ev::TextDelta("late".into()), w, cx);
             assert!(s.assistant.chat.messages[0].text.is_empty());
-            s.consume(question("queued"), w, cx);
+            s.consume(custom_question("queued"), w, cx);
+            assert!(
+                !s.assistant.chat.messages[0].requests[1]
+                    .custom_input()
+                    .unwrap()
+                    .read(cx)
+                    .is_editable()
+            );
             s.consume(
                 Ev::CommandError {
                     option_id: None,
@@ -818,7 +821,11 @@ fn wave7_cancel_expires_questions_and_keeps_the_session_for_the_next_prompt() {
             let requests = &s.assistant.chat.messages[0].requests;
             assert_eq!(requests.len(), 2);
             assert!(requests.iter().all(cards::Request::open));
-            assert!(requests[0].has_custom());
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| r.custom_input().unwrap().read(cx).is_editable())
+            );
             s.stop_turn(cx);
             assert!(s.assistant.chat.cancelling());
             assert!(s.assistant.chat.messages[0].requests[0].has_custom());
@@ -872,6 +879,15 @@ fn question(id: &str) -> Ev {
         allow_custom: false,
     })
 }
+fn custom_question(id: &str) -> Ev {
+    Ev::QuestionRequested(QuestionRequest {
+        request_id: id.into(),
+        prompt: "Name?".into(),
+        options: Vec::new(),
+        multi_select: false,
+        allow_custom: true,
+    })
+}
 fn click_chat(v: &mut VisualTestContext, selector: &'static str) {
     v.run_until_parked();
     let b = v
@@ -880,6 +896,83 @@ fn click_chat(v: &mut VisualTestContext, selector: &'static str) {
     v.simulate_click(b.center(), Default::default());
     v.run_until_parked();
 }
+
+#[::core::prelude::v1::test]
+fn stop_freezes_focused_custom_answer_until_interrupt_is_rejected() {
+    use gpui::EntityInputHandler;
+
+    let _lane = WORKFLOW.lock();
+    let (_dir, app, mut v, shell) = project_window("Hello");
+    let input = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            start(s, w, cx);
+            s.consume(custom_question("custom"), w, cx);
+            s.assistant.chat.messages[0].requests[0]
+                .custom_input()
+                .unwrap()
+                .clone()
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| w.focus(&input.focus_handle(cx), cx));
+    v.run_until_parked();
+    v.simulate_keystrokes("b o o k");
+    v.update(|w, cx| {
+        assert!(input.focus_handle(cx).is_focused(w));
+        assert_eq!(input.read(cx).value(), "book");
+    });
+
+    click_chat(&mut v, "send-chat");
+    v.update(|w, cx| {
+        let s = shell.read(cx);
+        assert!(s.assistant.chat.cancelling());
+        assert!(matches!(
+            s.live.test_commands.as_ref().unwrap().try_recv(),
+            Ok(Cmd::CancelTurn)
+        ));
+        assert!(input.focus_handle(cx).is_focused(w));
+    });
+    v.simulate_keystrokes("x");
+    v.update(|w, cx| {
+        assert!(input.focus_handle(cx).is_focused(w));
+        input.update(cx, |input, cx| {
+            assert_eq!(input.value(), "book");
+            input.replace_and_mark_text_in_range(Some(4..4), "あ", Some(1..1), w, cx);
+            assert_eq!(input.value(), "book");
+            assert!(!input.is_composing());
+            input.replace_text_in_range(Some(4..4), "あ", w, cx);
+            assert_eq!(input.value(), "book");
+        });
+        shell.update(cx, |s, cx| {
+            let before = s.assistant_signal();
+            s.consume(Ev::InterruptRejected(AiError::RequestFailed), w, cx);
+            assert!(s.assistant.chat.streaming());
+            assert!(input.read(cx).is_editable());
+            assert_eq!(input.read(cx).value(), "book");
+            s.notify_chat_change(before, cx);
+        });
+    });
+
+    v.run_until_parked();
+    v.simulate_keystrokes("x");
+    v.update(|w, cx| {
+        assert!(input.focus_handle(cx).is_focused(w));
+        assert_eq!(input.read(cx).value(), "bookx");
+    });
+    v.simulate_keystrokes("backspace");
+    click_chat(&mut v, "request-0-0-submit");
+    v.update(|_, cx| {
+        let rx = shell.read(cx).live.test_commands.as_ref().unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::RespondQuestion { request_id, answers })
+                if request_id == "custom" && answers == ["book"]
+        ));
+        assert!(rx.try_recv().is_err());
+    });
+    app.quit();
+}
+
 #[::core::prelude::v1::test]
 fn independent_subquestions_survive_option_failure_and_expire_on_stop() {
     let _lane = WORKFLOW.lock();

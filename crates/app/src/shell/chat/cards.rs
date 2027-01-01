@@ -41,13 +41,13 @@ impl<I> Request<I> {
 impl Request {
     #[cfg(all(test, feature = "desktop", debug_assertions))]
     pub fn has_custom(&self) -> bool {
-        matches!(
-            self.content,
-            Content::Question {
-                custom: Some(_),
-                ..
-            }
-        )
+        self.custom_input().is_some()
+    }
+    pub(super) fn custom_input(&self) -> Option<&Entity<InputState>> {
+        match &self.content {
+            Content::Question { custom, .. } => custom.as_ref(),
+            Content::Approval(_) => None,
+        }
     }
     pub fn open(&self) -> bool {
         self.settled.is_none()
@@ -78,6 +78,7 @@ impl Request {
         list: &mut Vec<Self>,
         generation: u64,
         r: QuestionRequest,
+        disabled: bool,
         w: &mut Window,
         cx: &mut Cx,
     ) {
@@ -87,13 +88,29 @@ impl Request {
             r.request_id.clone(),
             Content::Question {
                 selected: vec![false; r.options.len()],
-                custom: r.allow_custom.then(|| cx.new(|cx| InputState::new(w, cx))),
+                custom: r.allow_custom.then(|| {
+                    cx.new(|cx| {
+                        let mut input = InputState::new(w, cx);
+                        input.set_disabled(disabled, cx);
+                        input
+                    })
+                }),
                 request: r,
             },
         )
     }
 }
 impl Conversation {
+    pub(super) fn sync_request_inputs(&self, cx: &mut Cx) {
+        // A focused field can receive input before the card repaints.
+        let disabled = !self.streaming();
+        if let Some(message) = self.messages.last() {
+            for input in message.requests.iter().filter_map(Request::custom_input) {
+                input.update(cx, |input, cx| input.set_disabled(disabled, cx));
+            }
+        }
+    }
+
     pub(in crate::shell) fn animate(&self, m: &mut motion::WorkbenchMotion, reduced: bool) {
         // Only the active turn can receive requests. Completed rows keep their
         // final expansion flags; only moving toggles need a track.
@@ -284,6 +301,7 @@ impl Workbench {
                     .bg(rgb(accent)),
             );
         let frame = if p > 0. {
+            let interactive = r.open() && self.assistant.chat.streaming();
             let body = col().w_full().gap(px(8.)).p(px(10.));
             let body = match &r.content {
                 Content::Approval(a) => {
@@ -404,11 +422,14 @@ impl Workbench {
                         )
                     })
                     .when_some(custom.as_ref(), |d, input| {
-                        d.child(
-                            div()
-                                .p(px(typeditor_theme::tokens::FOCUS_CLEARANCE))
-                                .child(surface::text_field(input, self.theme.mode(), cx)),
-                        )
+                        d.child(div().p(px(typeditor_theme::tokens::FOCUS_CLEARANCE)).child(
+                            surface::text_field_with_disabled(
+                                input,
+                                self.theme.mode(),
+                                !interactive,
+                                cx,
+                            ),
+                        ))
                     })
                     .child(
                         row()
@@ -416,7 +437,6 @@ impl Workbench {
                             .child(button(None, self.t(K::Confirm), true, cx)),
                     ),
             };
-            let interactive = r.open() && self.assistant.chat.streaming();
             if p >= 1. {
                 frame.child(surface::interactive(body, interactive))
             } else {

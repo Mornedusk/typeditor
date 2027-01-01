@@ -7,6 +7,15 @@ use typeditor_theme::tokens::FocusInputFrame;
 /// Keep component inputs in dialogs and prompt cards on the same focus
 /// treatment as compound fields without changing the component's sizing.
 pub(super) fn text_field(input: &Entity<InputState>, mode: ThemeMode, cx: &App) -> FocusInputFrame {
+    text_field_with_disabled(input, mode, false, cx)
+}
+
+pub(super) fn text_field_with_disabled(
+    input: &Entity<InputState>,
+    mode: ThemeMode,
+    disabled: bool,
+    cx: &App,
+) -> FocusInputFrame {
     FocusInputFrame {
         field: input.entity_id(),
         focus: input.focus_handle(cx),
@@ -17,7 +26,12 @@ pub(super) fn text_field(input: &Entity<InputState>, mode: ThemeMode, cx: &App) 
             .h_8()
             .rounded(px(BUTTON_RADIUS))
             .bg(rgb(mode.surfaces().input_bg))
-            .child(Input::new(input).appearance(false).h_full()),
+            .child(
+                Input::new(input)
+                    .appearance(false)
+                    .disabled(disabled)
+                    .h_full(),
+            ),
     }
 }
 

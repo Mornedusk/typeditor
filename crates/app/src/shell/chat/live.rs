@@ -514,11 +514,12 @@ impl Workbench {
                 self.live.error = Some(ai_text::error(&self.tr, message).into_owned());
             }
             Ev::InterruptRejected(error) => {
-                let turn = &mut self.assistant.chat.turn;
-                if matches!(turn, Turn::Cancelling(_))
-                    && let Some(flight) = turn.take()
+                let chat = &mut self.assistant.chat;
+                if chat.cancelling()
+                    && let Some(flight) = chat.turn.take()
                 {
-                    *turn = Turn::Streaming(flight);
+                    chat.turn = Turn::Streaming(flight);
+                    chat.sync_request_inputs(cx);
                     self.live.error = Some(ai_text::error(&self.tr, error).into_owned());
                 }
             }
@@ -577,6 +578,7 @@ impl Workbench {
     }
     fn turn_event(&mut self, event: Ev, w: &mut Window, cx: &mut Cx) {
         let chat = &mut self.assistant.chat;
+        let disable_questions = !chat.streaming();
         let turn = chat.messages.len().saturating_sub(1);
         let is_request = matches!(&event, Ev::ApprovalRequested(_) | Ev::QuestionRequested(_));
         let f = match &mut chat.turn {
@@ -643,9 +645,14 @@ impl Workbench {
             Ev::ApprovalRequested(r) => {
                 cards::Request::approval(&mut m.requests, self.live.generation, r)
             }
-            Ev::QuestionRequested(r) => {
-                cards::Request::question(&mut m.requests, self.live.generation, r, w, cx)
-            }
+            Ev::QuestionRequested(r) => cards::Request::question(
+                &mut m.requests,
+                self.live.generation,
+                r,
+                disable_questions,
+                w,
+                cx,
+            ),
             _ => {}
         }
         if m.requests.len() > prior_cards {
@@ -745,6 +752,7 @@ impl Workbench {
             return;
         };
         chat.turn = Turn::Cancelling(flight);
+        chat.sync_request_inputs(cx);
         port.cancel_turn();
         self.notify_chat_change(before, cx);
     }

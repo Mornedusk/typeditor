@@ -16,6 +16,7 @@ use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
+use tiny_skia::Pixmap;
 use typeditor_core::contracts::{PreviewSnapshot, ViewEpoch};
 
 const QUIET: Duration = Duration::from_millis(50);
@@ -226,6 +227,7 @@ pub struct RenderEngine {
     resume: Option<Instant>,
     dirty: bool,
     policy: PreviewAdmissionPolicy,
+    budget_mib: usize,
 }
 
 impl RenderEngine {
@@ -256,7 +258,7 @@ impl RenderEngine {
         Self::with_backend(budget_mib, Arc::new(TypstCpuBackend))
     }
 
-    pub(crate) fn with_backend(
+    pub(super) fn with_backend(
         budget_mib: usize,
         backend: Arc<dyn RasterBackend>,
     ) -> Result<Self, ThreadPoolBuildError> {
@@ -265,7 +267,7 @@ impl RenderEngine {
             .num_threads(super::digest::INDEX_THREADS)
             .thread_name(|n| format!("typeditor-index-{n}"))
             .build()?;
-        Ok(Self {
+        let engine = Self {
             scheduler: Scheduler::new(worker_limit, backend)?,
             index_pool,
             #[cfg(test)]
@@ -300,29 +302,33 @@ impl RenderEngine {
             resume: None,
             dirty: false,
             policy: PreviewAdmissionPolicy::default(),
-        })
+            budget_mib,
+        };
+        engine.update_pdf_asset_budget();
+        Ok(engine)
     }
 
     /// Supersede all old work. Old residents remain reusable by visual
     /// identity within a project. None also initiates full retirement.
     pub fn publish(&mut self, next: Option<Arc<PreviewSnapshot>>) {
-        if let (Some(old), Some(new)) = (&self.doc, &next) {
+        let project_changed = if let (Some(old), Some(new)) = (&self.doc, &next) {
             if (new.id, new.sequence) <= (old.id, old.sequence) {
                 return;
             }
-            if old.id.project_epoch != new.id.project_epoch {
-                self.sampling = Sampling::default();
-                self.cache.retire_all()
-            }
-        }
+            old.id.project_epoch != new.id.project_epoch
+        } else {
+            false
+        };
         self.cancel_all();
+        if project_changed || next.is_none() {
+            self.sampling = Sampling::default();
+            self.cache.retire_all();
+            self.clear_pdf_assets();
+        }
         self.failed.clear();
         self.index_progress = (0, false);
         self.demand = None;
         self.thumbs = ThumbnailDemand::default();
-        if next.is_none() {
-            self.sampling = Sampling::default();
-        }
         self.backward = false;
         self.visible = VisibleStack::default();
         self.interactive = false;
@@ -343,7 +349,6 @@ impl RenderEngine {
             let digests = self.digests.clone();
             self.index_pool.spawn(move || digests.index(&doc, previous));
         } else {
-            self.cache.retire_all();
             self.index_pool.spawn(move || drop(previous));
         }
     }
@@ -1254,10 +1259,34 @@ impl RenderEngine {
         }
     }
 
-    /// Shrink in two phases. Admissions resume only after enough retirements.
+    fn retire_pdf_assets(&self, evicted: Vec<Arc<Pixmap>>) {
+        if !evicted.is_empty() {
+            self.index_pool.spawn(move || drop(evicted));
+        }
+    }
+
+    fn clear_pdf_assets(&self) {
+        self.retire_pdf_assets(self.scheduler.pdf_assets.clear());
+    }
+
+    fn update_pdf_asset_budget(&self) {
+        let cap_mib = if !self.policy.allow_prefetch {
+            0
+        } else if !self.policy.allow_thumbnails {
+            32
+        } else {
+            128
+        };
+        let bytes = self.budget_mib.min(cap_mib) << 20;
+        self.retire_pdf_assets(self.scheduler.pdf_assets.set_budget(bytes));
+    }
+
+    /// Shrink the page cache in two phases. Admissions resume after retirement.
     pub fn set_budget(&mut self, budget_mib: usize) {
         self.walk = WarmWalk::default();
         self.cache.set_budget(budget_mib);
+        self.budget_mib = budget_mib;
+        self.update_pdf_asset_budget();
         self.dirty = true
     }
 
@@ -1270,6 +1299,7 @@ impl RenderEngine {
         self.policy = policy;
         self.walk = WarmWalk::default();
         self.retain_tiers(|tier| policy.allows(tier));
+        self.update_pdf_asset_budget();
         self.prefetched.clear();
         self.dirty = true;
         true
@@ -1285,8 +1315,9 @@ impl Drop for RenderEngine {
     fn drop(&mut self) {
         self.digests.cancel.store(true, Relaxed);
         for task in self.scheduler.running.values() {
-            task.cancel.store(true, Relaxed)
+            task.cancel.store(true, Relaxed);
         }
+        self.clear_pdf_assets();
         let doc = self.doc.take();
         let digests = std::mem::take(&mut self.digests);
         let ready = std::mem::take(&mut self.scheduler.ready);
@@ -1299,6 +1330,9 @@ impl Drop for RenderEngine {
         });
     }
 }
+
+#[cfg(test)]
+mod pdf_tests;
 
 #[cfg(test)]
 mod failure_tests {

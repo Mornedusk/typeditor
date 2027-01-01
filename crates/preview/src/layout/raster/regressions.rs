@@ -179,7 +179,7 @@ fn dense_pdf() -> Vec<u8> {
     grid_pdf(1, 0.1)
 }
 
-fn grid_pdf(pitch: usize, stroke: f32) -> Vec<u8> {
+pub(in crate::layout) fn grid_pdf(pitch: usize, stroke: f32) -> Vec<u8> {
     let mut ops = format!("0 G {stroke} w\n");
     for x in (0..320).step_by(pitch) {
         writeln!(ops, "{x} 0 m {x} 240 l").unwrap();
@@ -276,8 +276,7 @@ fn one_cold_pdf_serves_main_zoom_and_bright_thumbnail() {
         dense_pdf(),
     );
     let plan = OutputPlan::new(&page);
-    let assets = pdf_assets::PdfAssetCache::new();
-    assets.reset_for_tests();
+    let assets = PdfAssetCache::new();
     let cancel = AtomicBool::new(false);
     let draw = |p| {
         let rect = dimensions_at(page.frame.size(), p).unwrap();
@@ -313,7 +312,7 @@ fn one_cold_pdf_serves_main_zoom_and_bright_thumbnail() {
     assert_eq!(stats.cold_pdf_renders, 1);
     assert_eq!((stats.hits, stats.misses), (2, 1));
     assert_eq!(stats.bytes, 1024 * 768 * 4);
-    assets.reset_for_tests();
+    drop(assets.clear());
     assert_eq!(assets.stats().bytes, 0);
 }
 
@@ -326,6 +325,7 @@ fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
         visualize::{Curve, FixedStroke},
     };
     let mut page = compile("", vec![]);
+    let assets = PdfAssetCache::new();
     let size = Size::new(Abs::pt(1200.), Abs::pt(240.));
     let rect = dimensions_at(size, 1.).unwrap();
     for (continuous, width, alpha) in [
@@ -363,14 +363,7 @@ fn dense_stroke_cancels_mid_curve_and_matches_one_pass() {
             ),
         );
         let draw = |cancel: &AtomicBool| {
-            frame::render(
-                &page,
-                rect,
-                1.,
-                PaperColorMode::Standard,
-                cancel,
-                &pdf_assets::ASSETS,
-            )
+            frame::render(&page, rect, 1., PaperColorMode::Standard, cancel, &assets)
         };
         let cancel = AtomicBool::new(false);
         let (started, observed) = crossbeam_channel::bounded(0);
@@ -649,7 +642,7 @@ fn cropped_tile_skips_pdf_and_retains_overflow_and_stroke() {
         height: 100,
     };
     let tile = crop(&page, rect, 1., PaperColorMode::Standard);
-    let assets = pdf_assets::PdfAssetCache::new();
+    let assets = PdfAssetCache::new();
     let image = frame::render(
         &tile,
         rect,
@@ -773,29 +766,33 @@ fn concurrent_pdf_requests_share_one_flight_and_probe_reports_warmth() {
         r#"#image("one.pdf", width: 100%,height: 100%)"#,
         grid_pdf(12, 1.25),
     );
-    let assets = pdf_assets::PdfAssetCache::new();
-    assert!(TypstCpuBackend.has_cold_pdf(&page, 1.));
-    let rect = dimensions_at(page.frame.size(), 1.).unwrap();
+    let assets = PdfAssetCache::new();
+    let backend = TypstCpuBackend;
+    assert!(backend.has_cold_pdf(&page, 1., &assets));
+    let key = OutputPlan::new(&page).native([0; 32], 0, 1.).unwrap().full;
+    let cancel = AtomicBool::new(false);
     let draw = || {
-        frame::render(
-            &page,
-            rect,
-            1.,
-            PaperColorMode::Standard,
-            &false.into(),
-            &assets,
-        )
-        .unwrap()
+        backend
+            .render(RasterRequest {
+                page: &page,
+                key,
+                paper: PaperColorMode::Standard,
+                target: RasterTarget::Main { density: 1. },
+                cancel: &cancel,
+                assets: &assets,
+            })
+            .unwrap()
+            .1
     };
     std::thread::scope(|s| {
         let first = s.spawn(draw);
         let second = draw();
-        assert_eq!(first.join().unwrap().data(), second.data());
+        assert_eq!(first.join().unwrap().pixels(), second.pixels());
+        assert_eq!(second.width(), 320);
+        assert!(second.pixels().iter().any(|&value| value < 200));
     });
     assert_eq!(assets.stats().cold_pdf_renders, 1);
     assert_eq!(assets.stats().hits, 1);
-    let standard = native(&page, PaperColorMode::Standard);
-    assert_eq!(standard.width(), 320);
-    assert!(!TypstCpuBackend.has_cold_pdf(&page, 1.35));
-    assert!(TypstCpuBackend.has_cold_pdf(&page, 5.));
+    assert!(!backend.has_cold_pdf(&page, 1.35, &assets));
+    assert!(backend.has_cold_pdf(&page, 5., &assets));
 }

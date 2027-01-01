@@ -29,7 +29,7 @@ fn page(w: f64, h: f64, color: Color) -> Page {
     }
 }
 
-fn snapshot(generation: u64, book: Vec<Page>) -> Arc<PreviewSnapshot> {
+pub(super) fn snapshot(generation: u64, book: Vec<Page>) -> Arc<PreviewSnapshot> {
     let meta = book
         .iter()
         .map(|p| PageMeta {
@@ -384,7 +384,11 @@ fn fractional_alpha_raster_has_straight_bgra_channels() {
     assert_eq!(&pixels.pixels()[..4], &[49, 109, 249, 128]);
 }
 
-fn demand(doc: &PreviewSnapshot, epoch: u64, pages: impl IntoIterator<Item = u32>) -> RenderDemand {
+pub(super) fn demand(
+    doc: &PreviewSnapshot,
+    epoch: u64,
+    pages: impl IntoIterator<Item = u32>,
+) -> RenderDemand {
     RenderDemand {
         build_id: doc.id,
         view_epoch: ViewEpoch(epoch),
@@ -433,7 +437,7 @@ fn until(engine: &mut RenderEngine, mut done: impl FnMut(&mut RenderEngine) -> b
     }
 }
 
-fn settle(engine: &mut RenderEngine) -> Vec<ReadyRaster> {
+pub(super) fn settle(engine: &mut RenderEngine) -> Vec<ReadyRaster> {
     let mut results = Vec::new();
     until(engine, |engine| {
         while let Some(key) = engine.take_retired() {
@@ -2836,7 +2840,7 @@ fn single_worker_preempts_visible_cold_pdf_only_for_higher_priority_text() {
         events: crossbeam_channel::Sender<(u64, String, bool)>,
     }
     impl RasterBackend for HeldPdf {
-        fn has_cold_pdf(&self, page: &Page, _: f32) -> bool {
+        fn has_cold_pdf(&self, page: &Page, _: f32, _: &raster::PdfAssetCache) -> bool {
             page.number == 7
         }
         fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)> {
@@ -2909,8 +2913,8 @@ fn warm_pdf_moves_from_slow_to_fast_lane_at_a_compatible_density() {
     use raster::{RasterBackend, RasterRequest, TypstCpuBackend};
     struct Recording(crossbeam_channel::Sender<String>);
     impl RasterBackend for Recording {
-        fn has_cold_pdf(&self, page: &Page, density: f32) -> bool {
-            TypstCpuBackend.has_cold_pdf(page, density)
+        fn has_cold_pdf(&self, page: &Page, density: f32, assets: &raster::PdfAssetCache) -> bool {
+            TypstCpuBackend.has_cold_pdf(page, density, assets)
         }
 
         fn render(&self, request: RasterRequest<'_>) -> Option<(RasterKey, BgraBuffer)> {
@@ -2942,7 +2946,7 @@ fn scrub_isolates_text_from_saturated_pdf_workers_and_skips_intermediate_figures
         lanes: crossbeam_channel::Sender<(u64, String)>,
     }
     impl RasterBackend for Gated {
-        fn has_cold_pdf(&self, page: &Page, _: f32) -> bool {
+        fn has_cold_pdf(&self, page: &Page, _: f32, _: &raster::PdfAssetCache) -> bool {
             (2..=12).contains(&page.number)
         }
 

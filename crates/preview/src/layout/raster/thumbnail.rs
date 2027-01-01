@@ -1,7 +1,7 @@
 //! Worker-only thumbnail sampling. Coordinates use integer subpixels so
 //! fractional edge contributions never depend on accumulated float error.
 use super::super::cache::PixelSource;
-use super::{dimensions_at, render_region};
+use super::{PdfAssetCache, dimensions_at, render_region};
 use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, TileRect};
 use std::sync::atomic::{AtomicBool, Ordering};
 use typst_layout::Page;
@@ -39,6 +39,7 @@ pub(in crate::layout) fn render_thumbnail(
     paper: PaperColorMode,
     plan: ThumbnailPlan,
     cancel: &AtomicBool,
+    assets: &PdfAssetCache,
 ) -> Option<(RasterKey, BgraBuffer)> {
     let size = page.frame.size();
     // Charge the temporary target as well as renderer scratch. On a
@@ -64,6 +65,7 @@ pub(in crate::layout) fn render_thumbnail(
                 p,
                 cancel,
                 rect.byte_len()?,
+                assets,
             )?;
             Some((rect, source))
         })?;

@@ -1,9 +1,6 @@
 //! Frame traversal in point space. Only the device transform changes for a
 //! crop. Hard frames establish paint coordinates independently of clipping.
-use super::{
-    glyph_cache,
-    pdf_assets::{ASSETS, PdfAssetCache},
-};
+use super::{PdfAssetCache, glyph_cache};
 use crate::contracts::{PaperColorMode, TileRect};
 use sk::{Mask, Path, PathBuilder, Pixmap, Transform};
 use std::borrow::Cow;
@@ -51,21 +48,21 @@ fn extent(ts: Transform, size: Size) -> (u32, u32) {
     (axis(ts.sx, ts.ky, size.x), axis(ts.kx, ts.sy, size.y))
 }
 
-pub(super) fn has_cold_pdf(frame: &Frame, density: f32) -> bool {
-    fn visit(frame: &Frame, ts: Transform) -> bool {
+pub(super) fn has_cold_pdf(frame: &Frame, density: f32, assets: &PdfAssetCache) -> bool {
+    fn visit(frame: &Frame, ts: Transform, assets: &PdfAssetCache) -> bool {
         frame.items().any(|(_, item)| match item {
-            FrameItem::Group(g) => visit(&g.frame, ts.pre_concat(transform(g.transform))),
+            FrameItem::Group(g) => visit(&g.frame, ts.pre_concat(transform(g.transform)), assets),
             FrameItem::Image(img, size, _) => match img.kind() {
                 ImageKind::Pdf(pdf) => {
                     let (w, h) = extent(ts, *size);
-                    !ASSETS.has_warm_pdf(pdf, w.max(h))
+                    !assets.has_warm_pdf(pdf, w.max(h))
                 }
                 _ => false,
             },
             _ => false,
         })
     }
-    visit(frame, Transform::from_scale(density, density))
+    visit(frame, Transform::from_scale(density, density), assets)
 }
 
 #[derive(Clone, Copy)]
@@ -1268,9 +1265,10 @@ fn cancel_during_frame_stops_before_the_final_item() {
         Point::zero(),
         FrameItem::Shape(Geometry::Rect(size).filled(Color::BLUE), Span::detached()),
     );
+    let assets = PdfAssetCache::new();
     let mut renderer = Renderer {
         cancel: &cancel,
-        assets: &ASSETS,
+        assets: &assets,
         density: 1.,
         paper: PaperColorMode::Standard,
         pixels: Pixmap::new(256, 256).unwrap(),

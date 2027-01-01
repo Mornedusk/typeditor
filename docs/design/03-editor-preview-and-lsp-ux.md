@@ -54,7 +54,7 @@
 | --- | --- |
 | 内容身份 | `crates/preview/src/layout/digest.rs` 以 BLAKE3 对页面绘制内容及纸张模式建立页面摘要（PageDigest，代码别名 `Digest = [u8; 32]`）。`crates/preview/src/contracts/mod.rs` 的 `RasterKey` 仅含 `page_digest`、`dpi_bucket`、`tile_rect`。滚动、拖动、构建和视口版本不参与像素身份 |
 | 显示与采样 | 纸面与反向点击共用精确布局及设备像素对齐边界，显示密度为 `p = (zoom × 96/72 × window_scale) as f32`。整页纹理按实际采样密度生成桶号与摘要，再缩至纸面。分块与 `demand_native` 使用精确设备密度。摘要包含 `typeditor/native/v1`、纸张模式对应的内容摘要及采样密度的 IEEE 位模式 |
-| 光栅后端 | `layout/raster/frame.rs` 遍历 Typst 帧，在细线分段、复杂路径和蒙版分带、图像逐行重采样时检查取消。宽描边与填充保留同一次扫描中的覆盖关系，虚线保留原始路径长度。`TypstCpuBackend` 输出直通 BGRA。`glyph_cache.rs` 为每轴使用 4 档亚像素位置，缓存预算 16 MiB。`pdf_assets.rs` 按内容、页号和所需长边复用 PDF 渲染结果，表面预算 128 MiB |
+| 光栅后端 | `layout/raster/frame.rs` 遍历 Typst 帧，在细线分段、复杂路径和蒙版分带、图像逐行重采样时检查取消。宽描边与填充保留同一次扫描中的覆盖关系，虚线保留原始路径长度。`TypstCpuBackend` 输出直通 BGRA。`glyph_cache.rs` 为每轴使用 4 档亚像素位置，缓存预算 16 MiB |
 | 整页与分块 | 整页像素 ≤ 32 MiB 且单边 ≤ 4,096 px 时优先一次绘制。超限，或长边 > 1,024 px 且最大嵌入图像的 `largest × p² × 12` 超过单线程暂存限额时，按纸面原点对齐的 1,024 px 网格分块。裁切请求按网格单元绘制，向纸面内的相邻区域各扩展最多 8 个设备像素，暂存预算计入扩展画布，只返回请求范围。`crates/preview/src/layout/raster/patch.rs` 裁切图像和矢量绘制窗口。预检仍超限时细分并逐次减半，`MIN_EDGE = 128 px` |
 | 并发与优先级 | `layout/scheduler.rs` 以独立线程池隔离快道（文字、公式、驻留整页缩图、所需密度的 PDF 图像全部命中缓存的页面）和慢道（冷绘含 PDF 的页面）。两道合计默认准入 `clamp(ceil(逻辑核数/2), 2, 6)`，慢道最多 3 项，给快道留出 64 MiB 暂存，总暂存 ≤ 256 MiB。可见需求按 LIFO 入栈，最多 64 项，跳过已满的通道。在途和就绪任务合计上限 8 |
 
@@ -68,6 +68,10 @@
 - 直通 BGRA 转换在 `alpha == 255` 时仅交换红蓝通道，每 4,096 个像素检查取消。索引进展与光栅完成通过事件唤醒，快速滚动冷却期按时唤醒，空闲时停止逐帧轮询。
 
 ### 缓存、提升与退役
+
+每个预览引擎的正文、缩放和缩略图共享一份 `PdfAssetCache`，按内容、页号和所需长边复用嵌入 PDF 位图。有效预算取传入的原始预算与压力上限两者的较小值，低于整页缓存下限的小预算也生效。Normal 上限为 128 MiB，Warning（仅禁用缩略图）上限为 32 MiB，Critical（禁用预取）上限为 0 B。非零预算下调时立即按 LRU 缩容，并清理指向已释放文档的弱引用。零预算时渲染结果直接交给请求方，不写入缓存。
+
+同项目换版继续复用缓存。切换项目、关闭项目或销毁引擎时先取消旧任务，再使旧缓存代际失效。降到 Critical 时也使旧代失效。旧代结果不能重新入缓存。前台无需等待在途 PDF 渲染，独立通道收到通知后释放各自的 `hayro::RenderCache`。清空或缩容移出的位图引用交由后台线程释放。
 
 `crates/preview/src/layout/cache.rs` 的加权 LRU 采用[全局预算](01-architecture-and-baselines.md)中的 192–2,048 MiB 范围，默认值见[工作台设置](06-workbench-shell-and-controls.md#分层设置)。每张图只计一次，费用取 CPU 像素加 1,024 B 元数据与 GPU 按 256 B 对齐行跨度所需字节两者的较大值。缩容期间暂停新准入，待回收完成再降低生效预算。
 

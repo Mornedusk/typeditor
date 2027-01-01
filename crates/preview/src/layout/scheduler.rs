@@ -181,6 +181,7 @@ pub(super) struct Admission<'a> {
 
 pub(super) struct Scheduler {
     backend: Arc<dyn RasterBackend>,
+    pub(super) pdf_assets: Arc<raster::PdfAssetCache>,
     fast_pool: ThreadPool,
     slow_pool: ThreadPool,
     pub(super) limit: usize,
@@ -207,6 +208,7 @@ impl Scheduler {
         let (sender, receiver) = bounded(MAX_WORKERS);
         Ok(Self {
             backend,
+            pdf_assets: Arc::new(raster::PdfAssetCache::new()),
             // Fast-only documents can use the full configured parallelism.
             // The shared logical limit bounds both pools together.
             fast_pool: pool("fast", MAX_WORKERS)?,
@@ -326,7 +328,7 @@ impl Scheduler {
         let density = job
             .native
             .unwrap_or_else(|| raster::ThumbnailPlan::density(page, plan.cold_edge()));
-        self.backend.has_cold_pdf(page, density)
+        self.backend.has_cold_pdf(page, density, &self.pdf_assets)
     }
 
     pub(super) fn admit(&mut self, cache: &mut Cache, ctx: Admission<'_>) {
@@ -447,6 +449,7 @@ impl Scheduler {
         );
 
         let backend = self.backend.clone();
+        let assets = self.pdf_assets.clone();
         let pool = if slow {
             &self.slow_pool
         } else {
@@ -473,6 +476,7 @@ impl Scheduler {
                     paper: job.paper,
                     target,
                     cancel: &cancel,
+                    assets: &assets,
                 })
             }))
             .map_err(|_| {

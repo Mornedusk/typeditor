@@ -3,7 +3,8 @@ mod frame;
 mod glyph_cache;
 mod patch;
 mod pdf_assets;
-pub(crate) use backend::{RasterBackend, RasterRequest, RasterTarget, TypstCpuBackend};
+pub(super) use backend::{RasterBackend, RasterRequest, RasterTarget, TypstCpuBackend};
+pub(super) use pdf_assets::PdfAssetCache;
 mod thumbnail;
 use super::geometry::density;
 use crate::contracts::{BgraBuffer, PaperColorMode, RasterKey, TileRect};
@@ -669,6 +670,7 @@ fn window_images(
     ok.then_some(())
 }
 
+#[cfg(test)]
 pub(super) fn render_native(
     page: &Page,
     key: RasterKey,
@@ -676,7 +678,7 @@ pub(super) fn render_native(
     p: f32,
     cancel: &AtomicBool,
 ) -> Option<(RasterKey, BgraBuffer)> {
-    render_region(page, key, paper, p, cancel, 0)
+    render_region(page, key, paper, p, cancel, 0, &PdfAssetCache::new())
 }
 
 fn render_region(
@@ -686,6 +688,7 @@ fn render_region(
     p: f32,
     cancel: &AtomicBool,
     scratch: usize,
+    assets: &PdfAssetCache,
 ) -> Option<(RasterKey, BgraBuffer)> {
     let rect = key.tile_rect;
     let full = dimensions_at(page.frame.size(), p)?;
@@ -701,7 +704,7 @@ fn render_region(
         return None;
     }
     let mut pixels = if rect == full {
-        render_at(page, full, paper, p, cancel, scratch)?.take()
+        render_at(page, full, paper, p, cancel, scratch, assets)?.take()
     } else {
         // Clipping a long edge at different positions changes tiny-skia's
         // fixed-point slope even well beyond its AA fringe. Split arbitrary
@@ -735,6 +738,7 @@ fn render_region(
                     p,
                     cancel,
                     scratch.checked_add(padded.byte_len()?)?,
+                    assets,
                 )?;
                 let x0 = x.max(rect.x);
                 let bytes = (right.min(rect.x + rect.width) - x0) as usize * 4;
@@ -771,6 +775,7 @@ fn render_at(
     p: f32,
     cancel: &AtomicBool,
     scratch: usize,
+    assets: &PdfAssetCache,
 ) -> Option<tiny_skia::Pixmap> {
     let mask = rect.byte_len()? / 4;
     let filtered;
@@ -795,7 +800,7 @@ fn render_at(
         }
         Err(_) => return None,
     };
-    frame::render(source, rect, p, paper, cancel, &pdf_assets::ASSETS)
+    frame::render(source, rect, p, paper, cancel, assets)
 }
 
 #[cfg(test)]

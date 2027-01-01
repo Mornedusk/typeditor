@@ -1,16 +1,16 @@
 //! Bounded display snapshots. Keep protocol payloads used for edit review separate.
 use super::{Event, Fault, Result, Ui};
-use crate::{AiError, ToolKind, ToolLocation};
+use crate::{AiError, HistoryToolCall, ToolKind, ToolLocation};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 
-const LIMIT: usize = 16 * 1024;
+pub(super) const LIMIT: usize = 16 * 1024;
 const REDACTED: &str = "[REDACTED]";
 const IMAGE_URL: &str = "data:image/";
 
-fn prefix(s: &str, limit: usize) -> &str {
+pub(super) fn prefix(s: &str, limit: usize) -> &str {
     &s[..s.floor_char_boundary(limit.min(s.len()))]
 }
 
@@ -196,6 +196,14 @@ fn safe(s: &str) -> &str {
     }
 }
 
+pub(super) fn replay_text(text: &str, truncated: bool) -> &str {
+    if truncated && open_authority(text) {
+        REDACTED
+    } else {
+        safe(text)
+    }
+}
+
 pub(super) fn header(s: &str) -> String {
     let line = safe(s)
         .split(['\r', '\n', '\u{2028}', '\u{2029}'])
@@ -360,7 +368,7 @@ pub(super) fn exit_code(value: &Value) -> Option<i32> {
 
 // Carry marker prefixes across fragments so split authorization and image
 // indicators cannot expose payloads in later fragments.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HeaderGuard {
     tail: String,
     image_prefix: usize,
@@ -428,7 +436,7 @@ impl HeaderGuard {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Call {
     pub name: String,
     pub detail: String,
@@ -448,6 +456,50 @@ pub(super) struct Call {
 }
 
 impl Call {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.name.capacity()
+            + self.detail.capacity()
+            + [
+                &self.status,
+                &self.input,
+                &self.output,
+                &self.cwd,
+                &self.diff,
+                &self.content,
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::capacity)
+            .sum::<usize>()
+            + locations_heap_bytes(&self.locations)
+            + self.output_guard.tail.capacity()
+            + self.content_guard.tail.capacity()
+    }
+
+    pub(super) fn snapshot(&self, id: Option<String>, done: bool) -> HistoryToolCall {
+        HistoryToolCall {
+            call_id: id,
+            name: self.name.clone(),
+            detail: if self.detail.is_empty() {
+                self.status.clone().unwrap_or_default()
+            } else {
+                self.detail.clone()
+            },
+            status: self.status.clone(),
+            input: self.input.clone(),
+            output: join(
+                self.displayed_output(done)
+                    .into_iter()
+                    .chain(self.content.as_deref()),
+            ),
+            exit_code: self.exit_code,
+            kind: self.kind,
+            cwd: self.cwd.clone(),
+            locations: self.locations.clone(),
+            diff: self.diff.clone(),
+        }
+    }
+
     pub fn acp_output(&mut self, value: &Value) {
         self.output = match value {
             Value::String(text) => Some(self.output_guard.display(text).to_owned()),
@@ -528,37 +580,49 @@ impl ToolCalls {
         if !update(call) {
             return Ok(());
         }
-        let event = Event::ToolActivity {
-            call_id: id.map(str::to_owned),
-            name: call.name.clone(),
-            detail: if call.detail.is_empty() {
-                call.status.clone().unwrap_or_default()
-            } else {
-                call.detail.clone()
-            },
-            done,
-            status: call.status.clone(),
-            input: call.input.clone(),
-            output: join(
-                call.displayed_output(done)
-                    .into_iter()
-                    .chain(call.content.as_deref()),
-            ),
-            exit_code: call.exit_code,
-            kind: call.kind,
-            cwd: call.cwd.clone(),
-            locations: call.locations.clone(),
-            diff: call.diff.clone(),
-        };
+        let HistoryToolCall {
+            call_id,
+            name,
+            detail,
+            status,
+            input,
+            output,
+            exit_code,
+            kind,
+            cwd,
+            locations,
+            diff,
+        } = call.snapshot(id.map(str::to_owned), done);
         if done && let Some(id) = id {
             self.0.remove(id);
         }
-        ui.emit(event)
+        ui.emit(Event::ToolActivity {
+            call_id,
+            name,
+            detail,
+            done,
+            status,
+            input,
+            output,
+            exit_code,
+            kind,
+            cwd,
+            locations,
+            diff,
+        })
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && !id.contains(char::is_control) && !sensitive(id)
+}
+
+pub(super) fn locations_heap_bytes(locations: &Vec<ToolLocation>) -> usize {
+    locations.capacity() * size_of::<ToolLocation>()
+        + locations
+            .iter()
+            .map(|location| location.path.capacity())
+            .sum::<usize>()
 }
 
 #[cfg(test)]

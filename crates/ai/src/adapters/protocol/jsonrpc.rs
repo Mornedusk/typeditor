@@ -179,31 +179,47 @@ pub(super) fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 pub(super) fn plan(entries: &Value, key: &str) -> Option<Vec<PlanStep>> {
+    plan_steps(entries, key)?.collect()
+}
+
+pub(super) fn bounded_plan(entries: &Value, key: &str, budget: usize) -> Option<Vec<PlanStep>> {
+    let entries = plan_steps(entries, key)?;
+    let storage = entries.len().checked_mul(size_of::<PlanStep>())?;
+    let mut remaining = budget.checked_sub(storage)?;
+    let mut steps = Vec::with_capacity(entries.len());
+    for step in entries {
+        let step = step?;
+        remaining = remaining.checked_sub(step.content.capacity())?;
+        steps.push(step);
+    }
+    Some(steps)
+}
+
+fn plan_steps<'a>(
+    entries: &'a Value,
+    key: &'a str,
+) -> Option<impl ExactSizeIterator<Item = Option<PlanStep>> + 'a> {
     let in_progress = match key {
         "content" => "in_progress",
         "step" => "inProgress",
         _ => return None,
     };
-    entries
-        .as_array()?
-        .iter()
-        .map(|entry| {
-            let content = entry.get(key)?;
-            if content.as_str()?.trim().is_empty() {
-                return None;
-            }
-            let status = match entry["status"].as_str()? {
-                "pending" => PlanStepStatus::Pending,
-                "completed" => PlanStepStatus::Completed,
-                status if status == in_progress => PlanStepStatus::InProgress,
-                _ => return None,
-            };
-            Some(PlanStep {
-                content: super::tools::snippet(content)?,
-                status,
-            })
+    Some(entries.as_array()?.iter().map(move |entry| {
+        let content = entry.get(key)?;
+        if content.as_str()?.trim().is_empty() {
+            return None;
+        }
+        let status = match entry["status"].as_str()? {
+            "pending" => PlanStepStatus::Pending,
+            "completed" => PlanStepStatus::Completed,
+            status if status == in_progress => PlanStepStatus::InProgress,
+            _ => return None,
+        };
+        Some(PlanStep {
+            content: super::tools::snippet(content)?,
+            status,
         })
-        .collect()
+    }))
 }
 pub(super) fn string(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
@@ -342,5 +358,35 @@ mod tests {
         assert!(steps[0].content.len() <= 16 * 1024);
         assert!(text.starts_with(&steps[0].content));
         assert!(!steps[1].content.contains("password"));
+    }
+
+    #[test]
+    fn history_plan_budget_rejects_oversized_and_malformed_plans_atomically() {
+        use super::super::{history::TURN_BYTES, plan_heap_bytes, tools::LIMIT};
+
+        let count = TURN_BYTES.div_ceil(LIMIT + size_of::<PlanStep>());
+        let content_bytes = TURN_BYTES - count * size_of::<PlanStep>();
+        let mut entries = Value::Array(
+            (0..count)
+                .map(|index| {
+                    let len = content_bytes / count + usize::from(index < content_bytes % count);
+                    json!({"step": "x".repeat(len), "status": "pending"})
+                })
+                .collect(),
+        );
+        let steps = bounded_plan(&entries, "step", TURN_BYTES).expect("exact-fit plan");
+        assert_eq!(plan_heap_bytes(&steps), TURN_BYTES);
+        let mut one_byte_larger = entries[0]["step"].as_str().expect("plan text").to_owned();
+        one_byte_larger.push('x');
+        entries[0]["step"] = json!(one_byte_larger);
+        assert!(bounded_plan(&entries, "step", TURN_BYTES).is_none());
+
+        let mut entries = json!([
+            {"step": "valid", "status": "completed"},
+            {"step": "malformed", "status": "unknown"}
+        ]);
+        assert!(bounded_plan(&entries, "step", TURN_BYTES).is_none());
+        entries[1]["status"] = json!("pending");
+        assert!(bounded_plan(&entries, "step", 2 * size_of::<PlanStep>() - 1).is_none());
     }
 }

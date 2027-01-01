@@ -489,6 +489,36 @@ pub struct PlanStep {
     pub status: PlanStepStatus,
 }
 
+/// A display-only tool snapshot from a loaded transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryToolCall {
+    pub call_id: Option<String>,
+    pub name: String,
+    pub detail: String,
+    pub status: Option<String>,
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub exit_code: Option<i32>,
+    pub kind: ToolKind,
+    pub cwd: Option<String>,
+    pub locations: Vec<ToolLocation>,
+    pub diff: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistorySegment {
+    Thinking(String),
+    Tool(Box<HistoryToolCall>),
+    Plan(Vec<PlanStep>),
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryTurn {
+    pub prompt: String,
+    pub segments: Vec<HistorySegment>,
+}
+
 /// One connection may deliver many turns before disconnection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
@@ -500,6 +530,8 @@ pub enum SessionEvent {
     ConfigOptionsUpdated(Vec<ConfigOption>),
     CommandsUpdated(Vec<SlashCommand>),
     SessionsListed(Vec<SessionSummary>),
+    /// One replay snapshot in transcript order, emitted only for nonempty history.
+    HistoryLoaded(Vec<HistoryTurn>),
     UsageUpdated(ContextUsage),
     TurnStarted {
         turn_id: Option<String>,

@@ -2,6 +2,7 @@
 mod acp;
 mod codex_app_server;
 mod edits;
+mod history;
 mod jsonrpc;
 mod raw_cli;
 mod tools;
@@ -9,8 +10,9 @@ mod tools;
 use super::probe;
 use crate::{
     AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigCategory,
-    ConfigName, HarnessAdapter, HarnessProfile, LiveSession, ProtocolKind, QuoteAnchor, QuoteRole,
-    SessionCommand as Cmd, SessionEvent as Event,
+    ConfigName, HarnessAdapter, HarnessProfile, HistorySegment, HistoryToolCall, HistoryTurn,
+    LiveSession, PlanStep, ProtocolKind, QuoteAnchor, QuoteRole, SessionCommand as Cmd,
+    SessionEvent as Event,
 };
 use crossbeam_channel::{
     Receiver, Sender, TryRecvError, TrySendError, at, bounded, never, select_biased,
@@ -551,15 +553,44 @@ impl Delivery {
     }
 }
 
+fn optional(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+fn array<T>(items: &Vec<T>, heap_bytes: impl FnMut(&T) -> usize) -> usize {
+    items.capacity() * size_of::<T>() + items.iter().map(heap_bytes).sum::<usize>()
+}
+
+fn plan_heap_bytes(steps: &Vec<PlanStep>) -> usize {
+    array(steps, |step| step.content.capacity())
+}
+
+fn history_turn_heap_bytes(turn: &HistoryTurn) -> usize {
+    turn.prompt.capacity()
+        + array(&turn.segments, |segment| match segment {
+            HistorySegment::Thinking(text) | HistorySegment::Text(text) => text.capacity(),
+            HistorySegment::Plan(steps) => plan_heap_bytes(steps),
+            HistorySegment::Tool(call) => {
+                size_of::<HistoryToolCall>()
+                    + call.name.capacity()
+                    + call.detail.capacity()
+                    + [
+                        &call.call_id,
+                        &call.status,
+                        &call.input,
+                        &call.output,
+                        &call.cwd,
+                        &call.diff,
+                    ]
+                    .into_iter()
+                    .map(optional)
+                    .sum::<usize>()
+                    + tools::locations_heap_bytes(&call.locations)
+            }
+        })
+}
+
 fn event_heap_bytes(event: &Event) -> usize {
-    fn optional(value: &Option<String>) -> usize {
-        value.as_ref().map_or(0, String::capacity)
-    }
-
-    fn array<T>(items: &Vec<T>, heap_bytes: impl FnMut(&T) -> usize) -> usize {
-        items.capacity() * size_of::<T>() + items.iter().map(heap_bytes).sum::<usize>()
-    }
-
     match event {
         Event::Connected {
             session_id,
@@ -598,12 +629,13 @@ fn event_heap_bytes(event: &Event) -> usize {
         Event::SessionsListed(sessions) => array(sessions, |session| {
             session.session_id.capacity() + session.title.capacity() + optional(&session.updated_at)
         }),
+        Event::HistoryLoaded(turns) => array(turns, history_turn_heap_bytes),
         Event::TurnStarted { turn_id } => optional(turn_id),
         Event::TurnCompleted { session_id } => optional(session_id),
         Event::SteerAccepted { turn_id } => turn_id.capacity(),
         Event::CommandError { option_id, .. } => optional(option_id),
         Event::TextDelta(text) | Event::ThinkingDelta(text) => text.capacity(),
-        Event::PlanUpdated(steps) => array(steps, |step| step.content.capacity()),
+        Event::PlanUpdated(steps) => plan_heap_bytes(steps),
         Event::ToolActivity {
             call_id,
             name,
@@ -623,7 +655,7 @@ fn event_heap_bytes(event: &Event) -> usize {
                 + optional(input)
                 + optional(output)
                 + optional(cwd)
-                + array(locations, |location| location.path.capacity())
+                + tools::locations_heap_bytes(locations)
                 + optional(diff)
         }
         Event::ProposedEdit {
@@ -975,7 +1007,7 @@ mod tests {
         assert!(spill.pop().is_none());
     }
 
-    fn ui() -> (Sender<Cmd>, Sender<()>, Ui, Receiver<Event>) {
+    pub(super) fn ui() -> (Sender<Cmd>, Sender<()>, Ui, Receiver<Event>) {
         let (commands, incoming) = bounded(COMMAND_CAPACITY);
         let (events, receiver) = bounded(1);
         let (overflow, cancel) = bounded(1);

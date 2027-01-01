@@ -2,6 +2,7 @@
 //! extended model/mode selectors round-trip through their original methods.
 use super::{
     Cmd, Event, Fault, INVALID, Result, Thinking, compose,
+    history::{History, TURN_BYTES, text_parts},
     jsonrpc::*,
     tools::{self, ToolCalls},
 };
@@ -230,17 +231,15 @@ impl Acp {
             options,
         }))
     }
-    fn update(&mut self, r: &mut Wire, u: &Value, replaying: bool) -> Result<()> {
+    fn update(&mut self, r: &mut Wire, u: &Value, history: Option<&mut History>) -> Result<()> {
         let active = matches!(self.turn, Turn::Awaiting | Turn::Streaming);
-        // Session-open replay can contain history even though no prompt is active.
-        let show_stream = active || replaying;
-        match u["sessionUpdate"].as_str() {
-            Some("available_commands_update") => self.commands(r, &u["availableCommands"])?,
-            Some("config_option_update") => {
+        match (u["sessionUpdate"].as_str(), history) {
+            (Some("available_commands_update"), _) => self.commands(r, &u["availableCommands"])?,
+            (Some("config_option_update"), _) => {
                 self.native = parse_options(&u["configOptions"]);
                 self.configs(r)?;
             }
-            Some("current_mode_update") => {
+            (Some("current_mode_update"), _) => {
                 let mode_id = required(u, "currentModeId")?;
                 for opt in self
                     .native
@@ -252,7 +251,32 @@ impl Acp {
                 }
                 self.configs(r)?;
             }
-            Some("agent_message_chunk" | "agent_thought_chunk") if show_stream => {
+            (Some("user_message_chunk"), Some(history)) => {
+                for text in text_parts(&u["content"]) {
+                    history.user_chunk(text);
+                }
+            }
+            (Some("agent_thought_chunk"), Some(history)) => {
+                for text in text_parts(&u["content"]) {
+                    history.thinking(text);
+                }
+            }
+            (Some("agent_message_chunk"), Some(history)) => {
+                for text in text_parts(&u["content"]) {
+                    history.text(text);
+                }
+            }
+            (Some("plan"), Some(history)) => {
+                if let Some(steps) = bounded_plan(&u["entries"], "content", TURN_BYTES) {
+                    history.plan(steps);
+                }
+            }
+            (Some("tool_call" | "tool_call_update"), Some(history)) => {
+                history.tool(u["toolCallId"].as_str(), tool_done(u), |call| {
+                    apply_tool(call, u);
+                });
+            }
+            (Some("agent_message_chunk" | "agent_thought_chunk"), None) if active => {
                 if let Some(text) = u["content"]["text"].as_str() {
                     self.accepted(r)?;
                     if u["sessionUpdate"] == "agent_thought_chunk" {
@@ -268,22 +292,26 @@ impl Acp {
                     }
                 }
             }
-            Some("plan") if active => {
+            (Some("plan"), None) if active => {
                 if let Some(steps) = plan(&u["entries"], "content") {
                     self.accepted(r)?;
                     r.ui.emit(Event::PlanUpdated(steps))?;
                 }
             }
-            Some("tool_call" | "tool_call_update") if show_stream => {
+            (Some("tool_call" | "tool_call_update"), None) if active => {
                 self.accepted(r)?;
-                tool_update(&mut self.tools, r.ui, u)?;
+                self.tools
+                    .update(r.ui, u["toolCallId"].as_str(), tool_done(u), |call| {
+                        apply_tool(call, u);
+                        true
+                    })?;
                 if self.turn == Turn::Streaming && super::edits::unapplied(u) {
                     for diff in items(&u["content"]).filter(|c| c["type"] == "diff") {
                         super::edits::publish(r.ui, diff)?;
                     }
                 }
             }
-            Some("usage_update") => publish_usage(r, u)?,
+            (Some("usage_update"), _) => publish_usage(r, u)?,
             _ => {}
         }
         publish_usage(r, &u["_meta"]["turnUsage"])
@@ -313,81 +341,85 @@ fn diff_preview(content: &Value) -> Option<String> {
     )
 }
 
-fn tool_update(tools: &mut ToolCalls, ui: &mut super::Ui, u: &Value) -> Result<()> {
-    let status = u["status"].as_str();
-    let done = matches!(status, Some("completed" | "failed" | "cancelled"));
-    tools.update(ui, u["toolCallId"].as_str(), done, |call| {
-        if let Some(name) = u["title"].as_str().or_else(|| u["name"].as_str()) {
-            call.name = tools::header(name);
+fn tool_done(u: &Value) -> bool {
+    matches!(
+        u["status"].as_str(),
+        Some("completed" | "failed" | "cancelled")
+    )
+}
+
+fn apply_tool(call: &mut tools::Call, u: &Value) {
+    if let Some(name) = u["title"].as_str().or_else(|| u["name"].as_str()) {
+        call.name = tools::header(name);
+    }
+    if let Some(status) = u["status"].as_str() {
+        call.status = Some(tools::header(status));
+    }
+    if let Some(kind) = u["kind"].as_str() {
+        call.kind = match kind {
+            "read" => ToolKind::Read,
+            "edit" | "delete" | "move" => ToolKind::Edit,
+            "search" => ToolKind::Search,
+            "execute" => ToolKind::Execute,
+            "fetch" => ToolKind::Web,
+            _ => ToolKind::Other,
+        };
+    }
+    let input = &u["rawInput"];
+    let output = &u["rawOutput"];
+    if let Some(cwd) = [&u["cwd"], &input["cwd"]]
+        .into_iter()
+        .find(|cwd| cwd.is_string())
+    {
+        call.cwd = tools::snippet(cwd);
+    }
+    if !input.is_null() {
+        call.input = tools::snippet(input);
+    }
+    if !output.is_null() {
+        call.acp_output(output);
+    }
+    if u["locations"].is_array() {
+        call.locations = tools::locations(items(&u["locations"]));
+    }
+    if u["content"].is_array() {
+        if let Some(diff) = diff_preview(&u["content"]) {
+            call.diff = Some(diff);
         }
-        if let Some(status) = status {
-            call.status = Some(tools::header(status));
-        }
-        if let Some(kind) = u["kind"].as_str() {
-            call.kind = match kind {
-                "read" => ToolKind::Read,
-                "edit" | "delete" | "move" => ToolKind::Edit,
-                "search" => ToolKind::Search,
-                "execute" => ToolKind::Execute,
-                "fetch" => ToolKind::Web,
-                _ => ToolKind::Other,
-            };
-        }
-        let input = &u["rawInput"];
-        let output = &u["rawOutput"];
-        if let Some(cwd) = [&u["cwd"], &input["cwd"]]
-            .into_iter()
-            .find(|cwd| cwd.is_string())
-        {
-            call.cwd = tools::snippet(cwd);
-        }
-        if !input.is_null() {
-            call.input = tools::snippet(input);
-        }
-        if !output.is_null() {
-            call.acp_output(output);
-        }
-        if u["locations"].is_array() {
-            call.locations = tools::locations(items(&u["locations"]));
-        }
-        if u["content"].is_array() {
-            call.diff = diff_preview(&u["content"]);
-            call.acp_content(items(&u["content"]).filter_map(
-                |block| match block["type"].as_str()? {
-                    "content" => block["content"]["text"].as_str(),
-                    "text" => block["text"].as_str(),
-                    "terminal" => block["output"].as_str().or_else(|| block["text"].as_str()),
-                    "diff" => block["path"].as_str(),
-                    _ => None,
-                },
-            ));
-        }
-        if let Some(detail) = input["command"]
-            .as_str()
-            .or_else(|| input["path"].as_str())
-            .or_else(|| input["query"].as_str())
-            .or_else(|| input.as_str())
-            .or_else(|| u["locations"][0]["path"].as_str())
-            .or_else(|| items(&u["content"]).find_map(|b| b["path"].as_str()))
-        {
-            call.detail = tools::header(detail);
-        }
-        if let Some(code) = tools::exit_code(&output["exitCode"])
-            .or_else(|| tools::exit_code(&output["exit_code"]))
-            .or_else(|| tools::exit_code(&output["exitStatus"]["exitCode"]))
-            .or_else(|| {
-                items(&u["content"])
-                    .filter(|b| b["type"] == "terminal")
-                    .find_map(|b| {
-                        tools::exit_code(&b["exitStatus"]["exitCode"])
-                            .or_else(|| tools::exit_code(&b["exitCode"]))
-                    })
-            })
-        {
-            call.exit_code = Some(code);
-        }
-        true
-    })
+        call.acp_content(
+            items(&u["content"]).filter_map(|block| match block["type"].as_str()? {
+                "content" => block["content"]["text"].as_str(),
+                "text" => block["text"].as_str(),
+                "terminal" => block["output"].as_str().or_else(|| block["text"].as_str()),
+                "diff" => block["path"].as_str(),
+                _ => None,
+            }),
+        );
+    }
+    if let Some(detail) = input["command"]
+        .as_str()
+        .or_else(|| input["path"].as_str())
+        .or_else(|| input["query"].as_str())
+        .or_else(|| input.as_str())
+        .or_else(|| u["locations"][0]["path"].as_str())
+        .or_else(|| items(&u["content"]).find_map(|b| b["path"].as_str()))
+    {
+        call.detail = tools::header(detail);
+    }
+    if let Some(code) = tools::exit_code(&output["exitCode"])
+        .or_else(|| tools::exit_code(&output["exit_code"]))
+        .or_else(|| tools::exit_code(&output["exitStatus"]["exitCode"]))
+        .or_else(|| {
+            items(&u["content"])
+                .filter(|b| b["type"] == "terminal")
+                .find_map(|b| {
+                    tools::exit_code(&b["exitStatus"]["exitCode"])
+                        .or_else(|| tools::exit_code(&b["exitCode"]))
+                })
+        })
+    {
+        call.exit_code = Some(code);
+    }
 }
 
 fn cancelled(r: &Wire, id: &RpcId) -> Result<()> {
@@ -578,8 +610,13 @@ impl Client for Acp {
                 let Some(sid) = sid.filter(|s| !s.is_empty()) else {
                     return self.open_failed(r, previous);
                 };
-                let mut early = self.opening.take().ok_or(INVALID)?;
-                let buffered = early.by_session.remove(&sid).unwrap_or_default();
+                let buffered = self
+                    .opening
+                    .take()
+                    .ok_or(INVALID)?
+                    .by_session
+                    .remove(&sid)
+                    .unwrap_or_default();
                 self.active_session_id = Some(sid.clone());
                 self.tools = ToolCalls::default();
                 self.thinking = Thinking::default();
@@ -598,11 +635,12 @@ impl Client for Acp {
                 {
                     self.commands(r, &v["availableCommands"])?;
                 }
+                let mut history = History::default();
                 for params in buffered {
-                    self.update(r, &params["update"], true)?;
+                    self.update(r, &params["update"], Some(&mut history))?;
                     publish_usage(r, &params["_meta"]["turnUsage"])?;
                 }
-                r.ui.complete_thinking()
+                history.emit(r.ui)
             }
             Pending::Set(_, id, value) => {
                 if v["configOptions"].is_array() {
@@ -648,7 +686,7 @@ impl Client for Acp {
                 return buffer.push(sid, p);
             }
             if matches {
-                self.update(r, &p["update"], false)?;
+                self.update(r, &p["update"], None)?;
                 publish_usage(r, &p["_meta"]["turnUsage"])?;
             }
         }
@@ -763,6 +801,37 @@ mod tests {
             diff_preview(&json!([{"type":"diff","path":"only.typ"}])),
             None
         );
+    }
+
+    #[test]
+    fn history_tool_keeps_diff_when_later_content_has_no_diff() {
+        let mut call = tools::Call::default();
+        apply_tool(
+            &mut call,
+            &json!({
+                "title": "Edit source", "kind": "edit", "status": "in_progress",
+                "rawInput": {"path": "doc.typ", "cwd": "project"},
+                "locations": [{"path": "doc.typ", "line": 3}],
+                "content": [{"type": "diff", "path": "doc.typ", "newText": "new"}]
+            }),
+        );
+        apply_tool(
+            &mut call,
+            &json!({
+                "status": "completed",
+                "content": [{"type": "terminal", "output": "Saved", "exitCode": 0}]
+            }),
+        );
+
+        assert_eq!(call.diff.as_deref(), Some("doc.typ\n+++\nnew"));
+        assert_eq!(call.content.as_deref(), Some("Saved"));
+        assert_eq!(call.status.as_deref(), Some("completed"));
+        assert_eq!(call.exit_code, Some(0));
+        assert_eq!(call.kind, ToolKind::Edit);
+        assert_eq!(call.name, "Edit source");
+        assert_eq!(call.detail, "doc.typ");
+        assert_eq!(call.cwd.as_deref(), Some("project"));
+        assert_eq!(call.locations[0].line, Some(3));
     }
 
     #[test]

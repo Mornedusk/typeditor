@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     AiError, ApprovalAction, ApprovalTitle, ChatContextItem, ChoiceLabel, ConfigName,
-    DetectedInstallation, HarnessCapabilities, PlanStep, PlanStepStatus, ProbeCode, ProtocolKind,
-    ToolKind, ToolLocation,
+    DetectedInstallation, HarnessCapabilities, HistorySegment, HistoryTurn, PlanStep,
+    PlanStepStatus, ProbeCode, ProtocolKind, ToolKind, ToolLocation,
 };
 use std::{
     env, fs, io,
@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod history;
 mod multimodal;
 
 pub(super) struct TempDir(pub(super) PathBuf);
@@ -579,12 +580,17 @@ fn trace(dir: &TempDir, session: &LiveSession) -> io::Result<Vec<Value>> {
     }
     Ok(frames)
 }
-fn verify_teardown(dir: &TempDir, s: LiveSession) -> io::Result<()> {
+fn peer_lease(dir: &TempDir) -> io::Result<fs::File> {
     let lock = fs::File::options()
         .read(true)
         .write(true)
         .open(dir.0.join("lease"))?;
     assert!(lock.try_lock().is_err());
+    Ok(lock)
+}
+
+fn verify_teardown(dir: &TempDir, s: LiveSession) -> io::Result<()> {
+    let lock = peer_lease(dir)?;
     drop(s);
     let deadline = Instant::now() + Duration::from_secs(3);
     while lock.try_lock().is_err() {
@@ -865,7 +871,8 @@ fn assert_plan_and_thinking_turn(s: &LiveSession, kind: ToolKind) -> io::Result<
 }
 
 #[test]
-fn acp_plan_snapshots_and_thinking_boundaries_in_one_pipe_batch() -> io::Result<()> {
+fn acp_history_then_live_plan_snapshots_and_thinking_boundaries_in_one_pipe_batch() -> io::Result<()>
+{
     let dir = TempDir::new()?;
     fs::write(
         dir.0.join("updates"),
@@ -904,7 +911,13 @@ fn acp_plan_snapshots_and_thinking_boundaries_in_one_pipe_batch() -> io::Result<
     assert!(matches!(next(&s)?, E::Connected { .. }));
     assert!(matches!(next(&s)?, E::ConfigOptionsUpdated(_)));
     assert_eq!(next(&s)?, E::CommandsUpdated(vec![]));
-    assert_thinking(&s, "Replayed thought")?;
+    assert_eq!(
+        next(&s)?,
+        E::HistoryLoaded(vec![HistoryTurn {
+            prompt: String::new(),
+            segments: vec![HistorySegment::Thinking("Replayed thought".into())],
+        }])
+    );
     send(&s, prompt("inspect"))?;
     assert!(matches!(next(&s)?, E::TurnStarted { .. }));
     assert_plan_and_thinking_turn(&s, ToolKind::Read)?;

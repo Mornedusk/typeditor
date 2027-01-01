@@ -1,14 +1,15 @@
 //! Codex v2 app-server stdio. Model and skill choices come from this process.
 use super::{
     Cmd, Event, Fault, INVALID, Result, Thinking, compose,
+    history::{History, TURN_BYTES, text_parts},
     jsonrpc::*,
     tools::{self, ToolCalls},
 };
 use crate::{
     AiError, ApprovalAction, ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalTitle,
     ChatContextItem, ChoiceLabel, CommandKind, ConfigCategory as Cat, ConfigChoice, ConfigName,
-    ConfigOption, ImageAttachment, ProtocolKind, QuestionOption, QuestionRequest, QuoteAnchor,
-    SessionCapabilities, SlashCommand, ToolKind,
+    ConfigOption, ImageAttachment, PlanStep, PlanStepStatus, ProtocolKind, QuestionOption,
+    QuestionRequest, QuoteAnchor, SessionCapabilities, SlashCommand, ToolKind,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -809,7 +810,8 @@ impl Client for Codex {
                     },
                 })?;
                 self.configs(r)?;
-                self.publish_commands(r)
+                self.publish_commands(r)?;
+                thread_history(&v["thread"]["turns"]).emit(r.ui)
             }
             (Pending::List, Some(v)) => {
                 r.ui.emit(Event::SessionsListed(sessions(&v["data"], "id", "name")))
@@ -939,18 +941,7 @@ impl Client for Codex {
             "item/started" | "item/completed" if streaming => {
                 let item = &p["item"];
                 let kind = item["type"].as_str().unwrap_or_default();
-                if !matches!(
-                    kind,
-                    "commandExecution"
-                        | "fileChange"
-                        | "mcpToolCall"
-                        | "webSearch"
-                        | "dynamicToolCall"
-                        | "collabAgentToolCall"
-                        | "collabToolCall"
-                        | "imageView"
-                        | "imageGeneration"
-                ) {
+                if !is_tool_item(kind) {
                     return Ok(());
                 }
                 self.tool_item(
@@ -989,6 +980,106 @@ impl Client for Codex {
     }
 }
 
+fn is_tool_item(kind: &str) -> bool {
+    matches!(
+        kind,
+        "commandExecution"
+            | "fileChange"
+            | "mcpToolCall"
+            | "webSearch"
+            | "dynamicToolCall"
+            | "collabAgentToolCall"
+            | "collabToolCall"
+            | "imageView"
+            | "imageGeneration"
+    )
+}
+
+fn thread_history(turns: &Value) -> History {
+    let mut history = History::default();
+    for turn in items(turns) {
+        history.next_turn();
+        for item in items(&turn["items"]) {
+            let Some(kind) = item["type"].as_str() else {
+                continue;
+            };
+            match kind {
+                "userMessage" => user_history(&mut history, item),
+                "agentMessage" => {
+                    if let Some(text) = item["text"].as_str().filter(|text| !text.is_empty()) {
+                        history.text(text);
+                    } else {
+                        for text in text_parts(&item["content"]) {
+                            history.text(text);
+                        }
+                    }
+                }
+                "reasoning" => reasoning_history(&mut history, item),
+                "plan" => {
+                    if let Some(entries) = item.get("plan").or_else(|| item.get("steps")) {
+                        if let Some(steps) = bounded_plan(entries, "step", TURN_BYTES) {
+                            history.plan(steps);
+                        }
+                    } else if item["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+                        && let Some(content) = tools::snippet(&item["text"])
+                    {
+                        history.plan(vec![PlanStep {
+                            content,
+                            status: PlanStepStatus::Pending,
+                        }]);
+                    }
+                }
+                kind if is_tool_item(kind) => {
+                    let done = !matches!(
+                        item["status"].as_str(),
+                        Some("inProgress" | "in_progress" | "pending")
+                    );
+                    history.tool(item["id"].as_str(), done, |call| {
+                        apply_tool(call, kind, item)
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    history
+}
+
+fn user_history(history: &mut History, item: &Value) {
+    let mut parts = text_parts(&item["content"])
+        .filter(|part| !part.is_empty())
+        .peekable();
+    if parts.peek().is_some() {
+        history.user_message_parts(parts);
+    } else {
+        history.user_message_parts(item["text"].as_str().into_iter());
+    }
+}
+
+fn reasoning_history(history: &mut History, item: &Value) {
+    let mut previous: Option<&str> = None;
+    for part in text_parts(&item["summary"])
+        .chain(text_parts(&item["content"]))
+        .filter(|part| !part.is_empty())
+    {
+        if let Some(previous) = previous {
+            let breaks = previous
+                .bytes()
+                .rev()
+                .take_while(|b| matches!(b, b'\r' | b'\n'))
+                .chain(part.bytes().take_while(|b| matches!(b, b'\r' | b'\n')))
+                .filter(|b| *b == b'\n')
+                .take(2)
+                .count();
+            history.thinking(&"\n\n"[breaks..]);
+        }
+        history.thinking(part);
+        previous = Some(part);
+    }
+}
+
 impl Codex {
     fn tool_item(
         &mut self,
@@ -999,97 +1090,100 @@ impl Codex {
         done: bool,
     ) -> Result<()> {
         self.tools.update(ui, id, done, |call| {
-            if let Some(tool) = item["tool"].as_str() {
-                call.name = tools::header(tool);
-            } else if call.name.is_empty() {
-                call.name = kind.into();
-            }
-            if let Some(status) = item["status"].as_str() {
-                call.status = Some(tools::header(status));
-            }
-            let (detail, input, output) = match kind {
-                "commandExecution" => {
-                    call.kind = ToolKind::Execute;
-                    let command = item["command"].as_str();
-                    if item["cwd"].is_string() {
-                        call.cwd = tools::snippet(&item["cwd"]);
-                    }
-                    if let Some(code) = tools::exit_code(&item["exitCode"]) {
-                        call.exit_code = Some(code);
-                    }
-                    (
-                        command,
-                        tools::snippet(&item["command"]),
-                        tools::snippet(&item["aggregatedOutput"]),
-                    )
-                }
-                "mcpToolCall" => {
-                    call.kind = ToolKind::Mcp;
-                    (
-                        item["server"].as_str(),
-                        tools::snippet(&item["arguments"]),
-                        tools::snippet(&item["error"]).or_else(|| tools::snippet(&item["result"])),
-                    )
-                }
-                "dynamicToolCall" => {
-                    call.kind = ToolKind::Other;
-                    (
-                        item["namespace"].as_str(),
-                        tools::snippet(&item["arguments"]),
-                        tools::snippet(&item["contentItems"]),
-                    )
-                }
-                "webSearch" => {
-                    call.kind = ToolKind::Web;
-                    (
-                        item["query"].as_str(),
-                        tools::snippet(&item["query"]),
-                        tools::snippet(&item["results"]),
-                    )
-                }
-                "fileChange" => {
-                    call.kind = ToolKind::Edit;
-                    let changes = &item["changes"];
-                    let direct = changes.is_null() && item["path"].is_string();
-                    let entries = || items(changes).chain(direct.then_some(item));
-                    if changes.is_array() || direct {
-                        call.locations = tools::locations(entries());
-                        call.diff =
-                            tools::lines(entries().filter_map(|c| {
-                                c["diff"].as_str().or_else(|| c["patch"].as_str())
-                            }));
-                    }
-                    (
-                        entries().next().and_then(|c| c["path"].as_str()),
-                        None,
-                        tools::snippet(changes),
-                    )
-                }
-                "collabAgentToolCall" | "collabToolCall" => {
-                    call.kind = ToolKind::Agent;
-                    (None, None, None)
-                }
-                "imageView" => {
-                    call.kind = ToolKind::Image;
-                    (item["path"].as_str(), tools::snippet(&item["path"]), None)
-                }
-                "imageGeneration" => {
-                    call.kind = ToolKind::Image;
-                    (None, None, None)
-                }
-                _ => (None, None, None),
-            };
-            if let Some(detail) = detail {
-                call.detail = tools::header(detail);
-            }
-            if input.is_some() {
-                call.input = input;
-            }
-            if output.is_some() {
-                call.output = output;
-            }
+            apply_tool(call, kind, item);
             true
         })
+    }
+}
+
+fn apply_tool(call: &mut tools::Call, kind: &str, item: &Value) {
+    if let Some(tool) = item["tool"].as_str() {
+        call.name = tools::header(tool);
+    } else if call.name.is_empty() {
+        call.name = kind.into();
+    }
+    if let Some(status) = item["status"].as_str() {
+        call.status = Some(tools::header(status));
+    }
+    let (detail, input, output) = match kind {
+        "commandExecution" => {
+            call.kind = ToolKind::Execute;
+            let command = item["command"].as_str();
+            if item["cwd"].is_string() {
+                call.cwd = tools::snippet(&item["cwd"]);
+            }
+            if let Some(code) = tools::exit_code(&item["exitCode"]) {
+                call.exit_code = Some(code);
+            }
+            (
+                command,
+                tools::snippet(&item["command"]),
+                tools::snippet(&item["aggregatedOutput"]),
+            )
+        }
+        "mcpToolCall" => {
+            call.kind = ToolKind::Mcp;
+            (
+                item["server"].as_str(),
+                tools::snippet(&item["arguments"]),
+                tools::snippet(&item["error"]).or_else(|| tools::snippet(&item["result"])),
+            )
+        }
+        "dynamicToolCall" => {
+            call.kind = ToolKind::Other;
+            (
+                item["namespace"].as_str(),
+                tools::snippet(&item["arguments"]),
+                tools::snippet(&item["contentItems"]),
+            )
+        }
+        "webSearch" => {
+            call.kind = ToolKind::Web;
+            (
+                item["query"].as_str(),
+                tools::snippet(&item["query"]),
+                tools::snippet(&item["results"]),
+            )
+        }
+        "fileChange" => {
+            call.kind = ToolKind::Edit;
+            let changes = &item["changes"];
+            let direct = changes.is_null() && item["path"].is_string();
+            let entries = || items(changes).chain(direct.then_some(item));
+            if changes.is_array() || direct {
+                call.locations = tools::locations(entries());
+                call.diff = tools::lines(
+                    entries().filter_map(|c| c["diff"].as_str().or_else(|| c["patch"].as_str())),
+                );
+            }
+            (
+                entries().next().and_then(|c| c["path"].as_str()),
+                None,
+                tools::snippet(changes),
+            )
+        }
+        "collabAgentToolCall" | "collabToolCall" => {
+            call.kind = ToolKind::Agent;
+            (None, None, None)
+        }
+        "imageView" => {
+            call.kind = ToolKind::Image;
+            (item["path"].as_str(), tools::snippet(&item["path"]), None)
+        }
+        "imageGeneration" => {
+            call.kind = ToolKind::Image;
+            (None, None, None)
+        }
+        _ => (None, None, None),
+    };
+    if let Some(detail) = detail {
+        call.detail = tools::header(detail);
+    }
+    if input.is_some() {
+        call.input = input;
+    }
+    if output.is_some() {
+        call.output = output;
     }
 }
 
@@ -1110,6 +1204,80 @@ fn file_changes(r: &mut Wire, payload: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_reads_mixed_blocks_and_secondary_tool_items() {
+        use crate::HistorySegment;
+
+        let turns = json!([
+            {"items": null},
+            {"items": [
+                {"type": "userMessage", "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "image", "text": "ignore image text"}
+                ], "text": "First"},
+                {"type": "reasoning", "summary": "First paragraph\n", "content": [
+                    {"type": "reasoning_text", "text": "\nSecond paragraph"},
+                    "Third paragraph "
+                ]},
+                {"type": "userMessage", "content": ["Second", {"type": "text", "text": " prompt"}]},
+                {"type": "agentMessage", "text": "", "content": [
+                    {"type": "output_text", "text": "Here "}, "it is."
+                ]},
+                {"type": "mcpToolCall", "tool": "lookup", "server": "local"},
+                {"type": "dynamicToolCall", "tool": "measure", "namespace": "local"},
+                {"type": "collabAgentToolCall"},
+                {"type": "collabToolCall"},
+                {"type": "imageView", "path": "preview.png"},
+                {"type": "imageGeneration"},
+                {"type": "unknown", "text": "ignore unsupported item"},
+                {"type": "agentMessage", "text": {"invalid": true}},
+                42
+            ]},
+            {"items": [{"type": "userMessage", "content": []}]}
+        ]);
+        let (_commands, _overflow, mut ui, receiver) = super::super::tests::ui();
+        assert!(thread_history(&turns).emit(&mut ui).is_ok());
+        let Event::HistoryLoaded(turns) = receiver.try_recv().expect("history event") else {
+            panic!("expected history");
+        };
+        let [turn] = turns.as_slice() else {
+            panic!("expected one populated turn");
+        };
+        assert_eq!(turn.prompt, "First\nSecond prompt");
+        let [
+            HistorySegment::Thinking(reasoning),
+            HistorySegment::Text(text),
+            tools @ ..,
+        ] = turn.segments.as_slice()
+        else {
+            panic!("expected reasoning and reply before tools");
+        };
+        assert_eq!(
+            reasoning,
+            "First paragraph\n\nSecond paragraph\n\nThird paragraph "
+        );
+        assert_eq!(text, "Here it is.");
+        let expected = [
+            ("lookup", ToolKind::Mcp, "local"),
+            ("measure", ToolKind::Other, "local"),
+            ("collabAgentToolCall", ToolKind::Agent, ""),
+            ("collabToolCall", ToolKind::Agent, ""),
+            ("imageView", ToolKind::Image, "preview.png"),
+            ("imageGeneration", ToolKind::Image, ""),
+        ];
+        assert!(
+            tools
+                .iter()
+                .map(|segment| {
+                    let HistorySegment::Tool(tool) = segment else {
+                        panic!("expected tool");
+                    };
+                    (tool.name.as_str(), tool.kind, tool.detail.as_str())
+                })
+                .eq(expected)
+        );
+    }
 
     #[test]
     fn steering_requires_a_confirmed_turn_without_cancellation() {

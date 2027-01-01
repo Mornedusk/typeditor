@@ -62,6 +62,9 @@
 
 ### 协议层事件
 
+- 成功打开会话并发布连接、配置和命令等元数据后，适配器通过一次 `HistoryLoaded(Vec<HistoryTurn>)` 交付非空历史快照。ACP 的 `session/load` 接收打开期间的历史更新；若对端在 `session/resume` 或新建期间也提供历史更新，同样只采纳确认会话 ID 的数据。Codex 从打开响应的 `thread.turns` 按轮次和条目顺序提取历史，同一轮的追加用户输入以换行拼入提示。空历史或打开失败时不发布快照。
+- 每个历史轮次包含提示和按首次出现顺序排列的思考、工具、计划及正文段。ACP 拼接同一消息的文本块，若历史从助手内容开始则生成一个空提示轮次。工具段按调用 ID 合并部分更新并保留原位置。Codex 可读取结构化计划，也可将计划文字存为一个待处理步骤。快照仅用于展示，历史工具差异不会生成编辑建议或审批请求，历史内容也不会触发实时增量或轮次事件。
+- 展示字段脱敏并按 UTF-8 边界限制为 16 KiB。每轮草稿上限为 2 MiB，最多跟踪 128 个工具调用 ID。已整理的快照保留最近至多 128 轮，总上限为 4 MiB。历史预算与 16 MiB 的入站帧上限分别计算。
 - `ToolActivity` 按 `call_id` 合并部分更新，缺省字段沿用已有值。名称、详情、状态、输入、输出、退出码和完成标记之外，单独传递 `kind: ToolKind`（`Read`、`Edit`、`Execute`、`Search`、`Mcp`、`Web`、`Agent`、`Image`、`Other`）、`cwd: Option<String>`、`locations: Vec<ToolLocation>`（`path: String`、`line: Option<u32>`）及 `diff: Option<String>`。工具差异只用于展示，脱敏后按 UTF-8 字符边界截断，上限 16 KiB。
 - `PlanUpdated(Vec<PlanStep>)` 发布本轮计划快照。ACP 在当前会话的轮次等待或流式阶段读取 `sessionUpdate: "plan"` 的 `entries`，步骤文本取 `content`，进行中状态为 `in_progress`。Codex 从匹配当前活跃轮次 ID 的 `turn/plan/updated` 读取 `plan`，步骤文本取 `step`，进行中状态为 `inProgress`。每步映射为 `content: String` 和 `status: PlanStepStatus`（`Pending`、`InProgress`、`Completed`）。空数组清除计划，畸形快照整批丢弃。
 - 无载荷的 `ThinkingCompleted` 在工具事件、正文、审批、问答或轮次终止前结束当前思考段，可供界面用本地时间计算持续时长。

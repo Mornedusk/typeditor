@@ -1,11 +1,16 @@
 use super::checkpoint::rope_matches;
 use super::*;
 use std::{
+    borrow::Cow,
     fs,
     io::{self, BufRead, BufReader, Write},
     sync::atomic::{AtomicU64, Ordering},
 };
-use typeditor_editor::view::ReviewHunkAction;
+#[cfg(feature = "desktop")]
+use typeditor_core::diff::BandHunkLink;
+use typeditor_editor::view::{AppliedInlineHunk, ReviewHunkAction};
+#[cfg(feature = "desktop")]
+use typeditor_preview::BandReviewAction;
 
 impl Workbench {
     pub(in crate::shell) fn project_ai_tab(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
@@ -83,6 +88,7 @@ impl Workbench {
                         path,
                         current: Some(file.current.clone()),
                         baseline: None,
+                        selection: None,
                     };
                     let tab = OpenRevert {
                         view: view.clone(),
@@ -107,17 +113,137 @@ impl Workbench {
                 let Ok(added) = snapshot.try_slice(hunk.current_utf8.clone()) else {
                     return;
                 };
-                let excerpt = format!(
-                    "{} · #{} {:?}\n- {}\n+ {}",
-                    self.ai_comment_path(&path).display(),
-                    hunk.id,
-                    hunk.current_utf8,
-                    hunk.baseline_removed,
-                    added
-                );
+                let excerpt = hunk_excerpt(self.ai_comment_path(&path), hunk, added);
                 self.begin_ai_diff_comment(self.session.ai_changes.turn, excerpt, w, cx);
             }
         }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(in crate::shell) fn review_band_action(
+        &mut self,
+        hunks: &[BandHunkLink],
+        action: BandReviewAction,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(rows) = self
+            .session
+            .ai_changes
+            .state
+            .as_ref()
+            .filter(|_| !self.ai_review_pending())
+            .and_then(|state| linked_rows(&state.published, hunks))
+        else {
+            self.notify_error(K::FileChanged, "", cx);
+            return;
+        };
+        let mut open = Vec::new();
+        for (path, (file, ids)) in &rows {
+            if let Some(tab) = self.session.tabs.iter().find(|tab| tab.path == *path) {
+                let editor = tab.view.read(cx);
+                let rev = editor.revision();
+                let clean = !tab.dirty(cx);
+                if !self.review_tab_matches(tab, file, cx)
+                    || (action == BandReviewAction::Revert
+                        && rev.0.checked_add(ids.len() as u64).is_none())
+                {
+                    self.notify_error(K::FileChanged, name(path), cx);
+                    return;
+                }
+                open.push((tab.id, tab.view.clone(), clean, path.clone()));
+            }
+        }
+        match action {
+            BandReviewAction::Keep => {
+                self.session.ai_changes.band_keep = Some(rows);
+                self.run_ai_scan(w, cx);
+            }
+            BandReviewAction::Revert => {
+                let mut rows = rows;
+                for (id, view, clean, path) in open {
+                    let Some((file, ids)) = rows.remove(&path) else {
+                        continue;
+                    };
+                    self.session.ai_changes.immediate = true;
+                    let applied = view.update(cx, |editor, cx| {
+                        file.hunks
+                            .iter()
+                            .rev()
+                            .filter(|hunk| ids.contains(&hunk.id))
+                            .all(|hunk| {
+                                editor.review_hunk_action(ReviewHunkAction::Revert(hunk.id), w, cx)
+                            })
+                    });
+                    if !applied {
+                        self.notify_error(K::FileChanged, name(&path), cx);
+                    }
+                    // The ordinary inline callback handles one edit, including
+                    // deleting an AI-created file when its only hunk is reverted.
+                    if clean && ids.len() > 1 {
+                        let rev = view.read(cx).revision();
+                        self.save_ai_revert(view, id, rev, w, cx);
+                    }
+                }
+                if !rows.is_empty() {
+                    let edits = rows
+                        .into_iter()
+                        .map(|(path, (file, ids))| {
+                            let edit = DiskRevert {
+                                path,
+                                current: (!file.deleted).then(|| file.current.clone()),
+                                baseline: file.baseline.clone(),
+                                selection: Some((file, ids)),
+                            };
+                            (edit, None)
+                        })
+                        .collect();
+                    self.revert_ai_disk(edits, w, cx);
+                }
+            }
+            BandReviewAction::Comment => {
+                let excerpt = rows
+                    .iter()
+                    .flat_map(|(path, (file, ids))| {
+                        file.hunks
+                            .iter()
+                            .filter(|hunk| ids.contains(&hunk.id))
+                            .map(|hunk| {
+                                hunk_excerpt(
+                                    self.ai_comment_path(path),
+                                    hunk,
+                                    &file.current[hunk.current_utf8.clone()],
+                                )
+                            })
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                self.begin_ai_diff_comment(self.session.ai_changes.turn, excerpt, w, cx);
+            }
+        }
+    }
+
+    pub(in crate::shell) fn review_tab_matches(
+        &self,
+        tab: &Tab,
+        file: &ChangedFile,
+        cx: &App,
+    ) -> bool {
+        let editor = tab.view.read(cx);
+        !file.deleted
+            && !tab.conflict
+            && !tab.edit_conflict
+            && !editor.is_composing(cx)
+            && self.session.project.as_ref().is_some_and(|project| {
+                project.vfs.revision(tab.id) == Some(editor.revision())
+                    && !project.vfs.has_conflict(tab.id)
+            })
+            && editor.applied_diff_hunks() == file.hunks
+            && if tab.dirty(cx) {
+                rope_matches(&editor.snapshot(), &file.current)
+            } else {
+                tab.disk == file.stamp
+            }
     }
 
     fn ai_comment_path<'a>(&self, path: &'a Path) -> &'a Path {
@@ -160,37 +286,25 @@ impl Workbench {
             .into_iter()
             .map(|(path, file)| {
                 let current = (!file.deleted).then(|| file.current.clone());
-                (path.clone(), current, file.baseline.clone(), file.stamp)
+                (path.clone(), current, file.baseline.clone())
             })
             .collect();
         let mut disk = Vec::new();
-        for (path, current, baseline, stamp) in files {
+        for (path, current, baseline) in files {
             let tab = self.session.tabs.iter().find(|tab| tab.path == path);
             if let Some(tab) = tab
-                && let Some(current) = &current
+                && current.is_some()
                 && baseline.is_some()
             {
                 let view = tab.view.clone();
-                let editor = view.read(cx);
                 let id = tab.id;
                 let was_clean = !tab.dirty(cx);
-                if tab.conflict
-                    || editor.is_composing(cx)
-                    || !self.session.project.as_ref().is_some_and(|project| {
-                        project.vfs.revision(id) == Some(editor.revision())
-                            && !project.vfs.has_conflict(id)
-                    })
-                    || self
-                        .session
-                        .ai_changes
-                        .files
-                        .get(&path)
-                        .is_none_or(|file| editor.applied_diff_hunks() != file.hunks)
-                    || if was_clean {
-                        tab.disk != stamp
-                    } else {
-                        !rope_matches(&editor.snapshot(), current)
-                    }
+                if self
+                    .session
+                    .ai_changes
+                    .files
+                    .get(&path)
+                    .is_none_or(|file| !self.review_tab_matches(tab, file, cx))
                 {
                     self.notify_error(K::FileChanged, name(&path), cx);
                     continue;
@@ -224,6 +338,7 @@ impl Workbench {
                     path,
                     current,
                     baseline,
+                    selection: None,
                 },
                 open,
             ));
@@ -268,7 +383,9 @@ impl Workbench {
         let turn = self.session.ai_changes.turn;
         let request = self.session.ai_changes.request;
         let lease = Arc::downgrade(&self.session.ai_changes.lease);
-        let staging_lease = lease.clone();
+        let disk_lease = Arc::downgrade(&self.session.ai_changes.disk_lease);
+        let staging_lease = disk_lease.clone();
+        self.session.ai_changes.disk_reverts += 1;
         let (edits, open): (Vec<_>, Vec<_>) = edits.into_iter().unzip();
         work(
             w,
@@ -287,8 +404,11 @@ impl Workbench {
                     .collect::<Vec<_>>()
             },
             move |s, edits, w, cx| {
-                if !lease_matches(&lease, &s.session.ai_changes.lease)
-                    || s.session.ai_changes.turn != turn
+                if !lease_matches(&lease, &s.session.ai_changes.lease) {
+                    retire(edits, cx);
+                    return;
+                }
+                if s.session.ai_changes.turn != turn
                     || s.session.ai_changes.request != request
                     || s.session
                         .project
@@ -296,6 +416,7 @@ impl Workbench {
                         .is_none_or(|p| p.wanted.project_epoch != epoch)
                 {
                     retire(edits, cx);
+                    s.finish_disk_revert(w, cx);
                     return;
                 }
                 let mut publish = Vec::new();
@@ -304,7 +425,9 @@ impl Workbench {
                     let tab = s.session.tabs.iter().find(|tab| tab.path == edit.path);
                     let same_tab = match (tab, &open) {
                         (None, None) => true,
-                        (Some(tab), Some(open)) => open.matches(tab, cx),
+                        (Some(tab), Some(open)) => {
+                            !tab.conflict && !tab.edit_conflict && open.matches(tab, cx)
+                        }
                         _ => false,
                     };
                     let same_row = match s.session.ai_changes.files.get(&edit.path) {
@@ -324,29 +447,38 @@ impl Workbench {
                         }
                     };
                     let revision = open.as_ref().map(|tab| (tab.id, tab.rev, tab.inline));
-                    let remove = if edit.baseline.is_none() { open } else { None };
+                    let remove = if staged.output.is_none() { open } else { None };
                     close.push(remove);
                     publish.push((edit, staged, revision));
                 }
                 let Some(project) = s.session.project.as_mut() else {
                     retire(publish, cx);
+                    s.session.ai_changes.disk_reverts -= 1;
                     return;
                 };
                 if publish.is_empty() {
+                    s.finish_disk_revert(w, cx);
                     return;
                 }
-                let publish_lease = lease.clone();
                 let task = project.tab_task(cx, move |vfs| {
                     let mut changed = false;
                     let results = publish
                         .into_iter()
-                        .map(|(edit, staged, revision)| -> io::Result<()> {
+                        .map(|(edit, staged, revision)| -> io::Result<_> {
+                            let output = staged.output;
+                            let id = match revision {
+                                Some((id, _, _)) => id,
+                                None => vfs.file_id(&edit.path).map_err(io::Error::other)?,
+                            };
                             let check_current = || {
-                                if publish_lease.strong_count() == 0 {
+                                if disk_lease.strong_count() == 0 {
                                     return Err(io::ErrorKind::Interrupted.into());
                                 }
-                                if revision
-                                    .is_some_and(|(id, rev, _)| vfs.revision(id) != Some(rev))
+                                if vfs.has_conflict(id)
+                                    || revision.map_or_else(
+                                        || vfs.is_dirty(id),
+                                        |(_, rev, _)| vfs.revision(id) != Some(rev),
+                                    )
                                 {
                                     return Err(io::Error::new(
                                         io::ErrorKind::ResourceBusy,
@@ -360,7 +492,7 @@ impl Workbench {
                             if let Some((id, rev, true)) = revision {
                                 vfs.discard(id, rev).map_err(io::Error::other)?;
                             }
-                            Ok(())
+                            Ok((edit.path, output))
                         })
                         .collect::<Vec<_>>();
                     if changed {
@@ -369,35 +501,84 @@ impl Workbench {
                     (changed, results)
                 });
                 deliver(w, cx, task, move |s, (changed, results), w, cx| {
+                    if !lease_matches(&lease, &s.session.ai_changes.lease) {
+                        return;
+                    }
                     if !s
                         .session
                         .project
                         .as_ref()
                         .is_some_and(|p| p.wanted.project_epoch == epoch)
                     {
+                        s.session.ai_changes.disk_reverts -= 1;
                         return;
                     }
                     for (result, open) in results.into_iter().zip(close) {
-                        if let Err(error) = result {
-                            s.notify_error(K::FileChanged, error, cx);
-                        } else if let Some(open) = open
-                            && s.session.tabs.iter().any(|tab| open.matches(tab, cx))
-                        {
-                            s.remove_tab(open.id, w, cx);
+                        match result {
+                            Err(error) => s.notify_error(K::FileChanged, error, cx),
+                            Ok((path, stamp)) => {
+                                s.session.ai_changes.reviewed_disk.insert(path, stamp);
+                                if let Some(open) = open
+                                    && s.session.tabs.iter().any(|tab| open.matches(tab, cx))
+                                {
+                                    s.remove_tab(open.id, w, cx);
+                                }
+                            }
                         }
                     }
                     let changes = &mut s.session.ai_changes;
-                    if changed
-                        && lease_matches(&lease, &changes.lease)
-                        && (changes.tracking || changes.request.is_some())
-                    {
+                    if changed && (changes.tracking || changes.request.is_some()) {
                         changes.immediate = true;
                     }
                     s.refresh_file_state(w, cx);
+                    s.finish_disk_revert(w, cx);
                 });
             },
         );
     }
+
+    fn finish_disk_revert(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.session.ai_changes.disk_reverts -= 1;
+        self.run_ai_scan(w, cx);
+        if !self.ai_review_pending() {
+            self.resume_ai_diff(w, cx);
+        }
+    }
+}
+
+fn hunk_excerpt(path: &Path, hunk: &AppliedInlineHunk, added: impl std::fmt::Display) -> String {
+    format!(
+        "{} · #{} {:?}\n- {}\n+ {}",
+        path.display(),
+        hunk.id,
+        hunk.current_utf8,
+        hunk.baseline_removed,
+        added
+    )
+}
+
+#[cfg(feature = "desktop")]
+fn linked_rows(published: &model::Rows, links: &[BandHunkLink]) -> Option<BandRows> {
+    if links.is_empty() {
+        return None;
+    }
+    let mut rows = BandRows::new();
+    for link in links {
+        let file = published.get(&link.path)?;
+        let start = file
+            .hunks
+            .partition_point(|hunk| hunk.current_utf8.start < link.line_hint_utf8);
+        let hunk = file.hunks[start..]
+            .iter()
+            .take_while(|hunk| hunk.current_utf8.start == link.line_hint_utf8)
+            .find(|hunk| hunk.id == link.hunk_id)?;
+        file.current.get(hunk.current_utf8.clone())?;
+        rows.entry(link.path.clone())
+            .or_insert_with(|| (file.clone(), BTreeSet::new()))
+            .1
+            .insert(hunk.id);
+    }
+    Some(rows)
 }
 
 struct OpenRevert {
@@ -420,6 +601,7 @@ struct DiskRevert {
     path: PathBuf,
     current: Option<Arc<str>>,
     baseline: Option<Arc<str>>,
+    selection: Option<(Arc<ChangedFile>, BTreeSet<u64>)>,
 }
 
 struct StagedRevert(PathBuf);
@@ -427,6 +609,7 @@ struct StagedRevert(PathBuf);
 struct DiskPlan {
     expected: Option<fs::Metadata>,
     staged: Option<StagedRevert>,
+    output: Option<project::DiskStamp>,
 }
 
 impl Drop for StagedRevert {
@@ -453,6 +636,10 @@ impl DiskRevert {
                 (!file.deleted).then_some(&file.current),
                 self.current.as_ref(),
             )
+            && self
+                .selection
+                .as_ref()
+                .is_none_or(|(original, _)| Arc::ptr_eq(&original.current, &file.current))
     }
 
     fn verify(&self, root: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -496,10 +683,11 @@ impl DiskRevert {
     fn stage(&self, root: &Path) -> io::Result<DiskPlan> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let expected = self.verify(root)?;
-        let Some(baseline) = &self.baseline else {
+        let Some(output) = self.output()? else {
             return Ok(DiskPlan {
                 expected,
                 staged: None,
+                output: None,
             });
         };
         let path = self.path.with_file_name(format!(
@@ -509,7 +697,7 @@ impl DiskRevert {
         ));
         let mut file = fs::File::create_new(&path)?;
         let staged = StagedRevert(path);
-        file.write_all(baseline.as_bytes())?;
+        file.write_all(output.as_bytes())?;
         if let Some(metadata) = &expected {
             file.set_permissions(metadata.permissions())?;
         }
@@ -517,7 +705,30 @@ impl DiskRevert {
         Ok(DiskPlan {
             expected,
             staged: Some(staged),
+            output: Some(project::DiskStamp::new(&output)),
         })
+    }
+
+    fn output(&self) -> io::Result<Option<Cow<'_, str>>> {
+        let Some((file, ids)) = &self.selection else {
+            return Ok(self.baseline.as_deref().map(Cow::Borrowed));
+        };
+        if file.hunks.iter().all(|hunk| ids.contains(&hunk.id)) {
+            return Ok(self.baseline.as_deref().map(Cow::Borrowed));
+        }
+        let mut text = file.current.to_string();
+        for hunk in file
+            .hunks
+            .iter()
+            .rev()
+            .filter(|hunk| ids.contains(&hunk.id))
+        {
+            if text.get(hunk.current_utf8.clone()).is_none() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            text.replace_range(hunk.current_utf8.clone(), &hunk.baseline_removed);
+        }
+        Ok(Some(Cow::Owned(text)))
     }
 
     fn publish(
@@ -592,6 +803,66 @@ pub(super) fn same_disk_file(first: &fs::Metadata, second: &fs::Metadata) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[::core::prelude::v1::test]
+    fn band_links_deduplicate_and_partial_disk_revert_pins_both_snapshots() -> io::Result<()> {
+        let tmp = Temp::new();
+        let path = tmp.0.join("include.typ");
+        let baseline = "旧 A\nspacer\n旧 B\nspacer\n旧 C\n";
+        let current = "新 A\nspacer\n新 B\nspacer\n新 C\n";
+        fs::write(&path, current)?;
+        let snapshot =
+            |text| BTreeMap::from([(path.clone(), checkpoint::DiskText::Text(Arc::from(text)))]);
+        let mut model = Model::default();
+        model.start(snapshot(baseline), BTreeMap::new());
+        model.observe(snapshot(current));
+        let published = model.row_refs();
+        let file = &published[&path];
+        let link = |index: usize| BandHunkLink {
+            path: path.clone(),
+            hunk_id: file.hunks[index].id,
+            line_hint_utf8: file.hunks[index].current_utf8.start,
+        };
+        let links = [link(2), link(0), link(2)];
+        let rows = linked_rows(&published, &links).expect("valid links");
+        assert_eq!(
+            rows[&path].1,
+            BTreeSet::from([link(0).hunk_id, link(2).hunk_id])
+        );
+        assert!(linked_rows(&published, &[]).is_none());
+        let mut stale = link(0);
+        stale.line_hint_utf8 += 1;
+        assert!(linked_rows(&published, &[link(2), stale]).is_none());
+        let mut unknown_path = link(0);
+        unknown_path.path.set_file_name("wrong.typ");
+        assert!(linked_rows(&published, &[link(2), unknown_path]).is_none());
+        let mut unknown_id = link(0);
+        unknown_id.hunk_id = u64::MAX;
+        assert!(linked_rows(&published, &[link(2), unknown_id]).is_none());
+
+        let edit = DiskRevert {
+            path: path.clone(),
+            current: Some(file.current.clone()),
+            baseline: file.baseline.clone(),
+            selection: Some(rows[&path].clone()),
+        };
+        assert!(edit.matches(file));
+        let mut stale = file.as_ref().clone();
+        stale.current = Arc::from(current);
+        assert!(!edit.matches(&stale));
+        stale.current = file.current.clone();
+        stale.baseline = Some(Arc::from(baseline));
+        assert!(!edit.matches(&stale));
+
+        let staged = edit.stage(&tmp.0)?;
+        edit.publish(&tmp.0, staged, || Ok(()))?;
+        assert_eq!(
+            fs::read_to_string(path)?,
+            "旧 A\nspacer\n新 B\nspacer\n旧 C\n"
+        );
+        Ok(())
+    }
     use crate::shell::tests::Temp;
     #[cfg(windows)]
     use std::cell::Cell;
@@ -618,6 +889,7 @@ mod tests {
                 path: path.clone(),
                 current: Some(Arc::from("agent")),
                 baseline: baseline.map(Arc::from),
+                selection: None,
             };
             let plan = edit.stage(&tmp.0)?;
             let lock = Cell::new(Some(deny_delete(&path)?));
@@ -652,6 +924,7 @@ mod tests {
             path: path.clone(),
             current: Some(Arc::from("agent")),
             baseline: Some(Arc::from("base")),
+            selection: None,
         };
         let plan = edit.stage(&tmp.0)?;
         let lock = deny_delete(&path)?;
@@ -684,6 +957,7 @@ mod tests {
             path: path.clone(),
             current: Some(Arc::from("agent")),
             baseline: Some(Arc::from("base")),
+            selection: None,
         };
         let plan = edit.stage(&tmp.0)?;
         let lock = Cell::new(Some(deny_delete(&path)?));
@@ -721,6 +995,7 @@ mod tests {
                 path: path.clone(),
                 current: before.map(Arc::from),
                 baseline: after.map(Arc::from),
+                selection: None,
             };
             let staged = edit.stage(&tmp.0)?;
             fs::write(&path, replacement)?;
@@ -745,6 +1020,7 @@ mod tests {
                 path: path.clone(),
                 current: before.map(Arc::from),
                 baseline: after.map(Arc::from),
+                selection: None,
             };
             let stage = edit.stage(&tmp.0)?;
             edit.publish(&tmp.0, stage, || Ok(()))?;

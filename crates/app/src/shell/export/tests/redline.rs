@@ -1,7 +1,10 @@
 use super::super::*;
 use crate::shell::tests::{Temp, WORKFLOW, project_window, wait};
 use std::{fs, prelude::v1::test};
+use typeditor_core::{diff::PageBand, vfs::OverlayWorld};
+use typeditor_preview::{DiffOverlayBanner, VisualDiffInput};
 use typst::layout::{Frame, FrameItem};
+use typst::visualize::{Color, Paint};
 
 const SAVED: &str = "Baseline";
 const EDITED: &str = "Working";
@@ -35,27 +38,54 @@ fn live(visual: &mut VisualTestContext, shell: &Entity<Workbench>) -> Arc<BuildP
     publication
 }
 
-fn redline(visual: &mut VisualTestContext, shell: &Entity<Workbench>) -> Arc<PreviewSnapshot> {
+fn comparison(visual: &mut VisualTestContext, shell: &Entity<Workbench>) -> VisualDiffInput {
     visual.update(|_, cx| {
         let s = shell.read(cx);
         assert!(s.session.diff.active());
         assert!(s.diff_available(K::ExitDiff, cx));
-        s.session
+        let displayed = s
+            .session
             .canvas
             .as_ref()
             .expect("canvas")
             .read(cx)
             .overlay_snapshot()
-            .expect("compiled redline")
+            .expect("displayed After");
+        let input = s.session.diff.visual_input().expect("visual comparison");
+        assert!(Arc::ptr_eq(&displayed, &input.after));
+        assert!(input.plan.added_marks > 0);
+        assert!(input.plan.deleted_marks > 0);
+        assert!(input.plan.change_count > 0);
+        let mut marked_before = false;
+        let mut marked_after = false;
+        for band in input.plan.pages.iter().flat_map(|page| &page.bands) {
+            if let PageBand::Change {
+                before,
+                after,
+                hunks,
+                ..
+            } = band
+            {
+                assert!(hunks.is_empty(), "manual comparison has review links");
+                marked_before |= before.as_ref().is_some_and(|slice| !slice.marks.is_empty());
+                marked_after |= after.as_ref().is_some_and(|slice| !slice.marks.is_empty());
+            }
+        }
+        assert!(marked_before && marked_after);
+        input.clone()
     })
 }
 
 fn rendered_text(snapshot: &PreviewSnapshot) -> String {
-    fn collect(frame: &Frame, text: &mut String) {
+    rendered_text_matching(snapshot, |_| true)
+}
+
+fn rendered_text_matching(snapshot: &PreviewSnapshot, matches: impl Fn(&Paint) -> bool) -> String {
+    fn collect(frame: &Frame, matches: &impl Fn(&Paint) -> bool, text: &mut String) {
         for (_, item) in frame.items() {
             match item {
-                FrameItem::Text(run) => text.push_str(&run.text),
-                FrameItem::Group(group) => collect(&group.frame, text),
+                FrameItem::Text(run) if matches(&run.fill) => text.push_str(&run.text),
+                FrameItem::Group(group) => collect(&group.frame, matches, text),
                 _ => {}
             }
         }
@@ -63,9 +93,30 @@ fn rendered_text(snapshot: &PreviewSnapshot) -> String {
 
     let mut text = String::new();
     for page in snapshot.doc.pages() {
-        collect(&page.frame, &mut text);
+        collect(&page.frame, &matches, &mut text);
     }
     text
+}
+
+fn assert_clean(input: &VisualDiffInput, before: &str, after: &str, build: BuildId) {
+    for (snapshot, expected) in [(&input.before, before), (&input.after, after)] {
+        assert_eq!(snapshot.id, build);
+        assert_eq!(rendered_text(snapshot).trim(), expected);
+        assert_eq!(
+            rendered_text_matching(snapshot, |fill| *fill == Paint::Solid(Color::BLACK)).trim(),
+            expected
+        );
+    }
+}
+
+fn assert_marked(marked: &PreviewSnapshot, before: &str, after: &str) {
+    for (expected, (r, g, b)) in [(before, (0x9f, 0x2d, 0x2d)), (after, (0x18, 0x5c, 0x34))] {
+        let fill = Paint::Solid(Color::from_u8(r, g, b, 0xff));
+        assert_eq!(
+            rendered_text_matching(marked, |paint| paint == &fill),
+            expected
+        );
+    }
 }
 
 fn click(visual: &mut VisualTestContext, selector: &'static str) {
@@ -74,6 +125,29 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
         .unwrap_or_else(|| panic!("missing {selector}"));
     visual.simulate_click(bounds.center(), Default::default());
     visual.run_until_parked();
+}
+
+fn finish_pdf(visual: &mut VisualTestContext, shell: &Entity<Workbench>, output: &Path) {
+    visual.update(|_, cx| {
+        let export = &shell.read(cx).session.export;
+        let job = export.running.as_ref().expect("submitted export job");
+        let mut select = crossbeam_channel::Select::new();
+        select.recv(&job.handle.result);
+        select
+            .ready_timeout(Duration::from_secs(30))
+            .expect("PDF worker completed");
+    });
+    change(visual, shell, |s, w, cx| {
+        s.poll_export(w, cx);
+        assert!(matches!(
+            &s.session.export.outcome,
+            Some(ExportOutcome::Completed { files }) if files.len() == 1 && files[0] == output
+        ));
+        s.dismiss(w, cx);
+    });
+    let pdf = fs::read(output).expect("exported redline PDF");
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(pdf.ends_with(b"%%EOF") || pdf.ends_with(b"%%EOF\n"));
 }
 
 fn assert_live(
@@ -117,7 +191,7 @@ fn assert_exited(visual: &mut VisualTestContext, shell: &Entity<Workbench>, live
 }
 
 #[test]
-fn compare_saved_rediffs_live_text_and_exports_the_displayed_snapshot() {
+fn compare_saved_rediffs_clean_pages_and_exports_marked_text() {
     let _lane = WORKFLOW.lock();
     let (temp, app, mut visual, shell) = project_window(SAVED);
     let path = temp.0.join("main.typ");
@@ -135,11 +209,10 @@ fn compare_saved_rediffs_live_text_and_exports_the_displayed_snapshot() {
         assert!(s.diff_available(K::CompareSaved, cx));
         s.command(K::CompareSaved, w, cx);
     });
-    let first = redline(&mut visual, &shell);
+    let first = comparison(&mut visual, &shell);
     assert!(visual.debug_bounds("preview-overlay-banner").is_some());
     visual.update(|_, cx| assert!(shell.read(cx).preview_shown()));
-    let text = rendered_text(&first);
-    assert!(text.contains(SAVED) && text.contains(EDITED), "{text:?}");
+    assert_clean(&first, SAVED, EDITED, initial_live.id);
     assert_live(&mut visual, &shell, &initial_live, EDITED);
 
     replace(&mut visual, &shell, EDITED, SUPERSEDED);
@@ -147,19 +220,17 @@ fn compare_saved_rediffs_live_text_and_exports_the_displayed_snapshot() {
     // The rediff timer is 300 ms on GPUI's controllable clock.
     visual.executor().advance_clock(Duration::from_millis(299));
     visual.run_until_parked();
-    assert!(Arc::ptr_eq(&first, &redline(&mut visual, &shell)));
+    let pending = comparison(&mut visual, &shell);
+    assert!(Arc::ptr_eq(&first.before, &pending.before));
+    assert!(Arc::ptr_eq(&first.after, &pending.after));
+    assert!(Arc::ptr_eq(&first.plan, &pending.plan));
     let latest_live = live(&mut visual, &shell);
     visual.executor().advance_clock(Duration::from_millis(1));
     visual.run_until_parked();
-    let latest = redline(&mut visual, &shell);
-    assert!(latest.sequence > first.sequence);
-    assert_eq!(latest.id, latest_live.id);
-    let text = rendered_text(&latest);
-    assert!(text.contains(SAVED) && text.contains(FINAL), "{text:?}");
-    assert!(
-        !text.contains(SUPERSEDED) && !text.contains(EDITED),
-        "{text:?}"
-    );
+    let latest = comparison(&mut visual, &shell);
+    assert!(latest.after.sequence > first.after.sequence);
+    assert_clean(&latest, SAVED, FINAL, latest_live.id);
+    visual.update(|_, cx| assert!(shell.read(cx).session.export.marked.is_none()));
     assert_live(&mut visual, &shell, &latest_live, FINAL);
     assert_eq!(fs::read_to_string(&path).expect("saved baseline"), SAVED);
 
@@ -171,7 +242,18 @@ fn compare_saved_rediffs_live_text_and_exports_the_displayed_snapshot() {
         let e = &s.session.export;
         assert_eq!(e.path, output);
         let bound = e.overlay.as_ref().and_then(std::sync::Weak::upgrade);
-        assert!(Arc::ptr_eq(&bound.expect("bound overlay"), &latest));
+        assert!(Arc::ptr_eq(&bound.expect("bound overlay"), &latest.after));
+        let marked = e.marked.as_ref().expect("marked PDF snapshot");
+        assert!(!Arc::ptr_eq(marked, &latest.after));
+        assert_eq!(marked.id, latest.after.id);
+        let request = s.export_request(cx).expect("ready marked PDF request");
+        assert!(Arc::ptr_eq(&request.snapshot, marked));
+        assert_marked(marked, SAVED, FINAL);
+        let text = rendered_text(marked);
+        assert!(
+            !text.contains(SUPERSEDED) && !text.contains(EDITED),
+            "{text:?}"
+        );
         s.submit_export(w, cx);
     });
     change(&mut visual, &shell, |s, w, cx| {
@@ -184,28 +266,85 @@ fn compare_saved_rediffs_live_text_and_exports_the_displayed_snapshot() {
         );
         s.submit_export(w, cx);
     });
-    visual.update(|_, cx| {
-        let export = &shell.read(cx).session.export;
-        let job = export.running.as_ref().expect("confirmed export job");
-        let mut select = crossbeam_channel::Select::new();
-        select.recv(&job.handle.result);
-        select
-            .ready_timeout(Duration::from_secs(30))
-            .expect("PDF worker completed");
-    });
-    change(&mut visual, &shell, |s, w, cx| {
-        s.poll_export(w, cx);
-        assert!(matches!(
-            &s.session.export.outcome,
-            Some(ExportOutcome::Completed { files }) if files.as_slice() == std::slice::from_ref(&output)
-        ));
-        s.dismiss(w, cx);
-    });
-    let pdf = fs::read(&output).expect("exported redline PDF");
-    assert!(pdf.starts_with(b"%PDF-") && pdf.len() > b"%PDF-".len());
+    finish_pdf(&mut visual, &shell, &output);
     click(&mut visual, "preview-overlay-exit");
     assert_exited(&mut visual, &shell, latest_live.id);
     assert_live(&mut visual, &shell, &latest_live, FINAL);
+    app.quit();
+}
+
+#[test]
+fn export_retries_with_excerpts_when_the_document_rejects_inline_highlight() {
+    let _lane = WORKFLOW.lock();
+    let rule = "#show highlight: it => panic(\"reserved for this template\")";
+    let saved = format!("{rule}\n{SAVED}");
+    let edited = format!("{rule}\n{EDITED}");
+    let (temp, app, mut visual, shell) = project_window(&saved);
+    change(&mut visual, &shell, |s, _, _| s.settings.auto_save = false);
+    replace(&mut visual, &shell, &saved, &edited);
+    let current = live(&mut visual, &shell);
+    assert_eq!(current.outcome, CompileOutcome::Success);
+
+    let (compiler, base, id) = visual.update(|_, cx| {
+        let project = shell.read(cx).session.project.as_ref().expect("project");
+        (
+            project.compiler.clone(),
+            project.vfs.freeze_latest(),
+            project.vfs.main(),
+        )
+    });
+    let inline = typeditor_core::diff::redline(&saved, &edited);
+    let world = OverlayWorld::new(
+        base,
+        [(id, typst_syntax::Source::new(id, inline.typst_source))].into(),
+        None,
+    );
+    let rejected = compiler
+        .compile_overlay(Arc::new(world), 0)
+        .expect("inline comparison diagnostics");
+    assert!(rejected.snapshot.is_none());
+    assert!(
+        rejected
+            .diagnostics
+            .iter()
+            .any(|item| item.message.contains("reserved for this template")),
+        "{:?}",
+        rejected.diagnostics
+    );
+
+    change(&mut visual, &shell, |s, w, cx| s.compare_saved(w, cx));
+    let clean = comparison(&mut visual, &shell);
+    assert_clean(&clean, SAVED, EDITED, current.id);
+    assert!(visual.debug_bounds("preview-overlay-banner").is_some());
+    let output = temp.0.join("main-diff.pdf");
+    click(&mut visual, "preview-overlay-export");
+    change(&mut visual, &shell, |s, w, cx| {
+        assert!(matches!(s.overlay.modal, Some(Modal::Export)));
+        let e = &s.session.export;
+        assert_eq!(e.path, output);
+        let bound = e.overlay.as_ref().and_then(std::sync::Weak::upgrade);
+        assert!(Arc::ptr_eq(&bound.expect("bound After"), &clean.after));
+        let marked = e
+            .marked
+            .as_ref()
+            .expect("automatic excerpt retry succeeded");
+        let request = s.export_request(cx).expect("ready excerpt PDF request");
+        assert!(Arc::ptr_eq(&request.snapshot, marked));
+        assert_marked(marked, SAVED, EDITED);
+        assert_eq!(
+            rendered_text_matching(marked, |fill| *fill == Paint::Solid(Color::BLACK)).trim(),
+            EDITED
+        );
+        s.submit_export(w, cx);
+    });
+    finish_pdf(&mut visual, &shell, &output);
+    let still_clean = comparison(&mut visual, &shell);
+    assert!(Arc::ptr_eq(&still_clean.before, &clean.before));
+    assert!(Arc::ptr_eq(&still_clean.after, &clean.after));
+    assert_eq!(
+        fs::read_to_string(temp.0.join("main.typ")).expect("saved baseline"),
+        saved
+    );
     app.quit();
 }
 
@@ -220,6 +359,16 @@ fn invalid_baseline_and_failed_compile_do_not_replace_the_live_canvas() {
     assert_exited(&mut visual, &shell, before.id);
 
     let broken = "#assert(false)";
+    let broken_baseline = temp.0.join("broken.typ");
+    fs::write(&broken_baseline, broken).expect("broken Before source");
+    change(&mut visual, &shell, |s, w, cx| {
+        s.start_diff(broken_baseline, w, cx)
+    });
+    visual.update(|_, cx| assert_eq!(shell.read(cx).overlay.notice, Some(K::DiffFailed)));
+    assert_exited(&mut visual, &shell, before.id);
+    assert_live(&mut visual, &shell, &before, SAVED);
+    assert!(visual.debug_bounds("preview-overlay-export").is_none());
+
     change(&mut visual, &shell, |s, _, _| s.settings.auto_save = false);
     replace(&mut visual, &shell, SAVED, broken);
     let failure = live(&mut visual, &shell);
@@ -248,13 +397,70 @@ fn invalid_baseline_and_failed_compile_do_not_replace_the_live_canvas() {
 }
 
 #[test]
+fn legacy_overlay_toolbar_exports_its_snapshot_without_an_active_comparison() {
+    let _lane = WORKFLOW.lock();
+    let (temp, app, mut visual, shell) = project_window(SAVED);
+    let original = live(&mut visual, &shell);
+    let overlay = original.last_success.as_ref().expect("original snapshot");
+    change(&mut visual, &shell, |s, _, _| s.settings.auto_save = false);
+    replace(&mut visual, &shell, SAVED, EDITED);
+    let current = live(&mut visual, &shell);
+    assert_ne!(original.id, current.id);
+    change(&mut visual, &shell, |s, w, cx| {
+        assert!(!s.session.diff.active());
+        if !s.preview_shown() {
+            s.show_preview(w, cx);
+        }
+        let canvas = s.session.canvas.as_ref().expect("canvas");
+        canvas.update(cx, |canvas, cx| {
+            canvas.enter_overlay(
+                overlay.clone(),
+                DiffOverlayBanner {
+                    title: "Legacy overlay".into(),
+                    added_label: "+1".into(),
+                    deleted_label: "-1".into(),
+                    export_pdf_label: "Export PDF".into(),
+                    exit_label: "Exit comparison".into(),
+                    compiling: false,
+                },
+                cx,
+            );
+        });
+    });
+    assert!(visual.debug_bounds("preview-overlay-banner").is_some());
+    click(&mut visual, "preview-overlay-export");
+    let output = temp.0.join("main-diff.pdf");
+    change(&mut visual, &shell, |s, w, cx| {
+        assert!(!s.session.diff.active());
+        assert!(matches!(s.overlay.modal, Some(Modal::Export)));
+        let e = &s.session.export;
+        assert!(e.marked.is_none());
+        let bound = e.overlay.as_ref().and_then(std::sync::Weak::upgrade);
+        assert!(Arc::ptr_eq(&bound.expect("bound legacy overlay"), overlay));
+        let request = s.export_request(cx).expect("ready legacy PDF request");
+        assert!(Arc::ptr_eq(&request.snapshot, overlay));
+        assert_eq!(rendered_text(&request.snapshot).trim(), SAVED);
+        assert_eq!(request.output_path, output);
+        s.submit_export(w, cx);
+    });
+    finish_pdf(&mut visual, &shell, &output);
+    click(&mut visual, "preview-overlay-exit");
+    assert_exited(&mut visual, &shell, current.id);
+    assert_live(&mut visual, &shell, &current, EDITED);
+    app.quit();
+}
+
+#[test]
 fn exiting_during_overwrite_confirmation_rejects_the_retained_snapshot() {
     let _lane = WORKFLOW.lock();
     let (temp, app, mut visual, shell) = project_window(SAVED);
     change(&mut visual, &shell, |s, _, _| s.settings.auto_save = false);
     replace(&mut visual, &shell, SAVED, EDITED);
+    let current = live(&mut visual, &shell);
     change(&mut visual, &shell, |s, w, cx| s.compare_saved(w, cx));
-    let retained = redline(&mut visual, &shell);
+    let input = comparison(&mut visual, &shell);
+    assert_clean(&input, SAVED, EDITED, current.id);
+    let retained = input.after;
 
     let output = temp.0.join("main-diff.pdf");
     let existing = b"existing export";
@@ -263,7 +469,10 @@ fn exiting_during_overwrite_confirmation_rejects_the_retained_snapshot() {
     change(&mut visual, &shell, |s, w, cx| s.submit_export(w, cx));
 
     replace(&mut visual, &shell, EDITED, FINAL);
-    assert!(Arc::ptr_eq(&retained, &redline(&mut visual, &shell)));
+    assert!(Arc::ptr_eq(
+        &retained,
+        &comparison(&mut visual, &shell).after
+    ));
     change(&mut visual, &shell, |s, w, cx| {
         let e = &s.session.export;
         assert!(matches!(s.overlay.modal, Some(Modal::Export)));
@@ -283,6 +492,7 @@ fn exiting_during_overwrite_confirmation_rejects_the_retained_snapshot() {
             &lease.upgrade().expect("retained snapshot"),
             &retained
         ));
+        assert!(e.marked.is_none());
         assert!(!e.busy());
         assert!(e.outcome.is_none());
         s.dismiss(w, cx);
@@ -301,6 +511,70 @@ fn exiting_during_overwrite_confirmation_rejects_the_retained_snapshot() {
 }
 
 #[test]
+fn cancelling_pdf_preparation_leaves_a_fresh_export_untouched() {
+    let _lane = WORKFLOW.lock();
+    let (temp, app, mut visual, shell) = project_window(SAVED);
+    change(&mut visual, &shell, |s, _, _| s.settings.auto_save = false);
+    replace(&mut visual, &shell, SAVED, EDITED);
+    let current = live(&mut visual, &shell);
+    change(&mut visual, &shell, |s, w, cx| s.compare_saved(w, cx));
+    let clean = comparison(&mut visual, &shell);
+    assert_clean(&clean, SAVED, EDITED, current.id);
+    let output = temp.0.join("main-diff.pdf");
+    let regular_output = temp.0.join("main.pdf");
+
+    // Cancel, dismiss and replace the modal before the worker callback can run.
+    let regular_serial = visual.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.export_diff_pdf(w, cx);
+            assert!(matches!(s.overlay.modal, Some(Modal::Export)));
+            let e = &mut s.session.export;
+            assert!(e.checking);
+            assert!(e.marked.is_none());
+            let job = e.preparing_diff.clone().expect("preparation started");
+            e.cancel();
+            assert!(job.load(std::sync::atomic::Ordering::Relaxed));
+            s.dismiss(w, cx);
+            s.start_export(s.settings.pdf(), PageRangeSpec::All, w, cx);
+            s.session.export.serial
+        })
+    });
+    visual.run_until_parked();
+    change(&mut visual, &shell, |s, w, cx| {
+        assert!(matches!(s.overlay.modal, Some(Modal::Export)));
+        assert_eq!(s.overlay.notice, None);
+        let e = &s.session.export;
+        assert_eq!(e.serial, regular_serial);
+        assert_eq!(e.path, regular_output);
+        assert!(e.overlay.is_none() && e.marked.is_none());
+        assert!(!e.busy());
+        assert!(e.outcome.is_none());
+        assert!(!output.exists());
+        s.dismiss(w, cx);
+    });
+
+    click(&mut visual, "preview-overlay-export");
+    change(&mut visual, &shell, |s, w, cx| {
+        let e = &s.session.export;
+        assert!(e.serial > regular_serial);
+        assert_eq!(e.path, output);
+        let bound = e.overlay.as_ref().and_then(std::sync::Weak::upgrade);
+        assert!(Arc::ptr_eq(
+            &bound.expect("fresh After lease"),
+            &clean.after
+        ));
+        let marked = e.marked.as_ref().expect("fresh marked PDF");
+        let request = s.export_request(cx).expect("fresh PDF request");
+        assert!(Arc::ptr_eq(&request.snapshot, marked));
+        assert_marked(marked, SAVED, EDITED);
+        s.submit_export(w, cx);
+    });
+    finish_pdf(&mut visual, &shell, &output);
+    assert!(!regular_output.exists());
+    app.quit();
+}
+
+#[test]
 fn comparing_a_detached_file_stays_bound_to_that_tab_until_it_closes() {
     let _lane = WORKFLOW.lock();
     let (temp, app, mut visual, shell) = project_window(EDITED);
@@ -312,7 +586,7 @@ fn comparing_a_detached_file_stays_bound_to_that_tab_until_it_closes() {
     });
     let selected = visual.update(|_, cx| {
         let tab = shell.read(cx).active().expect("detached tab");
-        assert_eq!(tab.path, temp.0.join(detached));
+        assert_eq!(tab.path, temp.0.join(&detached));
         tab.id
     });
     let initial_live = live(&mut visual, &shell);
@@ -327,19 +601,36 @@ fn comparing_a_detached_file_stays_bound_to_that_tab_until_it_closes() {
     change(&mut visual, &shell, |s, w, cx| {
         s.start_diff(baseline, w, cx)
     });
-    let snapshot = redline(&mut visual, &shell);
-    assert!(snapshot.source_map.contains_key(&selected));
-    let text = rendered_text(&snapshot);
-    assert!(
-        text.contains("Previous") && text.contains("Nested"),
-        "{text:?}"
-    );
-    assert!(!text.contains(EDITED), "{text:?}");
+    let input = comparison(&mut visual, &shell);
+    assert_clean(&input, "Previous", "Nested", initial_live.id);
+    let live_sources = &initial_live
+        .last_success
+        .as_ref()
+        .expect("live snapshot")
+        .source_map;
+    for snapshot in [&input.before, &input.after] {
+        assert_eq!(
+            snapshot
+                .source_map
+                .get(&selected)
+                .expect("detached entry")
+                .path,
+            temp.0.join(&detached)
+        );
+        assert!(
+            live_sources
+                .keys()
+                .all(|id| !snapshot.source_map.contains_key(id))
+        );
+    }
 
     change(&mut visual, &shell, |s, w, cx| {
         s.navigate("main.typ".into(), None, w, cx)
     });
-    assert!(Arc::ptr_eq(&snapshot, &redline(&mut visual, &shell)));
+    assert!(Arc::ptr_eq(
+        &input.after,
+        &comparison(&mut visual, &shell).after
+    ));
     change(&mut visual, &shell, |s, w, cx| {
         s.close_selected(TabId::Text(selected), w, cx)
     });
@@ -359,7 +650,12 @@ fn switching_projects_clears_the_active_diff_and_ignores_a_late_result() {
         assert!(s.diff_available(K::CompareFile, cx));
         s.start_diff(baseline.clone(), w, cx);
     });
-    assert!(rendered_text(&redline(&mut visual, &shell)).contains(SAVED));
+    assert_clean(
+        &comparison(&mut visual, &shell),
+        SAVED,
+        EDITED,
+        first_live.id,
+    );
     change(&mut visual, &shell, |s, w, cx| {
         s.command(K::ExitDiff, w, cx)
     });
@@ -367,7 +663,12 @@ fn switching_projects_clears_the_active_diff_and_ignores_a_late_result() {
     change(&mut visual, &shell, |s, w, cx| {
         s.start_diff(baseline, w, cx)
     });
-    assert!(rendered_text(&redline(&mut visual, &shell)).contains(SAVED));
+    assert_clean(
+        &comparison(&mut visual, &shell),
+        SAVED,
+        EDITED,
+        first_live.id,
+    );
 
     let next = Temp::new();
     let main = next.0.join("main.typ");

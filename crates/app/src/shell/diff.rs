@@ -4,17 +4,24 @@ use super::*;
 use std::{
     borrow::Cow,
     io::{self, Read},
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 #[cfg(feature = "desktop")]
 use typeditor_core::{
-    diff::{DiffStats, redline},
+    compiler::OverlayCompileOutput,
+    diff::{
+        DiffStats, FrameDiffPlan, RedlineDiff, SourceHunkRef, frame_diff, redline,
+        redline_excerpt_fallback,
+    },
     vfs::OverlayWorld,
 };
 #[cfg(feature = "desktop")]
-use typeditor_preview::DiffOverlayBanner;
+use typeditor_preview::{DiffOverlayBanner, VisualDiffInput};
 #[cfg(feature = "desktop")]
-use typst_syntax::Source;
+use typst::WorldExt;
+#[cfg(feature = "desktop")]
+use typst_syntax::{Source, Span};
 
 #[derive(Default)]
 pub(super) struct Diff {
@@ -34,6 +41,10 @@ pub(super) struct Diff {
     dismissed_ai_redline: bool,
     #[cfg(feature = "desktop")]
     picker: Option<(u64, Task<()>)>,
+    #[cfg(feature = "desktop")]
+    ready: Option<ReadyDiff>,
+    #[cfg(all(test, feature = "desktop"))]
+    visual_input: Option<VisualDiffInput>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -70,6 +81,14 @@ struct AiSource {
     path: PathBuf,
     baseline: Option<Arc<str>>,
     current: Arc<str>,
+    hunks: Vec<HunkRange>,
+}
+
+#[cfg(feature = "desktop")]
+struct HunkRange {
+    id: u64,
+    current: Range<usize>,
+    removed_bytes: usize,
 }
 
 #[cfg(feature = "desktop")]
@@ -83,9 +102,36 @@ enum DiffInput {
 }
 
 #[cfg(feature = "desktop")]
-type DiffResult = Result<(Arc<PreviewSnapshot>, DiffStats), String>;
+struct CompiledDiff {
+    before: Arc<PreviewSnapshot>,
+    after: Arc<PreviewSnapshot>,
+    plan: FrameDiffPlan,
+    root: Option<FileId>,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Copy)]
+struct ReadyDiff {
+    generation: u64,
+    root: Option<FileId>,
+    revision: Option<(FileId, FileRev)>,
+}
 
 impl Diff {
+    #[cfg(all(test, feature = "desktop"))]
+    pub(in crate::shell) fn visual_input(&self) -> Option<&VisualDiffInput> {
+        self.visual_input.as_ref()
+    }
+
+    #[cfg(feature = "desktop")]
+    fn drop_visual_input(&mut self, _cx: &mut Cx) {
+        self.ready = None;
+        #[cfg(test)]
+        if let Some(input) = self.visual_input.take() {
+            retire(input, _cx);
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         #[cfg(feature = "desktop")]
         {
@@ -98,6 +144,7 @@ impl Diff {
     #[cfg(feature = "desktop")]
     fn cancel(&mut self, cx: &mut Cx) {
         self.generation += 1;
+        self.drop_visual_input(cx);
         self.debounce = None;
         self.ai_deferred = false;
         if let Some(job) = &self.running {
@@ -321,10 +368,7 @@ impl Workbench {
             *stats = None;
             self.invalidate_diff();
             self.session.diff.debounce = None;
-            // The old overlay is also the marked-up PDF export source.
-            if let Some(canvas) = &self.session.canvas {
-                canvas.update(cx, |v, cx| v.exit_overlay(cx));
-            }
+            self.drop_diff_overlay(cx);
         }
         #[cfg(not(feature = "desktop"))]
         let _ = cx;
@@ -352,15 +396,21 @@ impl Workbench {
 
     fn clear_diff(&mut self, cx: &mut Cx) {
         self.session.diff.cancel(cx);
+        self.drop_diff_overlay(cx);
+        if self.overlay.notice == Some(K::DiffFailed) {
+            self.overlay.notice = None;
+        }
+        cx.notify();
+    }
+
+    fn drop_diff_overlay(&mut self, cx: &mut Cx) {
+        self.session.diff.drop_visual_input(cx);
+        self.release_marked_export(cx);
         if let Some(canvas) = &self.session.canvas
             && canvas.read(cx).is_overlay_active()
         {
             canvas.update(cx, |v, cx| v.exit_overlay(cx));
         }
-        if self.overlay.notice == Some(K::DiffFailed) {
-            self.overlay.notice = None;
-        }
-        cx.notify();
     }
 
     fn replace_diff(&mut self, kind: ComparisonKind, cx: &mut Cx) {
@@ -461,6 +511,7 @@ impl Workbench {
     }
 
     fn invalidate_diff(&mut self) {
+        self.cancel_diff_export_preparation();
         let diff = &mut self.session.diff;
         if !matches!(
             diff.comparison,
@@ -499,83 +550,48 @@ impl Workbench {
         diff.running = Some(job.clone());
         let generation = diff.generation;
         let session_token = diff.session_token;
-        let (input, revision) = match &active.kind {
-            ComparisonKind::Manual { id, baseline, .. } => {
-                let id = *id;
-                let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id) else {
-                    diff.running = None;
-                    self.exit_diff(cx);
-                    return;
-                };
-                let baseline = match baseline {
-                    Baseline::Frozen(text) => text.clone(),
-                    Baseline::Disk(path) => {
-                        let path = path.clone();
-                        work(
-                            w,
-                            cx,
-                            move || {
-                                (!cancelled.load(Ordering::Relaxed)).then(|| read_baseline(&path))
-                            },
-                            move |s, result, w, cx| {
-                                if !s.session.diff.finish_job(&job) {
-                                    retire(result, cx);
-                                    return;
-                                }
-                                if s.session.diff.session_token == session_token
-                                    && let Some(Comparison {
-                                        kind: ComparisonKind::Manual { baseline, .. },
-                                        ..
-                                    }) = &mut s.session.diff.comparison
-                                {
-                                    match result {
-                                        Some(Ok(text)) => *baseline = Baseline::Frozen(text),
-                                        Some(Err(error)) => {
-                                            s.exit_diff(cx);
-                                            s.notify_error(K::DiffFailed, error, cx);
-                                            return;
-                                        }
-                                        None => {}
-                                    }
-                                } else {
-                                    retire(result, cx);
-                                }
-                                s.run_diff(w, cx);
-                            },
-                        );
+        if let ComparisonKind::Manual {
+            baseline: Baseline::Disk(path),
+            ..
+        } = &active.kind
+        {
+            let path = path.clone();
+            work(
+                w,
+                cx,
+                move || (!cancelled.load(Ordering::Relaxed)).then(|| read_baseline(&path)),
+                move |s, result, w, cx| {
+                    if !s.session.diff.finish_job(&job) {
+                        retire(result, cx);
                         return;
                     }
-                };
-                let view = tab.view.read(cx);
-                (
-                    DiffInput::Manual {
-                        id,
-                        baseline,
-                        current: view.snapshot(),
-                    },
-                    Some((id, view.revision())),
-                )
-            }
-            ComparisonKind::Ai => {
-                let sources: Vec<_> = self
-                    .session
-                    .ai_changes
-                    .files
-                    .iter()
-                    .filter(|(path, _)| project::is_typ(path))
-                    .map(|(path, file)| AiSource {
-                        path: path.clone(),
-                        baseline: file.baseline.clone(),
-                        current: file.current.clone(),
-                    })
-                    .collect();
-                if sources.is_empty() {
-                    diff.running = None;
-                    self.clear_diff(cx);
-                    return;
-                }
-                (DiffInput::Ai(sources), None)
-            }
+                    if s.session.diff.session_token == session_token
+                        && let Some(Comparison {
+                            kind: ComparisonKind::Manual { baseline, .. },
+                            ..
+                        }) = &mut s.session.diff.comparison
+                    {
+                        match result {
+                            Some(Ok(text)) => *baseline = Baseline::Frozen(text),
+                            Some(Err(error)) => {
+                                s.exit_diff(cx);
+                                s.notify_error(K::DiffFailed, error, cx);
+                                return;
+                            }
+                            None => {}
+                        }
+                    } else {
+                        retire(result, cx);
+                    }
+                    s.run_diff(w, cx);
+                },
+            );
+            return;
+        }
+        let Some((input, revision)) = self.diff_input(true, cx) else {
+            self.session.diff.running = None;
+            self.clear_diff(cx);
+            return;
         };
         let vfs = p.vfs.clone();
         let starting_build = vfs.build_id();
@@ -583,7 +599,16 @@ impl Workbench {
         work(
             w,
             cx,
-            move || compile_diff(input, &vfs, &compiler, generation, &cancelled),
+            move || {
+                compile_diff(
+                    input,
+                    &vfs,
+                    &compiler,
+                    starting_build,
+                    generation,
+                    &cancelled,
+                )
+            },
             move |s, output, w, cx| {
                 if !s.session.diff.finish_job(&job) {
                     retire(output, cx);
@@ -605,13 +630,7 @@ impl Workbench {
                     return;
                 }
                 if build != starting_build
-                    || revision.is_some_and(|(id, rev)| {
-                        s.session
-                            .tabs
-                            .iter()
-                            .find(|tab| tab.id == id)
-                            .is_none_or(|tab| tab.view.read(cx).revision() != rev)
-                    })
+                    || !s.diff_revision_current(revision, cx)
                     || s.session
                         .project
                         .as_ref()
@@ -628,23 +647,193 @@ impl Workbench {
                     return;
                 };
                 match result {
-                    Ok((snapshot, stats)) => {
+                    Ok(compiled) => {
+                        let stats = DiffStats {
+                            added_units: compiled.plan.added_marks,
+                            deleted_units: compiled.plan.deleted_marks,
+                            changed_blocks: compiled.plan.change_count,
+                        };
                         active.stats = Some(stats);
-                        let banner = diff_banner(&s.tr, &active.kind, stats, false);
-                        canvas.update(cx, |v, cx| v.enter_overlay(snapshot, banner, cx));
+                        let input = VisualDiffInput {
+                            before: compiled.before,
+                            after: compiled.after,
+                            plan: Arc::new(compiled.plan),
+                            banner: diff_banner(&s.tr, &active.kind, stats, false),
+                        };
+                        s.session.diff.ready = Some(ReadyDiff {
+                            generation,
+                            root: compiled.root,
+                            revision,
+                        });
+                        #[cfg(test)]
+                        if let Some(old) = s.session.diff.visual_input.replace(input.clone()) {
+                            retire(old, cx);
+                        }
+                        canvas.update(cx, |v, cx| v.enter_visual_diff(input, cx));
                         if s.overlay.notice == Some(K::DiffFailed) {
                             s.overlay.notice = None;
                         }
                         cx.notify();
                     }
                     Err(error) => {
-                        // An established comparison can recover on the next edit.
-                        if active.stats.is_none() {
+                        if active.stats.is_some() {
+                            active.stats = None;
+                            s.drop_diff_overlay(cx);
+                        } else {
                             s.clear_diff(cx);
                         }
-                        s.update_diff_banner(false, cx);
                         s.notify_error(K::DiffFailed, error, cx);
                     }
+                }
+            },
+        );
+    }
+
+    fn diff_input(
+        &self,
+        link_hunks: bool,
+        cx: &App,
+    ) -> Option<(DiffInput, Option<(FileId, FileRev)>)> {
+        match &self.session.diff.comparison.as_ref()?.kind {
+            ComparisonKind::Manual {
+                id,
+                baseline: Baseline::Frozen(baseline),
+                ..
+            } => {
+                let view = self
+                    .session
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == *id)?
+                    .view
+                    .read(cx);
+                Some((
+                    DiffInput::Manual {
+                        id: *id,
+                        baseline: baseline.clone(),
+                        current: view.snapshot(),
+                    },
+                    Some((*id, view.revision())),
+                ))
+            }
+            ComparisonKind::Manual {
+                baseline: Baseline::Disk(_),
+                ..
+            } => None,
+            ComparisonKind::Ai => {
+                let sources: Vec<_> = self
+                    .session
+                    .ai_changes
+                    .files
+                    .iter()
+                    .filter(|(path, _)| project::is_typ(path))
+                    .map(|(path, file)| AiSource {
+                        path: path.clone(),
+                        baseline: file.baseline.clone(),
+                        current: if file.deleted {
+                            Arc::default()
+                        } else {
+                            file.current.clone()
+                        },
+                        hunks: if link_hunks {
+                            file.hunks
+                                .iter()
+                                .map(|hunk| HunkRange {
+                                    id: hunk.id,
+                                    current: hunk.current_utf8.clone(),
+                                    removed_bytes: hunk.baseline_removed.len(),
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                    .collect();
+                (!sources.is_empty()).then_some((DiffInput::Ai(sources), None))
+            }
+        }
+    }
+
+    fn diff_revision_current(&self, revision: Option<(FileId, FileRev)>, cx: &App) -> bool {
+        revision.is_none_or(|(id, rev)| {
+            self.session
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .is_some_and(|tab| tab.view.read(cx).revision() == rev)
+        })
+    }
+
+    pub(super) fn available_diff_export(&self, cx: &App) -> Option<Arc<PreviewSnapshot>> {
+        let diff = &self.session.diff;
+        let ready = diff.ready?;
+        let project = self.session.project.as_ref().filter(|p| !p.missing)?;
+        if ready.generation != diff.generation
+            || !self.diff_revision_current(ready.revision, cx)
+            || (diff.ai_active() && self.ai_review_pending())
+        {
+            return None;
+        }
+        let canvas = self.session.canvas.as_ref()?.read(cx);
+        let after = canvas.overlay_snapshot()?;
+        (canvas.visual_diff_active()
+            && after.sequence == ready.generation
+            && after.id == project.vfs.build_id())
+        .then_some(after)
+    }
+
+    pub(super) fn export_diff_pdf(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.prepare_diff_export(false, w, cx);
+    }
+
+    pub(super) fn prepare_diff_export(&mut self, renew: bool, w: &mut Window, cx: &mut Cx) {
+        if self.session.export.busy() {
+            if !renew {
+                self.show(Modal::Export, w, cx);
+            }
+            return;
+        }
+        let Some(after) = self.available_diff_export(cx) else {
+            self.notify_error(K::ReconfirmExport, "", cx);
+            return;
+        };
+        let (Some(ready), Some(project), Some((input, _))) = (
+            self.session.diff.ready,
+            self.session.project.as_ref(),
+            self.diff_input(false, cx),
+        ) else {
+            return;
+        };
+        if !project.compiler.memory_status().allow_export() {
+            self.notify_error(K::MemoryPressure, "", cx);
+            return;
+        }
+        if self.session.diff.running.is_some() {
+            return;
+        }
+        let vfs = project.vfs.clone();
+        let compiler = project.compiler.clone();
+        let build = after.id;
+        let job = Arc::new(AtomicBool::new(false));
+        let cancelled = job.clone();
+        self.session.diff.running = Some(job.clone());
+        let serial = self.begin_diff_export(&after, job.clone(), renew, w, cx);
+        work(
+            w,
+            cx,
+            move || compile_marked(input, &vfs, &compiler, build, ready, &cancelled),
+            move |s, output, w, cx| {
+                if s.session.diff.finish_job(&job) {
+                    s.finish_diff_export(serial, output, w, cx);
+                    let diff = &s.session.diff;
+                    if diff
+                        .ready
+                        .is_none_or(|ready| ready.generation != diff.generation)
+                    {
+                        s.run_diff(w, cx);
+                    }
+                } else {
+                    retire(output, cx);
                 }
             },
         );
@@ -661,106 +850,254 @@ impl Workbench {
 }
 
 #[cfg(feature = "desktop")]
+struct BoundSource<'a> {
+    id: FileId,
+    before: &'a str,
+    after: Cow<'a, str>,
+    file: Option<&'a AiSource>,
+}
+
+#[cfg(feature = "desktop")]
+impl DiffInput {
+    fn bind(&self, vfs: &Vfs, current: impl Fn() -> bool) -> Result<Vec<BoundSource<'_>>, String> {
+        match self {
+            Self::Manual {
+                id,
+                baseline,
+                current,
+            } => Ok(vec![BoundSource {
+                id: *id,
+                before: baseline,
+                after: current
+                    .as_str()
+                    .map_or_else(|| Cow::Owned(current.chunks().collect()), Cow::Borrowed),
+                file: None,
+            }]),
+            Self::Ai(files) => files
+                .iter()
+                .map(|file| {
+                    if !current() {
+                        return Err("Comparison superseded".into());
+                    }
+                    let id = vfs
+                        .file_id(&file.path)
+                        .map_err(|error| format!("{}: {error}", file.path.display()))?;
+                    Ok(BoundSource {
+                        id,
+                        before: file.baseline.as_deref().unwrap_or_default(),
+                        after: Cow::Borrowed(&file.current),
+                        file: Some(file),
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl AiSource {
+    fn append_hunks(&self, links: &mut Vec<SourceHunkRef>) -> Result<(), String> {
+        let baseline = self.baseline.as_deref().unwrap_or_default();
+        let (mut old_end, mut new_end) = (0usize, 0usize);
+        for hunk in &self.hunks {
+            let baseline_range = || {
+                // Equal byte gaps separate the edits. Advance both cursors to
+                // account for the cumulative insertion and deletion delta.
+                let gap = hunk.current.start.checked_sub(new_end)?;
+                let start = old_end.checked_add(gap)?;
+                let end = start.checked_add(hunk.removed_bytes)?;
+                baseline.get(start..end)?;
+                self.current.get(hunk.current.clone())?;
+                Some(start..end)
+            };
+            let baseline_utf8 = baseline_range().ok_or_else(|| {
+                format!("Invalid review hunk {} in {}", hunk.id, self.path.display())
+            })?;
+            old_end = baseline_utf8.end;
+            new_end = hunk.current.end;
+            links.push(SourceHunkRef {
+                path: self.path.clone(),
+                hunk_id: hunk.id,
+                baseline_utf8,
+                current_utf8: hunk.current.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn overlay_snapshot(
+    output: OverlayCompileOutput,
+    side: &str,
+) -> Result<Arc<PreviewSnapshot>, String> {
+    output.snapshot.ok_or_else(|| {
+        let message = output
+            .diagnostics
+            .iter()
+            .find(|item| item.severity == Severity::Error)
+            .map_or("No comparison pages", |item| &item.message);
+        format!("{side}: {message}")
+    })
+}
+
+#[cfg(feature = "desktop")]
 fn compile_diff(
     input: DiffInput,
     vfs: &Vfs,
     compiler: &Compiler,
+    build: BuildId,
     generation: u64,
     cancelled: &AtomicBool,
-) -> Option<(BuildId, DiffResult)> {
-    let cancelled = || cancelled.load(Ordering::Relaxed);
-    if cancelled() {
+) -> Option<(BuildId, Result<CompiledDiff, String>)> {
+    let current = || !cancelled.load(Ordering::Relaxed) && vfs.build_id() == build;
+    if !current() {
         return None;
     }
-    let base = vfs.freeze_latest();
-    let build = base.build_id();
-    let (sources, stats, detached_root) = match input {
-        DiffInput::Manual {
-            id,
-            baseline,
-            current,
-        } => {
-            let current = current.as_str().map_or_else(
-                || Cow::Owned(current.chunks().collect::<String>()),
-                Cow::Borrowed,
-            );
-            if cancelled() {
-                return None;
-            }
-            let line = redline(&baseline, &current);
-            (
-                HashMap::from([(id, Source::new(id, line.typst_source))]),
-                line.stats,
-                id,
-            )
-        }
-        DiffInput::Ai(files) => {
-            let mut sources = HashMap::with_capacity(files.len());
-            let mut stats = DiffStats::default();
-            let mut detached_root = None;
-            for file in files {
-                if cancelled() {
-                    return None;
-                }
-                let id = match vfs.file_id(&file.path) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        return Some((build, Err(format!("{}: {error}", file.path.display()))));
-                    }
-                };
-                // The model supplies BTreeMap order, independent of the editor tab.
-                detached_root.get_or_insert(id);
-                if cancelled() {
-                    return None;
-                }
-                let line = redline(file.baseline.as_deref().unwrap_or_default(), &file.current);
-                stats.added_units += line.stats.added_units;
-                stats.deleted_units += line.stats.deleted_units;
-                stats.changed_blocks += line.stats.changed_blocks;
-                sources.insert(id, Source::new(id, line.typst_source));
-            }
-            (sources, stats, detached_root?)
-        }
+    // OverlayWorld detaches this unread base independently for each side.
+    // Both copies start with the same build, font store and compile date.
+    let base = match vfs.freeze(build) {
+        Ok(base) => base,
+        Err(ServiceError::Stale) => return None,
+        Err(error) => return Some((build, Err(error.to_string()))),
     };
-    if cancelled() {
+    let result = (|| {
+        let sources = input.bind(vfs, current)?;
+        let first = sources.first().ok_or("No comparison sources")?.id;
+        let mut links = Vec::new();
+        let mut before = HashMap::with_capacity(sources.len());
+        let mut after = HashMap::with_capacity(sources.len());
+        for source in sources {
+            if !current() {
+                return Err("Comparison superseded".into());
+            }
+            if let Some(file) = source.file {
+                file.append_hunks(&mut links)?;
+            }
+            before.insert(source.id, Source::new(source.id, source.before.to_owned()));
+            if !current() {
+                return Err("Comparison superseded".into());
+            }
+            after.insert(source.id, Source::new(source.id, source.after.into_owned()));
+        }
+        for root in [None, Some(first)] {
+            if !current() {
+                return Err("Comparison superseded".into());
+            }
+            let old = Arc::new(OverlayWorld::new(base.clone(), before.clone(), root));
+            let old_output = compiler.compile_overlay(old.clone(), generation);
+            if !current() {
+                return Err("Comparison superseded".into());
+            }
+            let new = Arc::new(OverlayWorld::new(base.clone(), after.clone(), root));
+            let new_output = compiler.compile_overlay(new.clone(), generation);
+            if !current() {
+                return Err("Comparison superseded".into());
+            }
+            if root.is_none() && old_output.is_ok() && new_output.is_ok() {
+                let old_reads = old.source_map();
+                let new_reads = new.source_map();
+                if !before
+                    .keys()
+                    .any(|id| old_reads.contains_key(id) || new_reads.contains_key(id))
+                {
+                    continue;
+                }
+            }
+            let before = overlay_snapshot(
+                old_output.map_err(|error| format!("Before: {error}"))?,
+                "Before",
+            )?;
+            let after = overlay_snapshot(
+                new_output.map_err(|error| format!("After: {error}"))?,
+                "After",
+            )?;
+            let resolve = |world: &OverlayWorld, snapshot: &PreviewSnapshot, span: Span| {
+                let path = snapshot.source_map.get(&span.id()?)?.path.clone();
+                Some((path, world.range(span)?))
+            };
+            let plan = frame_diff(
+                &before.doc,
+                &after.doc,
+                &links,
+                &|span| resolve(&old, &before, span),
+                &|span| resolve(&new, &after, span),
+            );
+            return Ok(CompiledDiff {
+                before,
+                after,
+                plan,
+                root,
+            });
+        }
+        Err("No comparison pages".into())
+    })();
+    current().then_some((build, result))
+}
+
+#[cfg(feature = "desktop")]
+fn compile_marked(
+    input: DiffInput,
+    vfs: &Vfs,
+    compiler: &Compiler,
+    build: BuildId,
+    ready: ReadyDiff,
+    cancelled: &AtomicBool,
+) -> Option<Result<Arc<PreviewSnapshot>, String>> {
+    let current = || !cancelled.load(Ordering::Relaxed) && vfs.build_id() == build;
+    if !current() {
         return None;
     }
-    let world = Arc::new(OverlayWorld::new(base, sources.clone(), None));
-    let mut result = compiler.compile_overlay(world.clone(), generation);
-    if cancelled() {
-        return None;
-    }
-    if let Ok(output) = &result {
-        let read = output.snapshot.as_ref().map_or_else(
-            || world.source_map(),
-            |snapshot| snapshot.source_map.clone(),
-        );
-        if !sources.keys().any(|id| read.contains_key(id)) && !cancelled() {
-            // A fresh frozen reader keeps the entrypoint attempt's read set
-            // out of the detached snapshot. A build change rejects both.
-            let base = vfs.freeze_latest();
-            if base.build_id() == build {
-                let world = OverlayWorld::new(base, sources, Some(detached_root));
-                result = compiler.compile_overlay(Arc::new(world), generation);
+    let base = match vfs.freeze(build) {
+        Ok(base) => base,
+        Err(ServiceError::Stale) => return None,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    let result = (|| {
+        let sources = input.bind(vfs, current)?;
+        let mut inline_error = None;
+        for decorate in [
+            redline,
+            redline_excerpt_fallback as fn(&str, &str) -> RedlineDiff,
+        ] {
+            let mut marked = Vec::new();
+            let mut overrides = HashMap::with_capacity(sources.len());
+            for source in &sources {
+                if !current() {
+                    return Err("Comparison superseded".into());
+                }
+                let result = decorate(source.before, &source.after);
+                if result.typst_source != source.after.as_ref() {
+                    marked.push(source.id);
+                }
+                overrides.insert(source.id, Source::new(source.id, result.typst_source));
+            }
+            if marked.is_empty() {
+                return Err("No marked changes in the PDF".into());
+            }
+            if !current() {
+                return Err("Comparison superseded".into());
+            }
+            let world = OverlayWorld::new(base.clone(), overrides, ready.root);
+            let output = compiler
+                .compile_overlay(Arc::new(world), ready.generation)
+                .map_err(|error| format!("PDF: {error}"))?;
+            match overlay_snapshot(output, "PDF") {
+                Ok(compiled) if marked.iter().any(|id| compiled.source_map.contains_key(id)) => {
+                    return Ok(compiled);
+                }
+                Ok(_) => return Err("No marked changes in the PDF entrypoint".into()),
+                Err(error) => {
+                    if let Some(first) = inline_error {
+                        return Err(format!("{first}; {error}"));
+                    }
+                    inline_error = Some(error);
+                }
             }
         }
-    }
-    if cancelled() {
-        return None;
-    }
-    let result = result
-        .map_err(|error| error.to_string())
-        .and_then(|output| {
-            let snapshot = output.snapshot.ok_or_else(|| {
-                output
-                    .diagnostics
-                    .iter()
-                    .find(|item| item.severity == Severity::Error)
-                    .map_or_else(|| "No comparison pages".into(), |item| item.message.clone())
-            })?;
-            Ok((snapshot, stats))
-        });
-    Some((build, result))
+        Err("No marked comparison pages".into())
+    })();
+    current().then_some(result)
 }
 
 #[cfg(feature = "desktop")]
@@ -811,15 +1148,37 @@ mod tests {
     use crate::shell::tests::{Temp, WORKFLOW};
     use std::fs;
 
+    fn rendered_text(snapshot: &PreviewSnapshot) -> String {
+        use typst::layout::{Frame, FrameItem};
+
+        fn collect(frame: &Frame, text: &mut String) {
+            for (_, item) in frame.items() {
+                match item {
+                    FrameItem::Text(run) => text.push_str(&run.text),
+                    FrameItem::Group(group) => collect(&group.frame, text),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut text = String::new();
+        for page in snapshot.doc.pages() {
+            collect(&page.frame, &mut text);
+        }
+        text
+    }
+
     #[::core::prelude::v1::test]
-    fn ai_redline_resolves_unopened_missing_sources_in_one_project_overlay() {
+    fn ai_visual_diff_supplies_empty_sources_for_new_and_deleted_includes() {
+        use typeditor_core::diff::PageBand;
+
         let _lane = WORKFLOW.lock();
         let dir = Temp::new();
-        let entry = r#"
-#include "section/new.typ"
-#include "section/deleted.typ"
-"#;
-        fs::write(dir.0.join("main.typ"), entry).expect("project entrypoint");
+        fs::write(
+            dir.0.join("main.typ"),
+            "Shared\n\n#include \"section/new.typ\"\n#include \"section/deleted.typ\"",
+        )
+        .expect("project entrypoint");
         let section = dir.0.join("section");
         fs::create_dir(&section).expect("chapter directory");
         let added = section.join("new.typ");
@@ -836,46 +1195,76 @@ mod tests {
                     path: added.clone(),
                     baseline: None,
                     current: "New passage.".into(),
+                    hunks: vec![HunkRange {
+                        id: 11,
+                        current: 0.."New passage.".len(),
+                        removed_bytes: 0,
+                    }],
                 },
                 AiSource {
                     path: deleted.clone(),
                     baseline: Some("Removed passage.".into()),
                     current: "".into(),
+                    hunks: vec![HunkRange {
+                        id: 42,
+                        current: 0..0,
+                        removed_bytes: "Removed passage.".len(),
+                    }],
                 },
             ]),
             &vfs,
             &compiler,
+            build,
             49,
             &AtomicBool::new(false),
         )
         .expect("comparison ran");
-        let (snapshot, stats) = result.expect("both missing includes supplied by the overlay");
+        let result = result.unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(
-            (snapshot.id, compiled, vfs.build_id()),
-            (build, build, build)
+            (result.before.id, result.after.id, compiled, vfs.build_id()),
+            (build, build, build, build)
         );
-        assert_eq!(snapshot.sequence, 49);
-        assert!(snapshot.source_map.contains_key(&vfs.main()));
-        for path in [added, deleted] {
-            let id = vfs.file_id(&path).expect("VFS identity for missing file");
-            assert!(snapshot.source_map.contains_key(&id), "{path:?}");
-            assert!(vfs.source(id).is_err(), "redline leaked into live sources");
-            assert!(!path.exists(), "redline was written to disk");
+        assert!(result.root.is_none());
+        assert_eq!(result.before.sequence, 49);
+        assert_eq!(result.after.sequence, 49);
+        assert_eq!(rendered_text(&result.before), "SharedRemoved passage.");
+        assert_eq!(rendered_text(&result.after), "SharedNew passage.");
+        for path in [&added, &deleted] {
+            let id = vfs.file_id(path).expect("VFS identity for missing file");
+            for snapshot in [&result.before, &result.after] {
+                assert!(snapshot.source_map.contains_key(&vfs.main()));
+                assert!(snapshot.source_map.contains_key(&id), "{path:?}");
+            }
+            assert!(
+                vfs.source(id).is_err(),
+                "comparison leaked into live sources"
+            );
+            assert!(!path.exists(), "comparison was written to disk");
         }
+        assert!(result.plan.added_marks > 0);
+        assert!(result.plan.deleted_marks > 0);
+        let mut links = result
+            .plan
+            .pages
+            .iter()
+            .flat_map(|page| &page.bands)
+            .flat_map(|band| match band {
+                PageBand::Change { hunks, .. } => hunks.as_slice(),
+                PageBand::Untouched { .. } => &[],
+            })
+            .map(|hunk| (hunk.path.as_path(), hunk.hunk_id, hunk.line_hint_utf8))
+            .collect::<Vec<_>>();
+        links.sort_unstable();
+        links.dedup();
         assert_eq!(
-            stats.added_units,
-            redline("", "New passage.").stats.added_units
+            links,
+            vec![(deleted.as_path(), 42, 0), (added.as_path(), 11, 0)]
         );
-        assert_eq!(
-            stats.deleted_units,
-            redline("Removed passage.", "").stats.deleted_units
-        );
-        assert_eq!(stats.changed_blocks, 2);
         assert!(compiler.latest().is_none());
     }
 
     #[::core::prelude::v1::test]
-    fn ai_redline_retries_a_disconnected_file_with_its_own_relative_includes() {
+    fn ai_visual_diff_retries_both_sides_at_the_same_detached_root() {
         let _lane = WORKFLOW.lock();
         let dir = Temp::new();
         fs::write(dir.0.join("main.typ"), "Unrelated document").expect("project entrypoint");
@@ -889,23 +1278,114 @@ mod tests {
                 .expect("project VFS"),
         );
         let compiler = Compiler::new(vfs.clone()).expect("project compiler");
-        let input = || {
+        let build = vfs.build_id();
+        let input = |before: &str, after: &str| {
             DiffInput::Ai(vec![AiSource {
                 path: detached.clone(),
-                baseline: None,
-                current: "Inserted text.\n\n#include \"support.typ\"".into(),
+                baseline: Some(before.into()),
+                current: after.into(),
+                hunks: Vec::new(),
             }])
         };
-        assert!(compile_diff(input(), &vfs, &compiler, 1, &AtomicBool::new(true)).is_none());
-        let (_, result) = compile_diff(input(), &vfs, &compiler, 2, &AtomicBool::new(false))
-            .expect("comparison ran");
-        let (snapshot, stats) = result.expect("detached chapter compiles with relative include");
-        assert!(stats.added_units > 0);
-        for path in [&detached, &support] {
-            let id = vfs.file_id(path).expect("section source identity");
-            assert!(snapshot.source_map.contains_key(&id), "{path:?}");
+        assert!(
+            compile_diff(
+                input("", ""),
+                &vfs,
+                &compiler,
+                build,
+                1,
+                &AtomicBool::new(true)
+            )
+            .is_none()
+        );
+        let stale = BuildId {
+            r#gen: build.r#gen + 1,
+            ..build
+        };
+        assert!(
+            compile_diff(
+                input("", ""),
+                &vfs,
+                &compiler,
+                stale,
+                1,
+                &AtomicBool::new(false)
+            )
+            .is_none()
+        );
+        let (_, result) = compile_diff(
+            input("Baseline.", "Inserted text.\n\n#include \"support.typ\""),
+            &vfs,
+            &compiler,
+            build,
+            2,
+            &AtomicBool::new(false),
+        )
+        .expect("comparison ran");
+        let result = result.unwrap_or_else(|error| panic!("{error}"));
+        let detached = vfs.file_id(&detached).expect("detached source identity");
+        let support = vfs.file_id(support).expect("support source identity");
+        assert_eq!(result.root, Some(detached));
+        for snapshot in [&result.before, &result.after] {
+            assert_eq!(snapshot.id, build);
+            assert!(snapshot.source_map.contains_key(&detached));
+            assert!(!snapshot.source_map.contains_key(&vfs.main()));
         }
-        assert!(!snapshot.source_map.contains_key(&vfs.main()));
+        assert!(!result.before.source_map.contains_key(&support));
+        assert!(result.after.source_map.contains_key(&support));
+        assert_eq!(rendered_text(&result.before), "Baseline.");
+        assert_eq!(rendered_text(&result.after), "Inserted text.Sibling text");
+
+        for (input, prefix) in [
+            (input("#assert(false)", "Valid after."), "Before:"),
+            (input("Valid before.", "#assert(false)"), "After:"),
+        ] {
+            let (_, result) =
+                compile_diff(input, &vfs, &compiler, build, 3, &AtomicBool::new(false))
+                    .expect("comparison ran");
+            let error = result.err().expect("broken side rejected");
+            assert!(error.starts_with(prefix), "{error}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn hunk_mapping_uses_utf8_byte_deltas_and_rejects_invalid_ranges() {
+        let mut file = AiSource {
+            path: PathBuf::from("chapter.typ"),
+            baseline: Some("旧é删除𐐀".into()),
+            current: "🦀é𐐀新".into(),
+            hunks: vec![
+                HunkRange {
+                    id: 1,
+                    current: 0..4,
+                    removed_bytes: 3,
+                },
+                HunkRange {
+                    id: 2,
+                    current: 6..6,
+                    removed_bytes: 6,
+                },
+                HunkRange {
+                    id: 3,
+                    current: 10..13,
+                    removed_bytes: 0,
+                },
+            ],
+        };
+        let mut links = Vec::new();
+        file.append_hunks(&mut links)
+            .expect("valid disjoint ranges");
+        assert_eq!(
+            links
+                .iter()
+                .map(|h| (h.hunk_id, h.baseline_utf8.clone(), h.current_utf8.clone()))
+                .collect::<Vec<_>>(),
+            vec![(1, 0..3, 0..4), (2, 5..11, 6..6), (3, 15..15, 10..13)]
+        );
+        for bad in [3..4, 7..10, 10..14, Range { start: 13, end: 12 }] {
+            file.hunks[2].current = bad;
+            assert!(file.append_hunks(&mut Vec::new()).is_err());
+        }
     }
 
     #[cfg(debug_assertions)]

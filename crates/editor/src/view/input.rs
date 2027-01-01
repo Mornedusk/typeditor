@@ -5,6 +5,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, UTF16Selection, point, px,
 };
 use gpui_component::input as actions;
+use typst_syntax::{LinkedNode, Side};
 use unicode_segmentation::GraphemeCursor;
 
 const TAB_SPACES: &str = "                ";
@@ -362,6 +363,51 @@ impl EditorView {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
     }
 
+    fn paste_in_math(&self, at: usize) -> bool {
+        if at == 0 {
+            return false;
+        }
+        let math_at = |root: &typst_syntax::SyntaxNode, offset| {
+            LinkedNode::new(root)
+                .leaf_at(offset, Side::Before)
+                .map(|before| before.mode_after() == Some(typst_syntax::SyntaxMode::Math))
+        };
+        if !self.dirty.is_dirty()
+            && let Some(parser) = &self.parser
+        {
+            let (root, base) = parser.window(at..at);
+            if let Some(in_math) = math_at(&root, at - base) {
+                return in_math;
+            }
+        }
+        // Start at the document boundary so open equations, strings, and
+        // comments still have their original context while analysis catches up.
+        let end = self
+            .committed
+            .floor_char_boundary(self.committed.len().min(math::MAX_FORMULA));
+        if at <= end {
+            let prefix = std::borrow::Cow::<str>::from(self.committed.slice(..end));
+            if let Some(in_math) = math_at(&typst_syntax::parse(&prefix), at) {
+                return in_math;
+            }
+        } else if self.committed.get_byte(at - 1) == Some(b'$')
+            && self.committed.get_byte(at) == Some(b'$')
+        {
+            // A newly inserted dollar pair can sit beyond the parse budget.
+            let escapes = self
+                .committed
+                .bytes_at(at - 1)
+                .reversed()
+                .take(math::MAX_FORMULA)
+                .take_while(|&byte| byte == b'\\')
+                .count();
+            if escapes < math::MAX_FORMULA && escapes % 2 == 0 {
+                return true;
+            }
+        }
+        self.selection.mode == SyntaxMode::Math
+    }
+
     /// Paste clipboard text, with conversion and image imports for Typst buffers.
     pub fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.ime.composing {
@@ -408,13 +454,32 @@ impl EditorView {
         } else {
             let raw = plain_text(item.into_entries());
             if !raw.is_empty() {
-                let converted =
-                    smart_paste::convert_latex_math(&raw, self.selection.mode == SyntaxMode::Math)
-                        .or_else(|| smart_paste::convert_table(&raw));
+                let converted = smart_paste::convert_clipboard_math(&raw, false, || {
+                    self.paste_in_math(range.start)
+                })
+                .or_else(|| smart_paste::convert_table(&raw));
                 self.replace(range, converted.as_deref().unwrap_or(&raw), None, w, cx);
             }
         }
     }
+    /// Replace the selection when the clipboard contains convertible LaTeX math.
+    pub fn paste_as_typst_math(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.ime.composing || !self.is_typst_buffer() {
+            return false;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let raw = plain_text(item.into_entries());
+        let range = self.selected_range();
+        let Some(converted) =
+            smart_paste::convert_clipboard_math(&raw, true, || self.paste_in_math(range.start))
+        else {
+            return false;
+        };
+        self.replace(range, &converted, None, w, cx)
+    }
+
     /// Replace the selection with the clipboard's plain text verbatim.
     pub fn paste_raw(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.ime.composing {
@@ -589,6 +654,9 @@ impl EditorView {
             "c" if cmd => self.copy(cx),
             "x" if cmd => self.cut(w, cx),
             "v" if cmd && mods.shift => self.paste_raw(w, cx),
+            "v" if cmd && mods.alt => {
+                self.paste_as_typst_math(w, cx);
+            }
             "v" if cmd => self.paste(w, cx),
             "backspace" | "delete" => {
                 let pair_backspace = self.auto_pair && key == "backspace" && !cmd && !mods.alt;

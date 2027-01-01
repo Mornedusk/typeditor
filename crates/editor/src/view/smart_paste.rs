@@ -5,24 +5,40 @@ pub use table::convert_table;
 use super::math::{Compiler, MAX_FORMULA};
 use super::math_service::{MAX_LATEX_DEPTH, convert_latex_body, known_latex_command};
 use std::borrow::Cow;
-use typst::foundations::Repr;
+use typst::foundations::{Repr, Value};
 use typst_syntax::{SyntaxKind, SyntaxNode, parse_math};
 
-/// Return a native Typst formula or preserve clipboard text through ordinary paste.
+/// Convert a whole LaTeX display, control-delimited formula, or supported environment.
+pub fn convert_latex_math_auto(raw: &str, in_math_mode: bool) -> Option<String> {
+    convert_clipboard_math(raw, false, || in_math_mode)
+}
+
+/// Convert an explicitly requested LaTeX formula, including bare and single-dollar input.
 pub fn convert_latex_math(raw: &str, in_math_mode: bool) -> Option<String> {
+    convert_clipboard_math(raw, true, || in_math_mode)
+}
+
+pub(super) fn convert_clipboard_math(
+    raw: &str,
+    explicit: bool,
+    in_math_mode: impl FnOnce() -> bool,
+) -> Option<String> {
     if raw.len() > MAX_FORMULA {
         return None;
     }
     let raw = raw.trim();
     let wrapper = [
         ("$$", "$$", true),
-        ("$", "$", false),
         (r"\[", r"\]", true),
         (r"\(", r"\)", false),
+        ("$", "$", false),
     ]
     .into_iter()
     .find_map(|(left, right, display)| raw.strip_prefix(left).map(|rest| (rest, right, display)));
     let (body, display, whole_env) = if let Some((rest, right, display)) = wrapper {
+        if !explicit && right == "$" {
+            return None;
+        }
         (rest.strip_suffix(right)?.trim(), display, false)
     } else if let Some(name) = raw
         .strip_prefix(r"\begin")
@@ -52,7 +68,7 @@ pub fn convert_latex_math(raw: &str, in_math_mode: bool) -> Option<String> {
             return None;
         }
         (raw, true, true)
-    } else if in_math_mode {
+    } else if explicit {
         (raw, false, false)
     } else {
         return None;
@@ -73,7 +89,7 @@ pub fn convert_latex_math(raw: &str, in_math_mode: bool) -> Option<String> {
     if native.is_empty() || native.len() > MAX_FORMULA || parse_math(native).diagnosis().errors {
         return None;
     }
-    Some(if in_math_mode {
+    Some(if in_math_mode() {
         native.to_owned()
     } else if display {
         format!("$ {native} $")
@@ -82,10 +98,10 @@ pub fn convert_latex_math(raw: &str, in_math_mode: bool) -> Option<String> {
     })
 }
 
-fn clipboard_body(mut body: &str, whole_env: bool, explicit_latex: bool, wrapped: bool) -> bool {
-    let body_len = body.len();
+fn clipboard_body(raw: &str, whole_env: bool, explicit_latex: bool, wrapped: bool) -> bool {
+    let mut body = raw;
     let mut envs = 0usize;
-    let mut known = explicit_latex;
+    let mut known = explicit_latex || wrapped;
     while let Some(ch) = body.chars().next() {
         body = &body[ch.len_utf8()..];
         match ch {
@@ -93,19 +109,20 @@ fn clipboard_body(mut body: &str, whole_env: bool, explicit_latex: bool, wrapped
             // Native Typst literals and comments can contain TeX-looking text.
             '"' | '`' | '%' if !explicit_latex => return false,
             '/' if !explicit_latex && body.starts_with(['/', '*']) => return false,
-            '^' | '_' if wrapped && body.trim_start().starts_with('{') => known = true,
+            '^' | '_' if body.trim_start().starts_with('{') => known = true,
             '\\' => {
                 let len = body.bytes().take_while(u8::is_ascii_alphabetic).count();
                 if len == 0 {
                     let Some(symbol) = body.chars().next() else {
                         return false;
                     };
-                    if matches!(symbol, '(' | ')' | '[' | ']') {
+                    if matches!(symbol, '(' | ')' | '[' | ']')
+                        || (!explicit_latex
+                            && (matches!(symbol, '^' | '_')
+                                || (symbol == '\\' && body.len() + 1 == raw.len())))
+                    {
                         return false;
                     }
-                    // A row break has content before it. A leading \\ can
-                    // also be a literal backslash in Typst.
-                    known |= wrapped && symbol == '\\' && body.len() + 1 < body_len;
                     body = &body[symbol.len_utf8()..];
                     continue;
                 }
@@ -154,7 +171,31 @@ fn clipboard_body(mut body: &str, whole_env: bool, explicit_latex: bool, wrapped
             _ => {}
         }
     }
-    known && !whole_env && envs == 0
+    !whole_env && envs == 0 && (known || plain_formula(raw))
+}
+
+// A run of letters can be prose. A following script makes it a plausible
+// product of variables, as in mc^2.
+fn plain_formula(body: &str) -> bool {
+    let mut letters = 0;
+    let mut has_operand = false;
+    for (index, ch) in body.char_indices() {
+        has_operand |= ch.is_alphanumeric();
+        if ch.is_alphabetic() {
+            letters += 1;
+            continue;
+        }
+        if letters > 1
+            && !body[index..]
+                .trim_start()
+                .strip_prefix(['^', '_'])
+                .is_some_and(|script| script.trim_start().starts_with(char::is_alphanumeric))
+        {
+            return false;
+        }
+        letters = 0;
+    }
+    has_operand && letters <= 1
 }
 
 // Decode MiTeX's markup escapes before quoting plain text as a math literal.
@@ -318,11 +359,17 @@ fn rewrite_call(
         "operatorname" => ("op(upright(", "))"),
         "operatornamewithlimits" => ("limits(op(upright(", ")))"),
         "frac" | "dfrac" | "tfrac" | "cfrac" => {
-            if inside
-                .clone()
-                .filter(|(child, _)| child.kind() == SyntaxKind::Comma)
-                .count()
-                != 1
+            let mut args = inside.clone();
+            let (Some((num, n)), Some((sep, _)), Some((den, d)), None) =
+                (args.next(), args.next(), args.next(), args.next())
+            else {
+                return None;
+            };
+            if sep.kind() != SyntaxKind::Comma
+                || matches!(num.kind(), SyntaxKind::Comma | SyntaxKind::Semicolon)
+                || matches!(den.kind(), SyntaxKind::Comma | SyntaxKind::Semicolon)
+                || n.trim().is_empty()
+                || d.trim().is_empty()
             {
                 return None;
             }
@@ -369,7 +416,22 @@ fn rewrite_call(
         "vmatrix" => (r#"mat(delim: "|", "#, ")"),
         "Vmatrix" => (r#"mat(delim: "‖", "#, ")"),
         _ => {
-            Compiler::native_math_value(name)?;
+            if let Value::Func(function) = Compiler::native_math_value(name)? {
+                let required = function
+                    .params()
+                    .filter(|param| param.positional() && param.required())
+                    .count();
+                let supplied = inside
+                    .clone()
+                    .filter(|(child, text)| {
+                        !matches!(child.kind(), SyntaxKind::Comma | SyntaxKind::Semicolon)
+                            && !text.trim().is_empty()
+                    })
+                    .count();
+                if supplied < required {
+                    return None;
+                }
+            }
             out.push_str(name);
             ("(", ")")
         }
@@ -433,18 +495,36 @@ mod tests {
 
     #[test]
     fn whole_formulas_and_math_mode() {
-        for (src, expected) in [
-            (r"$\frac{1}{2}$", "$frac(1, 2)$"),
-            (r"$$\sqrt{x}$$", "$ sqrt(x) $"),
-            (r"\(x^2\)", "$x^(2)$"),
-            (r"\[\alpha\]", "$ alpha $"),
+        for (src, native, display, automatic) in [
+            (r"$\frac{1}{2}$", "frac(1, 2)", false, false),
+            (r"\frac{1}{2}", "frac(1, 2)", false, false),
+            (r"x^{2}", "x^(2)", false, false),
+            ("x+1", "x + 1", false, false),
+            ("$x+1$", "x + 1", false, false),
+            ("$ab$", "a b", false, false),
+            (r"$$\sqrt{x}$$", "sqrt(x)", true, true),
+            ("$$ab$$", "a b", true, true),
+            (" \t$$ x_i + 2 $$\n", "x_(i) + 2", true, true),
+            (r"\(x^2\)", "x^(2)", false, true),
+            (r"\[\alpha\]", "alpha", true, true),
         ] {
-            assert_eq!(
-                convert_latex_math(src, false).as_deref(),
-                Some(expected),
-                "{src}"
-            );
-            assert!(convert_latex_math(src, true).is_some_and(|expr| !expr.contains('$')));
+            let wrapped = if display {
+                format!("$ {native} $")
+            } else {
+                format!("${native}$")
+            };
+            for (in_math, expected) in [(true, native), (false, wrapped.as_str())] {
+                assert_eq!(
+                    convert_latex_math(src, in_math).as_deref(),
+                    Some(expected),
+                    "{src}"
+                );
+                assert_eq!(
+                    convert_latex_math_auto(src, in_math).as_deref(),
+                    automatic.then_some(expected),
+                    "{src}"
+                );
+            }
         }
         for src in [
             r"\alpha",
@@ -455,8 +535,10 @@ mod tests {
             r"\mathbb{R}",
             r"\text{hello}",
         ] {
-            assert!(convert_latex_math(src, true).is_some(), "{src}");
-            assert_eq!(convert_latex_math(src, false), None, "{src}");
+            for in_math in [false, true] {
+                assert!(convert_latex_math(src, in_math).is_some(), "{src}");
+                assert_eq!(convert_latex_math_auto(src, in_math), None, "{src}");
+            }
         }
     }
 
@@ -530,31 +612,60 @@ mod tests {
                 source.text()
             );
         };
-        for (latex, expected, display) in [
-            (r"$\frac{1}{2} + \alpha$", "$frac(1, 2) + alpha$", false),
-            (r"\[ \sum_{k=1}^n k \]", "$ sum_(k = 1)^(n) k $", true),
-            (r"\begin{align*}a &= b\end{align*}", "$ a &= b $", true),
-            (r"$x^{2}$", "$x^(2)$", false),
-            (r"$$x_{1}$$", "$ x_(1) $", true),
-            (r"$\left(x\right)$", r"$lr(\(x \))$", false),
-            (r"$$a\\b$$", r"$ a \ b $", true),
+        for (automatic, cases) in [
+            (
+                false,
+                &[
+                    (r"$\frac{1}{2}$", "$frac(1, 2)$", false),
+                    (r"$\frac{1}{2} + \alpha$", "$frac(1, 2) + alpha$", false),
+                    (r"\frac{1}{2}", "$frac(1, 2)$", false),
+                    (r"\frac{a+b}{c+d}", "$frac(a + b, c + d)$", false),
+                    (r"\frac{}{2}", "$frac(zws, 2)$", false),
+                    (r"\frac{1}{}", "$frac(1, zws)$", false),
+                    (r"\binom{n}{k}", "$binom(n, k)$", false),
+                    (r"\vec{x}", "$arrow(x)$", false),
+                    ("$x+1$", "$x + 1$", false),
+                    ("E=mc^2", "$E = m c^(2)$", false),
+                    (r"$x^{2}$", "$x^(2)$", false),
+                    (r"$\left(x\right)$", r"$lr(\(x \))$", false),
+                ][..],
+            ),
+            (
+                true,
+                &[
+                    ("$$ab$$", "$ a b $", true),
+                    (r"\(x^2\)", "$x^(2)$", false),
+                    (r"\[ \sum_{k=1}^n k \]", "$ sum_(k = 1)^(n) k $", true),
+                    (r"\begin{align*}a &= b\end{align*}", "$ a &= b $", true),
+                    (r"$$x_{1}$$", "$ x_(1) $", true),
+                    (r"$$a\\b$$", r"$ a \ b $", true),
+                ][..],
+            ),
         ] {
-            let output = convert_latex_math(latex, false).unwrap_or_else(|| panic!("{latex}"));
-            assert_eq!(output, expected, "{latex}");
-            assert_compiles(latex, output, display);
+            for &(latex, expected, display) in cases {
+                assert_eq!(
+                    convert_latex_math_auto(latex, false).as_deref(),
+                    automatic.then_some(expected),
+                    "{latex}"
+                );
+                let output = convert_latex_math(latex, false).unwrap_or_else(|| panic!("{latex}"));
+                assert_eq!(output, expected, "{latex}");
+                assert_compiles(latex, output, display);
+            }
         }
+        let aligned = r"a & b \ c & d";
         let environments = [
-            ("align", "a &"),
-            ("align*", "a &"),
-            ("aligned", "a &"),
-            ("equation", "a &"),
-            ("equation*", "a &"),
-            ("gather", "a &"),
-            ("gather*", "a &"),
-            ("multline", "a &"),
-            ("multline*", "a &"),
-            ("split", "a &"),
-            ("cases", "cases("),
+            ("align", aligned),
+            ("align*", aligned),
+            ("aligned", aligned),
+            ("equation", aligned),
+            ("equation*", aligned),
+            ("gather", aligned),
+            ("gather*", aligned),
+            ("multline", aligned),
+            ("multline*", aligned),
+            ("split", aligned),
+            ("cases", "cases(a & b, c & d)"),
             ("pmatrix", r#"mat(delim: "(", a, b; c, d)"#),
             ("bmatrix", r#"mat(delim: "[", a, b; c, d)"#),
             ("Bmatrix", r#"mat(delim: "{", a, b; c, d)"#),
@@ -562,21 +673,54 @@ mod tests {
             ("Vmatrix", r#"mat(delim: "‖", a, b; c, d)"#),
             ("smallmatrix", "inline(mat(delim: #none, a, b; c, d))"),
         ];
-        for (latex, expected) in environments.map(|(name, expected)| {
-            (format!(r"\begin{{{name}}}a&b\\c&d\end{{{name}}}"), expected)
-        }).into_iter().chain([
-            (r"$$\mathbf{x}+\sqrt[3]{y}+\dfrac{\partial f}{\partial y}$$".into(), "root(3, y)"),
-            (r"$$\begin{equation}\begin{aligned}\alpha&=\text{one}\\\beta&=\text{two}\end{aligned}\end{equation}$$".into(), "alpha &"),
-            (r"\begin{pmatrix}&b\\c&\end{pmatrix}".into(), r#"mat(delim: "(", zws, b; c, zws)"#),
-            (r"\begin{Vmatrix}\frac{a}{b}&\sqrt{x}\\1&\mathbf{E}\end{Vmatrix}".into(), r#"mat(delim: "‖", frac(a, b), sqrt(x); 1, bold(upright(E)))"#),
-        ]) {
-            let output = convert_latex_math(&latex, false).unwrap_or_else(|| panic!("{latex}"));
+        for (name, expected) in environments {
+            let latex = format!(r"\begin{{{name}}}a & b \\ c & d\end{{{name}}}");
+            let output = format!("$ {expected} $");
+            for convert in [convert_latex_math_auto, convert_latex_math] {
+                assert_eq!(
+                    convert(&latex, false).as_deref(),
+                    Some(output.as_str()),
+                    "{latex}"
+                );
+                assert_eq!(convert(&latex, true).as_deref(), Some(expected), "{latex}");
+            }
+            assert_compiles(&latex, output, true);
+        }
+        for (latex, expected) in [
+            (
+                r"$$\mathbf{x}+\sqrt[3]{y}+\dfrac{\partial f}{\partial y}$$",
+                "root(3, y)",
+            ),
+            (
+                r"$$\begin{equation}\begin{aligned}\alpha&=\text{one}\\\beta&=\text{two}\end{aligned}\end{equation}$$",
+                "alpha &",
+            ),
+            (
+                r"\begin{pmatrix}&b\\c&\end{pmatrix}",
+                r#"mat(delim: "(", zws, b; c, zws)"#,
+            ),
+            (
+                r"\begin{Vmatrix}\frac{a}{b}&\sqrt{x}\\1&\mathbf{E}\end{Vmatrix}",
+                r#"mat(delim: "‖", frac(a, b), sqrt(x); 1, bold(upright(E)))"#,
+            ),
+        ] {
+            let output = convert_latex_math_auto(latex, false).unwrap_or_else(|| panic!("{latex}"));
             assert!(
                 output.starts_with("$ ") && output.ends_with(" $"),
                 "{output}"
             );
-            assert!(!output.contains("aligned(") && output.contains(expected), "{output}");
-            assert_compiles(&latex, output, true);
+            assert!(
+                !output.contains("aligned(") && output.contains(expected),
+                "{output}"
+            );
+            assert_eq!(
+                convert_latex_math(latex, false).as_deref(),
+                Some(output.as_str())
+            );
+            let inner = &output[2..output.len() - 2];
+            assert_eq!(convert_latex_math_auto(latex, true).as_deref(), Some(inner));
+            assert_eq!(convert_latex_math(latex, true).as_deref(), Some(inner));
+            assert_compiles(latex, output, true);
         }
     }
 
@@ -584,27 +728,28 @@ mod tests {
     fn ambiguous_malformed_and_unsafe_input_falls_back() {
         for src in [
             "",
-            "x+1",
+            "ordinary clipboard prose",
+            "E=ordinary clipboard prose^2",
             "$10",
             "$5.00",
             "Pay $5",
             "$x$ $y$",
             "$$x$$ $$y$$",
-            "$alpha$",
-            "$ x $",
-            "$sum_(k=1)^n k$",
-            "$a / b + c$",
-            "$$ x_i + 2 $$",
             r"$\u{03B1}$",
             r#"$ "x^{2}" $"#,
             r"$ x /* \alpha */ $",
             r"$\\alpha$",
             r"$x\^{2}$",
             r"$x\_{1}$",
-            r"x^{2}",
-            r"x_{1}",
             r"\(x\) \(y\)",
+            r"\[x\)",
+            r"inline \(x\) prose",
+            r"\[x\] after",
             r"\\[x\\]",
+            r"\frac{1}",
+            r"\binom{1}",
+            r"\(\frac{1}\)",
+            r"\[\binom{1}\]",
             r"$\frac{1}$",
             r"$\mathbf$",
             r"$\mathbb$",
@@ -617,6 +762,8 @@ mod tests {
             r"\begin{align}x\end{equation}",
             r"\begin{align}{x\end{align}}",
             r"\begin{align}x\end{align}\begin{align}y\end{align}",
+            r"\begin{matrix}x\end{matrix}",
+            r"\begin{align}x\end{align} trailing",
             r"$\newcommand{\a}{\a}\a$",
             r"$\edef\x{x}$",
             r"$\renewenvironment{eq}{}{}$",
@@ -625,8 +772,21 @@ mod tests {
             r"$\hspace{2em}$",
             r"$\text{a \& b}$",
         ] {
-            assert_eq!(convert_latex_math(src, false), None, "{src}");
-            assert_eq!(convert_latex_math(src, true), None, "{src}");
+            for in_math in [false, true] {
+                assert_eq!(convert_latex_math(src, in_math), None, "{src}");
+                assert_eq!(convert_latex_math_auto(src, in_math), None, "{src}");
+            }
+        }
+        for src in [
+            "$alpha$",
+            "$ x $",
+            "$sum_(k=1)^n k$",
+            "$a / b + c$",
+            r"x_{1}",
+        ] {
+            for in_math in [false, true] {
+                assert_eq!(convert_latex_math_auto(src, in_math), None, "{src}");
+            }
         }
     }
 
@@ -634,7 +794,8 @@ mod tests {
     fn recursion_guards_preserve_flat_math() {
         let flat = "x_i + ".repeat(64);
         assert!(convert_latex_math(&format!(r"\( {flat} \)"), false).is_some());
-        assert_eq!(convert_latex_math(&format!("$ {flat} $"), false), None);
+        assert!(convert_latex_math(&format!("$ {flat} $"), false).is_some());
+        assert_eq!(convert_latex_math_auto(&format!("$ {flat} $"), false), None);
         for raw in [
             "x".repeat(MAX_FORMULA + 1),
             format!("{}x{}", "{".repeat(49), "}".repeat(49)),
@@ -645,8 +806,13 @@ mod tests {
             format!("{}x{}", r"\left(".repeat(49), r"\right)".repeat(49)),
             format!("{}x{}", r"\(".repeat(50), r"\)".repeat(50)),
         ] {
+            assert_eq!(convert_latex_math(&raw, true), None);
             assert_eq!(convert_latex_math(&format!("$ {raw} $"), true), None);
             assert_eq!(convert_latex_math(&format!(r"\( {raw} \)"), true), None);
+            assert_eq!(
+                convert_latex_math_auto(&format!(r"\( {raw} \)"), true),
+                None
+            );
             assert_eq!(convert_latex_body(&raw), None);
         }
     }

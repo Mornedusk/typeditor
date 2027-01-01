@@ -951,78 +951,122 @@ fn figure_snippet_rejects_invalid_document_and_snippet_offsets() {
 }
 
 #[test]
-fn smart_and_raw_paste_shortcuts_choose_conversion_or_verbatim_text() {
+fn paste_shortcuts_choose_conversion_or_verbatim_text_and_undo() {
     let (app, mut visual, editor) = mounted("旧");
-    let raw = r"$\frac{1}{2}$";
-    let converted = smart_paste::convert_latex_math(raw, false).unwrap();
-    assert_ne!(converted, raw);
+    let (ordinary, explicit, raw, undo) = if cfg!(target_os = "macos") {
+        ("cmd-v", "cmd-alt-v", "cmd-shift-v", "cmd-z")
+    } else {
+        ("ctrl-v", "ctrl-alt-v", "ctrl-shift-v", "ctrl-z")
+    };
+    let display = r"$$\frac{1}{2}$$";
+    let inline = r" $\frac{1}{2}$ ";
+    let bare = r" \frac{1}{2} ";
     visual.update(|window, cx| {
         editor.update(cx, |view, cx| {
             view.focus(window, cx);
             view.select_all(window, cx);
-            cx.write_to_clipboard(ClipboardItem::new_string(raw.into()));
         });
     });
-    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
-        "cmd-v"
-    } else {
-        "ctrl-v"
-    });
-    app.read(|cx| {
-        let view = editor.read(cx);
-        assert_eq!(view.snapshot(), converted.as_str());
-        assert_eq!(view.revision(), FileRev(2));
-    });
-    visual.update(|window, cx| {
-        editor.update(cx, |view, cx| {
-            view.history_step(true, window, cx);
+    for (keys, clipboard, expected) in [
+        (ordinary, display, "$ frac(1, 2) $"),
+        (ordinary, inline, inline),
+        (ordinary, bare, bare),
+        (explicit, inline, "$frac(1, 2)$"),
+        (explicit, bare, "$frac(1, 2)$"),
+        (raw, display, display),
+    ] {
+        app.write_to_clipboard(ClipboardItem::new_string(clipboard.into()));
+        let previous_revision = app.read(|cx| editor.read(cx).revision());
+        visual.simulate_keystrokes(keys);
+        app.read(|cx| {
+            let view = editor.read(cx);
+            assert_eq!(view.snapshot(), expected, "{keys} with {clipboard:?}");
+            assert_eq!(view.revision(), FileRev(previous_revision.0 + 1));
+        });
+        visual.simulate_keystrokes(undo);
+        app.read(|cx| {
+            let view = editor.read(cx);
             assert_eq!(view.snapshot(), "旧");
             assert_eq!(view.selected_range(), 0.."旧".len());
         });
-    });
-    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
-        "cmd-shift-v"
-    } else {
-        "ctrl-shift-v"
-    });
-    app.read(|cx| assert_eq!(editor.read(cx).snapshot(), raw));
+    }
 }
 
 #[test]
-fn smart_paste_uses_math_context_and_falls_back_to_table_then_text() {
-    let (_, mut visual, editor) = mounted("旧");
-    let math = r"$\frac{1}{2}$";
-    let table = "Name\tValue\nalpha\t10";
-    let math_content = smart_paste::convert_latex_math(math, true).unwrap();
-    assert_ne!(
-        Some(math_content.clone()),
-        smart_paste::convert_latex_math(math, false)
-    );
-    let table_content = smart_paste::convert_table(table).unwrap();
-    let dollar_cells = "$x$\tA\nB\t$y$";
-    let dollar_table =
-        "#table(\n  columns: 2,\n  table.header([\\$x\\$], [A]),\n  [B], [\\$y\\$],\n)";
+fn ordinary_paste_converts_whole_latex_and_preserves_ambiguous_formulas() {
+    let source = "$xy$ 旧";
+    let (_, mut visual, editor) = mounted(source);
+    let inline = " \t$\\frac{1}{2}$ \n";
+    let bare = " \t\\frac{1}{2} \n";
     visual.update(|window, cx| {
         editor.update(cx, |view, cx| {
-            for (raw, expected, mode) in [
-                (math, math_content.as_str(), SyntaxMode::Math),
-                (table, table_content.as_str(), SyntaxMode::Markup),
-                (table, table_content.as_str(), SyntaxMode::Math),
-                (dollar_cells, dollar_table, SyntaxMode::Markup),
-                ("普通文本", "普通文本", SyntaxMode::Markup),
+            assert_eq!(view.selection().mode, SyntaxMode::Markup);
+            // Keep edits and undo in one update so paste must handle pending analysis.
+            for (raw, markup, math) in [
+                (r"$$\frac{1}{2}$$", "$ frac(1, 2) $", "frac(1, 2)"),
+                (r"\[\frac{1}{2}\]", "$ frac(1, 2) $", "frac(1, 2)"),
+                (r"\(\frac{1}{2}\)", "$frac(1, 2)$", "frac(1, 2)"),
+                (
+                    r"\begin{align}a&=b\\c&=d\end{align}",
+                    r"$ a &= b \ c &= d $",
+                    r"a &= b \ c &= d",
+                ),
+                (inline, inline, inline),
+                (bare, bare, bare),
             ] {
-                view.select_all(window, cx);
-                view.selection.mode = mode;
-                cx.write_to_clipboard(ClipboardItem::new_string(raw.into()));
-                view.paste(window, cx);
-                assert_eq!(view.snapshot(), expected);
+                for (anchor, head, expected) in [
+                    (source.len(), 5, format!("$xy$ {markup}")),
+                    (3, 1, format!("${math}$ 旧")),
+                ] {
+                    view.select(anchor, head, false, window, cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(raw.into()));
+                    view.paste(window, cx);
+                    assert_eq!(view.snapshot(), expected, "{raw:?} at {head}..{anchor}");
+                    view.history_step(true, window, cx);
+                    assert_eq!(view.snapshot(), source);
+                    assert_eq!(view.selected_range(), head..anchor);
+                }
             }
         });
     });
 }
 
 #[test]
-fn paste_copies_native_math_to_a_distinct_document_verbatim() {
+fn ordinary_paste_falls_back_to_table_then_text() {
+    let source = "$xy$ 旧";
+    let (_, mut visual, editor) = mounted(source);
+    let table = "Name\tValue\nalpha\t10";
+    let table_content =
+        "#table(\n  columns: 2,\n  table.header([Name], [Value]),\n  [alpha], [10],\n)";
+    let dollar_cells = "$x$\tA\nB\t$y$";
+    let dollar_table =
+        "#table(\n  columns: 2,\n  table.header([\\$x\\$], [A]),\n  [B], [\\$y\\$],\n)";
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            for (raw, expected, anchor, head) in [
+                (table, format!("$xy$ {table_content}"), source.len(), 5),
+                (table, format!("${table_content}$ 旧"), 3, 1),
+                (
+                    dollar_cells,
+                    format!("$xy$ {dollar_table}"),
+                    source.len(),
+                    5,
+                ),
+                ("普通文本", "$xy$ 普通文本".into(), source.len(), 5),
+            ] {
+                view.select(anchor, head, false, window, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(raw.into()));
+                view.paste(window, cx);
+                assert_eq!(view.snapshot(), expected);
+                view.history_step(true, window, cx);
+                assert_eq!(view.snapshot(), source);
+            }
+        });
+    });
+}
+
+#[test]
+fn paste_between_documents_preserves_native_math_and_converts_latex_display() {
     use typst_syntax::{RootedPath, VirtualPath, VirtualRoot};
 
     let document = |path, text: &str| {
@@ -1058,7 +1102,12 @@ fn paste_copies_native_math_to_a_distinct_document_verbatim() {
                 view.reload_document(document("destination.typ", "old"), cx);
                 view.select_all(window, cx);
                 view.paste(window, cx);
-                assert_eq!(view.snapshot(), raw);
+                let expected = if raw.trim().starts_with("$$") {
+                    "$ x_(i) + 2 $"
+                } else {
+                    raw
+                };
+                assert_eq!(view.snapshot(), expected, "{raw:?}");
                 view.history_step(true, window, cx);
                 assert_eq!(view.snapshot(), "old");
             }
@@ -1072,7 +1121,7 @@ fn paste_uses_the_reloaded_path_and_preserves_mixed_clipboard_text_in_other_file
     let mut drops = app.events::<EditorAssetDrop, _>(&editor);
     let tsv = "Name\tValue\r\n猫\t10\r\n";
     let markdown = "| Name | Value |\n| --- | --- |\n| 猫 | 10 |\n";
-    let latex = r" $\frac{1}{2}$ ";
+    let latex = r" \(\frac{1}{2}\) ";
     visual.update(|window, cx| {
         editor.update(cx, |view, cx| {
             for path in ["data.tsv", "refs.bib", "scratch", "notes.TYP", ""] {
@@ -1093,6 +1142,12 @@ fn paste_uses_the_reloaded_path_and_preserves_mixed_clipboard_text_in_other_file
                     assert_eq!(view.revision(), FileRev(2));
                     continue;
                 }
+                view.select_all(window, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(latex.into()));
+                assert!(!view.paste_as_typst_math(window, cx), "{path:?}");
+                assert_eq!(view.snapshot(), "old");
+                assert_eq!(view.revision(), FileRev(1));
+                assert_eq!(view.selected_range(), 0..3);
                 for raw in [tsv, markdown, latex] {
                     view.select_all(window, cx);
                     cx.write_to_clipboard(ClipboardItem::new_string(raw.into()));
@@ -1114,6 +1169,85 @@ fn paste_uses_the_reloaded_path_and_preserves_mixed_clipboard_text_in_other_file
         });
     });
     assert!(drops.try_recv().is_err());
+}
+
+#[test]
+fn explicit_math_paste_requires_convertible_text_and_does_not_wrap_existing_math() {
+    let (app, mut visual, editor) = mounted("$x$");
+    assert!(app.read_from_clipboard().is_none());
+    visual.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            assert_eq!(view.selection().mode, SyntaxMode::Markup);
+            view.select(2, 1, false, window, cx);
+            assert!(!view.paste_as_typst_math(window, cx));
+            cx.write_to_clipboard(ClipboardItem::new_string("plain prose".into()));
+            assert!(!view.paste_as_typst_math(window, cx));
+            assert_eq!(view.snapshot(), "$x$");
+            assert_eq!(view.revision(), FileRev(1));
+            assert_eq!(view.selected_range(), 1..2);
+            cx.write_to_clipboard(ClipboardItem::new_string(r"$\frac{1}{2}$".into()));
+            assert!(view.paste_as_typst_math(window, cx));
+            assert_eq!(view.snapshot(), "$frac(1, 2)$");
+            assert_eq!(view.revision(), FileRev(2));
+            view.history_step(true, window, cx);
+            assert_eq!(view.snapshot(), "$x$");
+            assert_eq!(view.selected_range(), 1..2);
+        });
+    });
+}
+
+#[test]
+fn explicit_math_paste_wraps_once_after_leaving_or_replacing_an_equation() {
+    let source = "$xy$ ";
+    for (anchor, head, expected) in [(5, 5, "$xy$ $frac(1, 2)$"), (0, 4, "$frac(1, 2)$ ")] {
+        let (_, mut visual, editor) = mounted(source);
+        visual.update(|window, cx| {
+            editor.update(cx, |view, cx| {
+                view.select(2, 2, false, window, cx);
+                view.analyze(0..source.len(), cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            editor.update(cx, |view, cx| {
+                assert_eq!(view.selection().mode, SyntaxMode::Math);
+                view.select(anchor, head, false, window, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(r"\frac{1}{2}".into()));
+                assert!(view.paste_as_typst_math(window, cx));
+                assert_eq!(view.snapshot(), expected);
+                view.history_step(true, window, cx);
+                assert_eq!(view.snapshot(), source);
+                assert_eq!(view.selected_range(), anchor..head);
+            });
+        });
+    }
+}
+
+#[test]
+fn ordinary_math_paste_inserts_into_a_fresh_dollar_pair() {
+    let beyond_budget = format!("{}a ", "a\n".repeat(math::MAX_FORMULA / 2));
+    assert!(beyond_budget.len() > math::MAX_FORMULA);
+    for source in ["", beyond_budget.as_str()] {
+        let (_, mut visual, editor) = mounted(source);
+        let at = source.len();
+        let paired = format!("{source}$$");
+        let pasted = format!("{source}$frac(1, 2)$");
+        visual.update(|window, cx| {
+            editor.update(cx, |view, cx| {
+                view.select(at, at, false, window, cx);
+                assert_eq!(view.selection().mode, SyntaxMode::Markup);
+                gpui::EntityInputHandler::replace_text_in_range(view, None, "$", window, cx);
+                assert!(view.snapshot() == paired, "auto-pair at byte {at}");
+                assert_eq!(view.selected_range(), at + 1..at + 1);
+                cx.write_to_clipboard(ClipboardItem::new_string(r"\(\frac{1}{2}\)".into()));
+                view.paste(window, cx);
+                assert!(view.snapshot() == pasted, "formula paste at byte {at}");
+                view.history_step(true, window, cx);
+                assert!(view.snapshot() == paired, "undo at byte {at}");
+                assert_eq!(view.selected_range(), at + 1..at + 1);
+            });
+        });
+    }
 }
 
 #[test]
@@ -1181,6 +1315,7 @@ fn paste_ignores_empty_text_unsupported_paths_and_active_ime() {
                 cx.write_to_clipboard(item);
                 view.paste(window, cx);
                 view.paste_raw(window, cx);
+                assert!(!view.paste_as_typst_math(window, cx));
                 assert_eq!(view.snapshot(), "旧");
                 assert_eq!(view.selected_range(), 0..3);
             }
@@ -1189,7 +1324,7 @@ fn paste_ignores_empty_text_unsupported_paths_and_active_ime() {
             let item = ClipboardItem {
                 entries: vec![
                     clipboard_paths(&["figure.png"]),
-                    "replacement".to_owned().into(),
+                    r"\frac{1}{2}".to_owned().into(),
                 ],
             };
             assert!(input::has_paste_content(&item));
@@ -1199,6 +1334,7 @@ fn paste_ignores_empty_text_unsupported_paths_and_active_ime() {
             cx.write_to_clipboard(item);
             view.paste(window, cx);
             view.paste_raw(window, cx);
+            assert!(!view.paste_as_typst_math(window, cx));
             assert!(!view.insert_figure_snippet(0..3, "图", 0, window, cx));
             assert!(view.ime.composing);
             assert_eq!(view.ime.marked, mark);

@@ -1,6 +1,5 @@
 //! Read-only attachments never join the editor revision, save or compile paths.
 use super::*;
-use settings::Label as L;
 use std::{io, process::Command};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,15 +261,15 @@ impl Workbench {
         let path = file.path.clone();
         let title = name(&path);
         let (kind, explanation) = match file.kind {
-            Kind::Binary => (L::BinaryFile, L::BinaryExplanation),
-            Kind::TooLarge => (L::LargeFile, L::LargeExplanation),
-            _ => (L::ExternalPdf, L::PdfExplanation),
+            Kind::Binary => (K::BinaryFile, K::BinaryExplanation),
+            Kind::TooLarge => (K::LargeFile, K::LargeExplanation),
+            _ => (K::ExternalPdf, K::PdfExplanation),
         };
         let pdf = file.kind == Kind::Pdf;
         let action = if pdf {
-            self.settings.label(L::OpenPdfViewer)
+            self.t(K::OpenPdfViewer)
         } else {
-            self.settings.label(L::SystemOpen)
+            self.t(K::SystemOpen)
         };
         let reveal = path.clone();
         let card = col()
@@ -286,7 +285,7 @@ impl Workbench {
                 row()
                     .gap_2()
                     .child(chrome::icon("document", 20., ui.text_primary))
-                    .child(self.settings.label(kind))
+                    .child(self.t(kind))
                     .child(spacer())
                     .child(file.metadata()),
             )
@@ -305,7 +304,7 @@ impl Workbench {
             .child(
                 div()
                     .text_color(rgb(ui.text_secondary))
-                    .child(self.settings.label(explanation)),
+                    .child(self.t(explanation)),
             )
             .child(
                 row()
@@ -369,17 +368,13 @@ impl Workbench {
             Content::Metadata => return body.child(self.metadata_card(&tab.file, cx)),
             Content::Image(image) => image,
             Content::Loading | Content::Failed => {
-                return body
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        self.settings
-                            .label(if matches!(tab.content, Content::Loading) {
-                                L::MediaLoading
-                            } else {
-                                L::ImageFailed
-                            }),
-                    );
+                return body.items_center().justify_center().child(self.t(
+                    if matches!(tab.content, Content::Loading) {
+                        K::MediaLoading
+                    } else {
+                        K::ImageFailed
+                    },
+                ));
             }
         };
         let id = tab.id;
@@ -405,11 +400,8 @@ impl Workbench {
                         self.t(K::ResetZoom),
                     ),
                     (String::new(), self.t(K::ZoomIn)),
-                    (
-                        self.settings.label(L::MediaFit),
-                        self.settings.label(L::MediaFit),
-                    ),
-                    ("1:1".into(), self.settings.label(L::MediaPixels)),
+                    (self.t(K::MediaFit), self.t(K::MediaFit)),
+                    ("1:1".into(), self.t(K::MediaPixels)),
                 ]
                 .into_iter()
                 .enumerate()

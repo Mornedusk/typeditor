@@ -1,6 +1,5 @@
 //! Independently anchored, virtualized project tool windows.
 use super::*;
-use settings::Label as L;
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -146,7 +145,7 @@ impl Page {
             Self::Problems => s.t(K::DrawerProblems),
             Self::Build => s.t(K::DrawerBuildLog),
             Self::Lsp => "Tinymist LSP".into(),
-            Self::References => s.bilingual("引用", "References").into(),
+            Self::References => s.t(K::References),
         }
     }
 }
@@ -407,7 +406,7 @@ impl Workbench {
                         self.icon_action(
                             ("fix-diagnostic", idx),
                             "assistant",
-                            self.settings.label(L::AskFix),
+                            self.t(K::AskFix),
                             false,
                             cx,
                             move |s, w, cx| {
@@ -501,9 +500,9 @@ impl Workbench {
                 .enumerate()
             {
                 let hint = if filter == Severity::Error {
-                    L::FilterErrors
+                    K::FilterErrors
                 } else {
-                    L::FilterWarnings
+                    K::FilterWarnings
                 };
                 let active = d.filter == Some(filter);
                 head = head.child(
@@ -521,7 +520,7 @@ impl Workbench {
                     )
                     .debug_selector(move || format!("drawer-filter-{label}"))
                     .tab_index(0)
-                    .icon_hint(self.settings.label(hint))
+                    .icon_hint(self.t(hint))
                     .size(px(24.))
                     .p_0()
                     .child(chrome::icon(label, 14., self.ui().text_secondary)),
@@ -566,27 +565,27 @@ impl Workbench {
                 )
                 .debug_selector(|| "filter-log".into())
                 .tab_index(0)
-                .icon_hint(self.settings.label(L::LogIssues))
+                .icon_hint(self.t(K::LogIssues))
                 .size(px(24.))
                 .p_0()
                 .child(chrome::icon("warning", 14., self.ui().text_secondary)),
             );
         for (key, glyph) in [
-            (L::ExportLog, "export"),
-            (L::CopyLog, "copy"),
-            (L::AskFix, "assistant"),
+            (K::ExportLog, "export"),
+            (K::CopyLog, "copy"),
+            (K::AskFix, "assistant"),
         ] {
             actions = actions.child(self.icon_button(
                 ("log", key as usize),
                 glyph,
-                self.settings.label(key),
+                self.t(key),
                 false,
                 cx,
                 move |s, w, cx| {
-                    if key == L::AskFix {
+                    if key == K::AskFix {
                         s.prepare_fix(None, w, cx)
                     } else {
-                        s.share_log(key == L::ExportLog, w, cx)
+                        s.share_log(key == K::ExportLog, w, cx)
                     }
                 },
             ));

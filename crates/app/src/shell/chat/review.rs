@@ -86,7 +86,7 @@ impl Workbench {
 
         [
             ("quote", "quote", self.t(K::QuoteReply)),
-            ("quote-full", "document", self.settings.label(L::QuoteAll)),
+            ("quote-full", "document", self.t(K::QuoteAll)),
             ("comment", "comment", self.t(K::AddComment)),
         ]
         .map(|(id, glyph, label)| {
@@ -511,11 +511,7 @@ impl Workbench {
     pub(in crate::shell) fn pending_review(&self, cx: &mut Cx) -> Div {
         let review = &self.assistant.review;
         let comments = &self.motion.pending_comments;
-        let label = format!(
-            "{} {}",
-            comments.len(),
-            self.settings.label(L::PendingReview)
-        );
+        let label = format!("{} {}", comments.len(), self.t(K::PendingReview));
         col()
             .debug_selector(|| "pending-review".into())
             .text_size(px(12.))
@@ -602,7 +598,7 @@ impl Workbench {
                                 .child(self.icon_button(
                                     ("edit-comment", i),
                                     "editor",
-                                    self.settings.label(L::MenuEdit),
+                                    self.t(K::MenuEdit),
                                     false,
                                     cx,
                                     move |s, w, cx| {

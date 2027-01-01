@@ -541,9 +541,6 @@ impl Workbench {
         ]
     }
     fn t(&self, k: K) -> String {
-        if k == K::DrawerBuildLog && self.tr.text(k) == k.zh_cn() {
-            return self.settings.label(settings::Label::BuildLog);
-        }
         self.tr.text(k).to_owned()
     }
     fn ui(&self) -> UiColorTokens {

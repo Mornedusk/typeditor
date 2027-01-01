@@ -1,6 +1,5 @@
 //! Compiler, package and default export settings.
 use super::*;
-use Label as L;
 use catalog::{Check, Entry, Field};
 
 impl AppSettings {
@@ -92,9 +91,17 @@ impl Workbench {
         col()
             .map(|column| {
                 if editing {
-                    column.child(div().debug_selector(|| "editing-path".into()).child(
-                        controls::input_frame(&self.overlay.input, mode).suffix(Some(suffix)),
-                    ))
+                    column.child(
+                        div().debug_selector(|| "editing-path".into()).child(
+                            controls::input_frame(
+                                &self.overlay.input,
+                                mode,
+                                cx,
+                                std::convert::identity,
+                            )
+                            .children(Some(suffix)),
+                        ),
+                    )
                 } else {
                     let id = SharedString::from(format!("path-{field:?}"));
                     let frame = if enabled {
@@ -107,7 +114,7 @@ impl Workbench {
                             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                             .on_click(cx.listener(move |s, _, w, cx| s.start_edit(field, w, cx)))
                     } else {
-                        self.disabled_control(id, Role::TextInput, label.clone(), L::EnableService)
+                        self.disabled_control(id, Role::TextInput, label.clone(), K::EnableService)
                     };
                     let fill = if path.is_none() {
                         colors.combo_bg
@@ -165,7 +172,7 @@ impl Workbench {
                                 div()
                                     .debug_selector(|| "path-error".into())
                                     .text_color(rgb(self.ui().diagnostic_error))
-                                    .child(self.settings.label(L::InvalidSetting)),
+                                    .child(self.t(K::InvalidSetting)),
                             )
                         }),
                 )
@@ -182,20 +189,20 @@ impl Workbench {
     ) -> Div {
         let c = &self.settings;
         let i = c.dialog.font_index;
-        let no_dir = (i >= c.font_paths.len()).then_some(L::NoFontDirectory);
+        let no_dir = (i >= c.font_paths.len()).then_some(K::NoFontDirectory);
         let actions = row()
             .gap(px(2.))
             .child(self.form_button(
                 "add-dir",
                 "plus",
-                c.label(L::AddFolder),
+                self.t(K::AddFolder),
                 false,
                 cx,
                 |s, w, cx| s.browse_path(EditField::None, w, cx),
             ))
             .child(self.form_button_if(
                 "remove-dir",
-                ("minus", c.label(L::RemoveFolder)),
+                ("minus", self.t(K::RemoveFolder)),
                 false,
                 no_dir,
                 cx,
@@ -210,7 +217,7 @@ impl Workbench {
             ))
             .child(self.form_button_if(
                 "scan-dir",
-                ("retry", c.label(L::Scan)),
+                ("retry", self.t(K::Scan)),
                 false,
                 no_dir,
                 cx,
@@ -239,8 +246,8 @@ impl Workbench {
             page: Category::Sources,
             section: None,
             field: Field::Fonts,
-            title: c.label(L::FontPaths),
-            hint: c.label(L::FontsHint),
+            title: self.t(K::FontPaths),
+            hint: self.t(K::FontsHint),
             aliases: String::new(),
         };
         let detail = if let Some(path) = c.font_paths.get(i) {
@@ -254,7 +261,7 @@ impl Workbench {
                 .child(self.check_row(
                     Check::FontPath,
                     &Entry {
-                        title: c.label(L::Enabled),
+                        title: self.t(K::Enabled),
                         field: Field::Check(Check::FontPath),
                         ..entry
                     },
@@ -266,7 +273,7 @@ impl Workbench {
             row().child(self.form_button(
                 "choose-dir",
                 "folder",
-                c.label(L::AddFolder),
+                self.t(K::AddFolder),
                 true,
                 cx,
                 |s, w, cx| s.browse_path(EditField::None, w, cx),
@@ -285,11 +292,11 @@ impl Workbench {
                 "compile-mode",
                 cfg.compile_mode,
                 [
-                    (CompileMode::Live, L::LiveBuild),
-                    (CompileMode::OnSave, L::SaveBuild),
-                    (CompileMode::Manual, L::ManualBuild),
+                    (CompileMode::Live, K::LiveBuild),
+                    (CompileMode::OnSave, K::SaveBuild),
+                    (CompileMode::Manual, K::ManualBuild),
                 ]
-                .map(|(v, k)| (v, cfg.label(k))),
+                .map(|(v, k)| (v, self.t(k))),
                 cx,
                 |c, v| c.compile_mode = v,
             ),
@@ -300,11 +307,11 @@ impl Workbench {
                         "debounce-mode",
                         cfg.debounce_ms.is_some(),
                         [
-                            (false, cfg.label(L::Adaptive)),
+                            (false, self.t(K::Adaptive)),
                             (
                                 true,
                                 cfg.debounce_ms.map_or_else(
-                                    || cfg.label(L::CustomDelay),
+                                    || self.t(K::CustomDelay),
                                     |ms| format!("{ms} ms"),
                                 ),
                             ),
@@ -328,7 +335,7 @@ impl Workbench {
             F::Cache => self.path_field(
                 EditField::Cache,
                 cfg.package_cache_path.as_deref(),
-                cfg.label(L::SystemDefault),
+                self.t(K::SystemDefault),
                 cx,
             ),
             F::Pdf => self.select(

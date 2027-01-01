@@ -74,9 +74,9 @@ impl Workbench {
                 || self.t(K::WaitingForBuild),
                 |(e, w)| {
                     format!(
-                        "{} · {w} {}",
+                        "{} · {}",
                         self.tr.fmt_errors(e),
-                        self.bilingual("个警告", "warnings")
+                        self.tr.text(K::Warnings).replace("{count}", &w.to_string())
                     )
                 },
             );

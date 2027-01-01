@@ -3,7 +3,6 @@ use super::*;
 use chrome::icon;
 use gpui_base::ElementExt;
 use menus::{Command, ContextMenu, MenuRow};
-use settings::Label as L;
 
 // One entry per title slot and window. A project badge must not evict
 // the extension measurement on every frame.
@@ -107,9 +106,9 @@ pub(super) enum MenuCommand {
 use MenuCommand::{About, Assistant, Back, Forward, Run};
 
 type Sections = &'static [&'static [MenuCommand]];
-const GROUPS: &[(L, Sections)] = &[
+const GROUPS: &[(K, Sections)] = &[
     (
-        L::MenuFile,
+        K::MenuFile,
         &[
             &[Run(K::OpenFolder), Run(K::OpenFile), Run(K::NewFile)],
             &[Run(K::Save), Run(K::SaveAs)],
@@ -118,14 +117,14 @@ const GROUPS: &[(L, Sections)] = &[
         ],
     ),
     (
-        L::MenuEdit,
+        K::MenuEdit,
         &[
             &[Run(K::SelectAll), Run(K::FormatDocument)],
             &[Run(K::InsertSymbol), Run(K::SidebarPackages)],
         ],
     ),
     (
-        L::MenuView,
+        K::MenuView,
         &[
             &[
                 Run(K::ToggleSidebar),
@@ -146,7 +145,7 @@ const GROUPS: &[(L, Sections)] = &[
         ],
     ),
     (
-        L::MenuGo,
+        K::MenuGo,
         &[
             &[Back, Forward],
             &[Run(K::QuickOpen), Run(K::GoToLine)],
@@ -158,7 +157,7 @@ const GROUPS: &[(L, Sections)] = &[
         ],
     ),
     (
-        L::MenuBuild,
+        K::MenuBuild,
         &[
             &[Run(K::Compile), Run(K::StopCompile)],
             &[Run(K::SwitchMainEntry)],
@@ -167,7 +166,7 @@ const GROUPS: &[(L, Sections)] = &[
         ],
     ),
     (
-        L::MenuHelp,
+        K::MenuHelp,
         &[&[Run(K::Shortcuts), Run(K::CommandPalette)], &[About]],
     ),
 ];
@@ -247,38 +246,32 @@ impl MenuCommand {
 impl Workbench {
     fn menu_label(&self, command: MenuCommand) -> String {
         let label = match command {
-            About => L::About,
-            Back => L::HistoryBack,
-            Forward => L::HistoryForward,
-            Assistant => L::ToggleAssistant,
-            Run(K::NewFile) => L::NewDocument,
-            Run(K::JumpToPreview) if self.tr.text(K::JumpToPreview) == K::JumpToPreview.zh_cn() => {
-                L::RevealPreview
-            }
-            Run(K::ToggleSidebar) => L::ToggleLeft,
-            Run(K::ToggleDrawer) => L::ToggleBottom,
-            Run(K::TogglePreview) => L::ToggleLive,
-            Run(K::DrawerBuildLog) => L::BuildLog,
+            About => K::About,
+            Back => K::HistoryBack,
+            Forward => K::HistoryForward,
+            Assistant => K::ToggleAssistant,
+            Run(K::NewFile) => K::NewDocument,
+            Run(K::ToggleSidebar) => K::ToggleLeft,
+            Run(K::ToggleDrawer) => K::ToggleBottom,
+            Run(K::TogglePreview) => K::ToggleLive,
             Run(key @ (K::OpenFile | K::OpenFolder | K::Export | K::SaveAs)) => {
                 return format!("{}…", self.t(key));
             }
-            Run(k) => return self.t(k),
+            Run(k) => k,
         };
-        self.settings.label(label)
+        self.t(label)
     }
     pub(super) fn install_menus(&self, cx: &mut Cx) {
         if cfg!(target_os = "macos") {
             let app = Menu::new(self.t(K::AppName))
                 .items([MenuItem::action(self.t(K::Settings), Run(K::Settings))]);
             let groups = GROUPS.iter().map(|(label, items)| {
-                Menu::new(self.settings.label(*label)).items(commands(items).flat_map(
-                    |(divider, op)| {
-                        divider
-                            .then(MenuItem::separator)
-                            .into_iter()
-                            .chain([MenuItem::action(self.menu_label(op), op)])
-                    },
-                ))
+                Menu::new(self.t(*label)).items(commands(items).flat_map(|(divider, op)| {
+                    divider
+                        .then(MenuItem::separator)
+                        .into_iter()
+                        .chain([MenuItem::action(self.menu_label(op), op)])
+                }))
             });
             cx.set_menus(std::iter::once(app).chain(groups))
         }
@@ -360,33 +353,24 @@ impl Workbench {
                 }
             })
             .child(
-                self.toolbar_button(
-                    "main-menu",
-                    self.settings.label(L::MoreMenus),
-                    cx,
-                    move |s, w, cx| {
-                        let categories = GROUPS.iter().map(|&(label, sections)| {
-                            let mut rows = commands(sections)
-                                .map(|(divider, op)| {
-                                    s.command_row(op, s.menu_label(op), cx).divider(divider)
-                                })
-                                .collect::<Vec<_>>();
-                            if folded_project && label == L::MenuFile {
-                                rows.push(
-                                    s.command_row(Run(K::ExportPdf), s.t(K::ExportPdf), cx)
-                                        .divider(true),
-                                );
-                                rows.extend(s.recent_projects());
-                            }
-                            MenuRow::new(
-                                s.settings.label(label),
-                                None,
-                                Command::Category(label, rows),
-                            )
-                        });
-                        s.open_menu(ContextMenu::new(anchor.get(), categories), w, cx)
-                    },
-                )
+                self.toolbar_button("main-menu", self.t(K::MoreMenus), cx, move |s, w, cx| {
+                    let categories = GROUPS.iter().map(|&(label, sections)| {
+                        let mut rows = commands(sections)
+                            .map(|(divider, op)| {
+                                s.command_row(op, s.menu_label(op), cx).divider(divider)
+                            })
+                            .collect::<Vec<_>>();
+                        if folded_project && label == K::MenuFile {
+                            rows.push(
+                                s.command_row(Run(K::ExportPdf), s.t(K::ExportPdf), cx)
+                                    .divider(true),
+                            );
+                            rows.extend(s.recent_projects());
+                        }
+                        MenuRow::new(s.t(label), None, Command::Category(label, rows))
+                    });
+                    s.open_menu(ContextMenu::new(anchor.get(), categories), w, cx)
+                })
                 .child(icon("menu", 16., self.ui().text_primary)),
             )
     }
@@ -505,7 +489,7 @@ impl Workbench {
         let tip = format!(
             "{} · {} · {}",
             self.toolbar_tip(Run(key)),
-            self.settings.mode_label(),
+            self.tr.text(self.settings.mode_key()),
             duration
         );
         let id = if control == BuildControl::Stop {
@@ -757,11 +741,10 @@ impl Workbench {
             .children(LAYOUTS.map(|key| {
                 let op = Run(key);
                 let active = self.checked(op, cx);
-                let label = match key {
-                    K::LayoutWrite if self.settings.english => "Write".into(),
-                    K::LayoutWrite => "写作".into(),
-                    _ => self.t(key),
-                };
+                let label = self.t(match key {
+                    K::LayoutWrite => K::LayoutWriteShort,
+                    _ => key,
+                });
                 self.panel_toggle(
                     ("toolbar-layout", key as usize),
                     active,
@@ -813,18 +796,16 @@ impl Workbench {
         );
         if folded {
             return group.child(
-                self.toolbar_button(
-                    "title-more",
-                    self.settings.label(L::MoreMenus),
-                    cx,
-                    |s, w, cx| {
-                        let mut rows = LAYOUTS.map(|k| s.command_row(Run(k), s.t(k), cx)).to_vec();
-                        rows.extend(PANELS.into_iter().enumerate().map(|(i, op)| {
-                            s.command_row(op, s.menu_label(op), cx).divider(i == 0)
-                        }));
-                        s.open_menu(toolbar_menu(w, rows), w, cx);
-                    },
-                )
+                self.toolbar_button("title-more", self.t(K::MoreMenus), cx, |s, w, cx| {
+                    let mut rows = LAYOUTS.map(|k| s.command_row(Run(k), s.t(k), cx)).to_vec();
+                    rows.extend(
+                        PANELS
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, op)| s.command_row(op, s.menu_label(op), cx).divider(i == 0)),
+                    );
+                    s.open_menu(toolbar_menu(w, rows), w, cx);
+                })
                 .child(icon("more-horizontal", 16., palette.neutral)),
             );
         }
@@ -1509,7 +1490,7 @@ mod tests {
         }
         use gpui::AssetSource;
         let (help, groups) = GROUPS.last().expect("Help menu");
-        assert_eq!(*help, super::L::MenuHelp);
+        assert_eq!(*help, super::K::MenuHelp);
         assert_eq!(commands(groups).last(), Some((true, super::About)));
         assert_eq!(super::About.glyph(), "info");
         assert!(
@@ -1519,6 +1500,49 @@ mod tests {
                 .is_some()
         );
     }
+    #[cfg(all(feature = "desktop", debug_assertions))]
+    #[test]
+    fn menu_uses_canonical_overrides_even_when_they_equal_builtin_chinese() {
+        use super::super::{
+            I18nBundle, K, Locale, Settings,
+            tests::{WORKFLOW, welcome_window},
+        };
+        use gpui::{px, size};
+
+        let _lane = WORKFLOW.lock();
+        let mut settings = Settings::default();
+        settings.english = true;
+        let (app, mut v, shell) = welcome_window(settings, size(px(1024.), px(680.)));
+        v.update(|_, cx| {
+            shell.update(cx, |s, _| {
+                let commands = [
+                    (K::DrawerBuildLog, "编译日志", "Build history"),
+                    (K::JumpToPreview, "跳转到预览", "Reveal output"),
+                ];
+                for (key, _, _) in commands {
+                    assert_eq!(s.menu_label(super::Run(key)), key.en_us());
+                }
+                for use_builtin_chinese in [false, true] {
+                    let catalog: std::collections::HashMap<_, _> = commands
+                        .into_iter()
+                        .map(|(key, chinese, custom)| {
+                            (key, if use_builtin_chinese { chinese } else { custom })
+                        })
+                        .collect();
+                    s.tr = I18nBundle::from_json(
+                        Locale::Custom("test".into()),
+                        &serde_json::to_string(&catalog).unwrap(),
+                    )
+                    .unwrap();
+                    for (key, label) in catalog {
+                        assert_eq!(s.menu_label(super::Run(key)), label);
+                    }
+                }
+            });
+        });
+        app.quit();
+    }
+
     #[cfg(all(feature = "desktop", debug_assertions))]
     #[test]
     fn view_menu_measures_its_rows_and_keeps_checks_and_icons_separate() {

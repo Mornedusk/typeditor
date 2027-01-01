@@ -460,7 +460,7 @@ impl MarkdownPlugin for MathRun {
                     .invisible()
                     .group_hover("math", |d| d.visible())
                     .child(CopyText {
-                        label: s.settings.label(L::CopySource),
+                        label: s.t(K::CopySource),
                         ..s.chat_copy(format!("copy-math-{i}"), node.as_text().to_owned().into())
                     }),
             )

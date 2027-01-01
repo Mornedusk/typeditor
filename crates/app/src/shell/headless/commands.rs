@@ -195,6 +195,7 @@ impl Session {
     }
     pub(super) fn harnesses(&self, detect: bool) -> Payload {
         let registry = typeditor_ai::HarnessRegistry::with_builtins();
+        let tr = I18nBundle::builtin(Locale::EnUs);
         let rows = self
             .profiles
             .iter()
@@ -206,11 +207,8 @@ impl Session {
                     .map(|entry| Installation {
                         executable_path: entry.executable_path,
                         version: entry.version,
-                        source: crate::shell::chat::ai_text::installation_source(
-                            true,
-                            entry.source,
-                        )
-                        .to_owned(),
+                        source: crate::shell::chat::ai_text::installation_source(&tr, entry.source)
+                            .to_owned(),
                     });
                 Harness {
                     id: p.id.clone(),

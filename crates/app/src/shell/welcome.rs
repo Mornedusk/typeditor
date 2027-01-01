@@ -2,12 +2,12 @@
 use super::*;
 use chrome::icon;
 use menus::{Command, ContextMenu, MenuRow};
-use settings::Label as L;
+use typeditor_sidebar::panels::styled_search_input;
 use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
 use unicode_segmentation::UnicodeSegmentation;
 
 const ACTIONS: [(K, &str); 4] = [
-    (K::NewTypstProject, "new-folder"),
+    (K::WelcomeNewProject, "new-folder"),
     (K::OpenFolder, "folder-open"),
     (K::OpenFile, "document"),
     (K::WelcomeTemplates, "academic"),
@@ -84,23 +84,9 @@ pub(super) fn project_badge(name: &str, title: Option<&title::Width>, w: &Window
 }
 
 impl Workbench {
-    fn home_label(&self, key: K) -> String {
-        match key {
-            K::NewTypstProject => if self.settings.english {
-                "New Project"
-            } else {
-                "新建项目"
-            }
-            .into(),
-            K::WelcomeCustomize if !self.settings.english => "自定义".into(),
-            K::Welcome if !self.settings.english => "欢迎访问 Typeditor".into(),
-            _ => self.t(key),
-        }
-    }
-
     pub(super) fn home_action(&mut self, key: K, w: &mut Window, cx: &mut Cx) {
         match key {
-            K::NewTypstProject | K::WelcomeTemplates => self.home.tab = K::WelcomeTemplates,
+            K::WelcomeNewProject | K::WelcomeTemplates => self.home.tab = K::WelcomeTemplates,
             K::WelcomeProjects | K::WelcomeCustomize => self.home.tab = key,
             _ => self.command(key, w, cx),
         }
@@ -110,7 +96,7 @@ impl Workbench {
     fn home_tab(&self, key: K, cx: &mut Cx) -> Stateful<Div> {
         let ui = self.ui();
         let active = self.home.tab == key;
-        let label = self.home_label(key);
+        let label = self.t(key);
         self.panel_toggle(
             ("home-tab", key as usize),
             active,
@@ -184,12 +170,12 @@ impl Workbench {
                 .child(
                     self.action(
                         "welcome-navigation",
-                        self.home_label(self.home.tab),
+                        self.t(self.home.tab),
                         false,
                         cx,
                         |s, w, cx| {
                             let rows = HOME_TABS.map(|key| {
-                                MenuRow::new(s.home_label(key), None, Command::Welcome(key))
+                                MenuRow::new(s.t(key), None, Command::Welcome(key))
                                     .checked(s.home.tab == key)
                             });
                             s.open_menu(ContextMenu::new(w.mouse_position(), rows), w, cx);
@@ -306,7 +292,7 @@ impl Workbench {
         let ui = self.ui();
         let slot = ACTIONS
             .iter()
-            .map(|(key, _)| surface::advance(w, &self.home_label(*key), 12.))
+            .map(|(key, _)| surface::advance(w, &self.t(*key), 12.))
             .fold(px(96.), Pixels::max)
             .min(px(width.max(0.)));
         let columns = if slot * 4. + px(36.) <= px(width) {
@@ -315,11 +301,6 @@ impl Workbench {
             2
         } else {
             1
-        };
-        let subtitle = if self.settings.english {
-            "Create a project or open an existing one."
-        } else {
-            "新建项目或打开已有项目。"
         };
         col()
             .w_full()
@@ -332,7 +313,7 @@ impl Workbench {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(22.))
                     .line_height(px(30.))
-                    .child(self.home_label(K::Welcome)),
+                    .child(self.t(K::Welcome)),
             )
             .child(
                 div()
@@ -340,7 +321,7 @@ impl Workbench {
                     .text_size(px(13.))
                     .line_height(px(18.))
                     .text_color(rgb(ui.text_secondary))
-                    .child(subtitle),
+                    .child(self.t(K::WelcomeSubtitle)),
             )
             .child(
                 col()
@@ -351,7 +332,7 @@ impl Workbench {
                             .items_start()
                             .gap(px(12.))
                             .children(group.iter().map(|&(key, g)| {
-                                let label = self.home_label(key);
+                                let label = self.t(key);
                                 col()
                                     .id(("first-launch", key as usize))
                                     .group("home-card")
@@ -372,7 +353,7 @@ impl Workbench {
                                             .rounded(px(ISLAND_RADIUS))
                                             .border_1()
                                             .border_color(rgb(ui.border_strong))
-                                            .when(key == K::NewTypstProject, |d| {
+                                            .when(key == K::WelcomeNewProject, |d| {
                                                 d.border_2().border_color(rgb(ui.accent_brand))
                                             })
                                             .bg(rgb(ui.bg_elevated))
@@ -399,10 +380,10 @@ impl Workbench {
             .child(self.section(K::NewFromTemplate))
             .children(
                 [
-                    (K::AcademicPaper, "academic", L::TemplateAcademic),
-                    (K::Book3000, "review", L::TemplateBook),
-                    (K::Slides, "slides", L::TemplateSlides),
-                    (K::Resume, "resume", L::TemplateResume),
+                    (K::AcademicPaper, "academic", K::TemplateAcademic),
+                    (K::Book3000, "review", K::TemplateBook),
+                    (K::Slides, "slides", K::TemplateSlides),
+                    (K::Resume, "resume", K::TemplateResume),
                 ]
                 .map(|(key, g, sub)| {
                     self.action(
@@ -421,7 +402,7 @@ impl Workbench {
                     .child(
                         col()
                             .child(div().text_color(rgb(ui.text_primary)).child(self.t(key)))
-                            .child(div().text_size(px(12.)).child(self.settings.label(sub))),
+                            .child(div().text_size(px(12.)).child(self.t(sub))),
                     )
                 }),
             )
@@ -440,7 +421,7 @@ impl Workbench {
             .iter()
             .map(|(key, _)| {
                 // Icon, label gap, insets, border and gap before the next control.
-                surface::advance(w, &self.home_label(*key), 13.) + px(16. + 6. + 12. + 2. + 4.)
+                surface::advance(w, &self.t(*key), 13.) + px(16. + 6. + 12. + 2. + 4.)
             })
             .sum::<Pixels>();
         let mode = self.theme.mode();
@@ -460,15 +441,15 @@ impl Workbench {
                     .flex_1()
                     .min_w(px(90.))
                     .when(width <= 292., |d| d.min_w_full())
-                    .child(typeditor_sidebar::panels::search_field(
+                    .child(styled_search_input(
                         &self.home.search,
                         self.tr.clone(),
                         self.theme.mode(),
-                        self.home.search.focus_handle(cx).is_focused(w),
+                        cx,
                     )),
             )
             .children(ACTIONS.map(|(key, g)| {
-                let caption = self.home_label(key);
+                let caption = self.t(key);
                 let id = ("home-action", key as usize);
                 let label = if labels {
                     caption.clone()
@@ -478,7 +459,7 @@ impl Workbench {
                 let run =
                     move |s: &mut Self, w: &mut Window, cx: &mut Cx| s.home_action(key, w, cx);
                 self.outlined_action(id, Some(g), label, cx, run)
-                    .when(key == K::NewTypstProject, |d| {
+                    .when(key == K::WelcomeNewProject, |d| {
                         d.debug_selector(|| "welcome-new".into())
                     })
                     .when(key == K::OpenFolder, |d| {

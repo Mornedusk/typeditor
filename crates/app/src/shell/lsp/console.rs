@@ -2,7 +2,6 @@
 use crate::shell::*;
 use build_log::EventTime;
 use drawer::Page;
-use settings::Label as L;
 use std::{fs, io};
 
 // Retain protocol metadata only. Server logMessage, stderr and error strings
@@ -182,15 +181,15 @@ impl Workbench {
     pub(in crate::shell) fn language_label(&self, status: &LspStatus) -> String {
         match status {
             LspStatus::Ready { version } => {
-                format!("{} · Tinymist v{version}", self.bilingual("就绪", "Ready"))
+                format!("{} · Tinymist v{version}", self.t(K::LspReady))
             }
-            LspStatus::Starting => self.bilingual("启动中", "Starting").into(),
-            LspStatus::Stopped => self.bilingual("已停止", "Stopped").into(),
+            LspStatus::Starting => self.t(K::LspStarting),
+            LspStatus::Stopped => self.t(K::LspStopped),
             LspStatus::Failed { message } => {
-                format!("{} · {message}", self.bilingual("失败", "Failed"))
+                format!("{} · {message}", self.t(K::LspFailed))
             }
             LspStatus::Unavailable { reason } => {
-                format!("{} · {reason}", self.bilingual("不可用", "Unavailable"))
+                format!("{} · {reason}", self.t(K::LspUnavailable))
             }
         }
     }
@@ -215,18 +214,18 @@ impl Workbench {
                 )
                 .size(px(24.))
                 .p_0()
-                .icon_hint(self.settings.label(L::LogIssues))
+                .icon_hint(self.t(K::LogIssues))
                 .child(chrome::icon("warning", 14., self.ui().text_secondary)),
             )
             .children(
-                [(L::CopyLog, "copy"), (L::ExportLog, "export")].map(|(key, glyph)| {
+                [(K::CopyLog, "copy"), (K::ExportLog, "export")].map(|(key, glyph)| {
                     self.icon_button(
                         ("lsp", key as usize),
                         glyph,
-                        self.settings.label(key),
+                        self.t(key),
                         false,
                         cx,
-                        move |s, w, cx| s.share_service(key == L::ExportLog, w, cx),
+                        move |s, w, cx| s.share_service(key == K::ExportLog, w, cx),
                     )
                 }),
             )
@@ -257,7 +256,7 @@ impl Workbench {
         if entries.is_empty() {
             return;
         }
-        let title = self.settings.label(L::ExportLog);
+        let title = self.t(K::ExportLog);
         work(
             w,
             cx,
@@ -297,7 +296,7 @@ impl Workbench {
         let main = t.main_file.as_deref().map_or_else(|| "—".into(), name);
         let info = format!(
             "{} {}   OK {}   ERR {}",
-            self.bilingual("文档", "Docs"),
+            self.t(K::LspDocs),
             t.open_documents,
             t.requests_completed,
             t.requests_failed
@@ -307,7 +306,7 @@ impl Workbench {
             .map_or(self.ui().text_muted, |s| s.color(self.theme));
         let enabled =
             self.settings.lsp_enabled && t.status != LspStatus::Starting && !console.restarting;
-        let restart = self.bilingual("重启 Tinymist", "Restart Tinymist");
+        let restart = self.t(K::RestartTinymist);
         let pid = div()
             .debug_selector(|| "lsp-pid".into())
             .flex_shrink_0()

@@ -455,9 +455,12 @@ fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
                     panic!("actions")
                 };
                 assert_eq!(
-                    items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+                    (0..items.len())
+                        .map(|i| menu.choices.row(i, v.strings.as_ref()).0)
+                        .collect::<Vec<_>>(),
                     [expected, "Convert to future format", "Inline", "Extract"]
                 );
+                assert_eq!(items[0].title, title);
                 assert_ne!(
                     refactor::action_group(&items[0]).icon(),
                     refactor::action_group(&items[2]).icon()
@@ -477,6 +480,34 @@ fn dark_light_popup_geometry_navigation_hover_rename_and_quick_fixes() {
             );
             assert!(visual.debug_bounds("lsp-lightbulb").is_some());
         }
+        visual.update(|_, cx| {
+            editor.update(cx, |v, cx| {
+                let Some(Card::Completion(menu)) = v.ide.current() else {
+                    panic!("actions")
+                };
+                let choices = menu.choices.clone();
+                let original = v.strings.clone();
+                let override_strings = I18nBundle::from_json(
+                    Locale::EnUs,
+                    r#"{"CodeActionWrapInFigureWithACaption":"Add a caption to {kind}"}"#,
+                )
+                .unwrap();
+                v.set_translator(Arc::new(override_strings), cx);
+                let Some(Card::Completion(menu)) = v.ide.current() else {
+                    panic!("actions after translator swap")
+                };
+                assert!(std::rc::Rc::ptr_eq(&choices, &menu.choices));
+                assert_eq!(
+                    menu.choices.row(0, v.strings.as_ref()).0,
+                    "Add a caption to content block"
+                );
+                let Choices::Actions(items) = &*menu.choices else {
+                    panic!("actions after translator swap")
+                };
+                assert_eq!(items[0].title, title);
+                v.set_translator(original, cx);
+            })
+        });
         visual.simulate_keystrokes("enter");
         assert_eq!(
             events.try_recv().expect("ApplyWorkspaceEdit"),

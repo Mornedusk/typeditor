@@ -3,7 +3,7 @@ use crate::contracts::FrameStage;
 
 impl Workbench {
     pub(super) fn new_document(&mut self, w: &mut Window, cx: &mut Cx) {
-        let title = self.settings.label(settings::Label::NewDocument);
+        let title = self.t(K::NewDocument);
         let root = self.session.project.as_ref().map(|p| p.root().to_owned());
         let root_for_picker = root.clone();
         work(

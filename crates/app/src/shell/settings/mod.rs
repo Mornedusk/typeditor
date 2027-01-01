@@ -15,8 +15,7 @@ mod ui;
 pub(super) use ui::{Filter, SettingsModalView};
 
 use super::*;
-pub(super) use catalog::Label;
-use catalog::{Catalog, Check, Field};
+use catalog::{Check, Field};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -150,7 +149,7 @@ pub(super) struct AppSettings {
     pub light: bool,
     pub english: bool,
     #[serde(rename = "locale_json")]
-    pub json: Option<String>,
+    json: Option<String>,
     #[serde(rename = "sidebar_pinned")]
     pub pinned: bool,
     #[serde(default)]
@@ -205,7 +204,7 @@ pub(super) struct AppSettings {
     #[serde(skip)]
     pub(super) dialog: SettingsDialogState,
     #[serde(skip)]
-    translations: Option<Arc<(Catalog, I18nBundle)>>,
+    translations: Option<Arc<I18nBundle>>,
 }
 impl Default for AppSettings {
     fn default() -> Self {
@@ -368,12 +367,12 @@ impl AppSettings {
                 .insert(key.to_owned(), entry.to_owned());
         }
     }
-    pub fn mode_label(&self) -> String {
-        self.label(match self.compile_mode {
-            CompileMode::Live => Label::LiveBuild,
-            CompileMode::OnSave => Label::SaveBuild,
-            CompileMode::Manual => Label::ManualBuild,
-        })
+    pub(super) fn mode_key(&self) -> K {
+        match self.compile_mode {
+            CompileMode::Live => K::LiveBuild,
+            CompileMode::OnSave => K::SaveBuild,
+            CompileMode::Manual => K::ManualBuild,
+        }
     }
     pub fn category_index(&self) -> f32 {
         self.dialog.category as usize as f32
@@ -488,8 +487,10 @@ impl AppSettings {
             writer: parking_lot::Mutex::new(()),
         }));
         s.normalize();
-        if let Some(json) = s.json.take() {
-            let _ = s.install_locale(json);
+        if let Some(json) = s.json.take()
+            && s.install_locale(json).is_err()
+        {
+            tracing::warn!("Ignoring invalid saved locale overrides");
         }
         s
     }
@@ -497,8 +498,8 @@ impl AppSettings {
         &mut self,
         json: String,
     ) -> Result<(), typeditor_theme::contracts::CatalogError> {
-        let catalog = Catalog::parse(&json, self.locale())?;
-        self.translations = Some(Arc::new(catalog));
+        let bundle = I18nBundle::with_overrides(self.locale(), &json)?;
+        self.translations = Some(Arc::new(bundle));
         self.json = Some(json);
         Ok(())
     }
@@ -509,13 +510,16 @@ impl AppSettings {
             Locale::ZhCn
         }
     }
+    pub(in crate::shell) fn use_builtin_locale(&mut self, english: bool) {
+        self.english = english;
+        self.json = None;
+        self.translations = None;
+    }
     pub fn bundle(&self) -> I18nBundle {
-        if self.json.is_some()
-            && let Some(catalog) = &self.translations
-        {
-            return catalog.1.clone();
-        }
-        I18nBundle::builtin(self.locale())
+        self.translations.as_ref().map_or_else(
+            || I18nBundle::builtin(self.locale()),
+            |bundle| (**bundle).clone(),
+        )
     }
     fn write(&self, path: &Path, serial: u64) -> io::Result<()> {
         if let Some(parent) = path.parent() {

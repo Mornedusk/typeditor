@@ -23,7 +23,7 @@ pub(super) enum Command {
     CollapseFiles,
     Create(PathBuf, bool),
     CopyPath(PathBuf),
-    Category(settings::Label, Vec<MenuRow>),
+    Category(K, Vec<MenuRow>),
     Title(title::MenuCommand),
     Tab(TabId, K),
     Harness(settings::HarnessChoice),
@@ -77,49 +77,26 @@ impl EditorAction {
         selection: EditorSelection,
         event: &EditorContextMenuRequested,
     ) -> MenuRow {
-        let localized = |zh: &str, en: &str| {
-            if s.settings.english {
-                en.to_owned()
-            } else {
-                zh.to_owned()
-            }
-        };
         let (label, icon, keys) = match self {
-            Self::Context => (
-                localized("显示快速修复", "Show Context Actions"),
-                "lightbulb",
-                "Alt+Enter",
-            ),
+            Self::Context => (s.t(K::ShowContextActions), "lightbulb", "Alt+Enter"),
             Self::Cut => (s.t(K::Cut), "cut", "Ctrl+X"),
             Self::Copy => (s.t(K::Copy), "copy", "Ctrl+C"),
             Self::Paste => (s.t(K::Paste), "paste", "Ctrl+V"),
-            Self::Definition => (localized("转到定义", "Go to Definition"), "external", "F12"),
-            Self::References => (
-                localized("查找引用", "Find References"),
-                "link",
-                "Shift+F12",
-            ),
-            Self::Preview => (
-                localized("跳转到预览", "Jump to Preview"),
-                "locate-current",
-                "F4",
-            ),
-            Self::Rename => (localized("重命名符号", "Rename Symbol"), "write", "F2"),
+            Self::Definition => (s.t(K::GoToDefinition), "external", "F12"),
+            Self::References => (s.t(K::FindReferences), "link", "Shift+F12"),
+            Self::Preview => (s.t(K::JumpToPreview), "locate-current", "F4"),
+            Self::Rename => (s.t(K::RenameSymbol), "write", "F2"),
             Self::Format => (s.t(K::FormatDocument), "format", "Alt+Shift+F"),
             Self::Chat => (s.t(K::AddToChat), "agent", "Ctrl+L"),
         };
         let reason = match self {
-            Self::Cut | Self::Copy if !event.has_selection => {
-                Some(localized("请先选择文本", "Select text first"))
-            }
-            Self::Paste if !event.can_paste => {
-                Some(localized("剪贴板中没有可粘贴的文本", "No text to paste"))
-            }
+            Self::Cut | Self::Copy if !event.has_selection => Some(s.t(K::SelectTextFirst)),
+            Self::Paste if !event.can_paste => Some(s.t(K::NothingToPaste)),
             Self::Preview if !event.has_cursor_jump => Some(s.t(K::WaitingForLayout)),
             Self::Format | Self::Cut | Self::Paste | Self::Rename | Self::Context
                 if s.session.closing.is_some() =>
             {
-                Some(localized("文档正在关闭", "Document is closing"))
+                Some(s.t(K::DocumentClosing))
             }
             _ => None,
         };

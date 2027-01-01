@@ -1,6 +1,5 @@
 //! Editor preferences, installed fonts and fallback order.
 use super::*;
-use Label as L;
 use controls::{Options, choices};
 use std::hash::{Hash, Hasher};
 
@@ -12,11 +11,11 @@ enum FallbackAction {
 }
 
 impl FallbackAction {
-    fn caption(self) -> (&'static str, L) {
+    fn caption(self) -> (&'static str, K) {
         match self {
-            Self::Earlier => ("chevron-up", L::MoveEarlier),
-            Self::Later => ("chevron-down", L::MoveLater),
-            Self::Remove => ("x", L::RemoveFont),
+            Self::Earlier => ("chevron-up", K::MoveEarlier),
+            Self::Later => ("chevron-down", K::MoveLater),
+            Self::Remove => ("x", K::RemoveFont),
         }
     }
 
@@ -127,11 +126,11 @@ impl Workbench {
                 "math-mode",
                 c.inline_math_mode,
                 [
-                    (InlineMathMode::All, L::AllMath),
-                    (InlineMathMode::DisplayOnly, L::DisplayMath),
-                    (InlineMathMode::Off, L::MathOff),
+                    (InlineMathMode::All, K::AllMath),
+                    (InlineMathMode::DisplayOnly, K::DisplayMath),
+                    (InlineMathMode::Off, K::MathOff),
                 ]
-                .map(|(v, k)| (v, c.label(k))),
+                .map(|(v, k)| (v, self.t(k))),
                 cx,
                 |c, v| c.inline_math_mode = v,
             ),
@@ -169,7 +168,7 @@ impl Workbench {
                     .text_color(rgb(self.theme.syntax().keyword))
                     .child("#let f = x => x + 1"),
             )
-            .child(cfg.label(L::FontSample))
+            .child(self.t(K::FontSample))
     }
 
     fn font_select(&self, which: EditField, w: &mut Window, cx: &mut Cx) -> Div {
@@ -197,7 +196,7 @@ impl Workbench {
             self.form_button(
                 SharedString::from(format!("edit-{which:?}")),
                 "write",
-                cfg.label(L::OtherFont),
+                self.t(K::OtherFont),
                 true,
                 cx,
                 move |s, w, cx| s.start_edit(which, w, cx),
@@ -227,15 +226,15 @@ impl Workbench {
             let (glyph, label) = op.caption();
             let reason = (!op.available(i, cfg.fallback_fonts.len())).then_some(
                 if i == 0 && matches!(op, FallbackAction::Earlier) {
-                    L::FirstFont
+                    K::FirstFont
                 } else {
-                    L::LastFont
+                    K::LastFont
                 },
             );
             line = line.child(
                 self.form_button_if(
                     (glyph, i),
-                    (glyph, cfg.label(label)),
+                    (glyph, self.t(label)),
                     false,
                     reason,
                     cx,
@@ -286,7 +285,7 @@ impl Workbench {
         if !input.focus_handle(cx).is_focused(w) && input.read(cx).value().as_ref() != current {
             input.update(cx, |i, cx| i.set_value(current, w, cx));
         }
-        let label = c.label(L::LineHeight);
+        let label = self.t(K::LineHeight);
         let leading = row()
             .gap(px(6.))
             .max_w_full()
@@ -297,13 +296,18 @@ impl Workbench {
                     .w(px(76.))
                     .h(px(26.))
                     .flex_shrink_0()
-                    .child(controls::input_frame(&input, self.theme.mode()).aria_label(label)),
+                    .child(controls::input_frame(
+                        &input,
+                        self.theme.mode(),
+                        cx,
+                        |input| input.aria_label(label),
+                    )),
             )
             .child(
                 self.form_button(
                     "height-default",
                     "restore",
-                    c.label(L::ResetHeight),
+                    self.t(K::ResetHeight),
                     false,
                     cx,
                     move |s, w, cx| {

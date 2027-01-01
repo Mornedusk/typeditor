@@ -1,7 +1,6 @@
 //! Sampling and the transient performance popover.
 use super::*;
 use gpui_component::ActiveTheme;
-use settings::Label as L;
 
 #[cfg(feature = "desktop")]
 fn preview_budget(memory: MemoryStatus, budget_mib: usize) -> (usize, PreviewAdmissionPolicy) {
@@ -451,13 +450,10 @@ impl Workbench {
         let ms = |v: Option<f64>| v.map_or_else(missing, |n| format!("{n:.2} ms"));
         let mut rows = Vec::with_capacity(10);
         let mut add = |label: String, value: String| rows.push((label.into(), value.into()));
-        add(self.settings.label(L::UiFrameP99), ms(p99));
+        add(self.t(K::UiFrameP99), ms(p99));
+        add(self.t(K::RasterTime), ms(p.raster_ms));
         add(
-            self.bilingual("绘制耗时", "Raster time").into(),
-            ms(p.raster_ms),
-        );
-        add(
-            self.bilingual("实时预览", "Live preview").into(),
+            self.t(K::Preview),
             p.current_page
                 .zip(p.total_pages)
                 .map_or_else(missing, |(a, b)| self.tr.fmt_pages(a, b)),
@@ -473,10 +469,7 @@ impl Workbench {
             let _ = cx;
             None
         };
-        add(
-            self.settings.label(L::GpuUpload),
-            upload.map_or_else(missing, bytes),
-        );
+        add(self.t(K::GpuUpload), upload.map_or_else(missing, bytes));
         add(
             self.t(K::MainEntry),
             project.map_or_else(missing, |p| p.main().display().to_string()),
@@ -490,14 +483,11 @@ impl Workbench {
             }
         });
         add(
-            kind.map_or_else(
-                || self.bilingual("编译耗时", "Compile time").into(),
-                |k| self.t(k),
-            ),
+            kind.map_or_else(|| self.t(K::CompileTime), |k| self.t(k)),
             ms(latest.map(|p| p.compile_ms)),
         );
         add(
-            self.bilingual("comemo 缓存", "comemo cache").into(),
+            self.t(K::ComemoCache),
             p.comemo_active.map_or_else(missing, |b| {
                 self.t(if b { K::Enabled } else { K::Disabled })
             }),
@@ -509,7 +499,7 @@ impl Workbench {
                 .map_or_else(missing, |(n, b)| format!("{} / {}", bytes(n), bytes(b))),
         );
         add(
-            self.bilingual("工作线程", "Workers").into(),
+            self.t(K::Workers),
             p.active_workers
                 .zip(p.total_workers)
                 .map_or_else(missing, |(a, b)| format!("{a} / {b}")),
@@ -572,7 +562,7 @@ impl Workbench {
         .child(table)
     }
 
-    fn metric_group(&self, title: &'static str) -> Div {
+    fn metric_group(&self, title: String) -> Div {
         col()
             .flex_shrink_0()
             .pt(px(8.))
@@ -591,7 +581,7 @@ impl Workbench {
         [
             "Typeditor".into(),
             "Tinymist LSP".into(),
-            self.settings.label(L::Assistant).into(),
+            self.t(K::Assistant).into(),
         ]
     }
 
@@ -704,11 +694,8 @@ impl Workbench {
                 v.child(self.memory_card(width, hud, mono))
             });
         for (title, range) in [
-            (
-                self.bilingual("240 Hz 渲染与帧率", "240 Hz rendering and frames"),
-                0..4,
-            ),
-            (self.bilingual("编译与缓存", "Compilation and cache"), 4..10),
+            (self.t(K::RenderingAndFrames), 0..4),
+            (self.t(K::CompilationAndCache), 4..10),
         ] {
             let mut group = self.metric_group(title);
             for i in range {
@@ -774,11 +761,11 @@ impl Workbench {
             return body;
         }
         let mut processes = self
-            .metric_group(self.bilingual("活跃进程", "Active processes"))
+            .metric_group(self.t(K::ActiveProcesses))
             .debug_selector(|| "process-table".into());
         let labels = [
-            self.bilingual("名称", "Name"),
-            self.bilingual("状态", "Status"),
+            self.tr.text(K::ProcessName),
+            self.tr.text(K::ProcessStatus),
             "PID",
             "RSS",
         ];
@@ -811,13 +798,12 @@ impl Workbench {
         for (index, process) in hud.processes.iter().enumerate() {
             let name = names[process.kind as usize].to_string();
             let pid = process.pid;
-            let status = self.bilingual("运行中", "Running");
+            let status = self.t(K::ProcessRunning);
             let rss = format_mib(process.rss);
-            let header =
-                row()
-                    .gap(px(8.))
-                    .child(cell(0, name, false))
-                    .child(cell(1, status.into(), false));
+            let header = row()
+                .gap(px(8.))
+                .child(cell(0, name, false))
+                .child(cell(1, status, false));
             let entry = if compact {
                 col().h(px(44.)).justify_center().child(header).child(
                     row()

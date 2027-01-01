@@ -1,6 +1,8 @@
 use super::*;
+use TextKey as K;
 use edits::Acceptance;
 use gpui::{KeymapVersion, ScrollStrategy, UniformListScrollHandle, uniform_list};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -129,7 +131,11 @@ impl Choices {
             Self::Actions(items) => items.len(),
         }
     }
-    fn row(&self, i: usize) -> (&str, Option<&str>, Option<u32>) {
+    pub(super) fn row<'a>(
+        &'a self,
+        i: usize,
+        tr: &'a dyn Translator,
+    ) -> (Cow<'a, str>, Option<&'a str>, Option<u32>) {
         match self {
             Self::Lookup(items) => {
                 let item = &items[i];
@@ -138,9 +144,16 @@ impl Choices {
                     .as_deref()
                     .and_then(|s| s.lines().next())
                     .filter(|s| !s.is_empty() && *s != item.label);
-                (item.label.as_str(), tail, item.kind)
+                (Cow::Borrowed(&item.label), tail, item.kind)
             }
-            Self::Actions(items) => (&items[i].title, None, None),
+            Self::Actions(items) => {
+                let title = items[i].title.as_str();
+                (
+                    refactor::action_title(tr, title).unwrap_or(Cow::Borrowed(title)),
+                    None,
+                    None,
+                )
+            }
         }
     }
 }
@@ -223,8 +236,8 @@ impl Menu {
         let count = choices.len().min(10);
         let width = (0..count)
             .map(|i| {
-                let (name, tail, _) = choices.row(i);
-                let label = v.measure(name, 13., FontWeight::BOLD, w, cx);
+                let (name, tail, _) = choices.row(i, v.strings.as_ref());
+                let label = v.measure(&name, 13., FontWeight::BOLD, w, cx);
                 label
                     + tail.map_or(px(56.), |s| {
                         v.measure(s, 12., FontWeight::NORMAL, w, cx) + px(64.)
@@ -404,7 +417,11 @@ impl EditorView {
             Choices::Actions(items) => {
                 let item = &items[menu.selected];
                 if let Some(edit) = item.edit.clone() {
-                    let title = item.title.clone();
+                    let title = menu
+                        .choices
+                        .row(menu.selected, self.strings.as_ref())
+                        .0
+                        .into_owned();
                     self.ide.dismiss(cx);
                     self.ide.actions = Default::default();
                     cx.emit(LspEditorEvent::ApplyWorkspaceEdit { title, edit });
@@ -480,12 +497,13 @@ impl EditorView {
         let serial = self.ide.serial;
         let actions = menu.actions();
         let font = self.mono(cx);
+        let strings = self.strings.clone();
         let list = uniform_list("lsp-items", choices.len(), move |range, _, _| {
             range
                 .map(|i| {
-                    let (name, tail, kind) = choices.row(i);
+                    let (name, tail, kind) = choices.row(i, strings.as_ref());
                     let active = i == selected;
-                    let highlights = matches(name, &prefix).into_iter().map(|r| {
+                    let highlights = matches(&name, &prefix).into_iter().map(|r| {
                         (
                             r,
                             HighlightStyle {
@@ -496,9 +514,8 @@ impl EditorView {
                         )
                     });
                     let owner = owner.clone();
-                    let label = StyledText::new(name.to_owned()).with_highlights(highlights);
                     let (icon, divider) = match &*choices {
-                        Choices::Lookup(_) => (icons::kind(kind, name), false),
+                        Choices::Lookup(_) => (icons::kind(kind, &name), false),
                         Choices::Actions(items) => {
                             let group = refactor::action_group(&items[i]);
                             (
@@ -507,6 +524,7 @@ impl EditorView {
                             )
                         }
                     };
+                    let label = StyledText::new(name.into_owned()).with_highlights(highlights);
                     div()
                         .id(("lsp-row", i))
                         .flex()
@@ -615,9 +633,9 @@ impl EditorView {
                         enter.as_deref(),
                         tab.as_deref(),
                         [
-                            self.localized("插入", "Insert"),
-                            self.localized("替换", "Replace"),
-                            self.strings.text(TextKey::Confirm),
+                            self.strings.text(K::Insert),
+                            self.strings.text(K::Replace),
+                            self.strings.text(K::Confirm),
                         ],
                         &key_label(QUICK_DOC_KEY),
                         &key_label("escape"),

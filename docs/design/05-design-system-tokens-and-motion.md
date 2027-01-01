@@ -1,10 +1,18 @@
-- **Scope**: 工作台双主题、语义颜色、度量、图标与动效的共享契约。
-- **Authoritative Code**: `crates/theme/src/contracts/mod.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。
+- **Scope**: 工作台双主题、语义颜色、度量、图标、动效与界面文案的共享契约。
+- **Authoritative Code**: `crates/theme/src/contracts/mod.rs`、`crates/theme/src/contracts/i18n.rs`、`crates/theme/src/tokens/mod.rs`、`crates/theme/src/contracts/motion.rs`。
 - **Supersedes**: 原设计文档 01、08、10、11、12、16、18、19 中的设计令牌与动效条款。
 
 # 05 · 设计系统与动效
 
 `ThemeProvider` 提供 `ui()`、`syntax()`、`metrics()`。`ThemeMode::surfaces()` 提供 `SurfaceTokens`，`crates/theme/src/tokens/chrome.rs` 根据宿主材质派生交互状态。下表使用不透明 sRGB `#RRGGBB`，仅 `_rgba` 后缀采用 `#RRGGBBAA`。几何量为逻辑 px。
+
+## 界面文案
+
+Layer 0 的 `TextKey` 统一定义设置和其他界面的文案键及内置中英文。各界面通过 `Translator::text` 从 `I18nBundle` 查找文案。设置导入的语言包是以 `TextKey` 变体名为键的扁平 JSON 对象。`I18nBundle::from_json` 校验整个语言包，拒绝未知键、重复键、空白译文和占位符不匹配。缺项继承当前内置语言，自定义语言回退到简体中文。
+
+Serde 仅在导入时接受旧键 `BuildLog` 和 `RevealPreview`，分别解析为规范键 `DrawerBuildLog` 和 `JumpToPreview`。序列化使用规范键。同一 JSON 同时提供规范键与对应旧键时，按重复键拒绝整个语言包。
+
+`Copied` 和 `Enabled` 是全局共享键。覆盖 `Copied` 会统一更新助手和关于页的复制反馈，覆盖 `Enabled` 会统一更新设置、侧栏、状态栏和性能 HUD 中使用该键的启用状态。
 
 ## 材质、文字与状态
 
@@ -102,6 +110,8 @@ JetBrains CLion 风格的单色边线按用途分级。Dark 的相对亮度满�
 - 活动栏、布局、面板与预览工具栏的开关由 `toggle_frame` 预留透明边线。选中时以 `selected_bg()` 填充，悬停保留该底色，活动栏另有指示条。仅在键盘焦点可见时显示钴蓝焦点环。
 
 `crates/theme/src/tokens/gpui.rs` 中 `field_border` 和 `keyboard_focus` 在静止时已预留 1.0 px 边线。`focus_ring` 仅改内边颜色为 #3574F0，叠加 `focus_ring_shadow` 的 `BoxShadow`，偏移 (0, 0)，模糊半径 3.0 px，扩展 1.5 px，颜色取 `focus_halo_rgba`。距裁剪边界保留 `FOCUS_CLEARANCE = 4.0`。同步时设 `theme.focus_ring = false`，避免重复绘制，聚焦前后布局尺寸相同。
+
+`FocusInputFrame` 接收输入实体 ID、焦点句柄、主题和调用方布置的外框。布局时读取当前窗口焦点，为未聚焦字段提供悬停边线，为已聚焦字段应用焦点环。内边距、前后缀和材质由调用方配置，边线切换保持字段几何不变。
 
 `crates/theme/src/tokens/scrollbar.rs` 在 10 px 轨道内居中绘制 6 px 滑块，静止不透明度 0.85，活动时 1.0。内容高 C 超过有效视口高 V 时，滑块高 `min(V, max(28, V²/C))`。位置按滚动比例映射到剩余行程，反算时扣除初始抓取偏移。无溢出或宽度不足时不绘制。
 

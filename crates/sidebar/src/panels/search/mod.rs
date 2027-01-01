@@ -14,8 +14,8 @@ use gpui_component::{
 use std::{path::PathBuf, sync::Arc};
 use typeditor_core::search::{FileSearchResult, ReplaceSpec, SearchMatch, SearchQuery};
 use typeditor_theme::{
-    contracts::{BUTTON_RADIUS, I18nBundle, Locale, ThemeMode, ThemeProvider, Translator},
-    tokens::Theme,
+    contracts::{BUTTON_RADIUS, ThemeMode, ThemeProvider},
+    tokens::{FocusInputFrame, Theme},
 };
 
 type File = Arc<FileSearchResult>;
@@ -34,49 +34,16 @@ pub enum Request {
     FocusEditor,
 }
 
-// Missing search-specific catalog entries fall back like the built-in bundle.
-pub fn label(tr: &I18nBundle, zh: &str, en: &str) -> String {
-    if matches!(tr.locale(), Locale::EnUs) {
-        en
-    } else {
-        zh
-    }
-    .into()
-}
-
 fn strip() -> Div {
     div().flex().items_center().min_w_0().flex_shrink_0()
-}
-
-/// Resolve focus while laying out the field, including the first frame of a
-/// newly mounted Find bar where the input may already hold keyboard focus.
-#[derive(IntoElement)]
-struct Field {
-    input: Entity<InputState>,
-    mode: ThemeMode,
-    frame: Div,
-}
-impl ParentElement for Field {
-    fn extend(&mut self, children: impl IntoIterator<Item = AnyElement>) {
-        self.frame.extend(children);
-    }
-}
-impl RenderOnce for Field {
-    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        typeditor_theme::tokens::interactive_field_border(
-            self.frame,
-            self.input.entity_id(),
-            self.mode,
-            self.input.focus_handle(cx).is_focused(w),
-        )
-    }
 }
 
 pub fn field(
     input: &Entity<InputState>,
     mode: ThemeMode,
     selector: &'static str,
-) -> impl IntoElement + ParentElement + use<> {
+    cx: &App,
+) -> FocusInputFrame {
     let theme = Theme::new(mode);
     let frame = strip()
         .debug_selector(move || selector.into())
@@ -97,8 +64,9 @@ pub fn field(
                     .py_0(),
             ),
         );
-    Field {
-        input: input.clone(),
+    FocusInputFrame {
+        field: input.entity_id(),
+        focus: input.focus_handle(cx),
         mode,
         frame,
     }

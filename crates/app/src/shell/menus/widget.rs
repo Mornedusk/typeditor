@@ -805,12 +805,11 @@ mod tests {
 
     #[test]
     fn hamburger_exposes_all_six_groups_and_opens_about_from_welcome() {
-        use settings::Label;
         use title::MenuCommand::{About, Run};
         static FILE: std::sync::LazyLock<String> =
-            std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuFile as usize));
+            std::sync::LazyLock::new(|| format!("title-menu-{}", K::MenuFile as usize));
         static HELP: std::sync::LazyLock<String> =
-            std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuHelp as usize));
+            std::sync::LazyLock::new(|| format!("title-menu-{}", K::MenuHelp as usize));
         let _lane = WORKFLOW.lock();
         let mut settings = Settings::default();
         settings.reduce = true;
@@ -868,7 +867,7 @@ mod tests {
 
     #[test]
     fn flyout_first_row_aligns_with_each_category_at_fractional_dpi() {
-        use settings::Label::*;
+        use K::{MenuBuild, MenuEdit, MenuFile, MenuGo, MenuHelp, MenuView};
         static CATEGORIES: std::sync::LazyLock<[String; 6]> = std::sync::LazyLock::new(|| {
             [MenuFile, MenuEdit, MenuView, MenuGo, MenuBuild, MenuHelp]
                 .map(|label| format!("title-menu-{}", label as usize))

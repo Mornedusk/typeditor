@@ -1,4 +1,4 @@
-use super::{AppSettings, Category, CompileMode, EditField, Label, Standard, Zoom};
+use super::{AppSettings, Category, CompileMode, EditField, Standard, Zoom};
 use crate::shell::tests::Temp;
 use std::fs;
 use typeditor_core::{
@@ -385,30 +385,63 @@ fn export_presets_and_renderer_commands_use_selected_settings() {
 #[test]
 fn settings_catalog_is_complete_and_overrides_are_atomic() {
     let mut cfg = AppSettings::default();
-    for &key in Label::ALL {
-        cfg.english = false;
-        let zh = cfg.label(key);
-        cfg.english = true;
-        let en = cfg.label(key);
-        assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+    for english in [false, true] {
+        cfg.english = english;
+        let bundle = cfg.bundle();
+        for &key in K::ALL {
+            let expected = if english { key.en_us() } else { key.zh_cn() };
+            assert!(!expected.trim().is_empty(), "{key:?}");
+            assert_eq!(bundle.text(key), expected, "{key:?}");
+        }
     }
-    cfg.install_locale(r#"{"PrimaryFont":"Police","Settings":"Réglages"}"#.into())
-        .unwrap();
-    assert_eq!(cfg.bundle().text(K::Language), "Interface Language");
+
+    let json =
+        r#"{"PrimaryFont":"Police","Settings":"Réglages","Copied":"Copié","Enabled":"Activé"}"#;
+    cfg.install_locale(json.into()).unwrap();
+    let installed = cfg.translations.clone().unwrap();
+    let expected = [
+        (K::PrimaryFont, "Police"),
+        (K::Settings, "Réglages"),
+        (K::Copied, "Copié"),
+        (K::Enabled, "Activé"),
+        (K::Language, "Interface Language"),
+    ];
+    for (key, value) in expected {
+        assert_eq!(cfg.bundle().text(key), value);
+    }
+
     for bad in [
         r#"{"PrimaryFont":" "}"#,
         r#"{"PrimaryFont":"X","PrimaryFont":"Y"}"#,
+        r#"{"Copied":"New","Enabled":"A","Enabled":"B"}"#,
+        r#"{"Copied":"A","Copied":"B"}"#,
+        r#"{"Copied":"Changed","Enabled":"{unexpected}"}"#,
         r#"{"Unknown":"X"}"#,
         r#"{"Pages":"{current}"}"#,
         r#"{"EditorFonts":"{x}"}"#,
     ] {
-        assert!(cfg.install_locale(bad.into()).is_err());
-        assert_eq!(cfg.label(Label::PrimaryFont), "Police");
-        assert_eq!(cfg.bundle().text(K::Settings), "Réglages");
+        assert!(cfg.install_locale(bad.into()).is_err(), "{bad}");
+        assert_eq!(cfg.json.as_deref(), Some(json));
+        assert!(std::sync::Arc::ptr_eq(
+            cfg.translations.as_ref().unwrap(),
+            &installed
+        ));
+        for (key, value) in expected {
+            assert_eq!(cfg.bundle().text(key), value);
+        }
     }
-    cfg.json = None;
-    assert_eq!(cfg.bundle().text(K::Settings), "Settings");
-    assert_eq!(cfg.label(Label::PrimaryFont), "Primary Code Font");
+
+    cfg.use_builtin_locale(true);
+    assert!(cfg.json.is_none());
+    assert!(cfg.translations.is_none());
+    for (key, value) in [
+        (K::Settings, "Settings"),
+        (K::PrimaryFont, "Primary Code Font"),
+        (K::Copied, "Copied"),
+        (K::Enabled, "Enabled"),
+    ] {
+        assert_eq!(cfg.bundle().text(key), value);
+    }
 }
 
 #[test]
@@ -812,7 +845,7 @@ mod sheet {
 
     #[test]
     fn unavailable_controls_explain_their_state_and_ignore_clicks() {
-        use super::{EditField, Label};
+        use super::{EditField, K};
         let _lane = WORKFLOW.lock();
         let (tmp, app, mut v, shell) = project_window("Hello");
         v.simulate_accessibility_activation();
@@ -825,7 +858,7 @@ mod sheet {
         v.run_until_parked();
         let explains = |v: &mut VisualTestContext, reason| {
             v.update(|w, cx| {
-                let reason = shell.read(cx).settings.label(reason);
+                let reason = shell.read(cx).t(reason);
                 let tree: serde_json::Value =
                     serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
                 assert!(
@@ -842,16 +875,16 @@ mod sheet {
             });
         };
         click(&mut v, "settings-tab-3");
-        explains(&mut v, Label::FirstFont);
-        explains(&mut v, Label::LastFont);
+        explains(&mut v, K::FirstFont);
+        explains(&mut v, K::LastFont);
         click(&mut v, "fallback-chevron-up-0");
         click(&mut v, "fallback-chevron-down-0");
         click(&mut v, "settings-tab-8");
-        explains(&mut v, Label::FixedHarness);
+        explains(&mut v, K::FixedHarness);
         click(&mut v, "harness-remove");
         v.update(|_, cx| assert_eq!(shell.read(cx).settings.profiles().len(), 4));
         click(&mut v, "settings-tab-5");
-        explains(&mut v, Label::NoSources);
+        explains(&mut v, K::NoSources);
         click(&mut v, "sources-Tinymist");
         v.update(|_, cx| {
             shell.update(cx, |s, cx| {
@@ -871,7 +904,7 @@ mod sheet {
             })
         });
         v.run_until_parked();
-        explains(&mut v, Label::EnableService);
+        explains(&mut v, K::EnableService);
         for id in ["path-Tinymist", "sources-Tinymist", "settings-restart-lsp"] {
             click(&mut v, id);
         }
@@ -886,7 +919,7 @@ mod sheet {
 
     #[test]
     fn raster_workers_fits_the_localized_default_on_the_cache_budget_row() {
-        use super::Label;
+        use super::{K, Translator};
         use crate::shell::surface;
         let _lane = WORKFLOW.lock();
         let (_tmp, app, mut v, shell) = project_window("Hello");
@@ -911,19 +944,19 @@ mod sheet {
                 assert_eq!(budget.top(), workers.top(), "{expected} at {scale}x");
                 assert!(workers.right() <= sheet.right());
                 v.update(|w, cx| {
-                    let settings = &shell.read(cx).settings;
-                    let value = settings.label(Label::SystemDefault);
+                    let shell = shell.read(cx);
+                    let value = shell.tr.text(K::SystemDefault);
                     assert_eq!(value, expected);
                     // Select::small reserves two borders, 8/6 px padding,
                     // a quarter-rem gap and a 0.875-rem trailing caret.
                     let available = workers.size.width - px(2. + 8. + 6.) - w.rem_size() * 1.125;
-                    let needed = surface::selectable_advance(w, cx, &value, 12.);
+                    let needed = surface::selectable_advance(w, cx, value, 12.);
                     assert!(
                         needed <= available,
                         "{value} at {scale}x needs {needed:?}, available {available:?}"
                     );
-                    let label = settings.label(Label::RasterThreads);
-                    assert!(workers.left() - budget.right() >= surface::advance(w, &label, 13.));
+                    let label = shell.tr.text(K::RasterThreads);
+                    assert!(workers.left() - budget.right() >= surface::advance(w, label, 13.));
                 });
             }
             click(&mut v, "settings-done");
@@ -1479,37 +1512,153 @@ fn legacy_and_new_language_settings_share_one_value() -> serde_json::Result<()> 
     assert_eq!(live.font_paths, c.font_paths);
     Ok(())
 }
+
 #[test]
-fn every_settings_label_has_a_production_reference() -> std::io::Result<()> {
-    let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/shell")];
-    let mut used = std::collections::HashSet::new();
+fn every_text_key_has_a_production_reference() -> std::io::Result<()> {
+    use std::{
+        collections::{HashMap, HashSet},
+        path::Path,
+    };
+
+    let non_code = regex::Regex::new(
+        r##"(?sx) //[^\n]* | /\*.*?\*/ | \b[bc]?r\#*" | "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\\n])'"##,
+    )
+    .unwrap();
+    let references = regex::Regex::new(r"\b(TextKey|K|Key)\s*::\s*([A-Za-z_]\w*)").unwrap();
+    let alias = regex::Regex::new(r"\bTextKey\s+as\s+(K|Key)\b").unwrap();
+    let test_module = regex::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+);$").unwrap();
+    let mut test_paths = HashSet::new();
+    let mut imports = HashMap::new();
+    let mut modules = Vec::new();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()?;
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(crates)? {
+        let src = entry?.path().join("src");
+        if src.is_dir() {
+            dirs.push(src);
+        }
+    }
     while let Some(dir) = dirs.pop() {
-        for file in fs::read_dir(dir)? {
-            let path = file?.path();
-            if path.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            if path.file_name().is_some_and(|n| n == "tests.rs")
-                || path.extension().is_none_or(|e| e != "rs")
-            {
-                continue;
-            }
-            let src = fs::read_to_string(path)?;
-            for token in src.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != ':' && ch != '_')
-            {
-                if let Some((prefix, name)) = token.rsplit_once("::")
-                    && (prefix == "L" || prefix.ends_with("Label"))
-                {
-                    used.insert(name.to_owned());
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                if entry.file_name() != "tests" {
+                    dirs.push(path);
                 }
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") || entry.file_name() == "tests.rs" {
+                continue;
+            }
+            // Both foo.rs and foo/mod.rs declare the module owning foo/*.rs.
+            let module = match path.file_stem().and_then(|name| name.to_str()) {
+                Some("mod" | "lib" | "main") => dir.clone(),
+                _ => path.with_extension(""),
+            };
+            let source = fs::read_to_string(path)?;
+            let mut code = source.as_bytes().to_vec();
+            let mut offset = 0;
+            // Mask comments and literals while preserving line boundaries and indentation.
+            while let Some(found) = non_code.find_at(&source, offset) {
+                offset = found.end();
+                if let Some(open) = found
+                    .as_str()
+                    .trim_start_matches(['b', 'c'])
+                    .strip_prefix('r')
+                {
+                    let close = format!("\"{}", open.trim_end_matches('"'));
+                    offset = source[offset..]
+                        .find(&close)
+                        .map_or(source.len(), |end| offset + end + close.len());
+                }
+                for byte in &mut code[found.start()..offset] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+            }
+            let src = std::str::from_utf8(&code).expect("masked Rust source is UTF-8");
+            let mut keys = Vec::new();
+            let mut test_indent = None;
+            let mut test_path = None;
+            for (line, original) in src.lines().zip(source.lines()) {
+                let code = line.trim_start();
+                let indent = line.len() - code.len();
+                if let Some(level) = test_indent {
+                    // cfg(test) can guard one field in a production struct or
+                    // initializer, one statement, or a complete item/block.
+                    if code.is_empty() || indent > level {
+                        continue;
+                    }
+                    if indent == level {
+                        // A test-only #[path] may point into another crate's src.
+                        // Read just its literal from the unmasked line.
+                        if code.starts_with("#[path")
+                            && let Some(file) = original.split('"').nth(1)
+                        {
+                            test_path = Some(dir.join(file).canonicalize()?.with_extension(""));
+                        } else if let Some(child) = test_module.captures(code.trim_end()) {
+                            test_paths
+                                .insert(test_path.take().unwrap_or_else(|| module.join(&child[1])));
+                        }
+                        if code.ends_with(['}', ',', ';']) {
+                            test_indent = None;
+                        }
+                        continue;
+                    }
+                    test_indent = None;
+                }
+                if [
+                    "#[cfg(test",
+                    "#[cfg(all(test",
+                    "#[test]",
+                    "#[gpui::test",
+                    "#[::core::prelude::v1::test]",
+                ]
+                .iter()
+                .any(|attr| code.starts_with(attr))
+                {
+                    test_indent = Some(indent);
+                    continue;
+                }
+                for name in alias.captures_iter(code) {
+                    imports
+                        .entry(name[1].to_owned())
+                        .or_insert_with(HashSet::new)
+                        .insert(module.clone());
+                }
+                for reference in references.captures_iter(code) {
+                    keys.push((reference[1].to_owned(), reference[2].to_owned()));
+                }
+            }
+            modules.push((module, keys));
+        }
+    }
+    // Resolve after traversal so directory order cannot hide a parent import.
+    // Shell and sidebar rows inherit aliases through use super::* while
+    // editor syntax uses an unrelated K for SyntaxKind.
+    let mut used = HashSet::new();
+    for (module, keys) in modules {
+        if module.ancestors().any(|path| test_paths.contains(path)) {
+            continue;
+        }
+        for (name, key) in keys {
+            if name == "TextKey"
+                || imports
+                    .get(&name)
+                    .is_some_and(|roots| module.ancestors().any(|path| roots.contains(path)))
+            {
+                used.insert(key);
             }
         }
     }
-    let unused = Label::ALL
+    let unused: Vec<_> = K::ALL
         .iter()
-        .filter(|l| !used.contains(&format!("{l:?}")))
-        .collect::<Vec<_>>();
+        .filter(|key| !used.contains(&format!("{key:?}")))
+        .collect();
     assert!(unused.is_empty(), "{unused:?}");
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Form controls shared by all settings categories and the assistant.
 use super::*;
-use Label as L;
 use std::hash::{Hash, Hasher};
+use typeditor_theme::tokens::FocusInputFrame;
 
 use gpui_component::{
     IndexPath, Sizable,
@@ -129,9 +129,8 @@ impl RenderOnce for HarnessInput {
             .min_w_0()
             .flex_1()
             .child(
-                input_frame(&state, self.mode)
-                    .aria_label(self.label)
-                    .suffix(self.suffix),
+                input_frame(&state, self.mode, cx, |input| input.aria_label(self.label))
+                    .children(self.suffix),
             )
     }
 }
@@ -271,7 +270,7 @@ impl Workbench {
                 .map(|r| r.title())
                 .unwrap_or_default();
             return frame.child(
-                self.disabled_control(id, Role::ComboBox, value.to_string(), L::DisabledOption)
+                self.disabled_control(id, Role::ComboBox, value.to_string(), K::DisabledOption)
                     .size_full()
                     .px(px(6.))
                     .border_1()
@@ -288,7 +287,7 @@ impl Workbench {
             id,
             options,
             selected,
-            placeholder: self.settings.label(L::SystemDefault),
+            placeholder: self.t(K::SystemDefault),
             search: self.t(K::Search),
             empty: self.t(K::NoResults),
             apply: Box::new(move |i, w, cx| {
@@ -356,12 +355,12 @@ impl Workbench {
             .gap_1()
             .child(
                 choices()
-                    .child(
-                        div()
-                            .min_w(px(94.))
-                            .flex_1()
-                            .child(input_frame(&self.overlay.input, self.theme.mode())),
-                    )
+                    .child(div().min_w(px(94.)).flex_1().child(input_frame(
+                        &self.overlay.input,
+                        self.theme.mode(),
+                        cx,
+                        std::convert::identity,
+                    )))
                     .child(self.form_button(
                         "setting-commit",
                         "check",
@@ -387,7 +386,7 @@ impl Workbench {
                 d.child(
                     div()
                         .text_color(rgb(self.ui().diagnostic_error))
-                        .child(self.settings.label(L::InvalidSetting)),
+                        .child(self.t(K::InvalidSetting)),
                 )
             })
     }
@@ -434,7 +433,7 @@ impl Workbench {
         id: impl Into<ElementId>,
         role: Role,
         title: String,
-        reason: L,
+        reason: K,
     ) -> Stateful<Div> {
         self.disabled_field(id, role, title, reason, None)
     }
@@ -444,10 +443,10 @@ impl Workbench {
         id: impl Into<ElementId>,
         role: Role,
         title: String,
-        reason: L,
+        reason: K,
         toggled: Option<Toggled>,
     ) -> Stateful<Div> {
-        let hint = format!("{} · {}", self.t(K::Disabled), self.settings.label(reason));
+        let hint = format!("{} · {}", self.t(K::Disabled), self.t(reason));
         let description = hint.clone();
         row()
             .id(id)
@@ -472,7 +471,7 @@ impl Workbench {
         &self,
         id: impl Into<ElementId>,
         title: String,
-        reason: Option<L>,
+        reason: Option<K>,
         cx: &mut Cx,
         run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
@@ -505,7 +504,7 @@ impl Workbench {
         id: impl Into<ElementId>,
         (glyph, title): (&'static str, String),
         labelled: bool,
-        reason: Option<L>,
+        reason: Option<K>,
         cx: &mut Cx,
         run: impl Fn(&mut Self, &mut Window, &mut Cx) + 'static,
     ) -> Stateful<Div> {
@@ -561,11 +560,7 @@ impl Workbench {
             .when(nested && !self.settings.minimap_enabled, |d| {
                 d.text_color(rgb(self.ui().text_muted))
             })
-            .child(format!(
-                "{}{}",
-                entry.title,
-                if self.settings.english { ":" } else { "：" }
-            ));
+            .child(self.t(K::PropertyLabel).replace("{label}", &entry.title));
         let group = if layout.stacked() {
             col().gap(px(4.))
         } else {
@@ -629,9 +624,9 @@ impl Workbench {
             let reason = if !self.settings.lsp_enabled
                 && matches!(check, Check::Inlay | Check::Types | Check::Parameters)
             {
-                L::EnableService
+                K::EnableService
             } else {
-                L::DisabledOption
+                K::DisabledOption
             };
             self.disabled_field(
                 id,
@@ -698,59 +693,28 @@ fn interactive_property(id: EntityId, mode: ThemeMode, fill: u32, focused: bool)
     property_surface(interactive_field_border(row(), id, mode, focused), fill)
 }
 
-pub(super) fn input_frame(state: &Entity<InputState>, mode: ThemeMode) -> InputFrame {
+pub(super) fn input_frame(
+    state: &Entity<InputState>,
+    mode: ThemeMode,
+    cx: &App,
+    configure: impl FnOnce(Input) -> Input,
+) -> FocusInputFrame {
+    let fill = mode.surfaces().input_bg;
     let input = Input::new(state)
         .small()
         .bordered(false)
-        .bg(rgb(mode.surfaces().input_bg))
+        .bg(rgb(fill))
         .text_size(px(12.))
         .line_height(px(18.))
         .px(px(7.))
         .gap(px(6.))
         .rounded(px(ROW_RADIUS - 1.));
-    InputFrame {
-        state: state.clone(),
+    let input = configure(Styled::h(input, px(24.)));
+    FocusInputFrame {
+        field: state.entity_id(),
+        focus: state.focus_handle(cx),
         mode,
-        suffix: None,
-        input: Styled::h(input, px(24.)),
-    }
-}
-
-#[derive(IntoElement)]
-pub(super) struct InputFrame {
-    state: Entity<InputState>,
-    mode: ThemeMode,
-    suffix: Option<Div>,
-    input: Input,
-}
-impl InputFrame {
-    pub(super) fn suffix(self, suffix: Option<Div>) -> Self {
-        Self { suffix, ..self }
-    }
-    pub(super) fn aria_label(self, title: String) -> Self {
-        Self {
-            input: self.input.aria_label(title),
-            ..self
-        }
-    }
-    pub(super) fn with_parts(self, apply: impl FnOnce(Input) -> Input) -> Self {
-        Self {
-            input: apply(self.input),
-            ..self
-        }
-    }
-}
-impl RenderOnce for InputFrame {
-    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focused = self.state.focus_handle(cx).is_focused(w);
-        interactive_property(
-            self.state.entity_id(),
-            self.mode,
-            self.mode.surfaces().input_bg,
-            focused,
-        )
-        .child(div().min_w_0().flex_1().h_full().child(self.input))
-        .children(self.suffix)
+        frame: property_surface(row(), fill).child(div().min_w_0().flex_1().h_full().child(input)),
     }
 }
 
@@ -879,8 +843,8 @@ impl Workbench {
         let ui = self.ui();
         let button = |id: &str| SharedString::from(format!("{id}-{field:?}"));
         let disabled = (field == EditField::Tinymist && !self.settings.lsp_enabled)
-            .then_some(L::EnableService);
-        let sources = disabled.or_else(|| (!available).then_some(L::NoSources));
+            .then_some(K::EnableService);
+        let sources = disabled.or_else(|| (!available).then_some(K::NoSources));
         row()
             .flex_shrink_0()
             .h_full()
@@ -894,7 +858,7 @@ impl Workbench {
             .child(
                 self.form_action(
                     button("sources"),
-                    self.settings.label(L::SourceList),
+                    self.t(K::SourceList),
                     sources,
                     cx,
                     move |s, _, cx| {
@@ -913,10 +877,10 @@ impl Workbench {
         if self.settings.dialog.source_menu != Some(field) {
             return div();
         }
-        let label = self.settings.label(if field == EditField::Tinymist {
-            L::Bundled
+        let label = self.t(if field == EditField::Tinymist {
+            K::Bundled
         } else {
-            L::SystemDefault
+            K::SystemDefault
         });
         row().child(
             self.action(

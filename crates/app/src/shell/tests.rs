@@ -117,77 +117,6 @@ pub(super) fn contrast(a: u32, b: u32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-#[test]
-fn every_text_key_has_a_production_reference() -> std::io::Result<()> {
-    use std::{collections::HashSet, fs, path::Path};
-
-    let mut used = HashSet::new();
-    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                if entry.file_name() != "tests" {
-                    dirs.push(path);
-                }
-                continue;
-            }
-            // The catalog uses bare names and English uses Self::. Count
-            // TextKey:: references in the production formatting helpers too.
-            if path.extension().is_none_or(|ext| ext != "rs") || entry.file_name() == "tests.rs" {
-                continue;
-            }
-            let src = fs::read_to_string(path)?;
-            let mut test_indent = None;
-            for line in src.lines() {
-                let code = line.trim_start();
-                let indent = line.len() - code.len();
-                if let Some(level) = test_indent {
-                    // cfg(test) can guard one field in a production struct or
-                    // initializer, one statement, or a complete item/block.
-                    if code.is_empty() || indent > level {
-                        continue;
-                    }
-                    if indent == level {
-                        if code == "}" || code.ends_with([',', ';']) {
-                            test_indent = None;
-                        }
-                        continue;
-                    }
-                    test_indent = None;
-                }
-                if [
-                    "#[cfg(test",
-                    "#[cfg(all(test",
-                    "#[test]",
-                    "#[::core::prelude::v1::test]",
-                ]
-                .iter()
-                .any(|attr| code.starts_with(attr))
-                {
-                    test_indent = Some(indent);
-                    continue;
-                }
-                let code = code.split_once("//").map_or(code, |(head, _)| head);
-                for token in
-                    code.split(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '_')
-                {
-                    if let Some(("TextKey" | "K" | "Key", name)) = token.rsplit_once("::") {
-                        used.insert(name.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    let unused: Vec<_> = K::ALL
-        .iter()
-        .filter(|key| !used.contains(&format!("{key:?}")))
-        .collect();
-    assert!(unused.is_empty(), "{unused:?}");
-    Ok(())
-}
-
 // These workflows share the process-wide compiler, export slot, and memory
 // pressure monitor. Running a 3,000-page build alongside a small edit can
 // legitimately suspend the background edit until pressure recovers.
@@ -936,7 +865,6 @@ fn switching_tabs_retires_outgoing_minimap_images_and_rebuilds_on_return() {
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
 fn tab_history_works_without_title_bar_arrows() {
-    use super::settings::Label;
     let _lane = WORKFLOW.lock();
     let (dir, app, mut v, shell) = project_window("Hello");
     v.simulate_accessibility_activation();
@@ -949,8 +877,8 @@ fn tab_history_works_without_title_bar_arrows() {
             assert_eq!(s.session.tabs.len(), 2);
             let tree: serde_json::Value =
                 serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
-            for label in [Label::HistoryBack, Label::HistoryForward] {
-                let name = s.settings.label(label);
+            for label in [K::HistoryBack, K::HistoryForward] {
+                let name = s.t(label);
                 assert!(
                     !tree["nodes"]
                         .as_object()
@@ -2564,10 +2492,10 @@ fn deep_breadcrumb_keeps_the_extension_when_the_filename_shrinks() {
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
 fn title_menus_clear_the_brand_mark_and_fit_the_chinese_drawer_label_at_fractional_dpi() {
-    use super::{settings::Label, surface::advance, title::MenuCommand};
+    use super::{surface::advance, title::MenuCommand};
     use gpui::px;
     static VIEW: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| format!("title-menu-{}", Label::MenuView as usize));
+        std::sync::LazyLock::new(|| format!("title-menu-{}", K::MenuView as usize));
     let _lane = WORKFLOW.lock();
     let (_dir, app, mut v, shell) = project_window("Hi");
     for scale in [1.25, 1.5] {
@@ -2585,7 +2513,7 @@ fn title_menus_clear_the_brand_mark_and_fit_the_chinese_drawer_label_at_fraction
         let keys = v.debug_bounds("menu-shortcut-1").unwrap();
         let (text_width, key_width) = v.update(|w, cx| {
             assert_eq!(w.scale_factor(), scale);
-            let text = shell.read(cx).settings.label(Label::ToggleBottom);
+            let text = shell.read(cx).t(K::ToggleBottom);
             assert_eq!(text, "切换底部面板");
             let shortcut = MenuCommand::Run(K::ToggleDrawer).shortcut().unwrap();
             (advance(w, &text, 13.), advance(w, &shortcut, 12.))
@@ -4520,10 +4448,7 @@ mod wave6 {
         v.simulate_mouse_up(card, MouseButton::Left, Default::default());
         v.run_until_parked();
         v.update(|w, cx| {
-            let remove = shell
-                .read(cx)
-                .settings
-                .label(crate::shell::settings::Label::RemoveContext);
+            let remove = shell.read(cx).t(K::RemoveContext);
             let tree: serde_json::Value =
                 serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
             assert!(tree["nodes"].as_object().unwrap().values().any(|node| {

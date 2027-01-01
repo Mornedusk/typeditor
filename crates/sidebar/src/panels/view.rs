@@ -13,7 +13,7 @@ use typeditor_theme::contracts::{
     TextKey as Key, ThemeMode, ThemeProvider, Translator, UiColorTokens,
 };
 
-use typeditor_theme::tokens::FOCUS_CLEARANCE;
+use typeditor_theme::tokens::{FOCUS_CLEARANCE, FocusInputFrame, METRICS, Theme, input_frame};
 
 const OUTLINE_FILTERS: [(OutlineKind, Key, &str); 5] = [
     (OutlineKind::Heading, Key::OutlineHeadings, "heading"),
@@ -903,15 +903,26 @@ impl Sidebar {
 }
 
 /// The prefix and text keep their resting offsets through focus changes.
-pub fn search_field(
+pub fn styled_search_input(
     input: &Entity<InputState>,
     bundle: I18nBundle,
     mode: ThemeMode,
-    focused: bool,
-) -> Div {
-    let palette = typeditor_theme::tokens::Theme::new(mode);
-    let frame = typeditor_theme::tokens::input_frame(Input::new(input));
-    let search = typeditor_theme::tokens::field_border(frame, mode, focused)
+    cx: &App,
+) -> FocusInputFrame {
+    let palette = Theme::new(mode);
+    let stroke = px(METRICS.focus_ring_width);
+    // The input covers the frame's stroke so edge clicks still reach it.
+    // A transparent inset preserves the component's original content offsets.
+    let search = input_frame(Input::new(input))
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .w_auto()
+        .min_w_0()
+        .flex_shrink_0()
+        .m(-stroke)
+        .border(stroke)
+        .border_color(transparent_black())
         .px(px(7.))
         .py(px(1.))
         .cleanable(true)
@@ -922,8 +933,6 @@ pub fn search_field(
                 .size(px(14.))
                 .text_color(rgb(palette.input_muted())),
         )
-        .focus_bordered(false)
-        .bg(rgb(palette.ui().bg_elevated))
         .gap(px(6.))
         .context_menu(move |menu, _, _| {
             menu.menu(bundle.text(Key::Undo).to_owned(), Box::new(input::Undo))
@@ -937,26 +946,30 @@ pub fn search_field(
                     Box::new(input::SelectAll),
                 )
         });
-    div()
+    let frame = input_frame(div())
         .debug_selector(|| "search-field".into())
+        .flex()
+        .flex_col()
         .w_full()
         .flex_shrink_0()
-        .child(search)
+        .bg(rgb(palette.ui().bg_elevated))
+        .child(search);
+    FocusInputFrame {
+        field: input.entity_id(),
+        focus: input.focus_handle(cx),
+        mode,
+        frame,
+    }
 }
 impl Sidebar {
-    fn search_input(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn search_input(&self, window: &mut Window, cx: &mut Context<Self>) -> FocusInputFrame {
         let tab = self.model.active;
         let input = &self.inputs[tab as usize];
         let query = &self.model.state(tab).query;
         if !input.read(cx).is_composing() && input.read(cx).value().as_ref() != query {
             input.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
         }
-        search_field(
-            input,
-            self.i18n.clone(),
-            self.mode,
-            input.focus_handle(cx).is_focused(window),
-        )
+        styled_search_input(input, self.i18n.clone(), self.mode, cx)
     }
     fn panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let ui = self.ui;

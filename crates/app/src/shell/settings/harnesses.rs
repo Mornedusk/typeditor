@@ -1,7 +1,6 @@
 //! Saved adapter profiles are shared by the assistant, settings and JSONL.
 use super::*;
 use crate::shell::chat::ai_text;
-use Label as L;
 use typeditor_ai::{
     DetectedInstallation, HarnessCapabilities, HarnessProfile, HarnessRegistry, ProbeReport,
     ProtocolKind, ThinkingEffort as Effort,
@@ -394,10 +393,10 @@ impl Workbench {
 
     pub(in crate::shell) fn send_unavailable(&self) -> Option<String> {
         if self.session.project.is_none() || self.assistant.origin.is_none() {
-            return Some(self.settings.label(L::NeedProject));
+            return Some(self.t(K::NeedProject));
         }
         let Some(p) = self.settings.current_profile() else {
-            return Some(self.settings.label(L::NoHarness));
+            return Some(self.t(K::NoHarness));
         };
         if self.live.connected() || self.live.connecting {
             return None;
@@ -407,11 +406,11 @@ impl Workbench {
         }
         match self.settings.agent.detection.get(&p.id) {
             Some(Some(Detection::Probed(report))) if !report.available => {
-                Some(ai_text::probe(self.settings.english, report.code).into_owned())
+                Some(ai_text::probe(&self.tr, report.code).into_owned())
             }
             Some(Some(_)) => None,
-            Some(None) => Some(self.t(K::HarnessNotFound).to_string()),
-            None => Some(self.settings.label(L::CheckingHarness)),
+            Some(None) => Some(self.t(K::HarnessNotFound)),
+            None => Some(self.t(K::CheckingHarness)),
         }
     }
     pub(in crate::shell) fn detect_harnesses(&mut self, explicit: bool, w: &Window, cx: &mut Cx) {
@@ -472,9 +471,11 @@ impl Workbench {
         let c = &self.settings;
         let id = c.agent.detail_id();
         let versioned = |status: &str, version: Option<&str>| match version {
-            Some(version) if !version.is_empty() => {
-                format!("{status} · {} {version}", self.bilingual("版本", "Version"),)
-            }
+            Some(version) if !version.is_empty() => self
+                .tr
+                .text(K::Version)
+                .replace("{status}", status)
+                .replace("{version}", version),
             _ => status.to_owned(),
         };
         let (ok, text) = match c.agent.detection.get(id) {
@@ -482,19 +483,19 @@ impl Workbench {
             Some(Some(Detection::Installed(entry))) => (
                 Some(true),
                 versioned(
-                    ai_text::installation_source(c.english, entry.source),
+                    ai_text::installation_source(&self.tr, entry.source),
                     entry.version.as_deref(),
                 ),
             ),
             Some(Some(Detection::Probed(report))) => (
                 Some(report.available),
                 versioned(
-                    &ai_text::probe(c.english, report.code),
+                    &ai_text::probe(&self.tr, report.code),
                     report.version.as_deref(),
                 ),
             ),
-            None if c.agent.busy => (None, c.label(L::HarnessDetecting)),
-            None => (None, c.label(L::Unverified)),
+            None if c.agent.busy => (None, self.t(K::HarnessDetecting)),
+            None => (None, self.t(K::Unverified)),
             Some(None) => (Some(false), self.t(K::HarnessNotFound)),
         };
         controls::choices()
@@ -504,12 +505,12 @@ impl Workbench {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(self.ui().text_secondary))
-                        .child(c.label(if self.live.connected() {
-                            L::Connected
+                        .child(self.t(if self.live.connected() {
+                            K::Connected
                         } else if self.live.connecting {
-                            L::Connecting
+                            K::Connecting
                         } else {
-                            L::Disconnected
+                            K::Disconnected
                         })),
                 )
             })
@@ -517,7 +518,7 @@ impl Workbench {
                 self.form_button(
                     "reset-harness",
                     "restore",
-                    c.label(L::HarnessReset),
+                    self.t(K::HarnessReset),
                     true,
                     cx,
                     |s, w, cx| {
@@ -545,9 +546,10 @@ impl Workbench {
                     false,
                     cx,
                     |s, w, cx| {
+                        let name = s.t(K::HarnessNew);
                         s.change_settings(w, cx, |c| {
                             c.reset_input();
-                            c.agent.add(c.label(L::HarnessNew))
+                            c.agent.add(name)
                         })
                     },
                 )
@@ -558,7 +560,7 @@ impl Workbench {
                     "remove",
                     ("minus", self.t(K::HarnessDelete)),
                     false,
-                    (!removable).then_some(L::FixedHarness),
+                    (!removable).then_some(K::FixedHarness),
                     cx,
                     |s, w, cx| {
                         s.change_settings(w, cx, |c| {
@@ -583,7 +585,7 @@ impl Workbench {
         let rows = col()
             .id("harness-profiles")
             .debug_selector(|| "harness-profiles".into())
-            .aria_label(c.label(L::AgentBackend))
+            .aria_label(self.t(K::AgentBackend))
             .min_h_0()
             .flex_1()
             .overflow_y_scroll()
@@ -631,13 +633,13 @@ impl Workbench {
             .iter()
             .find(|v| v.value == o.current_value)
             .map_or(o.current_value.as_str(), |v| {
-                ai_text::choice_label(c.english, &v.label)
+                ai_text::choice_label(&self.tr, &v.label)
             });
-        let options = std::iter::once((String::new(), c.label(L::SystemDefault))).chain(
+        let options = std::iter::once((String::new(), self.t(K::SystemDefault))).chain(
             o.choices.iter().map(|v| {
                 (
                     v.value.clone(),
-                    ai_text::choice_label(c.english, &v.label).to_owned(),
+                    ai_text::choice_label(&self.tr, &v.label).to_owned(),
                 )
             }),
         );
@@ -668,7 +670,7 @@ impl Workbench {
                     .text_size(px(12.))
                     .line_height(px(17.))
                     .text_color(rgb(self.ui().text_secondary))
-                    .child(format!("{} {current}", c.label(L::CurrentValue))),
+                    .child(format!("{} {current}", self.t(K::CurrentValue))),
             )
     }
     pub(super) fn harness_control(&self, entry: &catalog::Entry, cx: &mut Cx) -> Div {
@@ -708,7 +710,7 @@ impl Workbench {
                     .child(
                         protocols
                             .next()
-                            .map_or_else(|| c.label(L::Undeclared), |(_, label)| label),
+                            .map_or_else(|| self.t(K::Undeclared), |(_, label)| label),
                     ),
                 );
             }
@@ -746,7 +748,7 @@ impl Workbench {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(self.ui().diagnostic_error))
-                        .child(c.label(L::InvalidSetting)),
+                        .child(self.t(K::InvalidSetting)),
                 )
             })
             .when(raw, |d| {
@@ -755,7 +757,7 @@ impl Workbench {
                         .text_color(rgb(self.ui().text_secondary))
                         .text_size(px(12.))
                         .line_height(px(17.))
-                        .child(c.label(L::Unverified)),
+                        .child(self.t(K::Unverified)),
                 )
             })
     }
@@ -806,7 +808,7 @@ impl Workbench {
                         profile: p.id.clone(),
                         field: EditField::AgentArg(i),
                         value: value.clone(),
-                        label: format!("{} {}", self.settings.label(L::HarnessArgs), i + 1),
+                        label: format!("{} {}", self.t(K::HarnessArgs), i + 1),
                         shell: cx.weak_entity(),
                         key: state.arg_keys[i].clone(),
                         focus: state.focus_arg == Some(i),
@@ -969,9 +971,14 @@ fn unavailable_chat_has_explicit_copy_and_settings_actions() {
                 p.enabled = false;
             }
             s.settings.agent.normalize();
-            assert_eq!(s.send_unavailable(), Some(s.settings.label(L::NoHarness)));
+            s.tr = I18nBundle::with_overrides(
+                Locale::EnUs,
+                r#"{"NoHarness":"Select a harness","NeedProject":"Open a project"}"#,
+            )
+            .unwrap();
+            assert_eq!(s.send_unavailable().as_deref(), Some("Select a harness"));
             s.assistant.origin = None;
-            assert_eq!(s.send_unavailable(), Some(s.settings.label(L::NeedProject)));
+            assert_eq!(s.send_unavailable().as_deref(), Some("Open a project"));
         })
     });
     app.quit();

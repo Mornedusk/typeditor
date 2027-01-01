@@ -2,7 +2,6 @@ use super::*;
 use chat::prompt::{self, MessageNode, Prompt, ReferenceKind, reference_label};
 use chrome::icon;
 use gpui_component::input::InlineToken;
-use settings::Label as L;
 use title::MenuCommand::Assistant;
 use typeditor_sidebar::panels::DraggedWorkspacePath;
 use typeditor_theme::contracts::{ISLAND_RADIUS, TAB_RADIUS};
@@ -383,7 +382,7 @@ impl Workbench {
         };
         let selection = self.selection_key(cx).map(|key| {
             MenuRow::new(
-                self.settings.label(L::AttachSelection),
+                self.t(K::AttachSelection),
                 Some("assistant"),
                 Command::PinSelection(key),
             )
@@ -422,7 +421,7 @@ impl Workbench {
         let pins = self.live_references(cx);
         if prompt.contains('\0') || pins.clone().any(|r| r.item.content.contains('\0')) {
             drop(pins);
-            self.live.error = Some(self.settings.label(L::BinaryContext));
+            self.live.error = Some(self.t(K::BinaryContext));
             self.notify_assistant(cx);
             return None;
         }
@@ -511,7 +510,7 @@ impl Workbench {
             && let Some(selection) = self.capture(key, cx)
         {
             if selection.item.content.contains('\0') {
-                self.live.error = Some(self.settings.label(L::BinaryContext));
+                self.live.error = Some(self.t(K::BinaryContext));
                 self.notify_assistant(cx);
                 return None;
             }
@@ -582,7 +581,7 @@ impl Workbench {
         let draft = self.assistant.draft.clone();
         let caret = draft.clone();
         let shell = cx.weak_entity();
-        let remove_label = SharedString::from(self.settings.label(L::RemoveContext));
+        let remove_label = SharedString::from(self.t(K::RemoveContext));
         let editor = gpui_component::input::Textarea::new(&self.assistant.draft)
             .token(move |token, _, cx| {
                 let range = token.range();
@@ -665,7 +664,7 @@ impl Workbench {
             })
             .appearance(false)
             .bordered(false)
-            .aria_label(self.settings.label(L::Assistant))
+            .aria_label(self.t(K::Assistant))
             .text_size(px(13.))
             .line_height(px(21.))
             .w_full()
@@ -799,15 +798,15 @@ impl Workbench {
             } else {
                 0.
             };
-        let attach = self.settings.label(L::AttachFile);
+        let attach = self.t(K::AttachFile);
         let editing = !self.session.tabs.is_empty();
         let running = self.assistant.chat.running();
         let cancelling = self.assistant.chat.cancelling();
         let fallback = !running && self.send_unavailable().is_some();
         let send = if running && !self.live.snapshot.caps.supports_cancel {
-            self.settings.label(L::NoCancel)
+            self.t(K::NoCancel)
         } else if cancelling {
-            self.settings.label(L::Stopping)
+            self.t(K::Stopping)
         } else {
             self.t(if running { K::StopGenerating } else { K::Send })
                 .to_string()
@@ -920,47 +919,35 @@ impl Workbench {
             .text_size(px(12.))
             .text_color(rgb(self.ui().text_secondary))
             .child(icon("diff", 14., self.ui().text_secondary))
-            .child(format!("{} · {count}", self.settings.label(L::PreviewDiff)))
+            .child(format!("{} · {count}", self.t(K::PreviewDiff)))
             .child(
-                self.action(
-                    "accept-all",
-                    self.settings.label(L::AcceptAll),
-                    false,
-                    cx,
-                    |s, w, cx| {
-                        if let Some(e) = s.editor() {
-                            e.update(cx, |e, cx| e.accept_all_diff_hunks(w, cx));
-                            cx.notify();
-                        }
-                    },
-                )
+                self.action("accept-all", self.t(K::AcceptAll), false, cx, |s, w, cx| {
+                    if let Some(e) = s.editor() {
+                        e.update(cx, |e, cx| e.accept_all_diff_hunks(w, cx));
+                        cx.notify();
+                    }
+                })
                 .debug_selector(|| "accept-all".into()),
             )
             .child(
-                self.action(
-                    "reject-all",
-                    self.settings.label(L::RejectAll),
-                    false,
-                    cx,
-                    |s, _, cx| {
-                        if let Some(e) = s.editor() {
-                            e.update(cx, |e, cx| e.reject_all_diff_hunks(cx));
-                            cx.notify();
-                        }
-                    },
-                )
+                self.action("reject-all", self.t(K::RejectAll), false, cx, |s, _, cx| {
+                    if let Some(e) = s.editor() {
+                        e.update(cx, |e, cx| e.reject_all_diff_hunks(cx));
+                        cx.notify();
+                    }
+                })
                 .debug_selector(|| "reject-all".into()),
             )
     }
 
     pub(super) fn ambient_strip(&self) -> Stateful<Div> {
         let cycle = self.motion.ai_ambient;
-        let text = self.settings.label(if self.assistant.chat.cancelling() {
-            L::Stopping
+        let text = self.t(if self.assistant.chat.cancelling() {
+            K::Stopping
         } else if self.assistant.chat.running() {
-            L::Streaming
+            K::Streaming
         } else {
-            L::CheckingHarness
+            K::CheckingHarness
         });
         let count = text.chars().count().max(1) as f32;
         let fg = self.ui().text_secondary;
@@ -1015,13 +1002,13 @@ impl Workbench {
         let ui = self.ui();
         let color = ui.text_secondary;
         let status = if self.live.connecting {
-            L::Connecting
+            K::Connecting
         } else if self.live.connected() {
-            L::Connected
+            K::Connected
         } else {
-            L::Disconnected
+            K::Disconnected
         };
-        let hint = self.settings.label(status);
+        let hint = self.t(status);
         let mut control =
             |id: &'static str, glyph, key, callback: fn(&mut Workbench, &mut Window, &mut Cx)| {
                 self.icon_button(id, glyph, self.t(key), false, cx, callback)
@@ -1042,7 +1029,7 @@ impl Workbench {
                     .text_size(px(13.))
                     .min_w_0()
                     .truncate()
-                    .child(self.settings.label(L::Assistant)),
+                    .child(self.t(K::Assistant)),
             )
             .child(
                 div()
@@ -1073,7 +1060,7 @@ impl Workbench {
                         .debug_selector(|| "copy-confirmed".into())
                         .opacity(self.motion.ai_copy_badge.value())
                         .child(icon("check", 14., ui.text_secondary))
-                        .when(width > 440., |d| d.child(self.settings.label(L::Copied))),
+                        .when(width > 440., |d| d.child(self.t(K::Copied))),
                 )
             })
             .child(
@@ -1196,7 +1183,7 @@ impl Workbench {
                             .child(
                                 self.action(
                                     "configure-chat",
-                                    self.settings.label(L::Configure),
+                                    self.t(K::Configure),
                                     false,
                                     cx,
                                     Self::configure_harness,

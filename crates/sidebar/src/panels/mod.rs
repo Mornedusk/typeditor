@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::LazyLock,
 };
-pub use view::{DraggedWorkspacePath, Sidebar, SidebarEvent, reveal, search_field};
+pub use view::{DraggedWorkspacePath, Sidebar, SidebarEvent, reveal, styled_search_input};
 
 pub const TABS: [SidebarTab; 5] = [
     SidebarTab::Files,

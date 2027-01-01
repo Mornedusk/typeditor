@@ -496,10 +496,16 @@ fn every_key_has_an_explicit_localized_translation() {
         assert_eq!(zh.text(key), key.zh_cn());
         assert_eq!(en.text(key), key.en_us());
         assert!(!key.en_us().trim().is_empty());
-        assert!(
-            !key.en_us().chars().any(|c| ('一'..='鿿').contains(&c)),
-            "{key:?}"
-        );
+        if key == TextKey::FontSample {
+            // Both specimens exercise multilingual glyph coverage in the font preview.
+            assert_eq!(zh.text(key), "中文排版 · かな · 한글 · ∫ α → β");
+            assert_eq!(en.text(key), "Typography · 中文 · かな · 한글 · ∫ α → β");
+        } else {
+            assert!(
+                !key.en_us().chars().any(|c| ('一'..='鿿').contains(&c)),
+                "{key:?}"
+            );
+        }
     }
     assert_eq!(zh.text(TextKey::UnpinSidebar), "取消固定");
     assert_eq!(en.text(TextKey::UnpinSidebar), "Unpin");

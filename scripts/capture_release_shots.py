@@ -983,7 +983,7 @@ def preview_toolbar(width, scale):
     if room >= 184:
         available -= min(room, max(240, min(340, width * 0.165))) + 6
     editor = max(400, available / 2)
-    # chrome.rs: the snapped preview slot includes one gap. The inner pane
+    # chrome/mod.rs, preview_slot: the snapped slot includes one gap. The inner pane
     # retains its minimum width even when fractional DPI clips its right edge.
     slot = snap(available - editor + 6)
     return width - slot + 8, 40 + snap(3) + 20, max(320, slot - snap(6))

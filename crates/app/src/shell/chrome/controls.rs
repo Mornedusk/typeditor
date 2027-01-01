@@ -43,7 +43,7 @@ impl Workbench {
             FocusableExt,
             button::{Button, ButtonVariants},
         };
-        let label = self.bilingual("更多", "More");
+        let label = self.t(K::More);
         Button::new(id)
             .debug_selector(|| id.into())
             .ghost()
@@ -51,7 +51,7 @@ impl Workbench {
             .map(|button| keyboard_focus(button, self.theme.mode()))
             .compact()
             .size(px(edge))
-            .accessibility_label(label)
+            .accessibility_label(label.clone())
             .tooltip(label)
             .child(icon("more-horizontal", 16., self.ui().text_secondary))
     }
@@ -132,9 +132,9 @@ impl Workbench {
         let signal = self.assistant_signal();
         let button = button.when_some(signal, |b, s| {
             b.aria_description(if s == Signal::Attention {
-                self.bilingual("等待响应", "Waiting for input")
+                self.t(K::WaitingForInput)
             } else {
-                self.bilingual("正在生成", "Streaming")
+                self.t(K::AssistantStreaming)
             })
         });
         self.badge(button, "assistant", signal, active, 2.)

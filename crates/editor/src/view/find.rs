@@ -17,6 +17,39 @@ const INLINE_BYTES: usize = 32 * 1024;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[test]
+fn invalid_find_range_uses_the_current_translation() {
+    use crate::view::tests::mounted;
+    use typeditor_theme::contracts::Locale;
+
+    let (_, mut visual, editor) = mounted("中");
+    let query = FindQuery {
+        pattern: "中".into(),
+        in_selection: Some(1..3),
+        ..Default::default()
+    };
+    let zh = TextKey::InvalidFindRange.zh_cn();
+    assert_eq!(query.search(&Rope::from("中")).error.as_deref(), Some(zh));
+
+    visual.update(|_, cx| {
+        editor.update(cx, |view, cx| {
+            view.set_find_query(Some(query), cx);
+            assert_eq!(view.find_status().error.as_deref(), Some(zh));
+            let tr = I18nBundle::with_overrides(
+                Locale::EnUs,
+                r#"{"InvalidFindRange":"Select a valid search range"}"#,
+            )
+            .unwrap();
+            view.set_translator(Arc::new(tr), cx);
+            assert_eq!(
+                view.find_status().error.as_deref(),
+                Some("Select a valid search range")
+            );
+        });
+    });
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FindQuery {
     pub pattern: String,
@@ -50,6 +83,11 @@ pub struct FindStatus {
     pub in_selection: bool,
 }
 
+enum FindError {
+    InvalidRange,
+    Pattern(String),
+}
+
 impl FindQuery {
     fn compile(&self) -> Result<Regex, String> {
         let mut expr = String::new();
@@ -79,15 +117,16 @@ impl FindQuery {
         &self,
         text: &Rope,
         compile: impl FnOnce(&FindQuery) -> Result<Regex, String>,
-    ) -> Result<Option<Regex>, String> {
+    ) -> Result<Option<Regex>, FindError> {
         if self.in_selection.as_ref().is_some_and(|r| {
             r.start > r.end || !text::valid(text, r.start) || !text::valid(text, r.end)
         }) {
-            return Err("无效的查找范围".into());
+            return Err(FindError::InvalidRange);
         }
         (!self.pattern.is_empty())
             .then(|| compile(self))
             .transpose()
+            .map_err(FindError::Pattern)
     }
 
     /// Pure search for consumers that don't own a GPUI entity.
@@ -104,7 +143,10 @@ impl FindQuery {
                 );
                 result.active = (!result.matches.is_empty()).then_some(0);
             }
-            Err(error) => result.error = Some(error),
+            Err(FindError::InvalidRange) => {
+                result.error = Some(TextKey::InvalidFindRange.zh_cn().to_owned());
+            }
+            Err(FindError::Pattern(error)) => result.error = Some(error),
             Ok(None) => {}
         }
         result
@@ -235,7 +277,7 @@ struct Activation {
 pub(super) struct Highlights {
     pub matches: index::Index,
     pub active: Option<usize>,
-    error: Option<String>,
+    error: Option<FindError>,
 }
 
 impl Drop for State {
@@ -542,7 +584,10 @@ impl EditorView {
             pending: self.find.pending.is_some(),
             total: result.matches.len(),
             active_1based: result.active.map_or(0, |i| i + 1),
-            error: result.error.clone(),
+            error: result.error.as_ref().map(|error| match error {
+                FindError::InvalidRange => self.strings.text(TextKey::InvalidFindRange).to_owned(),
+                FindError::Pattern(message) => message.clone(),
+            }),
             in_selection: self
                 .find
                 .query

@@ -385,8 +385,7 @@ impl Workbench {
             | K::FollowCursor => {
                 match key {
                     K::LanguageZhCn | K::LanguageEnUs => {
-                        self.settings.english = key == K::LanguageEnUs;
-                        self.settings.json = None
+                        self.settings.use_builtin_locale(key == K::LanguageEnUs);
                     }
                     K::SwitchTheme => self.settings.light = !self.settings.light,
                     K::ThemeDark | K::ThemeLight => self.settings.light = key == K::ThemeLight,

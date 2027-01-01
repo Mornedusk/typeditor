@@ -1,7 +1,6 @@
 //! Immutable log records shared by the virtual list, support log and fix draft.
 //! Never retain a publication (and its paged document) in history.
 use super::*;
-use settings::Label as L;
 use std::fmt::Write as _;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -208,32 +207,34 @@ impl Record {
         !matches!(self.line, Line::Detail { .. } | Line::Omitted(_))
     }
 
-    fn label(&self, settings: &Settings) -> String {
+    fn label(&self, tr: &I18nBundle) -> String {
         match self.line {
-            Line::Build(_) => settings.label(match self.level {
-                Level::Ok => L::LogSuccess,
-                Level::Warning => L::LogWarning,
-                _ => L::LogFailure,
-            }),
+            Line::Build(_) => tr
+                .text(match self.level {
+                    Level::Ok => K::LogSuccess,
+                    Level::Warning => K::LogWarning,
+                    _ => K::LogFailure,
+                })
+                .to_owned(),
             Line::Detail { hint: true, .. } | Line::Omitted(_) => String::new(),
             _ => self.level.tag().into(),
         }
     }
 
-    fn message(&self, settings: &Settings) -> String {
+    fn message(&self, tr: &I18nBundle) -> String {
         let build = self.stamp.build;
         let id = format!("#{}.{}", build.project_epoch, build.r#gen);
         match &self.line {
             Line::Build(summary) => {
-                let pages = settings
-                    .label(if summary.retained {
-                        L::LogKept
+                let pages = tr
+                    .text(if summary.retained {
+                        K::LogKept
                     } else {
-                        L::LogPages
+                        K::LogPages
                     })
                     .replace("{pages}", &summary.pages.to_string());
-                let counts = settings
-                    .label(L::LogCounts)
+                let counts = tr
+                    .text(K::LogCounts)
                     .replace("{files}", &summary.files.to_string())
                     .replace("{errors}", &summary.errors.to_string())
                     .replace("{warnings}", &summary.warnings.to_string());
@@ -243,33 +244,29 @@ impl Record {
                 )
             }
             Line::Detail { text, .. } => text.clone(),
-            Line::Omitted(count) => settings
-                .label(L::LogOmitted)
+            Line::Omitted(count) => tr
+                .text(K::LogOmitted)
                 .replace("{count}", &count.to_string()),
             Line::Compiler(message) => format!(
                 "{id}  Typst  ·  {}  ·  {message}",
-                settings.bundle().text(K::CompileFailed)
+                tr.text(K::CompileFailed)
             ),
             Line::Export {
                 format,
                 filename,
                 phase,
             } => {
-                let tr = settings.bundle();
                 let status = match phase {
-                    ExportPhase::Started => settings.label(L::LogStarted),
+                    ExportPhase::Started => tr.text(K::LogStarted).to_owned(),
                     ExportPhase::Completed {
                         files,
                         pages,
                         elapsed,
                     } => format!(
                         "{}  ·  {}  ·  {} ms",
-                        settings
-                            .label(L::LogProduced)
+                        tr.text(K::LogProduced)
                             .replace("{count}", &files.to_string()),
-                        settings
-                            .label(L::LogPages)
-                            .replace("{pages}", &pages.to_string()),
+                        tr.text(K::LogPages).replace("{pages}", &pages.to_string()),
                         elapsed.as_millis()
                     ),
                     ExportPhase::Failed(message) => {
@@ -295,9 +292,9 @@ impl Record {
         }
     }
 
-    fn plain(&self, settings: &Settings) -> String {
-        let message = self.message(settings);
-        let label = self.label(settings);
+    fn plain(&self, tr: &I18nBundle) -> String {
+        let message = self.message(tr);
+        let label = self.label(tr);
         if self.header() {
             format!("{} {label}  {message}", self.stamp.at.clock())
         } else if label.is_empty() {
@@ -497,12 +494,7 @@ impl Drawer {
     }
 }
 
-fn support_log(
-    root: &Path,
-    main: &Path,
-    rows: &VecDeque<Arc<Record>>,
-    settings: &Settings,
-) -> String {
+fn support_log(root: &Path, main: &Path, rows: &VecDeque<Arc<Record>>, tr: &I18nBundle) -> String {
     let at = EventTime::now();
     let mut text = format!(
         "Typeditor Build Log\nProject: {}\nRoot: {}\nMain: {}\nExported: {}\nHistory: all retained rows\n\n",
@@ -512,7 +504,7 @@ fn support_log(
         at.full()
     );
     for row in rows {
-        let _ = writeln!(text, "{}", row.plain(settings));
+        let _ = writeln!(text, "{}", row.plain(tr));
     }
     text
 }
@@ -527,8 +519,8 @@ impl Workbench {
         let record = self.session.drawer.logs.visible().get(i)?;
         let ui = self.ui();
         let (glyph, color) = record.level.style(ui);
-        let label = record.label(&self.settings);
-        let message = record.message(&self.settings);
+        let label = record.label(&self.tr);
+        let message = record.message(&self.tr);
         let build = record.stamp.build;
         let tooltip = if record.header() {
             format!("{} {label}  {message}", record.stamp.at.full())
@@ -629,17 +621,17 @@ impl Workbench {
         }
         let root = project.root().to_owned();
         let main = project.main().to_owned();
-        let settings = self.settings.clone();
+        let tr = self.tr.clone();
         work(
             w,
             cx,
             move || -> std::io::Result<Option<String>> {
-                let text = support_log(&root, &main, &logs, &settings);
+                let text = support_log(&root, &main, &logs, &tr);
                 if !export {
                     return Ok(Some(text));
                 }
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title(settings.label(L::ExportLog))
+                    .set_title(tr.text(K::ExportLog))
                     .set_file_name("typeditor.log")
                     .add_filter("LOG", &["log"])
                     .save_file()
@@ -716,10 +708,10 @@ struct FixContext {
 }
 
 impl FixContext {
-    fn fix_context(&self, settings: &Settings) -> String {
+    fn fix_context(&self, tr: &I18nBundle) -> String {
         let project = self.vfs.config();
         let root = &project.root;
-        let mut text = settings.label(L::FixPrompt);
+        let mut text = tr.text(K::FixPrompt).to_owned();
         let _ = write!(text, "\nMain: {}", relative(root, &project.main));
         let latest = self
             .history
@@ -728,7 +720,7 @@ impl FixContext {
             .find(|r| r.header() && r.level == Level::Error);
         if let Some(row) = latest {
             text.push('\n');
-            bounded(&mut text, &row.plain(settings), 2048);
+            bounded(&mut text, &row.plain(tr), 2048);
         }
         let items = &self.diagnostics;
         let selected = match self.index {
@@ -767,7 +759,7 @@ impl FixContext {
             recent.reverse();
             for row in recent {
                 text.push('\n');
-                bounded(&mut text, &row.plain(settings), 1024);
+                bounded(&mut text, &row.plain(tr), 1024);
             }
         }
         text
@@ -795,11 +787,11 @@ impl Workbench {
             index,
             history: d.logs.issues.clone(),
         };
-        let settings = self.settings.clone();
+        let tr = self.tr.clone();
         work(
             w,
             cx,
-            move || context.fix_context(&settings),
+            move || context.fix_context(&tr),
             move |s, mut text, w, cx| {
                 if s.session
                     .project
@@ -871,10 +863,8 @@ pub(super) mod tests {
         log.all[0].plain(&english())
     }
 
-    fn english() -> Settings {
-        let mut settings = Settings::default();
-        settings.english = true;
-        settings
+    fn english() -> I18nBundle {
+        I18nBundle::builtin(Locale::EnUs)
     }
 
     fn publication(outcome: CompileOutcome, diagnostics: Vec<DiagnosticItem>) -> BuildPublication {
@@ -1094,8 +1084,8 @@ pub(super) mod tests {
         d.record(stamp.publication(project.root(), project.main(), &failed, &problems));
         d.logs.filtered = true;
         assert_eq!(d.logs.len(), 5);
-        let settings = english();
-        let text = support_log(project.root(), project.main(), &d.logs.all, &settings);
+        let tr = english();
+        let text = support_log(project.root(), project.main(), &d.logs.all, &tr);
         let build_id = format!("#{}.{}", build.project_epoch, build.r#gen);
         for expected in [
             &format!("{} FAIL  {build_id}", stamp.at.clock()),
@@ -1130,7 +1120,7 @@ pub(super) mod tests {
             index: None,
             history: d.logs.issues.clone(),
         };
-        let draft = context.fix_context(&settings);
+        let draft = context.fix_context(&tr);
         for expected in [
             "Main: main.typ",
             &build_id,
@@ -1156,10 +1146,10 @@ pub(super) mod tests {
             })
             .collect();
         context.diagnostics = errors.into();
-        let all = context.fix_context(&settings);
+        let all = context.fix_context(&tr);
         assert!(all.contains("test 7") && !all.contains("test 8"));
         context.index = Some(1);
-        let one = context.fix_context(&settings);
+        let one = context.fix_context(&tr);
         assert!(one.contains("test 1") && !one.contains("test 0"));
         assert!(one.contains("advice 2") && !one.contains("advice 3"));
         project

@@ -1,6 +1,5 @@
 //! The build summary and acknowledgments share one set of version numbers.
 use super::*;
-use settings::Label as L;
 use typeditor_theme::contracts::SCROLLBAR_TRACK_WIDTH;
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -14,14 +13,14 @@ struct Library {
     name: &'static str,
     version: &'static str,
     license: &'static str,
-    role: L,
+    role: K,
 }
 
 const fn library(
     name: &'static str,
     version: &'static str,
     license: &'static str,
-    role: L,
+    role: K,
 ) -> Library {
     Library {
         name,
@@ -31,18 +30,18 @@ const fn library(
     }
 }
 
-const TYPST: Library = library("Typst", "0.15.1", "Apache-2.0", L::CreditTypst);
-const GPUI: Library = library("GPUI (Zed)", "0.3.0", "Apache-2.0", L::CreditGpui);
-const COMPONENT: Library = library("gpui-component", "1.2.0", "Apache-2.0", L::CreditComponents);
-const TYPSTYLE: Library = library("Typstyle", "0.15.4", "Apache-2.0", L::CreditTypstyle);
-const MITEX: Library = library("MiTeX", "0.2.4", "Apache-2.0", L::CreditMitex);
-const SYNTECT: Library = library("Syntect", "5.3.0", "MIT", L::CreditSyntect);
+const TYPST: Library = library("Typst", "0.15.1", "Apache-2.0", K::CreditTypst);
+const GPUI: Library = library("GPUI (Zed)", "0.3.0", "Apache-2.0", K::CreditGpui);
+const COMPONENT: Library = library("gpui-component", "1.2.0", "Apache-2.0", K::CreditComponents);
+const TYPSTYLE: Library = library("Typstyle", "0.15.4", "Apache-2.0", K::CreditTypstyle);
+const MITEX: Library = library("MiTeX", "0.2.4", "Apache-2.0", K::CreditMitex);
+const SYNTECT: Library = library("Syntect", "5.3.0", "MIT", K::CreditSyntect);
 
 const TINYMIST: Library = library(
     "Tinymist",
     BUNDLED_TINYMIST_VERSION,
     "Apache-2.0",
-    L::CreditTinymist,
+    K::CreditTinymist,
 );
 const CREDITS: &[Library] = &[
     TYPST,
@@ -51,18 +50,18 @@ const CREDITS: &[Library] = &[
     TYPSTYLE,
     MITEX,
     TINYMIST,
-    library("ripgrep", "", "Unlicense / MIT", L::CreditRipgrep),
-    library("Ropey", "2.0.0-beta.1", "MIT / Apache-2.0", L::CreditRopey),
+    library("ripgrep", "", "Unlicense / MIT", K::CreditRipgrep),
+    library("Ropey", "2.0.0-beta.1", "MIT / Apache-2.0", K::CreditRopey),
     SYNTECT,
-    library("Rayon", "1.12.0", "Apache-2.0 / MIT", L::CreditRayon),
-    library("BLAKE3", "1.8.9", "CC0-1.0 / Apache-2.0", L::CreditBlake3),
-    library("Notify", "8.2.2", "CC0-1.0", L::CreditNotify),
-    library("ttf-parser", "0.25.1", "Apache-2.0 / MIT", L::CreditFonts),
+    library("Rayon", "1.12.0", "Apache-2.0 / MIT", K::CreditRayon),
+    library("BLAKE3", "1.8.9", "CC0-1.0 / Apache-2.0", K::CreditBlake3),
+    library("Notify", "8.2.2", "CC0-1.0", K::CreditNotify),
+    library("ttf-parser", "0.25.1", "Apache-2.0 / MIT", K::CreditFonts),
     library(
         "Lucide & Codicons",
         "",
         "ISC / MIT / CC BY 4.0",
-        L::CreditIcons,
+        K::CreditIcons,
     ),
 ];
 
@@ -144,10 +143,10 @@ impl Workbench {
             .outlined_action(
                 "copy-version",
                 Some(if copied { "check" } else { "copy" }),
-                self.settings.label(if copied {
-                    L::Copied
+                self.t(if copied {
+                    K::Copied
                 } else {
-                    L::CopyVersionInfo
+                    K::CopyVersionInfo
                 }),
                 cx,
                 Self::copy_version_info,
@@ -177,7 +176,7 @@ impl Workbench {
                 row()
                     .flex_wrap()
                     .gap(px(8.))
-                    .child(self.settings.label(L::AboutSubtitle))
+                    .child(self.t(K::AboutSubtitle))
                     .child(
                         div()
                             .debug_selector(|| format!("about-{LICENSE}"))
@@ -247,7 +246,7 @@ impl Workbench {
             .child(
                 div()
                     .text_color(rgb(ui.text_secondary))
-                    .child(self.settings.label(lib.role)),
+                    .child(self.t(lib.role)),
             )
     }
 
@@ -270,7 +269,7 @@ impl Workbench {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(13.))
-                    .child(self.settings.label(L::Acknowledgments)),
+                    .child(self.t(K::Acknowledgments)),
             )
             .child(self.about_badge(CREDITS.len().to_string()));
         let list = div()
@@ -406,7 +405,7 @@ mod tests {
 
 #[cfg(all(test, feature = "desktop", debug_assertions))]
 mod layout_tests {
-    use super::{L, Modal, SCROLLBAR_TRACK_WIDTH, Settings, version_info};
+    use super::{K, Modal, SCROLLBAR_TRACK_WIDTH, Settings, version_info};
     use crate::shell::{
         tests::{WORKFLOW, project_window, welcome_window},
         title::MenuCommand,
@@ -436,7 +435,7 @@ mod layout_tests {
             v.run_until_parked();
         } else {
             static HELP: std::sync::LazyLock<String> =
-                std::sync::LazyLock::new(|| format!("title-menu-{}", L::MenuHelp as usize));
+                std::sync::LazyLock::new(|| format!("title-menu-{}", K::MenuHelp as usize));
             click(&mut v, "main-menu");
             click(&mut v, &HELP);
             assert_eq!(bounds(&mut v, "menu-divider-2").size.height, px(1.));
@@ -506,7 +505,7 @@ mod layout_tests {
                 );
                 let server = bounds(&mut v, "credit-version-Tinymist");
                 assert_eq!(server.left(), bounds(&mut v, "credit-version-Typst").left());
-                let role = v.update(|_, cx| shell.read(cx).settings.label(L::CreditTinymist));
+                let role = v.update(|_, cx| shell.read(cx).t(K::CreditTinymist));
                 assert_eq!(
                     role,
                     if light {

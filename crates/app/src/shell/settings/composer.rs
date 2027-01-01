@@ -2,7 +2,6 @@
 use super::*;
 use crate::shell::chat::ai_text;
 use crate::shell::menus::{Command, ContextMenu, MenuRow};
-use Label as L;
 use typeditor_ai::{ConfigCategory as Cat, ConfigOption, ContextUsage};
 
 pub(in crate::shell) const USAGE_WIDTH: f32 = 54.;
@@ -44,13 +43,13 @@ struct Trigger {
     width: f32,
 }
 
-fn current(english: bool, option: &ConfigOption) -> &str {
+fn current<'a>(tr: &'a dyn Translator, option: &'a ConfigOption) -> &'a str {
     option
         .choices
         .iter()
         .find(|c| c.value == option.current_value)
         .map_or(option.current_value.as_str(), |c| {
-            ai_text::choice_label(english, &c.label)
+            ai_text::choice_label(tr, &c.label)
         })
 }
 
@@ -212,7 +211,7 @@ impl Workbench {
         };
         for option in options {
             rows.push(heading(
-                ai_text::config_name(self.settings.english, &option.name).to_owned(),
+                ai_text::config_name(&self.tr, &option.name).to_owned(),
             ));
             let mut group = None;
             for choice in &option.choices {
@@ -224,7 +223,7 @@ impl Workbench {
                 }
                 rows.push(
                     MenuRow::new(
-                        ai_text::choice_label(self.settings.english, &choice.label).to_owned(),
+                        ai_text::choice_label(&self.tr, &choice.label).to_owned(),
                         None,
                         Command::Harness(HarnessChoice::Option(
                             self.live.generation,
@@ -256,14 +255,13 @@ impl Workbench {
         }
         self.settings
             .current_profile()
-            .map_or_else(|| self.settings.label(L::Model), |p| p.display_name.clone())
+            .map_or_else(|| self.t(K::Model), |p| p.display_name.clone())
     }
 
     fn trigger(&self, options: &[&ConfigOption], w: &Window) -> Trigger {
-        let label = options.first().map_or_else(
-            || self.model_caption(),
-            |o| current(self.settings.english, o).to_owned(),
-        );
+        let label = options
+            .first()
+            .map_or_else(|| self.model_caption(), |o| current(&self.tr, o).to_owned());
         let suffix = if options
             .iter()
             .any(|o| self.live.snapshot.pending.contains_key(&o.id))
@@ -302,19 +300,11 @@ impl Workbench {
                 self.model_caption(),
             )
         } else if more {
-            (
-                "assistant-more",
-                "more-horizontal",
-                self.settings.label(L::Agent),
-            )
+            ("assistant-more", "more-horizontal", self.t(K::Agent))
         } else {
             match option.map(|o| &o.category) {
-                Some(Cat::ThoughtLevel) => (
-                    "assistant-effort",
-                    "brain",
-                    self.settings.label(L::Reasoning),
-                ),
-                Some(Cat::FastMode) => ("assistant-fast", "bolt", self.settings.label(L::Fast)),
+                Some(Cat::ThoughtLevel) => ("assistant-effort", "brain", self.t(K::Reasoning)),
+                Some(Cat::FastMode) => ("assistant-fast", "bolt", self.t(K::Fast)),
                 _ => ("assistant-mode", "settings", self.t(K::ExecutionMode)),
             }
         };
@@ -328,8 +318,8 @@ impl Workbench {
                 .map(|o| {
                     format!(
                         "{} · {}",
-                        ai_text::config_name(self.settings.english, &o.name),
-                        current(self.settings.english, o)
+                        ai_text::config_name(&self.tr, &o.name),
+                        current(&self.tr, o)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -493,13 +483,16 @@ impl Workbench {
         let ui = self.ui();
         let used = short(u.used_tokens);
         let hint = if u.max_tokens > 0 {
-            format!(
-                "{} {used} / {} tokens",
-                self.settings.label(L::Used),
-                short(u.max_tokens)
-            )
+            self.tr
+                .text(K::ChatUsageLimited)
+                .replace("{used}", &used)
+                .replace("{limit}", &short(u.max_tokens))
+                .replace("{label}", self.tr.text(K::Used))
         } else {
-            format!("{used} tokens · {}", self.settings.label(L::NoLimit))
+            self.tr
+                .text(K::ChatUsageUnlimited)
+                .replace("{used}", &used)
+                .replace("{label}", self.tr.text(K::NoLimit))
         };
         row()
             .id("usage")

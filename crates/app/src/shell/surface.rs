@@ -2,26 +2,22 @@
 //! consumes the full remaining rectangle without changing child coordinates.
 use super::*;
 use typeditor_theme::contracts::ISLAND_RADIUS;
+use typeditor_theme::tokens::FocusInputFrame;
 
 /// Keep component inputs in dialogs and prompt cards on the same focus
 /// treatment as compound fields without changing the component's sizing.
-#[derive(IntoElement)]
-pub(super) struct TextField(pub Entity<InputState>, pub ThemeMode);
-
-impl RenderOnce for TextField {
-    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        interactive_field_border(
-            div()
-                .w_full()
-                .min_w_0()
-                .h_8()
-                .rounded(px(BUTTON_RADIUS))
-                .bg(rgb(self.1.surfaces().input_bg)),
-            self.0.entity_id(),
-            self.1,
-            self.0.focus_handle(cx).is_focused(w),
-        )
-        .child(Input::new(&self.0).appearance(false).h_full())
+pub(super) fn text_field(input: &Entity<InputState>, mode: ThemeMode, cx: &App) -> FocusInputFrame {
+    FocusInputFrame {
+        field: input.entity_id(),
+        focus: input.focus_handle(cx),
+        mode,
+        frame: div()
+            .w_full()
+            .min_w_0()
+            .h_8()
+            .rounded(px(BUTTON_RADIUS))
+            .bg(rgb(mode.surfaces().input_bg))
+            .child(Input::new(input).appearance(false).h_full()),
     }
 }
 
@@ -241,15 +237,10 @@ impl Workbench {
             .line_height(px(16.));
         let minimum = px(5. + 30. * actions.len() as f32);
         if width < minimum {
-            let more = if self.settings.english {
-                "More"
-            } else {
-                "更多"
-            };
             actions = vec![ToolbarAction::new(
                 "selection-more",
                 "more-horizontal",
-                more.into(),
+                self.t(K::More),
                 move |s, w, cx| {
                     let rows = actions.iter().map(|a| {
                         menus::MenuRow::new(

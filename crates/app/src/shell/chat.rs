@@ -1,7 +1,6 @@
 //! The transcript belongs to a workspace conversation, independently of the
 //! harness transport currently answering it.
 use super::*;
-use settings::Label as L;
 use typeditor_ai::{QuoteAnchor, SessionCommand, SessionEvent};
 pub(super) mod ai_text;
 mod cards;
@@ -228,23 +227,25 @@ impl Timeline {
             self.rows.push(step);
         }
     }
-    fn label(&self, en: bool) -> String {
+    fn label(&self, tr: &dyn Translator) -> String {
         let calls = self.by_id.len();
         let events = self.rows.len() - calls;
         let mut parts = Vec::new();
         if calls > 0 {
-            parts.push(if en {
-                format!("{calls} tool call{}", if calls == 1 { "" } else { "s" })
+            let key = if calls == 1 {
+                K::ChatToolCall
             } else {
-                format!("已调用 {calls} 次工具")
-            });
+                K::ChatToolCalls
+            };
+            parts.push(tr.text(key).replace("{count}", &calls.to_string()));
         }
         if events > 0 {
-            parts.push(if en {
-                format!("{events} event{}", if events == 1 { "" } else { "s" })
+            let key = if events == 1 {
+                K::ChatEvent
             } else {
-                format!("{events} 条事件")
-            });
+                K::ChatEvents
+            };
+            parts.push(tr.text(key).replace("{count}", &events.to_string()));
         }
         parts.join(" · ")
     }
@@ -310,10 +311,8 @@ impl<R> Message<R> {
             unaccepted: self.unaccepted,
         }
     }
-}
 
-impl Message {
-    fn duration_label(&self, en: bool) -> String {
+    fn duration_label(&self, tr: &dyn Translator) -> String {
         let secs = self
             .completed
             .as_ref()
@@ -321,19 +320,20 @@ impl Message {
             .or_else(|| self.started.map(|t| t.elapsed()))
             .unwrap_or_default()
             .as_secs();
-        let duration = match (en, secs >= 60) {
-            (true, true) => format!("{}m {}s", secs / 60, secs % 60),
-            (true, false) => format!("{secs}s"),
-            (false, true) => format!("{} 分 {} 秒", secs / 60, secs % 60),
-            (false, false) => format!("{secs} 秒"),
+        let duration = if secs >= 60 {
+            tr.text(K::ChatMinutesSeconds)
+                .replace("{minutes}", &(secs / 60).to_string())
+                .replace("{seconds}", &(secs % 60).to_string())
+        } else {
+            tr.text(K::ChatSeconds)
+                .replace("{seconds}", &secs.to_string())
         };
-        let action = match (en, self.summary.is_empty()) {
-            (true, true) => "Worked for",
-            (true, false) => "Thought for",
-            (false, true) => "工作了",
-            (false, false) => "思考了",
+        let action = if self.summary.is_empty() {
+            K::ChatWorked
+        } else {
+            K::ChatThought
         };
-        format!("{action} {duration}")
+        tr.text(action).replace("{duration}", &duration)
     }
 }
 /// Only the active tail is mutable. Archived blocks clone an Arc at paint.
@@ -725,7 +725,11 @@ impl Workbench {
                         .text_size(px(11.5))
                         .bg(rgb(ui.bg_canvas))
                         .text_color(rgb(ink))
-                        .child(format!("exit {code}")),
+                        .child(
+                            self.tr
+                                .text(K::ChatToolExit)
+                                .replace("{code}", &code.to_string()),
+                        ),
                 )
             })
             .when(step.has_details(), |d| {
@@ -762,7 +766,6 @@ impl Workbench {
                         }
                     }))
             });
-        let en = self.settings.english;
         col()
             .id(SharedString::from(format!("tool-{turn}-{index}")))
             .w_full()
@@ -773,20 +776,8 @@ impl Workbench {
             .child(header)
             .when(step.expanded, |card| {
                 let sections = [
-                    (
-                        "input",
-                        if en {
-                            "Input / Command"
-                        } else {
-                            "输入 / 命令"
-                        },
-                        step.input.as_ref(),
-                    ),
-                    (
-                        "output",
-                        if en { "Output" } else { "输出" },
-                        step.output.as_ref(),
-                    ),
+                    ("input", K::ChatInput, step.input.as_ref()),
+                    ("output", K::ChatOutput, step.output.as_ref()),
                 ];
                 card.child(
                     col()
@@ -811,7 +802,7 @@ impl Workbench {
                                         row()
                                             .h(px(24.))
                                             .text_color(rgb(ui.text_secondary))
-                                            .child(label)
+                                            .child(self.t(label))
                                             .child(spacer())
                                             .child(self.chat_copy(
                                                 format!("tool-copy-{key}-{turn}-{index}"),
@@ -864,7 +855,7 @@ impl Workbench {
                 .px(px(4.))
                 .text_size(px(12.))
                 .text_color(rgb(ui.text_secondary))
-                .child(self.settings.label(L::AssistantHint));
+                .child(self.t(K::AssistantHint));
         }
         if let Some(m) = chat.messages.get(i) {
             let tools = self
@@ -886,7 +877,7 @@ impl Workbench {
                     .get(&i)
                     .map_or(f32::from(m.expanded), |t| t.value())
             };
-            let duration = m.duration_label(self.settings.english);
+            let duration = m.duration_label(&self.tr);
             list = list
                 .child(
                     row()
@@ -1004,7 +995,7 @@ impl Workbench {
                     })
                 })
                 .when(!m.steps.rows.is_empty(), |d| {
-                    let label = m.steps.label(self.settings.english);
+                    let label = m.steps.label(&self.tr);
                     d.child(row().child(self.chat_action(
                         ("tool-toggle", i),
                         if m.tools_open {
@@ -1189,11 +1180,12 @@ fn wave6_tool_calls_keep_order_across_parallel_updates() {
         status: Some(if done { "completed" } else { "running" }.into()),
         exit_code: done.then_some(0),
     };
+    let en = I18nBundle::builtin(Locale::EnUs);
     let mut single = Timeline::default();
     for done in [false, true] {
         single.observe(Some("one".into()), read("", done));
     }
-    assert_eq!(single.label(true), "1 tool call");
+    assert_eq!(single.label(&en), "1 tool call");
     assert!(single.rows[0].done);
     assert_eq!(single.rows[0].summary().as_ref(), "completed");
     assert_eq!(single.rows[0].input.as_deref(), Some("main.typ"));
@@ -1202,15 +1194,45 @@ fn wave6_tool_calls_keep_order_across_parallel_updates() {
     for (id, done) in [("a", false), ("b", false), ("a", true)] {
         steps.observe(Some(id.into()), read(id, done));
     }
-    assert_eq!(steps.label(true), "2 tool calls");
+    assert_eq!(steps.label(&en), "2 tool calls");
     assert_eq!(steps.rows.len(), 2);
     assert!(steps.rows[0].done && !steps.rows[1].done);
     assert_eq!(steps.rows[0].detail.as_ref(), "a");
     let mut anon = Timeline::default();
-    for done in [false, true] {
-        anon.observe(None, read("", done));
-    }
-    assert_eq!(anon.label(true), "2 events");
+    anon.observe(None, read("", false));
+    assert_eq!(anon.label(&en), "1 event");
+    anon.observe(None, read("", true));
+    assert_eq!(anon.label(&en), "2 events");
+    steps.observe(None, read("", false));
+    let overrides = I18nBundle::with_overrides(
+        Locale::EnUs,
+        r#"{"ChatToolCalls":"Calls: {count}","ChatEvent":"Event: {count}"}"#,
+    )
+    .unwrap();
+    assert_eq!(steps.label(&overrides), "Calls: 2 · Event: 1");
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn chat_duration_uses_translated_templates() {
+    let mut message = Message::<()> {
+        completed: Some((Duration::from_secs(59), SharedString::default())),
+        ..Default::default()
+    };
+    let en = I18nBundle::builtin(Locale::EnUs);
+    assert_eq!(message.duration_label(&en), "Worked for 59s");
+
+    message.summary.tail.push_str("Reasoning");
+    message.completed = Some((Duration::from_secs(67), SharedString::default()));
+    let overrides = I18nBundle::with_overrides(
+        Locale::EnUs,
+        r#"{"ChatThought":"{duration} of reasoning","ChatMinutesSeconds":"{seconds} sec, {minutes} min"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        message.duration_label(&overrides),
+        "7 sec, 1 min of reasoning"
+    );
 }
 
 #[cfg(test)]

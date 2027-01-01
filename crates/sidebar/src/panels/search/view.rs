@@ -1,5 +1,5 @@
 use super::{
-    Glyph, Replacement, Request, button, field, label,
+    Glyph, Replacement, Request, button, field,
     model::{Item, Results},
     strip,
 };
@@ -35,7 +35,7 @@ pub struct SearchPanel {
     replacing: bool,
     confirm: bool,
     error: Option<String>,
-    summary: Option<String>,
+    replace_result: Option<Result<(usize, usize), String>>,
 }
 
 impl EventEmitter<Request> for SearchPanel {}
@@ -103,7 +103,7 @@ impl SearchPanel {
             replacing: false,
             confirm: false,
             error: None,
-            summary: None,
+            replace_result: None,
         }
     }
 
@@ -137,8 +137,11 @@ impl SearchPanel {
     fn text(&self, k: K) -> String {
         self.tr.text(k).to_owned()
     }
-    fn local(&self, zh: &str, en: &str) -> String {
-        label(&self.tr, zh, en)
+    fn match_summary(&self, key: K, count: usize, files: usize) -> String {
+        self.tr
+            .text(key)
+            .replace("{count}", &count.to_string())
+            .replace("{files}", &files.to_string())
     }
 
     pub fn query(&self) -> &SearchQuery {
@@ -146,7 +149,7 @@ impl SearchPanel {
     }
 
     fn request(&mut self, immediate: bool, cx: &mut Cx) {
-        self.summary = None;
+        self.replace_result = None;
         self.confirm = false;
         cx.emit(Request::Run { immediate });
     }
@@ -184,13 +187,7 @@ impl SearchPanel {
 
     pub fn finish_replace(&mut self, result: Result<(usize, usize), String>, cx: &mut Cx) {
         self.replacing = false;
-        self.summary = Some(match result {
-            Ok((n, m)) => self.local(
-                &format!("已替换 {m} 个文件中的 {n} 处匹配"),
-                &format!("Replaced {n} matches in {m} files"),
-            ),
-            Err(error) => error,
-        });
+        self.replace_result = Some(result);
         cx.notify();
     }
 
@@ -209,7 +206,7 @@ impl SearchPanel {
         }
         self.confirm = false;
         self.replacing = true;
-        self.summary = None;
+        self.replace_result = None;
         cx.emit(Request::Replace(Replacement {
             files,
             query: self.query.clone(),
@@ -371,7 +368,7 @@ impl SearchPanel {
     }
 
     fn query_row(&self, cx: &Cx) -> Div {
-        let mut query = field(&self.inputs[0], self.mode, "search-query");
+        let mut query = field(&self.inputs[0], self.mode, "search-query", cx);
         for (id, mark, k, on) in [
             ("search-case", "Aa", K::MatchCase, self.query.case_sensitive),
             ("search-word", "ab", K::WholeWord, self.query.whole_word),
@@ -396,7 +393,7 @@ impl SearchPanel {
         strip()
             .gap(px(2.))
             .child(
-                field(&self.inputs[1], self.mode, "search-replacement").child(
+                field(&self.inputs[1], self.mode, "search-replacement", cx).child(
                     self.tool(
                         "search-preserve",
                         Glyph::Text("AB"),
@@ -466,7 +463,7 @@ impl SearchPanel {
             .tool(
                 "search-details",
                 Glyph::Details,
-                self.local("搜索详细信息", "Search Details"),
+                self.text(K::SearchDetails),
                 self.details,
             )
             .on_click(cx.listener(|s, _, w, cx| {
@@ -485,10 +482,7 @@ impl SearchPanel {
         let summary = if self.running || self.replacing {
             format!("{n} …")
         } else if n > 0 {
-            self.local(
-                &format!("{n} 个结果，分布在 {m} 个文件中"),
-                &format!("{n} results in {m} files"),
-            )
+            self.match_summary(K::SearchSummary, n, m)
         } else if self.query.pattern.is_empty() || self.error.is_some() {
             String::new()
         } else {
@@ -511,7 +505,7 @@ impl SearchPanel {
                         .rounded(px(ROW_RADIUS))
                         .px(px(4.))
                         .bg(rgb(ui.bg_elevated))
-                        .child(self.local("已截断", "Limited")),
+                        .child(self.text(K::SearchLimited)),
                 )
             })
             .child(details)
@@ -529,7 +523,7 @@ impl SearchPanel {
             .child(caption(K::FilesToInclude))
             .child(
                 strip().child(
-                    field(&self.inputs[2], self.mode, "search-include").child(
+                    field(&self.inputs[2], self.mode, "search-include", cx).child(
                         self.tool(
                             "search-open",
                             Glyph::OpenEditors,
@@ -546,7 +540,7 @@ impl SearchPanel {
             .child(caption(K::FilesToExclude))
             .child(
                 strip().child(
-                    field(&self.inputs[3], self.mode, "search-exclude").child(
+                    field(&self.inputs[3], self.mode, "search-exclude", cx).child(
                         self.tool(
                             "search-ignore",
                             Glyph::Ignore,
@@ -568,9 +562,10 @@ impl SearchPanel {
         strip()
             .gap(px(4.))
             .text_size(px(12.))
-            .child(div().min_w_0().flex_1().child(self.local(
-                &format!("替换 {m} 个文件中的 {n} 处匹配？"),
-                &format!("Replace {n} matches in {m} files?"),
+            .child(div().min_w_0().flex_1().child(self.match_summary(
+                K::ConfirmReplaceMatches,
+                n,
+                m,
             )))
             .child(
                 self.tool("search-confirm", Glyph::Check, self.text(K::Confirm), true)
@@ -594,12 +589,15 @@ impl SearchPanel {
             .child(self.status_row(cx))
             .when(self.details, |d| self.with_filters(d, cx))
             .when(self.confirm, |d| d.child(self.confirmation_row(cx)));
+        let summary = self.replace_result.as_ref().map(|result| match result {
+            Ok((count, files)) => self.match_summary(K::SearchReplaced, *count, *files),
+            Err(error) => error.clone(),
+        });
         for (message, color) in [
-            (&self.summary, ui.text_secondary),
-            (&self.error, ui.diagnostic_error),
+            (summary, ui.text_secondary),
+            (self.error.clone(), ui.diagnostic_error),
         ] {
             if let Some(message) = message {
-                let hint = message.clone();
                 controls = controls.child(
                     div()
                         .id(("search-message", color as usize))
@@ -607,7 +605,7 @@ impl SearchPanel {
                         .truncate()
                         .text_color(rgb(color))
                         .child(message.lines().last().unwrap_or_default().to_owned())
-                        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+                        .tooltip(move |w, cx| Tooltip::new(message.clone()).build(w, cx)),
                 );
             }
         }
@@ -726,11 +724,11 @@ impl SearchPanel {
                                     } else {
                                         Glyph::ReplaceAll
                                     },
-                                    if hit {
-                                        self.local("替换匹配项", "Replace Match")
+                                    self.text(if hit {
+                                        K::ReplaceMatch
                                     } else {
-                                        self.local("在文件中替换", "Replace in File")
-                                    },
+                                        K::ReplaceInFile
+                                    }),
                                     false,
                                 )
                                 .debug_selector(move || format!("search-replace-{index}"))
@@ -746,11 +744,7 @@ impl SearchPanel {
                             self.tool(
                                 "search-dismiss",
                                 Glyph::Close,
-                                if hit {
-                                    self.local("忽略匹配项", "Dismiss Match")
-                                } else {
-                                    self.local("忽略文件", "Dismiss File")
-                                },
+                                self.text(if hit { K::DismissMatch } else { K::DismissFile }),
                                 false,
                             )
                             .debug_selector(move || format!("search-dismiss-{index}"))

@@ -82,7 +82,7 @@ impl Snapshot {
     fn confirmed_model_change<'a>(
         &mut self,
         options: &'a [ConfigOption],
-        english: bool,
+        tr: &'a dyn Translator,
     ) -> Option<&'a str> {
         let model = options
             .iter()
@@ -97,7 +97,7 @@ impl Snapshot {
                 .iter()
                 .find(|choice| choice.value == model.current_value)
                 .map_or(model.current_value.as_str(), |choice| {
-                    ai_text::choice_label(english, &choice.label)
+                    ai_text::choice_label(tr, &choice.label)
                 }),
         )
     }
@@ -193,7 +193,7 @@ impl Connection {
             self.snapshot.revision,
         )
     }
-    pub fn send(&mut self, cmd: Cmd, english: bool) -> bool {
+    pub fn send(&mut self, cmd: Cmd, tr: &dyn Translator) -> bool {
         match self
             .port
             .as_ref()
@@ -205,12 +205,12 @@ impl Connection {
                 true
             }
             Err(e) => {
-                self.error = Some(ai_text::error(english, e).into_owned());
+                self.error = Some(ai_text::error(tr, e).into_owned());
                 false
             }
         }
     }
-    fn choose(&mut self, generation: u64, id: String, value: String, english: bool) {
+    fn choose(&mut self, generation: u64, id: String, value: String, tr: &dyn Translator) {
         if self.generation != generation
             || self.switching
             || self.snapshot.pending.contains_key(&id)
@@ -227,7 +227,7 @@ impl Connection {
                     option_id: id.clone(),
                     value: value.clone(),
                 },
-                english,
+                tr,
             )
         {
             self.snapshot.pending.insert(id, value);
@@ -242,8 +242,7 @@ pub(in crate::shell) struct Submission {
 impl Workbench {
     pub(in crate::shell) fn choose_live(&mut self, generation: u64, id: String, value: String) {
         if !self.assistant.chat.running() {
-            self.live
-                .choose(generation, id, value, self.settings.english)
+            self.live.choose(generation, id, value, &self.tr)
         }
     }
     pub(in crate::shell) fn reset_chat(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -303,7 +302,7 @@ impl Workbench {
         self.motion.reset_assistant();
     }
     fn change_transport(&mut self, profile: Option<HarnessProfile>, w: &mut Window, cx: &mut Cx) {
-        self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
+        self.finish_turn(Some(self.t(K::Stopped)), w, cx);
         self.assistant.chat.math.cancel_pending();
         self.assistant.slash = None;
         let handoff_pending = !self.assistant.chat.messages.is_empty();
@@ -316,8 +315,7 @@ impl Workbench {
             && handoff_pending
         {
             self.assistant.chat.mark_switch(
-                self.settings
-                    .label(L::HarnessSwitched)
+                self.t(K::HarnessSwitched)
                     .replace("{name}", &next.display_name),
             );
         }
@@ -402,8 +400,7 @@ impl Workbench {
         let epoch = self.live.epoch;
         let Some(events) = port.take_events() else {
             self.live.connecting = false;
-            self.live.error =
-                Some(ai_text::error(self.settings.english, AiError::Communication).into_owned());
+            self.live.error = Some(ai_text::error(&self.tr, AiError::Communication).into_owned());
             return;
         };
         let (tx, rx) = async_channel::bounded(128);
@@ -418,8 +415,7 @@ impl Workbench {
             });
         if result.is_err() {
             self.live.connecting = false;
-            self.live.error =
-                Some(ai_text::error(self.settings.english, AiError::ThreadSpawn).into_owned());
+            self.live.error = Some(ai_text::error(&self.tr, AiError::ThreadSpawn).into_owned());
             return;
         }
         self.live.port = Some(port);
@@ -470,7 +466,7 @@ impl Workbench {
                         .as_ref()
                         .map(|p| p.id.clone())
                         .unwrap_or_default();
-                    self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
+                    self.finish_turn(Some(self.t(K::Stopped)), w, cx);
                     self.switch_draft((profile, session_id.clone()), w, cx);
                 } else if !self.live.snapshot.id.is_empty() && self.live.snapshot.id != session_id {
                     self.live.handoff_pending = !self.assistant.chat.messages.is_empty();
@@ -489,7 +485,7 @@ impl Workbench {
                 self.assistant.chat.math.cancel_pending();
             }
             Ev::Disconnected(reason) => {
-                self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx);
+                self.finish_turn(Some(self.t(K::Stopped)), w, cx);
                 self.live.epoch += 1;
                 self.live.generation += 1;
                 self.live.port = None;
@@ -497,8 +493,8 @@ impl Workbench {
                 self.live.connecting = false;
                 self.live.switching = false;
                 self.live.error = Some(reason.map_or_else(
-                    || self.settings.label(L::Disconnected),
-                    |error| ai_text::error(self.settings.english, error).into_owned(),
+                    || self.t(K::Disconnected),
+                    |error| ai_text::error(&self.tr, error).into_owned(),
                 ));
                 self.live.history_open = false;
                 self.live.snapshot = Snapshot {
@@ -511,15 +507,15 @@ impl Workbench {
                 if let Some(id) = option_id {
                     self.live.snapshot.pending.remove(&id);
                 }
-                self.live.error = Some(ai_text::error(self.settings.english, message).into_owned());
+                self.live.error = Some(ai_text::error(&self.tr, message).into_owned());
             }
             Ev::SessionSwitchFailed(message) => {
                 self.live.switching = false;
-                self.live.error = Some(ai_text::error(self.settings.english, message).into_owned());
+                self.live.error = Some(ai_text::error(&self.tr, message).into_owned());
             }
             Ev::Error(e) => {
                 self.live.snapshot.pending.clear();
-                let message = ai_text::error(self.settings.english, e).into_owned();
+                let message = ai_text::error(&self.tr, e).into_owned();
                 self.live.error = Some(message.clone());
                 self.finish_turn(Some(message), w, cx);
             }
@@ -527,13 +523,10 @@ impl Workbench {
             Ev::ConfigOptionsUpdated(options) => {
                 let snap = &mut self.live.snapshot;
                 if snap.options != options {
-                    if let Some(name) = snap.confirmed_model_change(&options, self.settings.english)
-                    {
-                        self.assistant.chat.mark_switch(
-                            self.settings
-                                .label(L::ModelSwitched)
-                                .replace("{name}", name),
-                        );
+                    if let Some(name) = snap.confirmed_model_change(&options, &self.tr) {
+                        self.assistant
+                            .chat
+                            .mark_switch(self.tr.text(K::ModelSwitched).replace("{name}", name));
                     }
                     snap.revision += 1;
                     snap.options = options;
@@ -562,16 +555,12 @@ impl Workbench {
             Ev::UsageUpdated(usage) => self.live.snapshot.usage = Some(usage),
             Ev::SessionsListed(history) => self.live.snapshot.history = Some(history),
             Ev::TurnStarted { .. } => self.assistant.chat.turn.started(),
-            Ev::TurnCancelled => self.finish_turn(Some(self.settings.label(L::Stopped)), w, cx),
+            Ev::TurnCancelled => self.finish_turn(Some(self.t(K::Stopped)), w, cx),
             Ev::TurnCompleted { session_id } => {
                 if let Some(id) = session_id {
                     self.live.snapshot.id = id;
                 }
-                let error = self
-                    .assistant
-                    .chat
-                    .cancelling()
-                    .then(|| self.settings.label(L::Stopped));
+                let error = self.assistant.chat.cancelling().then(|| self.t(K::Stopped));
                 self.finish_turn(error, w, cx)
             }
             other => self.turn_event(other, w, cx),
@@ -639,9 +628,7 @@ impl Workbench {
                     replacement,
                 });
             }
-            Ev::ProposedEdit { .. } => {
-                m.error = Some(self.settings.label(L::SkippedProposal).into())
-            }
+            Ev::ProposedEdit { .. } => m.error = Some(self.tr.text(K::SkippedProposal).into()),
             Ev::ApprovalRequested(r) => {
                 cards::Request::approval(&mut m.requests, self.live.generation, r)
             }
@@ -726,7 +713,7 @@ impl Workbench {
         if !self.assistant.chat.running()
             && !self.live.switching
             && self.live.connected()
-            && self.live.send(cmd, self.settings.english)
+            && self.live.send(cmd, &self.tr)
         {
             self.live.switching = true;
             self.live.history_open = false;
@@ -787,7 +774,7 @@ impl Workbench {
                 contexts: send.contexts,
                 quotes: send.quotes.clone(),
             },
-            self.settings.english,
+            &self.tr,
         ) {
             self.notify_chat_change(before, cx);
             return;

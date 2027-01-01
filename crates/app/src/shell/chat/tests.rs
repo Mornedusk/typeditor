@@ -63,7 +63,11 @@ fn tool_cards_preserve_disclosure_and_replace_streamed_output_by_call_id() {
             assert_eq!(rows[0].summary().as_ref(), "cargo test");
             assert!(rows[0].expanded && rows[0].failed());
             assert!(!rows[1].expanded && !rows[1].failed());
-            assert!(message.duration_label(false).starts_with("工作了 "));
+            assert!(
+                message
+                    .duration_label(&I18nBundle::default())
+                    .starts_with("工作了 ")
+            );
             cx.notify();
         })
     });
@@ -294,11 +298,7 @@ fn harness_change_keeps_history_and_retries_wire_only_handoff_until_accepted() {
             assert_eq!(s.assistant.chat.messages.len(), 1);
             let m = &s.assistant.chat.messages[0];
             assert_eq!(m.text.display(), "Answer 世界");
-            let expected = if s.settings.english {
-                format!("Switched to {name}")
-            } else {
-                format!("已切换至 {name}")
-            };
+            let expected = s.tr.text(K::HarnessSwitched).replace("{name}", name);
             assert_eq!(m.divider_after.as_deref(), Some(expected.as_str()));
             s.test_live(w, cx);
             assert_unsent(s, cx);
@@ -879,7 +879,7 @@ fn independent_subquestions_survive_option_failure_and_expire_on_stop() {
                 !s.live.snapshot.pending.contains_key("model")
                     && s.live.snapshot.pending.contains_key("mode")
             );
-            let expected = ai_text::error(s.settings.english, AiError::ConfigRejected);
+            let expected = ai_text::error(&s.tr, AiError::ConfigRejected);
             assert_eq!(s.live.error.as_deref(), Some(expected.as_ref()));
         })
     });
@@ -1263,7 +1263,7 @@ fn rejected_switch_restores_the_prior_session_and_allows_sending() {
                 assert!(s.live.connected() && !s.live.switching && s.can_send_or_stop(cx));
                 assert_eq!(s.live.snapshot.id, "session");
                 assert_eq!(s.live.generation, generation);
-                let expected = ai_text::error(s.settings.english, AiError::SwitchFailed);
+                let expected = ai_text::error(&s.tr, AiError::SwitchFailed);
                 assert_eq!(s.live.error.as_deref(), Some(expected.as_ref()));
                 assert_unsent(s, cx);
             })
@@ -1430,16 +1430,12 @@ fn stop_reaches_a_silent_acp_peer_once_before_acceptance() {
         shell.update(cx, |s, cx| {
             assert_unsent(s, cx);
             assert!(s.assistant.chat.messages.is_empty() && s.can_send_or_stop(cx));
-            assert!(s.live.send(Cmd::ListSessions, s.settings.english));
+            assert!(s.live.send(Cmd::ListSessions, &s.tr));
         })
     });
     wait(&mut v, &|s| s.live.snapshot.history.is_some());
     // Wait for process teardown before dropping the temporary executable on Windows.
-    v.update(|_, cx| {
-        shell.update(cx, |s, _| {
-            assert!(s.live.send(Cmd::Shutdown, s.settings.english))
-        })
-    });
+    v.update(|_, cx| shell.update(cx, |s, _| assert!(s.live.send(Cmd::Shutdown, &s.tr))));
     wait(&mut v, &|s| !s.live.connected());
     let frames = std::fs::read_to_string(peer_dir.0.join("trace")).unwrap();
     let methods = frames

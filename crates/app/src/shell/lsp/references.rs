@@ -69,11 +69,11 @@ impl Workbench {
         let refs = &self.session.drawer.references;
         let n = refs.locations.len();
         let m = refs.groups.len();
-        let summary = if self.settings.english {
-            format!("{n} references in {m} files")
-        } else {
-            format!("{n} 处引用，{m} 个文件")
-        };
+        let summary = self
+            .tr
+            .text(K::ReferencesSummary)
+            .replace("{count}", &n.to_string())
+            .replace("{files}", &m.to_string());
         row()
             .debug_selector(|| "references-summary".into())
             .px(px(12.))
@@ -98,14 +98,7 @@ impl Workbench {
     fn visit_reference(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
         let refs = &mut self.session.drawer.references;
         if self.session.project.as_ref().map(|p| p.vfs.build_id()) != refs.build {
-            self.lsp_notice(
-                self.bilingual(
-                    "引用已过期，请重新查找",
-                    "References changed. Run Find References again.",
-                )
-                .into(),
-                cx,
-            );
+            self.lsp_notice(self.t(K::ReferencesStale), cx);
             return;
         }
         refs.selected = Some(index);

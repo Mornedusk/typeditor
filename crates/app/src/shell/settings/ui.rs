@@ -1,15 +1,14 @@
 //! Settings navigation, category layout and general preferences.
 use super::*;
-use Label as L;
 use catalog::{Check, Entry, Field};
 use std::{cell::RefCell, rc::Rc, sync::Weak};
 
 use Category::*;
-const GROUPS: [(L, &[Category]); 4] = [
-    (L::GeneralAppearance, &[General, Interface]),
-    (L::EditorFonts, &[Editor, Typography, Hints]),
-    (L::TypstEngine, &[Compiler, Sources, Preview]),
-    (L::AgentGroup, &[Agent]),
+const GROUPS: [(K, &[Category]); 4] = [
+    (K::GeneralAppearance, &[General, Interface]),
+    (K::EditorFonts, &[Editor, Typography, Hints]),
+    (K::TypstEngine, &[Compiler, Sources, Preview]),
+    (K::AgentGroup, &[Agent]),
 ];
 const PAGES: [Category; 10] = [
     General, Interface, Editor, Typography, Hints, Compiler, Sources, Preview, Agent, Shortcuts,
@@ -21,22 +20,20 @@ impl Category {
             .iter()
             .position(|(_, children)| children.contains(&self))
     }
-}
 
-impl AppSettings {
-    fn category_name(&self, tab: Category, tr: &I18nBundle) -> String {
-        self.label(match tab {
-            General => L::Themes,
-            Interface => L::UiLanguage,
-            Editor => L::GeneralEditing,
-            Typography => L::Typography,
-            Hints => L::InlineHints,
-            Compiler => L::Tools,
-            Sources => L::SourcesGroup,
-            Preview => L::Output,
-            Agent => L::ConfigureAgent,
-            Shortcuts => return tr.text(K::Shortcuts).into(),
-        })
+    fn title_key(self) -> K {
+        match self {
+            General => K::Themes,
+            Interface => K::UiLanguage,
+            Editor => K::GeneralEditing,
+            Typography => K::Typography,
+            Hints => K::InlineHints,
+            Compiler => K::Tools,
+            Sources => K::SourcesGroup,
+            Preview => K::Output,
+            Agent => K::ConfigureAgent,
+            Shortcuts => K::Shortcuts,
+        }
     }
 }
 
@@ -114,15 +111,15 @@ impl Matches {
             let names = PAGES.map(|p| {
                 let group = p
                     .parent()
-                    .map(|i| s.settings.label(GROUPS[i].0))
+                    .map(|i| s.tr.text(GROUPS[i].0))
                     .unwrap_or_default();
-                format!("{group} {}", s.settings.category_name(p, &s.tr))
+                format!("{group} {}", s.tr.text(p.title_key()))
             });
             let query = query.to_lowercase();
             let hits = rows
                 .iter()
                 .filter(|r| {
-                    let group = r.section.map(|k| s.settings.label(k)).unwrap_or_default();
+                    let group = r.section.map(|k| s.tr.text(k)).unwrap_or_default();
                     let text = format!(
                         "{} {group} {} {} {}",
                         names[r.page as usize], r.title, r.hint, r.aliases
@@ -185,7 +182,7 @@ impl AgentRows {
             .map(move |(i, option)| {
                 (
                     i,
-                    super::super::chat::ai_text::config_name(s.settings.english, &option.name),
+                    super::super::chat::ai_text::config_name(&s.tr, &option.name),
                     option.id.as_str(),
                 )
             })
@@ -201,7 +198,7 @@ struct CachedMatches {
     query: String,
     english: bool,
     locale_tag: String,
-    catalog: Option<Weak<(Catalog, I18nBundle)>>,
+    bundle: Option<Weak<I18nBundle>>,
     profile_names: Vec<String>,
     agent_rows: AgentRows,
     live_options: Vec<(usize, String, String)>,
@@ -214,7 +211,7 @@ impl MatchesCache {
         // an option has choices. Controls read the choice contents live.
         let settings = &s.settings;
         let locale_tag = s.tr.locale().tag();
-        let catalog = settings.json.as_ref().and(settings.translations.as_ref());
+        let bundle = settings.translations.as_ref();
         let profiles = settings.profiles();
         let agent_rows = AgentRows::current(s);
 
@@ -222,7 +219,7 @@ impl MatchesCache {
             entry.query == query
                 && entry.english == settings.english
                 && entry.locale_tag == locale_tag
-                && match (&entry.catalog, catalog) {
+                && match (&entry.bundle, bundle) {
                     (Some(cached), Some(current)) => {
                         std::ptr::eq(cached.as_ptr(), Arc::as_ptr(current))
                     }
@@ -246,7 +243,7 @@ impl MatchesCache {
                 query: query.into(),
                 english: settings.english,
                 locale_tag: locale_tag.into(),
-                catalog: catalog.map(Arc::downgrade),
+                bundle: bundle.map(Arc::downgrade),
                 profile_names: profiles.iter().map(|p| p.display_name.clone()).collect(),
                 agent_rows,
                 live_options: agent_rows
@@ -280,7 +277,7 @@ impl Render for SettingsModalView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.owner
             .update(cx, |s, cx| {
-                let label = s.settings.label(L::SearchSettings);
+                let label = s.t(K::SearchSettings);
                 if self.filter.read(cx).placeholder != label {
                     self.search
                         .update(cx, |i, cx| i.set_placeholder(label.clone(), w, cx));
@@ -456,7 +453,7 @@ impl Workbench {
 
     pub(in crate::shell) fn mount_settings(&mut self, w: &mut Window, cx: &mut Cx) {
         let owner = cx.weak_entity();
-        let placeholder = self.settings.label(L::SearchSettings);
+        let placeholder = self.t(K::SearchSettings);
         let draft = cx.new(|cx| InputState::new(w, cx));
         let palette = std::mem::replace(&mut self.overlay.input, draft.clone());
         self.overlay.settings =
@@ -837,7 +834,7 @@ impl Workbench {
         let filtered = !f.query.is_empty();
         let clear = filter.clone();
         let bookmark = filter.clone();
-        let label = self.settings.label(L::SearchSettings);
+        let label = self.t(K::SearchSettings);
         let ui = self.ui();
         div()
             .debug_selector(|| "settings-search".into())
@@ -845,36 +842,34 @@ impl Workbench {
             .min_w_0()
             .flex_1()
             .h(px(26.))
-            .child(
-                controls::input_frame(&input, self.theme.mode())
-                    .aria_label(label)
-                    .with_parts(|input| {
-                        input
-                            .prefix(
-                                chrome::icon("search", 14., ui.text_secondary)
-                                    .debug_selector(|| "settings-search-icon".into()),
-                            )
-                            .when(filtered, |d| {
-                                d.suffix(
-                                    self.form_button(
-                                        "clear-settings",
-                                        "x",
-                                        self.t(K::ClearSearch),
-                                        false,
-                                        cx,
-                                        move |_, w, cx| {
-                                            clear.update(cx, |f, cx| {
-                                                f.clear(w, cx);
-                                                cx.notify();
-                                            })
-                                        },
-                                    )
-                                    .debug_selector(|| "clear-settings".into())
-                                    .size(px(18.)),
-                                )
+            .child({
+                let clear_button = filtered.then(|| {
+                    self.form_button(
+                        "clear-settings",
+                        "x",
+                        self.t(K::ClearSearch),
+                        false,
+                        cx,
+                        move |_, w, cx| {
+                            clear.update(cx, |f, cx| {
+                                f.clear(w, cx);
+                                cx.notify();
                             })
-                    }),
-            )
+                        },
+                    )
+                    .debug_selector(|| "clear-settings".into())
+                    .size(px(18.))
+                });
+                controls::input_frame(&input, self.theme.mode(), cx, |input| {
+                    input
+                        .aria_label(label)
+                        .prefix(
+                            chrome::icon("search", 14., ui.text_secondary)
+                                .debug_selector(|| "settings-search-icon".into()),
+                        )
+                        .when_some(clear_button, |input, button| input.suffix(button))
+                })
+            })
     }
 
     fn tree_detail(&self, node: Node, collapsed: bool) -> Option<Div> {
@@ -946,13 +941,13 @@ impl Workbench {
                         let (id, label, active, indent) = match node {
                             Node::Group(i) => (
                                 format!("settings-group-{i}"),
-                                self.settings.label(GROUPS[i].0),
+                                self.t(GROUPS[i].0),
                                 !filtered && f.folded[i] && page.parent() == Some(i),
                                 0.,
                             ),
                             Node::Page(p) => (
                                 format!("settings-tab-{}", p as usize),
-                                self.settings.category_name(p, &self.tr),
+                                self.t(p.title_key()),
                                 page == p,
                                 if p.parent().is_some() { 14. } else { 0. },
                             ),
@@ -1044,10 +1039,10 @@ impl Workbench {
         } else {
             !f.back.is_empty()
         };
-        let label = self.settings.label(if forward {
-            L::HistoryForward
+        let label = self.t(if forward {
+            K::HistoryForward
         } else {
-            L::HistoryBack
+            K::HistoryBack
         });
         let id = if forward {
             "settings-forward"
@@ -1058,7 +1053,7 @@ impl Workbench {
         self.form_action(
             id,
             label,
-            (!enabled).then_some(L::NoHistory),
+            (!enabled).then_some(K::NoHistory),
             cx,
             move |s, w, cx| {
                 s.navigate_settings(&state, w, cx, |f, s, cache, w, cx| {
@@ -1073,7 +1068,7 @@ impl Workbench {
         .child(if forward { "→" } else { "←" })
     }
     pub(super) fn settings_done(&self, cx: &mut Cx) -> Stateful<Div> {
-        let label = self.settings.label(L::Done);
+        let label = self.t(K::Done);
         self.primary_frame(
             "settings-done",
             label.clone(),
@@ -1105,7 +1100,7 @@ impl Workbench {
                 self.outlined_action(
                     "reset-settings",
                     None,
-                    self.settings.label(L::RestorePage),
+                    self.t(K::RestorePage),
                     cx,
                     move |s, w, cx| s.reset_page(page, w, cx),
                 )
@@ -1141,9 +1136,9 @@ impl Workbench {
         let filtered = !f.query.is_empty();
         let menu = compact && f.menu;
         let ui = self.ui();
-        let name = self.settings.category_name(page, &self.tr);
+        let name = self.t(page.title_key());
         let search = self.settings_search(&filter, cx);
-        let ancestor = page.parent().map(|i| self.settings.label(GROUPS[i].0));
+        let ancestor = page.parent().map(|i| self.t(GROUPS[i].0));
         let state = filter.clone();
         let mut split = if compact {
             col().child(
@@ -1240,10 +1235,7 @@ impl Workbench {
                     div()
                         .debug_selector(|| "settings-count".into())
                         .flex_shrink_0()
-                        .child(format!(
-                            "{} {count}",
-                            self.settings.label(L::SettingsMatches)
-                        )),
+                        .child(format!("{} {count}", self.t(K::SettingsMatches))),
                 )
             })
             .child(spacer())
@@ -1384,7 +1376,7 @@ impl Workbench {
                         .gap(px(8.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .line_height(px(20.))
-                        .child(self.settings.label(section))
+                        .child(self.t(section))
                         .child(div().flex_1().h(px(1.)).bg(rgb(ui.border_subtle))),
                 );
             }
@@ -1443,7 +1435,7 @@ impl Workbench {
         match field {
             Field::Language => self.dropdown(
                 "language-select",
-                if c.json.is_some() {
+                if c.translations.is_some() {
                     K::Language
                 } else if c.english {
                     K::LanguageEnUs
@@ -1453,7 +1445,7 @@ impl Workbench {
                 [
                     (K::LanguageZhCn, self.t(K::LanguageZhCn)),
                     (K::LanguageEnUs, self.t(K::LanguageEnUs)),
-                    (K::Language, c.label(L::CustomJson)),
+                    (K::Language, self.t(K::CustomJson)),
                 ],
                 cx,
                 Self::command,
@@ -1462,7 +1454,7 @@ impl Workbench {
                 "theme-select",
                 if c.light { K::ThemeLight } else { K::ThemeDark },
                 [
-                    (K::ThemeDark, c.label(L::Obsidian)),
+                    (K::ThemeDark, self.t(K::Obsidian)),
                     (K::ThemeLight, self.t(K::ThemeLight)),
                 ],
                 cx,
@@ -1471,7 +1463,7 @@ impl Workbench {
             Field::Sidebar => self.select(
                 "sidebar-select",
                 c.pinned,
-                [(true, c.label(L::Docked)), (false, c.label(L::Floating))],
+                [(true, self.t(K::Docked)), (false, self.t(K::Floating))],
                 cx,
                 |c, v| c.pinned = v,
             ),
@@ -1517,12 +1509,12 @@ impl Workbench {
                     row()
                         .gap(px(10.))
                         .max_w_full()
-                        .child(c.label(L::RasterThreads))
+                        .child(self.t(K::RasterThreads))
                         .child(
                             self.select(
                                 "raster-workers",
                                 c.render_workers,
-                                std::iter::once((None, c.label(L::SystemDefault))).chain(
+                                std::iter::once((None, self.t(K::SystemDefault))).chain(
                                     typeditor_preview::layout::RenderEngine::worker_count_range()
                                         .map(|v| (Some(v), v.to_string())),
                                 ),
@@ -1540,7 +1532,7 @@ impl Workbench {
         row()
             .min_h(px(26.))
             .text_color(rgb(self.ui().text_secondary))
-            .child(div().flex_1().child(self.settings.label(L::CommandColumn)))
+            .child(div().flex_1().child(self.t(K::CommandColumn)))
             .map(|d| {
                 if layout.width < 480. {
                     d.child(self.form_button(
@@ -1687,9 +1679,21 @@ fn matches_cache_reuses_rows_and_tracks_catalog_dependencies() {
             let query = "uniquehint";
             assert_eq!(cache.get(s, query).count, 0);
             s.settings
-                .install_locale(r#"{"ThemeHint":"uniquehint"}"#.into())
+                .install_locale(
+                    r#"{"ThemeHint":"uniquehint","Copied":"Clipboard saved","Enabled":"Harness active"}"#
+                        .into(),
+                )
                 .unwrap();
             s.tr = s.settings.bundle();
+            assert_eq!(s.t(K::Copied), "Clipboard saved");
+            assert_eq!(s.t(K::Enabled), "Harness active");
+            let harness_row = cache
+                .get(s, "Harness active")
+                .rows
+                .iter()
+                .find(|entry| entry.field == Field::Check(Check::Harness))
+                .expect("localized harness setting");
+            assert_eq!(harness_row.title, "Harness active");
             let tag = s.tr.locale().tag().to_owned();
             assert_eq!(cache.get(s, query).count, 1);
             s.settings

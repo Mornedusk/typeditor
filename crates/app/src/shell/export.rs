@@ -574,7 +574,7 @@ impl Workbench {
         );
         if e.range.is_none() {
             body = body.child(row().gap_2().child(self.t(K::PageRangeExample)).child(
-                surface::TextField(self.overlay.export_input.clone(), self.theme.mode()),
+                surface::text_field(&self.overlay.export_input, self.theme.mode(), cx),
             ))
         }
         body = body.child(

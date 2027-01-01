@@ -3,7 +3,7 @@
 use super::*;
 use std::ops::Range;
 use typeditor_editor::view::{FindQuery, FindStatus, ReplaceOptions};
-use typeditor_sidebar::panels::search::{Glyph, button, field, label};
+use typeditor_sidebar::panels::search::{Glyph, button, field};
 
 #[derive(Default)]
 pub(super) struct FindDefaults {
@@ -43,12 +43,7 @@ enum Command {
 }
 
 fn placeholders(tr: &I18nBundle) -> [&str; 2] {
-    let replacement = if matches!(tr.locale(), Locale::EnUs) {
-        "Replace"
-    } else {
-        "替换"
-    };
-    [tr.text(K::Search), replacement]
+    [K::Search, K::Replace].map(|key| tr.text(key))
 }
 
 impl FindBarView {
@@ -387,12 +382,11 @@ impl Render for FindBarView {
         let mode = shell.theme.mode();
         let ui = shell.ui();
         let status = &self.status;
-        let local = |zh, en| label(&shell.tr, zh, en);
         let tool = |id, icon, hint, pressed, cmd| {
             button(id, icon, hint, pressed, mode)
                 .on_click(cx.listener(move |s, _, w, cx| s.command(cmd, w, cx)))
         };
-        let query = field(&self.inputs[0], mode, "find-query")
+        let query = field(&self.inputs[0], mode, "find-query", cx)
             .child(tool(
                 "find-case",
                 Glyph::Text("Aa"),
@@ -415,11 +409,11 @@ impl Render for FindBarView {
                 Command::Regex,
             ));
         let counter = if status.error.is_some() {
-            local("正则错误", "Regex error")
+            shell.t(K::RegexError)
         } else if self.query.pattern.is_empty() {
             String::new()
         } else if status.total == 0 {
-            local("无结果", "No results")
+            shell.t(K::FindNoResults)
         } else {
             format!("{} / {}", status.active_1based, status.total)
         };
@@ -444,21 +438,21 @@ impl Render for FindBarView {
             .child(tool(
                 "find-prev",
                 Glyph::Up,
-                local("上一个匹配项  Shift+Enter", "Previous Match  Shift+Enter"),
+                format!("{}  Shift+Enter", shell.t(K::PreviousMatch)),
                 false,
                 Command::Prev,
             ))
             .child(tool(
                 "find-next",
                 Glyph::Down,
-                local("下一个匹配项  Enter", "Next Match  Enter"),
+                format!("{}  Enter", shell.t(K::NextMatch)),
                 false,
                 Command::Next,
             ))
             .child(tool(
                 "find-selection",
                 Glyph::Selection,
-                local("在选定内容中查找", "Find in Selection"),
+                shell.t(K::FindInSelection),
                 status.in_selection,
                 Command::Selection,
             ))
@@ -482,7 +476,7 @@ impl Render for FindBarView {
             } else {
                 Glyph::ChevronRight
             },
-            local("切换替换", "Toggle Replace"),
+            shell.t(K::ToggleReplace),
             false,
             Command::Toggle,
         )
@@ -501,17 +495,19 @@ impl Render for FindBarView {
             lines = lines.child(
                 row()
                     .gap(px(4.))
-                    .child(field(&self.inputs[1], mode, "find-replacement").child(tool(
-                        "find-preserve",
-                        Glyph::Text("AB"),
-                        shell.t(K::PreserveCase),
-                        self.options.preserve_case,
-                        Command::Preserve,
-                    )))
+                    .child(
+                        field(&self.inputs[1], mode, "find-replacement", cx).child(tool(
+                            "find-preserve",
+                            Glyph::Text("AB"),
+                            shell.t(K::PreserveCase),
+                            self.options.preserve_case,
+                            Command::Preserve,
+                        )),
+                    )
                     .child(tool(
                         "find-replace",
                         Glyph::Replace,
-                        local("替换  Enter", "Replace  Enter"),
+                        format!("{}  Enter", shell.t(K::Replace)),
                         false,
                         Command::Replace,
                     ))

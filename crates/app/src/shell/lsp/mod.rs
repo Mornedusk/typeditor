@@ -17,9 +17,6 @@ use typeditor_editor::view::{
 use workspace_edit::{OpenBuffers, Transaction, WorkspaceOperation};
 
 impl Workbench {
-    pub(super) fn bilingual(&self, zh: &'static str, en: &'static str) -> &'static str {
-        if self.settings.english { en } else { zh }
-    }
     fn lsp_notice(&mut self, msg: String, cx: &mut Cx) {
         self.session.drawer.service.notice = Some(msg.chars().take(220).collect());
         self.overlay.notice = Some(K::Error);
@@ -117,13 +114,9 @@ impl Workbench {
             return;
         }
         let active = tab.path.clone();
-        let title = if request.undo {
-            self.bilingual("撤销", "Undo")
-        } else {
-            self.bilingual("重做", "Redo")
-        };
+        let title = self.t(if request.undo { K::Undo } else { K::Redo });
         self.run_workspace_operation(
-            title.into(),
+            title,
             WorkspaceOperation::Replay {
                 entry,
                 undo: request.undo,

@@ -91,10 +91,7 @@ impl EditorView {
         }
         let Some((client, path)) = self.ide.binding.clone() else {
             if explicit {
-                self.notice(
-                    self.localized("语言服务不可用", "Language service unavailable"),
-                    cx,
-                );
+                self.notice(self.strings.text(TextKey::LanguageServiceUnavailable), cx);
             }
             return;
         };

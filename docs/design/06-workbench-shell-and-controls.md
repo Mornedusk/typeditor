@@ -1,5 +1,5 @@
 - **Scope**: 工作台窗口结构、响应式布局、状态反馈、设置与通用控件。
-- **Authoritative Code**: `crates/app/src/shell/chrome.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`、`crates/theme/src/tokens/mod.rs`。
+- **Authoritative Code**: `crates/app/src/shell/chrome/mod.rs`、`crates/app/src/shell/chrome/controls.rs`、`crates/app/src/shell/pane_grid.rs`、`crates/app/src/shell/title.rs`。
 - **Supersedes**: 原设计文档 01、08、10、11、13、14、16、19 中的工作台与控件条款。
 
 # 06 · 工作台与控件
@@ -8,7 +8,7 @@
 
 ## 窗口树与布局约束
 
-`chrome.rs` 的 `window_frame`、`workspace`、`panes`、`overlays` 组合以下逻辑结构。`PaneGrid` 统一求解各槽位，`surface.rs` 提供面板外框与弹出层。
+`chrome/mod.rs` 的 `window_frame`、`workspace`、`panes`、`overlays` 组合以下逻辑结构。`PaneGrid` 统一求解各槽位，`surface.rs` 提供面板外框与弹出层，`chrome/controls.rs` 提供按钮、徽标和工具开关。
 
 `mod.rs` 的 `window_options` 统一请求 `WindowDecorations::Client`。X11 会话没有合成器时，GPUI 自动回退到 `Server`。Wayland 合成器也可以授予 `Server`。运行时布局读取窗口实际获准的 `Decorations` 和当前贴边状态。
 
@@ -75,16 +75,18 @@ WindowFrame
 
 | 入口 | 几何与行为 |
 |---|---|
-| `chrome.rs` · `rail` | 活动栏宽 42，按钮 34×34，左右各留 4 px，纵向间隔 6 px。22×22 图标居中，四面各留 6 px。九个图标在 16×16 网格上使用 1.2 单位描边，主轴轮廓约为 1.5–14.5。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
-| `crates/sidebar/src/panels/view.rs`、`crates/sidebar/src/panels/search/` | Files / Outline 行高 24，Search 26，Symbols 28，Packages 34。过滤和搜索字段共用 `field_border`，静止 1 px Gunmetal，聚焦时保持边界尺寸。 |
+| `chrome/mod.rs` · `rail` | 活动栏宽 42，按钮 34×34，左右各留 4 px，纵向间隔 6 px。22×22 图标居中，四面各留 6 px。九个图标在 16×16 网格上使用 1.2 单位描边，主轴轮廓约为 1.5–14.5。按高度折叠超额入口。状态点直径 6，外圈 1。LSP 就绪、构建运行、助手流式输出用 Emerald，启动中、警告或等待操作用 Amber，故障或错误用 Crimson。无有效状态时隐藏。 |
+| `crates/sidebar/src/panels/view.rs`、`crates/sidebar/src/panels/search/` | Files / Outline 行高 24，Search 26，Symbols 28，Packages 34。侧栏过滤使用 `styled_search_input`，与工作区搜索字段共用 `FocusInputFrame`，聚焦时保持边界尺寸。 |
 | `crates/sidebar/src/panels/view/rows.rs`、`tabs.rs` | JetBrains ExpUI 风格的 `FileKind::document_icon` 与文件树共用类型、主入口标记及[语义色](05-design-system-tokens-and-motion.md#图形资源)。 |
 | `drawer.rs`、`build_log.rs` | Problems 与 Build Log 使用相同构建发布的诊断。结构化日志保留 `[ERROR]`、文件与行列、`↳ hint:`。AI 修复请求仅在源码版本匹配时附加对应摘录，可包含该版本未保存内容。 |
 | `drawer.rs`、`lsp/console.rs`、`lsp/references.rs` | Tinymist LSP 页展示实时服务日志，References 页展示引用结果。各页独立维护滚动位置。 |
 | `status_bar.rs` | 高 26，12 px 字号，`tnum` 数字。按钮点击区域高 24，焦点框高 18，垂直居中，四边至少留 4 px 光晕净空。仅文字层截断溢出内容。左侧仅保留诊断和导出期间的进度入口，主入口切换位于标题栏和菜单。右侧按空间显示编辑、格式化、预览信息，性能入口固定在末端。错误与警告图标保持语义色，计数为零时数字使用中性色。 |
 
+`find_replace.rs` 的 `FindBarView` 在打开时绑定当前编辑器，持有查找与替换输入、查询选项和订阅。编辑器负责匹配、高亮及撤销事务，输入和匹配状态变化定向通知查找栏。关闭或切换编辑器时解除绑定、清除高亮并保留查询和替换默认值，`on_release` 也执行解绑。文件查找和工作区 Search 通过 `search::field` 共用 `FocusInputFrame`。
+
 `workspace_search.rs` 仅在搜索面板可见时启动查询，隐藏后取消在途任务。隐藏期间的修改只标记结果过期，重开时刷新。仅未保存标签提供缓冲区快照，“仅打开的文件”模式另传干净标签的路径。
 
-`chat/live.rs` 用 LRU 最多保留 8 个非活动会话。切换时保存消息、草稿内容、引用和审阅数据，释放输入控件、订阅和渲染缓存。
+`Workbench` 持有窗口级的 `AssistantView` 和 `DrawerView`。两者以弱引用委托渲染，显隐只改变挂载。`AssistantView` 绘制消息与输入区并同步面板动效，草稿事件和流式输出通过 `notify_assistant` 刷新。`chat/live.rs` 用 LRU 最多保留 8 个非活动会话。切换时保存消息、草稿内容、引用和审阅数据，释放输入控件、订阅和渲染缓存。`DrawerView` 绘制构建日志、问题、语言服务日志和引用结果，数据与滚动状态由工作台会话持有，内容更新通过 `notify_drawer` 刷新。布局和跨面板状态变化由工作台通知。
 
 状态栏左侧和活动栏的 Problems 入口共用当前项目最近一次发布并完成去重的诊断计数。编辑、等待编译、编译中及新诊断后台整理期间均保留上次计数，包括零值。新计数就绪后两个入口一起更新。
 
@@ -96,20 +98,22 @@ WindowFrame
 
 ## 欢迎页与对话框
 
-`welcome.rs` 用 `project_badge` 绘制 28×28 R6 的近期项目标识，按项目名稳定选择[五组配色](05-design-system-tokens-and-motion.md)。共用 `search_field` 按路径忽略大小写过滤。新建项目、打开文件夹、打开文件与模板使用同组 26 高按钮。测量全部标签后统一显示图标加文字，宽度不足时整组切换为图标并保留提示与可访问名称。
+`welcome.rs` 用 `project_badge` 绘制 28×28 R6 的近期项目标识，按项目名稳定选择[五组配色](05-design-system-tokens-and-motion.md)。与侧栏过滤共用 `styled_search_input` 封装的 `FocusInputFrame`，按路径忽略大小写过滤近期项目。新建项目、打开文件夹、打开文件与模板使用同组 26 高按钮。测量全部标签后统一显示图标加文字，宽度不足时整组切换为图标并保留提示与可访问名称。
 
 `dialogs/mod.rs` 为 Settings 与 About 统一使用 R10 外框、1 px 结构边线、40 高标题区。宽高分别受视口宽高减 32 限制。About 设计尺寸 620×540，`about.rs` 的 `CREDITS` 列出 14 项开源组件，提供名称、版本及许可信息。
 
+通用对话框、命令面板和导出字段通过 `surface::text_field` 使用 `FocusInputFrame`。工作台应用语言设置时更新共享 `I18nBundle`，并将其传给侧栏、编辑器和预览。文案键及 JSON 覆盖规则见 [05 · 界面文案](05-design-system-tokens-and-motion.md#界面文案)。
+
 ### 分层设置
 
-`settings/ui.rs` 的 `SettingsModalView` 是独立的 GPUI 实体。搜索输入、事件订阅与字体枚举任务随弹窗释放，退场动画只保留绘制所需的过滤和滚动状态。
+`settings/ui.rs` 的 `SettingsModalView` 随设置打开而创建，持有搜索输入、过滤和匹配缓存、订阅及字体枚举任务。过滤变化和字体结果定向通知设置实体。关闭时恢复工作台原有的命令面板输入，释放设置输入、订阅和任务。退场动画保留绘制所需的过滤状态、匹配缓存及滚动位置。
 
 | 实现 | 约束与交互 |
 |---|---|
 | `settings/ui.rs` · `SheetLayout::new` | 设计尺寸 968×688。外宽 `D = min(W − 32, 968)`。当 D ≥ 680，导航宽 `clamp(round(0.24D), 220, 240)`，否则改为搜索框旁的分类菜单。 |
 | `settings/ui.rs` · 导航树 | 4 个可折叠分组，共 10 个页面（含独立快捷键页）。顶部搜索过滤条目，行高 24，子级增加 14 缩进。选中底色用 [`tree_selected_bg`](05-design-system-tokens-and-motion.md#材质文字与状态)。编译器、来源及预览页尾部显示 12 px 齿轮。助手配置与快捷键显示实际条目计数，徽标字号 11，启用 `tnum`。 |
 | `settings/ui.rs`、`settings/controls.rs` · 属性表 | 内容宽 `max(0, D − 2 − 导航宽 − 50)`，标签宽 136，间隔 10，控件占余宽。可用表宽 < 352 时上下排列。主从列表在内容宽 < 560 时改为纵向。 |
-| `settings/controls.rs` · 字段 | 输入框、组合框和路径字段共用 26 高 R4 外框。文字输入取 `input_bg`，选择器取 `combo_bg`。浏览、来源和下拉后缀置于同一外框，内部不另加分隔边线。左置 14×14 R3 方形复选框，依赖项缩进 22。 |
+| `settings/controls.rs` · 字段 | 输入框、组合框和路径字段共用 26 高 R4 外框。设置搜索和可编辑字段通过 `input_frame` 使用 `FocusInputFrame`。文字输入取 `input_bg`，选择器取 `combo_bg`。浏览、来源和下拉后缀置于同一外框，内部不另加分隔边线。左置 14×14 R3 方形复选框，依赖项缩进 22。 |
 | `settings/toolchains.rs`、`settings/harnesses.rs` | 内置工具版本来自锁定依赖。Tinymist 提供路径、探测与重启，服务禁用、无状态或启动中时限制重启。助手配置按适配器能力提供协议、程序路径、工作目录与逐项参数。 |
 | `settings/ui.rs` · 页脚 | 左侧 26 高 R4 次级重置键恢复当前页，使用 `combo_bg` 与 `control_border`。右侧同高 Done 主按钮按静止、悬停、按下三态取色。 |
 
@@ -139,7 +143,7 @@ WindowFrame
 
 ## 性能概览 HUD
 
-`chrome.rs` 的 `Workbench::render` 在开始时记时，在末尾挂载 1×1 的绝对定位 `canvas`。绘制时记录本帧 UI 耗时，排除帧间空闲与异步 GPU 呈现，跳过窗口初始化首帧。HUD 关闭时继续记录。状态栏每隔至少 250 ms 在实际绘制时取最新样本，下次渲染读取，探针不启动定时器或主动请求重绘。
+`chrome/mod.rs` 的 `Workbench::render` 在开始时记时，在末尾挂载 1×1 的绝对定位 `canvas`。绘制时记录本帧 UI 耗时，排除帧间空闲与异步 GPU 呈现，跳过窗口初始化首帧。HUD 关闭时继续记录。状态栏每隔至少 250 ms 在实际绘制时取最新样本，下次渲染读取，探针不启动定时器或主动请求重绘。
 
 `perf_hud.rs` 的独立实体 `PerfHudView` 在状态栏上方锚定 R8 弹层，宽 `clamp(W − 20, 0, 436)`，右距 10。刷新间隔至少 250 ms，采样结果变化时只通知弹层，卸载时取消采样任务。`HudSamples` 保留最近 240 个 UI 帧耗时，P99 取升序第 `ceil(0.99 × n)` 项，空样本显示未测量。240 Hz 目标下 UI P99 **> 3.5 ms** 才标记超预算。
 

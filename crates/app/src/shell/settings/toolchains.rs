@@ -1,6 +1,5 @@
 //! Version labels come from the locked build or a real server handshake.
 use super::*;
-use Label as L;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, after, bounded, select};
 use typeditor_core::lsp::LspClient;
 
@@ -83,17 +82,16 @@ fn locked_version(name: &str) -> Option<&'static str> {
     VERSIONS.get(name).copied()
 }
 
-fn restart_disabled(enabled: bool, status: Option<&LspStatus>) -> Option<L> {
+fn restart_disabled(enabled: bool, status: Option<&LspStatus>) -> Option<K> {
     if !enabled {
-        Some(L::EnableService)
+        Some(K::EnableService)
     } else {
-        matches!(status, None | Some(LspStatus::Starting)).then_some(L::CheckVersion)
+        matches!(status, None | Some(LspStatus::Starting)).then_some(K::CheckVersion)
     }
 }
 
 impl Workbench {
     pub(super) fn embedded_tool(&self, name: &str) -> Div {
-        let c = &self.settings;
         let version = locked_version(name);
         col()
             .gap(px(4.))
@@ -104,7 +102,7 @@ impl Workbench {
                     self.theme.mode().surfaces().combo_bg,
                 )
                 .px(px(8.))
-                .child(c.label(L::Bundled)),
+                .child(self.t(K::Bundled)),
             )
             .when_some(version, |d, v| {
                 d.child(self.verification_row(Some(true), format!("Version: {v}")))
@@ -178,7 +176,7 @@ impl Workbench {
     pub(super) fn tinymist_field(&self, w: &Window, cx: &mut Cx) -> Div {
         let c = &self.settings;
         let version = BUNDLED_TINYMIST_VERSION;
-        let bundled = format!("{} {version}", c.label(L::Bundled));
+        let bundled = format!("{} {version}", self.tr.text(K::Bundled));
         let live = self.session.project.as_ref().map(|_| self.lsp_status());
         let status = live.as_ref().or_else(|| {
             c.dialog
@@ -216,13 +214,16 @@ impl Workbench {
             Some(LspStatus::Ready { version: v })
                 if c.lsp_override_path.is_none() && v != version =>
             {
-                (Some(false), format!("{} ({v})", c.label(L::Incompatible)))
+                (
+                    Some(false),
+                    format!("{} ({v})", self.tr.text(K::Incompatible)),
+                )
             }
             Some(LspStatus::Ready { version }) => (Some(true), format!("Version: {version}")),
             Some(LspStatus::Failed { message })
             | Some(LspStatus::Unavailable { reason: message }) => (Some(false), message.clone()),
             Some(LspStatus::Stopped) => (None, self.t(K::Disabled)),
-            _ => (None, c.label(L::CheckVersion)),
+            _ => (None, self.t(K::CheckVersion)),
         };
         col()
             .gap(px(4.))
@@ -240,7 +241,7 @@ impl Workbench {
                 row().child(
                     self.form_button_if(
                         "settings-restart-lsp",
-                        ("retry", c.label(L::Restart)),
+                        ("retry", self.t(K::Restart)),
                         true,
                         disabled,
                         cx,
@@ -311,9 +312,9 @@ impl Workbench {
             });
         }
         let (ok, text) = match scan.and_then(|(_, r)| r.as_ref()) {
-            Some(Ok(n)) => (Some(*n > 0), format!("{} {n}", c.label(L::FileCount))),
+            Some(Ok(n)) => (Some(*n > 0), format!("{} {n}", self.tr.text(K::FileCount))),
             Some(Err(e)) => (Some(false), e.clone()),
-            None => (None, c.label(L::CheckVersion)),
+            None => (None, self.t(K::CheckVersion)),
         };
         self.verification_row(ok, text)
     }
@@ -347,12 +348,12 @@ fn count_fonts(dir: PathBuf) -> io::Result<usize> {
 fn restart_requires_enabled_and_settled_service() {
     assert_eq!(
         restart_disabled(false, Some(&LspStatus::Stopped)),
-        Some(L::EnableService)
+        Some(K::EnableService)
     );
-    assert_eq!(restart_disabled(true, None), Some(L::CheckVersion));
+    assert_eq!(restart_disabled(true, None), Some(K::CheckVersion));
     assert_eq!(
         restart_disabled(true, Some(&LspStatus::Starting)),
-        Some(L::CheckVersion)
+        Some(K::CheckVersion)
     );
     assert_eq!(
         restart_disabled(

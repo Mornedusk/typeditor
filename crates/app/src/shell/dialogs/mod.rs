@@ -146,10 +146,7 @@ impl Workbench {
     pub(super) fn dialog(&self, modal: &Modal, w: &mut Window, cx: &mut Cx) -> Div {
         let ui = self.ui();
         let (title, body) = match modal {
-            Modal::About => (
-                self.settings.label(settings::Label::About),
-                self.about_body(w, cx),
-            ),
+            Modal::About => (self.t(K::About), self.about_body(w, cx)),
             Modal::Palette => (
                 self.t(if self.overlay.palette.main {
                     K::SwitchMainEntry
@@ -216,9 +213,10 @@ impl Workbench {
                     Modal::Url(url) => (K::OpenExternalLink, div().child(url.clone())),
                     Modal::Number(k) => (
                         *k,
-                        div().child(surface::TextField(
-                            self.overlay.input.clone(),
+                        div().child(surface::text_field(
+                            &self.overlay.input,
                             self.theme.mode(),
+                            cx,
                         )),
                     ),
                     _ => unreachable!(),

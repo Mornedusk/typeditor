@@ -140,14 +140,6 @@ impl EditorView {
         cx.notify();
     }
 
-    fn localized(&self, zh: &'static str, en: &'static str) -> &'static str {
-        if self.strings.locale().tag().starts_with("zh") {
-            zh
-        } else {
-            en
-        }
-    }
-
     fn notice(&self, message: impl Into<String>, cx: &mut Context<Self>) {
         cx.emit(LspEditorEvent::LspNotice(message.into()));
     }
@@ -169,10 +161,7 @@ impl EditorView {
         cx.notify();
         let Some((client, path)) = self.ide.binding.clone() else {
             if delay == 0 {
-                self.notice(
-                    self.localized("语言服务不可用", "Language service unavailable"),
-                    cx,
-                );
+                self.notice(self.strings.text(TextKey::LanguageServiceUnavailable), cx);
             }
             return;
         };

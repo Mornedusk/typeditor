@@ -1,6 +1,8 @@
 use super::*;
+use TextKey as K;
 use gpui_component::input::{Input, InputEvent, InputState};
 use lookup::Choices;
+use std::borrow::Cow;
 
 pub(super) struct Rename {
     pub range: Range<usize>,
@@ -26,72 +28,98 @@ fn usable(item: &LspCodeAction) -> bool {
     item.edit.as_ref().is_some_and(applicable)
 }
 
-/// Translate only known Tinymist titles. The menu and workspace-edit
-/// confirmation share this label, while the edit itself stays untouched.
-fn action_title_zh(title: &str) -> Option<String> {
-    let fixed = match title {
-        "Create missing variable" => "创建缺失的变量",
-        "Add spaces between letters" => "在字母之间添加空格",
-        "Convert to relative path" => "转换为相对路径",
-        "Convert to absolute path" => "转换为绝对路径",
-        "Wrap with content block" => "用内容块包裹",
-        "Decrease depth of heading" => "提升标题级别",
-        "Increase depth of heading" => "降低标题级别",
-        "Convert to inline equation" | "Convert equation to inline" => "转换为行内公式",
-        "Convert to block equation" | "Convert equation to block" => "转换为独立公式",
-        "Convert to multiple-line block equation" => "转换为多行独立公式",
-        "Invert condition" => "反转条件",
-        "Invert if statement" => "反转 if 语句",
-        "Extract variable" => "提取变量",
-        "Extract function" => "提取函数",
-        "Remove unused import" => "移除未使用的导入",
-        "Remove unused variable" => "移除未使用的变量",
-        "Inline variable" => "内联变量",
-        "Inline function" => "内联函数",
-        "Export PDF" | "Export to PDF" => "导出为 PDF",
-        "Export HTML" | "Export to HTML" => "导出为 HTML",
-        "Export to SVG" => "导出为 SVG",
-        "Export to PNG" => "导出为 PNG",
+/// Translate recognized titles for presentation. Dynamic paths and code
+/// fragments are interpolated verbatim.
+pub(super) fn action_title<'a>(tr: &'a dyn Translator, title: &str) -> Option<Cow<'a, str>> {
+    let key = match title {
+        "Create missing variable" => K::CodeActionCreateMissingVariable,
+        "Add spaces between letters" => K::CodeActionAddSpacesBetweenLetters,
+        "Convert to relative path" => K::CodeActionConvertToRelativePath,
+        "Convert to absolute path" => K::CodeActionConvertToAbsolutePath,
+        "Wrap with content block" => K::CodeActionWrapWithContentBlock,
+        "Decrease depth of heading" => K::CodeActionDecreaseDepthOfHeading,
+        "Increase depth of heading" => K::CodeActionIncreaseDepthOfHeading,
+        "Convert to inline equation" => K::CodeActionConvertToInlineEquation,
+        "Convert equation to inline" => K::CodeActionConvertEquationToInline,
+        "Convert to block equation" => K::CodeActionConvertToBlockEquation,
+        "Convert equation to block" => K::CodeActionConvertEquationToBlock,
+        "Convert to multiple-line block equation" => {
+            K::CodeActionConvertToMultipleLineBlockEquation
+        }
+        "Invert condition" => K::CodeActionInvertCondition,
+        "Invert if statement" => K::CodeActionInvertIfStatement,
+        "Extract variable" => K::CodeActionExtractVariable,
+        "Extract function" => K::CodeActionExtractFunction,
+        "Remove unused import" => K::CodeActionRemoveUnusedImport,
+        "Remove unused variable" => K::CodeActionRemoveUnusedVariable,
+        "Inline variable" => K::CodeActionInlineVariable,
+        "Inline function" => K::CodeActionInlineFunction,
+        "Export PDF" => K::CodeActionExportPdf,
+        "Export to PDF" => K::CodeActionExportToPdf,
+        "Export HTML" => K::CodeActionExportHtml,
+        "Export to HTML" => K::CodeActionExportToHtml,
+        "Export to SVG" => K::CodeActionExportToSvg,
+        "Export to PNG" => K::CodeActionExportToPng,
         _ => {
             if let Some(path) = title
                 .strip_prefix("Create missing file at `")
                 .and_then(|s| s.strip_suffix('`'))
             {
-                return Some(format!("创建缺失的文件 `{path}`"));
+                return Some(Cow::Owned(
+                    tr.text(K::CodeActionCreateMissingFileAt)
+                        .replace("{path}", path),
+                ));
             }
             if let Some(target) = title.strip_prefix("Rewrite equation to ") {
                 let form = match target {
-                    "inline" | "inline equation" => "行内公式",
-                    "block" | "block equation" => "独立公式",
-                    "multiple-line block equation" => "多行独立公式",
+                    "inline" => tr.text(K::CodeActionInline),
+                    "inline equation" => tr.text(K::CodeActionInlineEquation),
+                    "block" => tr.text(K::CodeActionBlock),
+                    "block equation" => tr.text(K::CodeActionBlockEquation),
+                    "multiple-line block equation" => {
+                        tr.text(K::CodeActionMultipleLineBlockEquation)
+                    }
                     code if code.starts_with('`') && code.ends_with('`') => code,
                     _ => return None,
                 };
-                return Some(format!("将公式改写为{form}"));
+                return Some(Cow::Owned(
+                    tr.text(K::CodeActionRewriteEquationTo)
+                        .replace("{form}", form),
+                ));
             }
             let kind = match title
                 .strip_prefix("Wrap ")?
                 .strip_suffix(" in figure with a caption")?
             {
-                "content block" => "内容块",
-                "code block" => "代码块",
-                "raw block" => "原样文本块",
-                "raw" => "原样文本",
-                "image" => "图片",
-                "table" => "表格",
+                "content block" => K::CodeActionContentBlock,
+                "code block" => K::CodeActionCodeBlock,
+                "raw block" => K::CodeActionRawBlock,
+                "raw" => K::CodeActionRaw,
+                "image" => K::CodeActionImage,
+                "table" => K::CodeActionTable,
                 _ => return None,
             };
-            return Some(format!("将{kind}放入带题注的图表中"));
+            return Some(Cow::Owned(
+                tr.text(K::CodeActionWrapInFigureWithACaption)
+                    .replace("{kind}", tr.text(kind)),
+            ));
         }
     };
-    Some(fixed.to_owned())
+    Some(Cow::Borrowed(tr.text(key)))
 }
 
 #[test]
 fn action_titles_preserve_payloads_and_leave_unrecognized_actions_alone() {
+    let zh = I18nBundle::default();
+    let en = I18nBundle::builtin(typeditor_theme::contracts::Locale::EnUs);
     for (title, expected) in [
         ("Convert to block equation", "转换为独立公式"),
         ("Convert equation to inline", "转换为行内公式"),
+        ("Export to PDF", "导出为 PDF"),
+        (
+            "Rewrite equation to inline equation",
+            "将公式改写为行内公式",
+        ),
         (
             "Convert to multiple-line block equation",
             "转换为多行独立公式",
@@ -108,7 +136,8 @@ fn action_titles_preserve_payloads_and_leave_unrecognized_actions_alone() {
         ("Increase depth of heading", "降低标题级别"),
         ("Decrease depth of heading", "提升标题级别"),
     ] {
-        assert_eq!(action_title_zh(title).as_deref(), Some(expected));
+        assert_eq!(action_title(&zh, title).as_deref(), Some(expected));
+        assert_eq!(action_title(&en, title).as_deref(), Some(title));
     }
     for title in [
         "Rewrite equation to future form",
@@ -116,7 +145,40 @@ fn action_titles_preserve_payloads_and_leave_unrecognized_actions_alone() {
         "Inline extension",
         "已翻译",
     ] {
-        assert_eq!(action_title_zh(title), None);
+        assert_eq!(action_title(&zh, title), None);
+        assert_eq!(action_title(&en, title), None);
+    }
+}
+
+#[test]
+fn code_action_overrides_translate_labels_and_keep_interpolated_values() {
+    let tr = I18nBundle::with_overrides(
+        typeditor_theme::contracts::Locale::EnUs,
+        r#"{
+            "CodeActionExportToPdf": "Save a PDF",
+            "CodeActionCreateMissingFileAt": "File to create: {path}",
+            "CodeActionRewriteEquationTo": "{form} is the target",
+            "CodeActionInline": "inline math",
+            "CodeActionWrapInFigureWithACaption": "Captioned figure for {kind}",
+            "CodeActionTable": "tabular content"
+        }"#,
+    )
+    .unwrap();
+    for (title, expected) in [
+        ("Export to PDF", "Save a PDF"),
+        ("Export PDF", "Export PDF"),
+        (
+            "Create missing file at `src/{name}.typ`",
+            "File to create: src/{name}.typ",
+        ),
+        ("Rewrite equation to inline", "inline math is the target"),
+        ("Rewrite equation to `$a$`", "`$a$` is the target"),
+        (
+            "Wrap table in figure with a caption",
+            "Captioned figure for tabular content",
+        ),
+    ] {
+        assert_eq!(action_title(&tr, title).as_deref(), Some(expected));
     }
 }
 
@@ -172,7 +234,7 @@ impl EditorView {
                 if let Some(location) = locations.into_iter().next() {
                     cx.emit(LspEditorEvent::NavigateLocation(location));
                 } else {
-                    v.notice(v.localized("未找到定义", "No definition found"), cx);
+                    v.notice(v.strings.text(K::NoDefinition), cx);
                 }
             },
         );
@@ -215,10 +277,7 @@ impl EditorView {
                         && text::valid(&v.committed, r.start)
                         && text::valid(&v.committed, r.end)
                 }) else {
-                    v.notice(
-                        v.localized("无法重命名此符号", "Cannot rename this symbol"),
-                        cx,
-                    );
+                    v.notice(v.strings.text(K::CannotRename), cx);
                     return;
                 };
                 v.open_rename(range, w, cx);
@@ -324,7 +383,7 @@ impl EditorView {
         self.focus(w, cx);
         if key == "enter" {
             let at = self.selection.head_utf8;
-            let title = format!("{} {value}", self.localized("重命名为", "Rename to"));
+            let title = self.strings.text(K::RenameTo).replace("{name}", &value);
             self.request(
                 0,
                 w,
@@ -334,7 +393,7 @@ impl EditorView {
                     if applicable(&edit) {
                         cx.emit(LspEditorEvent::ApplyWorkspaceEdit { title, edit });
                     } else {
-                        v.notice(v.localized("无可应用的修改", "No applicable changes"), cx);
+                        v.notice(v.strings.text(K::NoApplicableChanges), cx);
                     }
                 },
             );
@@ -362,20 +421,19 @@ impl EditorView {
             return None;
         }
         let detail = if r.invalid {
-            if r.input.read(cx).value().trim().is_empty() {
-                self.localized("名称不能为空", "Name cannot be empty")
+            let key = if r.input.read(cx).value().trim().is_empty() {
+                K::EmptyName
             } else {
-                self.localized("请输入不同的名称", "Choose a different name")
-            }
-            .to_owned()
+                K::ChooseDifferentName
+            };
+            self.strings.text(key).to_owned()
         } else if let Some((files, refs)) = r.count {
-            if self.strings.locale().tag().starts_with("zh") {
-                format!("{files} 个文件 · {refs} 处引用")
-            } else {
-                format!("{files} files · {refs} references")
-            }
+            self.strings
+                .text(K::RenameReferences)
+                .replace("{files}", &files.to_string())
+                .replace("{refs}", &refs.to_string())
         } else {
-            self.localized("正在统计…", "Counting…").to_owned()
+            self.strings.text(K::CountingReferences).to_owned()
         };
         let detail: SharedString = detail.into();
         let detail_width = (width - px(16.) - if r.invalid { px(20.) } else { px(0.) }).max(px(1.));
@@ -501,20 +559,10 @@ impl EditorView {
             task: None,
         };
         if items.is_empty() {
-            self.notice(
-                self.localized("没有可用的代码操作", "No code actions available"),
-                cx,
-            );
+            self.notice(self.strings.text(K::NoCodeActions), cx);
             return;
         }
         items.sort_by_key(|item| (action_group(item), !item.is_preferred));
-        if self.strings.locale().tag().starts_with("zh") {
-            for item in &mut items {
-                if let Some(title) = action_title_zh(&item.title) {
-                    item.title = title;
-                }
-            }
-        }
         let menu = Menu::new(
             Choices::Actions(items),
             self.selection.head_utf8,

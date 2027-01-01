@@ -133,8 +133,8 @@ impl Workbench {
         let bg = self.theme.mode().surfaces();
         let ui = self.ui();
         let empty = match &self.live.snapshot.commands {
-            None => self.settings.label(L::FetchingCommands),
-            Some(c) if c.is_empty() => self.settings.label(L::NoCommands),
+            None => self.t(K::FetchingCommands),
+            Some(c) if c.is_empty() => self.t(K::NoCommands),
             _ => self.t(K::NoResults),
         };
         let height = (8. + 34. * list.rows.len().max(1) as f32)
@@ -197,13 +197,11 @@ impl Workbench {
                                             .flex_shrink_0()
                                             .bg(rgb(ui.bg_elevated))
                                             .text_color(rgb(ui.text_secondary))
-                                            .child(self.settings.label(
-                                                if c.kind == CommandKind::Skill {
-                                                    L::Skill
-                                                } else {
-                                                    L::CommandKind
-                                                },
-                                            )),
+                                            .child(self.t(if c.kind == CommandKind::Skill {
+                                                K::Skill
+                                            } else {
+                                                K::CommandKind
+                                            })),
                                     )
                                     .when_some(c.argument_hint.clone(), |d, h| {
                                         d.child(
@@ -233,17 +231,16 @@ impl Workbench {
         self.live.history_open = !self.live.history_open;
         if self.live.history_open && self.live.snapshot.caps.supports_list_sessions {
             self.live.snapshot.history = None;
-            self.live
-                .send(SessionCommand::ListSessions, self.settings.english);
+            self.live.send(SessionCommand::ListSessions, &self.tr);
         }
         self.notify_assistant(cx)
     }
     pub(super) fn history_menu(&self, width: f32, cx: &mut Cx) -> Deferred {
         let snap = &self.live.snapshot;
         let label = if !snap.caps.supports_list_sessions {
-            self.settings.label(L::HistoryUnavailable)
+            self.t(K::HistoryUnavailable)
         } else if snap.history.is_none() {
-            self.settings.label(L::Connecting)
+            self.t(K::Connecting)
         } else {
             self.t(K::NoResults)
         };

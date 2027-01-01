@@ -104,7 +104,7 @@ impl Workbench {
                     count == expected
                 });
                 if !installed && let Some(msg) = s.assistant.chat.messages.get_mut(turn) {
-                    msg.error = Some(s.settings.label(L::SkippedProposal).into());
+                    msg.error = Some(s.tr.text(K::SkippedProposal).into());
                     s.notify_assistant(cx);
                 }
                 if published {

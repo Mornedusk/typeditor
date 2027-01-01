@@ -389,9 +389,7 @@ impl AppSettings {
                 self.reduce = d.reduce;
             }
             Category::Interface => {
-                self.english = d.english;
-                self.json = None;
-                self.translations = None;
+                self.use_builtin_locale(d.english);
                 self.pinned = d.pinned;
             }
             Category::Editor => {

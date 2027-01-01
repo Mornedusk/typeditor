@@ -65,23 +65,19 @@ static ZOOM_PRESETS: &[(&str, f64)] = &[
 fn zoom_presets(
     tr: &dyn Translator,
 ) -> impl Iterator<Item = (SharedString, PreviewCommand)> + use<> {
-    // The shared toolbar keys use abbreviated Chinese labels. Expand only
-    // their built-in wording here, preserving custom translations.
-    let label = |key: K, expanded: &'static str| {
-        let text = tr.text(key);
-        if text == key.zh_cn() {
-            SharedString::new_static(expanded)
-        } else {
-            SharedString::new(text)
-        }
-    };
     [
         (
-            format!("{} (100%)", label(K::ResetZoom, "实际大小")).into(),
+            format!("{} (100%)", tr.text(K::ResetZoom)).into(),
             PreviewCommand::Zoom(1.),
         ),
-        (label(K::FitWidth, "适合页宽"), PreviewCommand::FitWidth),
-        (label(K::FitPage, "适合整页"), PreviewCommand::FitPage),
+        (
+            SharedString::new(tr.text(K::FitWidth)),
+            PreviewCommand::FitWidth,
+        ),
+        (
+            SharedString::new(tr.text(K::FitPage)),
+            PreviewCommand::FitPage,
+        ),
     ]
     .into_iter()
     .chain(
@@ -1416,6 +1412,16 @@ mod tests {
         let mut labels = zoom_presets(&custom).skip(1).map(|(label, _)| label);
         assert_eq!(labels.next().unwrap().as_ref(), "页面宽度");
         assert_eq!(labels.next().unwrap().as_ref(), "整个页面");
+
+        let custom = I18nBundle::with_overrides(
+            Locale::ZhCn,
+            r#"{"ResetZoom":"重置缩放","FitWidth":"适合宽度","FitPage":"整页"}"#,
+        )
+        .unwrap();
+        let mut labels = zoom_presets(&custom).map(|(label, _)| label);
+        assert_eq!(labels.next().unwrap().as_ref(), "重置缩放 (100%)");
+        assert_eq!(labels.next().unwrap().as_ref(), "适合宽度");
+        assert_eq!(labels.next().unwrap().as_ref(), "整页");
     }
 
     #[test]

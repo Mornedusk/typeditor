@@ -84,11 +84,11 @@ fn command_hits(rows: &mut Vec<PaletteRow>, tr: &I18nBundle, about: String, q: &
             rows.push((tr.text(k).into(), hint, Hit::Command(k)));
         }
     }
-    let replace = typeditor_sidebar::panels::search::label(tr, "替换", "Replace");
-    if fuzzy(&replace, q) {
-        rows.push((replace, keys("Ctrl+H"), Hit::Replace));
+    let replace = tr.text(K::Replace);
+    if fuzzy(replace, q) {
+        rows.push((replace.into(), keys("Ctrl+H"), Hit::Replace));
     }
-    if fuzzy(&about, q) || fuzzy("About Typeditor", q) {
+    if fuzzy(&about, q) || fuzzy(K::About.en_us(), q) {
         rows.push((about, tr.text(K::Commands).into(), Hit::About));
     }
 }
@@ -141,7 +141,7 @@ impl Workbench {
     fn search_page(&mut self, w: &mut Window, cx: &mut Cx) {
         let query = self.overlay.input.read(cx).value().to_string();
         let tr = self.tr.clone();
-        let about = self.settings.label(settings::Label::About);
+        let about = self.t(K::About);
         let cursor = self
             .overlay
             .palette
@@ -338,9 +338,10 @@ impl Workbench {
             });
         col()
             .gap_2()
-            .child(surface::TextField(
-                self.overlay.input.clone(),
+            .child(surface::text_field(
+                &self.overlay.input,
                 self.theme.mode(),
+                cx,
             ))
             .when(
                 self.session

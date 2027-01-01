@@ -143,9 +143,7 @@ impl Workbench {
                 let Some(o) = choice.and_then(|idx| a.options.get(idx)) else {
                     return;
                 };
-                let status = self
-                    .settings
-                    .label(if o.allow { L::Allowed } else { L::Denied });
+                let status = self.tr.text(if o.allow { K::Allowed } else { K::Denied });
                 (
                     SessionCommand::RespondApproval {
                         request_id,
@@ -153,7 +151,7 @@ impl Workbench {
                     },
                     format!(
                         "{status} · {}",
-                        ai_text::approval_action(self.settings.english, &o.label)
+                        ai_text::approval_action(&self.tr, &o.label)
                     ),
                 )
             }
@@ -195,11 +193,7 @@ impl Workbench {
                 if answers.is_empty() {
                     return;
                 }
-                let label = format!(
-                    "{} · {}",
-                    self.settings.label(L::Answered),
-                    answers.join(", ")
-                );
+                let label = format!("{} · {}", self.tr.text(K::Answered), answers.join(", "));
                 (
                     SessionCommand::RespondQuestion {
                         request_id,
@@ -209,7 +203,7 @@ impl Workbench {
                 )
             }
         };
-        if self.live.send(cmd, self.settings.english) {
+        if self.live.send(cmd, &self.tr) {
             r.settled = Some(label);
             r.expire();
         }
@@ -226,7 +220,7 @@ impl Workbench {
         let ui = self.ui();
         let key = format!("request-{i}-{j}");
         let p = self.motion.cards.get(&(i, j)).map_or(0., |t| t.value());
-        let mut button = |choice: Option<usize>, label: String, active: bool| {
+        let button = |choice: Option<usize>, label: String, active: bool, cx: &mut Cx| {
             let id = r.id.clone();
             let g = r.generation;
             let selector = format!(
@@ -293,7 +287,7 @@ impl Workbench {
             let body = col().w_full().gap(px(8.)).p(px(10.));
             let body = match &r.content {
                 Content::Approval(a) => {
-                    let title = ai_text::approval_title(self.settings.english, &a.title);
+                    let title = ai_text::approval_title(&self.tr, &a.title);
                     body.when(!title.is_empty(), |d| d.child(title.to_owned()))
                         .when(!a.detail.trim().is_empty(), |d| {
                             d.child(
@@ -322,9 +316,9 @@ impl Workbench {
                                 a.options.iter().enumerate().map(|(i, o)| {
                                     button(
                                         Some(i),
-                                        ai_text::approval_action(self.settings.english, &o.label)
-                                            .to_owned(),
+                                        ai_text::approval_action(&self.tr, &o.label).to_owned(),
                                         o.allow,
+                                        cx,
                                     )
                                 }),
                             ))
@@ -376,20 +370,25 @@ impl Workbench {
                                                         }),
                                                 )
                                                 .child(
-                                                    button(Some(i), o.label.clone(), selected[i])
-                                                        .min_w_0()
-                                                        .flex_shrink(1.)
-                                                        .h_auto()
-                                                        .min_h(px(20.))
-                                                        .py_0()
-                                                        .px_0()
-                                                        .whitespace_normal()
-                                                        .role(if q.multi_select {
-                                                            Role::CheckBox
-                                                        } else {
-                                                            Role::RadioButton
-                                                        })
-                                                        .aria_toggled(selected[i].into()),
+                                                    button(
+                                                        Some(i),
+                                                        o.label.clone(),
+                                                        selected[i],
+                                                        cx,
+                                                    )
+                                                    .min_w_0()
+                                                    .flex_shrink(1.)
+                                                    .h_auto()
+                                                    .min_h(px(20.))
+                                                    .py_0()
+                                                    .px_0()
+                                                    .whitespace_normal()
+                                                    .role(if q.multi_select {
+                                                        Role::CheckBox
+                                                    } else {
+                                                        Role::RadioButton
+                                                    })
+                                                    .aria_toggled(selected[i].into()),
                                                 ),
                                         )
                                         .when_some(o.description.clone(), |d, h| {
@@ -408,13 +407,13 @@ impl Workbench {
                         d.child(
                             div()
                                 .p(px(typeditor_theme::tokens::FOCUS_CLEARANCE))
-                                .child(surface::TextField(input.clone(), self.theme.mode())),
+                                .child(surface::text_field(input, self.theme.mode(), cx)),
                         )
                     })
                     .child(
                         row()
                             .justify_end()
-                            .child(button(None, self.t(K::Confirm), true)),
+                            .child(button(None, self.t(K::Confirm), true, cx)),
                     ),
             };
             if p >= 1. {
@@ -454,7 +453,7 @@ impl Workbench {
                     .truncate()
                     .debug_selector(move || format!("{key}-settled"))
                     .child(if status.is_empty() {
-                        self.settings.label(L::Expired)
+                        self.t(K::Expired)
                     } else {
                         status
                     }),

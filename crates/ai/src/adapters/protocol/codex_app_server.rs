@@ -104,6 +104,12 @@ impl EarlyFrames {
                             && (!compaction_candidate || !frame.compaction_candidate)
                     })
                 })
+                .or_else(|| {
+                    self.frames
+                        .iter()
+                        .enumerate()
+                        .position(|(index, _)| Some(index) != protected)
+                })
                 .unwrap_or(0);
             self.bytes -= self.frames.remove(index).bytes;
         }
@@ -2697,7 +2703,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_buffer_evicts_nonterminals_then_oldest_terminal_at_byte_limit() -> Result<()> {
+    fn compaction_buffer_protects_first_candidate_at_byte_limit() -> Result<()> {
         let mut early = EarlyFrames::default();
         let method = "thread/compacted";
         early.push_compaction(method, &json!({"turnId":"oldest"}))?;
@@ -2747,8 +2753,8 @@ mod tests {
         early.push_compaction(method, &newest)?;
         assert_buffer(
             &early,
-            MAX_FRAME_BYTES - oldest_bytes + 1,
-            &[("fill", true), ("newest", true)],
+            oldest_bytes + pending_bytes + 1,
+            &[("oldest", true), ("newest", true)],
         )?;
 
         let Value::String(summary) = &mut fill["summary"] else {

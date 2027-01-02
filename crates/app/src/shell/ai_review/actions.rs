@@ -9,6 +9,16 @@ use typeditor_editor::view::{AppliedInlineHunk, ReviewHunkAction};
 
 impl Workbench {
     pub(in crate::shell) fn project_ai_tab(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
+        self.project_ai_tab_verified(id, None, w, cx);
+    }
+
+    pub(super) fn project_ai_tab_verified(
+        &mut self,
+        id: FileId,
+        verified: Option<(FileRev, bool)>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id) else {
             return;
         };
@@ -17,9 +27,14 @@ impl Workbench {
         let file = self.session.ai_changes.files.get(&tab.path).filter(|file| {
             !file.deleted
                 && !tab.conflict
+                && !tab.edit_conflict
                 && if tab.dirty(cx) {
-                    editor.applied_diff_hunks() == file.hunks
-                        || rope_matches(&editor.snapshot(), &file.current)
+                    verified
+                        .filter(|(revision, _)| *revision == editor.revision())
+                        .map_or_else(
+                            || rope_matches(&editor.snapshot(), &file.current),
+                            |(_, matches)| matches,
+                        )
                 } else {
                     tab.disk == file.stamp
                 }
@@ -58,8 +73,27 @@ impl Workbench {
             return;
         };
         let (id, path) = (tab.id, tab.path.clone());
+        if tab.conflict || tab.edit_conflict {
+            return;
+        }
         match *action {
-            ReviewHunkAction::Keep(hunk) => self.keep_ai(Some(&path), Some(hunk), w, cx),
+            ReviewHunkAction::Keep(hunk) => {
+                let changes = &mut self.session.ai_changes;
+                if let Some(file) = changes.files.get(&path)
+                    && file.hunks.iter().any(|lease| lease.id == hunk)
+                {
+                    changes.projection_paths.insert(path.clone());
+                    changes.keeps.push(Keep {
+                        path,
+                        expected: file.current.clone(),
+                        hunk: Some((hunk, view.read(cx).snapshot())),
+                    });
+                    self.run_ai_scan(w, cx);
+                } else {
+                    self.project_ai_tab(id, w, cx);
+                    self.notify_error(K::FileChanged, name(&path), cx);
+                }
+            }
             ReviewHunkAction::Revert(hunk) => {
                 let editor = view.read(cx);
                 let rev = editor.revision();
@@ -311,7 +345,13 @@ impl Workbench {
                         _ => false,
                     };
                     let same_row = match s.session.ai_changes.files.get(&edit.path) {
-                        Some(file) => edit.matches(file),
+                        Some(file) => {
+                            edit.matches(file)
+                                || (open.as_ref().is_some_and(|tab| tab.inline)
+                                    && !file.deleted
+                                    && file.baseline.is_none()
+                                    && file.current.is_empty())
+                        }
                         None => open.as_ref().is_some_and(|tab| tab.inline),
                     };
                     if !same_tab || !same_row {

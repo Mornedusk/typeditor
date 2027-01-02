@@ -1,13 +1,13 @@
 //! The viewport is a single GPUI element. Prepaint resolves geometry once;
 //! mouse hits, platform input bounds and painting all see this generation.
+mod review;
+
 use super::{
-    EditorView, FormatStatus, InlineDiffHunk, Palette, ReviewHunkAction, RopeExt, SelectionAnchor,
-    TextKey, diagnostics,
-    diff::ReviewControl,
+    EditorView, FormatStatus, Palette, RopeExt, SelectionAnchor, TextKey, diagnostics,
     projection::{Ink, Row, RowKind},
 };
 use gpui::{
-    App, Bounds, ContentMask, Context, Element, ElementId, ElementInputHandler, Entity,
+    AnyElement, App, Bounds, ContentMask, Context, Element, ElementId, ElementInputHandler, Entity,
     ExternalPaths, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, ShapedLine,
     Style, TextAlign, UnderlineStyle, Window, div, fill, outline, point, prelude::*, px, relative,
     rgb, size,
@@ -25,7 +25,7 @@ struct EditorElement {
 
 impl Element for EditorElement {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Vec<AnyElement>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -56,7 +56,7 @@ impl Element for EditorElement {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Vec<AnyElement> {
         self.view.update(cx, |view, cx| {
             view.ide.bounds = Some(bounds);
             if std::mem::take(&mut view.ime.pending_input) {
@@ -68,7 +68,7 @@ impl Element for EditorElement {
             view.scale = window.scale_factor();
             if bounds.size.height <= px(0.) || bounds.size.width <= px(0.) {
                 view.chrome.map.reset(cx);
-                return;
+                return Vec::new();
             }
             let mut projection = std::mem::take(&mut view.projection);
             let visible = projection.layout(view, bounds, self.font.clone(), window);
@@ -77,7 +77,8 @@ impl Element for EditorElement {
             view.update_rail(bounds);
             view.chrome.map.prepare(view.rev, view.scale, cx);
             view.analyze(visible, cx);
-        });
+            review::prepaint(view, window, cx)
+        })
     }
 
     fn paint(
@@ -86,7 +87,7 @@ impl Element for EditorElement {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        _: &mut (),
+        actions: &mut Vec<AnyElement>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -130,6 +131,14 @@ impl Element for EditorElement {
                 view.paint_rail(bounds, window);
             });
         });
+        if !actions.is_empty() {
+            let bounds = self.view.read(cx).projection.viewport;
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for toolbar in actions {
+                    toolbar.paint(window, cx);
+                }
+            });
+        }
     }
 }
 
@@ -235,25 +244,6 @@ fn deleted_row_strike_span(row: &Row) -> Option<Range<Pixels>> {
     span
 }
 
-fn coalesce_strike(
-    pending: &mut Option<Range<Pixels>>,
-    part: Range<Pixels>,
-) -> Option<Range<Pixels>> {
-    if part.start >= part.end {
-        return None;
-    }
-    if let Some(span) = pending
-        && part.start <= span.end
-        && part.end >= span.start
-    {
-        span.start = span.start.min(part.start);
-        span.end = span.end.max(part.end);
-        None
-    } else {
-        pending.replace(part)
-    }
-}
-
 /// Retain the full line across horizontal scrolling and keep one overflow result.
 pub(super) struct DiagnosticCache {
     serial: u64,
@@ -325,7 +315,9 @@ pub(super) fn fit_diagnostic(
 }
 
 fn fragments(row: &Row, range: &Range<usize>, mut emit: impl FnMut(f32, f32)) {
-    if range.start >= row.source.end || range.end <= row.source.start {
+    if row.kind == RowKind::Source
+        && (range.start >= row.source.end || range.end <= row.source.start)
+    {
         return;
     }
     let first = row.pieces.partition_point(|p| p.source.end <= range.start);
@@ -335,23 +327,6 @@ fn fragments(row: &Row, range: &Range<usize>, mut emit: impl FnMut(f32, f32)) {
         }
         p.segments(range, &mut emit);
     }
-}
-
-pub(super) fn action_box(
-    viewport: Bounds<Pixels>,
-    top: Pixels,
-    index: usize,
-    count: usize,
-) -> Bounds<Pixels> {
-    let gutter = px(4.);
-    let width = px(88.).min((viewport.size.width - gutter).max(px(0.)) / count as f32);
-    Bounds::new(
-        point(
-            viewport.right() - width * (count - index) as f32,
-            top + px(1.),
-        ),
-        size((width - gutter).max(px(0.)), px(24.)),
-    )
 }
 
 impl EditorView {
@@ -399,40 +374,6 @@ impl EditorView {
         })
     }
 
-    pub(super) fn review_action(&self, p: gpui::Point<Pixels>) -> Option<ReviewControl> {
-        if self.ime.composing || self.review.is_empty() || !self.projection.viewport.contains(&p) {
-            return None;
-        }
-        for (row, top) in self.projection.rows() {
-            if let RowKind::Actions(id) = row.kind {
-                let controls = self.review_controls(id);
-                let count = controls.clone().count();
-                for (i, action) in controls.enumerate() {
-                    let area = action_box(self.projection.viewport, top, i, count);
-                    if area.size.width > px(0.) && area.contains(&p) {
-                        return Some(action);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    fn review_controls(&self, id: u64) -> impl Iterator<Item = ReviewControl> + Clone + use<> {
-        use ReviewControl::{Accept, Applied, Reject};
-        use ReviewHunkAction::{Comment, Keep, Revert};
-        let buttons = if self.applied_diff_hunks().is_empty() {
-            [Some(Accept(id)), Some(Reject(id)), None]
-        } else {
-            [
-                Some(Applied(Keep(id))),
-                Some(Applied(Revert(id))),
-                Some(Applied(Comment(id))),
-            ]
-        };
-        buttons.into_iter().flatten()
-    }
-
     fn paint_viewport(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -462,7 +403,6 @@ impl EditorView {
                 .and_then(|(byte, alpha)| projection.bounds(byte).map(|b| (b.top(), alpha))),
             font_size: px(self.palette.metrics.editor_font_size),
             reviewing: !self.review.is_empty() && !self.ime.composing,
-            painting_applied: !self.applied_diff_hunks().is_empty() && !self.ime.composing,
         };
         let content = ContentPaint {
             frame: &frame,
@@ -492,10 +432,7 @@ impl EditorView {
         };
         let mut pending_content = None;
         for (row, top) in projection.rows() {
-            let next_content = if let RowKind::Actions(id) = row.kind {
-                window.with_content_mask(Some(mask), |window| {
-                    self.paint_review_actions(row, id, viewport, top, window, cx);
-                });
+            let next_content = if matches!(row.kind, RowKind::Actions(_)) {
                 None
             } else {
                 let geom = RowPaint { row, top, x };
@@ -692,64 +629,6 @@ impl EditorView {
         }
     }
 
-    fn paint_review_actions(
-        &self,
-        row: &Row,
-        id: u64,
-        viewport: Bounds<Pixels>,
-        top: Pixels,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        use ReviewControl::{Accept, Applied, Reject};
-        use ReviewHunkAction::{Comment, Keep, Revert};
-        let ui = self.palette.ui;
-        let controls = self.review_controls(id);
-        let count = controls.clone().count();
-        for (i, action) in controls.enumerate() {
-            let area = action_box(viewport, top, i, count);
-            if area.size.width <= px(0.) {
-                continue;
-            }
-            let background = if self.chrome.action_hover == Some(action) {
-                ui.bg_elevated
-            } else {
-                ui.bg_editor
-            };
-            window.paint_quad(fill(area, rgb(background)).corner_radii(px(ROW_RADIUS)));
-            window.paint_quad(
-                outline(area, rgb(ui.border_subtle), Default::default())
-                    .corner_radii(px(ROW_RADIUS)),
-            );
-            let label = row.labels[i].get_or_init(|| {
-                let text = self.strings.text(match action {
-                    Accept(_) => TextKey::AcceptHunk,
-                    Reject(_) => TextKey::RejectHunk,
-                    Applied(Keep(_)) => TextKey::AiKeep,
-                    Applied(Revert(_)) => TextKey::AiRevert,
-                    Applied(Comment(_)) => TextKey::AiComment,
-                });
-                let mut run = window.text_style().to_run(text.len());
-                run.color = rgb(ui.text_primary).into();
-                Box::new(window.text_system().shape_line(
-                    text.to_owned().into(),
-                    px(13.),
-                    &[run],
-                    None,
-                ))
-            });
-            window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
-                paint_text(
-                    label,
-                    area.center().x - label.width * 0.5,
-                    area.center().y + (label.ascent - label.descent) * 0.5,
-                    window,
-                    cx,
-                );
-            });
-        }
-    }
-
     fn paint_caret(&self, caret: Bounds<Pixels>, pulse: Option<(usize, f32)>, window: &mut Window) {
         let surfaces = self.palette.surfaces;
         let ui = self.palette.ui;
@@ -772,7 +651,6 @@ struct ViewportPaint {
     pulse_row: Option<(Pixels, f32)>,
     font_size: Pixels,
     reviewing: bool,
-    painting_applied: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -805,7 +683,6 @@ struct GutterRow<'a> {
 
 struct SourcePaint<'a> {
     visible: Range<usize>,
-    hunks: &'a [InlineDiffHunk],
     diagnostic: Option<(Pixels, &'a DiagnosticItem)>,
 }
 
@@ -838,8 +715,8 @@ impl<'a> ContentPaint<'a> {
                 GutterRow {
                     active,
                     numbered: false,
-                    inserted: row.kind == RowKind::Inserted,
-                    deleted: row.kind == RowKind::Deleted,
+                    inserted: false,
+                    deleted: matches!(row.kind, RowKind::Deleted(_)),
                     diagnostic: None,
                 },
                 None,
@@ -859,18 +736,7 @@ impl<'a> ContentPaint<'a> {
         } else {
             None
         };
-        let hunks = if self.frame.reviewing {
-            self.review.touching(row.source.clone())
-        } else {
-            &[]
-        };
-        let deleted = hunks.iter().any(|h| {
-            let r = &h.replace_utf8;
-            !r.is_empty()
-                && r.end > row.source.start
-                && (r.start < row.source.end || row.end_of_line && r.start == row.source.end)
-        });
-        let inserted = self.frame.painting_applied
+        let inserted = self.frame.reviewing
             && self.review.applied_in_line(
                 self.committed.line_start_offset(row.lines.start)
                     ..self.committed.line_start_offset(row.lines.end),
@@ -879,7 +745,7 @@ impl<'a> ContentPaint<'a> {
             active,
             numbered,
             inserted,
-            deleted,
+            deleted: false,
             diagnostic: diagnostic.filter(|_| numbered && !(active && bulb_visible())),
         };
         let source = SourcePaint {
@@ -887,7 +753,6 @@ impl<'a> ContentPaint<'a> {
                 || row.source.clone(),
                 |p| p.source_window(self.committed.len(), row.source.clone()),
             ),
-            hunks: if deleted { hunks } else { &[] },
             diagnostic: diagnostic.filter(|_| label).map(|item| (label_x, item)),
         };
         (gutter, Some(source))
@@ -910,7 +775,10 @@ impl<'a> ContentPaint<'a> {
         let beacon = self.beacon;
         let active_fill = self.active_fill;
         let inactive_fill = beacon.opacity(0.15);
-        if !selected.is_empty() {
+        if self.frame.reviewing {
+            review::paint_emphasis(self.review, self.palette, geom, window);
+        }
+        if source.is_some() && !selected.is_empty() {
             fragments(row, selected, |l, w| {
                 window.paint_quad(fill(rect(l, w), rgb(ui.accent_selected)))
             });
@@ -967,7 +835,7 @@ impl<'a> ContentPaint<'a> {
         let viewport = self.frame.viewport;
         let baseline = geom.baseline();
         let surfaces = self.palette.surfaces;
-        let strike = if row.kind == RowKind::Deleted {
+        let strike = if matches!(row.kind, RowKind::Deleted(_)) {
             deleted_row_strike_span(row)
         } else {
             None
@@ -1030,7 +898,6 @@ impl<'a> ContentPaint<'a> {
         let RowPaint { row, x, .. } = geom;
         let SourcePaint {
             visible,
-            hunks,
             diagnostic,
         } = source;
         let ui = self.palette.ui;
@@ -1039,28 +906,6 @@ impl<'a> ContentPaint<'a> {
         let rect = |left, width| geom.rect(left, width);
         let shift = &self.shift;
         let accent = self.accent;
-        for h in hunks {
-            let start = row.source.start.max(h.replace_utf8.start);
-            let end = row.source.end.min(h.replace_utf8.end);
-            if start >= end {
-                continue;
-            }
-            let text = self.committed.slice(start..end);
-            if let Some(bytes) = strike_bytes(
-                text.char_indices(),
-                text.char_indices_at(text.len()).reversed(),
-            ) {
-                let mut pending = None;
-                fragments(row, &(start + bytes.start..start + bytes.end), |l, w| {
-                    if let Some(span) = coalesce_strike(&mut pending, px(l)..px(l + w)) {
-                        self.paint_strike(x + span.start, span.end - span.start, baseline, window);
-                    }
-                });
-                if let Some(span) = pending {
-                    self.paint_strike(x + span.start, span.end - span.start, baseline, window);
-                }
-            }
-        }
         if let Some(marked) = self.marked {
             fragments(row, marked, |l, w| {
                 window.paint_underline(
@@ -1165,9 +1010,7 @@ impl Render for EditorView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .cursor(if self.chrome.action_hover.is_some() {
-                gpui::CursorStyle::PointingHand
-            } else if self.chrome.over_rail() {
+            .cursor(if self.chrome.over_rail() {
                 gpui::CursorStyle::Arrow
             } else {
                 gpui::CursorStyle::IBeam
@@ -1317,18 +1160,6 @@ mod tests {
         extend_strike(&mut span, px(20.), px(10.));
         extend_strike(&mut span, px(5.), px(5.));
         assert_eq!(span, Some(px(10.)..px(20.)));
-    }
-
-    #[test]
-    fn reviewed_strike_preserves_bidi_gaps_and_joins_touching_fragments() {
-        let mut pending = None;
-        let mut strike = |left, right| coalesce_strike(&mut pending, px(left)..px(right));
-        assert_eq!(strike(0., 10.), None);
-        assert_eq!(strike(20., 30.), Some(px(0.)..px(10.)));
-        assert_eq!(strike(30., 40.), None);
-        assert_eq!(strike(40., 50.), None);
-        assert_eq!(strike(16., 20.), None);
-        assert_eq!(pending, Some(px(16.)..px(50.)));
     }
 
     #[test]
@@ -1497,6 +1328,25 @@ mod tests {
                         "{mode:?} {role:?} on #{background:06X}: {ratio}:1"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn review_action_icons_preserve_contrast_in_each_pointer_state() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::new(mode);
+            let ui = Palette::new(&theme).ui;
+            for background in [
+                ui.bg_elevated,
+                theme.hover_surface(ui.bg_elevated),
+                theme.active_surface(ui.bg_elevated),
+            ] {
+                let ratio = contrast(ui.text_primary, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{mode:?} icon on #{background:06X}: {ratio}:1"
+                );
             }
         }
     }

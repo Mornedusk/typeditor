@@ -501,7 +501,11 @@ impl EditorView {
             .on_action(cx.listener(|this, _: &actions::Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &actions::Cut, w, cx| this.cut(w, cx)))
             .on_action(cx.listener(|this, _: &actions::Paste, w, cx| this.paste(w, cx)))
-            .on_key_down(cx.listener(Self::key_down))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if this.focus.is_focused(window) {
+                    this.key_down(event, window, cx);
+                }
+            }))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(
@@ -523,15 +527,6 @@ impl EditorView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
-                let action = this.review_action(e.position);
-                if this.chrome.action_hover != action {
-                    this.chrome.action_hover = action;
-                    cx.notify();
-                }
-                if action.is_some() && !this.dragging {
-                    this.leave_hover(cx);
-                    return;
-                }
                 if !this.dragging && this.rail_move(e.position, cx) {
                     return;
                 }
@@ -545,7 +540,6 @@ impl EditorView {
                 }
             }))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                this.chrome.action_hover = None;
                 let d = e
                     .delta
                     .pixel_delta(px(this.palette.metrics.editor_line_height));
@@ -556,21 +550,6 @@ impl EditorView {
             }))
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(action) = self.review_action(e.position) {
-            match action {
-                super::diff::ReviewControl::Accept(id) => self.accept_diff_hunk(id, w, cx),
-                super::diff::ReviewControl::Reject(id) => self.reject_diff_hunk(id, cx),
-                super::diff::ReviewControl::Applied(action) => {
-                    let changed = self.review_hunk_action(action, w, cx);
-                    if changed && matches!(action, super::ReviewHunkAction::Revert(_)) {
-                        self.focus(w, cx);
-                    }
-                    changed
-                }
-            };
-            cx.stop_propagation();
-            return;
-        }
         if self.rail_down(e.position, cx) {
             cx.stop_propagation();
             return;

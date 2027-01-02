@@ -469,10 +469,12 @@ fn inlays_occupy_pixels_only_and_toggle_without_editing() {
 #[test]
 fn ime_projects_hints_but_suspends_review_until_unmarked() {
     let text = "#rgb(1,2,3)\nbody";
-    let (mut app, mut visual, editor) = mounted(text);
-    editor.update(&mut app, |v, cx| {
-        hints_at(v, &[], &[5, 7, 9], cx);
-        v.set_inline_diff(vec![proposal(1, 12..16, "proposal")], cx)
+    let (app, mut visual, editor) = mounted(text);
+    visual.update(|w, cx| {
+        editor.update(cx, |v, cx| {
+            hints_at(v, &[], &[5, 7, 9], cx);
+            v.set_applied_diff(vec![applied_hunk(text, 1, 12..16, "previous")], w, cx);
+        });
     });
     visual.run_until_parked();
     let check = |expected| {
@@ -481,7 +483,7 @@ fn ime_projects_hints_but_suspends_review_until_unmarked() {
             assert_eq!(
                 v.projection
                     .rows()
-                    .any(|(r, _)| r.kind == projection::RowKind::Inserted),
+                    .any(|(r, _)| r.kind == projection::RowKind::Deleted(1)),
                 expected
             );
             let hints = v
@@ -501,9 +503,10 @@ fn ime_projects_hints_but_suspends_review_until_unmarked() {
     check(false);
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
-            assert!(!v.accept_diff_hunk(1, w, cx));
-            assert!(!v.reject_diff_hunk(1, cx));
-            v.reject_all_diff_hunks(cx);
+            assert!(!v.review_hunk_action(diff::ReviewHunkAction::Keep(1), w, cx));
+            assert!(!v.review_hunk_action(diff::ReviewHunkAction::Revert(1), w, cx));
+            assert_eq!(v.keep_all_applied_diff(w, cx), 0);
+            assert_eq!(v.revert_all_applied_diff(w, cx), 0);
             v.cancel_preedit(w, cx)
         })
     });
@@ -574,91 +577,54 @@ fn multiline_preedit_projects_gutter_diagnostics_and_bracket_anchors() {
     });
 }
 
-fn proposal(id: u64, replace_utf8: Range<usize>, inserted: &str) -> InlineDiffHunk {
-    InlineDiffHunk {
+pub(super) fn applied_hunk(
+    source: &str,
+    id: u64,
+    current_utf8: Range<usize>,
+    baseline: &str,
+) -> diff::AppliedInlineHunk {
+    let (removed_emphasis, added_emphasis) = source
+        .get(current_utf8.clone())
+        .map_or_else(Default::default, |added| {
+            typeditor_core::diff::inline_emphasis(baseline, added)
+        });
+    diff::AppliedInlineHunk {
         id,
-        replace_utf8,
-        inserted: inserted.to_owned(),
+        current_utf8,
+        baseline_removed: baseline.into(),
+        removed_emphasis,
+        added_emphasis,
     }
 }
+
 #[test]
-fn inline_diff_projection_click_rebase_and_undo() {
-    let text = "甲ab\ncd\n";
-    let (mut app, mut visual, editor) = mounted(text);
-    editor.update(&mut app, |v, cx| {
-        v.set_inline_diff(
-            vec![proposal(2, 6..8, "B"), proposal(1, 0..3, "新的\n建议")],
-            cx,
-        )
-    });
-    visual.run_until_parked();
-    let target = app.read(|cx| {
-        let view = editor.read(cx);
-        assert_eq!(view.snapshot(), text);
-        let rows = view.projection.rows().collect::<Vec<_>>();
-        assert_eq!(
-            rows.iter()
-                .filter(|(r, _)| r.kind == projection::RowKind::Inserted)
-                .count(),
-            3
-        );
-        let (_, top) = rows
-            .iter()
-            .find(|(r, _)| r.kind == projection::RowKind::Actions(1))
-            .unwrap();
-        let pt = gpui::point(
-            view.projection.viewport.right() - gpui::px(120.),
-            *top + gpui::px(14.),
-        );
-        assert_eq!(view.review_action(pt), Some(diff::ReviewControl::Accept(1)));
-        pt
-    });
-    visual.simulate_click(target, Default::default());
-    visual.run_until_parked();
-    visual.update(|window, cx| {
-        editor.update(cx, |v, cx| {
-            assert_eq!(v.snapshot(), "新的\n建议ab\ncd\n");
-            assert_eq!(v.inline_diff_count(), 1);
-            assert_eq!(v.inline_diff_hunks()[0].replace_utf8, 16..18);
-            v.history_step(true, window, cx);
-            assert_eq!(v.snapshot(), text);
-            assert_eq!(v.inline_diff_hunks()[0].replace_utf8, 6..8);
-            assert!(v.reject_diff_hunk(2, cx));
-            assert!(!v.reject_diff_hunk(2, cx));
-            assert_eq!(v.snapshot(), text);
-        })
-    });
-}
-#[test]
-fn inline_diff_batch_one_transaction_and_conflict_invalidation() {
-    let text = "甲abcXYZ";
+fn mixed_applied_batch_keeps_or_reverts_in_one_history_step() {
+    let text = "甲δbc!";
     let (_, mut visual, editor) = mounted(text);
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
-            let suggestions = || {
+            let hunks = || {
                 vec![
-                    proposal(1, 1..2, "invalid"),
-                    proposal(2, 3..4, "δ"),
-                    proposal(3, 6..9, ""),
-                    proposal(4, 9..9, "!"),
+                    applied_hunk(text, 1, 1..2, "invalid"),
+                    applied_hunk(text, 2, 3..5, "a"),
+                    applied_hunk(text, 3, 8..8, "XYZ"),
+                    applied_hunk(text, 4, 7..8, ""),
                 ]
             };
-            v.set_inline_diff(suggestions(), cx);
-            assert_eq!(v.inline_diff_count(), 3);
-            v.reject_all_diff_hunks(cx);
-            assert_eq!(v.inline_diff_count(), 0);
+            v.set_applied_diff(hunks(), w, cx);
+            assert_eq!(v.applied_diff_hunks().len(), 3);
+            assert_eq!(v.keep_all_applied_diff(w, cx), 3);
+            assert!(v.review.is_empty());
             assert_eq!(v.revision(), FileRev(1));
-            v.set_inline_diff(suggestions(), cx);
-            assert_eq!(v.accept_all_diff_hunks(w, cx), 3);
-            assert_eq!(v.snapshot(), "甲δbc!");
-            assert_eq!(v.inline_diff_count(), 0);
+            assert_eq!(v.snapshot(), text);
+            v.set_applied_diff(hunks(), w, cx);
+            assert_eq!(v.revert_all_applied_diff(w, cx), 3);
+            assert_eq!(v.snapshot(), "甲abcXYZ");
+            assert!(v.review.is_empty());
             v.history_step(true, w, cx);
             assert_eq!(v.snapshot(), text);
-            v.set_inline_diff(suggestions(), cx);
-            assert!(v.replace(7..8, "user", None, w, cx));
-            assert!(!v.accept_diff_hunk(3, w, cx));
-            assert_eq!(v.accept_all_diff_hunks(w, cx), 2);
-            assert_eq!(v.snapshot(), "甲δbcXuserZ!");
+            v.history_step(false, w, cx);
+            assert_eq!(v.snapshot(), "甲abcXYZ");
         })
     });
 }

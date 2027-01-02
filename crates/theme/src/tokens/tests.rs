@@ -399,6 +399,41 @@ fn syntax_contrast() {
         }
     }
 }
+
+#[test]
+fn diff_emphasis_keeps_aa_contrast() {
+    for theme in MODES {
+        let surfaces = theme.mode().surfaces();
+        let ui = theme.ui();
+        for (line, emphasis) in [
+            (surfaces.diff_inserted, surfaces.diff_inserted_emphasis),
+            (surfaces.diff_deleted, surfaces.diff_deleted_emphasis),
+        ] {
+            assert!(luminance(emphasis) < luminance(line));
+            for bg in [line, emphasis] {
+                for role in ROLES {
+                    assert_contrast(theme.syntax().color(role), bg, 4.5);
+                }
+                assert_contrast(ui.diagnostic_error, bg, 4.5);
+            }
+        }
+    }
+}
+
+#[test]
+fn review_toolbar_icons_keep_aa_contrast_in_each_state() {
+    for theme in MODES {
+        let ui = theme.ui();
+        for bg in [
+            ui.bg_elevated,
+            theme.hover_surface(ui.bg_elevated),
+            theme.active_surface(ui.bg_elevated),
+        ] {
+            assert_contrast(ui.text_primary, bg, 4.5);
+        }
+    }
+}
+
 #[test]
 fn frame_metrics() {
     let m = METRICS;
@@ -446,8 +481,9 @@ fn primary_actions() {
 fn openidea_translations() {
     let en = I18nBundle::builtin(Locale::EnUs);
     for (k, v) in [
-        (TextKey::AcceptHunk, "Accept"),
-        (TextKey::RejectHunk, "Reject"),
+        (TextKey::AiKeep, "Keep"),
+        (TextKey::AiRevert, "Revert"),
+        (TextKey::AiComment, "Comment"),
         (TextKey::ScopeMainDag, "Main document dependencies"),
         (TextKey::ScopeProjectFiles, "Project files"),
         (TextKey::LocateCurrentFile, "Locate current file"),

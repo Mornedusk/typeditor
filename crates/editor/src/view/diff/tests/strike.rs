@@ -5,12 +5,6 @@ const BEFORE: &str = "Unchanged before.\n";
 const AFTER: &str = "Unchanged after.\n";
 const REPLACEMENT: &str = "#let updated = 1\nUpdated source.\n";
 
-#[derive(Clone, Copy, Debug)]
-enum ReviewKind {
-    Applied,
-    Proposed,
-}
-
 struct Fixture<'a> {
     name: &'a str,
     deleted: &'a str,
@@ -18,14 +12,7 @@ struct Fixture<'a> {
     replacement: &'a str,
 }
 
-fn check_painted_rows(
-    w: &Window,
-    v: &EditorView,
-    fixture: &Fixture<'_>,
-    kind: ReviewKind,
-    wrap: bool,
-    case: &str,
-) {
+fn check_painted_rows(w: &Window, v: &EditorView, fixture: &Fixture<'_>, wrap: bool, case: &str) {
     let expected_lines: Vec<_> = fixture.deleted.lines().collect();
     let mut counts = vec![0; expected_lines.len()];
     let mut strikes = Vec::new();
@@ -38,16 +25,10 @@ fn check_painted_rows(
     let origin = v.projection.origin_x();
 
     for (row, top) in v.projection.rows() {
-        match kind {
-            ReviewKind::Applied if row.kind == RowKind::Deleted => {}
-            ReviewKind::Proposed
-                if row.kind == RowKind::Source
-                    && (1..=expected_lines.len()).contains(&row.lines.start) =>
-            {
-                assert_eq!(row.lines, line_index + 1..line_index + 2, "{case}");
-            }
-            _ => continue,
+        if row.kind != RowKind::Deleted(1) {
+            continue;
         }
+        assert_eq!(row.source, BEFORE.len()..BEFORE.len());
 
         assert!(top >= viewport.top() && top + px(row.height) <= viewport.bottom());
         let expected = expected_lines
@@ -60,7 +41,7 @@ fn check_painted_rows(
         for piece in &row.pieces {
             let text = match &piece.ink {
                 Ink::Text(line, _) => {
-                    if wrap || matches!(kind, ReviewKind::Proposed) {
+                    if wrap {
                         assert!(!line.text.contains('\t'), "expected separate tab ink");
                     }
                     line.text.as_str()
@@ -72,9 +53,7 @@ fn check_painted_rows(
                 }
                 _ => panic!("{case}: deleted visual row should contain only raw text and tabs"),
             };
-            if matches!(kind, ReviewKind::Proposed) {
-                assert_eq!(v.committed.slice(piece.source.clone()).to_string(), text);
-            }
+            assert_eq!(&fixture.deleted[piece.source.clone()], text, "{case}");
             fragment.push_str(text);
             let trimmed = text.trim();
             if trimmed.is_empty() {
@@ -153,9 +132,7 @@ fn check_painted_rows(
     if !wrap {
         assert!(counts.into_iter().all(|rows| rows == 1));
     }
-    if (wrap || matches!(kind, ReviewKind::Proposed))
-        && expected_lines.iter().any(|line| line.trim().contains('\t'))
-    {
+    if wrap && expected_lines.iter().any(|line| line.trim().contains('\t')) {
         assert!(
             interior_tabs > 0,
             "a strike must cover an entire interior tab"
@@ -204,120 +181,96 @@ fn raw_review_strikes_cover_wrapped_math_tabs_typst_and_bidi() {
     ];
 
     for fixture in &fixtures {
-        for kind in [ReviewKind::Applied, ReviewKind::Proposed] {
-            let original = format!("{BEFORE}{}{AFTER}", fixture.deleted);
+        let original = format!("{BEFORE}{}{AFTER}", fixture.deleted);
+        assert!(
+            typst_syntax::parse(&original)
+                .errors_and_warnings()
+                .0
+                .is_empty(),
+            "{original}"
+        );
+        for replacement in [fixture.replacement, ""] {
+            let modified = format!("{BEFORE}{replacement}{AFTER}");
             assert!(
-                typst_syntax::parse(&original)
+                typst_syntax::parse(&modified)
                     .errors_and_warnings()
                     .0
                     .is_empty(),
-                "{original}"
+                "{modified}"
             );
-            // Cover replacement and pure deletion for each review kind.
-            for replacement in [fixture.replacement, ""] {
-                let modified = format!("{BEFORE}{replacement}{AFTER}");
-                assert!(
-                    typst_syntax::parse(&modified)
-                        .errors_and_warnings()
-                        .0
-                        .is_empty(),
-                    "{modified}"
-                );
-                let source = match kind {
-                    ReviewKind::Applied => &modified,
-                    ReviewKind::Proposed => &original,
-                };
-                let (_app, mut visual, editor) = mounted(source);
+            let (_app, mut visual, editor) = mounted(&modified);
 
-                for (theme, math_mode, wrap, on_change) in [
-                    (ThemeMode::Dark, MathConcealMode::All, true, false),
-                    (ThemeMode::Light, MathConcealMode::All, true, true),
-                    (ThemeMode::Light, MathConcealMode::DisplayOnly, true, false),
-                    (ThemeMode::Dark, MathConcealMode::DisplayOnly, true, true),
-                    (ThemeMode::Dark, MathConcealMode::All, false, false),
-                    (ThemeMode::Light, MathConcealMode::All, false, true),
-                    (ThemeMode::Light, MathConcealMode::DisplayOnly, false, false),
-                    (ThemeMode::Dark, MathConcealMode::DisplayOnly, false, true),
-                ] {
-                    // Keep the long source band fully visible with wrapping off.
-                    let viewport = size(px(if wrap { 450. } else { 1200. }), px(650.));
-                    if visual.update(|w, _| w.viewport_size()) != viewport {
-                        visual.simulate_resize(viewport);
-                        visual.run_until_parked();
-                    }
-                    let start = BEFORE.len();
-                    let case = format!(
-                        "{}: {kind:?}, {theme:?}, {math_mode:?}, wrap={wrap}, on_change={on_change}, replacement={}",
-                        fixture.name,
-                        !replacement.is_empty()
-                    );
-                    let cursor = if on_change {
-                        start
-                            + usize::from(
-                                matches!(kind, ReviewKind::Proposed) || !replacement.is_empty(),
-                            )
-                    } else {
-                        0
-                    };
-                    visual.update(|w, cx| {
-                        editor.update(cx, |v, cx| {
-                            v.set_theme(&Theme::new(theme), cx);
-                            v.set_concealment_config(
-                                ConcealmentConfig {
-                                    math_mode,
-                                    ..v.concealment_config()
-                                },
-                                cx,
-                            );
-                            v.set_soft_wrap(wrap, w, cx);
-                            match kind {
-                                ReviewKind::Applied => v.set_applied_diff(
-                                    vec![hunk(
-                                        1,
-                                        start..start + replacement.len(),
-                                        fixture.deleted,
-                                    )],
-                                    w,
-                                    cx,
-                                ),
-                                ReviewKind::Proposed => v.set_inline_diff(
-                                    vec![InlineDiffHunk {
-                                        id: 1,
-                                        replace_utf8: start..start + fixture.deleted.len(),
-                                        inserted: replacement.into(),
-                                    }],
-                                    cx,
-                                ),
-                            }
-                            v.select(cursor, cursor, false, w, cx);
-                        });
-                    });
+            for (theme, math_mode, wrap, on_change) in [
+                (ThemeMode::Dark, MathConcealMode::All, true, false),
+                (ThemeMode::Light, MathConcealMode::All, true, true),
+                (ThemeMode::Light, MathConcealMode::DisplayOnly, true, false),
+                (ThemeMode::Dark, MathConcealMode::DisplayOnly, true, true),
+                (ThemeMode::Dark, MathConcealMode::All, false, false),
+                (ThemeMode::Light, MathConcealMode::All, false, true),
+                (ThemeMode::Light, MathConcealMode::DisplayOnly, false, false),
+                (ThemeMode::Dark, MathConcealMode::DisplayOnly, false, true),
+            ] {
+                // Keep the long source band fully visible with wrapping off.
+                let viewport = size(px(if wrap { 450. } else { 1200. }), px(650.));
+                if visual.update(|w, _| w.viewport_size()) != viewport {
+                    visual.simulate_resize(viewport);
                     visual.run_until_parked();
-                    visual.update(|w, cx| {
-                        let v = editor.read(cx);
-                        assert_eq!(v.snapshot(), *source);
-                        assert_eq!(v.selected_range(), cursor..cursor);
-                        check_painted_rows(w, v, fixture, kind, wrap, &case);
-                        if replacement.starts_with('$') {
-                            let formula: String = v
-                                .projection
-                                .rows()
-                                .filter(|(row, _)| match kind {
-                                    ReviewKind::Applied => {
-                                        row.kind == RowKind::Source && row.lines.start == 1
-                                    }
-                                    ReviewKind::Proposed => row.kind == RowKind::Inserted,
-                                })
-                                .flat_map(|(row, _)| &row.pieces)
-                                .map(|piece| match &piece.ink {
-                                    Ink::Text(line, _) => line.text.as_str(),
-                                    _ => panic!("{case}: expected raw replacement formula"),
-                                })
-                                .collect();
-                            assert_eq!(formula, replacement.trim_end_matches('\n'), "{case}");
-                        }
-                    });
                 }
+                let start = BEFORE.len();
+                let case = format!(
+                    "{}: {theme:?}, {math_mode:?}, wrap={wrap}, on_change={on_change}, replacement={}",
+                    fixture.name,
+                    !replacement.is_empty()
+                );
+                let cursor = if on_change {
+                    start + usize::from(!replacement.is_empty())
+                } else {
+                    0
+                };
+                visual.update(|w, cx| {
+                    editor.update(cx, |v, cx| {
+                        v.set_theme(&Theme::new(theme), cx);
+                        v.set_concealment_config(
+                            ConcealmentConfig {
+                                math_mode,
+                                ..v.concealment_config()
+                            },
+                            cx,
+                        );
+                        v.set_soft_wrap(wrap, w, cx);
+                        v.set_applied_diff(
+                            vec![applied_hunk(
+                                &modified,
+                                1,
+                                start..start + replacement.len(),
+                                fixture.deleted,
+                            )],
+                            w,
+                            cx,
+                        );
+                        v.select(cursor, cursor, false, w, cx);
+                    });
+                });
+                visual.run_until_parked();
+                visual.update(|w, cx| {
+                    let v = editor.read(cx);
+                    assert_eq!(v.snapshot(), modified);
+                    assert_eq!(v.selected_range(), cursor..cursor);
+                    check_painted_rows(w, v, fixture, wrap, &case);
+                    if replacement.starts_with('$') {
+                        let formula: String = v
+                            .projection
+                            .rows()
+                            .filter(|(row, _)| row.kind == RowKind::Source && row.lines.start == 1)
+                            .flat_map(|(row, _)| &row.pieces)
+                            .map(|piece| match &piece.ink {
+                                Ink::Text(line, _) => line.text.as_str(),
+                                _ => panic!("{case}: expected raw replacement formula"),
+                            })
+                            .collect();
+                        assert_eq!(formula, replacement.trim_end_matches('\n'), "{case}");
+                    }
+                });
             }
         }
     }

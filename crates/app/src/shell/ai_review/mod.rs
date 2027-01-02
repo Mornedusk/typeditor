@@ -28,7 +28,8 @@ pub(super) struct AiChangeSet {
     tracking: bool,
     rescan: bool,
     resets: BTreeSet<PathBuf>,
-    local: BTreeMap<PathBuf, Rope>,
+    local: BTreeMap<PathBuf, LocalEdit>,
+    projection_paths: BTreeSet<PathBuf>,
     saving: BTreeMap<u64, (FileId, PathBuf, Rope)>,
     saved: BTreeMap<PathBuf, (u64, Rope)>,
     latest_save: Option<u64>,
@@ -62,10 +63,16 @@ struct Checkpoint {
     since: std::time::SystemTime,
 }
 
+struct LocalEdit {
+    revision: FileRev,
+    text: Rope,
+    matches_row: bool,
+}
+
 struct Keep {
     path: PathBuf,
     expected: Arc<str>,
-    hunk: Option<u64>,
+    hunk: Option<(u64, Rope)>,
 }
 
 impl AiChangeSet {
@@ -99,6 +106,8 @@ struct ScanResult {
     state: ScanState,
     delta: BTreeMap<PathBuf, Option<ChangedFile>>,
     rows: model::Rows,
+    local: BTreeMap<PathBuf, LocalEdit>,
+    refused_keep: Option<PathBuf>,
     saved: BTreeMap<PathBuf, (u64, Rope)>,
     disk: std::io::Result<()>,
     before_disk: Option<(Model, Sources)>,
@@ -259,22 +268,46 @@ impl Workbench {
 
     pub(super) fn ai_tab_changed(&mut self, id: FileId, w: &mut Window, cx: &mut Cx) {
         let changes = &mut self.session.ai_changes;
-        if changes.tracking || changes.request.is_some() {
-            if let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id)
-                && tab.dirty(cx)
-            {
-                changes
-                    .local
-                    .insert(tab.path.clone(), tab.view.read(cx).snapshot());
-                if changes.files.contains_key(&tab.path) || changes.resets.contains(&tab.path) {
-                    // The editor has already shifted untouched hunk leases
-                    // through the edit. Keep them visible until the new projection.
-                    self.run_ai_scan(w, cx);
-                    return;
-                }
-            } else {
-                self.ai_files_changed(w, cx);
+        if (changes.tracking || changes.request.is_some())
+            && let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == id)
+        {
+            if tab.conflict || tab.edit_conflict {
+                self.project_ai_tab(id, w, cx);
+                return;
             }
+            if tab.dirty(cx) {
+                let editor = tab.view.read(cx);
+                let review_pending = changes.busy
+                    || changes.files.contains_key(&tab.path)
+                    || changes.resets.contains(&tab.path)
+                    || changes
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.model.has_row(&tab.path));
+                if let Some(old) = changes.local.insert(
+                    tab.path.clone(),
+                    LocalEdit {
+                        revision: editor.revision(),
+                        text: editor.snapshot(),
+                        matches_row: false,
+                    },
+                ) {
+                    retire(old, cx);
+                }
+                if review_pending {
+                    // The editor rebases its leases while the worker computes the
+                    // new projection, including when the last hunk has vanished.
+                    changes.projection_paths.insert(tab.path.clone());
+                    self.run_ai_scan(w, cx);
+                }
+                return;
+            }
+            if let Some(old) = changes.local.remove(&tab.path) {
+                retire(old, cx);
+            }
+            changes.resets.insert(tab.path.clone());
+            changes.projection_paths.insert(tab.path.clone());
+            self.ai_files_changed(w, cx);
         }
         self.project_ai_tab(id, w, cx);
     }
@@ -301,6 +334,7 @@ impl Workbench {
                 retire(text, cx);
             }
             changes.resets.insert(tab.path.clone());
+            changes.projection_paths.insert(tab.path.clone());
             self.run_ai_scan(w, cx);
         }
         self.project_ai_tab(id, w, cx);
@@ -363,26 +397,17 @@ impl Workbench {
         }
     }
 
-    pub(super) fn keep_ai(
-        &mut self,
-        path: Option<&Path>,
-        hunk: Option<u64>,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
+    pub(super) fn keep_ai(&mut self, path: Option<&Path>, w: &mut Window, cx: &mut Cx) {
         let changes = &mut self.session.ai_changes;
         changes.keeps.extend(
             changes
                 .files
                 .iter()
-                .filter(|(key, file)| {
-                    path.is_none_or(|path| *key == path)
-                        && hunk.is_none_or(|id| file.hunks.iter().any(|hunk| hunk.id == id))
-                })
+                .filter(|(key, _)| path.is_none_or(|path| *key == path))
                 .map(|(key, file)| Keep {
                     path: key.clone(),
                     expected: file.current.clone(),
-                    hunk,
+                    hunk: None,
                 }),
         );
         self.run_ai_scan(w, cx);
@@ -417,7 +442,7 @@ impl Workbench {
         let rescan = std::mem::take(&mut changes.rescan);
         let resets = std::mem::take(&mut changes.resets);
         // Once the disk scan succeeds, the next pass can project any newer typing.
-        let local = if resets.is_empty() {
+        let mut local = if resets.is_empty() {
             std::mem::take(&mut changes.local)
         } else {
             changes
@@ -452,30 +477,6 @@ impl Workbench {
                 if let Some(request) = discard {
                     state.discard(request);
                 }
-                for (path, rope) in local {
-                    match project::canonical_or_clean(&path) {
-                        Ok(path) if checkpoint::in_workspace(&root, &path) => {
-                            if let Some((_, prior, _)) = &mut state.prior {
-                                prior.local(&path, rope.clone());
-                            }
-                            state.model.local(&path, rope);
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::debug!(%error, ?path, "AI review could not resolve edited tab")
-                        }
-                    }
-                }
-                for keep in keeps {
-                    if state.model.keep(&keep.path, &keep.expected, keep.hunk) {
-                        if let Some(sources) = &mut state.sources {
-                            sources.confirm(&keep.path);
-                        }
-                        if let Some((_, prior, _)) = &mut state.prior {
-                            prior.keep(&keep.path, &keep.expected, keep.hunk);
-                        }
-                    }
-                }
                 for (path, (_, rope)) in &saved {
                     match project::canonical_or_clean(path) {
                         Ok(path) if checkpoint::in_workspace(&root, &path) => {
@@ -490,6 +491,38 @@ impl Workbench {
                         Ok(_) => {}
                         Err(error) => {
                             tracing::debug!(%error, ?path, "AI review could not resolve saved tab")
+                        }
+                    }
+                }
+                let mut refused_keep = None;
+                for keep in keeps {
+                    let id = keep.hunk.as_ref().map(|(id, _)| *id);
+                    let local = keep.hunk.map(|(_, text)| text);
+                    if state
+                        .model
+                        .keep(&keep.path, &keep.expected, id, local.as_ref())
+                    {
+                        if let Some(sources) = &mut state.sources {
+                            sources.confirm(&keep.path);
+                        }
+                        if let Some((_, prior, _)) = &mut state.prior {
+                            prior.keep(&keep.path, &keep.expected, id, local.as_ref());
+                        }
+                    } else if id.is_some() {
+                        refused_keep = Some(keep.path);
+                    }
+                }
+                for (path, edit) in &local {
+                    match project::canonical_or_clean(path) {
+                        Ok(path) if checkpoint::in_workspace(&root, &path) => {
+                            if let Some((_, prior, _)) = &mut state.prior {
+                                prior.local(&path, edit.text.clone());
+                            }
+                            state.model.local(&path, edit.text.clone());
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::debug!(%error, ?path, "AI review could not resolve edited tab")
                         }
                     }
                 }
@@ -565,12 +598,17 @@ impl Workbench {
                     state.model = model;
                     state.sources = Some(sources);
                 }
+                for (path, edit) in &mut local {
+                    edit.matches_row = state.model.matches(path, &edit.text);
+                }
                 let delta = state.model.rows_since(&state.published);
                 let rows = state.model.row_refs();
                 ScanResult {
                     state,
                     delta,
                     rows,
+                    local,
+                    refused_keep,
                     saved,
                     disk,
                     before_disk,
@@ -593,6 +631,8 @@ impl Workbench {
                     mut state,
                     delta,
                     rows,
+                    mut local,
+                    refused_keep,
                     mut saved,
                     disk,
                     before_disk,
@@ -649,16 +689,35 @@ impl Workbench {
                     && !changes.rescan
                     && !save_raced;
                 let updated = publish && !delta.is_empty();
-                let projected = if updated {
+                if save_raced {
+                    for (path, edit) in std::mem::take(&mut local) {
+                        match changes.local.entry(path) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(edit);
+                            }
+                            std::collections::btree_map::Entry::Occupied(_) => retire(edit, cx),
+                        }
+                    }
+                }
+                let projected = if publish {
+                    let paths = std::mem::take(&mut changes.projection_paths);
                     s.session
                         .tabs
                         .iter()
-                        .filter(|tab| delta.contains_key(&tab.path))
-                        .map(|tab| tab.id)
+                        .filter(|tab| delta.contains_key(&tab.path) || paths.contains(&tab.path))
+                        .map(|tab| {
+                            (
+                                tab.id,
+                                local
+                                    .get(&tab.path)
+                                    .map(|edit| (edit.revision, edit.matches_row)),
+                            )
+                        })
                         .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
+                retire(local, cx);
                 if publish {
                     retire(std::mem::replace(&mut state.published, rows), cx);
                     for (path, file) in delta {
@@ -675,10 +734,13 @@ impl Workbench {
                     retire((delta, rows), cx);
                 }
                 changes.state = Some(state);
+                for (id, verified) in projected {
+                    s.project_ai_tab_verified(id, verified, w, cx);
+                }
+                if let Some(path) = refused_keep {
+                    s.notify_error(K::FileChanged, name(&path), cx);
+                }
                 if updated {
-                    for id in projected {
-                        s.project_ai_tab(id, w, cx);
-                    }
                     s.notify_assistant(cx);
                     cx.notify();
                 }

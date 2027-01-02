@@ -207,8 +207,6 @@ pub(super) struct WorkbenchMotion {
     pub tokens: HashMap<SharedString, assistant::TokenPaint>,
     pub ai_copy_badge: Track,
     pub ai_focus: Track,
-    pub ai_diff_review: Track,
-    pub review_count: usize,
     pub ai_trace: Track,
     pub ai_ambient: CycleTrack,
     settled: Option<DockTargets>,
@@ -271,8 +269,6 @@ impl WorkbenchMotion {
             tokens: HashMap::new(),
             ai_copy_badge: HIDDEN,
             ai_focus: HIDDEN,
-            ai_diff_review: HIDDEN,
-            review_count: 0,
             ai_trace: HIDDEN,
             ai_ambient: CycleTrack::default(),
             settled: None,
@@ -300,9 +296,7 @@ impl WorkbenchMotion {
         self.tokens.clear();
         self.ai_copy_badge = HIDDEN;
         self.ai_focus = HIDDEN;
-        self.ai_diff_review = HIDDEN;
         self.ai_trace = HIDDEN;
-        self.review_count = 0;
         self.ai_ambient.stop();
         self.assistant_tick = None;
     }
@@ -336,7 +330,6 @@ impl WorkbenchMotion {
             &mut self.review_mount,
             &mut self.ai_copy_badge,
             &mut self.ai_focus,
-            &mut self.ai_diff_review,
             &mut self.ai_trace,
         ]
         .into_iter()
@@ -388,9 +381,6 @@ impl WorkbenchMotion {
         self.tokens.retain(|_, t| t.retained());
         self.ai_ambient
             .advance(delta, TOKENS.ambient_period_ms(reduced));
-        if self.ai_diff_review.value() == 0. && !self.ai_diff_review.is_active() {
-            self.review_count = 0;
-        }
         self.assistant_tick = active.then_some(now);
     }
 
@@ -541,11 +531,6 @@ impl Workbench {
             || cx.reduce_motion()
             || !w.is_visible()
             || !self.motion.assistant_dock.mounted();
-        let count = if self.assistant.open {
-            self.editor().map_or(0, |e| e.read(cx).inline_diff_count())
-        } else {
-            0
-        };
         let busy = self.chat_busy();
         let live = self.assistant.draft.read(cx).tokens();
         let review = &self.assistant.review;
@@ -585,13 +570,6 @@ impl Workbench {
             self.assistant.open && self.assistant.draft.focus_handle(cx).is_focused(w),
             Micro,
             reduced,
-        );
-        if count > 0 {
-            m.review_count = count;
-        }
-        m.ai_diff_review.retarget(
-            if count > 0 { 1. } else { 0. },
-            TOKENS.resolve(Popover, Enter, reduced),
         );
         // Height glides symmetrically on both expand and collapse.
         m.ai_trace

@@ -16,7 +16,6 @@ enum Rail {
 
 #[derive(Default)]
 pub(super) struct Chrome {
-    pub action_hover: Option<diff::ReviewControl>,
     disabled: bool,
     max_width: minimap::MaxWidth,
     hover: Option<Rail>,
@@ -37,7 +36,6 @@ impl Chrome {
         };
     }
     pub fn dismiss(&mut self) {
-        self.action_hover = None;
         self.drag = None;
         self.hover = None;
     }
@@ -318,8 +316,7 @@ impl EditorView {
         }
     }
     pub(super) fn leave_rail(&mut self, cx: &mut Context<Self>) {
-        let action = self.chrome.action_hover.take();
-        if self.chrome.hover.take().is_some() || action.is_some() {
+        if self.chrome.hover.take().is_some() {
             cx.notify();
         }
     }

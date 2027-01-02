@@ -5,7 +5,9 @@ use crate::view::{AppliedInlineHunk, RopeExt, diff::Review, text::line_end};
 use rustc_hash::FxHashMap;
 use std::{ops::Range, rc::Rc};
 
-const ACTION_HEIGHT: f32 = 26.;
+const ACTION_HEIGHT: f32 = 28.;
+// Preserve the measured two-control-row shaping budget independently of spacer height.
+const MIN_OVERSCAN: f64 = 52.;
 const EXACT_BYTES: usize = 4 * MAX_RUN;
 
 pub(super) enum EndAnchor {
@@ -454,7 +456,7 @@ impl Band {
             prefix += wraps.extra;
             let height = f64::from(shape.viewport.size.height).max(1.);
             let bottom = prefix as f64 * step;
-            let pad = step.max(f64::from(ACTION_HEIGHT)) * 2.;
+            let pad = (step * 2.).max(MIN_OVERSCAN);
             // A width change can invalidate the previous prefix. Resolve
             // the end window if the old seek now lies past the deletion.
             let require_tail = end.is_some();
@@ -529,15 +531,17 @@ impl Band {
 
     pub fn row_index(&self, source: &Group, row: &Row, top: f64) -> usize {
         match row.kind {
-            RowKind::Deleted => (top / self.step).round() as usize,
-            RowKind::Actions(_) if top >= self.prefix_height() + source.metrics.height => {
+            RowKind::Deleted(_) => (top / self.step).round() as usize,
+            RowKind::Actions(_) => {
                 self.prefix
                     + source.metrics.rows
                     + ((top - self.prefix_height() - source.metrics.height)
                         / f64::from(ACTION_HEIGHT))
                     .round() as usize
             }
-            _ => self.prefix + source.skipped + source.rows.partition_point(|r| r.top < row.top),
+            RowKind::Source => {
+                self.prefix + source.skipped + source.rows.partition_point(|r| r.top < row.top)
+            }
         }
     }
 
@@ -567,7 +571,7 @@ impl Band {
             self.actions = old.actions.clone();
             return;
         }
-        let pad = self.step.max(f64::from(ACTION_HEIGHT)) * 2.;
+        let pad = (self.step * 2.).max(MIN_OVERSCAN);
         let window = visible.start - pad..visible.end + pad;
         let action_top = self.prefix_height() + source.metrics.height;
         let deleted = slots(window.clone(), 0., self.step, self.prefix);
@@ -590,21 +594,25 @@ impl Band {
                 index.seek(baseline.count, deleted.start)
             });
             while top < deleted.end {
-                let text = baseline.line(logical);
+                let (hunk, starts, first) = baseline.hunk(logical);
+                let line = logical - first;
+                let line_start = starts[line];
+                let text = deleted_line(hunk, starts, line);
                 let total = wraps.map_or(1, |index| index.rows(logical));
                 let parts = deleted.start.saturating_sub(top)..(deleted.end - top).min(total);
                 let mut emit = |part, bytes: Range<usize>| {
                     let mut row = virtual_row(
-                        RowKind::Deleted,
+                        RowKind::Deleted(hunk.id),
                         anchors.start,
                         source.first,
                         (top + part) as f64 * self.step,
                         self.step as f32,
                         shape.baseline() as f32,
                     );
-                    shape.deleted_ink(&text[bytes], |ink, width| {
+                    let start = line_start + bytes.start;
+                    shape.deleted_ink(&text[bytes], |range, ink, width| {
                         row.pieces.push(Piece {
-                            source: row.source.clone(),
+                            source: start + range.start..start + range.end,
                             x: row.width,
                             width,
                             ink,

@@ -565,9 +565,8 @@ impl EditorView {
         self.dirty
             .merge(range.start, self.committed.len() - range.end);
         if !self.review.is_empty() {
-            self.chrome.action_hover = None;
-            self.review.edit(edit, |at| {
-                self.projection.forget_proposal(&self.committed, at);
+            self.review.edit(edit, &self.committed, &next, |at| {
+                self.projection.forget_review(&self.committed, at);
             });
         }
         self.chrome.map.edit(&self.committed, range.clone(), &next);

@@ -1,8 +1,8 @@
 use super::*;
 use crate::view::{
     AppliedInlineHunk, BuildId, EditorDocument, EditorView, FileRev, Source,
-    projection::{Ink, Row, RowKind, SourceProjection},
-    tests::mounted,
+    projection::{HintCursor, Ink, Row, RowKind, SourceProjection, band_items},
+    tests::{hints_at, mounted},
 };
 use gpui::{AppContext, Bounds, Context, TestAppContext, Window, point, px, size};
 use std::fmt::Write;
@@ -64,7 +64,7 @@ fn round_trip(p: &SourceProjection, byte: usize) {
 }
 
 fn deleted_row_text(row: &Row) -> String {
-    assert_eq!(row.kind, RowKind::Deleted);
+    assert_eq!(row.kind, RowKind::Deleted(7));
     let text: String = row
         .pieces
         .iter()
@@ -94,6 +94,8 @@ fn with_wrapped_deletion(
                     id: 7,
                     current_utf8: 0..7,
                     baseline_removed,
+                    removed_emphasis: vec![],
+                    added_emphasis: vec![],
                 }],
                 w,
                 cx,
@@ -107,6 +109,142 @@ fn with_wrapped_deletion(
                 SHAPED_BYTES.get()
             });
             view.projection = p;
+        });
+    });
+}
+
+#[test]
+fn deleted_geometry_uses_baseline_bytes_across_wraps_and_rebase() {
+    let first = "\tX\t界abc אבג z";
+    let continuation = "界".repeat(40);
+    let baseline = format!("{first}\r\n{continuation}");
+    with_wrapped_deletion(baseline.clone(), |p, mut bounds, layout| {
+        bounds.size.width = px(275.);
+        bounds.size.height = px(720.);
+        layout(p, bounds);
+        let rows = p.frame[0].review.deleted();
+        assert!(rows.len() > 2, "expected wrapped continuation rows");
+        let mut offset = 0;
+        for row in rows {
+            assert_eq!(row.kind, RowKind::Deleted(7));
+            assert_eq!(row.source, 0..0);
+            let mut x = 0.;
+            for piece in &row.pieces {
+                assert_eq!(piece.source.start, offset);
+                let text = &baseline[piece.source.clone()];
+                let expected = match &piece.ink {
+                    Ink::Text(line, _) => line.text.as_str(),
+                    Ink::Tab => "\t",
+                    _ => panic!("unexpected baseline ink"),
+                };
+                assert_eq!(text, expected);
+                assert!((piece.x - x).abs() < 0.01);
+                offset = piece.source.end;
+                x += piece.width;
+            }
+            assert!((x - row.width).abs() < 0.01);
+            if offset == first.len() {
+                offset += "\r\n".len();
+            }
+        }
+        assert_eq!(offset, baseline.len());
+        let tab = &rows[0].pieces[0];
+        let second_tab = &rows[0].pieces[2];
+        assert!(matches!(tab.ink, Ink::Tab) && matches!(second_tab.ink, Ink::Tab));
+        let stop = (second_tab.x + second_tab.width) / tab.width;
+        assert!(stop >= 2. && (stop - stop.round()).abs() < 0.01);
+        let mixed = rows[0].pieces.last().expect("mixed text piece");
+        let cell = |text: &str| {
+            let start = first.find(text).expect("baseline substring");
+            let mut spans = Vec::new();
+            mixed.segments(&(start..start + text.len()), |x, width| {
+                spans.push((x, width));
+            });
+            assert_eq!(spans.len(), 1);
+            assert!(spans[0].1 > 0.);
+            spans[0]
+        };
+        assert!(cell("界").0 < cell("a").0);
+        let Ink::Text(line, _) = &mixed.ink else {
+            panic!("expected mixed-direction text");
+        };
+        // The test platform shapes in logical order. Rendered segments must
+        // follow the backend's physical glyph offsets, including on RTL backends.
+        let mut hebrew = ["א", "ב", "ג"].map(|ch| {
+            let offset = line.text.find(ch).expect("Hebrew glyph source");
+            let glyph = line
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .find(|glyph| glyph.index == offset)
+                .expect("shaped Hebrew glyph");
+            let (x, width) = cell(ch);
+            assert!((x - (mixed.x + f32::from(glyph.position.x))).abs() < 0.01);
+            (x, width)
+        });
+        hebrew.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in hebrew.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0 + 0.01);
+        }
+
+        let ranges: Vec<_> = rows
+            .iter()
+            .flat_map(|r| r.pieces.iter().map(|p| p.source.clone()))
+            .collect();
+        let group = &mut p.frame[0];
+        group.review.rebase(19, 2);
+        let rows = group.review.deleted();
+        assert_eq!(
+            rows.iter()
+                .flat_map(|r| r.pieces.iter().map(|p| p.source.clone()))
+                .collect::<Vec<_>>(),
+            ranges,
+        );
+        for row in rows {
+            assert_eq!(row.source, 19..19);
+            assert_eq!(row.lines, 2..3);
+            assert_eq!(row.hit(row.width * 0.5, row.baseline), 19);
+        }
+        let action = &group.review.actions()[0];
+        assert_eq!(action.kind, RowKind::Actions(7));
+        assert_eq!(action.height, 28.);
+        assert_eq!(action.source, 26..26);
+    });
+}
+
+#[test]
+fn applied_review_hides_only_strictly_interior_hints_outside_ime() {
+    let (_, mut visual, editor) = mounted("abcdefghijkl");
+    visual.update(|w, cx| {
+        editor.update(cx, |view, cx| {
+            let ranges = [2..5, 5..8, 10..10];
+            view.set_applied_diff(
+                ranges
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, current_utf8)| AppliedInlineHunk {
+                        id: i as u64 + 1,
+                        current_utf8,
+                        baseline_removed: "old".into(),
+                        removed_emphasis: vec![],
+                        added_emphasis: vec![],
+                    })
+                    .collect(),
+                w,
+                cx,
+            );
+            let positions = [1, 2, 3, 5, 7, 8, 9, 10, 11];
+            hints_at(view, &positions, &[], cx);
+            let projected = |view: &EditorView| {
+                band_items(view, &HintCursor::default(), &(0..12), &[])
+                    .iter()
+                    .map(|hint| hint.source.start)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(projected(view), [1, 2, 5, 8, 9, 10, 11]);
+            view.ime.composing = true;
+            assert_eq!(projected(view), positions);
+            view.ime.composing = false;
         });
     });
 }
@@ -180,7 +318,7 @@ fn long_mixed_wrapped_deletion_keeps_overlapping_rows_and_tail() {
         assert!(bytes < 32 * 1024, "bottom: {bytes} bytes");
         let tail: String = p
             .rows()
-            .take_while(|(row, _)| row.kind == RowKind::Deleted)
+            .take_while(|(row, _)| row.kind == RowKind::Deleted(7))
             .map(|(row, _)| deleted_row_text(row))
             .collect();
         assert!(tail.ends_with(TAIL), "expected the full deletion suffix");
@@ -239,7 +377,7 @@ fn check_wrapped_deletion_walks(baseline: &str, traversals: &[DeletionTraversal]
             assert!((f32::from(top - bottom)).abs() < 0.01, "row gap or overlap");
             assert!(row.height > 0.);
             bottom = top + px(row.height);
-            if row.kind == RowKind::Deleted {
+            if row.kind == RowKind::Deleted(7) {
                 assert_eq!(tail, 0, "deletion after source or actions");
                 assert!(row.width > 0.);
                 let index = (row.top / step).round() as usize;
@@ -408,7 +546,7 @@ fn wrapped_deletion_keeps_cjk_and_combining_rows_stable_at_bottom() {
                 let mut rows = Vec::new();
                 for (row, top) in visible {
                     bottom = top + px(row.height);
-                    if row.kind == RowKind::Deleted {
+                    if row.kind == RowKind::Deleted(7) {
                         let text = deleted_row_text(row);
                         if pattern == FLAGS {
                             assert!(
@@ -479,9 +617,9 @@ fn wrapped_deletion_scrubs_past_tabs_into_wide_text_without_gaps() {
                 );
                 bottom = top + px(row.height);
                 if progress == 0. {
-                    assert_eq!(row.kind, RowKind::Deleted);
+                    assert_eq!(row.kind, RowKind::Deleted(7));
                 }
-                if row.kind != RowKind::Deleted {
+                if row.kind != RowKind::Deleted(7) {
                     continue;
                 }
                 assert!(
@@ -607,7 +745,7 @@ fn half_megabyte_deleted_baseline_shapes_bounded_views_at_both_widths() {
             let mut bottom = p.viewport.top();
             let mut count = 0;
             for (index, (row, top)) in p.rows().enumerate() {
-                assert_eq!(row.kind, RowKind::Deleted);
+                assert_eq!(row.kind, RowKind::Deleted(7));
                 assert!((f32::from(top - bottom)).abs() < 0.01);
                 assert_eq!(deleted_row_text(row), format!("baseline{index:05}"));
                 bottom = top + px(row.height);
@@ -641,7 +779,7 @@ fn half_megabyte_deleted_baseline_shapes_bounded_views_at_both_widths() {
         bottom = top + px(before.height);
         loop {
             let (row, top) = rows.next().expect("paragraph and the following line");
-            assert_eq!(row.kind, RowKind::Deleted);
+            assert_eq!(row.kind, RowKind::Deleted(7));
             assert!((f32::from(top - bottom)).abs() < 0.01);
             assert!(row.width > 0. && px(row.width) <= p.viewport.size.width);
             bottom = top + px(row.height);
@@ -664,11 +802,11 @@ fn half_megabyte_deleted_baseline_shapes_bounded_views_at_both_widths() {
         let mut last = rows.next().expect("visible deleted rows at the bottom");
         while rows
             .peek()
-            .is_some_and(|(row, _)| row.kind == RowKind::Deleted)
+            .is_some_and(|(row, _)| row.kind == RowKind::Deleted(7))
         {
             last = rows.next().expect("next deleted row");
         }
-        assert_eq!(last.0.kind, RowKind::Deleted);
+        assert_eq!(last.0.kind, RowKind::Deleted(7));
         assert_eq!(deleted_row_text(last.0), "baseline39999");
         let (current, top) = rows.next().expect("source before actions");
         assert_eq!(
@@ -712,6 +850,8 @@ fn check_applied_deletion_seek(soft_wrap: bool) {
                     id: 7,
                     current_utf8: 0..7,
                     baseline_removed: old,
+                    removed_emphasis: vec![],
+                    added_emphasis: vec![],
                 }],
                 w,
                 cx,
@@ -727,7 +867,7 @@ fn check_applied_deletion_seek(soft_wrap: bool) {
             );
             assert!(bytes > 0 && bytes < 32 * 1024, "initial: {bytes} bytes");
             assert_eq!(p.scroll_y, 0.);
-            assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted));
+            assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted(7)));
             let (first, top) = p.rows().next().expect("first deleted row");
             assert_eq!(top, p.viewport.top());
             let step = f64::from(first.height);
@@ -752,8 +892,11 @@ fn check_applied_deletion_seek(soft_wrap: bool) {
             assert!(shaped > 50 && shaped < 8192, "{shaped} baseline bytes");
             assert_eq!(Rc::as_ptr(&p.frame[0].source), source);
             let (row, top) = p.rows().next().expect("mid-deletion row");
-            assert!(row.kind == RowKind::Deleted);
+            assert!(row.kind == RowKind::Deleted(7));
             assert!(row.width > 100.);
+            let first_piece = &row.pieces[0];
+            assert_eq!(first_piece.source.start, "old\n".len() * half);
+            assert_eq!(first_piece.source.len() % "界".len(), 0);
             assert!((row.top - long_line_top).abs() < 0.01);
             assert!((f64::from(top - p.viewport.top()) + 0.25).abs() < 0.1);
             assert_eq!(p.hit(point(p.viewport.left(), top + px(2.))), 0);
@@ -779,8 +922,12 @@ fn check_applied_deletion_seek(soft_wrap: bool) {
                 assert!(shaped > 50 && shaped < 8192, "{shaped} continuation bytes");
                 assert_eq!(Rc::as_ptr(&p.frame[0].source), source);
                 let (row, top) = p.rows().next().expect("wrapped deletion continuation");
-                assert_eq!(row.kind, RowKind::Deleted);
+                assert_eq!(row.kind, RowKind::Deleted(7));
                 assert!(row.width > 100.);
+                let first_piece = &row.pieces[0];
+                let start = first_piece.source.start - "old\n".len() * half;
+                assert!(start > 0 && start < "界".len() * 300_000);
+                assert_eq!(start % "界".len(), 0);
                 assert!((row.top - continuation_top).abs() < 0.01);
                 assert_eq!(p.hit(point(p.viewport.left(), top + px(2.))), 0);
                 assert_eq!(p.minimap_first(view.text()), continuation);
@@ -794,7 +941,7 @@ fn check_applied_deletion_seek(soft_wrap: bool) {
                 .rows()
                 .find(|(r, _)| r.kind == RowKind::Actions(7))
                 .expect("review actions");
-            assert_eq!(action.0.height, 26.);
+            assert_eq!(action.0.height, 28.);
             assert_eq!(source.bottom(), action.1);
             assert_eq!(p.hit(point(source.left(), action.1 + px(2.))), 7);
             assert_eq!(
@@ -831,7 +978,7 @@ fn check_applied_deletion_seek(soft_wrap: bool) {
                 assert!(p.rows().next().is_some());
             }
             assert_eq!(p.scroll_y, 0.);
-            assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted));
+            assert!(p.rows().all(|(r, _)| r.kind == RowKind::Deleted(7)));
             assert_eq!(p.edit_counts(), (resets, 0));
             view.projection = p;
         });
@@ -863,16 +1010,22 @@ fn applied_review_opens_crossing_fold_and_places_boundary_and_eof_controls() {
                         id: 1,
                         current_utf8: start..next,
                         baseline_removed: "first\r\n".into(),
+                        removed_emphasis: vec![],
+                        added_emphasis: vec![],
                     },
                     AppliedInlineHunk {
                         id: 2,
                         current_utf8: next..next,
                         baseline_removed: "\n".into(),
+                        removed_emphasis: vec![],
+                        added_emphasis: vec![],
                     },
                     AppliedInlineHunk {
                         id: 3,
                         current_utf8: end..end,
                         baseline_removed: "last".into(),
+                        removed_emphasis: vec![],
+                        added_emphasis: vec![],
                     },
                 ],
                 w,
@@ -881,15 +1034,16 @@ fn applied_review_opens_crossing_fold_and_places_boundary_and_eof_controls() {
             let mut p = std::mem::take(&mut view.projection);
             p.layout(view, bounds, font, w);
             assert!(p.joined.is_empty());
-            assert!(p.frame[1].source_rows().len() > 2);
+            assert!(p.frame[1].rows.len() > 2);
             for (line, id) in [(1, 1), (2, 2), (5, 3)] {
                 let g = &p.frame[line];
                 assert_eq!(g.review.deleted().len(), 1);
                 assert_eq!(g.review.actions().len(), 1);
                 let deleted = &g.review.deleted()[0];
                 let action = &g.review.actions()[0];
-                let source = g.source_rows();
+                let source = &g.rows;
                 let source_end = source.last().expect("source after deletion");
+                assert_eq!(deleted.kind, RowKind::Deleted(id));
                 assert_eq!(deleted.source.start, source[0].source.start);
                 assert_eq!(action.source.start, source_end.source.end);
                 assert_eq!(action.kind, RowKind::Actions(id));

@@ -219,8 +219,6 @@ catalog! {
     ReduceMotion => ("减少动态效果", "Reduce Motion"),
     Confirm => ("确认", "Confirm"),
     Cancel => ("取消", "Cancel"),
-    AcceptHunk => ("接受", "Accept"),
-    RejectHunk => ("拒绝", "Reject"),
     AiChanges => ("AI 更改", "AI Changes"),
     AiFileCountOne => ("已更改 {count} 个文件", "{count} file changed"),
     AiFileCount => ("已更改 {count} 个文件", "{count} files changed"),
@@ -675,9 +673,6 @@ catalog! {
     HarnessProtocol => ("通信协议", "Protocol"),
     HarnessReset => ("恢复默认", "Restore defaults"),
     HarnessNew => ("自定义助手", "Custom harness"),
-    PreviewDiff => ("预览差异", "Preview Diff"),
-    AcceptAll => ("全部接受", "Accept All"),
-    RejectAll => ("全部拒绝", "Reject All"),
     UiFrameP99 => ("UI 帧耗时 P99", "UI frame time P99"),
     GpuUpload => ("GPU 上传量", "GPU upload"),
     InlayHint => ("在代码内显示辅助信息。", "Show contextual hints in code."),
@@ -1018,8 +1013,9 @@ mod tests {
             assert_eq!(slots(key.en_us()), Some(zh_slots), "{key:?}");
         }
         assert_eq!(bundle.fmt_errors(2), "2 个错误");
-        assert_eq!(bundle.text(TextKey::AcceptHunk), "接受");
-        assert_eq!(bundle.text(TextKey::RejectHunk), "拒绝");
+        assert_eq!(bundle.text(TextKey::AiKeep), "保留");
+        assert_eq!(bundle.text(TextKey::AiRevert), "还原");
+        assert_eq!(bundle.text(TextKey::AiComment), "评论");
         assert_eq!(bundle.fmt_compile_ms(18.), "编译耗时 18 毫秒");
     }
 
@@ -1170,6 +1166,25 @@ mod tests {
         let bundle = I18nBundle::from_json(Locale::EnUs, r#"{"Save":"Save File"}"#).unwrap();
         assert_eq!(bundle.text(TextKey::Save), "Save File");
         assert_eq!(bundle.text(TextKey::OpenFile), "Open File");
+    }
+
+    #[test]
+    fn retired_proposal_keys_do_not_override_review_actions() {
+        let bundle = I18nBundle::from_json(
+            Locale::EnUs,
+            r#"{
+                "AcceptHunk":" ",
+                "RejectHunk":" ",
+                "PreviewDiff":" ",
+                "AcceptAll":" ",
+                "RejectAll":" ",
+                "AiKeep":"Keep edit"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(bundle.text(TextKey::AiKeep), "Keep edit");
+        assert_eq!(bundle.text(TextKey::AiRevert), "Revert");
+        assert_eq!(bundle.text(TextKey::AiComment), "Comment");
     }
 
     #[test]

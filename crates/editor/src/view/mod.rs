@@ -65,7 +65,7 @@ use typst_syntax::Source;
 
 pub use crate::{InlayHintsConfig, LspEditorEvent};
 pub use buffer::{WorkspaceBufferEdit, WorkspaceHistoryAction, WorkspaceHistoryRequest};
-pub use diff::{AppliedInlineHunk, InlineDiffHunk, ReviewHunkAction};
+pub use diff::{AppliedInlineHunk, ReviewHunkAction};
 pub use find::{FindMatches, FindQuery, FindStatus, ReplaceOptions};
 pub use format::{FormatStatus, SaveReady};
 pub use ide::CitationCatalogEntry;

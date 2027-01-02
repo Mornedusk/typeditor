@@ -138,7 +138,7 @@ fn replace_all_preserves_syntax_math_and_review_between_hits() {
             let value = source.find("value").unwrap();
             let check = |view: &EditorView, offset: usize| {
                 assert_eq!(
-                    view.inline_diff_hunks()[0].replace_utf8,
+                    view.applied_diff_hunks()[0].current_utf8,
                     value + offset..value + offset + 5
                 );
                 assert!(
@@ -154,12 +154,15 @@ fn replace_all_preserves_syntax_math_and_review_between_hits() {
                         .any(|a| a.source == (4 + offset..7 + offset))
                 );
             };
-            v.set_inline_diff(
-                vec![InlineDiffHunk {
+            v.set_applied_diff(
+                vec![AppliedInlineHunk {
                     id: 1,
-                    replace_utf8: value..value + 5,
-                    inserted: "answer".into(),
+                    current_utf8: value..value + 5,
+                    baseline_removed: "answer".into(),
+                    removed_emphasis: vec![],
+                    added_emphasis: vec![],
                 }],
+                w,
                 cx,
             );
             check(v, 0);
@@ -177,6 +180,8 @@ fn replace_all_preserves_syntax_math_and_review_between_hits() {
             check(v, 2);
             v.history_step(true, w, cx);
             check(v, 0);
+            v.history_step(false, w, cx);
+            check(v, 2);
         })
     });
 }

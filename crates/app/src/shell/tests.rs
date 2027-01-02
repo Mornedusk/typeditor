@@ -2605,21 +2605,46 @@ fn nested_project_browses_without_recursive_entry_search() -> gpui::Result<()> {
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]
-fn propose_edit(v: &mut gpui::VisualTestContext, shell: &gpui::Entity<super::Workbench>) {
-    v.update(|_, cx| {
+fn wait_for_review(
+    v: &mut gpui::VisualTestContext,
+    shell: &gpui::Entity<super::Workbench>,
+    expected: usize,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        v.run_until_parked();
+        if v.update(|_, cx| {
+            let s = shell.read(cx);
+            !s.ai_review_pending()
+                && s.editor().unwrap().read(cx).applied_diff_hunks().len() == expected
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting for {expected} applied review hunks"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(all(feature = "desktop", debug_assertions))]
+fn write_review_edit(
+    v: &mut gpui::VisualTestContext,
+    shell: &gpui::Entity<super::Workbench>,
+    path: &std::path::Path,
+    text: &str,
+) {
+    v.update(|w, cx| shell.update(cx, |s, cx| s.ai_checkpoint(0, w, cx)));
+    wait_for_review(v, shell, 0);
+    fs::write(path, text).expect("write agent edit to the fixture");
+    v.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            let hunk = typeditor_editor::view::InlineDiffHunk {
-                id: 1,
-                replace_utf8: 0.."Original".len(),
-                inserted: "Proposed".into(),
-            };
-            s.editor()
-                .unwrap()
-                .update(cx, |e, cx| e.set_inline_diff(vec![hunk], cx));
-            cx.notify();
+            s.session.project.as_ref().unwrap().vfs.rescan();
+            s.refresh_file_state(w, cx);
         })
     });
-    v.run_until_parked();
+    wait_for_review(v, shell, 1);
 }
 
 #[cfg(all(feature = "desktop", debug_assertions))]
@@ -2660,15 +2685,15 @@ fn composer_requires_non_whitespace_input_and_keeps_idle_header_clean() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 #[test]
-fn assistant_reviews_proposed_changes_to_the_real_editor_buffer() {
+fn assistant_reviews_applied_changes_to_the_real_editor_buffer() {
     let _lane = WORKFLOW.lock();
-    let (_tmp, app, mut visual, shell) = project_window("Original");
+    let (dir, app, mut visual, shell) = project_window("Original");
     visual.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.attach_reference(w, cx);
             s.assistant
                 .draft
-                .update(cx, |draft, cx| draft.set_value("Proposed", w, cx));
+                .update(cx, |draft, cx| draft.set_value("Agent edit", w, cx));
             cx.notify()
         })
     });
@@ -2683,7 +2708,7 @@ fn assistant_reviews_proposed_changes_to_the_real_editor_buffer() {
             let s = shell.read(cx);
             let e = s.editor().unwrap();
             let view = e.read(cx);
-            (view.inline_diff_count(), view.snapshot().to_string())
+            (view.applied_diff_hunks().len(), view.snapshot().to_string())
         })
     };
     click(&mut visual, "assistant-model");
@@ -2691,15 +2716,16 @@ fn assistant_reviews_proposed_changes_to_the_real_editor_buffer() {
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
     assert!(visual.debug_bounds("workbench-menu").is_none());
-    propose_edit(&mut visual, &shell);
-    assert_eq!(content(&mut visual), (1, "Original".into()));
-    click(&mut visual, "reject-all");
+    let path = dir.0.join("main.typ");
+    write_review_edit(&mut visual, &shell, &path, "Agent edit");
+    assert_eq!(content(&mut visual), (1, "Agent edit".into()));
+    click(&mut visual, "ai-strip-revert-all");
+    wait_for_review(&mut visual, &shell, 0);
     assert_eq!(content(&mut visual), (0, "Original".into()));
-    propose_edit(&mut visual, &shell);
-    click(&mut visual, "accept-all");
-    let (count, text) = content(&mut visual);
-    assert_eq!(count, 0);
-    assert!(text.contains("Proposed"));
+    write_review_edit(&mut visual, &shell, &path, "Agent edit");
+    click(&mut visual, "ai-strip-keep-all");
+    wait_for_review(&mut visual, &shell, 0);
+    assert_eq!(content(&mut visual), (0, "Agent edit".into()));
     for width in [260., 620.] {
         visual.update(|w, cx| {
             shell.update(cx, |s, cx| {
@@ -3035,7 +3061,7 @@ fn reverse_jump_requires_the_displayed_sequence_even_for_an_unchanged_build() {
 
 #[cfg(all(feature = "desktop", debug_assertions))]
 mod motion_tests {
-    use super::{WORKFLOW, project_window, propose_edit};
+    use super::{WORKFLOW, project_window, write_review_edit};
     use crate::shell::{
         Cx, K, LayoutPreset, Modal, Workbench,
         menus::{Command, ContextMenu, MenuRow},
@@ -3657,9 +3683,9 @@ mod motion_tests {
     }
 
     #[test]
-    fn copy_confirmation_holds_without_frames_and_review_fades_after_reject() {
+    fn copy_confirmation_holds_without_frames_and_applied_review_clears_after_revert() {
         let _lane = WORKFLOW.lock();
-        let (_temp, app, mut v, shell) = project_window("Original");
+        let (dir, app, mut v, shell) = project_window("Original");
         change(&mut v, &shell, |s, w, cx| {
             s.settings.reduce = false;
             s.settings.set_probe_state(false, false);
@@ -3667,7 +3693,7 @@ mod motion_tests {
             s.attach_reference(w, cx);
             s.assistant
                 .draft
-                .update(cx, |draft, cx| draft.insert("Proposal", w, cx));
+                .update(cx, |draft, cx| draft.insert("Draft", w, cx));
         });
         settle(&mut v, &shell);
         let click = |v: &mut VisualTestContext, id: &'static str| {
@@ -3691,16 +3717,13 @@ mod motion_tests {
         v.run_until_parked();
         settle(&mut v, &shell);
         assert!(v.debug_bounds("copy-confirmed").is_none());
-        propose_edit(&mut v, &shell);
-        frame(&mut v, 16);
-        intermediate(v.update(|_, cx| shell.read(cx).motion.ai_diff_review.value()));
+        write_review_edit(&mut v, &shell, &dir.0.join("main.typ"), "Agent edit");
         settle(&mut v, &shell);
-        click(&mut v, "reject-all");
-        frame(&mut v, 16);
-        intermediate(v.update(|_, cx| shell.read(cx).motion.ai_diff_review.value()));
-        assert!(v.debug_bounds("reject-all").is_some());
+        assert!(v.debug_bounds("ai-changes-panel").is_some());
+        click(&mut v, "ai-strip-revert-all");
+        super::wait_for_review(&mut v, &shell, 0);
         settle(&mut v, &shell);
-        assert!(v.debug_bounds("reject-all").is_none());
+        assert!(v.debug_bounds("ai-changes-panel").is_none());
         app.quit();
     }
 
@@ -4439,26 +4462,24 @@ mod wave6 {
     }
 
     #[test]
-    fn auto_save_waits_for_review_then_flushes_when_leaving_the_tab() {
+    fn auto_save_saves_applied_review_edits_and_flushes_when_leaving_the_tab() {
         let _lane = WORKFLOW.lock();
         let (dir, app, mut v, shell) = project_window("Original");
         let path = dir.0.join("main.typ");
+        write_review_edit(&mut v, &shell, &path, "Applied!");
         v.update(|w, cx| {
             shell.read(cx).editor().unwrap().update(cx, |e, cx| {
                 assert!(e.insert_text(Some(8..8), " edit", w, cx))
             })
         });
         v.run_until_parked();
-        propose_edit(&mut v, &shell);
         v.executor().advance_clock(Duration::from_millis(1200));
-        v.run_until_parked();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "Original");
-        v.update(|_, cx| {
-            shell
-                .read(cx)
-                .editor()
-                .unwrap()
-                .update(cx, |e, cx| e.reject_all_diff_hunks(cx))
+        super::wait_for_review(&mut v, &shell, 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Applied! edit");
+        v.update(|w, cx| {
+            shell.read(cx).editor().unwrap().update(cx, |e, cx| {
+                assert!(e.insert_text(Some(13..13), " again", w, cx))
+            })
         });
         v.run_until_parked();
         v.update(|w, cx| {
@@ -4475,7 +4496,7 @@ mod wave6 {
             })
         });
         v.run_until_parked();
-        assert_eq!(fs::read_to_string(path).unwrap(), "Original edit");
+        assert_eq!(fs::read_to_string(path).unwrap(), "Applied! edit again");
         v.update(|_, cx| assert!(!shell.read(cx).session.tabs[0].dirty(cx)));
         app.quit();
     }

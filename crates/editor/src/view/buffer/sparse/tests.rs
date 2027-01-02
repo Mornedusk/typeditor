@@ -244,22 +244,27 @@ fn reload_preserves_fold_spans_inlays_math_diagnostics_and_review() {
     let (_, mut visual, editor) = mounted(source);
     let trailer = source.find("trailer").unwrap();
     let fold_line = 3;
-    visual.update(|_, cx| {
+    visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
             assert!(v.set_folded(fold_line, true, cx));
-            v.set_inline_diff(
+            v.set_applied_diff(
                 vec![
-                    InlineDiffHunk {
+                    AppliedInlineHunk {
                         id: 1,
-                        replace_utf8: 0..5,
-                        inserted: "old front".into(),
+                        current_utf8: 0..5,
+                        baseline_removed: "old front".into(),
+                        removed_emphasis: vec![],
+                        added_emphasis: vec![],
                     },
-                    InlineDiffHunk {
+                    AppliedInlineHunk {
                         id: 2,
-                        replace_utf8: 15..16,
-                        inserted: "m".into(),
+                        current_utf8: 15..16,
+                        baseline_removed: "m".into(),
+                        removed_emphasis: vec![],
+                        added_emphasis: vec![],
                     },
                 ],
+                w,
                 cx,
             );
             hints_at(v, &[17], &[], cx);
@@ -321,8 +326,12 @@ fn reload_preserves_fold_spans_inlays_math_diagnostics_and_review() {
                     .any(|fold| fold.start_line == fold_line + 1)
             );
             assert_eq!(v.analysis.hints[0].at, 16);
-            assert_eq!(v.inline_diff_hunks()[0].id, 2);
-            assert_eq!(v.inline_diff_hunks()[0].replace_utf8, 14..15);
+            let front = v.review.applied_by_id(1).expect("edited front");
+            assert_eq!(front.current_utf8, 0..lead.len());
+            assert_eq!(front.baseline_removed, "old front");
+            let gap = v.review.applied_by_id(2).expect("untouched gap");
+            assert_eq!(gap.current_utf8, 14..15);
+            assert_eq!(gap.baseline_removed, "m");
             assert_eq!(
                 v.decorations.diagnostics.first(3..4).unwrap().byte_range,
                 Some(14..15)
@@ -535,6 +544,8 @@ fn applied_review_reverts_from_translated_reload_coordinates() {
                     id: 41,
                     current_utf8: 5..8,
                     baseline_removed: "原".into(),
+                    removed_emphasis: vec![],
+                    added_emphasis: vec![],
                 }],
                 w,
                 cx,

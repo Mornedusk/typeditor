@@ -211,7 +211,7 @@ fn band_items<'a>(
             pending = &pending[pending.partition_point(|h| h.at < stop)..];
             continue;
         }
-        if !view.ime.composing && !view.review.touching(at..at).is_empty() {
+        if !view.ime.composing && view.review.contains_interior(at) {
             continue;
         }
         merged.push(Replacement {
@@ -254,6 +254,7 @@ pub(super) enum Ink {
 }
 
 pub(super) struct Piece {
+    /// UTF-8 range in the document for source rows or in the hunk baseline for deleted rows.
     pub source: Range<usize>,
     pub x: f32,
     pub width: f32,
@@ -315,12 +316,12 @@ impl Piece {
 pub(super) enum RowKind {
     #[default]
     Source,
-    Inserted,
-    Deleted,
+    Deleted(u64),
     Actions(u64),
 }
 pub(super) struct Row {
     pub kind: RowKind,
+    /// Display source coordinates, with an empty document anchor for virtual rows.
     pub source: Range<usize>,
     pub lines: Range<usize>,
     pub pieces: Vec<Piece>,
@@ -328,7 +329,7 @@ pub(super) struct Row {
     pub height: f32,
     pub width: f32,
     pub end_of_line: bool,
-    pub labels: [OnceCell<Box<ShapedLine>>; 3],
+    pub labels: [OnceCell<Box<ShapedLine>>; 2],
     pub sign: OnceCell<Box<ShapedLine>>,
     pub diagnostic: std::cell::RefCell<Option<Box<super::paint::DiagnosticCache>>>,
     top: f64,
@@ -341,8 +342,10 @@ impl Row {
             self.labels = Default::default();
         }
         shift_range(&mut self.source, bytes);
-        for piece in &mut self.pieces {
-            shift_range(&mut piece.source, bytes);
+        if self.kind == RowKind::Source {
+            for piece in &mut self.pieces {
+                shift_range(&mut piece.source, bytes);
+            }
         }
     }
 
@@ -405,12 +408,8 @@ impl Group {
         }
     }
 
-    fn source_rows(&self) -> &[Row] {
-        &self.rows[..self.rows.partition_point(|r| r.kind == RowKind::Source)]
-    }
-
     fn row(&self, offset: usize, upstream: bool) -> &Row {
-        let rows = self.source_rows();
+        let rows = &self.rows;
         let i = rows.partition_point(|r| {
             r.source.start < offset || (!upstream && r.source.start == offset)
         });
@@ -699,7 +698,7 @@ impl SourceProjection {
 
     /// A conflicting edit can remove virtual review rows anchored much
     /// farther down the document than the edited line.
-    pub fn forget_proposal(&mut self, text: &Rope, offset: usize) {
+    pub fn forget_review(&mut self, text: &Rope, offset: usize) {
         if self.dirty || self.tree.total().lines != text.lines_len() {
             return;
         }
@@ -808,7 +807,7 @@ impl SourceProjection {
                 .skip(index)
                 .find_map(|(g, top)| {
                     let y = y - top - g.review.prefix_height();
-                    let rows = g.source_rows();
+                    let rows = &g.rows;
                     rows.get(rows.partition_point(|row| row.top + f64::from(row.height) <= y))
                 })
         } else {
@@ -819,7 +818,7 @@ impl SourceProjection {
                 .rev()
                 .find_map(|(g, top)| {
                     let y = y - top - g.review.prefix_height();
-                    let rows = g.source_rows();
+                    let rows = &g.rows;
                     rows.partition_point(|row| row.top <= y)
                         .checked_sub(1)
                         .and_then(|i| rows.get(i))

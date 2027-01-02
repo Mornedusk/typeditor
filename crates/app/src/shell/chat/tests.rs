@@ -3154,7 +3154,7 @@ fn ai_review_regression_reloading_disk_restores_hidden_inline_hunk() {
     v.update(|w, cx| {
         editor.update(cx, |e, cx| {
             assert_eq!(e.snapshot(), AFTER);
-            assert!(e.insert_text(Some(0.."MainAfter".len()), "LocalDraft", w, cx));
+            assert!(e.insert_text(Some(0.."MainAfter".len()), "MainBefore", w, cx));
         });
     });
     wait_for_chat_peer(&mut v, &shell, "local edit hides the main hunk", |s| {
@@ -3190,7 +3190,7 @@ fn ai_review_regression_concurrent_save_preserves_ai_overwrite_on_retry() {
 fn assert_ai_overwrite_after_editor_save(concurrent_save: bool) {
     use std::fs;
 
-    const BASELINE: &str = "EditorPrelude\n\nBeforeAgent";
+    const BASELINE: &str = "BeforeAgent";
     const SAVED: &str = "EditorPrelude\n\nFirstAgentEdit";
     const LATER: &str = "EditorPrelude\n\nLaterAgentEdit";
     let _lane = WORKFLOW.lock();
@@ -3253,7 +3253,9 @@ fn assert_ai_overwrite_after_editor_save(concurrent_save: bool) {
         assert_eq!(row.current.as_ref(), LATER);
         assert_eq!(row.hunks.len(), 1);
         assert!(row.current[row.hunks[0].current_utf8.clone()].contains("LaterAgentEdit"));
+        assert_eq!(editor.read(cx).snapshot(), SAVED);
     });
+    assert_eq!(fs::read_to_string(&main).unwrap(), LATER);
     app.quit();
 }
 
@@ -3278,11 +3280,8 @@ fn ai_review_regression_ai_write_matching_local_text_uses_disk_baseline() {
     v.update(|_, cx| {
         let s = shell.read(cx);
         let row = &s.session.ai_changes.files[&main];
-        assert_eq!(
-            row.baseline.as_deref(),
-            Some("LocalPrefix\n\nDivider\n\nBeforeAgent")
-        );
-        assert_eq!(row.hunks.len(), 1);
+        assert_eq!(row.baseline.as_deref(), Some(BEFORE));
+        assert_eq!(row.hunks.len(), 2);
     });
 
     std::fs::write(&main, PROJECTED).expect("AI writes the same bytes as the unsaved editor");
@@ -3401,7 +3400,7 @@ fn ai_review_regression_discarded_chapter_edit_does_not_reach_clean_export() {
         let s = shell.read(cx);
         assert!(s.active().unwrap().dirty(cx));
         let row = &s.session.ai_changes.files[&chapter];
-        assert_eq!(row.baseline.as_deref(), Some("DiscardMe\n\n= Nested"));
+        assert_eq!(row.baseline.as_deref(), Some("= Nested"));
         assert_eq!(row.current.as_ref(), "DiscardMe\n\n= Changed");
     });
 
@@ -3494,12 +3493,13 @@ fn ai_review_regression_discarded_chapter_edit_does_not_reach_clean_export() {
 #[::core::prelude::v1::test]
 fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit() {
     use std::fs;
+    use typeditor_editor::view::ReviewHunkAction;
 
-    const INITIAL: &str = "= First AI!";
-    const CHANGED: &str = "= Changed!!";
+    const INITIAL: &str = "Lead\n\n= First AI!";
+    const CHANGED: &str = "Lead\n\n= Changed!!";
     const INSERTION: &str = "LocalKeep\n";
     let _lane = WORKFLOW.lock();
-    let (dir, app, mut v, shell) = project_window("= Nested");
+    let (dir, app, mut v, shell) = project_window("Lead\n\n= Nested");
     let main = project::canonical_or_clean(&dir.0)
         .expect("resolve reload fixture root")
         .join("main.typ");
@@ -3517,7 +3517,7 @@ fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit()
     });
     v.update(|_, cx| {
         let row = &shell.read(cx).session.ai_changes.files[&main];
-        assert_eq!(row.current.as_ref(), "Abandoned\n= First AI!");
+        assert_eq!(row.current.as_ref(), "Abandoned\nLead\n\n= First AI!");
     });
 
     fs::write(&main, CHANGED).expect("write conflicting disk edit");
@@ -3527,7 +3527,7 @@ fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit()
         let tab = s.active().unwrap();
         assert!(tab.dirty(cx) && tab.conflict);
         assert!(s.session.project.as_ref().unwrap().vfs.has_conflict(id));
-        assert_eq!(editor.read(cx).snapshot(), "Abandoned\n= First AI!");
+        assert_eq!(editor.read(cx).snapshot(), "Abandoned\nLead\n\n= First AI!");
     });
     click_chat(&mut v, "reload-disk");
     wait_for_chat_peer(&mut v, &shell, "explicit disk reload", |s| {
@@ -3542,7 +3542,7 @@ fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit()
     });
     v.update(|_, cx| {
         let row = &shell.read(cx).session.ai_changes.files[&main];
-        assert_eq!(row.baseline.as_deref(), Some("= Nested"));
+        assert_eq!(row.baseline.as_deref(), Some("Lead\n\n= Nested"));
         assert_eq!(row.current.as_ref(), CHANGED);
         assert_eq!(row.hunks.len(), 1);
         assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
@@ -3555,29 +3555,197 @@ fn ai_review_regression_reload_disk_rebases_hunk_and_revert_preserves_new_edit()
     v.update(|_, cx| {
         let s = shell.read(cx);
         let row = &s.session.ai_changes.files[&main];
-        assert_eq!(row.current.as_ref(), "LocalKeep\n= Changed!!");
-        assert_eq!(row.baseline.as_deref(), Some("LocalKeep\n= Nested"));
-        assert_eq!(row.hunks.len(), 1);
-        assert_eq!(row.hunks[0].current_utf8, 10..21);
+        assert_eq!(row.current.as_ref(), "LocalKeep\nLead\n\n= Changed!!");
+        assert_eq!(row.baseline.as_deref(), Some("Lead\n\n= Nested"));
+        assert_eq!(row.hunks.len(), 2);
+        assert_eq!(row.hunks[1].current_utf8, 16..27);
         assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
     });
-    click_chat(&mut v, "ai-strip-revert-all");
-    wait_for_chat_peer(&mut v, &shell, "file reverted with local edit", |s| {
-        s.session.ai_changes.files.is_empty()
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            let id = e.applied_diff_hunks()[1].id;
+            assert!(e.review_hunk_action(ReviewHunkAction::Revert(id), w, cx));
+        })
     });
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "AI hunk reverted with local edit intact",
+        |s| !s.ai_review_pending() && s.session.ai_changes.files[&main].hunks.len() == 1,
+    );
     v.update(|_, cx| {
         let s = shell.read(cx);
         let tab = s.active().unwrap();
         assert_eq!(tab.view, editor);
         assert!(tab.dirty(cx) && !tab.conflict);
-        assert_eq!(editor.read(cx).snapshot(), "LocalKeep\n= Nested");
-        assert!(editor.read(cx).applied_diff_hunks().is_empty());
+        assert_eq!(editor.read(cx).snapshot(), "LocalKeep\nLead\n\n= Nested");
+        assert_eq!(editor.read(cx).applied_diff_hunks()[0].current_utf8, 0..10);
         assert_ne!(s.overlay.notice, Some(K::FileChanged));
     });
     assert_eq!(
         fs::read_to_string(main).expect("read main file after revert"),
         CHANGED
     );
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_rapid_tweak_decisions_use_live_bytes_while_scan_is_pending() {
+    use typeditor_editor::view::ReviewHunkAction;
+
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Old alpha\n\nDivider\n\nOld omega\n");
+    let main = project::canonical_or_clean(&dir.0)
+        .unwrap()
+        .join("main.typ");
+    begin_review(&mut v, &shell);
+    let disk = "New alpha\n\nDivider\n\nNew omega\n";
+    std::fs::write(&main, disk).unwrap();
+    rescan_review(&mut v, &shell);
+    let editor = v.update(|_, cx| shell.read(cx).editor().unwrap());
+
+    let (file_id, save_token, first) = v.update(|w, cx| {
+        let (file_id, save_token) = shell.update(cx, |s, _| {
+            let file_id = s.active().unwrap().id;
+            let save_token = s.ai_tab_saving(file_id, Rope::from(disk)).unwrap();
+            (file_id, save_token)
+        });
+        let first = editor.update(cx, |e, cx| {
+            let id = e.applied_diff_hunks()[0].id;
+            assert!(e.insert_text(Some(4..9), "alpha tuned", w, cx));
+            assert!(e.review_hunk_action(ReviewHunkAction::Comment(id), w, cx));
+            id
+        });
+        (file_id, save_token, first)
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert!(shell.read(cx).assistant.review.editor.is_some());
+        assert!(shell.read(cx).ai_review_pending());
+    });
+    v.simulate_keystrokes("o k enter");
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let comments = &shell.read(cx).assistant.review.comments;
+        assert_eq!(comments.len(), 1);
+        assert!(comments[0].anchor.excerpt.contains("\n+ New alpha tuned\n"));
+        editor.update(cx, |e, cx| {
+            assert!(e.review_hunk_action(ReviewHunkAction::Keep(first), w, cx));
+        });
+        shell.update(cx, |s, cx| {
+            s.ai_tab_save_finished(file_id, Some(save_token), false, w, cx);
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "rapid Keep projected", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files[&main].hunks.len() == 1
+    });
+    v.update(|_, cx| {
+        let row = &shell.read(cx).session.ai_changes.files[&main];
+        assert_eq!(
+            row.baseline.as_deref(),
+            Some("New alpha tuned\n\nDivider\n\nOld omega\n")
+        );
+        assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
+    });
+
+    v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.ai_files_changed(w, cx);
+            assert!(s.ai_review_pending());
+        });
+        editor.update(cx, |e, cx| {
+            let hunk = &e.applied_diff_hunks()[0];
+            let (id, start) = (hunk.id, hunk.current_utf8.start);
+            assert!(e.insert_text(Some(start + 4..start + 9), "omega tuned", w, cx));
+            assert!(e.review_hunk_action(ReviewHunkAction::Revert(id), w, cx));
+        });
+    });
+    wait_for_chat_peer(&mut v, &shell, "rapid Revert projected", |s| {
+        !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(&main)
+    });
+    v.update(|_, cx| {
+        let e = editor.read(cx);
+        assert_eq!(e.snapshot(), "New alpha tuned\n\nDivider\n\nOld omega\n");
+        assert!(e.applied_diff_hunks().is_empty());
+    });
+    assert_eq!(std::fs::read_to_string(main).unwrap(), disk);
+    app.quit();
+}
+
+#[::core::prelude::v1::test]
+fn ai_review_delete_all_and_actual_undo_restore_the_published_disk_hunk() {
+    let _lane = WORKFLOW.lock();
+    let (dir, app, mut v, shell) = project_window("Old text");
+    let main = project::canonical_or_clean(&dir.0)
+        .unwrap()
+        .join("main.typ");
+    begin_review(&mut v, &shell);
+    std::fs::write(&main, "New text").unwrap();
+    rescan_review(&mut v, &shell);
+    let (editor, disk_hunk) = v.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.focus_editor(w, cx);
+            let editor = s.editor().unwrap();
+            (
+                editor.clone(),
+                editor.read(cx).applied_diff_hunks()[0].clone(),
+            )
+        })
+    });
+    let undo = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            assert!(e.insert_text(Some(0..8), "", w, cx));
+        })
+    });
+    wait_for_chat_peer(&mut v, &shell, "pure deletion projected", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files[&main].current.is_empty()
+    });
+    v.update(|_, cx| {
+        let s = shell.read(cx);
+        let row = &s.session.ai_changes.files[&main];
+        assert!(!row.deleted);
+        assert_eq!((row.added, row.removed), (0, 1));
+        assert_eq!(row.hunks[0].current_utf8, 0..0);
+        assert_eq!(row.hunks[0].baseline_removed, "Old text");
+        assert_eq!(editor.read(cx).applied_diff_hunks(), row.hunks.as_slice());
+    });
+    v.simulate_keystrokes(undo);
+    wait_for_chat_peer(
+        &mut v,
+        &shell,
+        "disk hunk restored after deletion Undo",
+        |s| {
+            !s.ai_review_pending()
+                && s.session.ai_changes.files[&main].current.as_ref() == "New text"
+        },
+    );
+
+    v.update(|w, cx| {
+        editor.update(cx, |e, cx| {
+            assert_eq!(e.applied_diff_hunks(), std::slice::from_ref(&disk_hunk));
+            assert!(e.insert_text(Some(0..8), "Old text", w, cx));
+        })
+    });
+    wait_for_chat_peer(&mut v, &shell, "last hunk vanished", |s| {
+        !s.ai_review_pending() && !s.session.ai_changes.files.contains_key(&main)
+    });
+    v.update(|_, cx| assert!(editor.read(cx).applied_diff_hunks().is_empty()));
+    v.simulate_keystrokes(undo);
+    wait_for_chat_peer(&mut v, &shell, "disk hunk restored after clean Undo", |s| {
+        !s.ai_review_pending() && s.session.ai_changes.files.contains_key(&main)
+    });
+    v.update(|_, cx| {
+        let e = editor.read(cx);
+        assert_eq!(e.snapshot(), "New text");
+        assert_eq!(e.applied_diff_hunks(), std::slice::from_ref(&disk_hunk));
+    });
+    assert_eq!(std::fs::read_to_string(main).unwrap(), "New text");
     app.quit();
 }
 

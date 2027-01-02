@@ -1,42 +1,59 @@
 use super::*;
 use crate::view::{
-    paint::action_box,
     projection::{Ink, Piece, Row, RowKind},
-    tests::mounted,
+    tests::{applied_hunk, mounted},
 };
 use gpui::{
-    Bounds, Entity, Pixels, Point, ScaledPixels, ScrollDelta, ScrollEvent, TestAppContext, Window,
+    Bounds, Entity, Pixels, ScaledPixels, ScrollDelta, ScrollEvent, VisualTestContext, Window,
     point, px, rgb, size,
 };
-use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
+#[cfg(debug_assertions)]
+use std::time::Duration;
+use typeditor_theme::{
+    contracts::{Locale, ThemeMode},
+    tokens::Theme,
+};
 
-fn hunk(id: u64, current_utf8: Range<usize>, baseline: &str) -> AppliedInlineHunk {
-    AppliedInlineHunk {
-        id,
-        current_utf8,
-        baseline_removed: baseline.into(),
-    }
-}
-
-fn button(
-    app: &TestAppContext,
+fn review_buttons(
+    visual: &mut VisualTestContext,
     editor: &Entity<EditorView>,
     id: u64,
-    index: usize,
-    action: ReviewHunkAction,
-) -> Point<Pixels> {
-    app.read(|cx| {
+) -> [Bounds<Pixels>; 3] {
+    let projected = visual.update(|_, cx| {
         let view = editor.read(cx);
         let (row, top) = view
             .projection
             .rows()
             .find(|(row, _)| row.kind == RowKind::Actions(id))
-            .expect("projected action row");
-        assert_eq!(row.height, 26.);
-        let at = action_box(view.projection.viewport, top, index, 3).center();
-        assert_eq!(view.review_action(at), Some(ReviewControl::Applied(action)));
-        at
-    })
+            .expect("projected action spacer");
+        let viewport = view.projection.viewport;
+        assert_eq!(row.height, 28.);
+        let left = (viewport.right() - px(84.)).max(viewport.left()) + px(2.);
+        [0., 26., 52.].map(|offset| {
+            Bounds::new(
+                point(left + px(offset), top + px(2.)),
+                size(px(24.), px(24.)),
+            )
+        })
+    });
+    #[cfg(debug_assertions)]
+    {
+        let selectors = match id {
+            1 => ["review-keep-1", "review-revert-1", "review-comment-1"],
+            2 => ["review-keep-2", "review-revert-2", "review-comment-2"],
+            3 => ["review-keep-3", "review-revert-3", "review-comment-3"],
+            _ => panic!("unexpected review hunk {id}"),
+        };
+        let actual = selectors.map(|selector| {
+            visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"))
+        });
+        assert_eq!(actual, projected);
+        actual
+    }
+    #[cfg(not(debug_assertions))]
+    projected
 }
 
 #[test]
@@ -47,11 +64,13 @@ fn clicks_comment_revert_and_keep_on_real_review_rows() {
     let mut editor_events = app.events::<EditorEvent, _>(&editor);
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
+            v.set_translator(Arc::new(I18nBundle::builtin(Locale::ZhCn)), cx);
+            v.select(0, 3, false, w, cx);
             v.set_applied_diff(
                 vec![
-                    hunk(3, 11..15, ""),
-                    hunk(1, 3..6, "旧\r\n前"),
-                    hunk(2, 7..7, "缺失\n"),
+                    applied_hunk(source, 3, 11..15, ""),
+                    applied_hunk(source, 1, 3..6, "旧\r\n前"),
+                    applied_hunk(source, 2, 7..7, "缺失\n"),
                 ],
                 w,
                 cx,
@@ -59,12 +78,16 @@ fn clicks_comment_revert_and_keep_on_real_review_rows() {
         });
     });
     visual.run_until_parked();
+    assert!(matches!(
+        editor_events.try_recv().expect("initial selection event"),
+        EditorEvent::SelectionChanged(selection) if selection.head_utf8 == 3
+    ));
     app.read(|cx| {
         let v = editor.read(cx);
         let rows: Vec<_> = v.projection.rows().map(|(row, _)| row.kind).collect();
         assert!(rows.starts_with(&[
-            RowKind::Deleted,
-            RowKind::Deleted,
+            RowKind::Deleted(1),
+            RowKind::Deleted(1),
             RowKind::Source,
             RowKind::Actions(1)
         ]));
@@ -82,15 +105,38 @@ fn clicks_comment_revert_and_keep_on_real_review_rows() {
         }
     });
 
-    let at = button(&app, &editor, 1, 2, ReviewHunkAction::Comment(1));
-    visual.simulate_mouse_move(at, None, Default::default());
-    visual.run_until_parked();
+    let buttons = review_buttons(&mut visual, &editor, 1);
     app.read(|cx| {
-        assert_eq!(
-            editor.read(cx).chrome.action_hover,
-            Some(ReviewControl::Applied(ReviewHunkAction::Comment(1)))
-        );
+        let v = editor.read(cx);
+        let (row, top) = v
+            .projection
+            .rows()
+            .find(|(row, _)| row.kind == RowKind::Actions(1))
+            .expect("projected action spacer");
+        let viewport = v.projection.viewport;
+        assert_eq!(row.height, 28.);
+        assert_eq!(row.labels.len(), 2);
+        assert!(row.labels.iter().all(|label| label.get().is_none()));
+        for button in buttons {
+            assert!(button.left() >= viewport.left() && button.right() <= viewport.right());
+            assert!(button.top() >= top && button.bottom() <= top + px(row.height));
+        }
     });
+    let selection = app.read(|cx| editor.read(cx).selected_range());
+    #[cfg(debug_assertions)]
+    for (button, selector) in
+        buttons
+            .into_iter()
+            .zip(["icon-hint-保留", "icon-hint-还原", "icon-hint-评论"])
+    {
+        assert!(visual.debug_bounds(selector).is_none());
+        visual.simulate_mouse_move(button.center(), None, Default::default());
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(1));
+        visual.run_until_parked();
+        assert!(visual.debug_bounds(selector).is_some(), "{selector}");
+    }
+    let at = buttons[2].center();
     visual.simulate_click(at, Default::default());
     visual.run_until_parked();
     assert_eq!(
@@ -100,11 +146,12 @@ fn clicks_comment_revert_and_keep_on_real_review_rows() {
     app.read(|cx| {
         let v = editor.read(cx);
         assert_eq!(v.applied_diff_hunks().len(), 3);
+        assert_eq!(v.selected_range(), selection);
         assert_eq!(v.snapshot(), source);
     });
     assert!(editor_events.try_recv().is_err());
 
-    let at = button(&app, &editor, 1, 1, ReviewHunkAction::Revert(1));
+    let at = review_buttons(&mut visual, &editor, 1)[1].center();
     visual.simulate_click(at, Default::default());
     visual.run_until_parked();
     assert_eq!(
@@ -138,7 +185,7 @@ fn clicks_comment_revert_and_keep_on_real_review_rows() {
     });
     visual.run_until_parked();
 
-    let at = button(&app, &editor, 2, 1, ReviewHunkAction::Revert(2));
+    let at = review_buttons(&mut visual, &editor, 2)[1].center();
     visual.simulate_click(at, Default::default());
     visual.run_until_parked();
     assert_eq!(
@@ -151,7 +198,7 @@ fn clicks_comment_revert_and_keep_on_real_review_rows() {
         assert_eq!(v.applied_diff_hunks()[0].current_utf8, 18..22);
     });
 
-    let at = button(&app, &editor, 3, 0, ReviewHunkAction::Keep(3));
+    let at = review_buttons(&mut visual, &editor, 3)[0].center();
     visual.simulate_click(at, Default::default());
     visual.run_until_parked();
     assert_eq!(
@@ -178,32 +225,22 @@ fn validates_leases_wraps_navigation_and_suspends_for_ime() {
     let mut actions = app.events::<ReviewHunkAction, _>(&editor);
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
-            v.set_inline_diff(
-                vec![InlineDiffHunk {
-                    id: 99,
-                    replace_utf8: 0..3,
-                    inserted: "x".into(),
-                }],
-                cx,
-            );
-            assert_eq!(v.inline_diff_count(), 1);
             v.set_applied_diff(
                 vec![
-                    hunk(3, 10..10, "EOF anchor"),
-                    hunk(1, 3..5, "outside"),
-                    hunk(2, 7..9, ""),
-                    hunk(4, 1..3, "invalid UTF-8"),
-                    hunk(5, 4..7, "overlap"),
-                    hunk(6, 100..100, "out of bounds"),
-                    hunk(2, 11..11, "duplicate ID"),
-                    hunk(7, 10..10, "duplicate anchor"),
-                    hunk(8, 9..10, "\n"),
-                    hunk(9, Range { start: 13, end: 11 }, "reversed"),
+                    applied_hunk(source, 3, 10..10, "EOF anchor"),
+                    applied_hunk(source, 1, 3..5, "outside"),
+                    applied_hunk(source, 2, 7..9, ""),
+                    applied_hunk(source, 4, 1..3, "invalid UTF-8"),
+                    applied_hunk(source, 5, 4..7, "overlap"),
+                    applied_hunk(source, 6, 100..100, "out of bounds"),
+                    applied_hunk(source, 2, 11..11, "duplicate ID"),
+                    applied_hunk(source, 7, 10..10, "duplicate anchor"),
+                    applied_hunk(source, 8, 9..10, "\n"),
+                    applied_hunk(source, 9, Range { start: 13, end: 11 }, "reversed"),
                 ],
                 w,
                 cx,
             );
-            assert_eq!(v.inline_diff_count(), 0);
             assert_eq!(
                 v.applied_diff_hunks()
                     .iter()
@@ -245,28 +282,18 @@ fn validates_leases_wraps_navigation_and_suspends_for_ime() {
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
             v.cancel_preedit(w, cx);
-            // Insertion within the first range and at the third hunk's
-            // anchor conflicts. The adjacent range stays leased.
-            assert!(v.replace(4..4, "!", None, w, cx));
-            assert_eq!(
-                v.applied_diff_hunks()
-                    .iter()
-                    .map(|h| h.id)
-                    .collect::<Vec<_>>(),
-                [2, 3]
-            );
-            assert!(v.replace(11..11, "文", None, w, cx));
-            assert_eq!(v.applied_diff_hunks()[0].id, 2);
-            assert_eq!(v.keep_all_applied_diff(w, cx), 1);
+            assert_eq!(v.keep_all_applied_diff(w, cx), 3);
             assert_eq!(v.keep_all_applied_diff(w, cx), 0);
             assert!(!v.jump_to_next_review_hunk(false, w, cx));
         });
     });
     visual.run_until_parked();
-    assert_eq!(
-        actions.try_recv().expect("bulk keep"),
-        ReviewHunkAction::Keep(2)
-    );
+    for id in [1, 2, 3] {
+        assert_eq!(
+            actions.try_recv().expect("bulk keep"),
+            ReviewHunkAction::Keep(id)
+        );
+    }
     assert!(actions.try_recv().is_err());
 }
 
@@ -281,8 +308,8 @@ fn bulk_revert_emits_in_source_order_and_undo_keeps_the_gap() {
         editor.update(cx, |v, cx| {
             v.set_applied_diff(
                 vec![
-                    hunk(11, source.len() - 1..source.len(), "乙"),
-                    hunk(10, 0..1, "甲"),
+                    applied_hunk(&source, 11, source.len() - 1..source.len(), "乙"),
+                    applied_hunk(&source, 10, 0..1, "甲"),
                 ],
                 w,
                 cx,
@@ -331,11 +358,12 @@ fn bulk_revert_emits_in_source_order_and_undo_keeps_the_gap() {
 #[test]
 fn large_deleted_baseline_can_seek_to_the_actions() {
     let source = "first\ncurrent\nlast\n";
-    let (app, mut visual, editor) = mounted(source);
+    let (mut app, mut visual, editor) = mounted(source);
+    let mut actions = app.events::<ReviewHunkAction, _>(&editor);
     let baseline = format!("{}last deleted", "文\r\n".repeat(5_000));
     visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
-            v.set_applied_diff(vec![hunk(1, 6..13, &baseline)], w, cx)
+            v.set_applied_diff(vec![applied_hunk(source, 1, 6..13, &baseline)], w, cx)
         });
     });
     visual.run_until_parked();
@@ -343,7 +371,7 @@ fn large_deleted_baseline_can_seek_to_the_actions() {
         let mut rows = v
             .projection
             .rows()
-            .filter(|(r, _)| r.kind == RowKind::Deleted);
+            .filter(|(r, _)| r.kind == RowKind::Deleted(1));
         let (first, _) = rows.next().expect("visible deleted baseline");
         let visible = 1 + rows.count();
         let height = f32::from(v.projection.viewport.size.height);
@@ -362,11 +390,13 @@ fn large_deleted_baseline_can_seek_to_the_actions() {
         let (row, _) = v
             .projection
             .rows()
-            .find(|(r, _)| r.kind == RowKind::Deleted)
+            .find(|(r, _)| r.kind == RowKind::Deleted(1))
             .expect("deleted baseline");
         assert!(v.projection.scroll_metrics().1 >= lines.len() as f64 * f64::from(row.height));
         assert_eq!(v.snapshot(), source);
     });
+    #[cfg(debug_assertions)]
+    assert!(visual.debug_bounds("review-comment-1").is_none());
     visual.update(|_, cx| {
         editor.update(cx, |v, cx| {
             v.projection.scrub(1.);
@@ -382,6 +412,22 @@ fn large_deleted_baseline_can_seek_to_the_actions() {
                 .any(|(r, _)| r.kind == RowKind::Actions(1))
         );
         check_visible(v);
+        assert!(v.projection.scroll_metrics().0 > 0.);
+    });
+    let [_, _, comment] = review_buttons(&mut visual, &editor, 1);
+    let selection = app.read(|cx| editor.read(cx).selected_range());
+    visual.simulate_click(comment.center(), Default::default());
+    visual.run_until_parked();
+    assert_eq!(
+        actions.try_recv().expect("comment after scrolling"),
+        ReviewHunkAction::Comment(1)
+    );
+    assert!(actions.try_recv().is_err());
+    app.read(|cx| {
+        let v = editor.read(cx);
+        assert_eq!(v.selected_range(), selection);
+        assert_eq!(v.snapshot(), source);
+        assert_eq!(v.applied_diff_hunks().len(), 1);
     });
 }
 
@@ -395,7 +441,7 @@ fn lf_only_review_paints_every_wrap_of_the_crlf_line_in_both_themes() {
         visual.update(|w, cx| {
             editor.update(cx, |v, cx| {
                 v.set_theme(&Theme::new(mode), cx);
-                v.set_applied_diff(vec![hunk(1, lf..lf + 1, "")], w, cx);
+                v.set_applied_diff(vec![applied_hunk(&source, 1, lf..lf + 1, "")], w, cx);
             });
         });
         visual.run_until_parked();
@@ -489,7 +535,11 @@ fn applied_review_strikes_trimmed_deleted_ink_and_clip_at_the_viewport() {
             editor.update(cx, |v, cx| {
                 v.set_theme(&Theme::new(mode), cx);
                 v.set_soft_wrap(false, w, cx);
-                v.set_applied_diff(vec![hunk(1, 0.."replacement".len(), baseline)], w, cx);
+                v.set_applied_diff(
+                    vec![applied_hunk(&source, 1, 0.."replacement".len(), baseline)],
+                    w,
+                    cx,
+                );
                 v.projection.scroll(-scroll, 0.);
                 cx.notify();
             });
@@ -509,18 +559,21 @@ fn applied_review_strikes_trimmed_deleted_ink_and_clip_at_the_viewport() {
                 let mut deleted = v
                     .projection
                     .rows()
-                    .filter(|(r, _)| r.kind == RowKind::Deleted);
-                let expected = [
-                    ("\t  ", "obsolete ASCII line"),
-                    ("    ", "title: [螺旋波等离子体模式转化],"),
-                ]
-                .map(|(indent, ink)| {
-                    let row = deleted.next().expect("nonempty deleted row");
-                    let [piece] = row.0.pieces.as_slice() else {
-                        panic!("expected one baseline text piece");
-                    };
-                    strike_bounds(v, row, piece, indent.len()..indent.len() + ink.len())
-                });
+                    .filter(|(r, _)| r.kind == RowKind::Deleted(1));
+                let expected =
+                    ["obsolete ASCII line", "title: [螺旋波等离子体模式转化],"].map(|ink| {
+                        let row = deleted.next().expect("nonempty deleted row");
+                        let start = baseline.find(ink).expect("deleted ink in baseline");
+                        let end = start + ink.len();
+                        let piece = row
+                            .0
+                            .pieces
+                            .iter()
+                            .find(|piece| piece.source.start <= start && end <= piece.source.end)
+                            .expect("text piece containing the deleted ink");
+                        let bytes = start - piece.source.start..end - piece.source.start;
+                        strike_bounds(v, row, piece, bytes)
+                    });
                 assert_eq!(deleted.count(), 2, "whitespace-only and empty deleted rows");
                 let clip_left = v.projection.viewport.left();
                 assert_eq!(expected[1].left() < clip_left, scrolled);
@@ -545,7 +598,11 @@ fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
     let original = visual.update(|w, cx| {
         editor.update(cx, |v, cx| {
             v.set_soft_wrap(true, w, cx);
-            v.set_applied_diff(vec![hunk(1, 0..replacement.len(), &baseline)], w, cx);
+            v.set_applied_diff(
+                vec![applied_hunk(source, 1, 0..replacement.len(), &baseline)],
+                w,
+                cx,
+            );
         });
         w.viewport_size()
     });
@@ -563,7 +620,10 @@ fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
             );
         };
 
-        while rows.peek().is_some_and(|(r, _)| r.kind == RowKind::Deleted) {
+        while rows
+            .peek()
+            .is_some_and(|(r, _)| r.kind == RowKind::Deleted(1))
+        {
             let (row, top) = rows.next().expect("wrapped deletion");
             assert_top(top, expected_top);
             expected_top += px(row.height);
@@ -614,7 +674,7 @@ fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
         assert_top(caret.top(), expected_top);
         let (actions, top) = rows.next().expect("actions after the replacement");
         assert_eq!(actions.kind, RowKind::Actions(1));
-        assert_eq!(actions.height, 26.);
+        assert_eq!(actions.height, 28.);
         assert_top(top, expected_top + px(row.height));
         let (next, next_top) = rows.next().expect("source below the actions");
         assert_eq!(next.kind, RowKind::Source);
@@ -646,15 +706,15 @@ fn applied_review_wraps_the_entire_deleted_paragraph_and_reflows_on_resize() {
         let v = editor.read(cx);
         let mut rows = v.projection.rows();
         let (deleted, top) = rows.next().expect("first unwrapped deletion");
-        assert_eq!(deleted.kind, RowKind::Deleted);
+        assert_eq!(deleted.kind, RowKind::Deleted(1));
         assert!(px(deleted.width) > v.projection.viewport.size.width);
         let (second_deleted, second_top) = rows.next().expect("second unwrapped deletion");
-        assert_eq!(second_deleted.kind, RowKind::Deleted);
+        assert_eq!(second_deleted.kind, RowKind::Deleted(1));
         assert!((f32::from(second_top - top) - deleted.height).abs() < 0.01);
         let (replacement, replacement_top) = rows.next().expect("replacement after deletion");
         assert_eq!(replacement.kind, RowKind::Source);
         assert!((f32::from(replacement_top - second_top) - second_deleted.height).abs() < 0.01);
-        assert!(rows.all(|(r, _)| r.kind != RowKind::Deleted));
+        assert!(rows.all(|(r, _)| !matches!(r.kind, RowKind::Deleted(_))));
     });
 }
 
@@ -668,7 +728,10 @@ fn applied_review_keeps_blank_crlf_and_same_line_hunks_in_order_after_wrapping()
         editor.update(cx, |v, cx| {
             v.set_soft_wrap(true, w, cx);
             v.set_applied_diff(
-                vec![hunk(1, 0..5, &baseline), hunk(2, 6..12, "另一个")],
+                vec![
+                    applied_hunk(source, 1, 0..5, &baseline),
+                    applied_hunk(source, 2, 6..12, "另一个"),
+                ],
                 w,
                 cx,
             );
@@ -680,7 +743,7 @@ fn applied_review_keeps_blank_crlf_and_same_line_hunks_in_order_after_wrapping()
         let rows: Vec<_> = v.projection.rows().collect();
         let deleted = rows
             .iter()
-            .take_while(|(row, _)| row.kind == RowKind::Deleted)
+            .take_while(|(row, _)| matches!(row.kind, RowKind::Deleted(_)))
             .count();
         assert!(
             deleted >= 5,
@@ -703,6 +766,8 @@ fn applied_review_keeps_blank_crlf_and_same_line_hunks_in_order_after_wrapping()
         assert!(rows[deleted - 3].0.pieces.is_empty());
         assert_eq!(text(rows[deleted - 2].0), "尾行");
         assert_eq!(text(rows[deleted - 1].0), "另一个");
+        assert_eq!(rows[deleted - 1].0.kind, RowKind::Deleted(2));
+        assert_eq!(rows[deleted - 1].0.source, 0..0);
         assert_eq!(
             rows[deleted..]
                 .iter()
@@ -728,43 +793,24 @@ fn applied_review_keeps_blank_crlf_and_same_line_hunks_in_order_after_wrapping()
 }
 
 #[test]
-fn proposed_review_strikes_the_source_deletion_in_both_themes() {
-    let plain = "prefix ".len().."prefix obsolete".len();
-    let prefix = "prefix";
+fn pure_deletion_strikes_ink_without_padding_in_both_themes() {
     let leading = "  \t\u{2003}";
     let ink = "obsolete";
     let trailing = "\u{00a0}\t ";
-    let padded = format!("{prefix}{leading}{ink}{trailing}suffix\nnext\n");
-    let start = prefix.len();
-    let ink_start = start + leading.len();
-    let ink_end = ink_start + ink.len();
-    for (source, deletion, inserted, strike) in [
-        (
-            "prefix obsolete suffix\nnext\n",
-            plain.clone(),
-            "replacement",
-            Some(plain),
-        ),
-        (padded.as_str(), start..start + 2, "", None),
-        (padded.as_str(), start + 2..start + 3, "", None),
-        (
-            padded.as_str(),
-            start..ink_end + trailing.len(),
-            "",
-            Some(ink_start..ink_end),
-        ),
-    ] {
+    let padded = format!("{leading}{ink}{trailing}");
+    let source = "previous\nprefix suffix\nnext\n";
+    let line_start = "previous\n".len();
+    let anchor = line_start + "prefix ".len();
+    for baseline in [ink, "  ", "\t", &padded] {
         let (_app, mut visual, editor) = mounted(source);
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            visual.update(|_, cx| {
+            visual.update(|w, cx| {
                 editor.update(cx, |v, cx| {
                     v.set_theme(&Theme::new(mode), cx);
-                    v.set_inline_diff(
-                        vec![InlineDiffHunk {
-                            id: 1,
-                            replace_utf8: deletion.clone(),
-                            inserted: inserted.into(),
-                        }],
+                    v.set_soft_wrap(false, w, cx);
+                    v.set_applied_diff(
+                        vec![applied_hunk(source, 1, anchor..anchor, baseline)],
+                        w,
                         cx,
                     );
                 });
@@ -772,32 +818,35 @@ fn proposed_review_strikes_the_source_deletion_in_both_themes() {
             visual.run_until_parked();
             visual.update(|w, cx| {
                 let v = editor.read(cx);
-                assert_eq!(v.inline_diff_hunks()[0].replace_utf8, deletion);
-                if let Some(strike) = &strike {
-                    let row = v
-                        .projection
-                        .rows()
-                        .find(|(r, _)| r.kind == RowKind::Source && r.lines.start == 0)
-                        .expect("source row under review");
-                    let piece = row
-                        .0
-                        .pieces
-                        .iter()
-                        .find(|p| p.source.start <= strike.start && strike.end <= p.source.end)
-                        .expect("source piece containing the deleted ink");
-                    let bytes = strike.start - piece.source.start..strike.end - piece.source.start;
-                    assert_review_strikes(
-                        w,
-                        v,
-                        &[strike_bounds(v, row, piece, bytes)],
-                        "proposed deletion",
-                    );
-                } else {
-                    assert_review_strikes(w, v, &[], "proposed whitespace-only deletion");
-                }
+                let row = v
+                    .projection
+                    .rows()
+                    .find(|(row, _)| row.kind == RowKind::Deleted(1))
+                    .expect("pure deletion row");
+                assert_eq!(row.0.source, line_start..line_start);
+                let Some(start) = baseline.find(ink) else {
+                    assert_review_strikes(w, v, &[], "whitespace-only deletion");
+                    return;
+                };
+                let end = start + ink.len();
+                let piece = row
+                    .0
+                    .pieces
+                    .iter()
+                    .find(|piece| piece.source.start <= start && end <= piece.source.end)
+                    .expect("baseline piece containing deleted ink");
+                let bytes = start - piece.source.start..end - piece.source.start;
+                assert_review_strikes(
+                    w,
+                    v,
+                    &[strike_bounds(v, row, piece, bytes)],
+                    "pure deletion",
+                );
             });
         }
     }
 }
 
+mod emphasis;
+mod review_bench;
 mod strike;

@@ -1074,34 +1074,6 @@ impl Workbench {
         }
     }
 
-    fn review_controls(&self, count: usize, cx: &mut Cx) -> Div {
-        row()
-            .flex_wrap()
-            .gap(px(8.))
-            .text_size(px(12.))
-            .text_color(rgb(self.ui().text_secondary))
-            .child(icon("diff", 14., self.ui().text_secondary))
-            .child(format!("{} · {count}", self.t(K::PreviewDiff)))
-            .child(
-                self.action("accept-all", self.t(K::AcceptAll), false, cx, |s, w, cx| {
-                    if let Some(e) = s.editor() {
-                        e.update(cx, |e, cx| e.accept_all_diff_hunks(w, cx));
-                        cx.notify();
-                    }
-                })
-                .debug_selector(|| "accept-all".into()),
-            )
-            .child(
-                self.action("reject-all", self.t(K::RejectAll), false, cx, |s, _, cx| {
-                    if let Some(e) = s.editor() {
-                        e.update(cx, |e, cx| e.reject_all_diff_hunks(cx));
-                        cx.notify();
-                    }
-                })
-                .debug_selector(|| "reject-all".into()),
-            )
-    }
-
     pub(super) fn ambient_strip(&self) -> Stateful<Div> {
         let cycle = self.motion.ai_ambient;
         let text = self.t(if self.assistant.chat.cancelling() {
@@ -1274,7 +1246,6 @@ impl Workbench {
             })
     }
     fn assistant_thread(&self, cx: &mut Cx) -> Stateful<Div> {
-        let count = self.motion.review_count;
         col()
             .id("assistant-thread")
             .debug_selector(|| "assistant-thread".into())
@@ -1282,20 +1253,6 @@ impl Workbench {
             .min_h_0()
             .overflow_hidden()
             .child(div().flex_1().min_h_0().child(self.conversation(cx)))
-            .when(count > 0, |d| {
-                d.child(surface::interactive(
-                    col()
-                        .child(self.review_controls(count, cx))
-                        .children(self.diff_comments(cx))
-                        .relative()
-                        .opacity(self.motion.ai_diff_review.value())
-                        .top(px(motion::offset(
-                            typeditor_theme::contracts::MotionKind::Popover,
-                            self.motion.ai_diff_review,
-                        ))),
-                    self.motion.ai_diff_review.target() > 0.,
-                ))
-            })
     }
     pub(super) fn notify_assistant(&self, cx: &mut Cx) {
         App::notify(cx, self.assistant_view.entity_id());

@@ -93,18 +93,24 @@ fn groups_adjacent_changes_and_keeps_equal_lines_outside_hunks() {
                 baseline_removed: "A\rB\r\n".to_owned(),
                 added_lines: 1,
                 removed_lines: 2,
+                removed_emphasis: std::iter::once(0..1).collect(),
+                added_emphasis: std::iter::once(0..1).collect(),
             },
             AppliedDiffHunk {
                 current_utf8: 13..13,
                 baseline_removed: "remove\r".to_owned(),
                 added_lines: 0,
                 removed_lines: 1,
+                removed_emphasis: Vec::new(),
+                added_emphasis: Vec::new(),
             },
             AppliedDiffHunk {
                 current_utf8: 18..23,
                 baseline_removed: "last".to_owned(),
                 added_lines: 1,
                 removed_lines: 1,
+                removed_emphasis: Vec::new(),
+                added_emphasis: std::iter::once(4..5).collect(),
             },
         ]
     );
@@ -151,6 +157,8 @@ fn pure_insertion_preserves_the_unterminated_suffix() {
             baseline_removed: String::new(),
             added_lines: 1,
             removed_lines: 0,
+            removed_emphasis: Vec::new(),
+            added_emphasis: Vec::new(),
         }]
     );
     assert_eq!(revert(new, &hunks), old);
@@ -179,6 +187,8 @@ fn expired_search_uses_exact_fallbacks() {
             baseline_removed: "lefté\rkeep\nendold\r\n".to_owned(),
             added_lines: 3,
             removed_lines: 3,
+            removed_emphasis: Vec::new(),
+            added_emphasis: Vec::new(),
         }]
     );
     assert_eq!(revert(new, &hunks), old);
@@ -191,7 +201,82 @@ fn expired_search_uses_exact_fallbacks() {
             baseline_removed: "deleted".to_owned(),
             added_lines: 0,
             removed_lines: 1,
+            removed_emphasis: Vec::new(),
+            added_emphasis: Vec::new(),
         }]
+    );
+}
+
+#[test]
+fn inline_emphasis_keeps_equal_cjk_words_and_typst_symbols_between_runs() {
+    let old = "甲乙 café $x+y$\r\nkeep\r\nleft 中\r\n";
+    let new = "甲丙 thé $x-y$\r\ninsert only\r\nkeep\r\nleft 文\r\n";
+    let deadline = Instant::now() + SEARCH_BUDGET;
+    let (removed, added) = inline_emphasis_until(old, new, deadline);
+    assert_eq!(removed, [3..6, 7..12, 15..16, 31..34]);
+    assert_eq!(added, [3..6, 7..11, 14..15, 43..46]);
+    assert_eq!(
+        removed
+            .iter()
+            .map(|range| &old[range.clone()])
+            .collect::<Vec<_>>(),
+        ["乙", "café", "+", "中"]
+    );
+    assert_eq!(
+        added
+            .iter()
+            .map(|range| &new[range.clone()])
+            .collect::<Vec<_>>(),
+        ["丙", "thé", "-", "文"]
+    );
+}
+
+#[test]
+fn inline_emphasis_caps_combined_bytes_and_lines() {
+    let prefix = "a".repeat(MAX_EMPHASIS_BYTES / 2 - 2);
+    let mut old = format!("{prefix} +");
+    let new = format!("{prefix} -");
+    let deadline = Instant::now() + SEARCH_BUDGET;
+    let end = old.len();
+    assert_eq!(
+        inline_emphasis_until(&old, &new, deadline),
+        (
+            std::iter::once(end - 1..end).collect(),
+            std::iter::once(end - 1..end).collect(),
+        )
+    );
+    old.push('!');
+    assert_eq!(
+        inline_emphasis_until(&old, &new, deadline),
+        Emphasis::default()
+    );
+
+    let prefix = "keep\r\n".repeat(MAX_EMPHASIS_LINES / 2 - 1);
+    let mut old = format!("{prefix}甲");
+    let new = format!("{prefix}乙");
+    let start = prefix.len();
+    assert_eq!(
+        inline_emphasis_until(&old, &new, deadline),
+        (
+            std::iter::once(start..start + 3).collect(),
+            std::iter::once(start..start + 3).collect(),
+        )
+    );
+    old.push_str("\r\n!");
+    assert_eq!(
+        inline_emphasis_until(&old, &new, deadline),
+        Emphasis::default()
+    );
+}
+
+#[test]
+fn inline_emphasis_falls_back_for_one_sided_hunks_line_endings_and_expired_search() {
+    for (old, new) in [("", "foo"), ("bar", ""), ("a\r\n", "a\n"), ("same", "same")] {
+        assert_eq!(inline_emphasis(old, new), Emphasis::default());
+    }
+    assert_eq!(
+        inline_emphasis_until("foo", "bar", Instant::now()),
+        Emphasis::default()
     );
 }
 

@@ -1,5 +1,8 @@
 use super::*;
-use crate::view::{projection::RowKind, tests::mounted};
+use crate::view::{
+    projection::RowKind,
+    tests::{applied_hunk, mounted},
+};
 use gpui::{Entity, VisualTestContext, point, px, rgb, solid_background};
 use typeditor_theme::{contracts::ThemeMode, tokens::Theme};
 
@@ -68,16 +71,9 @@ fn assert_gutter(
                 .find(|(row, _)| row.kind == RowKind::Actions(id));
             assert_eq!(action.is_some(), visible);
             if let Some((row, _)) = action {
-                for (label, key) in
-                    row.labels
-                        .iter()
-                        .zip([TextKey::AiKeep, TextKey::AiRevert, TextKey::AiComment])
-                {
-                    assert_eq!(
-                        label.get().expect("painted action label").text.as_str(),
-                        v.strings.text(key),
-                    );
-                }
+                assert_eq!(row.height, 28.);
+                assert_eq!(row.labels.len(), 2);
+                assert!(row.labels.iter().all(|label| label.get().is_none()));
             }
         }
     });
@@ -86,21 +82,23 @@ fn assert_gutter(
 #[test]
 fn applied_gutter_reuses_the_right_number_style_in_both_themes() {
     let source = "caret\none\ntwo\nthree\nfour\nfive\nfollowing\nsentinel\n";
-    let lease = AppliedInlineHunk {
-        id: 1,
-        current_utf8: "caret\n".len()..source.find("following").expect("following line"),
-        baseline_removed: "old\nolder\nthird\nfourth\nfifth\n".into(),
-    };
-    let sentinel = AppliedInlineHunk {
-        id: 2,
-        current_utf8: source.find("sentinel").expect("sentinel line")..source.len(),
-        baseline_removed: String::new(),
-    };
+    let lease = applied_hunk(
+        source,
+        1,
+        "caret\n".len()..source.find("following").expect("following line"),
+        "old\nolder\nthird\nfourth\nfifth\n",
+    );
+    let sentinel = applied_hunk(
+        source,
+        2,
+        source.find("sentinel").expect("sentinel line")..source.len(),
+        "",
+    );
     enum Transition {
         Apply,
         Clear,
         Keep,
-        Conflict,
+        Edit,
         Revert,
     }
     for mode in [ThemeMode::Light, ThemeMode::Dark] {
@@ -108,7 +106,7 @@ fn applied_gutter_reuses_the_right_number_style_in_both_themes() {
             Transition::Apply,
             Transition::Clear,
             Transition::Keep,
-            Transition::Conflict,
+            Transition::Edit,
             Transition::Revert,
         ] {
             let entering = matches!(transition, Transition::Apply);
@@ -138,7 +136,7 @@ fn applied_gutter_reuses_the_right_number_style_in_both_themes() {
                     Transition::Keep => {
                         assert!(v.review_hunk_action(ReviewHunkAction::Keep(lease.id), w, cx));
                     }
-                    Transition::Conflict => {
+                    Transition::Edit => {
                         let start = lease.current_utf8.start;
                         assert!(v.replace(start..start + 1, "O", Some((0, 0)), w, cx));
                     }
@@ -155,7 +153,7 @@ fn applied_gutter_reuses_the_right_number_style_in_both_themes() {
             assert_gutter(
                 &mut visual,
                 &editor,
-                entering,
+                entering || matches!(transition, Transition::Edit),
                 retains_interior.then_some([true, true]),
             );
         }

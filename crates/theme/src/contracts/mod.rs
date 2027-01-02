@@ -95,8 +95,12 @@ pub struct SurfaceTokens {
     /// Shared by the preview beacon and editor pulse for bidirectional jumps.
     pub jump_beacon: Rgb,
     pub diff_inserted: Rgb,
+    /// Changed byte runs within inserted lines.
+    pub diff_inserted_emphasis: Rgb,
     /// Removed text uses the low-saturation red conflict surface.
     pub diff_deleted: Rgb,
+    /// Changed byte runs within removed lines.
+    pub diff_deleted_emphasis: Rgb,
     /// Composited over the editor background, including the light overlay.
     pub inlay_bg: Rgb,
     pub inlay_fg: Rgb,
@@ -191,7 +195,9 @@ impl ThemeMode {
                 selection_fg: 0xDFE1E5,
                 jump_beacon: 0xFF5A36,
                 diff_inserted: 0x294436,
+                diff_inserted_emphasis: 0x153D29,
                 diff_deleted: 0x45302B,
+                diff_deleted_emphasis: 0x58231E,
                 inlay_bg: 0x252830,
                 inlay_fg: 0xA2A5AA,
                 gutter_line_number: self.text_muted(),
@@ -228,7 +234,9 @@ impl ThemeMode {
                 selection_fg: 0x000000,
                 jump_beacon: 0xE5481F,
                 diff_inserted: 0xBEE6BE,
+                diff_inserted_emphasis: 0xA9DFAB,
                 diff_deleted: 0xFFD5CC,
+                diff_deleted_emphasis: 0xFFC4B8,
                 inlay_bg: 0xEDEDED,
                 inlay_fg: 0x696B71,
                 gutter_line_number: self.text_muted(),

@@ -43,6 +43,7 @@ Serde 仅在导入时接受旧键 `BuildLog` 和 `RevealPreview`，分别解析�
 | `selection_bg` / `selection_fg` | #2A4371 / #DFE1E5 | #E3EBFE / #000000 |
 | `inlay_bg` / `inlay_fg` | #252830 / #A2A5AA | #EDEDED / #696B71 |
 | `diff_inserted` / `diff_deleted` | #294436 / #45302B | #BEE6BE / #FFD5CC |
+| `diff_inserted_emphasis` / `diff_deleted_emphasis` | #153D29 / #58231E | #A9DFAB / #FFC4B8 |
 | `jump_beacon`（双向跳转） | #FF5A36 | #E5481F |
 | `primary` / `primary_hover` / `primary_pressed` | #3062C6 / #2856AD / #224A97 | #3062C6 / #2856AD / #224A97 |
 | `primary_border` / `primary_button_fg` | #A2C3FF / #FFFFFF | `None` / #FFFFFF |
@@ -54,6 +55,7 @@ Serde 仅在导入时接受旧键 `BuildLog` 和 `RevealPreview`，分别解析�
 - 可聚焦控件统一使用 `selected_bg()`，取 `bg_sidebar` 为底，深浅主题分别为 #262B34 / #DAE2EC。侧栏选中行、活动标签页、活动栏、标题栏开关、设置主从列表、预览工具栏与缩放预设共用此色。焦点实线同时与内侧选中底色、外侧宿主保持至少 3.20:1 的对比度。
 - 深色主按钮在静止、悬停、按下和键盘聚焦时均保留 1 px 的 `primary_border` 内描边。聚焦时叠加外侧光晕。
 - `hover_surface(host)` 在 `popup_bg` 或 `bg_elevated` 上返回 `bg_editor`，其他宿主返回 `bg_elevated`。
+- 行内审查在增删行上铺对应的差异底色，成对行中的变更片段叠加更深的 `diff_inserted_emphasis` 或 `diff_deleted_emphasis`。四种差异底色均须与全部语法墨色和删除线的 `diagnostic_error` 达到 4.5:1。
 
 ## 语义色与用色范围
 
@@ -97,6 +99,7 @@ Text、Strong、MathVariable、Raw 用 `text_primary`，Comment 用 `text_muted`
 | 被测组合 | 最低对比度 |
 |---|---|
 | 正文、次级文字、弱化文字、语法墨色、语义图标与各自测试背景，嵌入提示前景与底色，主按钮文字与三态填充，项目首字母与五种填充 | 4.5:1 |
+| 行内审查图标与工具栏的静止、悬停、按下底色 | 4.5:1 |
 | 活动拖柄、复选框边线与输入底色、状态强调色、品牌强调色、合成后的静态滚动条滑块、主按钮外缘与宿主（浅色用填充，深色另测边线与填充） | 3.0:1 |
 | 焦点实线与选中控件内侧填充、外侧宿主、输入框及组合框材质 | 3.20:1 |
 | HUD 图例和分段与 `popup_bg`（`perf_hud.rs`） | 4.5:1 |

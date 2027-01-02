@@ -3,9 +3,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use similar::{DiffTag, DiffableStr, TextDiff};
+use similar::{Algorithm, DiffTag, DiffableStr, TextDiff, capture_diff_slices_deadline};
 
 const SEARCH_BUDGET: Duration = Duration::from_millis(250);
+// Use only the slack between the 3.5 ms UI target and a 240 Hz frame.
+const EMPHASIS_BUDGET: Duration = Duration::from_micros(1_000_000 / 240 - 3_500);
+const MAX_EMPHASIS_LINES: usize = 64;
+/// Maximum combined UTF-8 byte length accepted by `inline_emphasis`.
+pub const MAX_EMPHASIS_BYTES: usize = 16 * 1024;
+
+type Emphasis = (Vec<Range<usize>>, Vec<Range<usize>>);
 
 /// A replacement at UTF-8 byte offsets in the original text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +29,10 @@ pub struct AppliedDiffHunk {
     pub baseline_removed: String,
     pub added_lines: usize,
     pub removed_lines: usize,
+    /// UTF-8 byte ranges relative to `baseline_removed`.
+    pub removed_emphasis: Vec<Range<usize>>,
+    /// UTF-8 byte ranges relative to the start of `current_utf8`.
+    pub added_emphasis: Vec<Range<usize>>,
 }
 
 /// Find disjoint replacements in ascending byte order. Apply them in reverse
@@ -83,13 +94,176 @@ fn applied_hunks_until(baseline: &str, current: &str, deadline: Instant) -> Vec<
     });
     changes
         .into_iter()
-        .map(|change| AppliedDiffHunk {
-            baseline_removed: baseline[change.old].to_owned(),
-            current_utf8: change.new,
-            added_lines: change.added_lines,
-            removed_lines: change.removed_lines,
+        .map(|change| {
+            let removed = &baseline[change.old];
+            let added = &current[change.new.clone()];
+            let emphasis_deadline = deadline.min(Instant::now() + EMPHASIS_BUDGET);
+            let (removed_emphasis, added_emphasis) =
+                inline_emphasis_until(removed, added, emphasis_deadline);
+            AppliedDiffHunk {
+                baseline_removed: removed.to_owned(),
+                current_utf8: change.new,
+                added_lines: change.added_lines,
+                removed_lines: change.removed_lines,
+                removed_emphasis,
+                added_emphasis,
+            }
         })
         .collect()
+}
+
+/// Find disjoint changed runs within paired lines, in UTF-8 byte offsets
+/// relative to each input. Unpaired lines and line endings use the line fill.
+/// Oversized inputs and expired searches return two empty vectors.
+pub fn inline_emphasis(removed: &str, added: &str) -> Emphasis {
+    inline_emphasis_until(removed, added, Instant::now() + EMPHASIS_BUDGET)
+}
+
+fn inline_emphasis_until(removed: &str, added: &str, deadline: Instant) -> Emphasis {
+    if removed.is_empty()
+        || added.is_empty()
+        || removed.len().saturating_add(added.len()) > MAX_EMPHASIS_BYTES
+        || Instant::now() >= deadline
+    {
+        return Emphasis::default();
+    }
+
+    let mut old_lines = emphasis_lines(removed).peekable();
+    let mut new_lines = emphasis_lines(added).peekable();
+    let (Some(old_first), Some(new_first)) = (old_lines.next(), new_lines.next()) else {
+        return Emphasis::default();
+    };
+    let mut emphasis = Emphasis::default();
+    if old_lines.peek().is_none() && new_lines.peek().is_none() {
+        return if emphasize_line_pair(&mut emphasis, old_first, new_first, 0, 0, deadline) {
+            emphasis
+        } else {
+            Emphasis::default()
+        };
+    }
+
+    let old_lines: Vec<_> = std::iter::once(old_first)
+        .chain(old_lines)
+        .take(MAX_EMPHASIS_LINES)
+        .collect();
+    let new_limit = MAX_EMPHASIS_LINES + 1 - old_lines.len();
+    let new_lines: Vec<_> = std::iter::once(new_first)
+        .chain(new_lines)
+        .take(new_limit)
+        .collect();
+    if old_lines.len() + new_lines.len() > MAX_EMPHASIS_LINES || Instant::now() >= deadline {
+        return Emphasis::default();
+    }
+    let line_ops =
+        capture_diff_slices_deadline(Algorithm::Myers, &old_lines, &new_lines, Some(deadline));
+    let mut old_offset = 0;
+    let mut new_offset = 0;
+    for op in line_ops {
+        let old = &old_lines[op.old_range()];
+        let new = &new_lines[op.new_range()];
+        if op.tag() == DiffTag::Replace {
+            let mut old_base = old_offset;
+            let mut new_base = new_offset;
+            for (old_line, new_line) in old.iter().zip(new) {
+                if !emphasize_line_pair(
+                    &mut emphasis,
+                    old_line,
+                    new_line,
+                    old_base,
+                    new_base,
+                    deadline,
+                ) {
+                    return Emphasis::default();
+                }
+                old_base += old_line.len();
+                new_base += new_line.len();
+            }
+        }
+        old_offset = span_bytes(old_offset, old).end;
+        new_offset = span_bytes(new_offset, new).end;
+    }
+    if Instant::now() >= deadline {
+        return Emphasis::default();
+    }
+    emphasis
+}
+
+fn emphasis_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        // Match Similar's exact line boundaries, including bare CR and CRLF.
+        let end = text.find(['\r', '\n']).map_or(text.len(), |index| {
+            index + 1 + usize::from(text[index..].starts_with("\r\n"))
+        });
+        let (line, rest) = text.split_at(end);
+        text = rest;
+        Some(line)
+    })
+}
+
+fn emphasize_line_pair(
+    emphasis: &mut Emphasis,
+    old: &str,
+    new: &str,
+    mut old_pos: usize,
+    mut new_pos: usize,
+    deadline: Instant,
+) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let old = old.trim_end_matches(['\r', '\n']);
+    let new = new.trim_end_matches(['\r', '\n']);
+    if old == new {
+        return Instant::now() < deadline;
+    }
+    let old = inline_tokens(old);
+    let new = inline_tokens(new);
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let ops = capture_diff_slices_deadline(Algorithm::Myers, &old, &new, Some(deadline));
+    if Instant::now() >= deadline {
+        return false;
+    }
+    for op in ops {
+        let old_span = span_bytes(old_pos, &old[op.old_range()]);
+        let new_span = span_bytes(new_pos, &new[op.new_range()]);
+        old_pos = old_span.end;
+        new_pos = new_span.end;
+        if op.tag() != DiffTag::Equal {
+            emphasis
+                .0
+                .extend((!old_span.is_empty()).then_some(old_span));
+            emphasis
+                .1
+                .extend((!new_span.is_empty()).then_some(new_span));
+        }
+    }
+    Instant::now() < deadline
+}
+
+fn inline_tokens(line: &str) -> Vec<&str> {
+    fn word_char(ch: char) -> bool {
+        ch.is_ascii_alphanumeric()
+            || (ch.is_alphabetic()
+                && matches!(ch, '\u{00c0}'..='\u{024f}' | '\u{1e00}'..='\u{1eff}'))
+    }
+
+    let mut chars = line.char_indices().peekable();
+    let mut tokens = Vec::new();
+    while let Some((start, ch)) = chars.next() {
+        // Latin words stay intact. CJK, whitespace and Typst punctuation
+        // use individual scalars so surrounding text can stay unmarked.
+        if word_char(ch) {
+            while chars.next_if(|&(_, next)| word_char(next)).is_some() {}
+        }
+        let end = chars.peek().map_or(line.len(), |&(offset, _)| offset);
+        tokens.push(&line[start..end]);
+    }
+    tokens
 }
 
 pub(crate) fn trim_equal_bytes(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
@@ -147,8 +321,8 @@ fn line_changes<'a>(
         let last = run[run.len() - 1];
         let old = &diff.old_slices()[first.old_range().start..last.old_range().end];
         let new = &diff.new_slices()[first.new_range().start..last.new_range().end];
-        let old_bytes = line_bytes(old_offset, old);
-        let new_bytes = line_bytes(new_offset, new);
+        let old_bytes = span_bytes(old_offset, old);
+        let new_bytes = span_bytes(new_offset, new);
         old_offset = old_bytes.end;
         new_offset = new_bytes.end;
         if first.tag() != DiffTag::Equal {
@@ -171,19 +345,19 @@ fn line_fallback(old: &[&str], new: &[&str]) -> LineChange {
         .zip(new[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    let start = line_bytes(0, &old[..prefix]).end;
+    let start = span_bytes(0, &old[..prefix]).end;
     let old = &old[prefix..old.len() - suffix];
     let new = &new[prefix..new.len() - suffix];
     LineChange {
-        old: line_bytes(start, old),
-        new: line_bytes(start, new),
+        old: span_bytes(start, old),
+        new: span_bytes(start, new),
         removed_lines: old.len(),
         added_lines: new.len(),
     }
 }
 
-fn line_bytes(start: usize, lines: &[&str]) -> Range<usize> {
-    start..start + lines.iter().map(|line| line.len()).sum::<usize>()
+fn span_bytes(start: usize, slices: &[&str]) -> Range<usize> {
+    start..start + slices.iter().map(|slice| slice.len()).sum::<usize>()
 }
 
 #[cfg(test)]

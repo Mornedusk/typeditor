@@ -575,7 +575,9 @@ impl<'a> Shaper<'a> {
         // Repeated chunks (for example CJK filler text) can share their
         // advances even when they enter the row at different x positions.
         let mut cached: Option<(&str, Wrap)> = None;
-        deleted_runs(text, |at, run, cluster| {
+        deleted_runs(text, |bytes, run| {
+            let at = bytes.start;
+            let cluster = bytes.len() != run.len();
             if run == "\t" || cluster {
                 let width = if cluster {
                     f32::from(self.shape(run, base).width).max(1.)
@@ -627,32 +629,39 @@ impl<'a> Shaper<'a> {
         });
     }
 
-    pub(super) fn deleted_ink(&self, text: &str, mut emit: impl FnMut(Ink, f32)) {
+    pub(super) fn deleted_ink(&self, text: &str, mut emit: impl FnMut(Range<usize>, Ink, f32)) {
         let base = self.text.len();
-        if self.limit.is_finite() {
-            let mut pen = 0.;
-            deleted_runs(text, |_, run, cluster| {
-                if run == "\t" {
-                    let width = self.tab_advance(pen);
-                    pen += width;
-                    emit(Ink::Tab, width);
-                } else {
-                    let line = self.shape(run, base);
-                    let width = f32::from(line.width);
-                    let width = if cluster { width.max(1.) } else { width };
-                    pen += width;
-                    emit(Ink::Text(Box::new(line), Carets::default()), width);
-                }
-            });
-        } else if !text.is_empty() {
+        let text = if self.limit.is_finite() {
+            text
+        } else {
             // A baseline line without wrapping keeps its clipped fast path.
             let visible = (f32::from(self.viewport.size.width) / self.advance).ceil() as usize;
             let cap = (visible * 4 + MAX_CLUSTER).min(band::MAX_RUN);
-            let clip = text.floor_char_boundary(cap.min(text.len()));
-            let line = self.shape(&text[..clip], base);
-            let width = f32::from(line.width);
-            emit(Ink::Text(Box::new(line), Carets::default()), width);
-        }
+            &text[..text.floor_char_boundary(cap.min(text.len()))]
+        };
+        let mut pen = 0.;
+        deleted_runs(text, |bytes, run| {
+            let (ink, width) = if run == "\t" {
+                (Ink::Tab, self.tab_advance(pen))
+            } else {
+                let line = self.shape(run, base);
+                let mut width = f32::from(line.width);
+                let stops = if bytes.len() == run.len() {
+                    Carets::new(&line)
+                } else {
+                    // The bounded sample represents the entire grapheme.
+                    width = width.max(1.);
+                    Carets(vec![Cluster {
+                        bytes: 0..bytes.len(),
+                        start: 0.,
+                        end: width,
+                    }])
+                };
+                (Ink::Text(Box::new(line), stops), width)
+            };
+            pen += width;
+            emit(bytes, ink, width);
+        });
     }
 
     fn tab_advance(&self, pen: f32) -> f32 {
@@ -703,18 +712,6 @@ impl<'a> Shaper<'a> {
             row.end_of_line = end == crate::view::text::line_end(self.text, lines.end - 1);
         }
         let group_start = self.text.line_start_offset(lines.start);
-        if let Some(review) = self.review
-            && (tail == 0 || !wrapped)
-        {
-            let next = self.text.line_start_offset(lines.end);
-            for h in review.touching(group_start..next) {
-                let range = &h.replace_utf8;
-                let last = range.end.saturating_sub(usize::from(!range.is_empty()));
-                if last >= group_start && (last < next || lines.end == self.text.lines_len()) {
-                    layout.proposal(h, crate::view::text::line_end(self.text, lines.end - 1));
-                }
-            }
-        }
         let skipped = if wrapped {
             (origin / f64::from(self.step)).round() as usize
         } else {
@@ -812,7 +809,7 @@ fn deleted_boundary(text: &str, byte: usize) -> Option<usize> {
 
 // Shape at most one source-sized run at a time. An exceptional grapheme
 // occupies one slot and uses the same bounded sample as a source cluster.
-fn deleted_runs<'a>(text: &'a str, mut emit: impl FnMut(usize, &'a str, bool)) {
+fn deleted_runs<'a>(text: &'a str, mut emit: impl FnMut(Range<usize>, &'a str)) {
     if text.len() <= MAX_CLUSTER {
         deleted_text_runs(text, 0, &mut emit);
         return;
@@ -830,7 +827,7 @@ fn deleted_runs<'a>(text: &'a str, mut emit: impl FnMut(usize, &'a str, bool)) {
                 .char_indices()
                 .nth(8)
                 .map_or(grapheme.len(), |(i, _)| i);
-            emit(at, &grapheme[..sample_end], true);
+            emit(at..end, &grapheme[..sample_end]);
             start = end;
         }
     }
@@ -842,16 +839,16 @@ fn deleted_runs<'a>(text: &'a str, mut emit: impl FnMut(usize, &'a str, bool)) {
 fn deleted_text_runs<'a>(
     text: &'a str,
     mut at: usize,
-    emit: &mut impl FnMut(usize, &'a str, bool),
+    emit: &mut impl FnMut(Range<usize>, &'a str),
 ) {
     for run in text.split_inclusive('\t') {
         if let Some(prefix) = run.strip_suffix('\t') {
             if !prefix.is_empty() {
-                emit(at, prefix, false);
+                emit(at..at + prefix.len(), prefix);
             }
-            emit(at + prefix.len(), "\t", false);
+            emit(at + prefix.len()..at + run.len(), "\t");
         } else {
-            emit(at, run, false);
+            emit(at..at + run.len(), run);
         }
         at += run.len();
     }
@@ -904,38 +901,6 @@ impl Builder<'_> {
         if !self.pieces.is_empty() && self.pen + width > self.shape.limit {
             self.finish();
         }
-    }
-
-    fn proposal(&mut self, h: &super::super::InlineDiffHunk, anchor: usize) {
-        // Reuse grapheme wrapping but keep virtual lines outside the caret index.
-        let first = self.rows.len();
-        for line in h.inserted.lines() {
-            self.fragment(line, self.shape.text.len());
-            self.finish();
-        }
-        for row in &mut self.rows[first..] {
-            row.kind = super::RowKind::Inserted;
-            row.source = anchor..anchor;
-            for piece in &mut row.pieces {
-                piece.source = anchor..anchor;
-            }
-        }
-        self.start = anchor;
-        self.rows.push(Row {
-            kind: super::RowKind::Actions(h.id),
-            source: anchor..anchor,
-            lines: self.line..self.line + 1,
-            pieces: vec![],
-            top: self.height,
-            height: 28.,
-            baseline: 18.,
-            width: 0.,
-            end_of_line: false,
-            labels: Default::default(),
-            sign: Default::default(),
-            diagnostic: Default::default(),
-        });
-        self.height += 28.;
     }
 
     fn atom(&mut self, item: &Replacement) {
@@ -1220,24 +1185,30 @@ mod tests {
 
     #[test]
     fn mixed_direction_hit_and_disconnected_selection() {
-        let stops = Carets(vec![
-            Cluster {
-                bytes: 0..1,
-                start: 0.,
-                end: 10.,
-            },
-            Cluster {
-                bytes: 1..3,
-                start: 30.,
-                end: 20.,
-            },
-            Cluster {
-                bytes: 3..5,
-                start: 20.,
-                end: 10.,
-            },
-        ]);
-        let line = ShapedLine::default();
+        use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun};
+        use std::sync::Arc;
+
+        let mut line = ShapedLine::default();
+        line.text = "xאב".into();
+        let run = |positions: &[(usize, f32)]| ShapedRun {
+            font_id: FontId(0),
+            glyphs: positions
+                .iter()
+                .map(|&(index, x)| ShapedGlyph {
+                    id: GlyphId(0),
+                    position: point(px(x), px(0.)),
+                    index,
+                    is_emoji: false,
+                })
+                .collect(),
+        };
+        *line = Arc::new(LineLayout {
+            width: px(30.),
+            len: line.text.len(),
+            runs: vec![run(&[(0, 0.)]), run(&[(3, 10.), (1, 20.)])],
+            ..LineLayout::default()
+        });
+        let stops = Carets::new(&line);
         assert_eq!(stops.hit(&line, 28.), 1);
         assert_eq!(stops.hit(&line, 11.), 5);
         assert_eq!(stops.hit(&line, 9.), 1);

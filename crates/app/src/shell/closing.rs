@@ -51,9 +51,7 @@ pub(super) struct AutoSave {
     writing: Option<FileRev>,
 }
 fn editing(view: &EditorView, cx: &App) -> bool {
-    view.is_composing(cx)
-        || view.inline_diff_count() != 0
-        || view.format_status() == typeditor_editor::view::FormatStatus::Running
+    view.is_composing(cx) || view.format_status() == typeditor_editor::view::FormatStatus::Running
 }
 fn chat_saveable(tab: &Tab, cx: &App) -> bool {
     tab.path.is_absolute() && tab.dirty(cx) && !tab.conflict && !editing(tab.view.read(cx), cx)

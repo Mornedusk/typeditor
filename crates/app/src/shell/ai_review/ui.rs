@@ -228,7 +228,7 @@ impl Workbench {
                                     false,
                                     cx,
                                     move |s, w, cx| {
-                                        s.keep_ai(Some(&keep_path), None, w, cx);
+                                        s.keep_ai(Some(&keep_path), w, cx);
                                     },
                                 )
                                 .size(px(REVIEW_ROW_HEIGHT)),
@@ -360,7 +360,7 @@ impl Workbench {
                     false,
                     cx,
                     move |s, w, cx| {
-                        s.keep_ai(keep_path.as_deref(), None, w, cx);
+                        s.keep_ai(keep_path.as_deref(), w, cx);
                     },
                 )
                 .debug_selector(move || keep.into())

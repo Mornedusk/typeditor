@@ -1,26 +1,24 @@
 //! Review leases track disjoint UTF-8 ranges through committed buffer edits.
 use super::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use typeditor_core::diff::{MAX_EMPHASIS_BYTES, inline_emphasis};
 
 #[cfg(test)]
 mod gutter_tests;
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod math_tests;
 #[cfg(test)]
 mod tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InlineDiffHunk {
-    pub id: u64,
-    pub replace_utf8: Range<usize>,
-    pub inserted: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedInlineHunk {
     pub id: u64,
     pub current_utf8: Range<usize>,
     pub baseline_removed: String,
+    pub removed_emphasis: Vec<Range<usize>>,
+    pub added_emphasis: Vec<Range<usize>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,16 +28,8 @@ pub enum ReviewHunkAction {
     Comment(u64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReviewControl {
-    Accept(u64),
-    Reject(u64),
-    Applied(ReviewHunkAction),
-}
-
 #[derive(Default)]
 pub(super) struct Review {
-    proposed: Vec<InlineDiffHunk>,
     applied: Vec<AppliedInlineHunk>,
     deleted: FxHashMap<u64, DeletedLines>,
 }
@@ -47,39 +37,99 @@ pub(super) struct Review {
 #[derive(Default)]
 struct DeletedLines {
     starts: Vec<usize>,
+    index: usize,
     prefix: usize,
     current_prefix: usize,
+    mismatch: Option<usize>,
+}
+
+impl DeletedLines {
+    fn new(baseline: &str) -> Self {
+        let starts = baseline
+            .as_bytes()
+            .split_last()
+            .map_or_else(Vec::new, |(_, body)| {
+                std::iter::once(0)
+                    .chain(
+                        body.iter()
+                            .enumerate()
+                            .filter_map(|(i, b)| (*b == b'\n').then_some(i + 1)),
+                    )
+                    .collect()
+            });
+        Self {
+            starts,
+            ..Self::default()
+        }
+    }
+
+    fn matches(&mut self, hunk: &AppliedInlineHunk, text: &Rope) -> bool {
+        let baseline = hunk.baseline_removed.as_bytes();
+        let range = &hunk.current_utf8;
+        if baseline.len() != range.len() {
+            return false;
+        }
+        // Reuse a known differing byte across edits. Only compare the full
+        // range in place when the splice can have restored equality.
+        if let Some(i) = self.mismatch
+            && text.bytes_at(range.start + i).next() != Some(baseline[i])
+        {
+            return false;
+        }
+        let mut at = 0;
+        self.mismatch = text.slice(range.clone()).chunks().find_map(|chunk| {
+            let old = &baseline[at..at + chunk.len()];
+            let start = at;
+            at += chunk.len();
+            if old == chunk.as_bytes() {
+                return None;
+            }
+            old.iter()
+                .zip(chunk.as_bytes())
+                .position(|(a, b)| a != b)
+                .map(|i| start + i)
+        });
+        self.mismatch.is_none()
+    }
 }
 
 impl Review {
     pub(super) fn is_empty(&self) -> bool {
-        self.proposed.is_empty() && self.applied.is_empty()
+        self.applied.is_empty()
     }
 
-    pub fn touching(&self, range: Range<usize>) -> &[InlineDiffHunk] {
-        touching(&self.proposed, range, |h| &h.replace_utf8)
+    pub fn applied_by_id(&self, id: u64) -> Option<&AppliedInlineHunk> {
+        self.deleted
+            .get(&id)
+            .map(|lines| &self.applied[lines.index])
+    }
+
+    pub fn contains_interior(&self, at: usize) -> bool {
+        let end = self.applied.partition_point(|h| h.current_utf8.start < at);
+        end.checked_sub(1)
+            .is_some_and(|i| at < self.applied[i].current_utf8.end)
     }
 
     pub(super) fn applied_touching(&self, range: Range<usize>) -> &[AppliedInlineHunk] {
-        touching(&self.applied, range, |h| &h.current_utf8)
+        let start = self
+            .applied
+            .partition_point(|h| h.current_utf8.end < range.start);
+        let end = self
+            .applied
+            .partition_point(|h| h.current_utf8.start <= range.end);
+        &self.applied[start..end.max(start)]
     }
 
     /// Test a nonempty replacement source without treating adjacent leases as overlap.
     pub(super) fn overlaps(&self, source: &Range<usize>) -> bool {
-        fn intersects<T>(
-            hunks: &[T],
-            source: &Range<usize>,
-            range: impl Fn(&T) -> &Range<usize>,
-        ) -> bool {
-            let first = hunks.partition_point(|h| range(h).end <= source.start);
-            hunks
-                .get(first)
-                .is_some_and(|h| range(h).start < source.end)
-        }
-
+        let first = self
+            .applied
+            .partition_point(|h| h.current_utf8.end <= source.start);
         !source.is_empty()
-            && (intersects(&self.proposed, source, |h| &h.replace_utf8)
-                || intersects(&self.applied, source, |h| &h.current_utf8))
+            && self
+                .applied
+                .get(first)
+                .is_some_and(|h| h.current_utf8.start < source.end)
     }
 
     pub(super) fn deleted_lines(&self, id: u64) -> &[usize] {
@@ -113,46 +163,278 @@ impl Review {
         prefix(first.id) < prefix(last.id) + usize::from(!last.current_utf8.is_empty())
     }
 
-    fn reindex_deleted_prefixes(&mut self) {
-        let mut prefix = 0;
-        let mut current_prefix = 0;
-        for h in &self.applied {
-            if let Some(lines) = self.deleted.get_mut(&h.id) {
-                lines.prefix = prefix;
-                lines.current_prefix = current_prefix;
-                prefix += lines.starts.len();
-                current_prefix += usize::from(!h.current_utf8.is_empty());
-            }
+    fn reindex(&mut self, start: usize) {
+        let (mut prefix, mut current_prefix) = start.checked_sub(1).map_or((0, 0), |i| {
+            let h = &self.applied[i];
+            let lines = &self.deleted[&h.id];
+            (
+                lines.prefix + lines.starts.len(),
+                lines.current_prefix + usize::from(!h.current_utf8.is_empty()),
+            )
+        });
+        for (index, h) in self.applied.iter().enumerate().skip(start) {
+            let lines = self.deleted.get_mut(&h.id).expect("indexed review hunk");
+            lines.index = index;
+            lines.prefix = prefix;
+            lines.current_prefix = current_prefix;
+            prefix += lines.starts.len();
+            current_prefix += usize::from(!h.current_utf8.is_empty());
         }
     }
 
-    pub fn edit(&mut self, edit: &buffer::EditShift, mut removed: impl FnMut(usize)) {
-        self.proposed.retain_mut(|h| {
-            let r = &mut h.replace_utf8;
-            let last = last_byte(r);
-            if !rebase(r, edit) {
-                removed(last);
-                return false;
+    pub fn edit(
+        &mut self,
+        edit: &buffer::EditShift,
+        before: &Rope,
+        after: &Rope,
+        mut removed: impl FnMut(usize),
+    ) {
+        if edit.gaps.is_empty() || self.applied_touching(edit.removed.clone()).is_empty() {
+            if let Some(id) = self.edit_splice(
+                edit.removed.clone(),
+                edit.inserted,
+                before,
+                Some(after),
+                &mut removed,
+            ) {
+                self.refresh(id, after);
             }
-            true
+            return;
+        }
+
+        let first = self
+            .applied
+            .partition_point(|h| h.current_utf8.end < edit.removed.start);
+        let affected = &mut self.applied[first..];
+        if affected
+            .iter()
+            .all(|h| !h.current_utf8.is_empty() && edit.projected_range(&h.current_utf8).is_some())
+        {
+            for h in affected {
+                let rebased = edit.range(&mut h.current_utf8);
+                debug_assert!(rebased);
+            }
+            return;
+        }
+
+        // Apply sparse changes from right to left. All newly included plain
+        // bytes still use the original coordinates, and emphasis can wait
+        // until ranges are in the final rope.
+        let mut changed = FxHashSet::default();
+        let suffix = before.len() - edit.removed.end;
+        let mut current_len = before.len();
+        let mut old_end = edit.removed.end;
+        let mut new_end = edit.removed.start + edit.inserted;
+        let gaps = edit.gaps.iter().rev().map(|gap| {
+            if edit.undo {
+                (gap.after, gap.before, gap.len)
+            } else {
+                (gap.before, gap.after, gap.len)
+            }
         });
-        let len = self.applied.len();
-        self.applied.retain_mut(|h| {
-            let r = &mut h.current_utf8;
-            let (start, last) = (r.start, last_byte(r));
-            if !rebase(r, edit) {
-                self.deleted.remove(&h.id);
+        for (old, new, len) in
+            gaps.chain(std::iter::once((edit.removed.start, edit.removed.start, 0)))
+        {
+            let range = old + len..old_end;
+            let replacement = new + len..new_end;
+            if range.len() != replacement.len()
+                || !before
+                    .bytes_at(range.start)
+                    .take(range.len())
+                    .eq(after.bytes_at(replacement.start).take(replacement.len()))
+            {
+                let suffix_start = current_len - suffix;
+                current_len = current_len - range.len() + replacement.len();
+                if let Some(id) =
+                    self.edit_splice(range, replacement.len(), before, None, &mut |at| {
+                        // The enclosing projection edit already forgets its rows.
+                        if at <= edit.removed.start {
+                            removed(at);
+                        } else if at >= suffix_start {
+                            removed(edit.removed.end + at - suffix_start);
+                        }
+                    })
+                {
+                    changed.insert(id);
+                }
+            }
+            old_end = old;
+            new_end = new;
+        }
+        for id in changed {
+            self.refresh(id, after);
+        }
+    }
+
+    fn edit_splice(
+        &mut self,
+        source: Range<usize>,
+        inserted: usize,
+        before: &Rope,
+        after: Option<&Rope>,
+        removed: &mut impl FnMut(usize),
+    ) -> Option<u64> {
+        let (first, end) = if source.is_empty() {
+            let at = source.start;
+            let first = self.applied.partition_point(|h| {
+                let r = &h.current_utf8;
+                r.end < at || (r.end == at && !r.is_empty())
+            });
+            let end = self.applied.partition_point(|h| {
+                let r = &h.current_utf8;
+                r.start < at || (r.start == at && r.is_empty())
+            });
+            (first, end)
+        } else {
+            (
+                self.applied
+                    .partition_point(|h| h.current_utf8.end <= source.start),
+                self.applied
+                    .partition_point(|h| h.current_utf8.start < source.end),
+            )
+        };
+        if source.len() != inserted {
+            for h in &mut self.applied[end..] {
+                let r = &mut h.current_utf8;
+                r.start = r.start - source.len() + inserted;
+                r.end = r.end - source.len() + inserted;
+            }
+        }
+        if let Some(after) = after
+            && end == first + 1
+        {
+            let h = &mut self.applied[first];
+            let old = h.current_utf8.clone();
+            if old.start < source.start && source.end < old.end {
+                // Both endpoint rows survive as source. Projection rebases
+                // them with the splice, retaining their measured review rows.
+                h.current_utf8.end = old.end - source.len() + inserted;
+                let id = h.id;
+                if self.refresh(id, after) {
+                    removed(old.start);
+                    let last = last_byte(&old);
+                    if last != old.start {
+                        removed(last);
+                    }
+                }
+                return None;
+            }
+        }
+
+        let mut changed = None;
+        if first < end {
+            for h in &self.applied[first..end] {
+                let start = h.current_utf8.start;
+                let last = last_byte(&h.current_utf8);
                 removed(start);
                 if last != start {
                     removed(last);
                 }
-                return false;
             }
-            true
-        });
-        if self.applied.len() != len {
-            self.reindex_deleted_prefixes();
+            let start = source.start.min(self.applied[first].current_utf8.start);
+            let old_end = source.end.max(self.applied[end - 1].current_utf8.end);
+            let range = start..old_end - source.len() + inserted;
+            let id = self.applied[first].id;
+            let expanded = first + 1 != end
+                || start < self.applied[first].current_utf8.start
+                || old_end > self.applied[first].current_utf8.end;
+            let was_empty = self.applied[first].current_utf8.is_empty();
+            if expanded {
+                // Only ordinary source bytes newly included by the replacement
+                // come from the old rope. Reviewed bytes use their baselines.
+                let mut baseline = String::new();
+                let mut at = start;
+                for h in &self.applied[first..end] {
+                    if at < h.current_utf8.start {
+                        baseline.extend(before.slice(at..h.current_utf8.start).chunks());
+                    }
+                    baseline.push_str(&h.baseline_removed);
+                    at = h.current_utf8.end;
+                }
+                if at < old_end {
+                    baseline.extend(before.slice(at..old_end).chunks());
+                }
+                self.applied[first].baseline_removed = baseline;
+                self.rebuild(first, end);
+            }
+
+            let is_empty = range.is_empty();
+            let h = &mut self.applied[first];
+            h.current_utf8 = range;
+            if is_empty && h.baseline_removed.is_empty() {
+                self.applied.remove(first);
+                self.deleted.remove(&id);
+                self.reindex(first);
+            } else {
+                changed = Some(id);
+                if expanded || was_empty != is_empty {
+                    self.reindex(first);
+                }
+            }
         }
+
+        // A deletion can bring independently anchored baselines together,
+        // including when the deleted gap belongs to neither review.
+        if inserted == 0 && !source.is_empty() {
+            let at = source.start;
+            let first = self.applied.partition_point(|h| h.current_utf8.start < at);
+            let end = self.applied.partition_point(|h| h.current_utf8.end <= at);
+            if first + 1 < end {
+                removed(source.start);
+                removed(source.end);
+                let (head, tail) = self.applied[first..end]
+                    .split_first_mut()
+                    .expect("collapsed anchors");
+                for h in tail {
+                    head.baseline_removed.push_str(&h.baseline_removed);
+                }
+                let id = head.id;
+                self.rebuild(first, end);
+                self.reindex(first);
+                return Some(id);
+            }
+        }
+        changed
+    }
+
+    fn rebuild(&mut self, first: usize, end: usize) {
+        let h = &self.applied[first];
+        self.deleted
+            .insert(h.id, DeletedLines::new(&h.baseline_removed));
+        for h in self.applied.drain(first + 1..end) {
+            self.deleted.remove(&h.id);
+        }
+    }
+
+    /// Returns whether the current text restored the baseline.
+    fn refresh(&mut self, id: u64, after: &Rope) -> bool {
+        let Some(lines) = self.deleted.get_mut(&id) else {
+            return false;
+        };
+        let index = lines.index;
+        let h = &mut self.applied[index];
+        if lines.matches(h, after) {
+            self.applied.remove(index);
+            self.deleted.remove(&id);
+            self.reindex(index);
+            return true;
+        }
+        (h.removed_emphasis, h.added_emphasis) = if h
+            .baseline_removed
+            .len()
+            .saturating_add(h.current_utf8.len())
+            <= MAX_EMPHASIS_BYTES
+        {
+            let slice = after.slice(h.current_utf8.clone());
+            if let Some(added) = slice.as_str() {
+                inline_emphasis(&h.baseline_removed, added)
+            } else {
+                inline_emphasis(&h.baseline_removed, &slice.to_string())
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        false
     }
 }
 
@@ -173,7 +455,7 @@ fn forget_applied_anchors(
         for at in [h.current_utf8.start, last_byte(&h.current_utf8)] {
             let line = text.offset_to_point(at).row;
             if previous != Some(line) {
-                projection.forget_proposal(text, at);
+                projection.forget_review(text, at);
                 previous = Some(line);
             }
         }
@@ -181,114 +463,80 @@ fn forget_applied_anchors(
     projection.replacements_changed();
 }
 
-fn rebase(range: &mut Range<usize>, edit: &buffer::EditShift) -> bool {
-    !(range.start == range.end && range.start == edit.removed.start) && edit.range(range)
-}
-
-fn touching<T>(hunks: &[T], range: Range<usize>, source: impl Fn(&T) -> &Range<usize>) -> &[T] {
-    let start = hunks.partition_point(|h| source(h).end < range.start);
-    let end = hunks.partition_point(|h| source(h).start <= range.end);
-    &hunks[start..end.max(start)]
-}
-
-fn validate<T>(
-    hunks: &mut Vec<T>,
-    committed: &Rope,
-    parts: impl Fn(&T) -> (u64, &Range<usize>, &str),
+fn validate_emphasis(
+    ranges: &mut Vec<Range<usize>>,
+    len: usize,
+    is_boundary: impl Fn(usize) -> bool,
 ) {
-    hunks.sort_by_key(|h| {
-        let (_, r, _) = parts(h);
-        (r.start, r.end)
-    });
-    let mut ids = FxHashSet::default();
-    let mut previous = None;
-    hunks.retain(|h| {
-        let (id, r, replacement) = parts(h);
-        if r.start > r.end
-            || !text::valid(committed, r.start)
-            || !text::valid(committed, r.end)
-            || previous.is_some_and(|(start, end)| start == r.start || end > r.start)
-            || committed.slice(r.clone()) == replacement
-            || !ids.insert(id)
+    let mut end = 0;
+    ranges.retain(|r| {
+        if r.start < end
+            || r.start >= r.end
+            || r.end > len
+            || !is_boundary(r.start)
+            || !is_boundary(r.end)
         {
             return false;
         }
-        previous = Some((r.start, r.end));
+        end = r.end;
         true
     });
 }
 
 impl EditorView {
-    pub fn set_inline_diff(&mut self, mut hunks: Vec<InlineDiffHunk>, cx: &mut Context<Self>) {
-        validate(&mut hunks, &self.committed, |h| {
-            (h.id, &h.replace_utf8, &h.inserted)
-        });
-        self.review = Review {
-            proposed: hunks,
-            ..Review::default()
-        };
-        self.chrome.action_hover = None;
-        self.projection.invalidate();
-        cx.notify();
-    }
-
-    /// Show a review of already-committed edits. This replaces the proposed
-    /// review and discards invalid, overlapping, duplicate and no-op leases.
-    /// The overlay is suspended while the platform owns an IME composition.
+    /// Show a review of committed edits. The overlay is suspended while the
+    /// platform owns an IME composition.
     pub fn set_applied_diff(
         &mut self,
         mut hunks: Vec<AppliedInlineHunk>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        validate(&mut hunks, &self.committed, |h| {
-            (h.id, &h.current_utf8, &h.baseline_removed)
+        hunks.sort_by_key(|h| (h.current_utf8.start, h.current_utf8.end));
+        if self.review.applied == hunks {
+            return;
+        }
+        let mut deleted = FxHashMap::default();
+        let mut previous = None;
+        hunks.retain_mut(|h| {
+            let r = &h.current_utf8;
+            if r.start > r.end
+                || !text::valid(&self.committed, r.start)
+                || !text::valid(&self.committed, r.end)
+                || previous
+                    .is_some_and(|(start, end)| end > r.start || (start == r.start && r.is_empty()))
+                || deleted.contains_key(&h.id)
+            {
+                return false;
+            }
+            let mut lines = DeletedLines::default();
+            if lines.matches(h, &self.committed) {
+                return false;
+            }
+            lines.starts = DeletedLines::new(&h.baseline_removed).starts;
+            validate_emphasis(&mut h.removed_emphasis, h.baseline_removed.len(), |at| {
+                h.baseline_removed.is_char_boundary(at)
+            });
+            validate_emphasis(&mut h.added_emphasis, r.len(), |at| {
+                text::valid(&self.committed, r.start + at)
+            });
+            previous = Some((r.start, r.end));
+            deleted.insert(h.id, lines);
+            true
         });
-        if self.review.proposed.is_empty() && self.review.applied == hunks {
+        if self.review.applied == hunks {
             return;
         }
         if self.projection.scroll_metrics().0 == 0. {
             self.projection.scroll(0., 0.);
         }
-        let mut prefix = 0;
-        let mut current_prefix = 0;
-        let deleted = hunks
-            .iter()
-            .map(|h| {
-                let bytes = h.baseline_removed.as_bytes();
-                let starts: Vec<_> = if let Some((_, body)) = bytes.split_last() {
-                    std::iter::once(0)
-                        .chain(
-                            body.iter()
-                                .enumerate()
-                                .filter_map(|(i, byte)| (*byte == b'\n').then_some(i + 1)),
-                        )
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let lines = DeletedLines {
-                    prefix,
-                    starts,
-                    current_prefix,
-                };
-                prefix += lines.starts.len();
-                current_prefix += usize::from(!h.current_utf8.is_empty());
-                (h.id, lines)
-            })
-            .collect();
-        if self.review.proposed.is_empty() {
-            forget_applied_anchors(&mut self.projection, &self.committed, &self.review.applied);
-            forget_applied_anchors(&mut self.projection, &self.committed, &hunks);
-        } else {
-            self.projection.invalidate();
-        }
+        forget_applied_anchors(&mut self.projection, &self.committed, &self.review.applied);
+        forget_applied_anchors(&mut self.projection, &self.committed, &hunks);
         self.review = Review {
             applied: hunks,
             deleted,
-            ..Review::default()
         };
-        self.chrome.action_hover = None;
+        self.review.reindex(0);
         cx.notify();
     }
 
@@ -313,15 +561,14 @@ impl EditorView {
             | ReviewHunkAction::Revert(id)
             | ReviewHunkAction::Comment(id) => id,
         };
-        let Some(i) = self.review.applied.iter().position(|h| h.id == id) else {
+        let Some(i) = self.review.deleted.get(&id).map(|lines| lines.index) else {
             return false;
         };
         match action {
             ReviewHunkAction::Keep(_) => {
                 let h = self.review.applied.remove(i);
                 self.review.deleted.remove(&id);
-                self.review.reindex_deleted_prefixes();
-                self.chrome.action_hover = None;
+                self.review.reindex(i);
                 forget_applied_anchors(
                     &mut self.projection,
                     &self.committed,
@@ -330,11 +577,10 @@ impl EditorView {
                 cx.notify();
             }
             ReviewHunkAction::Revert(_) => {
-                let h = &mut self.review.applied[i];
+                let h = &self.review.applied[i];
                 let range = h.current_utf8.clone();
-                let baseline = std::mem::take(&mut h.baseline_removed);
+                let baseline = h.baseline_removed.clone();
                 if !self.replace(range, &baseline, None, window, cx) {
-                    self.review.applied[i].baseline_removed = baseline;
                     return false;
                 }
             }
@@ -351,7 +597,6 @@ impl EditorView {
         }
         let hunks = std::mem::take(&mut self.review.applied);
         self.review.deleted.clear();
-        self.chrome.action_hover = None;
         forget_applied_anchors(&mut self.projection, &self.committed, &hunks);
         cx.notify();
         let count = hunks.len();
@@ -372,9 +617,10 @@ impl EditorView {
         if self.ime.composing || count == 0 || self.rev.0.checked_add(count as u64).is_none() {
             return 0;
         }
-        let mut hunks = std::mem::take(&mut self.review.applied);
-        forget_applied_anchors(&mut self.projection, &self.committed, &hunks);
-        let edits: Vec<_> = hunks
+        let mut review = std::mem::take(&mut self.review);
+        forget_applied_anchors(&mut self.projection, &self.committed, &review.applied);
+        let edits: Vec<_> = review
+            .applied
             .iter_mut()
             .map(|h| {
                 (
@@ -384,17 +630,15 @@ impl EditorView {
             })
             .collect();
         if !self.replace_many(&edits, window, cx) {
-            for (h, (_, baseline)) in hunks.iter_mut().zip(edits) {
+            for (h, (_, baseline)) in review.applied.iter_mut().zip(edits) {
                 h.baseline_removed = baseline;
             }
-            self.review.applied = hunks;
+            self.review = review;
             cx.notify();
             return 0;
         }
-        self.review.deleted.clear();
-        self.chrome.action_hover = None;
         cx.notify();
-        for h in hunks {
+        for h in review.applied {
             cx.emit(ReviewHunkAction::Revert(h.id));
         }
         count
@@ -407,99 +651,24 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        fn next<T>(
-            hunks: &[T],
-            caret: usize,
-            forward: bool,
-            range: impl Fn(&T) -> &Range<usize>,
-        ) -> Option<Range<usize>> {
-            let h = if forward {
-                let i = hunks.partition_point(|h| range(h).start <= caret);
-                hunks.get(i).or_else(|| hunks.first())
-            } else {
-                let i = hunks.partition_point(|h| range(h).start < caret);
-                i.checked_sub(1)
-                    .and_then(|i| hunks.get(i))
-                    .or_else(|| hunks.last())
-            };
-            h.map(|h| range(h).clone())
-        }
         if self.ime.composing {
             return false;
         }
         let caret = self.selection.head_utf8;
-        let Some(range) = next(&self.review.applied, caret, forward, |h| &h.current_utf8)
-            .or_else(|| next(&self.review.proposed, caret, forward, |h| &h.replace_utf8))
-        else {
+        let hunks = &self.review.applied;
+        let hunk = if forward {
+            let i = hunks.partition_point(|h| h.current_utf8.start <= caret);
+            hunks.get(i).or_else(|| hunks.first())
+        } else {
+            let i = hunks.partition_point(|h| h.current_utf8.start < caret);
+            i.checked_sub(1)
+                .and_then(|i| hunks.get(i))
+                .or_else(|| hunks.last())
+        };
+        let Some(hunk) = hunk else {
             return false;
         };
-        self.select_range(range, window, cx);
+        self.select_range(hunk.current_utf8.clone(), window, cx);
         true
-    }
-
-    /// Pending review anchors in source order, adjusted for accepted edits.
-    pub fn inline_diff_hunks(&self) -> &[InlineDiffHunk] {
-        &self.review.proposed
-    }
-
-    pub fn inline_diff_count(&self) -> usize {
-        self.inline_diff_hunks().len()
-    }
-    pub fn accept_diff_hunk(
-        &mut self,
-        hunk_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(h) = self
-            .review
-            .proposed
-            .iter()
-            .find(|h| h.id == hunk_id)
-            .cloned()
-        else {
-            return false;
-        };
-        self.replace(h.replace_utf8, &h.inserted, None, window, cx)
-    }
-    pub fn reject_diff_hunk(&mut self, hunk_id: u64, cx: &mut Context<Self>) -> bool {
-        if self.ime.composing {
-            return false;
-        }
-        let Some(i) = self.review.proposed.iter().position(|h| h.id == hunk_id) else {
-            return false;
-        };
-        self.review.proposed.remove(i);
-        self.chrome.action_hover = None;
-        self.projection.invalidate();
-        cx.notify();
-        true
-    }
-    pub fn accept_all_diff_hunks(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
-        let count = self.inline_diff_count();
-        let Some(first) = self.review.proposed.first() else {
-            return 0;
-        };
-        let start = first.replace_utf8.start;
-        let mut pos = start;
-        let mut value = String::new();
-        for h in &self.review.proposed {
-            value.extend(self.committed.slice(pos..h.replace_utf8.start).chunks());
-            value.push_str(&h.inserted);
-            pos = h.replace_utf8.end;
-        }
-        if !self.replace(start..pos, &value, None, window, cx) {
-            return 0;
-        }
-        self.reject_all_diff_hunks(cx);
-        count
-    }
-    pub fn reject_all_diff_hunks(&mut self, cx: &mut Context<Self>) {
-        if !self.ime.composing && !self.review.proposed.is_empty() {
-            self.review.proposed.clear();
-            self.chrome.action_hover = None;
-            self.projection.invalidate();
-            cx.notify();
-        }
     }
 }
